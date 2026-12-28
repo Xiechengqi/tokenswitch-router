@@ -108,16 +108,25 @@ for (const relativePath of amountSurfaces) {
   }
 }
 
-const messages = fs.readFileSync(path.join(frontendRoot, "lib/i18n.ts"), "utf8");
-for (const marker of [
-  '"shareMarket.tokensMillions": "Token limit (M)"',
-  '"shareMarket.tokensMillions": "Token 限额（百万）"',
-  '"dashboard.field.tokenLimit": "Token limit (M)"',
-  '"dashboard.field.tokenLimit": "Token 限制（M）"',
-  '"dashboard.userLimit.consumedTokens": "Consumed tokens (M, current period)"',
-  '"dashboard.userLimit.consumedTokens": "已消耗 Token（M，当前周期）"',
-]) {
-  if (!messages.includes(marker)) errors.push(`frontend/lib/i18n.ts is missing ${marker}`);
+const catalogs = path.join(frontendRoot, "lib/i18n-catalogs");
+const messagesOf = (locale) => fs.readdirSync(path.join(catalogs, locale))
+  .map((name) => fs.readFileSync(path.join(catalogs, locale, name), "utf8")).join("\n");
+for (const [locale, markers] of Object.entries({
+  en: [
+    '"shareMarket.tokensMillions": "Token limit (M)"',
+    '"dashboard.field.tokenLimit": "Token limit (M)"',
+    '"dashboard.userLimit.consumedTokens": "Consumed tokens (M, current period)"',
+  ],
+  "zh-CN": [
+    '"shareMarket.tokensMillions": "Token 限额（百万）"',
+    '"dashboard.field.tokenLimit": "Token 限制（M）"',
+    '"dashboard.userLimit.consumedTokens": "已消耗 Token（M，当前周期）"',
+  ],
+})) {
+  const messages = messagesOf(locale);
+  for (const marker of markers) {
+    if (!messages.includes(marker)) errors.push(`frontend/lib/i18n-catalogs/${locale} is missing ${marker}`);
+  }
 }
 
 if (errors.length) {

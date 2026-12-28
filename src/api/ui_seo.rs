@@ -18,6 +18,10 @@ struct PublicPage {
     name: String,
     title: String,
     description: String,
+    #[serde(rename = "zhName")]
+    zh_name: String,
+    #[serde(rename = "zhDescription")]
+    zh_description: String,
 }
 
 static PAGES: LazyLock<BTreeMap<String, PublicPage>> = LazyLock::new(|| {
@@ -285,6 +289,38 @@ fn head_injection(origin: &str, path: &str, robots: Option<&str>) -> String {
     out
 }
 
+fn early_catalog_endpoint(path: &str, query: Option<&str>) -> Option<&'static str> {
+    // Only the untouched default shop view. Filters, deep links and Share
+    // subdomains all keep the normal client request path.
+    let default_view = match path {
+        "/share-market/" | "/token-market/" | "/client-market/" => "catalog",
+        "/vouchers/" => "shop",
+        _ => return None,
+    };
+    if let Some(query) = query.filter(|q| !q.is_empty()) {
+        let params: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if params.len() != 1 || params[0].0 != "view" || params[0].1 != default_view {
+            return None;
+        }
+    }
+    match path {
+        "/share-market/" => Some("/v1/share-daily/catalog"),
+        "/token-market/" => Some("/v1/token-market/models"),
+        "/client-market/" => {
+            Some("/v1/client-market/online/listings?includeAvailableHours24=false")
+        }
+        "/vouchers/" => Some("/v1/public/voucher-listings"),
+        _ => None,
+    }
+}
+
+fn early_catalog_script(endpoint: &str) -> String {
+    format!(
+        r#"<script>(function(){{var u={:?},c=new AbortController();window.__routerCatalogPreload=window.__routerCatalogPreload||{{}};window.__routerCatalogPreloadAuth=window.__routerCatalogPreloadAuth||{{}};var token="";try{{var auth=JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2")||"{{}}")||{{}};if(auth.accessToken&&Date.parse(auth.expiresAt||"")>Date.now()+10000)token=auth.accessToken}}catch(e){{}}window.__routerCatalogPreloadAuth[u]=token;var headers=token?{{authorization:"Bearer "+token}}:undefined;var timer=setTimeout(function(){{c.abort();delete window.__routerCatalogPreload[u]}},8000);window.__routerCatalogPreload[u]=fetch(u,{{cache:"no-store",credentials:"same-origin",signal:c.signal,headers:headers}}).then(function(r){{return r.arrayBuffer().then(function(body){{clearTimeout(timer);return{{status:r.status,headers:r.headers,body:body}}}})}}).catch(function(){{clearTimeout(timer);delete window.__routerCatalogPreload[u]}})}})();</script>"#,
+        endpoint
+    )
+}
+
 const PREVIEW: &str = r#"<div id="router-preview">"#;
 
 // Frontend builds verify this slot. Never fall back to a bare shell when the
@@ -311,18 +347,26 @@ fn preview_intro(page: &PublicPage) -> String {
         "/login/",
     ] {
         let label = if path == "/" {
-            "Home"
+            bilingual_text("Home", "首页")
         } else {
-            &PAGES[path].name
+            bilingual_text(&PAGES[path].name, &PAGES[path].zh_name)
         };
-        out.push_str(&format!(r#"<a href="{path}">{}</a>"#, escape_html(label)));
+        out.push_str(&format!(r#"<a href="{path}">{label}</a>"#));
     }
     out.push_str(&format!(
         "</nav><h1>{}</h1><p>{}</p>",
-        escape_html(&page.name),
-        escape_html(&page.description)
+        bilingual_text(&page.name, &page.zh_name),
+        bilingual_text(&page.description, &page.zh_description)
     ));
     out
+}
+
+fn bilingual_text(en: &str, zh: &str) -> String {
+    format!(
+        r#"<span class="i18n-en">{}</span><span class="i18n-zh">{}</span>"#,
+        escape_html(en),
+        escape_html(zh)
+    )
 }
 
 fn money_minor_to_usd(minor: i64) -> String {
@@ -383,9 +427,32 @@ fn seat_price_line(seat: &Value) -> String {
     "Free".to_string()
 }
 
+/// The same wording as the cards: a discount, never a multiplier.
+fn list_price_text(ppm: u64) -> String {
+    if ppm == 1_000_000 {
+        return bilingual_text("List price", "官方原价");
+    }
+    if ppm > 1_000_000 {
+        let above = (ppm - 1_000_000) as f64 / 10_000.0;
+        return bilingual_text(
+            &format!("{above}% above list price"),
+            &format!("比官方价高 {above}%"),
+        );
+    }
+    let off = (1_000_000 - ppm) as f64 / 10_000.0;
+    let tenths = ppm as f64 / 100_000.0;
+    bilingual_text(
+        &format!("{off}% off list price"),
+        &format!("官方价 {tenths} 折"),
+    )
+}
+
 fn render_token_market_body(models: &[Value]) -> String {
     if models.is_empty() {
-        return "<p>No models published yet.</p>".into();
+        return format!(
+            "<p>{}</p>",
+            bilingual_text("No models published yet.", "暂时没有已发布的模型。")
+        );
     }
     let mut out = String::from("<ul>");
     for row in models {
@@ -399,12 +466,15 @@ fn render_token_market_body(models: &[Value]) -> String {
         if row["price"]["rates"]["standard/base"].is_object()
             && let Some(ppm) = row["coefficientPpm"].as_u64()
         {
-            facts.push(format!("{}× list price", ppm as f64 / 1_000_000.0));
+            facts.push(list_price_text(ppm));
         }
         if let (Some(ok), Some(total)) = (row["successes"].as_u64(), row["requests"].as_u64())
             && total > 0
         {
-            facts.push(format!("{ok} of {total} requests succeeded in 24h"));
+            facts.push(bilingual_text(
+                &format!("{ok} of {total} requests succeeded in 24h"),
+                &format!("24 小时 {total} 次请求成功 {ok} 次"),
+            ));
         }
         out.push_str(&format!(
             "<li><article><h2>{name}</h2><p>{}</p></article></li>",
@@ -415,6 +485,75 @@ fn render_token_market_body(models: &[Value]) -> String {
     out
 }
 
+/// The shop's own rows at its default $30 a day, or none when it is empty.
+fn render_daily_body(catalog: &Value) -> Option<String> {
+    let items = catalog["items"].as_array()?;
+    let mut out = String::from("<ul>");
+    let mut names = Vec::new();
+    for item in items.iter().take(50) {
+        let Some(rate) = item["rateMilli"].as_i64() else {
+            continue;
+        };
+        // Never quote a price that the page would not let the reader pay.
+        if !item["blockedReason"].is_null() {
+            continue;
+        }
+        let name = plan_name(item);
+        let whole = item["whole"] == true;
+        let daily = if whole {
+            item["totalDailyUsd"].as_i64()
+        } else {
+            catalog["dailyUsd"].as_i64()
+        };
+        let Some(daily) = daily else { continue };
+        let price = money_minor_to_usd(share_daily::monthly_price_cents(daily, rate));
+        let mut facts = vec![if whole {
+            bilingual_text(
+                &format!("Whole Share, 30 days: ${price}"),
+                &format!("整租 30 天 ${price}"),
+            )
+        } else {
+            bilingual_text(
+                &format!("${daily} a day, 30 days: ${price}"),
+                &format!("每天 ${daily}，30 天 ${price}"),
+            )
+        }];
+        if rate < 1000 {
+            let off = (1000 - rate) as f64 / 10.0;
+            let tenths = rate as f64 / 100.0;
+            facts.push(bilingual_text(
+                &format!("{off}% off"),
+                &format!("{tenths} 折"),
+            ));
+        }
+        out.push_str(&format!(
+            "<li><article><h2>{}</h2><p>{}</p></article></li>",
+            escape_html(&name),
+            facts.join(" · ")
+        ));
+        names.push(name);
+    }
+    if names.is_empty() {
+        return None;
+    }
+    out.push_str("</ul>");
+    out.push_str(&item_list(&names));
+    Some(out)
+}
+
+fn item_list(names: &[String]) -> String {
+    let items: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({"@type":"ListItem","position":i+1,"name":name}))
+        .collect();
+    let list = json!({"@context":"https://schema.org","@type":"ItemList","numberOfItems":names.len(),"itemListElement":items});
+    format!(
+        r#"<script type="application/ld+json">{}</script>"#,
+        escape_json_for_html(&list.to_string())
+    )
+}
+
 fn render_share_market_body(catalog: &Value, listings: &[Value]) -> String {
     let mut out = String::new();
     let trial_hours = catalog
@@ -423,14 +562,23 @@ fn render_share_market_body(catalog: &Value, listings: &[Value]) -> String {
         .unwrap_or(0);
     if trial_hours > 0 {
         out.push_str(&format!(
-            "<p>Paid seats include a {}-hour healthy-service free trial by default.</p>",
-            trial_hours
+            "<p>{}</p>",
+            bilingual_text(
+                &format!(
+                    "Paid seats include a {trial_hours}-hour healthy-service free trial by default."
+                ),
+                &format!("付费座位默认含 {trial_hours} 小时健康服务试用。"),
+            )
         ));
     }
     if listings.is_empty() {
-        out.push_str(
-            "<p>No seats are listed right now — new capacity appears as providers come online.</p>",
-        );
+        out.push_str(&format!(
+            "<p>{}</p>",
+            bilingual_text(
+                "No seats are listed right now — new capacity appears as providers come online.",
+                "暂时没有在售座位，新容量会在供应商上线后出现。"
+            )
+        ));
     }
     out.push_str("<ul>");
     for listing in listings {
@@ -461,15 +609,23 @@ fn render_share_market_body(catalog: &Value, listings: &[Value]) -> String {
         out.push_str(&format!("<h2>{}</h2>", escape_html(name)));
         let mut facts = Vec::new();
         if !apps.is_empty() {
-            facts.push(format!("Apps: {}", escape_html(&apps)));
+            facts.push(format!(
+                "{}{}",
+                bilingual_text("Apps: ", "应用："),
+                escape_html(&apps)
+            ));
         }
         if !provider.is_empty() {
-            facts.push(format!("Provider type: {}", escape_html(provider)));
+            facts.push(format!(
+                "{}{}",
+                bilingual_text("Provider type: ", "供应商类型："),
+                escape_html(provider)
+            ));
         }
         facts.push(if online {
-            "Currently online".into()
+            bilingual_text("Currently online", "当前在线")
         } else {
-            "Currently offline".into()
+            bilingual_text("Currently offline", "当前离线")
         });
         out.push_str(&format!("<p>{}</p>", facts.join(" · ")));
         if let Some(seats) = listing.get("seats").and_then(Value::as_array) {
@@ -521,7 +677,13 @@ fn client_title(listing: &Value) -> &str {
 
 fn render_client_market_body(listings: &[Value]) -> String {
     if listings.is_empty() {
-        return "<p>No clients are listed for rent right now.</p>".into();
+        return format!(
+            "<p>{}</p>",
+            bilingual_text(
+                "No clients are listed for rent right now.",
+                "暂时没有可租用的 Client。"
+            )
+        );
     }
     let mut out = String::from("<ul>");
     for listing in listings {
@@ -532,16 +694,26 @@ fn render_client_market_body(listings: &[Value]) -> String {
         }
         let hardware = &listing["hardware"];
         if let Some(cpu) = hardware["cpu"].as_u64() {
-            facts.push(format!("{cpu} CPU cores"));
+            facts.push(bilingual_text(
+                &format!("{cpu} CPU cores"),
+                &format!("{cpu} 个 CPU 核心"),
+            ));
         }
         if let Some(memory) = hardware["memoryBytes"].as_u64() {
-            facts.push(format!("{:.1} GiB RAM", memory as f64 / 1073741824.0));
+            facts.push(format!(
+                "{:.1} GiB {}",
+                memory as f64 / 1073741824.0,
+                bilingual_text("RAM", "内存")
+            ));
         }
         if let Some(price) = listing["cyclePriceMinor"].as_i64() {
             facts.push(format!("US${}/month", money_minor_to_usd(price)));
         }
         if let Some(uptime) = listing["onlineRate24h"].as_f64() {
-            facts.push(format!("24h uptime {:.0}%", uptime));
+            facts.push(bilingual_text(
+                &format!("24h uptime {uptime:.0}%"),
+                &format!("24 小时在线率 {uptime:.0}%"),
+            ));
         }
         out.push_str(&format!(
             "<li><article><h2>{title}</h2><p>{}</p></article></li>",
@@ -562,15 +734,17 @@ fn render_home_body(stats: &Value, usage: Option<&Value>) -> String {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let mut out = String::with_capacity(4096);
-    out.push_str(&format!(
-        "<p>This regional router currently shows <strong>{} active clients</strong> and <strong>{} active shares</strong>.",
-        active_clients, active_shares
+    out.push_str("<p>");
+    out.push_str(&bilingual_text(
+        &format!("{active_clients} active clients and {active_shares} active shares now."),
+        &format!("当前有 {active_clients} 个活跃 Client、{active_shares} 个活跃 Share。"),
     ));
     if let Some(usage) = usage {
         if let Some(tokens) = usage.get("totalTokens").and_then(Value::as_u64) {
-            out.push_str(&format!(
-                " Metered usage over the last 24 hours: <strong>{} tokens</strong>.",
-                compact_tokens(tokens)
+            let tokens = compact_tokens(tokens);
+            out.push_str(&bilingual_text(
+                &format!(" Usage in the last 24 hours: {tokens} tokens."),
+                &format!("最近 24 小时用量：{tokens} Token。"),
             ));
         }
         let models = usage
@@ -582,11 +756,13 @@ fn render_home_body(stats: &Value, usage: Option<&Value>) -> String {
                     .take(8)
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .join(", ");
         if !models.is_empty() {
-            out.push_str(" Models in use: ");
-            out.push_str(&escape_html(&models.join(", ")));
-            out.push('.');
+            out.push_str(&bilingual_text(
+                &format!(" Models in use: {models}."),
+                &format!("正在使用的模型：{models}。"),
+            ));
         }
     }
     out.push_str("</p>");
@@ -617,23 +793,18 @@ fn render_catalog(catalog: &Value, market: Market) -> String {
         Market::Client => render_client_market_body(rows),
     };
     if !rows.is_empty() {
-        let items: Vec<_> = rows
+        let names: Vec<_> = rows
             .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let name = match market {
+            .map(|row| {
+                match market {
                     Market::Token => row["model"].as_str().unwrap_or("Model"),
                     Market::Share => row["shareName"].as_str().unwrap_or("Share"),
                     Market::Client => client_title(row),
-                };
-                json!({"@type":"ListItem","position":i+1,"name":name})
+                }
+                .to_owned()
             })
             .collect();
-        let list = json!({"@context":"https://schema.org","@type":"ItemList","numberOfItems":rows.len(),"itemListElement":items});
-        body.push_str(&format!(
-            r#"<script type="application/ld+json">{}</script>"#,
-            escape_json_for_html(&list.to_string())
-        ));
+        body.push_str(&item_list(&names));
     }
     body
 }
@@ -859,6 +1030,16 @@ async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
             Some(render_catalog(&catalog, Market::Token))
         }
         "/share-market/" => {
+            {
+                let c = state.store.conn.lock().await;
+                let now = chrono::Utc::now().timestamp_millis();
+                if let Ok(catalog) = share_daily::views::catalog(&c, None, 30, None, now)
+                    && let Some(body) = render_daily_body(&catalog)
+                {
+                    return Some(body);
+                }
+            }
+            // Nothing on daily sale: the page shows the seats, so show them here.
             let catalog = crate::share_market::public_catalog_value(state)
                 .await
                 .ok()?;
@@ -884,7 +1065,22 @@ async fn seo_document_response(
         return not_found_document_response(&doc.method);
     };
     let origin = canonical_origin(state, &doc.host);
-    let head = head_injection(&origin, path, robots);
+    let mut head = head_injection(&origin, path, robots);
+    if doc
+        .host
+        .parse::<axum::http::uri::Authority>()
+        .is_ok_and(|host| super::is_router_ui_host(&host, &state.config.tunnel_domain))
+    {
+        // The answer of /v1/ui/context for this host, without the round trip.
+        head.push_str(r#"<script>window.__routerUiContext={mode:"router"}</script>"#);
+    }
+    if doc.method == Method::GET
+        && robots.is_none()
+        && is_apex_host(state, &doc.host)
+        && let Some(endpoint) = early_catalog_endpoint(path, doc.query.as_deref())
+    {
+        head.push_str(&early_catalog_script(endpoint));
+    }
     let mut preview = String::new();
     // /login/ has its own statically rendered introduction. Only the public
     // dashboard needs a snapshot while RootPage resolves /v1/ui/context.
@@ -1017,7 +1213,8 @@ mod tests {
         let out = inject_shell(shell, &head, &preview_intro(&PAGES["/"])).unwrap();
         assert!(out.contains("<title>Any title</title>"));
         assert!(out.contains(r#"<link rel="canonical" href="https://example.test/"/>"#));
-        assert!(out.contains("<h1>TokenSwitch Router</h1>"));
+        assert!(out.contains("TokenSwitch Router") && out.contains("首页"));
+        assert!(out.contains("卡密市场"));
         assert!(!out.contains("hidden"));
         for path in PAGES.keys() {
             assert!(out.contains(&format!(r#"href="{path}""#)));
@@ -1257,6 +1454,21 @@ mod tests {
     }
 
     #[test]
+    fn share_snapshot_quotes_only_daily_offers_a_visitor_can_buy() {
+        let item = json!({"providerIdentity":{"category":"openai"},"subscriptionLevel":"plus",
+            "rateMilli":50,"blockedReason":null,"whole":false,"sellerEmail":"private@example.test"});
+        let mut blocked = item.clone();
+        blocked["blockedReason"] = json!("sold_out");
+        blocked["subscriptionLevel"] = json!("Pro 20x");
+        let out = render_daily_body(&json!({"dailyUsd":30,"items":[item, blocked]})).unwrap();
+        assert!(out.contains("$30 a day, 30 days: $45.00") && out.contains("95% off"));
+        assert!(out.contains("每天 $30，30 天 $45.00") && out.contains("0.5 折"));
+        assert_eq!(out.matches("<article>").count(), 1);
+        assert!(!out.contains("private") && !out.contains("20x"));
+        assert!(render_daily_body(&json!({"dailyUsd":30,"items":[]})).is_none());
+    }
+
+    #[test]
     fn token_snapshot_only_uses_public_card_fields() {
         let row = json!({"model":"model</script>", "supplier":"test", "quote":"private-quote",
             "price":{"rates":{"standard/base":{}}},"coefficientPpm":125000,
@@ -1265,7 +1477,7 @@ mod tests {
         let out = render_catalog(&value, Market::Token);
         assert_eq!(out.matches("<article>").count(), 50);
         assert!(out.contains("model&lt;/script&gt;"));
-        assert!(out.contains("0.125× list price"));
+        assert!(out.contains("87.5% off list price") && out.contains("官方价 1.25 折"));
         assert!(out.contains("43 of 44 requests succeeded"));
         assert!(out.contains(r#""numberOfItems":50"#));
         assert!(!out.contains("private"));

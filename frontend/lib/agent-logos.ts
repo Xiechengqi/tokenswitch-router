@@ -5,7 +5,8 @@
 // SVG were inlined more than once on a page. Every inline mark draws in
 // `currentColor`, so it sits quietly in dense rows; an Agent whose brand is
 // a colour (Claude's orange) also carries that colour from the catalog.
-import catalog from "./generated/provider-presentation.json";
+import catalog from "./generated/provider-marks.json";
+import catalogSvgs from "./generated/agent-marks.json";
 import { AGENT_DISPLAY_NAMES, isAgentKey } from "./agent-detection";
 import type { AgentKey } from "./types";
 
@@ -65,8 +66,9 @@ export function agentLogo(key: unknown): AgentLogo | null {
   const catalogKey = CATALOG_ICON_BY_AGENT[key];
   const icons = catalog.icons as Record<string, { mode: string; content: string; defaultColor?: string }>;
   const asset = catalogKey && Object.hasOwn(icons, catalogKey) ? icons[catalogKey] : undefined;
-  if (asset?.mode === "image") return { key, label: AGENT_DISPLAY_NAMES[key], image: asset.content };
-  const svg = FROZEN_SVG_BY_AGENT[key] ?? (asset?.mode === "inline" ? monochrome(asset.content) : undefined);
+  const catalogSvg = catalogKey ? (catalogSvgs as Partial<Record<string, string>>)[catalogKey] : undefined;
+  if (asset && !catalogSvg) return { key, label: AGENT_DISPLAY_NAMES[key], image: asset.content };
+  const svg = FROZEN_SVG_BY_AGENT[key] ?? (catalogSvg ? monochrome(catalogSvg) : undefined);
   if (!svg) return null;
   const brand = BRAND_COLORED_AGENTS.has(key) ? asset?.defaultColor : undefined;
   const color = brand && /^#[0-9a-f]{6}$/i.test(brand) ? brand : undefined;

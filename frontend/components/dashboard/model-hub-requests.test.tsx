@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { messages, type AppLocale, type MessageKey } from "@/lib/i18n";
+import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
 import type { ModelRouteTrafficEvent, UserModelRoutingShare } from "@/lib/types";
 import { ModelHubRequests } from "./model-hub-requests";
 

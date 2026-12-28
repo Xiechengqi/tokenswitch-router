@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { messages } from "./i18n";
+import { messages } from "./i18n-all";
 import { controlProgressMessageKey, controlRetryTime } from "./share-control-progress";
 
 test("reclaim progress uses distinct bilingual messages and rejects unknown stages", () => {

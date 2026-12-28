@@ -4,7 +4,7 @@ import { Alert, Button, Modal, toast } from "@heroui/react";
 import { ChevronDown, Info, Loader2, RefreshCw, ShieldAlert, Wallet } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { InPlaceTopup } from "@/components/market/in-place-topup";
+import type { InPlaceTopup as InPlaceTopupComponent } from "@/components/market/in-place-topup";
 import { ApiError, createMarketAccessRequest } from "@/lib/api";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { readAuthState } from "@/lib/auth";
@@ -22,10 +22,14 @@ import {
 } from "@/lib/online-client-market";
 import { sameLoginContext } from "@/lib/password-auth";
 import { useLoginContextKey } from "@/lib/use-login-context";
+import { lazyModule } from "@/components/common/lazy-module";
 import { cn } from "@/lib/utils";
 import { onlineListingRentable, ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
 import { ClientEgressLine } from "./online-shop";
 import { blockedAiServices } from "@/lib/client-ai-reach";
+
+type InPlaceTopupProps = React.ComponentProps<typeof InPlaceTopupComponent>;
+const [LazyInPlaceTopup] = lazyModule<InPlaceTopupProps>(async () => (await import("@/components/market/in-place-topup")).InPlaceTopup, { regions: ["market", "settings", "other"] });
 
 type AfterTrial = "end" | "continue";
 type Pending = { quoteId: string; afterTrial: AfterTrial | null };
@@ -370,7 +374,7 @@ export function useClientCheckout({
             {pending ? (
               !busy ? <Alert status="warning">{t("lease.receipt")}</Alert> : null
             ) : topupOpen && quoteReady && funding && selected && fundingValid ? (
-              <InPlaceTopup
+              <LazyInPlaceTopup
                 active
                 purpose={t("marketWallet.shortfall", { amount: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })}
                 requiredUnits={(BigInt(funding.requiredUnits) + BigInt(funding.committedUnits)).toString()}

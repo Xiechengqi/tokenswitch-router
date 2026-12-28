@@ -25,7 +25,7 @@ test("all provider families use the same frozen assets and categories", () => {
   assert.equal(providerCategoryLabel("opencode_zen", "zh-CN"), "OpenCode Zen");
   const opencode = fixtures.find((fixture: { name: string }) => fixture.name === "family.opencode_zen").appProviders.codex[0].providerIdentity;
   assert.equal(providerLogo(opencode)?.key, "opencode");
-  assert.match(providerLogo(opencode)?.content ?? "", /M384 416H128V96H384V416Z/);
+  assert.equal(providerLogo(opencode)?.content, "/provider-marks/opencode.svg");
 });
 
 test("one Bundle exposes one logo and one market category with multiple App APIs", () => {
@@ -48,9 +48,9 @@ test("Muse Code and Muse Web use distinct logos and one Muse market filter", () 
   const render = (id: PublicProviderIdentity) =>
     renderToStaticMarkup(createElement(ShareProviderLogo, { provider: { providerIdentity: id } }));
   assert.equal(providerLogo(code)?.key, "meta");
-  assert.match(render(code), /<title>Meta<\/title>/);
+  assert.match(render(code), /<img[^>]+src="\/provider-marks\/meta\.svg"/);
   assert.equal(providerLogo(web)?.key, "muse");
-  assert.match(render(web), /<img[^>]+src="data:image\/svg\+xml;base64,/);
+  assert.match(render(web), /<img[^>]+src="\/provider-marks\/muse\.svg"/);
   const listings = [code, web].map((providerIdentity) => ({ providerIdentity }) as ShareMarketListing);
   assert.deepEqual(listingFamilyTabs(listings), [{ value: "muse", count: 2 }]);
   assert.equal(providerCategoryIdentity("muse", "zh-CN").icon, "muse");
@@ -69,9 +69,9 @@ test("saved logo/color override never changes category, unknown icon is neutral"
 
 test("rendering preserves inline colors, raster/color assets and safe fallbacks", () => {
   const render = (id: PublicProviderIdentity) => renderToStaticMarkup(createElement(ShareProviderLogo, { provider: { providerIdentity: id } }));
-  assert.match(render({ ...identity, icon: "openai", iconColor: "#123456" }), /color:#123456/);
-  assert.match(render({ ...identity, icon: "codebuddy" }), /data:image\/svg\+xml;base64,/);
-  assert.match(render({ ...identity, icon: "cursor" }), /data:image\/png;base64,/);
+  assert.match(render({ ...identity, icon: "openai", iconColor: "#123456" }), /background-color:#123456;[^"]*mask-image:url\(&quot;\/provider-marks\/openai\.svg/);
+  assert.match(render({ ...identity, icon: "codebuddy" }), /\/provider-marks\/codebuddy\.svg/);
+  assert.match(render({ ...identity, icon: "cursor" }), /\/provider-marks\/cursor\.png/);
   assert.match(render({ ...identity, icon: "cursor" }), /style="width:16px;height:16px"/);
   assert.doesNotMatch(render({ ...identity, icon: "<svg onload=evil>" }), /onload=evil/);
   assert.equal(providerLogo({ ...identity, icon: "openai", iconColor: undefined })?.color, "#111827");

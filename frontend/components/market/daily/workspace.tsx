@@ -9,15 +9,29 @@ import { getShareMarketOwnedListings, getShareMarketSubscriptions } from "@/lib/
 import { shareMarketHref } from "@/lib/dashboard-nav";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { isHistorySubscription } from "@/components/dashboard/share-market/subscription-utils";
+import { lazyModule } from "@/components/common/lazy-module";
 import { loginRequested, useDaily, useWords } from "./common";
-import { Buy, Trial } from "./checkout";
-import { Manage } from "./manage";
+import type { Buy as BuyComponent, Trial as TrialComponent } from "./checkout";
+import type { Manage as ManageComponent } from "./manage";
 import { joined, poolDeadline, poolFull, refusal, runningPool, WHOLE, type Catalog, type Item, type Pool, type Pools, type RenewalSummary, type Subscription } from "./model";
-import { Groups } from "./pools";
+import type { Groups as GroupsComponent } from "./pools";
 import { marketTarget, offerParams, poolParams, takeIntent, viewOf, type View } from "./route";
-import { Selling } from "./selling";
+import type { Selling as SellingComponent } from "./selling";
 import { Shop } from "./shop";
-import { Subscriptions } from "./subscriptions";
+import type { Subscriptions as SubscriptionsComponent } from "./subscriptions";
+
+type BuyProps = React.ComponentProps<typeof BuyComponent>;
+type TrialProps = React.ComponentProps<typeof TrialComponent>;
+type ManageProps = React.ComponentProps<typeof ManageComponent>;
+type GroupsProps = React.ComponentProps<typeof GroupsComponent>;
+type SellingProps = React.ComponentProps<typeof SellingComponent>;
+type SubscriptionsProps = React.ComponentProps<typeof SubscriptionsComponent>;
+const [LazyBuy] = lazyModule<BuyProps>(async () => (await import("./checkout")).Buy);
+const [LazyTrial] = lazyModule<TrialProps>(async () => (await import("./checkout")).Trial);
+const [LazyManage] = lazyModule<ManageProps>(async () => (await import("./manage")).Manage);
+const [LazyGroups] = lazyModule<GroupsProps>(async () => (await import("./pools")).Groups);
+const [LazySelling] = lazyModule<SellingProps>(async () => (await import("./selling")).Selling);
+const [LazySubscriptions] = lazyModule<SubscriptionsProps>(async () => (await import("./subscriptions")).Subscriptions);
 
 export type CatalogState = { data?: Catalog; loading: boolean; error?: string; refresh: () => void };
 
@@ -61,14 +75,14 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   items.push({
     id: "pools",
     ariaLabel: w("拼团", "Groups"),
-    label: <>{w("拼团", "Groups")}{waiting ? <span className="ml-1.5 tabular-nums text-slate-500">{waiting}</span> : null}</>,
+    label: <>{w("拼团", "Groups")}<Count of={waiting} /></>,
   });
   if (authed)
     items.push(
       {
         id: "mine",
         ariaLabel: w("我的订阅", "My subscriptions"),
-        label: <>{w("我的订阅", "My subscriptions")}{running ? <span className="ml-1.5 tabular-nums text-slate-500">{running}</span> : null}</>,
+        label: <>{w("我的订阅", "My subscriptions")}<Count of={running} /></>,
       },
     );
   items.push({ id: "selling", label: w("挂售", "Sell"), ariaLabel: w("挂售", "Sell") });
@@ -193,7 +207,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           />
         </>
       ) : view === "pools" ? (
-        <Groups
+        <LazyGroups
           data={pools.data}
           loading={pools.loading}
           error={pools.error}
@@ -212,7 +226,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         />
       ) : view === "mine" ? (
         <>
-          <Subscriptions
+          <LazySubscriptions
             items={mine.data?.items}
             summary={mine.data?.renewalSummary}
             loading={mine.loading}
@@ -234,7 +248,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           {seats.rented ? legacy(shareMarketHref({ workspace: "catalog", seats: true }) + "&scope=mine", w(`你还有 ${seats.rented} 个旧车位在租，按原来的规则用到结束。`, `You still rent ${seats.rented} seats under their old rules.`)) : null}
         </>
       ) : view === "selling" ? (
-        <Selling
+        <LazySelling
           authed={authed}
           shop={catalog.data?.items ?? []}
           focus={query.get("focus") ?? undefined}
@@ -244,14 +258,19 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         />
       ) : (
         <>
-          <Manage changed={changed} />
+          <LazyManage changed={changed} />
           {legacy("/share-market/?view=audit", w("旧车位的审计记录在原来的页面。", "The audit trail of seats is on the old page."))}
         </>
       )}
-      {buying ? <Buy key={buying.id} item={buying} wanted={wanted} initialStart={buyStart} close={() => buy(undefined)} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
-      {trying && catalog.data ? <Trial item={trying} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
+      {buying ? <LazyBuy key={buying.id} item={buying} wanted={wanted} initialStart={buyStart} close={() => buy(undefined)} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
+      {trying && catalog.data ? <LazyTrial item={trying} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
     </main>
   );
+}
+
+/** Keeps its place while the number loads, so the row does not wrap later. */
+function Count({ of }: { of?: number }) {
+  return <span className="ml-1.5 inline-block min-w-[1ch] tabular-nums text-slate-500">{of || null}</span>;
 }
 
 /** Seats somebody still has under the old product. */

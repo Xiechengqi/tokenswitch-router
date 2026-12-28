@@ -3,8 +3,9 @@
  *
  * Risky wallet operations answer 428 with a one-time challenge. The fetch
  * layer asks the mounted dialog host for the login password, which is used for
- * exactly that challenge and never stored. Without a mounted host the request
- * fails instead of silently skipping confirmation.
+ * exactly that challenge and never stored. The dialog arrives after the page,
+ * so an early request waits for it; without one the request fails instead of
+ * silently skipping confirmation.
  */
 
 export type FinancialConfirmRisk = "confirm" | "immediate";
@@ -23,9 +24,22 @@ export type FinancialConfirmHost = {
 };
 
 let host: FinancialConfirmHost | null = null;
+const HOST_WAIT_MS = 10_000;
+const waiting: (() => void)[] = [];
+
+async function mountedHost() {
+  if (!host && typeof window !== "undefined") {
+    await new Promise<void>((resolve) => {
+      waiting.push(resolve);
+      setTimeout(resolve, HOST_WAIT_MS);
+    });
+  }
+  return host;
+}
 
 export function registerFinancialConfirmHost(next: FinancialConfirmHost) {
   host = next;
+  waiting.splice(0).forEach((resume) => resume());
   return () => {
     if (host === next) host = null;
   };
@@ -40,12 +54,13 @@ export class FinancialConfirmCancelled extends Error {
 }
 
 export async function askFinancialPassword(request: FinancialPasswordRequest): Promise<string> {
-  if (!host) throw new FinancialConfirmCancelled();
-  const password = await host.askPassword(request);
+  const dialog = await mountedHost();
+  if (!dialog) throw new FinancialConfirmCancelled();
+  const password = await dialog.askPassword(request);
   if (password == null) throw new FinancialConfirmCancelled();
   return password;
 }
 
 export function requireFinancialPassword() {
-  host?.requirePassword();
+  void mountedHost().then((dialog) => dialog?.requirePassword());
 }

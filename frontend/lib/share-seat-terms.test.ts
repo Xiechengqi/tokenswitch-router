@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { messages } from "./i18n";
+import { messages } from "./i18n-all";
 import { seatCheckoutTerms, seatTerminationDraft, seatTerminationRateBps } from "./share-seat-terms";
 
 test("an empty rate follows the platform and a typed rate is capped at 50%", () => {

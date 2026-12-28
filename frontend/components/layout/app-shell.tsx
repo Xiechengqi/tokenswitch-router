@@ -6,21 +6,22 @@ import { usePathname, useRouter } from "next/navigation";
 import { Button, Dropdown, Header, Toast, toast } from "@heroui/react";
 import { Activity, ArrowLeftRight, Coins, House, UserPlus, Languages, Lock, LogOut, Network, ServerCog, Settings, Share2, Ticket, Trophy, Waypoints } from "lucide-react";
 import * as React from "react";
-import { AccountsDialog, useBrowserAccounts, type AccountControls } from "@/components/auth/browser-accounts";
+import type { AccountsDialog as AccountsDialogComponent } from "@/components/auth/browser-accounts";
+import { useBrowserAccounts, type AccountControls } from "@/components/auth/use-browser-accounts";
 import { useLoginContextKey } from "@/lib/use-login-context";
-import { LoginDialog } from "@/components/auth/login-dialog";
+import type { LoginDialog as LoginDialogComponent } from "@/components/auth/login-dialog";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ACCOUNT_NAV_ITEMS, pendingBadgeLabel } from "@/components/dashboard/account-nav-items";
-import { NotificationsBell } from "@/components/dashboard/notifications-bell";
+import type { NotificationsBell as NotificationsBellComponent } from "@/components/dashboard/notifications-bell";
 import { AppFooter } from "@/components/layout/app-footer";
 import { NavbarWalletBalance } from "@/components/layout/navbar-wallet-balance";
 import { LanguageToggle } from "@/components/layout/preference-controls";
 import { MarketWalletBalanceProvider } from "@/components/market/market-wallet-balance-provider";
 import { BROWSER_ACCOUNT_LIMIT, refreshAccessToken } from "@/lib/auth";
-import { ShareRentalReminders } from "@/components/dashboard/share-rental-reminders";
+import type { ShareRentalReminders as ShareRentalRemindersComponent } from "@/components/dashboard/share-rental-reminders";
 import { DashboardDataProvider } from "@/components/dashboard/dashboard-data";
-import { AnnouncementDialog } from "@/components/announcement/announcement-dialog";
+import type { AnnouncementDialog as AnnouncementDialogComponent } from "@/components/announcement/announcement-dialog";
 import {
   DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH,
   DASHBOARD_CLIENTS_PATH,
@@ -36,6 +37,18 @@ import {
 } from "@/lib/dashboard-nav";
 import { useMarketAccessInboxSummary } from "@/lib/use-market-access-inbox-summary";
 import { cn } from "@/lib/utils";
+import { lazyModule } from "@/components/common/lazy-module";
+
+type AccountsDialogProps = React.ComponentProps<typeof AccountsDialogComponent>;
+type LoginDialogProps = React.ComponentProps<typeof LoginDialogComponent>;
+
+const [LazyAccountsDialog] = lazyModule<AccountsDialogProps>(async () =>
+  (await import("@/components/auth/browser-accounts")).AccountsDialog);
+const [LazyLoginDialog, preloadLoginDialog] = lazyModule<LoginDialogProps>(async () =>
+  (await import("@/components/auth/login-dialog")).LoginDialog);
+const [LazyNotificationsBell] = lazyModule<object>(async () => (await import("@/components/dashboard/notifications-bell")).NotificationsBell, { quiet: true, regions: ["account", "market"] });
+const [LazyShareRentalReminders] = lazyModule<object>(async () => (await import("@/components/dashboard/share-rental-reminders")).ShareRentalReminders, { quiet: true });
+const [LazyAnnouncementDialog] = lazyModule<object>(async () => (await import("@/components/announcement/announcement-dialog")).AnnouncementDialog, { quiet: true });
 
 function sameRouterDomainClientRedirect(raw: string | null) {
   if (!raw || typeof window === "undefined") return null;
@@ -311,20 +324,28 @@ function Topbar({ active }: { active: DashboardShellActive }) {
   const { t } = useLocaleText();
   const controls = useBrowserAccounts(!loading);
   const [accountsOpen, setAccountsOpen] = React.useState<"choose" | "all" | null>(null);
+  const [accountsMounted, setAccountsMounted] = React.useState(false);
   const [initialEmail, setInitialEmail] = React.useState("");
   const [loginOpen, setLoginOpen] = React.useState(false);
+  const [loginMounted, setLoginMounted] = React.useState(false);
   const [loginResetPassword, setLoginResetPassword] = React.useState(false);
   const manage = (all = false) => {
     controls.setError("");
+    setAccountsMounted(true);
     setAccountsOpen(all ? "all" : "choose");
   };
   const signIn = (email = "") => {
+    setLoginMounted(true);
     if (session?.authenticated && !controls.mayLeave()) return;
     setAccountsOpen(null);
     setInitialEmail(email);
     setLoginResetPassword(false);
     setLoginOpen(true);
   };
+  React.useEffect(() => {
+    if (loginOpen) setLoginMounted(true);
+  }, [loginOpen]);
+
   const [clientRedirect, setClientRedirect] = React.useState<string | null>(null);
   const redirectStartedRef = React.useRef(false);
   const authed = !!session?.authenticated;
@@ -404,7 +425,7 @@ function Topbar({ active }: { active: DashboardShellActive }) {
           ) : null}
 
           <div className="col-start-2 row-start-1 flex min-w-0 flex-nowrap items-center justify-end gap-0.5 justify-self-end sm:gap-1.5 xl:col-start-3">
-            {authed ? <NotificationsBell key={session?.user?.id || displayEmail} /> : null}
+            {authed ? <LazyNotificationsBell key={session?.user?.id || displayEmail} /> : null}
             <NavbarWalletBalance />
             {authed ? (
               <AccountMenu controls={controls} signIn={signIn} manage={manage} email={displayEmail} disabled={loading} pendingAccessRequests={pendingAccessRequests} />
@@ -415,6 +436,8 @@ function Topbar({ active }: { active: DashboardShellActive }) {
                   href="/login/"
                   aria-disabled={loading}
                   className="inline-flex h-11 shrink-0 items-center rounded-lg px-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+                  onMouseEnter={preloadLoginDialog}
+                  onFocus={preloadLoginDialog}
                   onClick={(event) => {
                     if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
                     event.preventDefault();
@@ -432,9 +455,13 @@ function Topbar({ active }: { active: DashboardShellActive }) {
         </header>
       </div>
 
-      <AccountsDialog controls={controls} open={!!accountsOpen} close={() => setAccountsOpen(null)}
-        currentId={session?.user?.id} signIn={signIn} shouldConfirmAll={accountsOpen === "all"} />
-      <LoginDialog initialEmail={initialEmail} adding={authed && !loginResetPassword && !initialEmail} open={loginOpen} onOpenChange={setLoginOpen} resetPassword={loginResetPassword} />
+      {accountsMounted ? (
+        <LazyAccountsDialog controls={controls} open={!!accountsOpen} close={() => setAccountsOpen(null)}
+          currentId={session?.user?.id} signIn={signIn} shouldConfirmAll={accountsOpen === "all"} />
+      ) : null}
+      {loginMounted ? (
+        <LazyLoginDialog initialEmail={initialEmail} adding={authed && !loginResetPassword && !initialEmail} open={loginOpen} onOpenChange={setLoginOpen} resetPassword={loginResetPassword} />
+      ) : null}
     </>
   );
 }
@@ -469,12 +496,12 @@ export function AppShell({
             tabIndex={-1}
             className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5"
           >
-            <ShareRentalReminders />
+            <LazyShareRentalReminders />
             {children}
           </div>
           <AppFooter showPresence={!ADMIN_PAGES.includes(active)} />
         </div>
-        <AnnouncementDialog />
+        <LazyAnnouncementDialog />
         <Toast.Provider placement="top end" />
       </MarketWalletBalanceProvider>
     </DashboardDataProvider>

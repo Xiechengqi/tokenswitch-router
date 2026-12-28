@@ -2,7 +2,7 @@
 import catalog from "./generated/agent-client-compatibility.json";
 import type { ShareMarketAppCapability, ShareView, ShareProviderModelPolicy } from "./types";
 import type { CoreShareApp } from "./share-app";
-import presentation from "./generated/provider-presentation.json";
+import presentation from "./generated/provider-marks.json";
 
 export type ClientCompatibilityStatus = "supported" | "partial" | "known_issue" | "unsupported";
 export type ClientVerificationLevel = "fixture_verified" | "replay_verified" | "controlled_verified" | "live_verified";

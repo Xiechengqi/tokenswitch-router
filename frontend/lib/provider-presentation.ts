@@ -1,4 +1,4 @@
-import catalog from "./generated/provider-presentation.json";
+import catalog from "./generated/provider-marks.json";
 import type { AppLocale } from "./i18n";
 import type { PublicProviderIdentity, ShareProviderCategory } from "./types";
 

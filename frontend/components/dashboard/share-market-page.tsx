@@ -20,11 +20,11 @@ export function ShareMarketPage() {
   const actor = useLoginContextKey();
   const params = new URLSearchParams(useSearchParams().toString());
   const [version, refresh] = React.useReducer((n: number) => n + 1, 0);
-  const catalog = useDaily<Catalog>(loading ? null : "catalog", version, 20_000);
+  const catalog = useDaily<Catalog>("catalog", version, 20_000);
   const seats = isSeatLink(params);
   const selling = !!catalog.data?.policy.salesEnabled;
   const owner = !!session?.authenticated && !!session.isAdmin;
-  if (!seats && (loading || (!catalog.data && !catalog.error))) return <PageSkeleton />;
+  if (!seats && !catalog.data && !catalog.error) return <PageSkeleton />;
   if (!seats && (selling || (owner && params.get("view") === "manage")))
     return <DailyMarket key={actor} catalog={{ ...catalog, refresh }} params={params} />;
   return (

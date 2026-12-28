@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, existsSync } from "node:fs";
-import { interpolate, messages, type AppLocale } from "./i18n";
+import { interpolate, messages, type AppLocale } from "./i18n-all";
 import { incomeText, mergeIncomeDays } from "./earning-settlement";
 import type { MarketProviderIncomeDay } from "./market-wallet-api";
 import { roundWalletUnits } from "./market-wallet-money";

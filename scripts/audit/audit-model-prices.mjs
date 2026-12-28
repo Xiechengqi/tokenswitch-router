@@ -300,28 +300,17 @@ if (!typeUnion) {
   }
 }
 
-const i18nSource = read("frontend/lib/i18n.ts");
-const i18nNotes = unique(
-  [...i18nSource.matchAll(/"dashboard\.userLimit\.note\.([A-Za-z0-9]+)":/g)].map(
-    (match) => match[1],
-  ),
-).sort();
-for (const note of difference(rustNotes, i18nNotes)) {
-  fail(`i18n is missing dashboard.userLimit.note.${note}`);
-}
-for (const note of difference(i18nNotes, rustNotes)) {
-  fail(`i18n has stale dashboard.userLimit.note.${note}`);
-}
 for (const locale of ["en", "zh-CN"]) {
-  for (const note of rustNotes) {
-    const occurrences = [
-      ...i18nSource.matchAll(
-        new RegExp(`"dashboard\\.userLimit\\.note\\.${note}":`, "g"),
-      ),
-    ];
-    if (occurrences.length < 2) {
-      fail(`dashboard.userLimit.note.${note} is not present in both locales (${locale} check)`);
-    }
+  const directory = `frontend/lib/i18n-catalogs/${locale}`;
+  const source = fs.readdirSync(path.join(root, directory)).map((name) => read(`${directory}/${name}`)).join("\n");
+  const notes = unique(
+    [...source.matchAll(/"dashboard\.userLimit\.note\.([A-Za-z0-9]+)":/g)].map((match) => match[1]),
+  ).sort();
+  for (const note of difference(rustNotes, notes)) {
+    fail(`${locale} is missing dashboard.userLimit.note.${note}`);
+  }
+  for (const note of difference(notes, rustNotes)) {
+    fail(`${locale} has stale dashboard.userLimit.note.${note}`);
   }
 }
 

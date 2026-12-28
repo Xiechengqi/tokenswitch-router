@@ -16,7 +16,7 @@ import { CatalogRefreshButton, MarketRefreshButton } from "../market-refresh-but
 import { useAuth } from "@/components/auth/auth-provider";
 import { SegmentedControl } from "@/components/common/segmented-control";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { ClientTerminationDialog } from "@/components/market/client-termination-dialog";
+import type { ClientTerminationDialog as ClientTerminationDialogComponent } from "@/components/market/client-termination-dialog";
 import { useClientTerminationWorkspace } from "@/components/market/use-client-termination-workspace";
 import { ApiError } from "@/lib/api";
 import { getCurrentClientSellerItems } from "@/lib/client-seller-summary";
@@ -28,14 +28,22 @@ import {
   type OnlineListing,
   type OnlineSellerItem,
 } from "@/lib/online-client-market";
+import { lazyModule } from "@/components/common/lazy-module";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { useCatalogMinePreference, useMarketTabPreference } from "@/lib/use-market-tab-preference";
 import { useClientCheckout } from "./client-checkout";
 import { clientMarketWorkspaceFromQuery, type ClientMarketWorkspace } from "./host-utils";
-import { ClientRentalAuditPanel } from "./rental-audit-panel";
+import type { ClientRentalAuditPanel as ClientRentalAuditPanelComponent } from "./rental-audit-panel";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
-import { SellerWorkspace } from "./seller-workspace";
+import type { SellerWorkspace as SellerWorkspaceComponent } from "./seller-workspace";
 import { ShopCatalog } from "./shop-catalog";
+
+type TerminationProps = React.ComponentProps<typeof ClientTerminationDialogComponent>;
+type AuditProps = React.ComponentProps<typeof ClientRentalAuditPanelComponent>;
+type SellerProps = React.ComponentProps<typeof SellerWorkspaceComponent>;
+const [LazyTerminationDialog] = lazyModule<TerminationProps>(async () => (await import("@/components/market/client-termination-dialog")).ClientTerminationDialog);
+const [LazyRentalAuditPanel] = lazyModule<AuditProps>(async () => (await import("./rental-audit-panel")).ClientRentalAuditPanel);
+const [LazySellerWorkspace] = lazyModule<SellerProps>(async () => (await import("./seller-workspace")).SellerWorkspace, { regions: ["clients"] });
 
 const noClients = new Map<string, DashboardClient>();
 const LISTING_POLL_MS = 15_000;
@@ -79,6 +87,9 @@ function OnlineMarketView({
   rememberWorkspace: (next: ClientMarketWorkspace) => void;
 }) {
   const { locale, t } = useLocaleText();
+  // Text can arrive after the page opened; that must not load the listings again.
+  const text = React.useRef(t);
+  text.current = t;
   const clientAlertNames = React.useMemo(() => {
     const regions = new Intl.DisplayNames([locale], { type: "region" });
     return { countryName: (code: string) => (/^[A-Z]{2}$/.test(code) ? regions.of(code) || code : code) };
@@ -163,7 +174,7 @@ function OnlineMarketView({
           if (view === "selling") setInventory(null);
           else setCatalog(null);
         }
-        setLoadError({ view, message: onlineMarketError(cause, t) });
+        setLoadError({ view, message: onlineMarketError(cause, text.current) });
       } finally {
         busy = false;
         if (!controller.signal.aborted) {
@@ -180,7 +191,7 @@ function OnlineMarketView({
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [reloadVersion, t, view, showInventory]);
+  }, [reloadVersion, view, showInventory]);
 
   const terminationWork = useClientTerminationWorkspace(view === "audit" ? undefined : actor);
   const terminations = React.useMemo(
@@ -286,12 +297,12 @@ function OnlineMarketView({
         </div>
       ) : null}
       {view === "audit" ? (
-        <ClientRentalAuditPanel onTerminationOpen={openTermination} revision={auditRevision} />
+        <LazyRentalAuditPanel onTerminationOpen={openTermination} revision={auditRevision} />
       ) : view === "selling" ? (
         <div className="grid min-w-0 gap-4">
           {!showInventory && guide}
           <BuyersWaiting market="client" version={reloadVersion} names={clientAlertNames} />
-          {showInventory && (inventory || !viewError) && <SellerWorkspace
+          {showInventory && (inventory || !viewError) && <LazySellerWorkspace
             listings={inventory?.listings ?? []}
             items={inventory?.items ?? []}
             loaded={inventory !== null}
@@ -348,11 +359,11 @@ function OnlineMarketView({
           <Button size="sm" variant="ghost" className="h-9" onPress={() => void terminationWork.refresh(true)}>{t("common.retry")}</Button>
         </div>
       ) : null}
-      <ClientTerminationDialog terminationId={terminationId} onClose={closeTermination} onChanged={() => {
+      {terminationId ? <LazyTerminationDialog terminationId={terminationId} onClose={closeTermination} onChanged={() => {
         reload();
         setAuditRevision((version) => version + 1);
         if (view !== "audit") void terminationWork.refresh(true);
-      }} />
+      }} /> : null}
       {checkout.dialog}
     </section>
   );

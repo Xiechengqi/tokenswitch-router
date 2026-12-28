@@ -211,18 +211,15 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
-  --font-sans: var(--font-inter), var(--font-noto-sans-sc), "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", system-ui, sans-serif;
+  --font-sans: var(--font-inter), var(--font-noto-sans-sc), system-ui, sans-serif;
   --font-mono: var(--font-jetbrains), "JetBrains Mono", monospace;
-  --font-display: var(--font-inter), var(--font-noto-sans-sc), "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", system-ui, sans-serif;
+  --font-display: var(--font-inter), var(--font-noto-sans-sc), system-ui, sans-serif;
 }
 
 :root {
   --font-inter: "Segoe UI", "Helvetica Neue", Arial;
-  /* System CJK fallbacks by default. next/font injects the real Noto Sans SC
-     face as --font-noto-sans-sc-face on <html>; Chinese locale activates it. */
-  --font-noto-sans-sc: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei";
+  /* System CJK fonts first; a webfont is only a rare missing-system-font fallback. */
+  --font-noto-sans-sc: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC";
   --font-jetbrains: "SFMono-Regular", Menlo, Monaco, Consolas;
   --font-source-code-pro: "SFMono-Regular", Menlo, Monaco, Consolas;
   --router-background: 250 250 250;
@@ -301,6 +298,13 @@
  * classes still win.
  */
 @layer components {
+  /* Notice of lib/chunk-recovery.ts. It covers the lazy loading status. */
+  .chunk-recovery {
+    @apply fixed bottom-4 right-4 z-[110] flex max-w-[calc(100vw-2rem)] items-center gap-3 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 shadow-lg;
+  }
+  .chunk-recovery button {
+    @apply min-h-11 shrink-0 rounded-lg border border-slate-300 bg-white px-3 font-medium text-slate-900 shadow-sm transition-colors hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring active:bg-slate-100;
+  }
   /* Dialog close: HeroUI draws a 24px pale-gray circle that reads as disabled.
      Make it the white bordered button every other dialog action uses. */
   :is(.modal__close-trigger, .drawer__close-trigger, .alert-dialog__close-trigger) {
@@ -367,11 +371,15 @@
 /* Chinese locale: put the loaded Noto Sans SC face first. English keeps the
    Latin stack; mixed CJK still falls through to system fonts. Mono is unchanged. */
 html[lang="zh-CN"] {
-  --font-noto-sans-sc: var(--font-noto-sans-sc-face), "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei";
   --font-sans: var(--font-noto-sans-sc), var(--font-inter), system-ui, sans-serif;
   --font-display: var(--font-noto-sans-sc), var(--font-inter), system-ui, sans-serif;
 }
+html.needs-cjk-webfont[lang="zh-CN"] {
+  --font-noto-sans-sc: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC";
+}
+
+html[lang="zh-CN"] .i18n-en { display: none !important; }
+html:not([lang="zh-CN"]) .i18n-zh { display: none !important; }
 
 /* Only the default. Outside a layer this rule beat every `border-*` color
    utility and HeroUI's own borders, so all of them rendered as slate-200. */

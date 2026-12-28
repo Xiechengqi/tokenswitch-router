@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildShareLocalTestUrl, openShareLocalTest, SHARE_LOCAL_TEST_ORIGIN, shareLocalTestUnavailable, type ShareLocalTestInput } from "./share-local-test";
-import { messages } from "./i18n";
+import { messages } from "./i18n-all";
 
 const input: ShareLocalTestInput = {
   app: "codex", operation: "text", baseUrl: "https://share.router.example:8443/",

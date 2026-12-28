@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { messages, type AppLocale, type MessageKey } from "@/lib/i18n";
+import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
 import { protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
 import type { UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";

@@ -19,7 +19,7 @@ test("every recognised Agent has a catalog image or currentColor logo with its d
         continue;
       }
       assert.ok(key === "codebuddy" || key === "workbuddy");
-      assert.match(logo.image, /^data:image\/svg\+xml;base64,/);
+      assert.equal(logo.image, `/provider-marks/${key}.svg`);
       continue;
     }
     assert.match(logo.svg, /^<svg[\s>]/);

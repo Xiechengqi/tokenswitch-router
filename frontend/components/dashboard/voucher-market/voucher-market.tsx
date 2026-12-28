@@ -23,7 +23,7 @@ import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/ho
 import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { VoucherOperations } from "@/components/settings/voucher-finance";
+import type { VoucherOperations as VoucherOperationsComponent } from "@/components/settings/voucher-finance";
 import { voucherMarketView, type VoucherMarketView } from "@/lib/dashboard-nav";
 import {
   voucherRead,
@@ -34,6 +34,7 @@ import {
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { useMarketTabPreference } from "@/lib/use-market-tab-preference";
 import { usePersistentState } from "@/lib/use-persistent-state";
+import { lazyModule } from "@/components/common/lazy-module";
 import { cn } from "@/lib/utils";
 import {
   Feedback,
@@ -45,14 +46,20 @@ import {
   useVoucherPulse,
   type Actions,
 } from "./voucher-controls";
-import { VoucherInventory } from "./voucher-inventory";
-import { VoucherMine } from "./voucher-mine";
-import {
-  VoucherOrders,
-  voucherWaiting,
-  type VoucherWaiting,
-} from "./voucher-orders";
+import type { VoucherInventory as VoucherInventoryComponent } from "./voucher-inventory";
+import type { VoucherMine as VoucherMineComponent } from "./voucher-mine";
+import type { VoucherOrders as VoucherOrdersComponent } from "./voucher-orders";
+import { voucherWaiting, type VoucherWaiting } from "./voucher-orders";
 import { VoucherShop } from "./voucher-shop";
+
+type OperationsProps = React.ComponentProps<typeof VoucherOperationsComponent>;
+type InventoryProps = React.ComponentProps<typeof VoucherInventoryComponent>;
+type MineProps = React.ComponentProps<typeof VoucherMineComponent>;
+type OrdersProps = React.ComponentProps<typeof VoucherOrdersComponent>;
+const [LazyVoucherOperations] = lazyModule<OperationsProps>(async () => (await import("@/components/settings/voucher-finance")).VoucherOperations, { regions: ["settings"] });
+const [LazyVoucherInventory] = lazyModule<InventoryProps>(async () => (await import("./voucher-inventory")).VoucherInventory);
+const [LazyVoucherMine] = lazyModule<MineProps>(async () => (await import("./voucher-mine")).VoucherMine);
+const [LazyVoucherOrders] = lazyModule<OrdersProps>(async () => (await import("./voucher-orders")).VoucherOrders);
 
 type Linked = { view: VoucherMarketView; order: string; cardOrder: string };
 type Choose = (
@@ -74,7 +81,7 @@ function linkedFrom(
 
 export function VoucherMarketPage() {
   const t = useVText();
-  const { session, loading: authLoading } = useAuth();
+  const { session } = useAuth();
   const searchParams = useSearchParams();
   const query = searchParams.toString();
   const { remembered, remember, hydrated: tabHydrated } =
@@ -133,7 +140,7 @@ export function VoucherMarketPage() {
   return (
     <main className="mx-auto grid w-full max-w-7xl gap-5 px-1 pb-10">
       <PublicIntro path="/vouchers/" />
-      {authLoading || (actor && !hydrated) ? (
+      {(actor && !hydrated) ? (
         <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-slate-500">
           <Loader2
             className="size-4 animate-spin motion-reduce:animate-none"
@@ -457,7 +464,7 @@ function SignedInMarket({
             count: waiting.buying,
             onChange: chooseShopMine,
             view: (
-              <VoucherMine
+              <LazyVoucherMine
                 work={mineWork}
                 order={view === "mine" ? linked.order : ""}
                 cardOrder={view === "mine" ? linked.cardOrder : ""}
@@ -478,7 +485,7 @@ function SignedInMarket({
       {visitedSelling ? (
         <div hidden={view !== "selling"} className="grid min-w-0 gap-5">
           <BuyersWaiting market="voucher" version={work.revision} />
-          <VoucherOrders
+          <LazyVoucherOrders
             work={sellingWork}
             role="seller"
             hideEmpty
@@ -492,7 +499,7 @@ function SignedInMarket({
             onWaiting={view === "selling" ? waiting.reportSeller : undefined}
           >
             {(hasOrders) => access ? (
-              <VoucherInventory
+              <LazyVoucherInventory
                 access={access}
                 hasOrders={hasOrders}
                 work={sellingWork}
@@ -511,11 +518,11 @@ function SignedInMarket({
                 {t("Loading…", "加载中…")}
               </p>
             )}
-          </VoucherOrders>
+          </LazyVoucherOrders>
         </div>
       ) : null}
       {view === "audit" && canAudit ? (
-        <VoucherOperations
+        <LazyVoucherOperations
           actor={actor}
           owner={canManageFinance}
           initialId={linked.order}

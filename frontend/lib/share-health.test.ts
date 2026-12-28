@@ -10,7 +10,7 @@ import {
   shareOperationalSummary,
   shareServiceReadiness,
 } from "@/components/dashboard/operational-status";
-import { messages, type MessageKey } from "./i18n";
+import { messages, type MessageKey } from "./i18n-all";
 import { modelHealthPresentation } from "./share-health";
 import { modelHealthTone, modelHealthTitle } from "@/components/dashboard/share-dashboard-utils";
 import { marketProviderStatusView } from "@/components/dashboard/share-market/market-utils";

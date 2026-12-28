@@ -4,7 +4,7 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { blockedAiServices, hasAiReach, matchesAiReach, type ClientAiReach } from "@/lib/client-ai-reach";
-import { interpolate, messages } from "@/lib/i18n";
+import { interpolate, messages } from "@/lib/i18n-all";
 import { ClientAiReachStatus } from "./client-ai-reach";
 
 const ok = { state: "ok", checkedAt: 1_790_000_000 } as const;

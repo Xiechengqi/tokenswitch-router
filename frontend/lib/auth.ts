@@ -421,7 +421,35 @@ export function syncLoginRequests(state: AuthState) {
   previous?.controller.abort();
 }
 
+
+type CatalogPreload = Promise<{ status: number; headers: Headers; body: ArrayBuffer } | void>;
+declare global {
+  interface Window { __routerCatalogPreload?: Record<string, CatalogPreload>; __routerCatalogPreloadAuth?: Record<string, string> }
+}
+
+function consumeCatalogPreload(input: RequestInfo | URL, init: RequestInit): Promise<Response> | null {
+  if (typeof window === "undefined" || (init.method && init.method.toUpperCase() !== "GET")) return null;
+  const url = typeof input === "string" ? input : input instanceof URL ? input.pathname + input.search : input.url;
+  if (!url.startsWith("/v1/")) return null;
+  const pending = window.__routerCatalogPreload?.[url];
+  if (!pending) return null;
+  const preloadedToken = window.__routerCatalogPreloadAuth?.[url] || "";
+  delete window.__routerCatalogPreload![url];
+  if (window.__routerCatalogPreloadAuth) delete window.__routerCatalogPreloadAuth[url];
+  if (preloadedToken !== (readAuthState().accessToken || "")) return null;
+  return pending.then((snapshot) => {
+    if (!snapshot) throw new Error("catalog preload failed");
+    const headers = new Headers();
+    snapshot.headers.forEach((value, key) => {
+      if (!["content-encoding", "content-length", "transfer-encoding"].includes(key.toLowerCase())) headers.set(key, value);
+    });
+    return new Response(snapshot.body, { status: snapshot.status, headers });
+  });
+}
+
 export function authFetch(input: RequestInfo | URL, init: RequestInit = {}, expectedContext?: AuthState) {
+  const preloaded = consumeCatalogPreload(input, init);
+  if (preloaded) return preloaded.catch(() => fetchForLogin(input, init, expectedContext, refreshAccessToken));
   return fetchForLogin(input, init, expectedContext, refreshAccessToken);
 }
 

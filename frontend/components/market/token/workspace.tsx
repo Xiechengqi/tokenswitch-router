@@ -12,11 +12,25 @@ import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
 import { FirstCallGuide, useFirstCall } from "./first-call-guide";
 import { spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
-import { KeyDialog, Keys, ModelConnection, type KeyAccess } from "./keys";
-import { Manage } from "./manage";
-import { Orders } from "./orders";
-import { Selling } from "./selling";
+import type { KeyAccess, KeyDialog as KeyDialogComponent, Keys as KeysComponent, ModelConnection as ModelConnectionComponent } from "./keys";
+import type { Manage as ManageComponent } from "./manage";
+import type { Orders as OrdersComponent } from "./orders";
+import type { Selling as SellingComponent } from "./selling";
 import type { SettingsDraft } from "./settings";
+import { lazyModule } from "@/components/common/lazy-module";
+
+type KeysProps = React.ComponentProps<typeof KeysComponent>;
+type OrdersProps = React.ComponentProps<typeof OrdersComponent>;
+type SellingProps = React.ComponentProps<typeof SellingComponent>;
+type ManageProps = React.ComponentProps<typeof ManageComponent>;
+type ConnectionProps = React.ComponentProps<typeof ModelConnectionComponent>;
+type KeyDialogProps = React.ComponentProps<typeof KeyDialogComponent>;
+const [LazyKeys] = lazyModule<KeysProps>(async () => (await import("./keys")).Keys);
+const [LazyOrders] = lazyModule<OrdersProps>(async () => (await import("./orders")).Orders);
+const [LazySelling] = lazyModule<SellingProps>(async () => (await import("./selling")).Selling);
+const [LazyManage] = lazyModule<ManageProps>(async () => (await import("./manage")).Manage);
+const [LazyModelConnection] = lazyModule<ConnectionProps>(async () => (await import("./keys")).ModelConnection);
+const [LazyKeyDialog] = lazyModule<KeyDialogProps>(async () => (await import("./keys")).KeyDialog);
 
 type View = "catalog" | "keys" | "usage" | "selling" | "manage";
 type Usage = { mode: "usage"; receipt?: string; keyId?: string } | { mode: "earnings" };
@@ -212,7 +226,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           openKeys={connect}
         />
       ) : view === "keys" && data ? (
-        <Keys
+        <LazyKeys
           catalog={data}
           warn={warn}
           spend={spend}
@@ -221,7 +235,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           openUsage={(keyId) => changeView("usage", { mode: "usage", keyId })}
         />
       ) : view === "selling" && authed && usage.mode === "earnings" ? (
-        <Orders
+        <LazyOrders
           mode="earnings"
           back={() => changeView("selling")}
           keyId=""
@@ -231,7 +245,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           refresh={bump}
         />
       ) : view === "selling" && data ? (
-        <Selling
+        <LazySelling
           authed={authed}
           catalog={data}
           version={version}
@@ -239,9 +253,9 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           openEarnings={() => changeView("selling", { mode: "earnings" })}
         />
       ) : view === "manage" ? (
-        <Manage draft={draft} setDraft={setDraft} version={version} refresh={bump} />
+        <LazyManage draft={draft} setDraft={setDraft} version={version} refresh={bump} />
       ) : view === "usage" ? (
-        <Orders
+        <LazyOrders
           mode="usage"
           key={usageKey}
           keyId={usageKey}
@@ -253,7 +267,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         />
       ) : null}
       {connection && data ? (
-        <ModelConnection
+        <LazyModelConnection
           offer={connection}
           catalog={data}
           close={() => {
@@ -265,7 +279,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         />
       ) : null}
       {access && data ? (
-        <KeyDialog
+        <LazyKeyDialog
           access={access}
           catalog={data}
           close={() => showAccess(undefined)}

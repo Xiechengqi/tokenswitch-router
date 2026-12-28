@@ -22,7 +22,13 @@ export function parseUiContext(value: unknown): UiContext {
   throw new Error("Invalid UI context");
 }
 
+declare global {
+  interface Window { __routerUiContext?: unknown }
+}
+
 export async function getUiContext(signal?: AbortSignal): Promise<UiContext> {
+  // The Router writes its own host's answer into the document.
+  if (typeof window !== "undefined" && window.__routerUiContext) return parseUiContext(window.__routerUiContext);
   const timeout = AbortSignal.timeout(10_000);
   const response = await fetch("/v1/ui/context", { cache: "no-store", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (!response.ok) throw new Error("UI context unavailable");

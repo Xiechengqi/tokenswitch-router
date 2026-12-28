@@ -215,7 +215,7 @@ function main() {
     ["Settings", settings, /TOKENSWITCH_ROUTER_BINANCE|Binance settlement/],
     ["frontend API", api, /\/v1\/(?:admin\/)?market-billing|\/v1\/account\/(?:payment-profile|payment-assets|binance-auto-settlement)|credit-lines|price-changes|termination-quotes/],
     ["frontend DTO", types, /\b(?:MarketFundingSummary|MarketRecurringContract|MarketCreditLine|BinanceFundingIntent|ClientMarketPaymentMethod)\b/],
-    ["frontend messages", read("frontend/lib/i18n.ts"), /"(?:account\.binanceAuto\.|marketReadiness\.|marketFunding\.|marketRecurring\.|createClient\.quoteTerms\.postpaid|clientMarket\.offerRequires(?:Payment|Settlement)|shareMarket\.(?:catalog\.postpaidHint|subscription\.activePostpaid))/],
+    ["frontend messages", read("frontend/lib/i18n-catalogs/keys.ts"), /"(?:account\.binanceAuto\.|marketReadiness\.|marketFunding\.|marketRecurring\.|createClient\.quoteTerms\.postpaid|clientMarket\.offerRequires(?:Payment|Settlement)|shareMarket\.(?:catalog\.postpaidHint|subscription\.activePostpaid))/],
     ["Host offer prerequisites", read("frontend/components/dashboard/client-market/host-utils.ts"), /MARKET_(?:PAYMENT|SUPPLIER_SETTLEMENT)_PROFILE_REQUIRED|isPaymentProfileRequiredError|hostPaidOfferPrerequisiteError/],
     ["contact runtime", trade.split("#[cfg(test)]")[0], /account_payment_profiles|market_payment_assets/],
     ["access runtime", access.split("#[cfg(test)]")[0], /market_credit_accounts|market_credit_grants|market_prepaid_accounts/],

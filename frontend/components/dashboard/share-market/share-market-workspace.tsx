@@ -63,6 +63,9 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
   remember: (workspace: Workspace) => void;
 }) {
   const { t } = useLocaleText();
+  // Text can arrive after the page opened; that must not load the market again.
+  const text = React.useRef(t);
+  text.current = t;
   const router = useRouter();
   const search = useSearchParams();
   const query = search.toString();
@@ -114,11 +117,11 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
     }).catch((reason) => {
       if (!controller.signal.aborted) {
         if (reason instanceof ApiError && reason.status === 404) router.replace(shareMarketTenantHref());
-        else setLegacyError(shareMarketMutationError(reason, t));
+        else setLegacyError(shareMarketMutationError(reason, text.current));
       }
     });
     return () => controller.abort();
-  }, [authed, focus, legacyRentals, legacyRetry, router, t]);
+  }, [authed, focus, legacyRentals, legacyRetry, router]);
 
   const needsSummary = authed && workspace !== "audit" && !legacyRentals;
   React.useEffect(() => {
@@ -156,14 +159,14 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
       }
       setError("");
     } catch (reason) {
-      if (!controller.signal.aborted && !background) setError(shareMarketMutationError(reason, t));
+      if (!controller.signal.aborted && !background) setError(shareMarketMutationError(reason, text.current));
     } finally {
       if (request.current === controller) {
         request.current = null;
         setBusy(false);
       }
     }
-  }, [catalogKey, directory, legacyRentals, sellingKey, t, workspace]);
+  }, [catalogKey, directory, legacyRentals, sellingKey, workspace]);
 
   React.useEffect(() => {
     void load();

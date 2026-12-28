@@ -53,14 +53,23 @@ export function ShareProviderLogo({
       </span>
     );
   }
-  if (logo.mode === "inline") {
+  if (logo.mode === "mask") {
     return (
       <span
-        className="inline-flex shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full"
-        style={{ ...style, color: logo.color }}
+        className="inline-block shrink-0"
+        style={{
+          ...style,
+          backgroundColor: logo.color ?? "currentColor",
+          WebkitMaskImage: `url("${logo.content}")`,
+          maskImage: `url("${logo.content}")`,
+          WebkitMaskRepeat: "no-repeat",
+          maskRepeat: "no-repeat",
+          WebkitMaskPosition: "center",
+          maskPosition: "center",
+          WebkitMaskSize: "contain",
+          maskSize: "contain",
+        }}
         title={label} aria-label={label} role="img"
-        // Only frozen, audited local catalog assets, never Server-provided markup/URLs.
-        dangerouslySetInnerHTML={{ __html: logo.content }}
       />
     );
   }

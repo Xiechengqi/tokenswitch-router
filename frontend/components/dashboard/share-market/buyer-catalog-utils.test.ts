@@ -1,3 +1,4 @@
+import "@/lib/i18n-all";
 import { shareAccountPresentation } from "../share-account-presentation";
 import assert from "node:assert/strict";
 import test from "node:test";

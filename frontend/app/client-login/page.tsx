@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { Button, Input } from "@heroui/react";
 import { Loader2, ShieldCheck } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { AccountRow, useBrowserAccounts } from "@/components/auth/browser-accounts";
+import { AccountRow } from "@/components/auth/browser-accounts";
+import { useBrowserAccounts } from "@/components/auth/use-browser-accounts";
 import { PasswordField } from "@/components/auth/password-field";
 import {
   AuthError,

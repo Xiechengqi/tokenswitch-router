@@ -112,6 +112,9 @@ jobs:
       - name: Check exported CSS matches the source
         run: node scripts/audit/audit-export-css.mjs
 
+      - name: Audit first-page asset weight
+        run: node scripts/audit/audit-page-weight.mjs
+
       - name: Upload frontend export for the same commit
         uses: actions/upload-artifact@v6
         with:

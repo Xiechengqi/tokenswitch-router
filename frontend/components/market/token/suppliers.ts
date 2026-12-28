@@ -1,5 +1,5 @@
 import catalog from "@/lib/generated/token-market-suppliers.json";
-import presentation from "@/lib/generated/provider-presentation.json";
+import presentation from "@/lib/generated/provider-marks.json";
 import { apiIds, apiNames } from "./endpoints";
 import type { Words } from "./common";
 import type { Config } from "./settings-draft";

@@ -1,7 +1,8 @@
 "use client";
 
 import { ClientChatProvider } from "@/components/chat/client-chat";
-import { ClientConsoleDock, ClientConsoleManagerProvider, ClientConsoleWindowLayer } from "@/components/dashboard/client-console";
+import { ClientConsoleManagerProvider } from "@/components/dashboard/client-console";
+import { ClientConsoleSurfaces } from "@/components/dashboard/client-console/client-console-surfaces";
 import { DashboardFocusProvider } from "@/components/dashboard/dashboard-focus";
 import { OperationVerificationProvider } from "@/components/dashboard/operation-verification";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
@@ -28,8 +29,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
                 </div>
                 <div className="flex-1">{children}</div>
               </div>
-              <ClientConsoleWindowLayer />
-              <ClientConsoleDock />
+              <ClientConsoleSurfaces />
             </ClientChatProvider>
           </ClientConsoleManagerProvider>
         </OperationVerificationProvider>

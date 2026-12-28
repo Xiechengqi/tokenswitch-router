@@ -1,3 +1,4 @@
+import "@/lib/i18n-all";
 import { buddyQuotaPresentation } from "@/lib/buddy-quota-summary";
 import assert from "node:assert/strict";
 import test from "node:test";

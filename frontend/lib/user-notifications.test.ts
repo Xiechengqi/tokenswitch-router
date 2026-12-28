@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { messages } from "./i18n";
+import { messages } from "./i18n-all";
 import { localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import sellerNotices from "./seller-notices.test.json";
 

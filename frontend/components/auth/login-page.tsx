@@ -6,11 +6,13 @@ import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { Button } from "@heroui/react";
 import { ArrowLeftRight } from "lucide-react";
+import { LoadingText } from "@/components/common/loading-text";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { LanguageToggle } from "@/components/layout/preference-controls";
 import { markets, publicPages } from "@/lib/public-pages";
 import { useAuth } from "./auth-provider";
-import { AccountsDialog, useBrowserAccounts } from "./browser-accounts";
+import { AccountsDialog } from "./browser-accounts";
+import { useBrowserAccounts } from "./use-browser-accounts";
 import { LoginForm } from "./login-dialog";
 
 export function LoginPage() {
@@ -45,7 +47,7 @@ export function LoginPage() {
         </div>
         {loading || session?.authenticated ? (
           <>
-            <p role="status" className="text-sm text-slate-600 [@media(scripting:none)]:hidden">{t("common.loading")}</p>
+            <p role="status" className="text-sm text-slate-600 [@media(scripting:none)]:hidden"><LoadingText /></p>
             <noscript>Enable JavaScript to sign in to TokenSwitch.</noscript>
           </>
         ) : (

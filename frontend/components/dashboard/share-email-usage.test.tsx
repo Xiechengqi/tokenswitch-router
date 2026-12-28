@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { ShareUsageEquivalent, ShareUsageTable, usageRowHitRate, visibleShareEmailUsage } from "./share-email-usage-table";
 import { buildClientInstallCommand } from "@/lib/client-install";
-import { interpolate, messages } from "@/lib/i18n";
+import { interpolate, messages } from "@/lib/i18n-all";
 import type { ShareUsageByEmailResponse } from "@/lib/types";
 
 const t = (key: keyof typeof messages.en, values?: Record<string, string | number>) =>

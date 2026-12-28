@@ -10,8 +10,9 @@ import {
 } from "@/lib/auth";
 import type { AuthResult, SessionStatus } from "@/lib/types";
 import { loginContextKey, shouldPromptForPassword } from "@/lib/password-auth";
-import { PasswordDialog } from "./password-dialog";
-import { FinancialConfirmDialog } from "./financial-confirm-dialog";
+import type { PasswordDialog as PasswordDialogComponent } from "./password-dialog";
+import type { FinancialConfirmDialog as FinancialConfirmDialogComponent } from "./financial-confirm-dialog";
+import { lazyModule } from "@/components/common/lazy-module";
 
 type AuthContextValue = {
   session: SessionStatus | null;
@@ -23,6 +24,11 @@ type AuthContextValue = {
   passwordSettingsOpen: boolean;
 };
 
+type PasswordDialogProps = React.ComponentProps<typeof PasswordDialogComponent>;
+type FinancialConfirmProps = React.ComponentProps<typeof FinancialConfirmDialogComponent>;
+const [LazyPasswordDialog] = lazyModule<PasswordDialogProps>(async () => (await import("./password-dialog")).PasswordDialog);
+const [LazyFinancialConfirmDialog] = lazyModule<FinancialConfirmProps>(async () => (await import("./financial-confirm-dialog")).FinancialConfirmDialog, { quiet: true, regions: ["settings"] });
+
 const AuthContext = React.createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -32,6 +38,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [passwordTarget, setPasswordTarget] = React.useState<string | null>(
     null,
   );
+  const [passwordMounted, setPasswordMounted] = React.useState(false);
   const promptedLogin = React.useRef<string | null>(null);
   const refreshGeneration = React.useRef(0);
 
@@ -52,6 +59,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (generation === refreshGeneration.current) setLoading(false);
     }
   }, []);
+
+  React.useEffect(() => {
+    if (passwordTarget) setPasswordMounted(true);
+  }, [passwordTarget]);
 
   React.useEffect(() => {
     void refresh().catch(() => undefined);
@@ -121,13 +132,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
-      <FinancialConfirmDialog key={session?.user?.id} onPasswordRequired={openPasswordSettings} />
-      <PasswordDialog
+      <LazyFinancialConfirmDialog key={session?.user?.id} onPasswordRequired={openPasswordSettings} />
+      {passwordMounted ? <LazyPasswordDialog
         open={passwordSettingsOpen}
         onOpenChange={(open) => {
           if (!open) setPasswordTarget(null);
         }}
-      />
+      /> : null}
     </AuthContext.Provider>
   );
 }
