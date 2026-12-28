@@ -5,6 +5,7 @@ import { Alert, Button } from "@heroui/react";
 import { ArrowUpRight, ChevronDown, Download, KeyRound, Monitor, ReceiptText, Share2 } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
+import { modelName } from "@/components/market/token/model-groups";
 import type { MessageKey } from "@/lib/i18n";
 import {
   downloadWalletStatement, getWalletStatement, type MarketWalletStatement, type StatementItem,
@@ -99,7 +100,7 @@ function StatementRow({ item, total }: { item: StatementItem; total: bigint }) {
           className="ml-6 space-y-1 rounded-lg bg-slate-50 p-3 text-xs leading-5 text-slate-700 sm:ml-7">
           {item.models.map(({ model, netUnits }) => (
             <li key={model ?? ""} className="flex justify-between gap-3">
-              <span className="min-w-0 break-all">{model ?? t("walletPage.statement.otherModels")}</span>
+              <span className="min-w-0 break-all">{model ? modelName(model) : t("walletPage.statement.otherModels")}</span>
               <Amount units={netUnits} />
             </li>
           ))}
@@ -145,8 +146,8 @@ function Summary({ data, current }: { data: MarketWalletStatement; current: bool
       </h3>
       <strong className="text-3xl font-semibold tracking-tight text-slate-900"><Amount units={spend.netUnits} /></strong>
       <div className="flex flex-wrap gap-x-1.5 text-sm tabular-nums text-slate-600">
-        <span>{t("walletPage.statement.paid", { paid: money(spend.grossUnits), refund: money(spend.refundUnits) })}</span>
-        {delta !== null && <span>· {current ? t("walletPage.statement.previous", { amount: money(previousNetUnits!) }) : delta === 0n ? t("walletPage.statement.same") :
+        {spend.count > 0 && <span>{t("walletPage.statement.paid", { paid: money(spend.grossUnits), refund: money(spend.refundUnits) })}</span>}
+        {delta !== null && <span>{spend.count > 0 && "· "}{current ? t("walletPage.statement.previous", { amount: money(previousNetUnits!) }) : delta === 0n ? t("walletPage.statement.same") :
           t(delta > 0n ? "walletPage.statement.moreSpent" : "walletPage.statement.less", {
             amount: money((delta < 0n ? -delta : delta).toString()),
           })}</span>}
