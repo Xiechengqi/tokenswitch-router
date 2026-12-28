@@ -339,7 +339,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             if let Some(id) = field(&item.payload, "subscriptionId") {
                 url.query_pairs_mut().append_pair("daily", id);
             }
-            if matches!(
+            if item.event_kind == "share_daily_down" && item.payload["overflowLimitUsd"].is_number()
+            {
+                url.query_pairs_mut().append_pair("adjust", "overflow");
+            } else if matches!(
                 item.event_kind.as_str(),
                 "share_daily_quota_low" | "share_daily_quota_used"
             ) && !item.payload["overflowLimitUsd"]

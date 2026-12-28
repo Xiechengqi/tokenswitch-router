@@ -7,6 +7,18 @@ use serde::Deserialize;
 
 const DAY_WINDOW: &str = "Day:";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reason {
+    Quota,
+    Outage,
+}
+
+#[derive(Default)]
+pub(crate) struct Continuation {
+    pub subscribed: bool,
+    pub grant: Option<Overflow>,
+}
+
 /// Authenticated Share access can only authorize this Key, on this UTC day
 /// and at this quota. A Client refusal can precede the next snapshot.
 #[derive(Clone)]
@@ -14,6 +26,7 @@ pub(crate) struct Overflow {
     pub buyer: String,
     pub email: String,
     pub key: String,
+    pub reason: Reason,
     pub exhausted: bool,
     pub reset_ms: i64,
     sub: String,
@@ -28,7 +41,11 @@ impl Overflow {
             || ts >= self.reset_ms
             || !s.can_continue(ts)
             || s.share != self.share
-            || s.current != self.quota
+            || match self.reason {
+                // A signed Client refusal may precede the usage snapshot.
+                Reason::Quota => s.current != self.quota,
+                Reason::Outage => !s.overflow_outage,
+            }
             || s.buyer != self.buyer
             || s.email != self.email
             || s.overflow_key.as_ref() != Some(&self.key)
@@ -51,34 +68,41 @@ pub(crate) fn overflow_tx(
     share: &str,
     buyer: &str,
     email: &str,
+    reason: Reason,
     ts: i64,
-) -> Result<Option<Overflow>> {
+) -> Result<Continuation> {
     let Some(s) = c
         .query_row(
             &format!(
                 "SELECT {SUB} FROM share_daily_subscriptions
         WHERE buyer_user_id=?1 AND share_id=?2 AND kind='paid' AND status='active'
-        AND overflow_key_id IS NOT NULL AND buyer_email=?3"
+        AND buyer_email=?3 AND (?4 OR overflow_key_id IS NOT NULL)"
             ),
-            params![buyer, share, email],
+            params![buyer, share, email, reason == Reason::Outage],
             sub_row,
         )
         .optional()?
     else {
-        return Ok(None);
+        return Ok(Continuation::default());
     };
-    if !s.can_continue(ts) {
-        return Ok(None);
+    let mut result = Continuation {
+        subscribed: s.in_period(ts),
+        grant: None,
+    };
+    if !s.can_continue(ts) || (reason == Reason::Outage && !s.overflow_outage) {
+        return Ok(result);
     }
     let Some(key) = s.overflow_key else {
-        return Ok(None);
+        return Ok(result);
     };
     if !crate::token_market::overflow::live(c, buyer, &s.id, &key, email)? {
-        return Ok(None);
+        return Ok(result);
     }
     let day = day_of(ts);
-    Ok(Some(Overflow {
-        exhausted: on(c, &s.id, day)?.is_some_and(|(used, _)| used >= quota_picos(s.current)),
+    result.grant = Some(Overflow {
+        reason,
+        exhausted: reason == Reason::Quota
+            && on(c, &s.id, day)?.is_some_and(|(used, _)| used >= quota_picos(s.current)),
         reset_ms: (day + 1) * DAY_MS,
         buyer: s.buyer,
         email: s.email,
@@ -86,7 +110,8 @@ pub(crate) fn overflow_tx(
         sub: s.id,
         share: s.share,
         quota: s.current,
-    }))
+    });
+    Ok(result)
 }
 
 /// The figure for one day, and whether it is final.
@@ -228,12 +253,9 @@ fn quota_notice_tx(
         "usedPicos": used.to_string(),
         "resetsAtMs": (day + 1) * DAY_MS,
     });
-    if s.can_continue(ts) {
-        let overflow =
-            crate::token_market::overflow::view(c, &s.buyer, &s.id, s.overflow_key.as_deref(), ts)?;
-        if !overflow.is_null() {
-            detail["overflowLimitUsd"] = json!(overflow["limitUsd"].as_i64().unwrap_or(0));
-        }
+    let overflow = views::overflow(c, &s, ts)?;
+    if !overflow.is_null() {
+        detail["overflowLimitUsd"] = json!(overflow["limitUsd"].as_i64().unwrap_or(0));
     }
     notify(
         c,

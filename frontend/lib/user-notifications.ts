@@ -155,6 +155,7 @@ export function notificationHref(item: UserNotification): string {
       return shareMarketHref({ workspace: "selling", shareId: item.objectId });
     }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
+    if (item.eventKind === "share_daily_down" && typeof item.payload.overflowLimitUsd === "number") return `${href}&adjust=overflow`;
     if (Number(item.payload.overflowLimitUsd) > 0) return href;
     return item.eventKind === "share_daily_quota_low" || item.eventKind === "share_daily_quota_used" ? `${href}&adjust=1` : href;
   }

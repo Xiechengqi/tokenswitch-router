@@ -149,7 +149,7 @@ fn share_mac(key: &str, installation: &str, id: &str, host: &str) -> hmac::Hmac<
     mac
 }
 
-fn share_key(key: &str, installation: &str, id: &str, host: &str) -> String {
+pub(super) fn share_key(key: &str, installation: &str, id: &str, host: &str) -> String {
     use hmac::Mac;
     let tag = share_mac(key, installation, id, host)
         .finalize()
@@ -162,16 +162,17 @@ fn share_key(key: &str, installation: &str, id: &str, host: &str) -> String {
 
 pub(super) async fn invocation_principal(
     state: &ServerState,
-    route: &RouteEntry,
+    installation: Option<&str>,
+    subdomain: &str,
     id: &str,
     encoded: &str,
 ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
     use crate::db::{OptionalExtension, params};
     use hmac::Mac;
-    let Some(installation) = route.installation_id() else {
+    let Some(installation) = installation else {
         return Ok(Err(KeyError::Invalid));
     };
-    if encoded.len() != 43 || route.share_id() != Some(id) {
+    if encoded.len() != 43 {
         return Ok(Err(KeyError::Invalid));
     }
     let Ok(tag) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
@@ -186,13 +187,13 @@ pub(super) async fn invocation_principal(
             JOIN user_api_tokens t ON t.user_id=u.id AND t.name='default' AND t.revoked_at IS NULL
             WHERE s.share_id=?1 AND s.installation_id=?2 AND s.subdomain=?3 AND s.share_status='active'
             AND i.lifecycle='active' AND i.owner_verified_at IS NOT NULL AND t.token_plaintext IS NOT NULL",
-            params![id,installation,route.subdomain], |r|r.get(0)).optional()
+            params![id,installation,subdomain], |r|r.get(0)).optional()
             .map_err(|_|AppError::Internal("Share key lookup failed".into()))?
     };
     let Some(raw) = raw else {
         return Ok(Err(KeyError::Inactive));
     };
-    if share_mac(&raw, installation, id, &route.subdomain)
+    if share_mac(&raw, installation, id, subdomain)
         .verify_slice(&tag)
         .is_err()
     {

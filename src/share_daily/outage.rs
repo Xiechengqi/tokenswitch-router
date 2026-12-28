@@ -193,7 +193,7 @@ pub(super) fn evaluated_ms(c: &Connection, share: &str) -> Result<i64> {
     .unwrap_or(0))
 }
 
-pub(super) fn open(c: &Connection, share: &str) -> Result<bool> {
+pub(crate) fn open(c: &Connection, share: &str) -> Result<bool> {
     exists(
         c,
         "SELECT EXISTS(SELECT 1 FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL)",
@@ -495,6 +495,7 @@ mod tests {
             (200, Some("upstream_error"), None, Some(false)),
             (200, Some("client_cancelled"), None, None),
             (504, Some("timeout"), None, Some(false)),
+            (503, None, Some("share_offline"), Some(false)),
             (429, None, None, Some(false)),
             (429, None, Some("value_quota_exhausted"), None),
             (429, None, Some("VALUE_QUOTA_BUSY"), None),

@@ -253,6 +253,16 @@ fn collect(
             p["downMs"] = json!(run.down);
         } else if role == "buyer" {
             p["reason"] = json!(outage::buyer_reason(&run.reason));
+            if run.reason == "share_offline" {
+                let setting = views::overflow(c, &sub(c, id)?, ts)?;
+                if !setting.is_null() {
+                    p["overflowLimitUsd"] = if setting["outage"] == true {
+                        json!(setting["limitUsd"].as_i64().unwrap_or(0))
+                    } else {
+                        json!(0)
+                    };
+                }
+            }
         } else {
             p["reason"] = json!(run.reason);
             p["affectedBuyers"] = json!(subs.len());

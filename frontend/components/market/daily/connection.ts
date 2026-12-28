@@ -17,7 +17,7 @@ export function ownTest(call: Call, tests: TestWindow[]) {
 
 // Only use upstream text to classify the failure. Never return it to the page.
 export function failureCause(status: number, reason = "") {
-  if (/offline|disconnected|not online|离线/i.test(reason) || status === 404) return "offline";
+  if (/offline|tunnel-reconnecting|share-tunnel-connection-lost|disconnected|not online|离线/i.test(reason) || status === 404) return "offline";
   if (/time[ _-]?out|timed out|超时/i.test(reason) || status === 408 || status === 504) return "timeout";
   if (/quota.busy|rate.limit|overload|concurren|busy|繁忙|限流/i.test(reason)) return "busy";
   if (/quota|tokens.exhausted|额度/i.test(reason) || status === 402) return "quota";

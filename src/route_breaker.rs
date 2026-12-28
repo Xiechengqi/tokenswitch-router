@@ -435,6 +435,21 @@ impl RouteBreakerRegistry {
             state.open_until = Some(now + cooldown(retry_after, state.open_streak));
         }
     }
+
+    /// A live tunnel ends only an offline wait. The usual half-open permit
+    /// still admits just one probe, and a real response must close the breaker.
+    pub(crate) fn tunnel_restored(&self, account: &str, target: &str) -> bool {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = inner.states.get_mut(&BreakerKey::new(account, target))
+            && state.phase == BreakerPhase::Open
+            && state.reason == "offline"
+        {
+            state.open_until = None;
+            return true;
+        }
+        false
+    }
+
     /// Acquire across the target scope, then the route scope. A target-scope
     /// rejection wins. A target-scope probe is only taken when the route scope
     /// would let the request through, so a probe never bypasses a route that is

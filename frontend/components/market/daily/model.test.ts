@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -35,6 +35,23 @@ test("prices match the ledger to the unit", () => {
 test("pay-as-you-go accepts whole dollars up to the Token key ceiling", () => {
   for (const amount of [1, 5, 10, 20, 37, 10_000_000]) assert.equal(overflowLimit(String(amount)), amount);
   for (const value of ["", "0", "-1", "5.1", "1e2", "10000001"]) assert.equal(overflowLimit(value), null);
+});
+
+test("outage consent defaults only on creation and the card reflects the one shared limit", () => {
+  const old = { revision: 1, limitUsd: 3 };
+  assert.equal(outageDefault({ revision: 0, outage: false }), true);
+  assert.equal(outageDefault(old), false);
+  const s = { kind: "paid", status: "active", outageReason: "offline", overflow: old } as Subscription;
+  assert.equal(outageContinuation(s, null), "prompt");
+  s.outage = true;
+  assert.equal(outageContinuation(s, null), "off");
+  assert.equal(outageContinuation({ ...s, overflow: { revision: 0 } }, null), "off");
+  s.overflow = { ...old, outage: true };
+  assert.equal(outageContinuation(s, null), "running");
+  for (const halt of ["balance", "limit", "unsold"] as const) assert.equal(outageContinuation(s, halt), halt);
+  assert.equal(outageContinuation({ ...s, outageReason: "account" }, null), undefined);
+  assert.equal(outageContinuation({ ...s, whole: true }, null), undefined);
+  assert.equal(outageContinuation({ ...s, kind: "trial" }, null), undefined);
 });
 
 test("the card never says it is paying when the next request would be refused", () => {

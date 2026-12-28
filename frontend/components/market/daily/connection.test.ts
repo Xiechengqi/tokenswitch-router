@@ -28,6 +28,7 @@ test("an in-flight or delayed test never turns the line green, even with second-
 
 test("failures give a next step in both languages without exposing the upstream body", () => {
   for (const [status, reason, cause] of [
+    [503, "share_offline", "offline"], [503, "share-tunnel-connection-lost", "offline"], [503, "tunnel-reconnecting", "offline"],
     [404, "share-offline", "offline"], [429, "value_quota_exhausted", "quota"],
     [403, "", "auth"], [429, "tokenswitch_rate_limited", "busy"], [429, "value_quota_busy", "busy"],
     [0, "operation timed out", "timeout"], [502, "bad gateway", "upstream"],

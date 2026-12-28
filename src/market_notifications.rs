@@ -1117,6 +1117,7 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
     let template = &COPY[match (seller, back) {
         (true, false) => "providerDown",
         (true, true) => "providerBack",
+        (false, false) if p["overflowLimitUsd"].is_number() => "buyerOffline",
         (false, false) => "buyerDown",
         (false, true) => "buyerBack",
     }];
@@ -1145,6 +1146,15 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 .as_str()
                 .unwrap_or_else(|| COPY["buyer"]["account"][lang].as_str().unwrap())
         };
+        let overflow = |item: &Value| {
+            let limit = item["overflowLimitUsd"].as_i64()?;
+            let key = if limit > 0 { "continue" } else { "enable" };
+            Some(
+                COPY[key][lang]
+                    .as_str()?
+                    .replace("{limit}", &limit.to_string()),
+            )
+        };
         let mut action = cause[lang][1]
             .as_str()
             .unwrap_or_else(|| listing_copy(&json!({"reason": cause["listing"]}), lang))
@@ -1165,6 +1175,12 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 .to_string(),
             );
         }
+        if !seller
+            && !back
+            && let Some(message) = overflow(p)
+        {
+            action = message;
+        }
         if !items.is_empty() {
             let n = items.len();
             let list = daily_list(items, zh, |v| {
@@ -1176,6 +1192,11 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                     } else {
                         format!("{share} (buyers affected: {buyers})")
                     }
+                } else if !seller
+                    && !back
+                    && let Some(message) = overflow(v)
+                {
+                    format!("{share} · {message}")
                 } else {
                     share.to_owned()
                 }
@@ -1217,9 +1238,7 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 ),
                 (true, false) => (
                     format!("{n} 个 Share 停服：{label}"),
-                    format!(
-                        "{list}。你的 Key 和设置无需更改。停服期间按时长自动退款，当天结束后结算。急用可以先去 Token 市场按量用。"
-                    ),
+                    format!("{list}。停服期间按时长自动退款，当天结束后结算。"),
                 ),
                 (false, true) => (
                     format!("{n} Shares are down: {label}"),
@@ -1228,7 +1247,7 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 (false, false) => (
                     format!("{n} Shares are down: {label}"),
                     format!(
-                        "{list}. Your key and settings are fine. Downtime refunds are automatic and settle at the end of each UTC day. For urgent requests, use the pay-as-you-go Token Market."
+                        "{list} Downtime refunds are automatic and settle at the end of each UTC day."
                     ),
                 ),
             };

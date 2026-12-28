@@ -103,7 +103,7 @@ export type RenewalSummary = {
   pausedUnits?: string;
   shortfallUnits: string;
 };
-type Overflow = { revision: number; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
+type Overflow = { revision: number; outage?: boolean; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
 export type Subscription = Offered & {
   id: string;
   overflow?: Overflow | null;
@@ -319,6 +319,17 @@ export const used = (picos: string | null | undefined) => Number(BigInt(picos ??
 
 const PICOS_PER_USD = 1_000_000_000_000n;
 export type DailyQuotaState = "normal" | "low" | "exhausted";
+export function outageDefault(saved: Overflow) {
+  return !saved.limitUsd || saved.outage === true;
+}
+
+export function outageContinuation(s: Subscription, halt: ReturnType<typeof overflowHalt>) {
+  if (s.kind !== "paid" || s.status !== "active" || s.whole || !s.overflow) return;
+  const enabled = s.overflow.limitUsd && s.overflow.outage;
+  if (s.outage && s.outageReason === "offline") return enabled ? halt ?? "running" : "off";
+  if (s.overflow.limitUsd && !enabled) return "prompt";
+}
+
 export function overflowLimit(value: string) {
   return /^[1-9]\d{0,7}$/.test(value) && Number(value) <= 10_000_000 ? Number(value) : null;
 }

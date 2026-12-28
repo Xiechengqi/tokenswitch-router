@@ -111,14 +111,17 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 
 选购接口的 `soldParts` 只有每份的额度，不含买家身份。`uptimeDays` 是最近 7 个 24 小时的可用率（千分比），观察不足 1 小时为 `null`。
 
-### 今天的额度用完后
+### 额度用完或卖家断线时
 
-每份生效中的付费按日订阅默认停止。Token 市场开放时，买家可选「按量继续」，每日上限默认 $5，可选 $5、$10、$20 或自填正整数美元。按 Token 市场当时的价格从余额扣，与包月折扣无关。试用和整租不提供此选项。按量支出不进入续订预测。
+生效中的付费按日订阅默认停止。Token 市场开放时，买家可选「按量继续」，首次开通默认勾选「卖家断线时也继续」。两种情况共用一个每日上限，默认 $5，可选 $5、$10、$20 或自填正整数美元。按 Token 市场当时的价格从余额扣，与包月折扣无关。试用和整租不提供此选项。按量支出不进入续订预测。
 
-- `PUT /v1/share-daily/me/subscriptions/:id/overflow` 接收 `limitUsd`、`revision` 和首次开通的 `acceptPaidThirdParty`。使用与创建 Token Key 相同的登录、来源和第三方处理授权检查。在同一事务内创建不限模型和货源的专用日限额 Key，订阅只保存 ID。原地址和原密钥不变。改上限更新原 Key，传 `null` 关闭并撤销。专用 Key 不可查看原文、换新或单独使用。在 Token「API Key」页撤销也会关闭，订阅结束自动撤销。
-- Router 鉴权后按 UTC 日比较 `share_daily_usage.used_picos` 和当前额度。已用完就跳过该 Share。若 Client 先返回明确的 403 `value_quota_exhausted`，也可在输出前接续。统一网关先尝试其余可用 Share。仅额度用完触发，中断和其他错误不会触发。扩容后有余量或 UTC 0 点重置即恢复使用 Share。
-- 每个请求使用 Router 固定的幂等键，最多进入一次 Token 购买流程。按原始请求的模型和协议选购，沿用市场的会话隔离、换源和结算。成功响应带 `x-tokenswitch-billing: token-market`。模型未售、资金或上限不足、图片、WebSocket 和 `count_tokens` 等不支持的请求仍返回 403 `value_quota_exhausted` 并说明原因。
-- 上限按 UTC 结算日累计，准入计入在途预留，结算也限制实扣。当日撤销后重新开通，已花金额和在途订单仍计入。「花在哪了」按日单列钱包实扣，链接到 Token「我的用量」。Token 订单不增加 Share 用量，也不作为 Share 健康、中断或退款证据。
+- `PUT /v1/share-daily/me/subscriptions/:id/overflow` 接收 `limitUsd`、`revision`、可选布尔值 `outage` 和首次开通的 `acceptPaidThirdParty`。订阅返回 `overflow.outage`。迁移前已开通的买家仍只在额度用完时接续，点「打开」即可授权断线接续。省略 `outage` 时首次开通按 `true`，修改时保留原值。传 `limitUsd: null` 撤销 Key 并清除断线授权。
+- 沿用创建 Token Key 的登录、来源和第三方处理授权检查，在同一事务内创建不限模型和货源的专用日限额 Key。原地址和原密钥不变。改上限更新原 Key。专用 Key 不可查看原文、换新或单独使用。在 Token「API Key」页撤销也会关闭，订阅结束自动撤销。
+- Router 鉴权后按 UTC 日比较 `share_daily_usage.used_picos` 和当前额度。已用完就跳过该 Share。若 Client 先返回明确的 403 `value_quota_exhausted`，也可在输出前接续。扩容后有余量或 UTC 0 点重置即恢复使用 Share。
+- 卖家断线时，直连重连等待最多 3 秒。没有注册路由，或中断已经成立且仍无可用路由时，无需等待。隧道在响应头前断开也可接续。路由恢复且仍有额度时，优先使用 Share。收到响应头后断流、模型错误、上游限流和卖家账号失效均不触发断线接续。
+- 统一网关先试其余可用 Share。每个请求使用 Router 固定的幂等键，最多进入一次 Token 购买流程。按原模型和协议选购，沿用市场的会话隔离、换源和结算。成功响应带 `x-tokenswitch-billing: token-market`。图片、WebSocket 和 `count_tokens` 不接续。
+- 没有授权、模型未售、余额或限额不足时，额度用完仍返回 403 `value_quota_exhausted`，断线推理请求按协议返回 503 `share_offline` 和 `Retry-After: 5`。仅有效订阅者看到按分钟退款说明。单份订阅的离线通知可通过 `?view=mine&daily=<id>&adjust=overflow` 打开设置。
+- 上限按 UTC 结算日累计，准入计入在途预留，结算也限制实扣。当日撤销后重新开通，已花金额和在途订单仍计入。「花在哪了」按日单列钱包实扣，链接到 Token「我的用量」。Share 断线仍计为失败。Token 订单不增加 Share 用量，也不作为 Share 健康、中断或退款证据。
 
 ### 每日用量
 

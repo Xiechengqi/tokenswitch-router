@@ -262,6 +262,30 @@ fn daily_outages_explain_both_sides_in_both_channels() {
 }
 
 #[test]
+fn offline_messages_use_the_buyers_outage_consent_and_link_to_the_setting() {
+    for (limit, zh, en) in [
+        (
+            3,
+            "已自动按量继续，今天最多 $3，恢复后自动用回包月",
+            "a $3 limit today",
+        ),
+        (0, "打开按量继续，断线时程序不停", "Turn on pay-as-you-go"),
+    ] {
+        let notice = item(
+            "share_daily_down",
+            json!({"role":"buyer","reason":"offline",
+            "subscriptionId":"sub/1","share":"studio","overflowLimitUsd":limit}),
+        );
+        let (_, _, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        for text in [mail, telegram] {
+            assert!(text.contains(zh) && text.contains(en));
+            assert!(text.contains("?view=mine&daily=sub%2F1&adjust=overflow"));
+        }
+    }
+}
+
+#[test]
 fn daily_groups_share_the_same_bilingual_summary_and_list_links() {
     let day = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
         .unwrap()

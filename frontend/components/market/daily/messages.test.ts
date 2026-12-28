@@ -85,6 +85,16 @@ test("only the seller sees the remedy and each UTC day settles separately", () =
   assert.match(outageMessage("share_daily_back", buyer, zh)!.detail, /26 小时.*逐日/);
 });
 
+test("seller disconnect notices distinguish quota-only and outage consent", () => {
+  const p = { share: "studio", reason: "offline", role: "buyer", overflowLimitUsd: 3 };
+  assert.match(outageMessage("share_daily_down", p, zh)!.detail, /已自动按量继续，今天最多 \$3，恢复后自动用回包月/);
+  assert.match(outageMessage("share_daily_down", p, en)!.detail, /\$3 limit today/);
+  p.overflowLimitUsd = 0;
+  assert.match(outageMessage("share_daily_down", p, zh)!.detail, /打开按量继续，断线时程序不停/);
+  assert.match(outageMessage("share_daily_down", p, en)!.detail, /Turn on pay-as-you-go/);
+  assert.doesNotMatch(outageMessage("share_daily_back", p, zh)!.detail, /按量继续/);
+});
+
 test("what is down comes first and the rest keeps its order", () => {
   const list = [1, 2, 3, 4].map((id) => ({ id, outage: id > 2 }));
   assert.deepEqual(downFirst(list).map((item) => item.id), [3, 4, 1, 2]);

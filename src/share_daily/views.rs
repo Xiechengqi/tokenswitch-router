@@ -322,20 +322,27 @@ fn summary(
         view["buyerEmail"] = json!(s.email);
     } else {
         view["everUsed"] = json!(usage::ever_used(c, s)?);
-        if s.can_continue(ts) {
-            view["overflow"] = crate::token_market::overflow::view(
-                c,
-                &s.buyer,
-                &s.id,
-                s.overflow_key.as_deref(),
-                ts,
-            )?;
+        let setting = overflow(c, s, ts)?;
+        if !setting.is_null() {
+            view["overflow"] = setting;
         }
         view["sampleModel"] = json!(daily::sample_model_tx(c, &s.share, &o.app)?);
         if !s.trial {
             view["renewal"]["shortfallUnits"] = json!(units(due.map_or(0, |d| d.shortfall())));
             view["renewal"]["waitingReason"] = json!(renewal::waiting_reason(c, s)?);
         }
+    }
+    Ok(view)
+}
+
+pub(super) fn overflow(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
+    if !s.can_continue(ts) {
+        return Ok(Value::Null);
+    }
+    let mut view =
+        crate::token_market::overflow::view(c, &s.buyer, &s.id, s.overflow_key.as_deref(), ts)?;
+    if !view.is_null() {
+        view["outage"] = json!(s.overflow_outage);
     }
     Ok(view)
 }

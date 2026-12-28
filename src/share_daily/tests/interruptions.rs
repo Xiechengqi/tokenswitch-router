@@ -159,6 +159,29 @@ fn an_outage_dated_before_the_last_recovery_notice_is_still_announced() {
 }
 
 #[test]
+fn offline_notices_report_only_the_limit_authorized_for_outages() {
+    use crate::token_market::{KeyVault, overflow};
+    let (c, offer) = market();
+    c.execute("UPDATE token_market_settings SET enabled=1", [])
+        .unwrap();
+    for name in ["ann", "bob"] {
+        let id = subscribed(&c, &buyer(name), &offer, 30, T);
+        let input = serde_json::from_value(json!({"limitUsd":3, "revision":0,
+            "acceptPaidThirdParty":true, "outage":name=="ann"}))
+        .unwrap();
+        overflow::configure_tx(&c, &KeyVault::for_test(), name, &id, None, input, T).unwrap();
+        assert_eq!(
+            views::overflow(&c, &sub(&c, &id).unwrap(), T).unwrap()["outage"],
+            name == "ann"
+        );
+    }
+    stop(&c, T, "share_offline");
+    sweep(&c, T + WAIT);
+    assert_eq!(payload(&c, "ann", DOWN)["overflowLimitUsd"], 3);
+    assert_eq!(payload(&c, "bob", DOWN)["overflowLimitUsd"], 0);
+}
+
+#[test]
 fn offline_and_opt_out_gate_both_halves_and_ended_buyers_expire() {
     let (c, offer) = market();
     let ann = subscribed(&c, &buyer("ann"), &offer, 30, T);

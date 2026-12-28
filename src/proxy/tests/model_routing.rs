@@ -2065,6 +2065,275 @@ async fn call_with_key(f: &QueueFixture, host: &str, path: &str, key: Option<&st
     }
 }
 
+async fn enable_outage(f: &QueueFixture) -> String {
+    use crate::db::params;
+    let c = f.state.store.conn.lock().await;
+    let now = Utc::now().timestamp_millis();
+    c.execute_batch("UPDATE users SET email_verified_at=created_at;
+        UPDATE token_market_settings SET enabled=1;
+        INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
+        total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+        SELECT 'offer',share_id,installation_id,'seller','seller@example.org','codex','codex_oauth',30,5,50,'active',1,1
+        FROM shares WHERE share_id='queue-0';
+        INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+        provider_user_id,entitlement_id,status,current_daily_usd,period_first_day,created_ms,updated_ms)
+        SELECT 'sub','paid',o.id,o.share_id,o.installation_id,u.id,u.email_normalized,'seller','ent','active',30,
+        unixepoch()/86400,1,1 FROM share_daily_offers o,users u WHERE u.email_normalized='owner@example.com';").unwrap();
+    let (buyer, installation): (String, String) = c
+        .query_row(
+            "SELECT buyer_user_id,installation_id FROM share_daily_subscriptions WHERE id='sub'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    c.execute("UPDATE installations SET owner_email='owner@example.com',owner_verified_at=created_at WHERE id=?1",params![installation]).unwrap();
+    let input = serde_json::from_value(
+        serde_json::json!({"limitUsd":3,"revision":0,"acceptPaidThirdParty":true}),
+    )
+    .unwrap();
+    crate::token_market::overflow::configure_tx(
+        &c,
+        &f.state.store.token_market_keys,
+        &buyer,
+        "sub",
+        None,
+        input,
+        now,
+    )
+    .unwrap();
+    installation
+}
+
+async fn direct_attempt(f: &QueueFixture, key: &str) -> Response {
+    let peer = "127.0.0.1:3456".parse().unwrap();
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("host", "queue-0.router.test")
+        .header("x-api-key", key)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"fixture-model","input":"fixture"}"#))
+        .unwrap();
+    BodyContext::attach(&mut req, peer);
+    proxy_handler_inner(f.state.clone(), peer, req).await
+}
+
+#[tokio::test]
+async fn offline_checks_the_same_key_binding_and_acl_before_deferring() {
+    let f = QueueFixture::new(
+        [false, true, false, false, false, false],
+        [StatusCode::OK; 6],
+    )
+    .await;
+    let installation = enable_outage(&f).await;
+    let other = f
+        .state
+        .store
+        .get_default_api_token("other@example.com")
+        .await
+        .unwrap()
+        .api_token
+        .unwrap();
+    let wrong = client_connection::share_key(&f.token, &installation, "queue-1", "queue-0");
+    for token in ["invalid", wrong.as_str(), other.as_str()] {
+        let r = direct_attempt(&f, token).await;
+        let online = call_with_key(&f, "queue-1", "/v1/responses", Some(token)).await;
+        assert!(r.status().is_client_error());
+        assert!(r.extensions().get::<overflow::Pending>().is_none());
+        assert_eq!(r.status(), online.status());
+    }
+    let right = client_connection::share_key(&f.token, &installation, "queue-0", "queue-0");
+    assert!(
+        direct_attempt(&f, &right)
+            .await
+            .extensions()
+            .get::<overflow::Pending>()
+            .is_some()
+    );
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET free_access=1 WHERE share_id='queue-0'",
+            [],
+        )
+        .unwrap();
+    let r = direct_attempt(&f, &other).await;
+    assert_eq!(r.status(), 503);
+    assert!(r.extensions().get::<overflow::Pending>().is_none());
+    f.state.store.conn.lock().await.execute("INSERT INTO share_user_blocks(id,share_id,user_id,reason,created_ms)
+        SELECT 'block','queue-0',id,'manual',1 FROM users WHERE email_normalized='other@example.com'",[]).unwrap();
+    let blocked = direct_attempt(&f, &other).await;
+    assert_eq!(
+        blocked.headers()["x-tokenswitch-error-code"],
+        "share_user_blacklisted"
+    );
+    assert!(blocked.extensions().get::<overflow::Pending>().is_none());
+}
+
+#[tokio::test]
+async fn offline_waits_once_then_skips_the_wait_and_prefers_a_live_backup() {
+    let f = QueueFixture::new(
+        [false, true, false, false, false, false],
+        [StatusCode::OK; 6],
+    )
+    .await;
+    enable_outage(&f).await;
+    assert_eq!(f.request().await.status(), 200);
+    assert_eq!(f.counts(), vec![0, 1, 0, 0, 0, 0]);
+    f.state.proxy.remove_route("queue-1").await;
+    let r = f.request().await;
+    assert_eq!(r.headers()["x-tokenswitch-error-code"], "share_offline");
+    assert_eq!(r.status(), 503);
+    assert!(r.extensions().get::<overflow::Pending>().is_none());
+    f.state.proxy.declare_known_route("queue-0".into()).await;
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let pending = direct_attempt(&f, &f.token).await;
+    assert!(pending.extensions().get::<overflow::Pending>().is_some());
+    assert!(start.elapsed() >= ROUTE_RECONNECT_WAIT_TIMEOUT);
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "INSERT INTO share_daily_outages VALUES('queue-0',1,NULL,'share_offline')",
+            [],
+        )
+        .unwrap();
+    let immediate = tokio::time::timeout(Duration::from_secs(1), direct_attempt(&f, &f.token))
+        .await
+        .unwrap();
+    assert!(immediate.extensions().get::<overflow::Pending>().is_some());
+    tokio::time::resume();
+    let peer = "127.0.0.1:3456".parse().unwrap();
+    let once = overflow::finish(&f.state, peer, immediate).await;
+    assert!(once.extensions().get::<overflow::Pending>().is_none());
+    let again = overflow::finish(&f.state, peer, once).await;
+    assert_eq!(again.headers()["x-tokenswitch-error-code"], "share_offline");
+}
+
+#[tokio::test]
+async fn recovered_share_can_probe_after_offline_cooldown_but_not_a_rate_limit() {
+    use crate::route_breaker::BreakerOutcome;
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let scope = f.target_scope().await;
+    let breakers = &f.state.store.route_breakers;
+    for _ in 0..3 {
+        breakers.record(&scope, "queue-0", None, BreakerOutcome::Offline);
+    }
+    assert!(breakers.is_open(&scope, "queue-0"));
+    assert_eq!(f.request().await.status(), 200);
+    assert_eq!(f.counts(), vec![1, 0, 0, 0, 0, 0]);
+    breakers.record(
+        &scope,
+        "queue-0",
+        None,
+        BreakerOutcome::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+            shared: None,
+        },
+    );
+    assert_eq!(f.request().await.status(), 200);
+    assert_eq!(f.counts(), vec![1, 1, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn quota_only_consent_continues_offline_once_the_quota_is_gone() {
+    let f = QueueFixture::new([false; 6], [StatusCode::OK; 6]).await;
+    enable_outage(&f).await;
+    let run = async |sql: &str| f.state.store.conn.lock().await.execute_batch(sql).unwrap();
+    run("UPDATE share_daily_subscriptions SET overflow_outage=0").await;
+    let stopped = direct_attempt(&f, &f.token).await;
+    assert_eq!(stopped.status(), 503);
+    assert!(stopped.extensions().get::<overflow::Pending>().is_none());
+    run(
+        "INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms)
+        VALUES('sub',unixepoch()/86400,'30000000000000',1,0,1)",
+    )
+    .await;
+    let continued = direct_attempt(&f, &f.token).await;
+    assert!(continued.extensions().get::<overflow::Pending>().is_some());
+}
+
+#[tokio::test]
+async fn a_full_daily_key_cannot_create_an_outage_order() {
+    let f = QueueFixture::new([false; 6], [StatusCode::OK; 6]).await;
+    enable_outage(&f).await;
+    {
+        let c = f.state.store.conn.lock().await;
+        c.execute("INSERT INTO token_market_daily SELECT 'key',id,'source','test',unixepoch()/86400,unixepoch()/86400,
+            1,1,0,0,0,1,0,0,0,limit_units,0,0,0,0 FROM token_market_keys WHERE id=(SELECT overflow_key_id FROM share_daily_subscriptions WHERE id='sub')",[]).unwrap();
+    }
+    let r = call_with_key(&f, "queue-0", "/v1/responses", Some(&f.token)).await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["x-tokenswitch-error-code"], "share_offline");
+    assert!(!r.headers().contains_key("x-tokenswitch-billing"));
+    let c = f.state.store.conn.lock().await;
+    assert_eq!(
+        c.query_row("SELECT COUNT(*) FROM token_market_orders", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn only_a_lost_tunnel_before_headers_defers_and_a_live_route_beats_an_open_outage() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = QueueFixture::new([false; 6], [StatusCode::OK; 6]).await;
+    let installation = enable_outage(&f).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "INSERT INTO share_daily_outages VALUES('queue-0',1,NULL,'share_offline')",
+            [],
+        )
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.state
+        .proxy
+        .set_route_with_kind(
+            "queue-0".into(),
+            listener.local_addr().unwrap().to_string(),
+            RouteKind::Share,
+            Some(installation),
+            None,
+            Some("queue-0".into()),
+            None,
+            false,
+            -1,
+            None,
+        )
+        .await;
+    let backend = tokio::spawn(async move {
+        for bytes in [
+            "",
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read(&mut [0; 8192]).await.unwrap();
+            stream.write_all(bytes.as_bytes()).await.unwrap();
+        }
+    });
+    let lost = direct_attempt(&f, &f.token).await;
+    assert!(lost.extensions().get::<overflow::Pending>().is_some());
+    assert!(lost.extensions().get::<TunnelFailure>().is_some());
+    for _ in 0..2 {
+        let r = direct_attempt(&f, &f.token).await;
+        assert_eq!(r.status(), 200);
+        assert!(r.extensions().get::<overflow::Pending>().is_none());
+    }
+    backend.await.unwrap();
+}
+
 #[tokio::test]
 async fn unified_and_share_accept_recent_keys_after_many_failures() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;

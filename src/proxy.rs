@@ -2660,6 +2660,9 @@ async fn gateway_proxy_handler_inner(
 
     let Some((route, route_inflight_guard)) = state.proxy.route_for_share_request(&share_id).await
     else {
+        if is_llm_inference_request(&method, &forwarded_path) {
+            return overflow::offline(&forwarded_path, false, "", None);
+        }
         return simple_response(StatusCode::NOT_FOUND, "share-offline");
     };
     let backend = route.backend.clone();
@@ -2896,6 +2899,9 @@ async fn gateway_proxy_handler_inner(
                 error = %err,
                 "gateway proxy upstream request failed"
             );
+            if is_llm_inference_request(&method, &forwarded_path) {
+                return overflow::offline(&forwarded_path, false, "", None);
+            }
             return simple_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &format!("connection-lost: {err}"),
@@ -3826,12 +3832,28 @@ async fn execute_resolved_model_route(
         // A session pinned to a working target does not spend its request on
         // probing another one; it only probes after everything else failed.
         let may_probe = retry || (!probed && sticky.is_none_or(|pinned| pinned == index));
-        let guard = match state.store.route_breakers.acquire_scoped(
-            &resolution.route_id,
-            &target_scope,
-            target_share_id,
-            may_probe,
-        ) {
+        let active = state
+            .proxy
+            .route_by_share_id(target_share_id)
+            .await
+            .is_some_and(|route| route.subdomain() == *subdomain);
+        let breakers = &state.store.route_breakers;
+        let acquire = || {
+            breakers.acquire_scoped(
+                &resolution.route_id,
+                &target_scope,
+                target_share_id,
+                may_probe,
+            )
+        };
+        let mut permit = acquire();
+        if matches!(permit, ScopedPermit::Rejected)
+            && active
+            && breakers.tunnel_restored(&target_scope, target_share_id)
+        {
+            permit = acquire();
+        }
+        let guard = match permit {
             ScopedPermit::Rejected => {
                 runtime_unavailable = true;
                 attempt.outcome = "breaker_open";
@@ -3849,11 +3871,6 @@ async fn execute_resolved_model_route(
             ScopedPermit::Allowed { guard } => guard,
         };
         let probing = guard.is_some();
-        let active = state
-            .proxy
-            .route_by_share_id(target_share_id)
-            .await
-            .is_some_and(|route| route.subdomain() == *subdomain);
         if !active {
             runtime_unavailable = true;
             attempt.outcome = "offline";
@@ -4033,6 +4050,54 @@ async fn execute_resolved_model_route(
             position: Some(*priority),
             continued_search,
         };
+    }
+    // An offline target may already be in breaker cooldown. Never bypass
+    // that cooldown to send to the Share. Only consider a purchase once
+    // all other eligible Shares have had their turn.
+    if pending.is_none()
+        && parts.extensions.get::<UnifiedIdentity>().is_some()
+        && !dashboard_test(peer, &parts.headers)
+        && parts.extensions.get::<responses_ws::Turn>().is_none()
+        && is_llm_inference_request(&parts.method, parts.uri.path())
+    {
+        let ip = crate::client_meta::extract_client_metadata(&parts.headers, peer)
+            .ip
+            .unwrap_or_else(|| peer.ip().to_string());
+        for attempt in trace
+            .iter()
+            .filter(|a| matches!(a.outcome, "offline" | "breaker_open"))
+        {
+            let Some((id, subdomain, _, _)) = candidates
+                .iter()
+                .find(|(id, ..)| *id == attempt.target_share_id)
+            else {
+                continue;
+            };
+            if crate::online_client_market::rental_label(subdomain) {
+                continue;
+            }
+            let Some(binding) = overflow::binding(state, subdomain).await else {
+                continue;
+            };
+            if binding.id != *id || state.proxy.route_by_share_id(id).await.is_some() {
+                continue;
+            }
+            let response = Box::pin(overflow::no_route(
+                state,
+                &parts,
+                Body::from(body_bytes.clone()),
+                &ip,
+                binding,
+            ))
+            .await;
+            if response.extensions().get::<overflow::Pending>().is_some() {
+                pending = Some(response);
+                break;
+            }
+            if last_response.is_none() {
+                last_response = Some((response, id.clone(), attempt.position));
+            }
+        }
     }
     let (response, target_share_id, position) = if let Some(response) = pending {
         (response, None, None)
@@ -4977,6 +5042,271 @@ pub(crate) async fn forward_market(
     context.finish(proxy_handler_inner(state, peer, req).await)
 }
 
+// Use the same binding, abuse checks and live ACL for an active tunnel and
+// a Share that only has its database registration left.
+async fn authenticate_share(
+    state: &ServerState,
+    parts: &axum::http::request::Parts,
+    body: &mut Body,
+    user_ip: &str,
+    (share_id, installation, subdomain): (&str, Option<&str>, &str),
+    error_capture: &StdMutex<ShareErrorCapture>,
+) -> Result<(UserApiTokenPrincipal, Option<i64>), Response> {
+    let path = parts.uri.path();
+    let path_and_query = parts.uri.path_and_query().map_or(path, |v| v.as_str());
+    let simple_response = |status, reason: &str| {
+        error_capture
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .simple(status, reason)
+    };
+    let reject = |reason: KeyError| reason.response(&state.config, KeySite::Share, path);
+    let Some(user_token) = crate::api::extract_router_api_token(&parts.headers) else {
+        return Err(reject(KeyError::Missing));
+    };
+    let hash = crate::store::hash_token(user_token);
+    let verified = parts
+        .extensions
+        .get::<UnifiedIdentity>()
+        .filter(|v| v.hash == hash);
+    let resolution = if user_token.starts_with(diagnostic::PREFIX) {
+        if parts.method != axum::http::Method::POST
+            || parts.headers.contains_key("content-encoding")
+            || parts.extensions.get::<ModelRouteDispatch>().is_some()
+        {
+            return Err(simple_response(StatusCode::FORBIDDEN, "diagnostic-scope"));
+        }
+        let Some(grant) = state
+            .proxy
+            .diagnostics
+            .take(user_token, share_id, path_and_query)
+            .await
+        else {
+            return Err(simple_response(
+                StatusCode::UNAUTHORIZED,
+                "diagnostic-expired",
+            ));
+        };
+        let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap();
+        let bytes = match read_proxy_request_body(
+            state,
+            body_context,
+            &parts.headers,
+            std::mem::take(body),
+            path,
+            "diagnostic",
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(body_context.error_response(&error, false)),
+        };
+        if !grant.matches(&bytes) {
+            return Err(simple_response(StatusCode::FORBIDDEN, "diagnostic-model"));
+        }
+        *body = Body::from(bytes);
+        state
+            .store
+            .lookup_user_api_token_hash(&grant.parent, "share:invoke")
+            .await
+    } else if let Some(verified) = verified {
+        Ok(Ok(verified.actor.clone()))
+    } else if let Some(encoded) = user_token.strip_prefix(client_connection::SHARE_KEY_PREFIX) {
+        // A derived key is only valid for its original Share binding.
+        let scoped = crate::store::hash_token(&format!(
+            "{hash}\0{}\0{share_id}\0{}",
+            installation.unwrap_or_default(),
+            subdomain
+        ));
+        state
+            .abuse
+            .lookup(
+                user_ip,
+                &scoped,
+                client_connection::invocation_principal(
+                    state,
+                    installation,
+                    subdomain,
+                    share_id,
+                    encoded,
+                ),
+            )
+            .await
+    } else {
+        lookup_account_key(state, user_ip, user_token, &hash).await
+    };
+    let principal = match resolution {
+        Ok(Ok(principal)) => principal,
+        Ok(Err(_)) if user_token.starts_with(diagnostic::PREFIX) => {
+            return Err(simple_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid-router-api-token",
+            ));
+        }
+        Ok(Err(reason)) => return Err(reject(reason)),
+        Err(err) => {
+            warn!(method=%parts.method, path=%path_and_query, share_id, client_ip=user_ip, error=%err, "proxy request rejected: router api token authentication failed");
+            return Err(simple_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "router-api-token-lookup-failed",
+            ));
+        }
+    };
+    let access = state
+        .store
+        .share_invocation_access_checked(
+            &principal.email,
+            share_id,
+            infer_share_request_app_with_headers(path_and_query, &parts.headers).as_deref(),
+            verified.map(|v| (v.hash.as_str(), &v.actor)),
+        )
+        .await;
+    if let Ok((_, scope)) = &access {
+        let mut capture = error_capture.lock().unwrap_or_else(|p| p.into_inner());
+        capture.history_scope = *scope;
+        capture.caller_email = Some(principal.email.clone());
+        capture.skip = !is_llm_inference_request(&parts.method, path);
+    }
+    match access {
+        Ok((true, scope)) => Ok((principal, scope)),
+        Ok((false, _)) => {
+            if let Err(error) = state
+                .store
+                .ensure_not_blocked(share_id, &principal.email)
+                .await
+            {
+                if let AppError::Coded {
+                    status,
+                    code,
+                    message,
+                    details,
+                } = error
+                {
+                    let mut response = unified_api_error_response(status, code, &message, details);
+                    response
+                        .headers_mut()
+                        .insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+                    response.headers_mut().insert(
+                        "x-tokenswitch-error-scope",
+                        HeaderValue::from_static("share"),
+                    );
+                    return Err(response);
+                }
+                return Err(error.into_response());
+            }
+            Err(simple_response(
+                StatusCode::FORBIDDEN,
+                "share-not-authorized-for-user",
+            ))
+        }
+        Err(AppError::Unauthorized(_)) if verified.is_some() => {
+            Err(KeyError::Invalid.response(&state.config, KeySite::Gateway, path))
+        }
+        Err(err @ AppError::Unauthorized(_)) => Err(err.into_response()),
+        Err(err) => {
+            warn!(method=%parts.method, path=%path_and_query, share_id, user_email=%principal.email, error=%err, "proxy request rejected: share acl lookup failed");
+            Err(simple_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "share-acl-lookup-failed",
+            ))
+        }
+    }
+}
+
+async fn check_share_policy(
+    state: &ServerState,
+    parts: &axum::http::request::Parts,
+    share_id: &str,
+    user_ip: &str,
+    error_capture: &StdMutex<ShareErrorCapture>,
+) -> Result<(), Response> {
+    let path = parts.uri.path();
+    if infer_share_request_app_with_headers(path, &parts.headers).as_deref() == Some("gemini") {
+        match state
+            .store
+            .gemini_share_allows(share_id, gemini_action(path))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(error_capture
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .simple(
+                        StatusCode::BAD_REQUEST,
+                        "unsupported-gemini-binding-or-method",
+                    ));
+            }
+            Err(error) => return Err(error.into_response()),
+        }
+    }
+    if parts
+        .extensions
+        .get::<crate::token_market::Dispatch>()
+        .is_none()
+        && is_abuse_tracked_api_path(path)
+        && let Some(remaining) = state.share_abuse.ban_remaining(share_id, user_ip).await
+    {
+        warn!(
+            method = %parts.method, path,
+            share_id,
+            client_ip = %user_ip,
+            ban_remaining_secs = remaining.as_secs(),
+            "proxy request rejected: client banned from Share"
+        );
+        let capture = error_capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        return Err(client_banned_response(remaining, &capture));
+    }
+    Ok(())
+}
+
+async fn check_model_block(
+    state: &ServerState,
+    parts: &axum::http::request::Parts,
+    share: &str,
+    body: &mut Body,
+) -> Result<(), Response> {
+    let path = parts.uri.path();
+    if parts.method == axum::http::Method::POST
+        && state.store.share_has_requested_model_blocks(share)
+        && let Some(app) = infer_share_request_app(path)
+    {
+        let context = parts.extensions.get::<Arc<BodyContext>>().unwrap();
+        let raw = read_proxy_request_body(
+            state,
+            context,
+            &parts.headers,
+            std::mem::take(body),
+            path,
+            "model_block",
+        )
+        .await
+        .map_err(|e| context.error_response(&e, false))?;
+        let decoded =
+            inspect_proxy_request_body(state, context, &parts.headers, &raw, path, "model_block")
+                .await
+                .map_err(|e| context.error_response(&e, false))?;
+        if let Some(model) = extract_user_model_request_model(&app, path, &decoded)
+            && state.store.is_requested_model_blocked(share, &app, &model)
+        {
+            return Err(requested_model_blocked_response(&app, &model));
+        }
+        *body = Body::from(raw);
+    }
+    Ok(())
+}
+
+fn dashboard_test(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    peer.ip().is_loopback()
+        && headers
+            .get("x-tokenswitch-dashboard-test")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request) -> Response {
     let (parts, mut body) = req.into_parts();
     let display_agent = request_display_agent(&state, &parts);
@@ -5024,12 +5354,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
         && path == "/_share-router/health";
-    let is_dashboard_test = peer.ip().is_loopback()
-        && parts
-            .headers
-            .get("x-tokenswitch-dashboard-test")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let is_dashboard_test = dashboard_test(peer, &parts.headers);
     let request_source = if is_dashboard_test {
         "dashboard_test"
     } else if is_share_router_probe {
@@ -5039,17 +5364,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     } else {
         "user"
     };
-    let error_capture = StdMutex::new(ShareErrorCapture {
-        history_scope: None,
-        store: state.store.clone(),
-        share_id: None,
-        skip: true,
-        method: method.as_str().to_string(),
-        path: path.clone(),
-        request_id: None,
-        caller_email: None,
-        request_source: request_source.into(),
-    });
+    let error_capture = StdMutex::new(ShareErrorCapture::request(&state, &parts, request_source));
     let simple_response = |status: StatusCode, reason: &str| {
         error_capture
             .lock()
@@ -5129,84 +5444,66 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .map(|(_, _, physical)| format!("{physical}.{}", state.config.tunnel_domain))
         .unwrap_or_else(|| host.clone());
     let route_subdomain = subdomain_for_host(&lookup_host, &state.config.tunnel_domain);
-    let (mut route, route_inflight_guard) = match state
+    let eligible = request_source == "user"
+        && is_llm_inference_request(&method, &path)
+        && parts
+            .extensions
+            .get::<crate::token_market::Dispatch>()
+            .is_none()
+        && parts.extensions.get::<responses_ws::Turn>().is_none()
+        && parts.extensions.get::<responses_ws::Probe>().is_none()
+        && (model_route_dispatch.is_none() || parts.extensions.get::<UnifiedIdentity>().is_some())
+        && !crate::api::extract_router_api_token(&parts.headers)
+            .is_some_and(|t| t.starts_with(diagnostic::PREFIX))
+        && !hostname_label
+            .as_deref()
+            .is_some_and(crate::online_client_market::rental_label);
+    let mut lookup = state
         .proxy
         .route_for_host_request(&lookup_host, &state.config.tunnel_domain)
-        .await
+        .await;
+    if matches!(lookup, RouteLookup::Reconnecting)
+        && is_share_router_probe
+        && let Some(subdomain) = route_subdomain.as_deref()
+        && state.proxy.has_pending_route(subdomain).await
     {
-        RouteLookup::Active(route, guard) => (route, guard),
-        RouteLookup::Reconnecting => {
-            if is_share_router_probe {
-                if let Some(subdomain) = route_subdomain.as_deref() {
-                    if state.proxy.has_pending_route(subdomain).await {
-                        debug!(
-                            method = %method,
-                            host = %host,
-                            path = %path_and_query,
-                            client_ip = %user_ip,
-                            client_country = %user_country,
-                            client_asn = %user_asn,
-                            user_agent = %user_agent,
-                            "proxy health probe accepted while route registration is pending"
-                        );
-                        return empty_response(StatusCode::NO_CONTENT);
-                    }
-                }
-            }
-            if let Some(subdomain) = route_subdomain.as_deref() {
-                match state
-                    .proxy
-                    .wait_for_active_subdomain_request(subdomain)
-                    .await
-                {
-                    RouteLookup::Active(route, guard) => (route, guard),
-                    RouteLookup::Unknown => {
-                        warn!(
-                            method = %method,
-                            host = %host,
-                            path = %path_and_query,
-                            client_ip = %user_ip,
-                            client_country = %user_country,
-                            client_asn = %user_asn,
-                            user_agent = %user_agent,
-                            "proxy request rejected: route removed while waiting for reconnect"
-                        );
-                        return simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
-                    }
-                    RouteLookup::Reconnecting => {
-                        warn!(
-                            method = %method,
-                            host = %host,
-                            path = %path_and_query,
-                            client_ip = %user_ip,
-                            client_country = %user_country,
-                            client_asn = %user_asn,
-                            user_agent = %user_agent,
-                            wait_timeout_ms = ROUTE_RECONNECT_WAIT_TIMEOUT.as_millis(),
-                            "proxy request deferred: registered tunnel is reconnecting"
-                        );
-                        let capture = error_capture
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone();
-                        return reconnecting_response(Some(&capture));
-                    }
-                }
-            } else {
-                return simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
-            }
+        return empty_response(StatusCode::NO_CONTENT);
+    }
+    let mut offline = None;
+    if !matches!(lookup, RouteLookup::Active(..))
+        && let Some(subdomain) = route_subdomain.as_deref()
+    {
+        if eligible && is_allowed_direct_share_request(method.as_str(), &path) {
+            offline = overflow::binding(&state, subdomain).await;
         }
-        RouteLookup::Unknown => {
-            warn!(
-                method = %method,
-                host = %host,
-                path = %path_and_query,
-                client_ip = %user_ip,
-                client_country = %user_country,
-                client_asn = %user_asn,
-                user_agent = %user_agent,
-                "proxy request rejected: unregistered subdomain"
-            );
+        if matches!(lookup, RouteLookup::Reconnecting) && !offline.as_ref().is_some_and(|s| s.open)
+        {
+            lookup = state
+                .proxy
+                .wait_for_active_subdomain_request(subdomain)
+                .await;
+        } else if offline.is_some() {
+            // A replacement may have registered while we read the outage.
+            lookup = state
+                .proxy
+                .route_for_host_request(&lookup_host, &state.config.tunnel_domain)
+                .await;
+        }
+    }
+    let (mut route, route_inflight_guard) = match (lookup, offline) {
+        (RouteLookup::Active(route, guard), _) => (route, guard),
+        (_, Some(binding)) => {
+            return Box::pin(overflow::no_route(&state, &parts, body, &user_ip, binding)).await;
+        }
+        (RouteLookup::Reconnecting, None) => {
+            warn!(method = %method, host = %host, path = %path_and_query, client_ip = %user_ip,
+                "proxy request deferred: registered tunnel is reconnecting");
+            let capture = error_capture.lock().unwrap_or_else(|p| p.into_inner());
+            return reconnecting_response(Some(&capture));
+        }
+        (RouteLookup::Unknown, None) => {
+            warn!(method = %method, host = %host, path = %path_and_query, client_ip = %user_ip,
+                "proxy request rejected: unregistered subdomain");
             return simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
         }
     };
@@ -5743,217 +6040,30 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         api_user_email = Some(d.email.clone());
         api_user_id = Some(d.buyer.clone());
-    } else if !skips_share_edge_auth {
-        if let Some(share_id) = route.share_id.as_deref() {
-            let reject = |reason: KeyError| reason.response(&state.config, KeySite::Share, &path);
-            let Some(user_token) = crate::api::extract_router_api_token(&parts.headers) else {
-                return reject(KeyError::Missing);
-            };
-            let hash = crate::store::hash_token(user_token);
-            let verified = parts
-                .extensions
-                .get::<UnifiedIdentity>()
-                .filter(|v| v.hash == hash);
-            let resolution = if user_token.starts_with(diagnostic::PREFIX) {
-                if method != axum::http::Method::POST
-                    || parts.headers.contains_key("content-encoding")
-                    || model_route_dispatch.is_some()
-                {
-                    return simple_response(StatusCode::FORBIDDEN, "diagnostic-scope");
-                }
-                let Some(grant) = state
-                    .proxy
-                    .diagnostics
-                    .take(user_token, share_id, &path_and_query)
-                    .await
-                else {
-                    return simple_response(StatusCode::UNAUTHORIZED, "diagnostic-expired");
-                };
-                let bytes = match read_proxy_request_body(
-                    &state,
-                    &body_context,
-                    &parts.headers,
-                    body,
-                    &path,
-                    "diagnostic",
-                )
-                .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(error) => return body_context.error_response(&error, false),
-                };
-                if !grant.matches(&bytes) {
-                    return simple_response(StatusCode::FORBIDDEN, "diagnostic-model");
-                }
-                body = Body::from(bytes);
-                state
-                    .store
-                    .lookup_user_api_token_hash(&grant.parent, "share:invoke")
-                    .await
-            } else if let Some(verified) = verified {
-                Ok(Ok(verified.actor.clone()))
-            } else if let Some(encoded) =
-                user_token.strip_prefix(client_connection::SHARE_KEY_PREFIX)
-            {
-                // A derived key is only valid for its original Share binding.
-                let scoped = crate::store::hash_token(&format!(
-                    "{hash}\0{}\0{share_id}\0{}",
-                    route.installation_id().unwrap_or_default(),
-                    route.subdomain
-                ));
-                state
-                    .abuse
-                    .lookup(
-                        &user_ip,
-                        &scoped,
-                        client_connection::invocation_principal(&state, &route, share_id, encoded),
-                    )
-                    .await
-            } else {
-                lookup_account_key(&state, &user_ip, user_token, &hash).await
-            };
-            let principal = match resolution {
-                Ok(Ok(principal)) => principal,
-                Ok(Err(_)) if user_token.starts_with(diagnostic::PREFIX) => {
-                    return simple_response(StatusCode::UNAUTHORIZED, "invalid-router-api-token");
-                }
-                Ok(Err(reason)) => return reject(reason),
-                Err(err) => {
-                    warn!(
-                        method = %method,
-                        host = %host,
-                        path = %path_and_query,
-                        share_id = %share_id,
-                        client_ip = %user_ip,
-                        client_country = %user_country,
-                        client_asn = %user_asn,
-                        user_agent = %user_agent,
-                        error = %err,
-                        "proxy request rejected: router api token authentication failed"
-                    );
-                    return simple_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "router-api-token-lookup-failed",
-                    );
-                }
-            };
-            let access = state
-                .store
-                .share_invocation_access_checked(
-                    &principal.email,
-                    share_id,
-                    infer_share_request_app_with_headers(&path_and_query, &parts.headers)
-                        .as_deref(),
-                    verified.map(|v| (v.hash.as_str(), &v.actor)),
-                )
-                .await;
-            if let Ok((_, scope)) = &access {
-                history_scope = *scope;
-                let mut capture = error_capture
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                capture.history_scope = history_scope;
-                capture.caller_email = Some(principal.email.clone());
-                capture.skip = !is_llm_inference_request(&method, &path);
-            }
-            match access {
-                Ok((true, _)) => {
-                    allow_overflow = !user_token.starts_with(diagnostic::PREFIX)
-                        && !is_dashboard_test
-                        && !is_internal_share_router_path
-                        && (model_route_dispatch.is_none() || verified.is_some())
-                        && is_llm_inference_request(&method, &path);
-                    api_user_email = Some(principal.email.clone());
-                    api_user_id = Some(principal.user_id.clone());
-                }
-                Ok((false, _)) => {
-                    if let Err(error) = state
-                        .store
-                        .ensure_not_blocked(share_id, &principal.email)
-                        .await
-                    {
-                        if let AppError::Coded {
-                            status,
-                            code,
-                            message,
-                            details,
-                        } = error
-                        {
-                            let mut response =
-                                unified_api_error_response(status, code, &message, details);
-                            response
-                                .headers_mut()
-                                .insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
-                            response.headers_mut().insert(
-                                "x-tokenswitch-error-scope",
-                                HeaderValue::from_static("share"),
-                            );
-                            return response;
-                        }
-                        return error.into_response();
-                    }
-                    return simple_response(StatusCode::FORBIDDEN, "share-not-authorized-for-user");
-                }
-                Err(AppError::Unauthorized(_)) if verified.is_some() => {
-                    return KeyError::Invalid.response(&state.config, KeySite::Gateway, &path);
-                }
-                Err(err @ AppError::Unauthorized(_)) => return err.into_response(),
-                Err(err) => {
-                    warn!(
-                        method = %method,
-                        host = %host,
-                        path = %path_and_query,
-                        share_id = %share_id,
-                        user_email = %principal.email,
-                        error = %err,
-                        "proxy request rejected: share acl lookup failed"
-                    );
-                    return simple_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "share-acl-lookup-failed",
-                    );
-                }
-            }
-        }
-    }
-    if let Some(share_id) = route.share_id.as_deref()
-        && infer_share_request_app_with_headers(&path_and_query, &parts.headers).as_deref()
-            == Some("gemini")
-    {
-        match state
-            .store
-            .gemini_share_allows(share_id, gemini_action(&path))
-            .await
+    } else if !skips_share_edge_auth && let Some(share_id) = route.share_id() {
+        let (principal, scope) = match authenticate_share(
+            &state,
+            &parts,
+            &mut body,
+            &user_ip,
+            (share_id, route.installation_id(), route.subdomain()),
+            &error_capture,
+        )
+        .await
         {
-            Ok(true) => {}
-            Ok(false) => {
-                return simple_response(
-                    StatusCode::BAD_REQUEST,
-                    "unsupported-gemini-binding-or-method",
-                );
-            }
-            Err(error) => return error.into_response(),
-        }
+            Ok(v) => v,
+            Err(response) => return response,
+        };
+        history_scope = scope;
+        allow_overflow = eligible;
+        api_user_email = Some(principal.email);
+        api_user_id = Some(principal.user_id);
     }
-    if let Some(share_id) = route.share_id.as_deref()
-        && market.is_none()
-        && is_abuse_tracked_api_path(&path)
-        && let Some(remaining) = state.share_abuse.ban_remaining(share_id, &user_ip).await
+    if let Some(id) = route.share_id()
+        && let Err(response) =
+            check_share_policy(&state, &parts, id, &user_ip, &error_capture).await
     {
-        warn!(
-            method = %method,
-            host = %host,
-            path = %path_and_query,
-            share_id,
-            client_ip = %user_ip,
-            ban_remaining_secs = remaining.as_secs(),
-            "proxy request rejected: client banned from Share"
-        );
-        let capture = error_capture
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        return client_banned_response(remaining, &capture);
+        return response;
     }
     body_context.stage("share_access", None);
     if parts.extensions.get::<responses_ws::Probe>().is_some() {
@@ -6062,45 +6172,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     if route.is_share()
         && !is_health_check_request
-        && method == axum::http::Method::POST
-        && let Some(share_id) = route.share_id.as_deref()
-        && state.store.share_has_requested_model_blocks(share_id)
-        && let Some(app_type) = infer_share_request_app(&path)
+        && let Some(share) = route.share_id()
+        && let Err(response) = check_model_block(&state, &parts, share, &mut body).await
     {
-        let body_bytes = match read_proxy_request_body(
-            &state,
-            &body_context,
-            &parts.headers,
-            body,
-            &path,
-            "model_block",
-        )
-        .await
-        {
-            Ok(body) => body,
-            Err(error) => return body_context.error_response(&error, false),
-        };
-        let decoded = match inspect_proxy_request_body(
-            &state,
-            &body_context,
-            &parts.headers,
-            &body_bytes,
-            &path,
-            "model_block",
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) => return body_context.error_response(&error, false),
-        };
-        if let Some(requested_model) = extract_user_model_request_model(&app_type, &path, &decoded)
-            && state
-                .store
-                .is_requested_model_blocked(share_id, &app_type, &requested_model)
-        {
-            return requested_model_blocked_response(&app_type, &requested_model);
-        }
-        body = Body::from(body_bytes);
+        return response;
     }
     let continuation = if allow_overflow
         && let (Some(share), Some(buyer), Some(email)) = (
@@ -6108,18 +6183,15 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             api_user_id.as_deref(),
             api_user_email.as_deref(),
         ) {
-        let c = state.store.conn.lock().await;
-        crate::share_daily::usage::overflow_tx(
-            &c,
+        overflow::lookup(
+            &state,
             share,
             buyer,
             email,
-            Utc::now().timestamp_millis(),
+            crate::share_daily::usage::Reason::Quota,
         )
-        .unwrap_or_else(|e| {
-            warn!(error=%e, "Share continuation unavailable");
-            None
-        })
+        .await
+        .grant
     } else {
         None
     };
@@ -6840,6 +6912,36 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 guard.status = 503;
                 guard.error_kind = Some("upstream_error".into());
                 guard.terminal = Some("transport_error");
+            }
+            if allow_overflow
+                && let (Some(share), Some(buyer), Some(email)) = (
+                    route.share_id(),
+                    api_user_id.as_deref(),
+                    api_user_email.as_deref(),
+                )
+            {
+                if let Some(guard) = &mut share_llm_metrics_guard {
+                    guard.failure_code = Some(overflow::OFFLINE.into());
+                } else {
+                    crate::share_daily::outage::observe(
+                        share,
+                        Some(email),
+                        503,
+                        None,
+                        Some(overflow::OFFLINE),
+                    );
+                }
+                // The ingress context retains the original wire bytes. Only
+                // this send error, before headers, may replay them.
+                let response = Box::pin(overflow::disconnected(
+                    &state,
+                    &parts,
+                    Body::empty(),
+                    (share, buyer, email),
+                    &error_capture,
+                ))
+                .await;
+                return tunnel_failure(response, &state.proxy.request_body_budget);
             }
             return tunnel_failure(
                 simple_response(
@@ -8872,6 +8974,24 @@ struct ShareErrorCapture {
 }
 
 impl ShareErrorCapture {
+    fn request(
+        state: &ServerState,
+        parts: &axum::http::request::Parts,
+        request_source: &str,
+    ) -> Self {
+        Self {
+            history_scope: None,
+            store: state.store.clone(),
+            share_id: None,
+            skip: true,
+            method: parts.method.to_string(),
+            path: parts.uri.path().to_owned(),
+            request_id: None,
+            caller_email: None,
+            request_source: request_source.into(),
+        }
+    }
+
     fn simple(&self, status: StatusCode, reason: &str) -> Response {
         self.record_body(status, reason.as_bytes(), Some("text/plain"));
         simple_response(status, reason)

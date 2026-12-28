@@ -77,6 +77,7 @@ pub(super) fn ceiling_tx(c: &Connection, key: &str, ts: i64) -> Result<i64> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Setting {
     limit_usd: Option<i64>,
+    outage: Option<bool>,
     revision: i64,
     #[serde(default)]
     accept_paid_third_party: bool,
@@ -122,7 +123,7 @@ pub(crate) fn configure_tx(
         && subscription(c, key)?.as_deref() == Some(sub)
         && input.revision > 0
     {
-        return keys::update_tx(
+        keys::update_tx(
             c,
             buyer,
             key,
@@ -132,7 +133,11 @@ pub(crate) fn configure_tx(
                 revision: input.revision,
             },
             ts,
-        );
+        )?;
+        if let Some(outage) = input.outage {
+            c.execute("UPDATE share_daily_subscriptions SET overflow_outage=?1 WHERE id=?2 AND overflow_key_id=?3", params![outage, sub, key])?;
+        }
+        return Ok(());
     }
     keys::require_consent(input.accept_paid_third_party)?;
     if let Some(key) = old {
@@ -151,8 +156,8 @@ pub(crate) fn configure_tx(
         ts,
     )?;
     c.execute(
-        "UPDATE share_daily_subscriptions SET overflow_key_id=?1 WHERE id=?2 AND buyer_user_id=?3",
-        params![key, sub, buyer],
+        "UPDATE share_daily_subscriptions SET overflow_key_id=?1,overflow_outage=?4 WHERE id=?2 AND buyer_user_id=?3",
+        params![key, sub, buyer, input.outage.unwrap_or(true)],
     )?;
     Ok(())
 }
