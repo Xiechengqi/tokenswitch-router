@@ -16,6 +16,7 @@ import { Switch } from "./switch";
 import { card, daily, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
 import { canExpand, cost, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, PERIOD, planName, suggestedDailyUsd, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
 export function Subscriptions({
@@ -103,6 +104,18 @@ export function Subscriptions({
         </section>
       ) : null}
     </div>
+  );
+}
+
+/** A pointer shown with the low-quota warning only when switching is costly. */
+function SwitchedExtraNote({ s, now }: { s: Subscription; now: number }) {
+  const w = useWords();
+  const { data } = useDaily<DayUsage>(`me/subscriptions/${s.id}/usage?day=${Math.floor(now / DAY)}`, 0, 60_000);
+  if (!data || data.expired || !warnsAboutSwitchedExtra(data)) return null;
+  return (
+    <span className="mt-1 block">
+      {w("部分请求被换成更贵的模型回答。点“看花在哪了”能看到多用了多少。", "Some requests were answered by a more expensive model. “See where it went” shows how much extra they cost.")}
+    </span>
   );
 }
 
@@ -300,6 +313,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
           {quota === "exhausted"
             ? w(`${duration(s.resetsAtMs - now, w)}后恢复。`, `It resumes in ${duration(s.resetsAtMs - now, w)}.`)
             : w("用完后新请求会被拒绝，到重置后恢复。", "When it is gone, new requests are refused until the reset.")}
+          <SwitchedExtraNote s={s} now={now} />
         </Notice>
       ) : null}
       {active && s.exit?.allowed ? (

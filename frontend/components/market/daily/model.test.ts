@@ -6,7 +6,7 @@ import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn,
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
-  subscriptionLevel: null, models: [], totalDailyUsd: 300, availableDailyUsd: 120, soldParts: [60, 120],
+  subscriptionLevel: null, models: [], fixedModel: null, totalDailyUsd: 300, availableDailyUsd: 120, soldParts: [60, 120],
   minDailyUsd: 30, rateMilli: 40, whole: false, capacity: null, privateDays: 0, maxParallel: 10, maxBuyers: 10, uptimeMilli: 1000, uptimeDays: [],
   steady: true, blockedReason: null, trial: true, own: false, subscriptionId: null, ...over,
 });

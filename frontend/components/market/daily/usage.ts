@@ -7,8 +7,9 @@ import type { Words } from "./model";
 /** All amounts, including the model and request rows, are decimal pico-USD. */
 type Cost = { model: string; amount: string | null };
 type Tokens = { input: number; cached: number; output: number };
-type Model = Cost & { requests: number };
-type Request = Cost & Tokens & Pick<Call, "atMs" | "tool" | "status">;
+type Switched = { requests: number; extra: string | null; names: string[] };
+type Model = Cost & { requests: number; switched?: Switched };
+type Request = Cost & Tokens & Pick<Call, "atMs" | "tool" | "status"> & { requested?: string };
 export type DayUsage = { usedPicos: string } & ({ expired: true } | {
   expired: false;
   otherPicos: string;
@@ -42,6 +43,49 @@ export function largestRequest(call: Pick<Request, "amount" | "model" | "atMs" |
     `最贵的一次占 ${percent}%：${modelName(call.model)}，${at}，输出 ${output} Token`,
     `The largest request used ${percent}% of the day’s total. ${modelName(call.model)} at ${at}, ${output} output tokens.`,
   );
+}
+
+/** Two-decimal money for a positive or negative pico-USD difference. */
+function aboutDollars(picos: bigint) {
+  const size = picos < 0n ? -picos : picos;
+  const cents = (size + 5_000_000_000n) / 10_000_000_000n;
+  if (!cents) return "<$0.01";
+  return `$${(cents / 100n).toLocaleString("en-US")}.${String(cents % 100n).padStart(2, "0")}`;
+}
+
+/** A requested model without the release date tools add to its ID. */
+export const askedFor = (id: string) => modelName(id.replace(/-\d{8}$/, ""));
+
+/** Why requests under one model did not all ask for that model. */
+export function switchedText(m: Model, w: Words) {
+  const switched = m.switched;
+  if (!switched?.requests) return;
+  const names = [...new Set(switched.names.map(askedFor))].join(w("、", ", "));
+  const base = w(
+    `其中 ${switched.requests} 次请求的是 ${names}，由这个模型回答`,
+    `${switched.requests} ${switched.requests === 1 ? "request" : "requests"} asked for ${names} and ${switched.requests === 1 ? "was" : "were"} answered by this model`,
+  );
+  if (!switched.extra || BigInt(switched.extra) === 0n) return base;
+  const extra = BigInt(switched.extra);
+  return w(
+    `${base}，${extra > 0n ? "多用" : "少用"}约 ${aboutDollars(extra)}`,
+    `${base}, ${extra > 0n ? "costing" : "saving"} about ${aboutDollars(extra)}`,
+  );
+}
+
+/** The costly part of model switching, ignoring savings from other requests. */
+export function switchedExtra(day: DayUsage) {
+  if (day.expired) return 0n;
+  return day.models.reduce((sum, m) => {
+    const extra = BigInt(m.switched?.extra ?? 0);
+    return sum + (extra > 0n ? extra : 0n);
+  }, 0n);
+}
+
+export function warnsAboutSwitchedExtra(day: DayUsage) {
+  const extra = switchedExtra(day);
+  const used = BigInt(day.usedPicos);
+  return extra > 500_000_000_000n && used > 0n && extra * 5n >= used;
 }
 
 export function usageNotes(day: DayUsage, whole: boolean, w: Words) {

@@ -6,7 +6,7 @@ import { ShareConnectCredentials } from "@/components/dashboard/share-connect-di
 import { Dialog, muted } from "@/components/market/token/common";
 import { ApiError, testShareConnection } from "@/lib/api";
 import { primaryShareAccountApp } from "@/lib/share-app";
-import { useDaily, useNow, useTask, useWords } from "./common";
+import { FixedModel, useDaily, useNow, useTask, useWords } from "./common";
 import { callLine, failureCause, failureHint, ownTest, type Call, type TestWindow } from "./connection";
 import { planName, type Subscription } from "./model";
 
@@ -57,6 +57,7 @@ export function ConnectDialog({ s, close, changed }: { s: Subscription; close: (
   return (
     <Dialog title={w("接入工具", "Connect a tool")} subtitle={`${planName(s)} · ${s.shareName}`} close={close}>
       <ShareConnectCredentials shareId={s.shareId} subdomain={s.shareName} apps={[s.appType]} models={s.models} sampleModel={s.sampleModel}>
+        <FixedModel model={s.fixedModel} />
         <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-xs leading-5 [overflow-wrap:anywhere]">
           <h3 className="font-semibold text-slate-900">{w("确认接通", "Check the connection")}</h3>
           <div className="flex flex-wrap items-center gap-2">

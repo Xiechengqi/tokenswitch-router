@@ -13,7 +13,7 @@ import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import type { AlertCriteria } from "@/components/market/alerts/messages";
 import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
-import { Block, choice, chosen, Discount, discountText, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
+import { Block, choice, chosen, Discount, discountText, FixedModel, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
 import { shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
@@ -281,7 +281,7 @@ export function Shop({
             {buyable.map((item) => (
               <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
-                  <Who offered={item} tag={<>{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
+                  <Who offered={item} tag={<>{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="truncate">{item.shareName}</span>
                       <button
@@ -355,7 +355,7 @@ export function Shop({
               const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
-                  <Who offered={item}>
+                  <Who offered={item} tag={item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : undefined}>
                     {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
                   </Who>
                   {item.own ? (
@@ -381,7 +381,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
   const w = useWords();
   const down = item.uptimeMilli === null ? 0 : ((1000 - item.uptimeMilli) / 1000) * 7 * 24 * HOUR;
   const parts: [string, React.ReactNode][] = [
-    [w("可用模型", "Models"), item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")],
+    [w("可用模型", "Models"), <>{item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")}<FixedModel model={item.fixedModel} /></>],
     [
       w("你能得到", "What you get"),
       item.whole

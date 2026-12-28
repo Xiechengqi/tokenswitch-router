@@ -7,7 +7,7 @@ import { toolNames } from "../token/setup";
 import { modelName } from "../token/model-groups";
 import { choice, chosen, other, sub, useClock, useDaily, useWords } from "./common";
 import type { Subscription } from "./model";
-import { dollars, largestRequest, modelRows, usageNotes, type DayUsage } from "./usage";
+import { askedFor, dollars, largestRequest, modelRows, switchedText, usageNotes, type DayUsage } from "./usage";
 
 /** Mounted only while open. Each subscription refresh also refreshes the selected day. */
 export function Usage({ subscription, day }: { subscription: Subscription; day: number }) {
@@ -39,6 +39,7 @@ export function Usage({ subscription, day }: { subscription: Subscription; day: 
                   <span aria-hidden className="block h-1 overflow-hidden rounded-full bg-slate-100">
                     <span className="block h-full rounded-full bg-accent" style={{ width: `${Math.min(100, 100 * Number(m.amount) / (Number(detail.usedPicos) || 1))}%` }} />
                   </span>
+                  {switchedText(m, w) ? <span className="mt-0.5 block text-[11px] leading-4 text-slate-600 [overflow-wrap:anywhere]">{switchedText(m, w)}</span> : null}
                 </span>
                 <span className="font-semibold text-slate-900">{dollars(m.amount)}</span>
                 <span className="min-w-12 text-right">{w(`${m.requests} 次`, `${m.requests} ${m.requests === 1 ? "call" : "calls"}`)}</span>
@@ -67,6 +68,7 @@ export function Usage({ subscription, day }: { subscription: Subscription; day: 
                     <span>{w("输入", "In")} {tokens(r.input)}</span>
                     <span>{w("缓存", "Cached")} {tokens(r.cached)}</span>
                     <span>{w("输出", "Out")} {tokens(r.output)}</span>
+                    {r.requested ? <span className="[overflow-wrap:anywhere]">{w(`请求的是 ${askedFor(r.requested)}`, `Asked for ${askedFor(r.requested)}`)}</span> : null}
                     {r.tool && <span>{toolNames[r.tool]}</span>}
                     <span className={cn("ml-auto", ok ? "text-emerald-800" : "text-rose-800")}>
                       {ok ? w("成功", "OK") : w("失败", "Failed")} {r.status}

@@ -16,6 +16,13 @@ pub(super) struct Day {
 }
 
 #[derive(Default)]
+struct Switched {
+    requests: u64,
+    extra: Option<i128>,
+    names: BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
 struct Model {
     price: Option<ExecutionModelPrice>,
     amount: Option<i128>,
@@ -23,6 +30,7 @@ struct Model {
     input: u64,
     cached: u64,
     output: u64,
+    switched: Switched,
 }
 
 // Keep only the two short lists, even on a busy day.
@@ -103,6 +111,7 @@ impl Day {
         let mut logs = c.prepare(
             "SELECT COALESCE(started_at_ms,created_at*1000) AS at_ms,
                 lower(COALESCE(NULLIF(trim(actual_model),''),trim(model))),
+                COALESCE(NULLIF(trim(request_model),''),''),
                 COALESCE(NULLIF(trim(effective_service_tier),''),client_service_tier,'standard'),
                 input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
                 COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0),
@@ -125,24 +134,25 @@ impl Day {
             ],
             |r| {
                 let tier =
-                    ServiceTier::parse(&r.get::<_, String>(2)?).unwrap_or(ServiceTier::Standard);
+                    ServiceTier::parse(&r.get::<_, String>(3)?).unwrap_or(ServiceTier::Standard);
                 let n = |i: usize| r.get::<_, u64>(i);
-                let writes = n(6)?;
-                let short = n(7)?.min(writes);
-                let long = n(8)?.min(writes - short);
+                let writes = n(7)?;
+                let short = n(8)?.min(writes);
+                let long = n(9)?.min(writes - short);
                 let tokens = ValueTokens {
-                    fresh_input: n(3)?,
-                    output: n(4)?,
-                    cache_read: n(5)?,
+                    fresh_input: n(4)?,
+                    output: n(5)?,
+                    cache_read: n(6)?,
                     cache_write5m: short,
                     cache_write1h: long,
                     cache_write_unknown: writes - short - long,
                 };
-                let tool = views::tool(r.get::<_, Option<String>>(9)?.as_deref());
-                let status: i64 = r.get(10)?;
+                let tool = views::tool(r.get::<_, Option<String>>(10)?.as_deref());
+                let status: i64 = r.get(11)?;
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
                     tier,
                     tokens,
                     writes,
@@ -151,11 +161,21 @@ impl Day {
                 ))
             },
         )?;
+        let price_end = (self.end - 1) / 1000;
+        let canonical = |model: &str| {
+            let clean = model.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                return clean;
+            }
+            price_at(&clean, price_end)
+                .map(|price| price.price_key.clone())
+                .unwrap_or(clean)
+        };
         for row in rows {
-            let (at, key, tier, tokens, writes, tool, status) = row?;
+            let (at, key, requested, tier, tokens, writes, tool, status) = row?;
             let cached = tokens.cache_read + writes;
             let model = models.entry(key.clone()).or_insert_with_key(|key| Model {
-                price: price_at(key, (self.end - 1) / 1000).and_then(execution_price),
+                price: price_at(key, price_end).and_then(execution_price),
                 ..Default::default()
             });
             let amount = model
@@ -171,9 +191,27 @@ impl Day {
             model.cached += cached;
             model.output += tokens.output;
             model.requests += 1;
+            let switched = !key.is_empty()
+                && !requested.is_empty()
+                && canonical(&requested) != canonical(&key);
+            if switched {
+                model.switched.requests += 1;
+                *model.switched.names.entry(requested.clone()).or_default() += 1;
+                let requested_amount = price_at(&requested, price_end)
+                    .and_then(execution_price)
+                    .and_then(|price| price.price(tier.as_str(), &tokens).ok())
+                    .map(|price| price.usage_picos);
+                if let (Some(actual), Some(asked)) = (amount, requested_amount) {
+                    *model.switched.extra.get_or_insert(0) += actual - asked;
+                }
+            }
             let row = || {
-                json!({"atMs":at,"model":key,"tool":tool,"status":status,
-                "input":tokens.fresh_input,"cached":cached,"output":tokens.output,"amount":amount.map(|n|n.to_string())})
+                let mut row = json!({"atMs":at,"model":key,"tool":tool,"status":status,
+                "input":tokens.fresh_input,"cached":cached,"output":tokens.output,"amount":amount.map(|n|n.to_string())});
+                if switched {
+                    row["requested"] = json!(requested);
+                }
+                row
             };
             keep(&mut latest, at, row);
             keep(&mut expensive, (amount, at), row);
@@ -185,9 +223,19 @@ impl Day {
         let models: Vec<_> = models
             .into_iter()
             .map(|(name, m)| {
+                let mut names: Vec<_> = m.switched.names.iter().collect();
+                names.sort_by(|(a, a_count), (b, b_count)| {
+                    b_count.cmp(a_count).then_with(|| a.cmp(b))
+                });
+                let names: Vec<_> = names.into_iter().take(3).map(|(name, _)| name).collect();
                 json!({
                     "model": name, "amount": m.amount.map(|n|n.to_string()), "requests":m.requests,
-                    "input":m.input, "cached":m.cached, "output":m.output
+                    "input":m.input, "cached":m.cached, "output":m.output,
+                    "switched": {
+                        "requests": m.switched.requests,
+                        "extra": m.switched.extra.map(|n|n.to_string()),
+                        "names": names,
+                    }
                 })
             })
             .collect();

@@ -39,6 +39,12 @@
 
 不能立即扩容时，提醒提供“去 Token 市场按量用”链接到 `/token-market/`。这不是自动迁移，也不改变 Share 订阅。
 
+## 固定模型说明（Fixed-model notice）
+
+有些每日额度 Share 固定由一个模型回答。购买前，列表会标出「固定模型」/“One model”，购买、调整额度和接入工具时也会说明：无论工具请求哪个模型，都由这个模型回答，并按它的价格扣额度。购买后，「花在哪了」会写明哪些请求原本想要另一个模型、实际由这个模型回答，以及能估算时因此多用或少用了多少钱；如果这部分明显推高当天用量，额度快用完或已用完的提醒会指向这里。
+
+Some daily-quota Shares are always answered by one model. Before buying, the list marks them “One model”, and the purchase, quota-change and connection dialogs say that whichever model the tool requests, this model answers and its price is what the quota pays. After buying, “Where it went” shows which requests asked for another model, that this model answered them, and—when prices are known—about how much more or less that cost. When this visibly contributes to the day’s usage, the low-quota and used-up warnings point there.
+
 ## 验证边界
 
 单元测试覆盖整数阈值、跨阈值直接到 100%、同阈值重复上报、次日重发、扩容后按新额度重发、试用/整租/已结束/旧日期排除，以及邮件深链和事实行。通知发送本身不阻塞计量；验收时不得用删除通知记录或修改迁移的方式清理队列。

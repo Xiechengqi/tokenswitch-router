@@ -28,6 +28,7 @@ function promised(plan: Pick<Plan, "subscriptionLevel" | "category" | "appType">
     providerIdentity: providerCategoryIdentity(known, locale),
     subscriptionLevel: plan.subscriptionLevel,
     models: [],
+    fixedModel: null,
   };
 }
 

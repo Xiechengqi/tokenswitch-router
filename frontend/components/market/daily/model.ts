@@ -34,6 +34,8 @@ export type Offered = {
   providerIdentity: PublicProviderIdentity | null;
   subscriptionLevel: string | null;
   models: string[];
+  /** The one model answering everything when the Share fixes it, else null. */
+  fixedModel: string | null;
 };
 /** One row of the shop. */
 export type Item = Offered & {

@@ -10,6 +10,7 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
+import { modelName } from "@/components/market/token/model-groups";
 import { discountText as inputText, editDiscount, type DiscountDraft } from "@/components/market/token/pricing";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
@@ -127,6 +128,20 @@ function Peers({ rate, peers }: { rate: number; peers: number[] }) {
       <p aria-hidden className={cn(sub, "flex max-w-lg justify-between")}><span>{w("便宜 ", "Lower ")}{discountText(Math.max(1, low), w)}</span><span>{w("贵 ", "Higher ")}{discountText(high, w)}</span></p>
       <p className={cn(sub, "tabular-nums")}>{w(`同类 ${peers.length} 个在售，你的价格从低到高排第 ${rank}。`, `${peers.length} of this kind on sale; yours is number ${rank} from the lowest.`)}</p>
     </div>
+  );
+}
+
+/** For a Share that answers everything with one model. */
+function SellerFixedModel({ model }: { model: string | null }) {
+  const w = useWords();
+  if (!model) return null;
+  return (
+    <p className={cn(sub, "[overflow-wrap:anywhere]")}>
+      {w(
+        `这个 Share 固定由 ${modelName(model)} 回答：买家工具的小任务也按它的价格扣额度。想让买家自己选模型，在 Client 的供应商设置里把「模型策略」改成「模型透传」。`,
+        `This Share is always answered by ${modelName(model)}: even small background requests use the buyer's quota at its price. To let buyers choose the model, set “Model policy” to “Pass through” in the provider settings on the Client.`,
+      )}
+    </p>
   );
 }
 
@@ -281,6 +296,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
             </p>
           )}
         </div>
+        <SellerFixedModel model={share.fixedModel} />
         {whole ? (
           <>
             <PriceField prefix="daily-new" price={price} capacity={share.capacity} />
@@ -578,6 +594,7 @@ function Edit({ offer, policy, peers, close, done }: { offer: Offer; policy: Pol
         </>
       }
     >
+      <SellerFixedModel model={offer.fixedModel} />
       {offer.whole ? (
         <PriceField prefix="daily-edit" price={price} capacity={offer.capacity} />
       ) : (

@@ -15,6 +15,7 @@ struct Shown {
     provider: Value,
     identity: Value,
     models: Vec<String>,
+    fixed_model: Option<String>,
     subscription_level: Option<String>,
 }
 
@@ -37,6 +38,11 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
         .cloned()
         .collect();
     models.dedup();
+    let fixed_model = capability.as_ref().and_then(|capability| {
+        (capability.model_mode == "fixed")
+            .then(|| capability.upstream_model.clone())
+            .flatten()
+    });
     Ok(Shown {
         name,
         parallel_limit,
@@ -45,6 +51,7 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
         }),
         identity,
         models,
+        fixed_model,
         subscription_level: capability.and_then(|capability| capability.subscription_level),
     })
 }
@@ -174,6 +181,7 @@ pub(crate) fn catalog(
             "providerIdentity": shown.identity,
             "subscriptionLevel": shown.subscription_level,
             "models": shown.models,
+            "fixedModel": shown.fixed_model,
             "totalDailyUsd": o.total,
             "availableDailyUsd": left,
             "soldParts": parts,
@@ -253,6 +261,7 @@ fn summary(
         "providerIdentity": shown.identity,
         "subscriptionLevel": shown.subscription_level,
         "models": shown.models,
+        "fixedModel": shown.fixed_model,
         "refundedUnits": number(refunded),
         "currentDailyUsd": s.current,
         "nextDailyUsd": s.next(),
@@ -573,6 +582,7 @@ pub(super) fn candidates(
                 "provider": shown.provider,
                 "providerIdentity": shown.identity,
                 "subscriptionLevel": shown.subscription_level,
+                "fixedModel": shown.fixed_model,
                 "parallelLimit": share.parallel_limit,
                 "offerId": listed,
                 "capacity": usage::capacity(c, &id, ts)?,
@@ -651,6 +661,7 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         "providerIdentity": shown.identity,
         "subscriptionLevel": shown.subscription_level,
         "models": shown.models,
+        "fixedModel": shown.fixed_model,
         "status": o.status,
         "revision": o.revision,
         "whole": o.whole,

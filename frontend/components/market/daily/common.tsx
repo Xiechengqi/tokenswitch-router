@@ -9,6 +9,7 @@ import { discountText } from "./share";
 import { ApiError, parseJson } from "@/lib/api";
 import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
+import { modelName } from "@/components/market/token/model-groups";
 import { explain } from "./messages";
 import { percent, planName, STEP, type Offered } from "./model";
 
@@ -143,6 +144,17 @@ export function Notice({ title, children, action, compact, tone = "warn" }: { ti
       <div className="min-w-0 flex-1 basis-64"><strong className="block font-semibold">{title}</strong>{children}</div>
       {action}
     </div>
+  );
+}
+
+export function FixedModel({ model }: { model: string | null | undefined }) {
+  const w = useWords();
+  if (!model) return null;
+  const name = modelName(model);
+  return (
+    <p className={cn(sub, "[overflow-wrap:anywhere]")}>
+      {w(`不管工具请求哪个模型，都由 ${name} 回答，并按它的价格扣额度。`, `Whichever model a tool asks for, ${name} answers and its price is what your quota pays.`)}
+    </p>
   );
 }
 

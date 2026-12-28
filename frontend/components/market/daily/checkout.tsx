@@ -10,7 +10,7 @@ import { clearBalanceErrand } from "@/lib/balance-errand";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { suggestedTopupAmount } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
-import { Block, daily, discountText, Facts, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
+import { Block, daily, discountText, Facts, FixedModel, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
 import { endReason, explain } from "./messages";
 import { charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
 import { ConnectDialog } from "./connect-dialog";
@@ -212,6 +212,7 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
         />
         <Balance quote={quote} amount={total} />
       </div>
+      <FixedModel model={item.fixedModel} />
       <Points>
         {(item.whole ? [
           w("租期内这个账号不会再卖给别人，也不对外免费开放。", "For the whole time nobody else can buy or use the account."),
@@ -323,6 +324,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
       }
     >
       <p className="leading-6 text-slate-700">{w(`给你 ${amount} 额度，${policy.trialHours} 小时内有效，不收费。`, `${amount} of quota for ${policy.trialHours} hours, free of charge.`)}</p>
+      <FixedModel model={item.fixedModel} />
       <Points>
         {[
           w("用完或到时间就停止，不会自动扣款。", "It stops when used up or out of time. Nothing is charged."),

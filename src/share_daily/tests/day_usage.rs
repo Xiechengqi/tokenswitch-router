@@ -60,7 +60,8 @@ fn prices_once_per_call_and_merges_tiers_without_losing_fractional_micros() {
     assert_eq!(sum(&v["requests"]["latest"]), total);
     assert_eq!(
         v["models"][0],
-        json!({"model":"a","requests":2,"amount":"3000010125000","input":2_000_000,"cached":1,"output":5})
+        json!({"model":"a","requests":2,"amount":"3000010125000","input":2_000_000,"cached":1,"output":5,
+        "switched":{"requests":0,"extra":null,"names":[]}})
     );
     assert_eq!(v["requests"]["expensive"][0]["atMs"], T + 1);
     assert_eq!(v["requests"]["latest"][0]["tool"], "claude");
@@ -163,4 +164,49 @@ fn lists_are_bounded_independently_and_expiry_keeps_only_the_meter() {
         day.expired_view(),
         json!({"usedPicos":"1000000000000","expired":true})
     );
+}
+
+#[test]
+fn switched_requests_keep_the_asked_model_alias_rules_and_price_difference() {
+    use crate::model_price_catalog::PricingCatalog;
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    log(&c, "switched", T, "opus", 1_000_000);
+    log(&c, "same-date", T + 1, "opus", 1_000_000);
+    log(&c, "same-case", T + 2, "opus", 1_000_000);
+    log(&c, "unpriced", T + 3, "opus", 1_000_000);
+    c.execute_batch(
+        "UPDATE share_request_logs SET request_model='haiku-20251001' WHERE request_id='switched';
+        UPDATE share_request_logs SET request_model='opus-20260101' WHERE request_id='same-date';
+        UPDATE share_request_logs SET request_model='OPUS' WHERE request_id='same-case';
+        UPDATE share_request_logs SET request_model='made-up-small' WHERE request_id='unpriced';",
+    )
+    .unwrap();
+    let rates = |input| OwnerRates {
+        input,
+        output: 0,
+        cache_read: 0,
+        cache_write_5m: 0,
+        cache_write_1h: None,
+    };
+    let catalog = PricingCatalog::for_tests(vec![
+        owner_model_price("opus", "", &rates(4_000_000)),
+        owner_model_price("haiku", "", &rates(1_000_000)),
+    ]);
+    let day = breakdown::Day::read(&c, Some("ann"), &id, day_of(T), T + 4, 30).unwrap();
+    let v = day
+        .view(&c, |model, at| {
+            catalog.lookup(model, at).map(|(_, price)| price)
+        })
+        .unwrap();
+    assert_eq!(
+        v["models"][0]["switched"],
+        json!({"requests":2,"extra":"3000000000000","names":["haiku-20251001","made-up-small"]})
+    );
+    let rows = v["requests"]["latest"].as_array().unwrap();
+    let asked = |at| rows.iter().find(|row| row["atMs"] == at).unwrap()["requested"].clone();
+    assert_eq!(asked(T), json!("haiku-20251001"));
+    assert_eq!(asked(T + 1), Value::Null);
+    assert_eq!(asked(T + 2), Value::Null);
+    assert_eq!(asked(T + 3), json!("made-up-small"));
 }
