@@ -1,4 +1,4 @@
-import { authFetch } from "@/lib/auth";
+import { authBearerHeaders, authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 
 export type MarketFinanceReadiness = {
@@ -31,6 +31,36 @@ export type MarketWallet = {
 };
 
 export type MarketWalletPage<T> = { items: T[]; nextCursor: string | null };
+
+type StatementSpend = { grossUnits: string; refundUnits: string; netUnits: string; count: number };
+
+export type StatementItem = StatementSpend & Pick<MarketWalletTransaction, "kind" | "market" | "title"> & {
+  targetId?: string;
+  models?: (StatementSpend & { model: string | null })[];
+};
+
+export type MarketWalletStatement = {
+  month: string;
+  months: string[];
+  count: number;
+  openingUnits: string;
+  closingUnits: string;
+  topupUnits: string;
+  topupReversalUnits: string;
+  externalRefundUnits: string;
+  incomeUnits: string;
+  transferInUnits: string;
+  transferOutUnits: string;
+  voucherUnits: string;
+  voucherIssueUnits: string;
+  voucherRedeemUnits: string;
+  otherUnits: string;
+  otherInUnits: string;
+  otherOutUnits: string;
+  spend: StatementSpend;
+  previousNetUnits: string | null;
+  items: StatementItem[];
+};
 
 export type UpcomingCharge = {
   atMs: number;
@@ -404,6 +434,35 @@ export async function getUpcomingCharges() {
   return parseJson<UpcomingCharges | null>(
     await authFetch("/v1/market-wallet/upcoming", { cache: "no-store" }),
   );
+}
+
+export async function getWalletStatement(month: string, signal: AbortSignal) {
+  return parseJson<MarketWalletStatement>(
+    await authFetch(`/v1/market-wallet/statement?${new URLSearchParams({ month })}`, { cache: "no-store", signal }),
+  );
+}
+
+export async function downloadWalletStatement(month: string, locale: string, count: number) {
+  const path = `/v1/market-wallet/statement.csv?${new URLSearchParams({ month, locale })}`;
+  const anchor = document.createElement("a");
+  anchor.download = `wallet-${month}.csv`;
+  // Cookie sessions can stream straight through the browser download manager.
+  // A bearer session needs authFetch. Never put its credentials in the URL.
+  if (!authBearerHeaders().Authorization) {
+    anchor.href = path;
+    anchor.click();
+    return;
+  }
+  const browser = window as Window & {
+    showSaveFilePicker?: (options: { suggestedName: string }) => Promise<FileSystemFileHandle>;
+  };
+  const file = count > 512 && await browser.showSaveFilePicker?.({ suggestedName: anchor.download });
+  const response = await authFetch(path, { cache: "no-store" });
+  if (!response.ok) await parseJson(response);
+  if (file && response.body) return response.body.pipeTo(await file.createWritable());
+  anchor.href = URL.createObjectURL(await response.blob());
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(anchor.href), 30_000);
 }
 
 export async function getMarketProviderFinance() {

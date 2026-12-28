@@ -431,6 +431,22 @@ impl Connection {
         }
     }
 
+    /// A clone shares the underlying SQLite handle and transaction. Use a
+    /// separate handle for large reads outside the store's connection mutex.
+    pub(crate) fn open_reader(&self) -> Result<Self> {
+        let database = self.database.clone();
+        let inner = database_runtime().run(self.mode, async move { Ok(database.connect()?) })?;
+        let reader = Self {
+            inner,
+            ..self.clone()
+        };
+        if self.mode == ConnectionMode::Local {
+            reader.pragma_update(None, "query_only", true)?;
+            reader.pragma_update(None, "busy_timeout", 5_000_i64)?;
+        }
+        Ok(reader)
+    }
+
     pub fn sync_handle(&self) -> DatabaseSyncHandle {
         DatabaseSyncHandle {
             database: self.database.clone(),

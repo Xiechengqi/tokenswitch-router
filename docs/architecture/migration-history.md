@@ -344,3 +344,4 @@ separate and is not versioned here.
 | 0212 | `0212_share_daily_periods.sql` | Add current and next daily quota terms (7 or 30 days) and the seller’s seven-day option. Existing subscriptions keep 30 days. |
 | 0213 | `0213_share_daily_seller_record.sql` | Index paid subscriptions by seller, effective base lots by expiry and delivered subscription days for the read-only seller record. |
 | 0214 | `0214_market_todos.sql` | Index upcoming daily renewals, open voucher cases and unresolved Client compensation claims for the read-only notification checklist. |
+| 0215 | `0215_wallet_statement.sql` | Index wallet postings by user, time and journal. Cover journal and Token order lookups for monthly statements and CSV exports. / 为月账单和 CSV 导出增加钱包分录、流水和 Token 订单索引。 |

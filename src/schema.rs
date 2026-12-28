@@ -665,6 +665,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0213_share_daily_seller_record.sql"),
     ),
     (214, include_str!("../schema/0214_market_todos.sql")),
+    (215, include_str!("../schema/0215_wallet_statement.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

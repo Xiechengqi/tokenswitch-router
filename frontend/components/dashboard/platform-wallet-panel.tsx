@@ -26,6 +26,7 @@ import { WalletVoucherRedeem } from "@/components/market/wallet-voucher-redeem";
 import { WalletTransferPanel } from "@/components/dashboard/wallet-transfer-panel";
 import { WalletBalanceHero } from "@/components/wallet/wallet-balance-hero";
 import { WalletUpcomingCharges } from "@/components/wallet/upcoming-charges";
+import { WalletStatement } from "@/components/wallet/wallet-statement";
 import { WalletLedger, unitsToDollarInput } from "@/components/wallet/wallet-ledger";
 import { WalletOwnerAudit, WALLET_AUDIT_ID } from "@/components/wallet/wallet-owner-audit";
 import { WalletPendingActions } from "@/components/wallet/wallet-pending-actions";
@@ -304,6 +305,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
       </div>
 
       {isOwner ? <WalletOwnerAudit onChanged={reload} /> : null}
+      {wallet.hasWalletActivity && <WalletStatement version={wallet.version} held={wallet.heldUnits !== "0"} />}
       {wallet.canTopup || wallet.hasWalletActivity ? (
         <WalletLedger
           topups={data.topups}

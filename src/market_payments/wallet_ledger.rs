@@ -6,8 +6,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{AppError, Connection, Page, db_error, params};
-use crate::db::{self, OptionalExtension, Row};
+use crate::db::{self, Row};
 
+pub(super) mod statement;
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +16,7 @@ const PAGE_SIZE: usize = 50;
 const MAX_DAYS: usize = 31;
 const AFTER_HISTORY: &str = "9999-12-31T24";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Market {
     Token,
@@ -271,7 +272,7 @@ pub(super) fn upcoming_tx(conn: &Connection, user: &str, now: i64) -> Result<Val
                 )
             }
             Source::Monthly { contract, client } => {
-                let subject = service_subject(conn, user, "platform_contract", contract)?;
+                let subject = lookup_service_subject(conn, user, "platform_contract", contract)?;
                 let kind = if *client {
                     Kind::ClientRenewal
                 } else {
@@ -292,131 +293,96 @@ pub(super) fn upcoming_tx(conn: &Connection, user: &str, now: i64) -> Result<Val
     Ok(view)
 }
 
-// Older Share seats and Client leases share the contract ledger. Follow
-// primary keys only for these rows, never for each Token order.
-fn service_subject(conn: &Connection, user: &str, source: &str, id: &str) -> db::Result<Subject> {
-    let contract = match source {
-        "platform_period" => "SELECT contract_id FROM market_platform_periods WHERE id=?1",
-        "platform_termination" | "platform_contract" => "SELECT ?1",
-        "monthly_segment" => {
-            "SELECT p.contract_id FROM market_platform_monthly_segments s
-            JOIN market_platform_periods p ON p.id=s.period_id WHERE s.id=?1"
-        }
-        "metered_batch" => "SELECT contract_id FROM market_usage_posting_batches WHERE id=?1",
-        "metered_accrual" => {
-            "SELECT contract_id FROM market_delivery_slices
-            WHERE source_kind='metered_accrual' AND source_id=?1"
-        }
-        "service_dispute" => "SELECT contract_id FROM market_service_disputes WHERE id=?1",
-        "client_termination" | "client_compensation" => {
-            return client_subject(conn, user, id, source == "client_compensation");
-        }
-        "share_termination" | "share_compensation" | "share_addon" => {
-            return seat_subject(conn, user, source, id);
-        }
-        "earning_conversion" => {
-            // One conversion can contain both products. Don't attribute its
-            // entire value to either market in that case.
-            let product = conn.query_row(
-                "SELECT CASE WHEN min(s.contract_kind)=max(s.contract_kind)
-                              THEN min(s.contract_kind) END
-                 FROM market_earning_conversion_allocations a
-                 JOIN market_provider_earning_lots l ON l.id=a.earning_lot_id
-                 JOIN market_delivery_slices s ON s.id=l.delivery_slice_id
-                 WHERE a.conversion_id=?1 AND l.provider_user_id=?2",
-                params![id, user],
-                |r| r.get::<_, Option<String>>(0),
-            )?;
-            return Ok(Subject {
-                market: product.as_deref().and_then(product_market),
-                ..Subject::default()
-            });
-        }
-        _ => return Ok(Subject::default()),
+// One indexed projection for individual bills, upcoming charges and bulk reads.
+// ?1 is the viewer. Return a single nullable tuple so a missing historical
+// contract never drops or multiplies a journal in the outer query.
+const SERVICE_SUBJECT: &str = "
+    CASE j.source_kind
+    WHEN 'client_termination' THEN (
+        SELECT json_array('client_host',coalesce(l.host_label,r.client_subdomain,l.alias),coalesce(r.id,l.id))
+        FROM client_market_terminations t
+        LEFT JOIN client_market_rental_identities r ON r.installation_id=t.installation_id AND r.buyer_user_id=?1
+        LEFT JOIN online_client_leases l ON l.id=t.installation_id AND l.buyer_id=?1
+        WHERE t.id=j.source_id AND t.buyer_user_id=?1)
+    WHEN 'client_compensation' THEN (
+        SELECT json_array('client_host',coalesce(l.host_label,r.client_subdomain,l.alias),NULL)
+        FROM client_market_terminations t
+        LEFT JOIN client_market_rental_identities r ON r.installation_id=t.installation_id
+        LEFT JOIN online_client_leases l ON l.id=t.installation_id
+        WHERE t.id=j.source_id AND t.provider_user_id=?1)
+    WHEN 'share_addon' THEN (
+        SELECT json_array('share',sh.subdomain,a.subscription_id) FROM share_addon_orders a
+        LEFT JOIN shares sh ON sh.share_id=a.share_id WHERE a.id=j.source_id AND a.buyer_id=?1)
+    WHEN 'share_compensation' THEN (
+        SELECT json_array('share',sh.subdomain,NULL) FROM share_termination_income i
+        JOIN share_market_terminations t ON t.id=i.termination_id
+        LEFT JOIN shares sh ON sh.share_id=t.share_id WHERE i.id=j.source_id AND i.provider_user_id=?1)
+    WHEN 'share_termination' THEN (
+        SELECT json_array('share',sh.subdomain,t.subscription_id) FROM share_market_terminations t
+        LEFT JOIN shares sh ON sh.share_id=t.share_id WHERE t.id=j.source_id AND t.buyer_user_id=?1)
+    WHEN 'earning_conversion' THEN (
+        SELECT json_array(CASE WHEN min(s.contract_kind)=max(s.contract_kind)
+                    THEN min(s.contract_kind) END,NULL,NULL)
+        FROM market_earning_conversion_allocations a
+        JOIN market_provider_earning_lots l ON l.id=a.earning_lot_id
+        JOIN market_delivery_slices s ON s.id=l.delivery_slice_id
+        WHERE a.conversion_id=j.source_id AND l.provider_user_id=?1)
+    ELSE (
+        SELECT json_array(c.product_kind,
+            CASE c.product_kind WHEN 'share' THEN sh.subdomain
+                 ELSE coalesce(l.host_label,r.client_subdomain,l.alias) END,
+            CASE c.product_kind WHEN 'share' THEN s.id ELSE coalesce(r.id,l.id) END)
+        FROM market_platform_contracts c
+        LEFT JOIN share_market_subscriptions s ON c.product_kind='share'
+            AND s.id=c.product_ref AND s.renter_user_id=?1
+        LEFT JOIN shares sh ON sh.share_id=s.share_id
+        LEFT JOIN client_market_rental_identities r ON c.product_kind='client_host'
+            AND r.installation_id=c.product_ref AND r.buyer_user_id=?1
+        LEFT JOIN online_client_leases l ON c.product_kind='client_host'
+            AND l.id=c.product_ref AND l.buyer_id=?1
+        WHERE c.buyer_user_id=?1 AND c.id=CASE j.source_kind
+            WHEN 'platform_period' THEN (SELECT contract_id FROM market_platform_periods WHERE id=j.source_id)
+            WHEN 'platform_termination' THEN j.source_id
+            WHEN 'platform_contract' THEN j.source_id
+            WHEN 'monthly_segment' THEN (SELECT p.contract_id FROM market_platform_monthly_segments ms
+                JOIN market_platform_periods p ON p.id=ms.period_id WHERE ms.id=j.source_id)
+            WHEN 'metered_batch' THEN (SELECT contract_id FROM market_usage_posting_batches WHERE id=j.source_id)
+            WHEN 'metered_accrual' THEN (SELECT contract_id FROM market_delivery_slices
+                WHERE source_kind='metered_accrual' AND source_id=j.source_id)
+            WHEN 'service_dispute' THEN (SELECT contract_id FROM market_service_disputes WHERE id=j.source_id)
+        END)
+    END";
+
+fn service_subject(source: &str, data: Option<String>) -> db::Result<Subject> {
+    let (product, title, target_id): (Option<String>, Option<String>, Option<String>) = data
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| db::Error::Runtime(format!("invalid wallet subject: {e}")))?
+        .unwrap_or_default();
+    let market = match source {
+        "client_termination" | "client_compensation" => Some(Market::Client),
+        "share_termination" | "share_compensation" | "share_addon" => Some(Market::Share),
+        _ => product.as_deref().and_then(product_market),
     };
-    // product_ref is the subscription or lease ID. The rental audit record
-    // survives a rename or removal of the original host.
+    Ok(Subject {
+        market,
+        title,
+        target_id,
+    })
+}
+
+fn lookup_service_subject(
+    conn: &Connection,
+    user: &str,
+    source: &str,
+    id: &str,
+) -> db::Result<Subject> {
     conn.query_row(
-        &format!(
-            "SELECT c.product_kind,
-                    CASE c.product_kind WHEN 'share' THEN sh.subdomain
-                         ELSE coalesce(l.host_label, r.client_subdomain, l.alias) END,
-                    CASE c.product_kind WHEN 'share' THEN s.id ELSE coalesce(r.id,l.id) END
-             FROM market_platform_contracts c
-             LEFT JOIN share_market_subscriptions s ON c.product_kind='share'
-                 AND s.id=c.product_ref AND s.renter_user_id=?2
-             LEFT JOIN shares sh ON sh.share_id=s.share_id
-             LEFT JOIN client_market_rental_identities r ON c.product_kind='client_host'
-                 AND r.installation_id=c.product_ref AND r.buyer_user_id=?2
-             LEFT JOIN online_client_leases l ON c.product_kind='client_host'
-                 AND l.id=c.product_ref AND l.buyer_id=?2
-             WHERE c.id=({contract}) AND c.buyer_user_id=?2"
-        ),
-        params![id, user],
-        |r| {
-            Ok(Subject {
-                market: product_market(&r.get::<_, String>(0)?),
-                title: r.get(1)?,
-                target_id: r.get(2)?,
-            })
-        },
+        &format!("SELECT {SERVICE_SUBJECT} FROM (SELECT ?2 AS source_kind, ?3 AS source_id) j"),
+        params![user, source, id],
+        |r| service_subject(source, r.get(0)?),
     )
-    .optional()
-    .map(Option::unwrap_or_default)
-}
-
-fn client_subject(conn: &Connection, user: &str, id: &str, seller: bool) -> db::Result<Subject> {
-    let mut subject = Subject {
-        market: Some(Market::Client),
-        ..Subject::default()
-    };
-    if let Some((name, record)) = conn
-        .query_row(
-            "SELECT coalesce(l.host_label,r.client_subdomain,l.alias),
-                CASE WHEN t.buyer_user_id=?2 THEN coalesce(r.id,l.id) END
-         FROM client_market_terminations t
-         LEFT JOIN client_market_rental_identities r ON r.installation_id=t.installation_id
-         LEFT JOIN online_client_leases l ON l.id=t.installation_id
-         WHERE t.id=?1 AND CASE WHEN ?3 THEN t.provider_user_id ELSE t.buyer_user_id END=?2",
-            params![id, user, seller],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-    {
-        subject.title = name;
-        subject.target_id = record;
-    }
-    Ok(subject)
-}
-
-fn seat_subject(conn: &Connection, user: &str, source: &str, id: &str) -> db::Result<Subject> {
-    let mut subject = Subject {
-        market: Some(Market::Share),
-        ..Subject::default()
-    };
-    let sql = match source {
-        "share_addon" => {
-            "SELECT sh.subdomain,a.subscription_id FROM share_addon_orders a
-            LEFT JOIN shares sh ON sh.share_id=a.share_id WHERE a.id=?1 AND a.buyer_id=?2"
-        }
-        "share_compensation" => {
-            "SELECT sh.subdomain,NULL FROM share_termination_income i
-            JOIN share_market_terminations t ON t.id=i.termination_id
-            LEFT JOIN shares sh ON sh.share_id=t.share_id WHERE i.id=?1 AND i.provider_user_id=?2"
-        }
-        _ => {
-            "SELECT sh.subdomain,t.subscription_id FROM share_market_terminations t
-            LEFT JOIN shares sh ON sh.share_id=t.share_id WHERE t.id=?1 AND t.buyer_user_id=?2"
-        }
-    };
-    if let Some((name, subscription)) = conn
-        .query_row(sql, params![id, user], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?
-    {
-        subject.title = name;
-        subject.target_id = subscription;
-    }
-    Ok(subject)
 }
 
 #[derive(Default)]
@@ -425,6 +391,22 @@ struct Daily {
     renewal: bool,
     whole: bool,
     group: bool,
+}
+
+impl Daily {
+    fn from_lot(
+        part: Option<String>,
+        period: Option<i64>,
+        whole: Option<bool>,
+        group: bool,
+    ) -> Self {
+        Self {
+            expand: part.as_deref() == Some("expand"),
+            renewal: period.is_some_and(|seq| seq > 1),
+            whole: whole.unwrap_or_default(),
+            group,
+        }
+    }
 }
 
 fn classify(source: &str, action: &str, delta: i64, market: Option<Market>, daily: &Daily) -> Kind {
@@ -517,12 +499,7 @@ fn entry(
             }
         }
         "share_daily" | "share_daily_day" => {
-            daily = Daily {
-                expand: row.get::<_, Option<String>>(8)?.as_deref() == Some("expand"),
-                renewal: row.get::<_, Option<i64>>(9)?.is_some_and(|seq| seq > 1),
-                whole: row.get::<_, Option<bool>>(11)?.unwrap_or_default(),
-                group: row.get(14)?,
-            };
+            daily = Daily::from_lot(row.get(8)?, row.get(9)?, row.get(11)?, row.get(14)?);
             if source_kind == "share_daily_day" {
                 if !raw {
                     detail.day = Some(day.to_owned());
@@ -537,7 +514,7 @@ fn entry(
                 target_id: row.get(12)?,
             }
         }
-        _ => service_subject(conn, user, &source_kind, &row.get::<_, String>(2)?)?,
+        _ => lookup_service_subject(conn, user, &source_kind, &row.get::<_, String>(2)?)?,
     };
     let kind = if legacy_trade {
         Kind::LegacyTrade

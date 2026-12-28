@@ -289,6 +289,7 @@ pub(crate) fn require_current_offer_rail(
 pub fn router() -> Router<ServerState> {
     Router::new()
         .route("/v1/market-wallet", get(get_wallet))
+        .merge(wallet_ledger::statement::routes())
         .route("/v1/market-wallet/upcoming", get(get_upcoming))
         .route(
             "/v1/market-wallet/transactions",

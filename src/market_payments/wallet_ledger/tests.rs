@@ -8,13 +8,20 @@ const Z: &str = "2026-10-01T00:00:00Z";
 const OFFSET: &str = "2026-10-01T23:59:59.999+00:00";
 const NEXT: &str = "2026-10-02T00:00:00+00:00";
 
-fn topup(c: &Connection, user: &str, id: &str, time: &str) -> String {
+pub(super) fn topup(c: &Connection, user: &str, id: &str, time: &str) -> String {
     credit_verified_topup_tx(c, user, id, 100, id, time)
         .unwrap()
         .id
 }
 
-fn debit(c: &Connection, source: &str, id: &str, action: &str, amount: i64, time: &str) -> String {
+pub(super) fn debit(
+    c: &Connection,
+    source: &str,
+    id: &str,
+    action: &str,
+    amount: i64,
+    time: &str,
+) -> String {
     debit_available_tx(
         c,
         "buyer",
@@ -138,7 +145,7 @@ fn token_requests_net_both_accounts_and_keep_refunds_and_income_separate() {
     assert_eq!(raw.iter().filter(|r| r.kind == Kind::TokenUsage).count(), 5);
 }
 
-fn daily_share(c: &Connection, id: &str, name: &str) {
+pub(super) fn daily_share(c: &Connection, id: &str, name: &str) {
     c.execute(
         "INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,
          subdomain,app_type,enabled_codex,token_limit,parallel_limit,tokens_used,requests_count,
