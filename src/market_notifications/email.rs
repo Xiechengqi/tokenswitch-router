@@ -430,20 +430,17 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
     let client_action = client::action(item);
+    let refund = item.event_kind == "share_daily_refunded" && p["items"].is_array();
     let daily;
     let voucher;
     let (title, intro) = match item.event_kind.as_str() {
-        _ if client_action.is_some() => {
+        _ if client_action.is_some() || refund => {
             daily = super::bilingual(item).unwrap_or_default();
             (daily.0.as_str(), daily.1.as_str())
         }
         "market_sold" | "seller_income_week" => {
             let copy = super::seller::copy(&item.event_kind, p, true);
             daily = (copy.title_en, copy.en);
-            (daily.0.as_str(), daily.1.as_str())
-        }
-        "share_daily_down" | "share_daily_back" => {
-            daily = super::outage_copy(item);
             (daily.0.as_str(), daily.1.as_str())
         }
         "token_listing_stopped" | "token_listing_resumed" => (
@@ -661,7 +658,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
+        "share_daily_down"
+        | "share_daily_back"
+        | "share_daily_renewal"
+        | "share_daily_renewal_short"
+        | "share_daily_paused" => {
             daily = super::bilingual(item).unwrap();
             (daily.0.as_str(), daily.1.as_str())
         }
@@ -1113,7 +1114,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         }
         rows.push(("Reservation", "None. First come, first served.".into()));
     }
-    let amount = if client_action.is_some() {
+    let amount = if client_action.is_some() || refund {
         None
     } else {
         amount(p)
@@ -1140,16 +1141,20 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "Manage rental"
     } else if item.event_kind.starts_with("share_quota_") {
         "View rental"
-    } else if matches!(
-        item.event_kind.as_str(),
-        "share_daily_down"
-            | "share_daily_back"
-            | "share_daily_renewal"
-            | "share_daily_renewal_short"
-            | "share_daily_paused"
-    ) {
+    } else if refund
+        || matches!(
+            item.event_kind.as_str(),
+            "share_daily_down"
+                | "share_daily_back"
+                | "share_daily_renewal"
+                | "share_daily_renewal_short"
+                | "share_daily_paused"
+        )
+    {
         if role == "provider" {
             "查看挂售 / View listings"
+        } else if p["items"].is_array() {
+            "查看订阅 / View subscriptions"
         } else {
             "查看订阅 / View subscription"
         }
@@ -1195,7 +1200,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     });
     let extra_html = extra.as_ref().map(|(label,u)| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">{label}</a>", escape_html(u))).unwrap_or_default();
     let body = format!(
-        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
+        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;overflow-wrap:anywhere\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
         escape_html(intro).replace("\n\n", "<br><br>")
     );
     let outgoing = item.event_kind == "wallet_transfer_sent";

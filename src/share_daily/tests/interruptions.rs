@@ -22,8 +22,8 @@ fn recover(c: &Connection, ts: i64) {
 }
 
 fn sweep(c: &Connection, ts: i64) {
-    for share in outage_notices::due(c, ts).unwrap() {
-        atomic(c, |c| outage_notices::sweep(c, &share, ts)).unwrap();
+    for client in outage_notices::due(c, ts, None).unwrap() {
+        atomic(c, |c| outage_notices::sweep(c, &client, ts)).unwrap();
     }
 }
 
@@ -253,4 +253,230 @@ fn worker_replay_and_recovery_after_midnight_use_the_original_recipients() {
     recover(&c, T + DAY_MS);
     sweep(&c, T + DAY_MS + WAIT);
     assert_eq!(payload(&c, "ann", BACK)["downMs"], DAY_MS);
+}
+
+#[test]
+fn an_offline_client_is_one_notice_for_the_buyer_and_none_for_the_seller() {
+    let (c, _) = renewals::purchases(4, 0);
+    c.execute(
+        "INSERT INTO share_daily_outages(share_id,started_ms,reason)
+        SELECT share_id,?1,'share_offline' FROM shares",
+        params![T],
+    )
+    .unwrap();
+    sweep(&c, T + WAIT);
+    recover(&c, T + 2 * WAIT);
+    sweep(&c, T + 3 * WAIT);
+    // The seller has the Client alert, so its Shares add nothing.
+    for (who, n) in [("cat", 1), ("seller", 0)] {
+        assert_eq!(note_count(&c, who, DOWN), n);
+        assert_eq!(note_count(&c, who, BACK), n);
+    }
+}
+
+#[test]
+fn four_shares_recover_in_two_batches_for_the_original_recipients() {
+    let (c, _) = renewals::purchases(4, 0);
+    c.execute(
+        "INSERT INTO share_daily_outages(share_id,started_ms,reason)
+        SELECT share_id,?1,'requests_failing' FROM shares",
+        params![T],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        sweep(&c, T + WAIT);
+    }
+    for who in ["cat", "seller"] {
+        assert_eq!(note_count(&c, who, DOWN), 1);
+        let p = payload(&c, who, DOWN);
+        assert_eq!(p["items"].as_array().unwrap().len(), 4);
+        assert!(current_tx(&c, who, DOWN, &p).unwrap());
+        assert!(!current_tx(&c, "ann", DOWN, &p).unwrap());
+    }
+    let down = payload(&c, "cat", DOWN);
+    c.execute(
+        "UPDATE share_daily_outages SET ended_ms=?1 WHERE share_id IN ('share-a','extra-1')",
+        params![T + 2 * WAIT],
+    )
+    .unwrap();
+    let live = outage_notices::current_items_tx(&c, "cat", DOWN, down["items"].as_array().unwrap())
+        .unwrap();
+    assert_eq!(
+        live.iter()
+            .map(|p| p["share"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["extra-2", "extra-3"]
+    );
+    let offer: String = c
+        .query_row(
+            "SELECT id FROM share_daily_offers WHERE share_id=?1",
+            params![SHARE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    subscribed(&c, &buyer("bob"), &offer, 30, T + 2 * WAIT);
+    c.execute(
+        "UPDATE market_notification_outbox SET read_at=created_at WHERE event_kind=?1",
+        params![DOWN],
+    )
+    .unwrap();
+    sweep(&c, T + 3 * WAIT);
+    for who in ["cat", "seller"] {
+        let p = payload(&c, who, BACK);
+        let parts = p["items"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["downId"], parts[1]["downId"]);
+        assert_eq!(parts[0]["downMs"], 2 * WAIT);
+        assert!(current_tx(&c, who, BACK, &p).unwrap());
+    }
+    recover(&c, T + 4 * WAIT);
+    assert!(!current_tx(&c, "cat", DOWN, &down).unwrap());
+    for _ in 0..2 {
+        sweep(&c, T + 5 * WAIT);
+    }
+    for who in ["cat", "seller"] {
+        assert_eq!(note_count(&c, who, BACK), 2);
+        let p = payload(&c, who, BACK);
+        assert_eq!(p["items"][0]["share"], "extra-2");
+        assert_eq!(p["items"][1]["downMs"], 4 * WAIT);
+    }
+    assert_eq!(note_count(&c, "bob", BACK), 0);
+}
+
+#[test]
+fn separate_clients_and_distinct_causes_remain_separate_even_with_one_buyer_label() {
+    let (c, _) = renewals::purchases(4, 0);
+    c.execute(
+        "UPDATE share_daily_subscriptions SET installation_id='client-b' WHERE share_id='extra-3'",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO share_daily_outages(share_id,started_ms,reason)
+        SELECT share_id,?1,CASE WHEN share_id='extra-2' THEN 'requests_failing' ELSE 'authentication_failed' END FROM shares",params![T]).unwrap();
+    sweep(&c, T + WAIT);
+    recover(&c, T + 2 * WAIT);
+    sweep(&c, T + 3 * WAIT);
+    for who in ["cat", "seller"] {
+        assert_eq!(note_count(&c, who, DOWN), 3);
+        assert_eq!(note_count(&c, who, BACK), 3);
+    }
+    assert_eq!(
+        total(
+            &c,
+            "SELECT COUNT(*) FROM market_notification_outbox WHERE recipient_user_id='cat'
+        AND event_kind='share_daily_down' AND json_array_length(payload_json,'$.items')=2
+        AND payload_json NOT LIKE '%authentication_failed%'"
+        ),
+        1
+    );
+}
+
+const REFUND: &str = "share_daily_refunded";
+
+fn half_day(c: &Connection) -> i64 {
+    // Service starts at 10:00. Seven of the remaining fourteen hours were lost.
+    c.execute(
+        "INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason)
+        SELECT share_id,?1,?2,'test' FROM shares",
+        params![T, T + 7 * HOUR_MS],
+    )
+    .unwrap();
+    (day_of(T) + 1) * DAY_MS + HOUR_MS
+}
+
+#[test]
+fn daily_receipt_adds_expansions_and_matches_the_wallet() {
+    let (c, ids) = renewals::purchases(2, 100);
+    let cat = buyer("cat");
+    let q = orders::expansion_quote(&c, &cat, &ids[0], 60, T).unwrap();
+    orders::expand(&c, &cat, &ids[0], &q.id, "key-grow-003", T).unwrap();
+    client(&c, true, T);
+    let before = wallet_of(&c, "cat").0;
+    let ts = half_day(&c);
+    for id in &ids {
+        used(&c, id, day_of(T), 0, true);
+    }
+    for _ in 0..2 {
+        pass(&c, ts);
+    }
+    let p = payload(&c, "cat", REFUND);
+    assert_eq!(note_count(&c, "cat", REFUND), 1);
+    assert_eq!(note_count(&c, "seller", REFUND), 0);
+    assert_eq!(p["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p["items"][0]["amountUnits"], units(3 * USD / 2));
+    assert_eq!(p["items"][1]["amountUnits"], units(3 * USD / 4));
+    assert_eq!(p["amountUnits"], units(wallet_of(&c, "cat").0 - before));
+    assert_eq!(
+        p["amountUnits"],
+        units(total(
+            &c,
+            "SELECT SUM(refund_units) FROM share_daily_settlements"
+        ))
+    );
+}
+
+#[test]
+fn waits_one_hour_and_pays_attention_to_each_late_lot_once() {
+    let (c, ids) = renewals::purchases(4, 0);
+    let ts = half_day(&c);
+    let finish = |index: usize| used(&c, &ids[index], day_of(T), 0, true);
+    finish(0);
+    pass(&c, ts);
+    pass(&c, ts + HOUR_MS - 1);
+    assert_eq!(note_count(&c, "cat", REFUND), 0);
+    pass(&c, ts + HOUR_MS);
+    assert_eq!(note_count(&c, "cat", REFUND), 1);
+    finish(1);
+    pass(&c, ts + 2 * HOUR_MS);
+    pass(&c, ts + 3 * HOUR_MS);
+    assert_eq!(note_count(&c, "cat", REFUND), 2);
+    assert_eq!(
+        payload(&c, "cat", REFUND)["amountUnits"],
+        units(3 * USD / 4)
+    );
+    finish(2);
+    finish(3);
+    pass(&c, ts + 4 * HOUR_MS);
+    assert_eq!(note_count(&c, "cat", REFUND), 2);
+    for _ in 0..2 {
+        pass(&c, ts + DAY_MS);
+    }
+    assert_eq!(note_count(&c, "cat", REFUND), 3);
+    assert_eq!(
+        payload(&c, "cat", REFUND)["amountUnits"],
+        units(3 * USD / 2)
+    );
+}
+
+#[test]
+fn tiny_and_previously_announced_refunds_stay_in_the_wallet_without_another_notice() {
+    for legacy in [false, true] {
+        let (c, offer) = market();
+        let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+        let ts = (day_of(T) + 1) * DAY_MS + HOUR_MS;
+        let day = day_of(T);
+        down(&c, T, Some(T + if legacy { HOUR_MS } else { MINUTE_MS }));
+        used(&c, &id, day, 0, true);
+        if legacy {
+            notify(
+                &c,
+                "buyer",
+                "ann",
+                REFUND,
+                &sub(&c, &id).unwrap(),
+                "old:day",
+                json!({"day":day,"amountUnits":"100000"}),
+                ts,
+            )
+            .unwrap();
+        }
+        let before = wallet_of(&c, "ann").0;
+        for _ in 0..2 {
+            pass(&c, ts);
+        }
+        let refund = wallet_of(&c, "ann").0 - before;
+        assert!(refund > 0);
+        assert_eq!(refund >= USD / 100, legacy);
+        assert_eq!(note_count(&c, "ann", REFUND), i64::from(legacy));
+    }
 }

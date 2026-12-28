@@ -106,7 +106,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
   const { eventKind, category, payload } = item;
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (category !== "system" && !["client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
-    "market_sold", "seller_income_week", "share_daily_renewal",
+    "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
   const title = zh && typeof payload.titleZh === "string" && payload.titleZh
@@ -148,6 +148,7 @@ export function notificationHref(item: UserNotification): string {
     return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;
   }
   if (item.objectKind === "share_daily") {
+    if (Array.isArray(item.payload.items)) return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine");
     if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back")) {
       return shareMarketHref({ workspace: "selling", shareId: item.objectId });
     }

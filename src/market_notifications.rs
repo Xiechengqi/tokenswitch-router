@@ -866,12 +866,12 @@ pub fn router() -> Router<ServerState> {
         )
 }
 
+#[derive(Clone)]
 struct Claimed {
     id: String,
     recipient_user_id: String,
     event_kind: String,
     payload: Value,
-    mandatory: bool,
     attempts: i64,
 }
 
@@ -914,7 +914,7 @@ fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, 
         }
         let row = conn
             .query_row(
-                "SELECT recipient_user_id, event_kind, payload_json, mandatory, attempts, dedupe_key, created_at, object_id
+                "SELECT recipient_user_id, event_kind, payload_json, attempts, dedupe_key, created_at, object_id
                  FROM market_notification_outbox WHERE id = ?1",
                 params![id],
                 |row| {
@@ -923,25 +923,23 @@ fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, 
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
                     ))
                 },
             )
             .map_err(db_error("read claimed notification"))?;
         let mut payload: Value = serde_json::from_str(&row.2).unwrap_or_else(|_| json!({}));
-        payload["notificationEventKey"] = json!(row.5);
-        payload["notificationTime"] = json!(row.6);
-        payload["notificationObjectId"] = json!(row.7);
+        payload["notificationEventKey"] = json!(row.4);
+        payload["notificationTime"] = json!(row.5);
+        payload["notificationObjectId"] = json!(row.6);
         claimed.push(Claimed {
             id,
             recipient_user_id: row.0,
             event_kind: row.1,
             payload,
-            mandatory: row.3 == 1,
-            attempts: row.4,
+            attempts: row.3,
         });
     }
     Ok(claimed)
@@ -953,7 +951,7 @@ struct Recipient {
     opted_out: bool,
 }
 
-fn opted_out_tx(conn: &Connection, user: &str, event: &str) -> Result<bool, AppError> {
+pub(crate) fn opted_out_tx(conn: &Connection, user: &str, event: &str) -> Result<bool, AppError> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM market_notification_preferences
          WHERE user_id=?1 AND event_kind=?2 AND enabled=0)",
@@ -993,8 +991,9 @@ fn recipient_tx(conn: &Connection, item: &Claimed) -> Result<Recipient, AppError
     })
 }
 
-fn amount_text(payload: &Value) -> Option<String> {
-    email::amount(payload)
+/// The bell writes amounts as $1.23 everywhere else.
+fn dollars(p: &Value) -> Option<String> {
+    email::amount(p).map(|v| v.replacen("USD ", "$", 1))
 }
 
 fn listing_copy(p: &Value, language: &str) -> &'static str {
@@ -1009,23 +1008,8 @@ fn listing_copy(p: &Value, language: &str) -> &'static str {
     COPY[reason][language].as_str().unwrap_or_default()
 }
 
-/// The bell, subscription cards and both delivery channels share the same
-/// allowlisted descriptions. Never interpolate a raw diagnostic into a notice.
-fn outage_copy(item: &Claimed) -> (String, String) {
-    static COPY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-        serde_json::from_str(include_str!("../frontend/lib/share-daily-outage.json"))
-            .expect("outage copy")
-    });
-    let p = &item.payload;
-    let seller = p["role"] == "provider";
-    let back = item.event_kind == "share_daily_back";
-    let template = &COPY[match (seller, back) {
-        (true, false) => "providerDown",
-        (true, true) => "providerBack",
-        (false, false) => "buyerDown",
-        (false, true) => "buyerBack",
-    }];
-    let share = p["share"]
+fn daily_share(p: &Value) -> &str {
+    p["share"]
         .as_str()
         .filter(|s| {
             !s.is_empty()
@@ -1033,14 +1017,89 @@ fn outage_copy(item: &Claimed) -> (String, String) {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
         })
-        .unwrap_or("Share");
+        .unwrap_or("Share")
+}
+
+fn daily_list(items: &[Value], zh: bool, label: impl Fn(&Value) -> String) -> String {
+    let mut list = items
+        .iter()
+        .take(5)
+        .map(label)
+        .collect::<Vec<_>>()
+        .join(if zh { "、" } else { ", " });
+    if items.len() > 5 {
+        list += &if zh {
+            format!(" 等 {} 个 Share", items.len())
+        } else {
+            format!(" and {} more", items.len() - 5)
+        };
+    }
+    list
+}
+
+fn refund_copy(p: &Value) -> Option<LocalizedCopy> {
+    let items = p["items"].as_array()?;
+    let at = DateTime::from_timestamp(p["day"].as_i64()?.checked_mul(86_400)?, 0)?;
+    let total = dollars(p)?;
+    let late = p["late"] == true;
+    let list = |zh| {
+        daily_list(items, zh, |part| {
+            format!(
+                "{} {}",
+                daily_share(part),
+                dollars(part).unwrap_or_default()
+            )
+        })
+    };
+    Some(LocalizedCopy {
+        title_zh: format!(
+            "{}中断{}退款 {total}，已回到余额",
+            at.format("%-m月%-d日"),
+            if late { "补充" } else { "" }
+        ),
+        title_en: format!(
+            "{} downtime refund for {} credited to your balance",
+            if late {
+                format!("Additional {total}")
+            } else {
+                total
+            },
+            at.format("%b %-d")
+        ),
+        zh: list(true),
+        en: list(false),
+    })
+}
+
+/// The bell, subscription cards and both delivery channels share the same
+/// allowlisted descriptions. Never interpolate a raw diagnostic into a notice.
+fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
+    static COPY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../frontend/lib/share-daily-outage.json"))
+            .expect("outage copy")
+    });
+    let items = payload["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let p = items.first().unwrap_or(payload);
+    let seller = payload["role"] == "provider";
+    let back = event == "share_daily_back";
+    let template = &COPY[match (seller, back) {
+        (true, false) => "providerDown",
+        (true, true) => "providerBack",
+        (false, false) => "buyerDown",
+        (false, true) => "buyerBack",
+    }];
+    let share = daily_share(p);
     let reason = p["reason"].as_str().unwrap_or_default();
     let causes = COPY["seller"].as_array().unwrap();
     let cause = causes
         .iter()
         .find(|c| c["reasons"].as_array().unwrap().iter().any(|r| r == reason))
         .unwrap_or_else(|| causes.last().unwrap());
-    let minutes = (p["downMs"].as_i64().unwrap_or(0) + 30_000) / 60_000;
+    let down = |v: &Value| (v["downMs"].as_i64().unwrap_or(0) + 30_000) / 60_000;
+    let minutes = items.iter().map(down).max().unwrap_or_else(|| down(p));
     let localized = |lang: &str| {
         let zh = lang == "zh";
         let duration = match (minutes / 60, minutes % 60, zh) {
@@ -1053,6 +1112,12 @@ fn outage_copy(item: &Claimed) -> (String, String) {
         };
         let label = if seller {
             cause[lang][0].as_str().unwrap()
+        } else if !items.is_empty() && reason == "offline" {
+            if zh {
+                "卖家的 Client 离线"
+            } else {
+                "The seller's Client is offline"
+            }
         } else {
             COPY["buyer"][reason][lang]
                 .as_str()
@@ -1062,9 +1127,12 @@ fn outage_copy(item: &Claimed) -> (String, String) {
             .as_str()
             .unwrap_or_else(|| listing_copy(&json!({"reason": cause["listing"]}), lang))
             .to_owned();
-        if let Some(at) = p["outageResetMs"]
-            .as_i64()
-            .and_then(DateTime::from_timestamp_millis)
+        if items
+            .iter()
+            .all(|v| v["outageResetMs"] == p["outageResetMs"])
+            && let Some(at) = p["outageResetMs"]
+                .as_i64()
+                .and_then(DateTime::from_timestamp_millis)
         {
             action.push_str(
                 &at.format(if zh {
@@ -1074,6 +1142,74 @@ fn outage_copy(item: &Claimed) -> (String, String) {
                 })
                 .to_string(),
             );
+        }
+        if !items.is_empty() {
+            let n = items.len();
+            let list = daily_list(items, zh, |v| {
+                let share = daily_share(v);
+                if seller && !back {
+                    let buyers = v["affectedBuyers"].as_u64().unwrap_or(0);
+                    if zh {
+                        format!("{share}（{buyers} 位买家）")
+                    } else {
+                        format!("{share} (buyers affected: {buyers})")
+                    }
+                } else {
+                    share.to_owned()
+                }
+            });
+            if back {
+                let varies = items.iter().any(|v| down(v) != minutes);
+                return if zh {
+                    let prefix = if varies { "最长" } else { "" };
+                    let refund = if seller {
+                        ""
+                    } else {
+                        "退款按 UTC 日逐日结算。"
+                    };
+                    (
+                        format!("{n} 个 Share 又能用了"),
+                        format!("{list}。{prefix}停了 {duration}。{refund}"),
+                    )
+                } else {
+                    let prefix = if varies {
+                        "Longest downtime"
+                    } else {
+                        "Downtime"
+                    };
+                    let refund = if seller {
+                        ""
+                    } else {
+                        " Refunds settle at the end of each UTC day."
+                    };
+                    (
+                        format!("{n} Shares are available again"),
+                        format!("{list}. {prefix}: {duration}.{refund}"),
+                    )
+                };
+            }
+            return match (zh, seller) {
+                (true, true) => (
+                    format!("{n} 个 Share 停服：{label}"),
+                    format!("{list}。停服期间按时长退款，当天收入会减少。{action}"),
+                ),
+                (true, false) => (
+                    format!("{n} 个 Share 停服：{label}"),
+                    format!(
+                        "{list}。你的 Key 和设置无需更改。停服期间按时长自动退款，当天结束后结算。急用可以先去 Token 市场按量用。"
+                    ),
+                ),
+                (false, true) => (
+                    format!("{n} Shares are down: {label}"),
+                    format!("{list}. Refunds for downtime reduce that day's earnings. {action}"),
+                ),
+                (false, false) => (
+                    format!("{n} Shares are down: {label}"),
+                    format!(
+                        "{list}. Your key and settings are fine. Downtime refunds are automatic and settle at the end of each UTC day. For urgent requests, use the pay-as-you-go Token Market."
+                    ),
+                ),
+            };
         }
         let fill = |index: usize| {
             template[lang][index]
@@ -1090,12 +1226,14 @@ fn outage_copy(item: &Claimed) -> (String, String) {
         };
         (fill(0), fill(1))
     };
-    let (title, body) = localized("en");
-    let (zh_title, zh_body) = localized("zh");
-    (
-        format!("{zh_title} / {title}"),
-        format!("{zh_body}\n\n{body}"),
-    )
+    let (title_en, en) = localized("en");
+    let (title_zh, zh) = localized("zh");
+    LocalizedCopy {
+        title_zh,
+        title_en,
+        zh,
+        en,
+    }
 }
 
 const EARNINGS_USAGE_EN: &str = "Spend your balance, send it to others, or sell it as vouchers on the voucher market. Buyers pay you directly. The platform does not offer withdrawals.";
@@ -1138,6 +1276,8 @@ pub(crate) struct LocalizedCopy {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p)),
+        "share_daily_refunded" => refund_copy(p),
         "share_daily_quota_low" | "share_daily_quota_used" => {
             let limit = p.get("overflowLimitUsd")?.as_i64().filter(|n| *n > 0)?;
             let used = event == "share_daily_quota_used";
@@ -1194,7 +1334,8 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
                 format!("{title}\n{body}\n\n{action}\n{link}{extra}"),
             );
         }
-        let amount = amount_text(&item.payload)
+        let amount = email::amount(&item.payload)
+            .filter(|_| item.event_kind != "share_daily_refunded")
             .map(|n| format!(" · {n}"))
             .unwrap_or_default();
         let topup = renewal::topup(item, &link)
@@ -1217,18 +1358,10 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
             .join("\n");
         return (title, format!("{body}\n\n{link}"));
     }
-    if matches!(
-        item.event_kind.as_str(),
-        "share_daily_down" | "share_daily_back"
-    ) {
-        let (title, body) = outage_copy(item);
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        return (title.clone(), format!("{title}\n{body}\n\n{link}"));
-    }
     let entry = kind(&item.event_kind);
     let subject_en = entry.map_or("Wallet update", |entry| entry.subject_en);
     let subject_zh = entry.map_or("钱包通知", |entry| entry.subject_zh);
-    let amount = amount_text(&item.payload);
+    let amount = email::amount(&item.payload);
     let status = item
         .payload
         .get("status")
@@ -1749,7 +1882,6 @@ mod tests {
             recipient_user_id: "seller".into(),
             event_kind: "voucher_seller_changed".into(),
             payload: json!({"suspended":true}),
-            mandatory: true,
             attempts: 1,
         };
         assert!(voucher_seller_notice_current_tx(&c, &item).unwrap());
@@ -1824,7 +1956,6 @@ mod tests {
                 "perDayUnits":"8640000",
                 "hoursLeft":12
             }),
-            mandatory: false,
             attempts: 0,
         };
         let (_, low) = render(&item("token_balance_low"), "https://router.example");

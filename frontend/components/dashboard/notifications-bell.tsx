@@ -201,8 +201,9 @@ export function NotificationsBell() {
           {items.map((item) => {
             const order = item.eventKind === "voucher_order_updated";
             const leaseActions = clientLeaseActions(item);
-            const amount = order || leaseActions ? null : payloadAmount(item.payload);
-            const outage = outageMessage(item.eventKind, item.payload, alertWords);
+            const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
+            const amount = order || leaseActions || dailyGroup ? null : payloadAmount(item.payload);
+            const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const alertCopy = localizedNotice(item, locale);
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
@@ -217,7 +218,7 @@ export function NotificationsBell() {
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", item.readAt ? "bg-transparent" : "bg-accent")} aria-hidden="true" />
               <div className="min-w-0 flex-1">
                 <p className="mb-0.5 text-[11px] text-muted-foreground">{t(`notificationCenter.category.${item.category}`)}</p>
-                <p className={cn("break-words", !item.readAt && "font-semibold")}>
+                <p className={cn("wrap-anywhere", !item.readAt && "font-semibold")}>
                   {outage?.title || alertCopy?.title || voucherCopy?.title || t(notificationKindKey(item.eventKind), {
                     services: typeof item.payload.services === "string" ? item.payload.services : "",
                   })}
@@ -267,7 +268,7 @@ export function NotificationsBell() {
                     {item.payload.needsApproval === true ? ` · ${alertWords("需要卖家先批准", "Seller approval is required first")}` : ""}
                   </p>
                 ) : null}
-                {alertCopy?.summary ? <p className="mt-0.5 break-words text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
+                {alertCopy?.summary ? <p className="mt-0.5 wrap-anywhere text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
                 {item.category === "system" ? (() => {
                   const resolved = item.eventKind === "operator_alert_resolved";
                   return <>

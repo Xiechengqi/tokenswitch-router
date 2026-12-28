@@ -178,7 +178,8 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
-        if (item.payload.get("leaseId").is_some()
+        if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()
             || item.payload.get("overflowLimitUsd").is_some()
             || matches!(

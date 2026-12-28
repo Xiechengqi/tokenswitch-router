@@ -255,7 +255,6 @@ pub(super) fn related_count_tx(
             recipient_user_id: item.recipient_user_id.clone(),
             event_kind: kind,
             payload: serde_json::from_str(&payload).unwrap_or_else(|_| json!({})),
-            mandatory: false,
             attempts: 0,
         };
         if notice_current_tx(conn, &other, time)? && !recipient_tx(conn, &other)?.opted_out {

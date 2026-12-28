@@ -30,7 +30,6 @@ fn notice(c: &Connection, n: usize, kind: &str, object: &str, time: &str) -> Cla
         id,
         recipient_user_id: "buyer".into(),
         event_kind: kind.into(),
-        mandatory: true,
         attempts: 1,
         payload: json!({"contractId":object,"suspensionStartedAt":time,"notificationEventKey":key,"notificationTime":time}),
     }
@@ -324,7 +323,6 @@ fn service_names_follow_rental_and_provisioning_identities_not_contract_ids() {
             id: "event".into(),
             recipient_user_id: "buyer".into(),
             event_kind: "contract_suspended".into(),
-            mandatory: true,
             attempts: 1,
             payload: json!({"contractId":contract}),
         };

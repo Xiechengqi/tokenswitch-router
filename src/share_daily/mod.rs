@@ -28,6 +28,7 @@ pub(crate) mod orders;
 pub(crate) mod outage;
 pub(crate) mod outage_notices;
 mod pools;
+mod refund_notices;
 mod renewal;
 pub(crate) mod renewal_plan;
 mod routes;
@@ -440,6 +441,11 @@ fn buyers(c: &Connection, share: &str) -> Result<i64> {
         params![share],
         |r| r.get(0),
     )?)
+}
+
+fn notice_label(name: Option<String>) -> String {
+    name.filter(|s| !s.is_empty() && !s.contains('@') && !s.contains(char::is_control))
+        .unwrap_or_else(|| "Share".into())
 }
 
 fn notify(

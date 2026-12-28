@@ -1,11 +1,6 @@
 //! Buyer-only Client notices. The bell, email and Telegram use the same facts.
 use super::*;
 
-/// The bell writes amounts as $1.23 everywhere else.
-fn dollars(p: &Value) -> Option<String> {
-    email::amount(p).map(|v| v.replacen("USD ", "$", 1))
-}
-
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     p.get("leaseId")?.as_str()?;
     let entry = kind(event)?;

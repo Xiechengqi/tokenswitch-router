@@ -13,7 +13,6 @@ fn item(kind: &str, payload: Value) -> Claimed {
         recipient_user_id: "user".into(),
         event_kind: kind.into(),
         payload,
-        mandatory: false,
         attempts: 1,
     }
 }
@@ -260,6 +259,102 @@ fn daily_outages_explain_both_sides_in_both_channels() {
             }
         }
     }
+}
+
+#[test]
+fn daily_groups_share_the_same_bilingual_summary_and_list_links() {
+    let day = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
+        .unwrap()
+        .timestamp()
+        / 86400;
+    let parts = (1..=6)
+        .map(|i| {
+            json!({"share":format!("studio-{i}"),"reason":"offline",
+        "downMs":i*600_000,"amountUnits":"1468800"})
+        })
+        .collect::<Vec<_>>();
+    for (kind, title) in [
+        ("share_daily_down", "6 个 Share 停服：卖家的 Client 离线"),
+        ("share_daily_back", "6 个 Share 又能用了"),
+        ("share_daily_refunded", "12月27日中断退款 $1.02，已回到余额"),
+    ] {
+        let mut payload = json!({"role":"buyer","items":parts});
+        if kind == "share_daily_refunded" {
+            payload["day"] = json!(day);
+            payload["amountUnits"] = json!("8812800");
+        }
+        let notice = item(kind, payload);
+        assert!(purpose(&notice).is_some());
+        let copy = localized_copy(kind, &notice.payload).unwrap();
+        assert_eq!(copy.title_zh, title);
+        let (_, html, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        for text in [&mail, &telegram] {
+            for field in [&copy.title_zh, &copy.title_en, &copy.zh, &copy.en] {
+                assert!(text.contains(field));
+            }
+            assert!(
+                text.contains("studio-5")
+                    && text.contains("等 6 个")
+                    && text.contains("and 1 more")
+            );
+            assert!(!text.contains("studio-6") && !text.contains("daily="));
+            assert!(text.contains("/share-market/?view=mine"));
+            if kind == "share_daily_back" {
+                assert!(text.contains("最长停了 1 小时") && text.contains("Longest downtime: 1 h"));
+            }
+            if kind == "share_daily_refunded" {
+                assert!(text.contains("studio-1 $0.17") && !text.contains("USD 1.02"));
+            }
+        }
+        assert!(html.contains("overflow-wrap:anywhere"));
+    }
+    // Shares of one Client recover seconds apart, which is one duration to a reader.
+    let same = localized_copy(
+        "share_daily_back",
+        &json!({"role":"buyer","items":[{"share":"a","downMs":165_000},{"share":"b","downMs":175_000}]}),
+    )
+    .unwrap();
+    assert!(same.zh.contains("。停了 3 分钟") && same.en.contains(". Downtime: 3 min"));
+    let seller = item(
+        "share_daily_down",
+        json!({"role":"provider","items":[
+        {"share":"first","reason":"share_offline","affectedBuyers":3},
+        {"share":"second","reason":"share_offline","affectedBuyers":1}]}),
+    );
+    let (_, mail) = render(&seller, "https://router.example");
+    assert!(mail.contains("first（3 位买家）") && mail.contains("start the Client"));
+    assert!(mail.contains("view=selling") && !mail.contains("focus="));
+    assert!(purpose(&item("share_daily_refunded", json!({"amountUnits":"1"}))).is_none());
+}
+
+#[test]
+fn a_retry_can_shrink_the_outage_list_without_repeating_a_delivered_channel() {
+    let c = db();
+    let mut notice = task(&c);
+    notice.event_kind = "share_daily_down".into();
+    let prepare = |channel: &str, ids: Value, at: &str| {
+        let mut e = envelope();
+        e["outageIds"] = ids;
+        prepare_tx(
+            &c,
+            &notice,
+            channel,
+            "share_daily_outage_notice",
+            e,
+            true,
+            at,
+        )
+        .unwrap()
+    };
+    let mail = sending(prepare("email", json!(["a", "b"]), AT));
+    let tg = sending(prepare("telegram", json!(["a", "b"]), AT));
+    finish_attempt_tx(&c, &mail, &Ok("sent".into()), AT).unwrap();
+    finish_attempt_tx(&c, &tg, &Err(failure("busy", true, None)), AT).unwrap();
+    let later = "2026-10-25T12:05:00+00:00";
+    assert!(matches!(prepare("email",json!(["b"]),later),Prepared::Done(s) if s=="sent"));
+    let retry = sending(prepare("telegram", json!(["b"]), later));
+    assert_eq!(retry.envelope["outageIds"], json!(["b"]));
 }
 
 #[test]
