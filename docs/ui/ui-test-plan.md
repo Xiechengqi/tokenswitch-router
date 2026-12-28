@@ -376,6 +376,11 @@ location.reload();
 | AC-16 | 已移除付费报价且所有账务依赖结清 | 清空全部收款方式 | 保存成功；免费商品和市场准入关系不受影响 |
 | AC-17 | 无收款方式 | 观察 | 显示收款资料空态；市场准入关系仍在 `/account/market-access` 管理 |
 | AC-18 | 修改收款资料后 | 分别查看修改前后生成的账单 | 已生成账单继续显示原冻结快照且无需重新确认；后续新账单使用新资料与新的 `paymentProfileUpdatedAt` |
+| AC-19 | 中英文，390 和 1360 像素 | 打开 Share 商品、试用、席位、按日、整租、拼团确认及接入，Token 模型、创建 Key 和接入说明 | 同一句灰色图标提示可换行，无遮挡和额外确认。自己的 Share 及全自有网关队列无提示，加入他人 Share 后有提示 |
+| AC-20 | 新账号，默认提醒 | 用拼接的假 GitHub Token 向他人的 Share 请求六次，再经网关切换并调用 Token 市场 | 首次正常发出后一分钟内出现一条通知。类型、前缀末四位、卖家、Share 或供应商、首末时间和次数正确。同日合并，自己的 Share 与未派发请求无记录。核对邮件、Telegram、站内及日志均无完整密钥 |
+| AC-21 | 账户 → 安全 | 查看空态，切换「不发送」并刷新，分别测试直连、网关、WebSocket 和 Token 市场 | 双语 400，提示移除上下文或新开会话，不能自动重试。上游、额度、订单、钱包、熔断和按量继续均无变化。普通请求和本人 Share 可用 |
+| AC-22 | 切回提醒 | 查看 TokenSwitch 停用链接，点「我已更换」，再发送同一测试密钥 | 已处理行消失，再出现会重新提醒。管理和调用 Key 均无法读写设置、查看或处理记录 |
+| AC-23 | 误报与性能 | 检查示例、占位符、普通单词、图片、只有标题的 PEM、UUID 和 git 哈希，另测 JSON 转义多行私钥 | 只有完整私钥命中。release 下 1 MiB 常规正文扫描不超过 5 ms，更大的正文在阻塞线程检查 |
 
 ### 9.1 账户 Share 只读监控(AS)
 
@@ -826,6 +831,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | Installations 升级 | `upgradeClientInstallation`、`getClientInstallationUpgradeStatus` | C-21, D-08, D-08a~D-08d, D-09 |
 | Installations 重启/关闭 | `restartClientInstallation`、`getClientRestartStatus`、`shutdownClientInstallation` | D-09d~D-09j |
 | Installations 修改子域 | `previewClientSubdomainChange`、`changeClientSubdomain` | D-09k~D-09o |
+| 密钥保护 | `getSecretProtection`、`setSecretProtection`、`markSecretReplaced` | AC-19 至 AC-23 |
 | Share 与网关 API Key | `getShareKeys`、`createShareKey`、`editShareKey`、`disableShareKey`、`convertShareKey`、`issueManagementKey` | A-10~A-11a, MH-12, S-04~S-04b |
 | 用户模型路由 | `getUserModelRouting`、`replaceUserModelRouting` | MH-01~MH-20 |
 | 用户通知渠道 | `getMyNotificationSettings`、`updateMyNotificationSettings`、`bindMyBark`、`unbindMyBark` | X-40~X-43 |

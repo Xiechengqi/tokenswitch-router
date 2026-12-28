@@ -165,6 +165,11 @@ pub(super) async fn no_route(
     if let Err(response) = check_share_policy(state, parts, &binding.id, user_ip, &capture).await {
         return response;
     }
+    if let Err(response) =
+        check_request_secrets(state, parts, &mut body, &actor.user_id, &binding.id).await
+    {
+        return response;
+    }
     if let Err(response) = check_model_block(state, parts, &binding.id, &mut body).await {
         return response;
     }
@@ -341,6 +346,13 @@ pub(super) async fn finish(
         _ => Err(AppError::Internal("Share continuation stopped".into())),
     };
     match result {
+        Ok(r)
+            if r.extensions()
+                .get::<crate::proxy_request_body::LocalIngressFailure>()
+                .is_some() =>
+        {
+            r
+        }
         Ok(mut r) if r.status().is_success() => {
             r.headers_mut().insert(
                 "x-tokenswitch-billing",

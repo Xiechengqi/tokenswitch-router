@@ -48,6 +48,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "token_listing_stopped" | "token_listing_resumed" => Some("token_listing_notice"),
         "token_source_verified" | "token_source_declined" => Some("token_source_decision"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),
+        "secret_exposed" => Some("secret_exposure"),
         "token_key_limit_low"
         | "token_key_limit_used"
         | "token_price_blocked"
@@ -84,6 +85,9 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
 
 pub(super) fn semantic_key(item: &Claimed, purpose: &str) -> String {
     let created = text_field(item, "notificationTime");
+    if item.event_kind == "secret_exposed" {
+        return format!("{purpose}:{}", item.id);
+    }
     if purpose == "service_paused" {
         let contract = text_field(item, "contractId");
         let started = text_field(item, "suspensionStartedAt");

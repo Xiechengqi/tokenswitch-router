@@ -522,6 +522,14 @@ pub fn router(state: ServerState) -> Router {
             "/v1/me/api-token",
             get(get_default_api_token).post(share_keys::management),
         )
+        .route(
+            "/v1/me/secret-protection",
+            get(crate::secret_protection::list).put(crate::secret_protection::set),
+        )
+        .route(
+            "/v1/me/secret-protection/:id/replaced",
+            post(crate::secret_protection::replaced),
+        )
         .route("/v1/me/api-token/reset", post(share_keys::management))
         .route(
             "/v1/me/share-keys",
@@ -1028,6 +1036,7 @@ fn source_ip_from_request(req: &Request) -> Option<std::net::IpAddr> {
 
 fn private_control_plane_path(path: &str) -> bool {
     path.starts_with("/v1/admin/")
+        || path.starts_with("/v1/me/secret-protection")
         || path.starts_with("/v1/me/share-keys")
         || path.starts_with("/v1/me/api-token")
         || path.starts_with("/v1/token-market/")

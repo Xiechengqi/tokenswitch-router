@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Button, Drawer } from "@heroui/react";
 import { Calculator, Check, CirclePlay, Copy, KeyRound, ReceiptText, ShieldCheck, Wrench } from "lucide-react";
@@ -431,6 +432,7 @@ export function ModelDrawer({
             </div>
           </Drawer.Header>
           <Drawer.Body className="!m-0 grid min-w-0 auto-rows-max grid-cols-1 content-start gap-5 px-4 pb-6 pt-1 text-sm sm:px-6">
+            <SellerRequestNotice />
             <section aria-label={w("供应商", "Suppliers")} className="grid min-w-0 gap-1.5">
               <div className={"grid gap-x-2 px-3 " + COLUMNS}>
                 <h4 className={heading}>

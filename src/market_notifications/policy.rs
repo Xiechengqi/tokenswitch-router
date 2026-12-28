@@ -22,6 +22,15 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if item.event_kind == "secret_exposed" {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE id=?1
+             AND recipient_user_id=?2 AND delivered_channels IS NOT 'superseded'
+             AND json_extract(payload_json,'$.items')=json_extract(?3,'$.items'))",
+            params![item.id, item.recipient_user_id, item.payload.to_string()],
+            |r| r.get(0),
+        )?);
+    }
     let field = |key: &str| item.payload.get(key).and_then(Value::as_str);
     if item.event_kind.starts_with("token_listing_") {
         return crate::token_market::listing_notices::current_tx(

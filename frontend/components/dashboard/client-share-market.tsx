@@ -1,4 +1,5 @@
 "use client";
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import { RentalQuotaPanel, RentalQuotaProvider } from "./share-market/rental-quota";
 
 import * as React from "react";
@@ -309,6 +310,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
             {state && state !== "listed" ? <p className="text-xs text-muted-foreground">{t(state === "missing" ? "clientShares.missing" : "clientShares.unlisted")}</p> : null}
             {sub ? <ShareRentalDetail key={sub.id} showHistory={!catalog} subscription={sub} busy={detailError || rentals.busyId === sub.id} {...(!detailError ? rentals.rowActions(sub) : {})} onChanged={changed} /> : groups ? <>
               {groups.mine.length ? <section className="grid gap-2"><h3 className="text-sm font-semibold">{t("clientShares.mine")}</h3>{groups.mine.map(s => <Button key={s.id} variant="outline" className="min-h-11 justify-between whitespace-normal" onPress={() => showRental(s.id, s.seatId)}><span>#{s.seatPosition}</span><span>{t(subscriptionStatusKey(s.status) ?? "shareMarket.unavailable")}</span></Button>)}</section> : null}
+              {!ownLive && detail?.listing && !detail.listing.isOwner && <SellerRequestNotice />}
               {!ownLive && detail?.listing ? <>{[["clientShares.available", groups.available], ["clientShares.occupied", groups.occupied]].map(([heading, items]) => {
                 const seats = items as typeof groups.available;
                 return seats.length ? <section key={heading as string} className="grid gap-2"><h3 className="text-sm font-semibold">{t(heading as "clientShares.available")}</h3>{seats.map(seat => {

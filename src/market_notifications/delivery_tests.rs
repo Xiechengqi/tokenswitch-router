@@ -772,7 +772,8 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         for output in [&subject, &html, &text] {
             let bilingual = matches!(
                 kind.kind,
-                "token_price_blocked"
+                "secret_exposed"
+                    | "token_price_blocked"
                     | "token_price_up"
                     | "share_daily_listing_idle"
                     | "share_daily_changed"
@@ -1890,6 +1891,34 @@ fn rental_outages_use_one_snapshot_and_a_scoped_action_on_both_channels() {
             let text = render(&i, host).1;
             assert!(
                 text.contains("不计入试用") && !text.contains("退回") && !text.contains("refund")
+            );
+        }
+    }
+}
+
+#[test]
+fn exposed_keys_identify_the_recipient_and_link_to_the_right_settings() {
+    for (market, link) in [
+        (false, "/account/security/"),
+        (true, "/token-market/?view=keys"),
+    ] {
+        let notice = item(
+            "secret_exposed",
+            json!({"tokenMarket":market,"items":[{
+                "kind":"GitHub","masked":"ghp_…a1B2","seller":"Seller X","target":"Y","share":true
+            }]}),
+        );
+        assert_eq!(purpose(&notice), Some("secret_exposure"));
+        assert!(kind("secret_exposed").unwrap().mandatory);
+        for text in [
+            render_email(&notice, "https://router.example").2,
+            render(&notice, "https://router.example").1,
+        ] {
+            assert!(
+                text.contains(link)
+                    && text.contains("ghp_…a1B2")
+                    && text.contains("Seller X")
+                    && text.contains("Share Y")
             );
         }
     }

@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { CirclePause, KeyRound, Plus, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
@@ -165,6 +166,7 @@ export function ModelConnection({
         </Button>
       }
     >
+      <SellerRequestNotice />
       {changed ? (
         <OfferChanged />
       ) : matches.length ? (
@@ -416,6 +418,7 @@ export function KeyDialog({
         </>
       }
     >
+      <SellerRequestNotice />
       {loading ? (
         <p role="status" className={muted}>
           {w("正在读取 API Key…", "Loading API key…")}
@@ -989,6 +992,7 @@ function Editor({
         </div>
       }
     >
+      {!saved && <SellerRequestNotice />}
       {offer && (
         <div className="grid gap-1 rounded-lg border border-slate-200 bg-slate-50 p-3">
           <b className="break-all font-semibold">{offer.model}</b>

@@ -102,6 +102,7 @@ export default {
  "common.reset": "Reset",
  "common.restart": "Restart",
  "common.restartRequired": "restart",
+ "common.sellerRequestNotice": "Requests pass through the seller’s device. The seller can see their contents. Do not send passwords, keys or confidential information.",
  "common.retry": "Retry",
  "common.revert": "Revert",
  "common.rollback": "Rollback",

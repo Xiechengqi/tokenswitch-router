@@ -1,4 +1,5 @@
 "use client";
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
 import Link from "next/link";
@@ -454,6 +455,7 @@ export function useShareSeatCheckout({
           </div>
         </Modal.Header>
         <Modal.Body className="grid min-h-0 min-w-0 flex-1 content-start gap-4 overflow-y-auto overscroll-contain sm:max-h-[76dvh]">
+          {rentTarget && !rentTarget.listing.isOwner && !receipt && <SellerRequestNotice />}
           {quoting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("common.loading")}</p> : null}
           {unknown ? <p role="alert" className="rounded-lg bg-warning/10 px-3 py-2 text-sm text-amber-900">{t("shareCheckout.unknown")}</p> : null}
           {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}

@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import { ArrowRight, Check, ChevronDown, Copy, ImageIcon, LogIn, Mail, Plug } from "lucide-react";
@@ -156,6 +157,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
               ))}
             </div>
             <Modal.Body className="min-h-0 flex-1 overflow-y-auto !px-6 !py-5 !text-slate-900">
+              {(!ownerEmail || ownerEmail.toLowerCase() !== session?.user?.email?.trim().toLowerCase()) && <SellerRequestNotice />}
               <div
                 id="share-connect-panel-setup"
                 role="tabpanel"
@@ -470,7 +472,10 @@ export function ShareConnectCredentials({ subdomain, baseUrl, apps, ...props }: 
   }, [apps?.length, shareId, authenticated, credentials.actor]);
   const address = baseUrl ?? (typeof window !== "undefined" && subdomain ? `https://${subdomain}.${window.location.host}` : "");
   return (
-    <ConnectionFields {...props} apps={apps?.length ? apps : recovered} baseUrl={address} credentials={credentials}
-      requestLogin={() => window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT))} />
+    <>
+      <SellerRequestNotice />
+      <ConnectionFields {...props} apps={apps?.length ? apps : recovered} baseUrl={address} credentials={credentials}
+        requestLogin={() => window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT))} />
+    </>
   );
 }

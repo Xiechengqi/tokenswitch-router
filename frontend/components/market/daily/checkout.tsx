@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Check, Loader2 } from "lucide-react";
@@ -175,6 +176,7 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
         </>
       }
     >
+      {!item.own && <SellerRequestNotice />}
       {item.whole ? (
         <div className="grid gap-1">
           <p className={label}>{w("整个 Share 归你，不设每日额度", "The whole Share, without a daily quota")}</p>
@@ -331,6 +333,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
         </>
       }
     >
+      {!item.own && <SellerRequestNotice />}
       <p className="leading-6 text-slate-700">{w(`给你 ${amount} 额度，${policy.trialHours} 小时内有效，不收费。`, `${amount} of quota for ${policy.trialHours} hours, free of charge.`)}</p>
       <FixedModel model={item.fixedModel} />
       <Points>

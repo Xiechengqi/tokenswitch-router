@@ -5,6 +5,7 @@
  * period is charged when the trial ends). Keeping it needs the balance now;
  * a shortfall is topped up right here instead of on another page.
  */
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import { Loader2, Wallet } from "lucide-react";
@@ -93,6 +94,7 @@ export function ShareAfterTrialDialog({
             </div>
           </Modal.Header>
           <Modal.Body className="grid min-h-0 min-w-0 flex-1 content-start gap-4 overflow-y-auto overscroll-contain">
+            {to === "continue" && <SellerRequestNotice />}
             {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
             {funding ? (
               <InPlaceTopup

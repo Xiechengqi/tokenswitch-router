@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import { PublicItemList } from "@/components/market/public-item-list";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
@@ -511,6 +512,7 @@ export function ShareMarketBuyerCatalog({
                   <Drawer.Heading className="min-w-0 break-words pr-10 text-base">{detail.shareName}</Drawer.Heading>
                 </Drawer.Header>
                 <Drawer.Body className="grid min-h-0 content-start gap-4 overflow-y-auto">
+                  {!detail.isOwner && <SellerRequestNotice />}
                   <section className="grid min-w-0 gap-2">
                     <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600">{t("shareMarket.catalog.chooseSeat")}</h3>
                     {detailOffers.map((offer) => (

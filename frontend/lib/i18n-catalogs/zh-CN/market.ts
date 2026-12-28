@@ -261,6 +261,7 @@ export default {
  "marketNotifications.kind.token_dismissed": "Token 市场申诉已驳回",
  "marketNotifications.kind.token_key_limit_low": "API Key 额度快用完",
  "marketNotifications.kind.token_key_limit_used": "API Key 额度已用完",
+ "marketNotifications.kind.secret_exposed": "请求中有密钥发给了卖家",
  "marketNotifications.kind.token_price_blocked": "Token 市场价格超过上限",
  "marketNotifications.kind.token_price_up": "Token 市场实付价格上涨",
  "marketNotifications.kind.token_listing_resumed": "Share 已恢复接单",

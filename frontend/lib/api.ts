@@ -669,7 +669,7 @@ export async function getShareListingPricing(listingId: string) {
   );
 }
 
-async function keyRequest<T>(path: string, method = "GET", rules?: ShareKeyRules, signal?: AbortSignal) {
+async function keyRequest<T>(path: string, method = "GET", rules?: ShareKeyRules | { block: boolean }, signal?: AbortSignal) {
   const started = readAuthState();
   const timeout = AbortSignal.timeout(12_000);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -682,6 +682,17 @@ async function keyRequest<T>(path: string, method = "GET", rules?: ShareKeyRules
   assertCurrentLoginContext(started);
   return result;
 }
+
+export type SecretProtection = {
+  block: boolean;
+  items: {
+    id: number; kind: string; masked: string; seller: string; target: string; share: boolean;
+    firstMs: number; lastMs: number; count: number;
+  }[];
+};
+export const getSecretProtection = (signal?: AbortSignal) => keyRequest<SecretProtection>("secret-protection", "GET", undefined, signal);
+export const setSecretProtection = (block: boolean) => keyRequest<void>("secret-protection", "PUT", { block });
+export const markSecretReplaced = (id: number) => keyRequest<void>(`secret-protection/${id}/replaced`, "POST");
 
 export async function getShareKeys(signal?: AbortSignal) {
   const rows = await keyRequest<ShareKey[]>("share-keys", "GET", undefined, signal);

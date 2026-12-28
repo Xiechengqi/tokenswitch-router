@@ -102,6 +102,7 @@ export default {
  "common.reset": "重置",
  "common.restart": "重启",
  "common.restartRequired": "需重启",
+ "common.sellerRequestNotice": "请求会经过卖家的设备，卖家技术上能看到内容。不要发送密码、密钥或保密资料。",
  "common.retry": "重试",
  "common.revert": "还原",
  "common.rollback": "回滚",

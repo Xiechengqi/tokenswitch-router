@@ -393,6 +393,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
 
       {agentKey ? <ModelHubConnectDrawer open={drawer === "connect"} onOpenChange={open => setDrawer(open ? "connect" : null)} agentKey={agentKey} app={app}
         apiBaseUrl={profile.apiBaseUrl} model={modelIdeas[0] || ""}
+        viaSeller={outlet.rules.some(rule => routeTargetViews(profile, rule).some(({ share }) => share && share.access !== "owner"))}
         requests={trafficStatus === "ready" ? requestStats[agentKey]?.count || 0 : null} onCopy={value => void copy(value)} /> : null}
       <ModelHubTestDrawer open={drawer === "test"} onOpenChange={open => setDrawer(open ? "test" : null)} actorKey={controller.actorKey}
         app={app} protocol={protocolLabel(app)} layer={layer} profile={profile} blocked={controller.conflict} disabled={busy} unsaved={!!edits.length}

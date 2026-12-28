@@ -277,7 +277,7 @@ fn provider_not_found() -> AppError {
     }
 }
 
-fn public_provider_display_name(profile_id: &str, stored: &str) -> String {
+pub(crate) fn public_provider_display_name(profile_id: &str, stored: &str) -> String {
     let stored = stored.trim();
     if !stored.is_empty() && stored.chars().count() <= 80 && !stored.contains('@') {
         return stored.to_string();

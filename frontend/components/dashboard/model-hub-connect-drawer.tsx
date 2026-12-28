@@ -2,6 +2,7 @@
 
 // How to point one tool at the gateway: its config, ready to copy with the real
 // key, and whether a request from it has arrived.
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Button, Drawer } from "@heroui/react";
 import { Copy } from "lucide-react";
@@ -30,13 +31,14 @@ const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
   httpsOnly: "modelHub.agent.access.note.httpsOnly",
 };
 
-export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, requests, onCopy }: {
+export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, requests, viaSeller, onCopy }: {
   open: boolean; onOpenChange: (open: boolean) => void;
   agentKey: AgentKey; app: ModelRoutingProtocol; apiBaseUrl: string;
   /** Fills the model placeholder; empty when no model name is known yet. */
   model: string;
   /** Requests recognised as this tool in the traffic window; null when unknown. */
   requests: number | null;
+  viaSeller: boolean;
   onCopy: (value: string) => void;
 }) {
   const { t } = useLocaleText();
@@ -70,6 +72,7 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
           <ModelHubLayerLogo layer={agentKey} />{t("gateway.connect.title", { agent })}
         </Drawer.Heading></Drawer.Header>
         <Drawer.Body className="grid min-w-0 content-start gap-4 overflow-y-auto pb-6 text-sm text-slate-700">
+          {viaSeller && <SellerRequestNotice />}
           {snippets.length > 1 ? <div role="group" aria-label={t("gateway.connect.variant")} className="flex min-w-0 flex-wrap gap-1">
             {snippets.map(item => {
               const on = item === snippet;

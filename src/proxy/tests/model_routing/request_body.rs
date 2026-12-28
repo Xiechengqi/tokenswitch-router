@@ -523,3 +523,86 @@ async fn claude_tunnel_zstd_is_bound_to_verified_probe_and_original_body() {
     assert_eq!(f.state.proxy.request_body_metrics().tunnel_zstd_total, 1);
     backend.abort();
 }
+
+#[tokio::test]
+async fn secrets_stop_direct_unified_and_socket_turns_before_failover() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::INTERNAL_SERVER_ERROR;
+    let f = QueueFixture::new([true; 6], statuses).await;
+    let store = &f.state.store;
+    store
+        .ensure_user_by_email("seller@example.org")
+        .await
+        .unwrap();
+    {
+        let c = store.conn.lock().await;
+        c.execute(
+            "UPDATE shares SET free_access=1,owner_email='seller@example.org'",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO secret_protection(user_id,block) SELECT id,1 FROM users WHERE email_normalized='owner@example.com'",[]).unwrap();
+    }
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let doc =
+        serde_json::json!({"model":"fixture-model","input":format!("config\n{key}")}).to_string();
+    for (host, ws) in [("queue-0", false), ("api", false), ("api", true)] {
+        let mut req = request(&f, host, Body::from(doc.clone()));
+        if ws {
+            req.extensions_mut().insert(responses_ws::Turn(None));
+        }
+        let r = if host == "api" {
+            user_model_proxy_handler(State(f.state.clone()), peer(), req).await
+        } else {
+            proxy_handler(State(f.state.clone()), peer(), req).await
+        };
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.headers()["x-should-retry"], "false");
+        assert_eq!(r.headers()["x-tokenswitch-error-code"], "secret_detected");
+    }
+    assert_eq!(f.counts(), vec![0; 6]);
+    assert!(
+        !store
+            .route_breakers
+            .is_open(&f.target_scope().await, "queue-0")
+    );
+    {
+        let c = store.conn.lock().await;
+        assert_eq!(
+            c.query_row("SELECT COUNT(*) FROM secret_exposures", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        c.execute("UPDATE secret_protection SET block=0", [])
+            .unwrap();
+    }
+    let r = user_model_proxy_handler(
+        State(f.state.clone()),
+        peer(),
+        request(&f, "api", Body::from(doc)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(f.counts(), vec![1, 1, 0, 0, 0, 0]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = store
+                .conn
+                .lock()
+                .await
+                .query_row(
+                    "SELECT COUNT(DISTINCT recipient) FROM secret_exposures",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap();
+            if n == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

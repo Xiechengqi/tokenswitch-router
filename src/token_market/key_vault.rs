@@ -20,6 +20,10 @@ fn context(buyer: &str, id: &str, digest: &str) -> String {
 }
 
 impl KeyVault {
+    pub(crate) fn exposure_tags(&self, key: &str) -> Vec<String> {
+        self.0.lookup_tags("request-secret:v1", key)
+    }
+
     pub(crate) fn load(c: &Connection, data_dir: &Path) -> Result<Self> {
         let exists = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM token_market_key_secrets)",

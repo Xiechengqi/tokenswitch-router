@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Loader2 } from "lucide-react";
@@ -73,6 +74,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
         </>
       }
     >
+      {chosen && !chosen.own && <SellerRequestNotice />}
       {whole ? null : (
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <p className={label}>{w("每日额度", "Daily quota")}</p>

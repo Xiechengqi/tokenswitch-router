@@ -186,6 +186,20 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind == "secret_exposed" {
+        if item.payload["tokenMarket"] == true {
+            url.set_path("/token-market/");
+            url.set_query(Some("view=keys"));
+        } else {
+            url.set_path("/account/security/");
+            url.set_fragment(Some(if item.payload["shareKey"] == true {
+                "api-token-title"
+            } else {
+                "secret-protection"
+            }));
+        }
+        return Some(url.to_string());
+    }
     if item.event_kind == "market_sold" && field(&item.payload, "market") == Some("client") {
         url.set_path("/client-market/");
         url.query_pairs_mut()
@@ -678,7 +692,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "token_price_blocked"
+        "secret_exposed"
+        | "token_price_blocked"
         | "token_price_up"
         | "share_daily_changed"
         | "share_daily_listing_idle"
@@ -1162,6 +1177,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         || item.event_kind.starts_with("token_source_")
     {
         "View listings"
+    } else if item.event_kind == "secret_exposed" {
+        "Review keys"
     } else if item.event_kind.starts_with("token_price_") {
         if p["subscriptionId"].is_string() {
             "Review pay-as-you-go"

@@ -519,9 +519,33 @@ async fn execute(
     if raw.len() > max_input(state) {
         return Err(too_large(state));
     }
-    let request = endpoint.parse(&raw)?;
+    let bytes = raw.clone();
+    let prepare = move || -> Result<_> {
+        let request = endpoint.parse(&bytes)?;
+        let normalized = Bytes::from(encode(&request.doc)?);
+        Ok((request, normalized))
+    };
+    let (request, normalized) = if raw.len() > 1024 * 1024 {
+        tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|_| AppError::Internal("request preparation unavailable".into()))??
+    } else {
+        prepare()?
+    };
     let api = request.api;
     let model = request.model.clone();
+    // Check what survived request normalization before any hold, order or wait.
+    let has_secrets = match crate::secret_protection::market(
+        &state.store,
+        &b.uid,
+        &api.path(&model, request.stream),
+        normalized,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(response) => return Ok(response),
+    };
     let request_error = |error| {
         if let AppError::Coded {
             code: "token_market_price_limit",
@@ -841,6 +865,7 @@ async fn execute(
         ("x-tokenswitch-removed-fields", request.dropped.join(",")),
     ];
     let plan = Generation {
+        has_secrets,
         // A cache key can be shared across conversations. Only an explicit
         // session can scope a pause, independently of supplier affinity.
         moderation_session: crate::request_moderation::feedback::session(h)
@@ -889,6 +914,7 @@ async fn execute(
 }
 
 struct Generation {
+    has_secrets: bool,
     moderation_session: Option<String>,
     request: request::Request,
     session: Option<String>,
@@ -915,6 +941,7 @@ async fn forward(
     plan: Generation,
 ) -> Result<Response> {
     let Generation {
+        has_secrets,
         moderation_session,
         request: input,
         session,
@@ -1036,7 +1063,8 @@ async fn forward(
                 ),
             },
         };
-        let request = axum::http::Request::builder()
+        let body = Bytes::from(encode(&doc)?);
+        let mut request = axum::http::Request::builder()
             .method(Method::POST)
             .uri(path.as_str())
             .header(
@@ -1055,8 +1083,20 @@ async fn forward(
             )
             .extension(moderated.clone())
             .extension(dispatch)
-            .body(Body::from(encode(&doc)?))
+            .body(Body::from(body.clone()))
             .map_err(|_| inactive())?;
+        if has_secrets
+            && let Some(exposure) = crate::secret_protection::supplier(
+                &state.store,
+                &b.uid,
+                &a.offer.seller,
+                binding.supplier(),
+                body,
+            )
+            .await?
+        {
+            request.extensions_mut().insert(exposure);
+        }
         let r = tokio::select! {
             biased;
             response=crate::proxy::forward_market(state.clone(),peer,request)=>response,
@@ -1965,6 +2005,45 @@ mod tests {
         }
         assert_eq!(models(&state, &fresh).await.status(), StatusCode::OK);
         let _ = std::fs::remove_file(&state.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn secret_refusal_precedes_market_admission_and_order_creation() {
+        let state = market_state();
+        let (_, key) = issue(&state).await;
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO secret_protection(user_id,block) VALUES('buyer',1)",
+                [],
+            )
+            .unwrap();
+        let raw = format!("ghp_{}", "a1b2".repeat(9));
+        let body =
+            json!({"model":"sample","messages":[{"role":"user","content":raw}],"max_tokens":16});
+        let req = Request::builder()
+            .uri("/v1/chat/completions")
+            .method("POST")
+            .header("x-api-key", key)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = handle(state.clone(), req).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.headers()["x-should-retry"], "false");
+        assert!(!r.headers().contains_key("x-tokenswitch-order-id"));
+        let error = payload(r).await;
+        assert_eq!(error["code"], "secret_detected");
+        assert!(!error.to_string().contains(&raw));
+        let c = state.store.conn.lock().await;
+        for sql in [
+            "SELECT COUNT(*) FROM token_market_orders",
+            "SELECT COUNT(*) FROM secret_exposures",
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
     }
 
     #[tokio::test]

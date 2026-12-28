@@ -143,6 +143,11 @@ mod tests {
                 format!("Bearer {raw}").parse().unwrap(),
             );
             assert!(write_session(&state, &headers).await.is_err());
+            assert!(
+                crate::secret_protection::list(State(state.clone()), headers.clone())
+                    .await
+                    .is_err()
+            );
         }
     }
 }

@@ -5366,6 +5366,54 @@ async fn check_share_policy(
     Ok(())
 }
 
+async fn check_request_secrets(
+    state: &ServerState,
+    parts: &axum::http::request::Parts,
+    body: &mut Body,
+    user: &str,
+    share: &str,
+) -> Result<Option<crate::secret_protection::Exposure>, Response> {
+    let content = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if parts.method != axum::http::Method::POST
+        || !(content.is_empty()
+            || content.starts_with("text/")
+            || content.contains("json")
+            || content.starts_with("application/x-www-form-urlencoded"))
+    {
+        return Ok(None);
+    }
+    let path = parts.uri.path();
+    let context = parts.extensions.get::<Arc<BodyContext>>().unwrap();
+    let raw = read_proxy_request_body(
+        state,
+        context,
+        &parts.headers,
+        std::mem::take(body),
+        path,
+        "direct",
+    )
+    .await
+    .map_err(|e| context.error_response(&e, false))?;
+    let config = &state.config.proxy_stream;
+    let decoded = context
+        .decoded(
+            &raw,
+            &parts.headers,
+            proxy_request_body_limit(path, config),
+            config,
+            &state.proxy.request_body_budget,
+            "direct",
+        )
+        .await
+        .map_err(|e| context.error_response(&e, false))?;
+    *body = Body::from(raw);
+    crate::secret_protection::share(&state.store, user, share, path, decoded).await
+}
+
 async fn check_model_block(
     state: &ServerState,
     parts: &axum::http::request::Parts,
@@ -6206,6 +6254,21 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     {
         return response;
     }
+    let exposure = if market.is_some() {
+        parts
+            .extensions
+            .get::<crate::secret_protection::Exposure>()
+            .cloned()
+    } else if !is_health_check_request
+        && let (Some(user), Some(share)) = (api_user_id.as_deref(), route.share_id())
+    {
+        match check_request_secrets(&state, &parts, &mut body, user, share).await {
+            Ok(exposure) => exposure,
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
     // Request moderation (docs/routing/router-request-moderation-plan.md): after the
     // caller, ACL and bans are settled, before model blocks, permits and the
     // upstream send. A unified-API candidate was already judged there.
@@ -6371,6 +6434,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 &route,
                 route_inflight_guard,
                 prepared,
+                exposure,
                 api_user_email,
                 history_scope,
                 user_ip,
@@ -6898,6 +6962,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let debug_capture = match (&live_request_id, &route.share_id, &api_user_email) {
         (Some(id), Some(share), Some(email))
             if market.is_none()
+                && exposure.is_none()
                 && !is_health_check_request
                 && is_text_metric_request(&method, &path) =>
         {
@@ -6986,7 +7051,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     body_context.stage("tunnel_send", live_request_id.as_deref());
     let continuation = continuation.map(|grant| (grant, body.clone()));
     let upstream = match send_proxy_upstream_request(
-        builder.body(compressed.unwrap_or(body)),
+        builder.body(outgoing_body(&state, exposure, compressed.unwrap_or(body))),
         header_timeout,
         share_permit
             .as_ref()
@@ -7642,6 +7707,17 @@ enum ProxyUpstreamBodyReadError {
     Request(reqwest::Error),
 }
 
+fn outgoing_body(
+    state: &ServerState,
+    exposure: Option<crate::secret_protection::Exposure>,
+    body: Bytes,
+) -> reqwest::Body {
+    match exposure {
+        Some(exposure) => exposure.outgoing(state.store.clone(), body),
+        None => body.into(),
+    }
+}
+
 async fn send_proxy_upstream_request(
     request: reqwest::RequestBuilder,
     timeout: Duration,
@@ -7700,6 +7776,7 @@ async fn handle_image_generation_stream_submit(
     route: &RouteEntry,
     route_inflight_guard: RouteInflightGuard,
     prepared: (Bytes, String, String),
+    exposure: Option<crate::secret_protection::Exposure>,
     api_user_email: Option<String>,
     history_scope: Option<i64>,
     user_ip: String,
@@ -7944,7 +8021,7 @@ async fn handle_image_generation_stream_submit(
         dispatch.start(&state.metrics, &share_cancellation);
     }
     let upstream = match send_proxy_upstream_request(
-        builder.body(upstream_body),
+        builder.body(outgoing_body(state, exposure, upstream_body)),
         header_timeout,
         Some(share_permit.cancellation_token()),
     )

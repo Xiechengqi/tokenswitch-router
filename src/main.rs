@@ -86,6 +86,7 @@ mod route_affinity;
 mod route_breaker;
 mod scheduling_signals;
 mod schema;
+mod secret_protection;
 mod secret_ring;
 mod secure_file;
 mod server_logs;

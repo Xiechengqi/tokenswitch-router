@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Loader2, Plus } from "lucide-react";
@@ -326,6 +327,7 @@ function Join({ pool, wanted, hours, close, done }: { pool: Pool; wanted: number
         </>
       }
     >
+      {!pool.own && <SellerRequestNotice />}
       <div className="grid gap-3">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <p className={label}>{w("每日额度", "Daily quota")}</p>

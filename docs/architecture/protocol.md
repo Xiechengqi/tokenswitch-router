@@ -123,6 +123,8 @@ Dashboard 浏览器通过 `POST /v1/auth/devices/register` 建立 `kind=browser`
 
 登录后通过 `GET /v1/me/share-keys` 查看 Key 列表，通过同路径 POST 创建只能调用的 Key。在 `/v1/me/share-keys/:id` 用 PUT 修改、DELETE 停用。指定的 Share 只会缩小账号已有的可用范围，空列表涵盖全部。POST 到 `/v1/me/share-keys/:id/convert` 保留原值并收回管理权限。旧 `GET /v1/me/api-token` 只读取现存管理 Key，无记录返回 404。同路径 POST 明确创建，`POST /v1/me/api-token/reset` 重置。新 Key 仅返回一次完整内容。
 
+`GET /v1/me/secret-protection` 返回当前账号的 `block` 和未处理的 `items`。同路径 PUT 提交 `{"block":true}` 或 `{"block":false}`，`POST /v1/me/secret-protection/:id/replaced` 确认更换。三个操作都要求有效登录会话，API Key 无权访问。命中拦截时，直连、统一网关、WebSocket 每轮及 Token 市场使用 400 和双语说明，错误标识为 `secret_detected`，HTTP 响应含 `x-should-retry: false`，WebSocket 错误含 `retryable: false`。
+
 Sign in to create, edit or disable keys. New keys work for Share and gateway requests only. Existing management keys keep their permissions until you choose **Allow calls only** or **Reset**. See [Account security](../market/account-market-ux.md#账户安全与-api-key).
 - 客户端只接收通用安全错误。Router 日志仅记录 `expired`、`consumed`、`source_mismatch`、`not_found`、`invalid_code` 或 `attempt_limit` 原因码，不记录邮箱、验证码或验证码 hash。
 

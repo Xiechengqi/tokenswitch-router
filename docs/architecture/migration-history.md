@@ -338,3 +338,4 @@ separate and is not versioned here.
 | 0206 | `0206_share_daily_overflow_outage.sql` | Separate consent for daily Share continuation during seller outages, off for existing subscriptions |
 | 0207 | `0207_share_daily_sold_content.sql` | Save each daily Share quote and paid period’s service, change history and renewal consent / 保存按天订阅报价和本期内容、变化记录与续订确认 |
 | 0208 | `0208_share_keys.sql` | Add Share restrictions, expiry, per-key daily limits and request usage / 增加 Key 的 Share 范围、到期时间、每日上限与请求用量归属 |
+| 0209 | `0209_secret_protection.sql` | Add buyer key protection preferences and masked per-recipient exposure records / 增加买家密钥保护设置和分接收方的掩码记录 |

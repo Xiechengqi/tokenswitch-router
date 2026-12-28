@@ -85,6 +85,12 @@
 
 New accounts start without a management key. Existing **Account management keys** retain their permissions. This key can also change your Share and Client settings. Do not put it in tools or give it to anyone. **Allow calls only** keeps the same key working in tools and removes management access immediately. **Reset** invalidates it and any Client keys derived from it. Reconnect tools set up through the Client. Sign in to manage keys.
 
+### 密钥保护
+
+「账户 → 安全 → 密钥保护」默认选「发现后提醒我」。发给他人 Share 或 Token 市场供应商的密钥首次出现后，买家可在站内、已配置的邮件和 Telegram 收到提醒。同一账号在同一 UTC 日的新发现合并，已发出的邮件和 Telegram 不重复发送。列表按密钥、卖家和接收方区分，显示类型、掩码、首次和最近发送时间及次数。请先在对应服务更换密钥，再点「我已更换」移除提醒。旧密钥再次发出会重新提醒。
+
+选「不发送」时，Router 会在发送前返回 400。请从工具上下文移除密钥或新开会话，不要自动重试。只在 Router 内存里检查，不保存请求内容。只认常见格式，不能保证找全。检查范围包括 AWS、GitHub、OpenAI、Anthropic、Stripe、Slack、Google、TokenSwitch 和带正文的 PEM 私钥。跳过图片和二进制，不检查响应。指纹由服务端密钥环计算 HMAC，列表仅显示前缀和末四位。重复次数在内存中累计，按小时写入。每账号最多 200 条，满时仅淘汰最早的已处理记录。
+
 ## 接入工具
 
 Share 每日额度、整租或试用显示「已生效」（It is ready）后，主按钮「接入工具」（Connect a tool）直接打开这份订阅的配置，次按钮「查看我的订阅」（My subscriptions）返回订阅列表。卡片标题栏保留「连接」（Connect）。仅当订阅已生效、没有停服且 `everUsed` 明确为 `false` 时，卡片补充未使用提示和接入按钮。拼团和预订等生效后再提示，旧版 Router 缺少该字段时不提示。

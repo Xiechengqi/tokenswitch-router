@@ -1,5 +1,6 @@
 "use client";
 
+import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { ChevronRight } from "lucide-react";
@@ -406,6 +407,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
   ];
   return (
     <div id={id} className="mt-4 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
+      {!item.own && <SellerRequestNotice />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-3">
         {parts.map(([title, text]) => (
           <div key={title} className="min-w-0">
