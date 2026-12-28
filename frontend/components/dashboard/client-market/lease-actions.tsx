@@ -3,7 +3,7 @@ import { workspaceEntry } from "@/lib/client-workspace";
 
 import * as React from "react";
 import { useSearchParams } from "next/navigation";
-import { trialDuration } from "@/lib/client-checkout";
+import { outageDuration } from "@/lib/client-checkout";
 import { Alert, Button, Modal, TextArea } from "@heroui/react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -154,7 +154,7 @@ export function LeaseActions({
                       <p className="text-xs font-medium text-emerald-800">{t("clientMarket.endReason.client_outage")}</p>
                     ) : outage?.startedAt != null && preview.preview.compensationUnits !== "0" ? (
                       <p className="text-xs text-amber-800">{t("clientMarket.outage.waitExit", {
-                        duration: trialDuration(outage.waitSeconds, locale),
+                        duration: outageDuration(outage.waitSeconds, locale, true),
                       })}</p>
                     ) : null}
                   </div>

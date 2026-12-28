@@ -4,6 +4,7 @@ import {
   clientCheckoutState,
   preserveClientDrafts,
   trialHours,
+  outageDuration,
   trialDuration,
   walletLifecycleKey,
   walletReleaseScheduled,
@@ -68,6 +69,9 @@ test("trial defers payment but still requires the first-period balance", () => {
   assert.equal(trialDuration(0, "zh-CN"), "0秒");
   assert.equal(trialDuration(3661, "zh-CN"), "1小时 1分钟 1秒");
   assert.equal(trialDuration(-1, "en"), "—");
+  assert.equal(outageDuration(908, "zh-CN"), "15分钟");
+  assert.equal(outageDuration(170992, "zh-CN", true), "48小时");
+  assert.equal(outageDuration(61, "en", true), "2 min");
   assert.equal(clientCheckoutState({ ...quote, walletFunding: { ...quote.walletFunding!, availableUnits: "0", shortfallUnits: "86400000" } }).shortfall, true);
   assert.equal(clientCheckoutState({ ...quote, walletFunding: { ...quote.walletFunding!, requiredUnits: "0" } }).unsupported, true);
 });

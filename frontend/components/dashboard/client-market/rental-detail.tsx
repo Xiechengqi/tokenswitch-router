@@ -14,7 +14,7 @@ import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { MarketWalletRenewalCard } from "@/components/dashboard/market-wallet-renewal-card";
 import { MarketServiceDisputeControl } from "@/components/dashboard/market-service-dispute-control";
 import { ApiError } from "@/lib/api";
-import { trialDuration } from "@/lib/client-checkout";
+import { outageDuration } from "@/lib/client-checkout";
 import { clientRentalLabel, getClientRentalDetail, CLIENT_RENTAL_MONEY_FIELDS,
   type ClientRentalRecord, type ClientRentalDetail } from "@/lib/client-rentals";
 import { rentalAuditMessagesEn } from "@/lib/client-rental-audit-messages";
@@ -116,11 +116,11 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
             <div role="status" className="grid min-w-0 gap-1 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm leading-5 text-amber-950">
               <p>{t("clientMarket.outage.since", {
                 time: date(new Date(outage.startedAt * 1000).toISOString()),
-                duration: trialDuration(outage.continuousSeconds, locale),
+                duration: outageDuration(outage.continuousSeconds, locale),
               })}</p>
               {rental?.contractStatus === "trialing" ? <p>{t("clientMarket.outage.trialPaused")}</p>
                 : rental?.contractId && <p>{rental.outageUnchargedSeconds
-                  ? t("clientMarket.outage.uncharged", { duration: trialDuration(rental.outageUnchargedSeconds, locale) })
+                  ? t("clientMarket.outage.uncharged", { duration: outageDuration(rental.outageUnchargedSeconds, locale) })
                   : t("clientMarket.outage.pending")}</p>}
             </div>
           )}
