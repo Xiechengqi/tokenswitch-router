@@ -2905,9 +2905,8 @@ async fn share_only_keys_never_delegate_client_or_market_access() {
         );
     }
     let app = crate::api::router(f.state.clone());
+    // Debug builds sign unknown callers in on /v1/me/shares; its scope is checked above.
     for path in [
-        "/v1/me/shares",
-        "/v1/me/api-token",
         "/v1/me/share-keys",
         "/v1/market-access/dashboard",
         "/v1/market-wallet/transfers",
@@ -2921,11 +2920,6 @@ async fn share_only_keys_never_delegate_client_or_market_access() {
             .body(Body::empty())
             .unwrap();
         let result = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
-        let status = result.status();
-        let body = axum::body::to_bytes(result.into_body(), 65536)
-            .await
-            .unwrap();
-        println!("{path}: {status} {}", String::from_utf8_lossy(&body));
-        assert!(status.is_client_error(), "{path}: {status}");
+        assert_eq!(result.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
 }

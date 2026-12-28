@@ -1607,7 +1607,8 @@ mod tests {
     // Migration 197 adds up what each Share used and keeps the tier budgets.
     // Migration 198 adds PerPay revisions, quotes, orders, deliveries, receipts and decisions.
     // Migration 199 keeps the stock alerts buyers wait for across the markets.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 425;
+    // Migration 208 adds call-only key requests, daily use and older key aliases.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 428;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

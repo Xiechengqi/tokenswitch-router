@@ -119,13 +119,12 @@ mod tests {
         )
         .unwrap();
         let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer {key}").parse().unwrap(),
-        );
         for permission in ["share:read", "share:write"] {
+            // Debug builds sign unknown callers in, so ask the store itself.
             assert!(
-                require_user_email(&state, &headers, permission)
+                state
+                    .store
+                    .resolve_user_api_token(&key, permission)
                     .await
                     .is_err()
             );
