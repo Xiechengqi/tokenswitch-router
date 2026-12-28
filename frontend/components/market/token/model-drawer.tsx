@@ -1,4 +1,5 @@
 "use client";
+import { UsageTrend } from "../usage-comparison";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
@@ -484,6 +485,7 @@ export function ModelDrawer({
                       <span className="hidden text-right tabular-nums text-slate-700 sm:block">
                         {first == null ? "—" : seconds(t, first)}
                       </span>
+                      <UsageTrend value={v.usageComparison} />
                     </button>
                   );
                 })}

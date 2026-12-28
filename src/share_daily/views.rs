@@ -198,6 +198,7 @@ pub(crate) fn catalog(
             "id": o.id,
             "revision": o.revision,
             "shareName": shown.name,
+            "usageComparison": crate::token_market::usage_check::public(c,"share",&o.share,None,Some(&o.seller))?,
             "appType": o.app,
             "providerType": o.provider_type,
             "provider": shown.provider,

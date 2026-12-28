@@ -477,6 +477,39 @@ pub(super) fn verify_usage(c: &Connection, id: &str, usage: &ValueTokens) -> Res
             })
 }
 
+// A statistical comparison is advisory. Keep the normal review queue and
+// its operator signal, but never create a restriction or replace evidence.
+pub(super) fn comparison(
+    c: &Connection,
+    id: &str,
+    why: &str,
+    facts: &Value,
+    ts: i64,
+) -> Result<()> {
+    if c.execute(
+        "INSERT INTO token_market_exceptions(order_id,reason,created_ms)
+        VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",
+        params![id, why, ts],
+    )? > 0
+    {
+        review::bump(c, id)?;
+        audit(
+            c,
+            "router",
+            "usage_exception",
+            id,
+            json!({"reason":why,"comparison":facts}),
+            ts,
+        )?;
+    }
+    review::alert(
+        c,
+        id,
+        json!({"orderId":id,"cause":why,"comparison":facts}),
+        ts,
+    )
+}
+
 pub(super) fn exception(c: &Connection, id: &str, why: &str, ts: i64) -> Result<()> {
     let changed=c.execute("INSERT INTO token_market_exceptions(order_id,reason,created_ms) VALUES(?1,?2,?3)
  ON CONFLICT(order_id) DO UPDATE SET reason=?2,created_ms=?3,closed_ms=NULL,closed_by=NULL,disposition=NULL

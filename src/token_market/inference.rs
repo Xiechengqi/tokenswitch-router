@@ -1063,6 +1063,12 @@ async fn forward(
                 ),
             },
         };
+        let comparison = usage_check::Input::new(&doc).for_model(
+            &state.store,
+            &a.offer.share,
+            &binding.installation,
+            &a.model,
+        );
         let body = Bytes::from(encode(&doc)?);
         let mut request = axum::http::Request::builder()
             .method(Method::POST)
@@ -1292,7 +1298,14 @@ async fn forward(
                 .await?;
                 return Err(inactive());
             }
-            relay(state.store.clone(), a, r.into_body(), guard, deadline)
+            relay(
+                state.store.clone(),
+                a,
+                r.into_body(),
+                guard,
+                deadline,
+                comparison,
+            )
         } else {
             let bytes = tokio::select! {
                 biased;
@@ -1310,7 +1323,7 @@ async fn forward(
             };
             let mut obs = delivery::Observer::new(a.offer.binding.api);
             let readable = obs.document(&bytes);
-            delivered(&state.store, &a, &obs).await?;
+            delivered(&state.store, &a, &obs, comparison).await?;
             guard.settled();
             if !readable {
                 let c = state.store.conn.lock().await;
@@ -1668,6 +1681,7 @@ async fn delivered(
     store: &crate::store::AppStore,
     a: &Attempt,
     obs: &delivery::Observer,
+    comparison: usage_check::Input,
 ) -> Result<()> {
     if let Err(reason) = obs.evidence() {
         let c = store.conn.lock().await;
@@ -1693,7 +1707,11 @@ async fn delivered(
         }
         if c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000
             WHERE id=?1 AND attempt_id=?3 AND status='active'",params![a.order,ts,a.id])?==0{return Ok(())}
-        evidence::deliver(c, a, obs, ts)
+        evidence::deliver(c, a, obs, ts)?;
+        if let Err(error) = comparison.record_order(c, a, obs, ts) {
+            tracing::warn!(%error,"order comparison unavailable");
+        }
+        Ok(())
     })
 }
 
@@ -1705,6 +1723,7 @@ fn relay(
     body: Body,
     guard: Running,
     deadline: i64,
+    comparison: usage_check::Input,
 ) -> Response {
     let mut input = body.into_data_stream();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(2);
@@ -1729,7 +1748,7 @@ fn relay(
             let item = tokio::select! {
                 biased;
                 _=&mut lifetime, if !obs.completed()=>break interrupt(&store,&a,"deadline").await,
-                _=&mut closing, if obs.terminal_seen()=>break delivered(&store,&a,&obs).await,
+                _=&mut closing, if obs.terminal_seen()=>break delivered(&store,&a,&obs,comparison).await,
                 reason=&mut stopping, if !cancelling && !obs.terminal_seen()=>{
                     if reason!="explicit_stop"{break interrupt(&store,&a,reason).await}
                     // The upstream may already have a terminal, EOF or an
@@ -1751,7 +1770,7 @@ fn relay(
                 _=std::future::ready(()), if cancelling && !obs.terminal_seen()=>break interrupt(&store,&a,"explicit_stop").await,
             };
             let bytes = match item {
-                None => break delivered(&store, &a, &obs).await,
+                None => break delivered(&store, &a, &obs, comparison).await,
                 Some(Err(_)) => break interrupt(&store, &a, "stream_error").await,
                 Some(Ok(bytes)) => bytes,
             };

@@ -1,3 +1,4 @@
+use crate::token_market::usage_check;
 pub(crate) mod client_connection;
 mod overflow;
 mod responses_ws;
@@ -1155,6 +1156,7 @@ impl ShareErrorSnapshotContext {
 
 #[derive(Debug, Default)]
 struct ProxyResponseLifecycle {
+    comparison: Option<usage_check::ShareCount>,
     policy: Option<crate::request_moderation::feedback::Observer>,
     _web: Option<WebPermit>,
     _route: Option<RouteInflightGuard>,
@@ -7048,6 +7050,52 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         d.sent.store(true, Ordering::Relaxed);
     }
+    // Inspect the final Share request, before transport compression. A
+    // diagnostic key can exercise a real grant without being a buyer call.
+    let comparison = if market.is_none()
+        && request_source == "user"
+        && !is_health_check_request
+        && is_text_metric_request(&method, &path)
+        && !crate::api::extract_router_api_token(&parts.headers)
+            .is_some_and(|t| t.starts_with(diagnostic::PREFIX))
+        && let (Some(id), Some(share), Some(installation), Some(buyer)) = (
+            &live_request_id,
+            route.share_id(),
+            route.installation_id(),
+            &api_user_id,
+        )
+        && let Ok(decoded) = inspect_proxy_request_body(
+            &state,
+            &body_context,
+            &parts.headers,
+            &body,
+            &path,
+            "direct",
+        )
+        .await
+        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&decoded)
+    {
+        let model = doc["model"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| extract_user_model_request_model("gemini", &path, &decoded))
+            .unwrap_or_default();
+        Some(usage_check::ShareCount {
+            conn: state.store.conn.clone(),
+            id: id.clone(),
+            share: share.into(),
+            installation: installation.into(),
+            buyer: buyer.clone(),
+            input: usage_check::Input::new(&doc).for_model(
+                &state.store,
+                share,
+                installation,
+                &model,
+            ),
+        })
+    } else {
+        None
+    };
     body_context.stage("tunnel_send", live_request_id.as_deref());
     let continuation = continuation.map(|grant| (grant, body.clone()));
     let upstream = match send_proxy_upstream_request(
@@ -7400,6 +7448,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         response_timeouts,
         state.metrics.clone(),
         ProxyResponseLifecycle {
+            comparison: comparison.filter(|_| {
+                status.is_success() && !response_headers.contains_key(header::CONTENT_ENCODING)
+            }),
             policy,
             _web: web_permit,
             _route: Some(route_inflight_guard),
@@ -10476,9 +10527,18 @@ where
     let cancellation = lifecycle.cancellation_token();
     let hard_deadline = lifecycle.hard_deadline(timeouts.max_lifetime);
     tokio::spawn(async move {
+        let mut lifecycle = lifecycle;
+        let mut comparison = lifecycle.comparison.take();
         let mut lifecycle = Some(lifecycle);
         let mut upstream_stream = Box::pin(upstream_stream);
         let mut detector = protocol.map(ProxyStreamDetector::new);
+        if comparison.is_some()
+            && let Some(detector) = &mut detector
+        {
+            detector.usage = Some(Default::default());
+        }
+        let mut document =
+            (!is_event_stream && comparison.is_some()).then(usage_check::Output::default);
         let mut progress_deadline = tokio::time::Instant::now() + timeouts.first_event;
         let mut meaningful_progress_seen = false;
         let mut captured_error_body = Vec::new();
@@ -10632,6 +10692,7 @@ where
                             captured_error_body.extend_from_slice(&output[..take]);
                         }
                     }
+                    let sent = document.as_ref().map(|_| output.clone());
                     let mut final_guard = None;
                     if terminal_end.is_some() {
                         metrics.record_proxy_stream_semantic_terminal();
@@ -10672,7 +10733,16 @@ where
                         capture_failed = true;
                         break;
                     }
+                    if let (Some(counter), Some(bytes)) = (&mut document, sent) {
+                        counter.push(&bytes);
+                    }
                     if terminal_end.is_some() {
+                        if let (Some(record), Some(counter)) = (
+                            comparison.take(),
+                            detector.as_ref().and_then(|d| d.usage.as_ref()),
+                        ) {
+                            record.finish(counter.tokens());
+                        }
                         break;
                     }
                 }
@@ -10716,6 +10786,16 @@ where
                     break;
                 }
                 None => {
+                    if meaningful_progress_seen
+                        && let (Some(record), Some(counter)) = (
+                            comparison.take(),
+                            document
+                                .as_ref()
+                                .or_else(|| detector.as_ref().and_then(|d| d.usage.as_ref())),
+                        )
+                    {
+                        record.finish(counter.tokens());
+                    }
                     record_proxy_terminal(
                         &mut lifecycle,
                         if detector.is_some() {

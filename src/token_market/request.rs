@@ -151,7 +151,7 @@ impl Reader {
     }
     fn finish(self, api: super::Api, doc: Value, head: Head, body: usize) -> Request {
         // Base64 weighs one quarter token a byte. Count images as images.
-        let text = weigh_all(&doc).saturating_sub(self.image_bytes);
+        let text = weigh_all(&doc, false).saturating_sub(self.image_bytes);
         let estimate = text.div_ceil(4) + self.images * IMAGE_TOKENS;
         let cap =
             (body as u64).saturating_sub(self.image_bytes) + self.images * IMAGE_CAP + INPUT_MARGIN;
@@ -415,10 +415,12 @@ fn item(v: &mut Value, r: &mut Reader) -> Result<bool> {
 
 /// Quarter tokens of everything the model reads. Sealed reasoning is
 /// opaque to us, so it raises the cap through the body size only.
-fn weigh_all(v: &Value) -> u64 {
+// Admission subtracts the validated image bytes itself. The independent
+// comparison sees the final wire document, including Share-native shapes.
+pub(super) fn weigh_all(v: &Value, compare: bool) -> u64 {
     match v {
         Value::String(s) => weigh(s),
-        Value::Array(a) => a.iter().map(weigh_all).sum(),
+        Value::Array(a) => a.iter().map(|v| weigh_all(v, compare)).sum(),
         Value::Object(o) => o
             .iter()
             .filter(|(k, _)| {
@@ -427,7 +429,24 @@ fn weigh_all(v: &Value) -> u64 {
                     "encrypted_content" | "signature" | "thoughtSignature"
                 )
             })
-            .map(|(k, v)| weigh(k) + weigh_all(v))
+            .map(|(k, value)| {
+                let image = compare
+                    && match k.as_str() {
+                        "url" | "image_url" => value.as_str().is_some_and(|s| {
+                            s.starts_with("data:image/") && s.contains(";base64,")
+                        }),
+                        "data" => ["media_type", "mimeType", "mime_type"]
+                            .iter()
+                            .any(|key| v[*key].as_str().is_some_and(|m| m.starts_with("image/"))),
+                        _ => false,
+                    };
+                weigh(k)
+                    + if image {
+                        4 * IMAGE_TOKENS
+                    } else {
+                        weigh_all(value, compare)
+                    }
+            })
             .sum(),
         _ => 4,
     }

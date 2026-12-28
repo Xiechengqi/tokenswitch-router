@@ -2837,6 +2837,9 @@ pub const UNLISTED_ENV_KEYS: &[&str] = &[
     // Payment-channel secret encryption key ring.
     "TOKENSWITCH_ROUTER_MARKET_PAYMENT_MASTER_KEY",
     "TOKENSWITCH_ROUTER_MARKET_PAYMENT_MASTER_KEYS",
+    // The Token Market key vault is configured outside Settings.
+    "TOKENSWITCH_ROUTER_TOKEN_MARKET_MASTER_KEY",
+    "TOKENSWITCH_ROUTER_TOKEN_MARKET_MASTER_KEYS",
     // Evidence, retained samples and guard credentials use this separate ring.
     "TOKENSWITCH_ROUTER_REQUEST_MODERATION_MASTER_KEY",
     "TOKENSWITCH_ROUTER_REQUEST_MODERATION_MASTER_KEYS",

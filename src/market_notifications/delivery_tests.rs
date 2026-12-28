@@ -772,7 +772,8 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         for output in [&subject, &html, &text] {
             let bilingual = matches!(
                 kind.kind,
-                "secret_exposed"
+                "usage_high"
+                    | "secret_exposed"
                     | "token_price_blocked"
                     | "token_price_up"
                     | "share_daily_listing_idle"
@@ -1920,6 +1921,40 @@ fn exposed_keys_identify_the_recipient_and_link_to_the_right_settings() {
                     && text.contains("Seller X")
                     && text.contains("Share Y")
             );
+        }
+    }
+}
+
+#[test]
+fn high_usage_has_one_purpose_and_local_links_for_each_recipient() {
+    for (token, role, destination) in [
+        (true, "provider", "/token-market/?view=selling"),
+        (false, "provider", "/share-market/?view=selling&focus=share"),
+        (
+            false,
+            "buyer",
+            "/share-market/?view=mine&daily=sds_1&adjust=usage",
+        ),
+    ] {
+        let notice = item(
+            "usage_high",
+            json!({"source":"demo","model":"m","reported":30000,"counted":10000,
+            "input":true,"tokenMarket":token,"role":role,"shareId":"share","subscriptionId":"sds_1"}),
+        );
+        assert_eq!(purpose(&notice), Some("usage_comparison"));
+        assert!(kind("usage_high").unwrap().mandatory);
+        for text in [
+            render_email(&notice, "https://router.example").2,
+            render(&notice, "https://router.example").1,
+        ] {
+            assert!(text.contains(destination));
+            assert!(text.contains("demo") && text.contains("30000") && text.contains("10000"));
+            assert!(
+                text.contains("估算不用于计费") && text.contains("Estimates do not affect billing")
+            );
+            if role == "provider" {
+                assert!(text.contains("缓存") && text.contains("cache"));
+            }
         }
     }
 }

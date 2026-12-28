@@ -1,4 +1,5 @@
 "use client";
+import { UsageLine } from "../usage-comparison";
 
 import * as React from "react";
 import { KeyRound } from "lucide-react";
@@ -122,6 +123,10 @@ export function BillTable({
           </table>
         </div>
       ) : null}
+      {o.status === "success" && (
+        <UsageLine estimate={o.routerEstimate} output={o.usage?.output ?? 0}
+          input={Object.entries(o.usage ?? {}).reduce((sum, [key, n]) => key === "output" ? sum : sum + n, 0)} />
+      )}
       {bill?.long ? (
         <p className={muted}>
           {w("总输入超过 ", "Total input is above ")}

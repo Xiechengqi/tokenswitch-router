@@ -306,6 +306,15 @@ pub(super) fn release(c: &Connection, before: i64) -> Result<()> {
 pub(crate) fn start(state: ServerState) {
     let booted = now();
     estimates::start(state.store.clone());
+    let comparisons = state.store.conn.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = usage_check::refresh(&comparisons, now()).await {
+                tracing::warn!(error=%e,"usage comparison refresh failed");
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
     speed::start(state.store.clone());
     let controls = state.clone();
     tokio::spawn(async move {

@@ -198,6 +198,12 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 
 `GET /v1/share-daily/me/subscriptions/:id/usage?day=<UTC 日序号>` 只返回买家本人在该订阅生效期间的请求，整租也只展示租客本人。以 Client 计量为准，未定价的模型不占额度。超过一美分的未匹配用量会单列，日志过期后只保留总量。
 
+「花在哪了」每行同时显示卖家上报和 Router 估算。输入含缓存读写。Router 在转发中只数文字、可见思考摘要和工具参数，按请求 ID、设备、Share 和买家匹配 Client 日志。两边到达顺序不限。没有独立计数的旧请求显示「没有对照」。差额可能来自思考或估算误差。**估算不用于计费或扣减额度**，仍按签名用量结算。
+
+近七天按卖家、Share 和实际模型分别应用[用量对照规则](../architecture/token-market.md#用量对照)。商品卡和详情展示偏高项与倍数。站长、卖家及正在订阅的买家各收到一次提醒。买家从通知进入对应订阅当天的「花在哪了」。Share 用子域名标识。提醒不改变可租状态、顺序、路由和退款。
+
+**Daily usage.** Each row pairs the seller's report with Router estimates by request ID. Older requests can lack a comparison. Estimates never debit quota. A seven-day notice opens today's request breakdown.
+
 「按 Key」列出这份订阅当天每把 Key 的官方价用量和请求数。Router 受理时按请求编号记录归属。重复上报只计一次，修正只计差额。「没有记录 Key 的请求」包括没有归属的历史日志、使用登录身份的仪表盘测试和未使用 Key 的探测。
 
 **By key** shows usage at official prices and the request count for each key on the selected UTC day. **Requests with no recorded key** includes older logs without a key, dashboard tests and probes that use no key. Corrected reports replace the previous amounts.

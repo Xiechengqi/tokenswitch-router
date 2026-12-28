@@ -22,6 +22,7 @@ pub(super) struct Observer {
     pub truncated: bool,
     answer: u64,
     reasoning: u64,
+    terminal_summary: u64,
     items: std::collections::HashMap<String, u64>,
     parts: std::collections::HashMap<String, std::collections::HashMap<u64, u64>>,
     part_count: usize,
@@ -104,7 +105,7 @@ fn amounts(root: &Value) -> Option<ValueTokens> {
 }
 
 /// What a buyer can use from a finished item: text or a tool call.
-fn item_weight(item: &Value) -> u64 {
+pub(super) fn item_weight(item: &Value) -> u64 {
     match item["type"].as_str() {
         Some("message") => item["content"]
             .as_array()
@@ -139,6 +140,12 @@ impl Observer {
     /// Estimated output so far, including visible reasoning summaries.
     pub fn output_estimate(&self) -> u64 {
         (self.answer + self.reasoning).div_ceil(4)
+    }
+    /// Full Responses documents can include summaries without any deltas.
+    /// Keep those out of the historical stop and metered billing estimate.
+    pub fn visible(&self) -> u64 {
+        self.output_estimate()
+            .max((self.answer + self.terminal_summary).div_ceil(4))
     }
     /// What a stop at this point can charge for: the declared input, and
     /// the output that was sent.
@@ -227,6 +234,7 @@ impl Observer {
         let mut additional = 0;
         let mut seen = std::collections::HashSet::new();
         for (index, item) in v["output"].as_array().into_iter().flatten().enumerate() {
+            self.terminal_summary += usage_check::summary(item);
             let n = item_weight(item);
             total += n;
             let id = item["id"].as_str().filter(|id| !id.is_empty());

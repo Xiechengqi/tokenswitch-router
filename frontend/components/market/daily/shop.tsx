@@ -1,4 +1,5 @@
 "use client";
+import { UsageTrend } from "../usage-comparison";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
@@ -337,6 +338,7 @@ export function Shop({
                     )}
                   </div>
                 </div>
+                {open !== item.id && <UsageTrend value={item.usageComparison} showModel />}
                 {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} /> : null}
               </li>
             ))}
@@ -368,6 +370,7 @@ export function Shop({
                       {w(`改为 $${near}/天，${money(cost(near, item.rateMilli))}`, `Make it $${near} a day, ${money(cost(near, item.rateMilli))}`)}
                     </Button>
                   ) : null}
+                  <UsageTrend value={item.usageComparison} showModel />
                 </li>
               );
             })}
@@ -407,6 +410,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
   ];
   return (
     <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
+      <UsageTrend value={item.usageComparison} showModel />
       {!item.own && <SellerRequestNotice />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-3">
         {parts.map(([title, text]) => (

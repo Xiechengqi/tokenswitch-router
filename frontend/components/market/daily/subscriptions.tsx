@@ -295,11 +295,12 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   const fit = visibleKey === key && cardFit(s, quota);
   React.useEffect(() => {
     if (!autoAdjust) return;
+    if (autoAdjust === "usage") select({ day: today, open: true, scroll: true });
     if (autoAdjust === "overflow" && overflow) setSettings(true);
     const prefill = adjustPrefill(s, quota, autoAdjust);
     if (prefill !== undefined) openAdjust(prefill);
     adjustHandled?.();
-  }, [adjustHandled, autoAdjust, overflow, quota, s]);
+  }, [adjustHandled, autoAdjust, overflow, quota, s, today]);
   const next = s.nextDailyUsd;
   const renewal = s.renewal;
   const pause = renewalPause(s, w, clock.at);
@@ -664,7 +665,7 @@ function Calendar({ s, subscription, selected, select, now, changed }: {
           </button>
         ) : null}
       </p>
-      {shown.hasUsage && (
+      {(shown.hasUsage || selected.scroll) && (
         <div ref={section} className="grid min-w-0 scroll-mt-24 gap-2">
           <Button size="sm" variant="ghost" className="h-9 justify-self-start" aria-expanded={selected.open}
             onPress={() => select({ day: shown.day, open: !selected.open })}>

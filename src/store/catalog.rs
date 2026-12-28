@@ -64,6 +64,7 @@ struct Slot {
 }
 struct Catalog {
     body: Bytes,
+    no_thinking: HashSet<String>,
     models: std::collections::HashSet<String>,
     filtered: Vec<String>,
     etag: String,
@@ -420,6 +421,12 @@ impl AppStore {
                     .is_none_or(|f| f.allows(id))
             })
         });
+        let no_thinking = rows
+            .iter()
+            .filter(|row| explicitly_no_thinking(row))
+            .filter_map(model_id)
+            .map(str::to_ascii_lowercase)
+            .collect();
         let models = rows
             .iter()
             .filter_map(model_id)
@@ -431,6 +438,7 @@ impl AppStore {
         let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
         Ok(Catalog {
             models,
+            no_thinking,
             body: bytes.into(),
             filtered,
             etag,
@@ -535,6 +543,28 @@ impl AppStore {
             .insert("cache-control", "private, no-cache".parse().ok()?);
         Some(response)
     }
+}
+
+// An absent capability is unknown. Never infer a limitation from the name.
+fn explicitly_no_thinking(row: &Value) -> bool {
+    for key in [
+        "supports_reasoning",
+        "supportsReasoning",
+        "supports_thinking",
+        "supportsThinking",
+    ] {
+        if let Some(value) = row[key].as_bool() {
+            return !value;
+        }
+    }
+    row.get("supported_reasoning_levels")
+        .or_else(|| row.get("reasoningEfforts"))
+        .and_then(Value::as_array)
+        .is_some_and(|levels| {
+            levels
+                .iter()
+                .all(|v| v.get("effort").unwrap_or(v) == "none")
+        })
 }
 
 fn model_id(row: &Value) -> Option<&str> {
@@ -717,6 +747,18 @@ impl AppStore {
 mod tests {
     use super::*;
     #[test]
+    fn no_thinking_requires_a_catalog_declaration() {
+        assert!(!explicitly_no_thinking(&json!({"id":"test"})));
+        assert!(!explicitly_no_thinking(
+            &json!({"supported_reasoning_levels":[{"effort":"low"}]})
+        ));
+        assert!(explicitly_no_thinking(&json!({"supports_reasoning":false})));
+        assert!(explicitly_no_thinking(
+            &json!({"reasoningEfforts":["none"]})
+        ));
+    }
+
+    #[test]
     fn separates_wire_shapes_and_bypasses_ambiguous_requests() {
         let h = HeaderMap::new();
         assert_eq!(variant("/v1/models", &h), Some(("codex", None)));
@@ -801,6 +843,7 @@ mod tests {
             self.observe(id, "install", Some(key.scope.clone())).await;
             let handle = self.slot(&key, Read::Manual).unwrap();
             let value = Arc::new(Catalog {
+                no_thinking: Default::default(),
                 when: Instant::now(),
                 body: Bytes::new(),
                 filtered: vec![],
@@ -844,6 +887,7 @@ mod tests {
         slot.used = Some(Instant::now());
         assert!(slot.should_fetch(Read::Maintain));
         slot.value = Some(Arc::new(Catalog {
+            no_thinking: Default::default(),
             when: Instant::now() - Duration::from_secs(TTL + 1),
             body: Bytes::new(),
             filtered: vec![],
@@ -862,6 +906,24 @@ mod tests {
 // Read only the current binding's fresh signed catalog. Never load a
 // catalog from the network in a market allocation transaction.
 impl Catalogs {
+    pub(crate) fn no_thinking(&self, id: &str, installation: &str, model: &str) -> bool {
+        let scopes = self.scopes.read().unwrap_or_else(|e| e.into_inner());
+        let Some((owner, scope, seen)) = scopes.get(id) else {
+            return false;
+        };
+        if owner != installation || seen.elapsed().as_secs() > 660 {
+            return false;
+        }
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        let model = model.to_ascii_lowercase();
+        slots
+            .iter()
+            .filter(|(k, _)| k.id == id && k.installation == installation && k.scope == *scope)
+            .filter_map(|(_, s)| s.current.read().unwrap_or_else(|e| e.into_inner()).clone())
+            .filter(|v| v.when.elapsed().as_secs() < TTL)
+            .any(|v| v.no_thinking.contains(&model))
+    }
+
     pub(crate) fn market_support(
         &self,
         id: &str,

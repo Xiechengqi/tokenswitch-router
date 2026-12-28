@@ -241,3 +241,85 @@ fn switched_requests_keep_the_asked_model_alias_rules_and_price_difference() {
     assert_eq!(asked(T + 2), Value::Null);
     assert_eq!(asked(T + 3), json!("made-up-small"));
 }
+
+#[tokio::test]
+async fn comparisons_follow_the_request_once_without_changing_daily_debits() {
+    use crate::token_market::usage_check::{public, refresh};
+    let (c, offer) = market();
+    let sub = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    c.execute(
+        "UPDATE shares SET share_name='private@example.org' WHERE share_id=?1",
+        params![SHARE],
+    )
+    .unwrap();
+    let add = |c: &Connection, n: i64| {
+        let id = format!("usage-{n}");
+        let user = if n % 2 == 0 { "ann" } else { "bob" };
+        log(c, &id, T + n, "Actual", 10_000);
+        c.execute("UPDATE share_request_logs SET user_email=?2,cache_read_tokens=12000,cache_creation_tokens=8000,
+            output_tokens=800 WHERE request_id=?1",params![id,buyer(user).email]).unwrap();
+        c.execute("INSERT INTO usage_observations VALUES('share',?1,?2,'client-a',?3,'seller',NULL,10000,750,0,?4)",params![id,SHARE,user,T+n]).unwrap();
+    };
+    for n in 0..29 {
+        add(&c, n);
+    }
+    // A log without a Router observation does not supply a zero denominator.
+    log(&c, "old", T + 31, "Actual", 1_000_000);
+    snapshot(&c, &sub, 123_000_000, T + 32, 1);
+    let before = wallet_of(&c, "ann");
+    let conn = tokio::sync::Mutex::new(c);
+    let read = |c: &Connection| {
+        public(c, "share", SHARE, None, Some("seller"))
+            .unwrap()
+            .unwrap()
+    };
+    refresh(&conn, T + 32).await.unwrap();
+    {
+        let c = conn.lock().await;
+        assert_eq!(read(&c)["inputHigh"], false);
+        add(&c, 29);
+    }
+    for ts in [T + 33, T + 34] {
+        refresh(&conn, ts).await.unwrap();
+    }
+    {
+        let c = conn.lock().await;
+        let notice = read(&c);
+        assert_eq!(notice["model"], "actual");
+        assert_eq!(notice["inputHigh"], true);
+        assert_eq!(notice["ratio"], 3.);
+        assert_eq!(notice["outputHigh"], false);
+        let v = view(&c, &sub, T + 34);
+        assert_eq!(v["usedPicos"], "123000000");
+        let requests = &v["requests"]["latest"];
+        assert!(requests[0]["routerEstimate"].is_null());
+        assert_eq!(
+            requests[1]["routerEstimate"],
+            json!({"input":10000,"output":750,"thinkingOff":false})
+        );
+        assert_eq!(requests[1]["cached"], 20000);
+        assert_eq!(wallet_of(&c, "ann"), before);
+        for user in ["ann", "seller"] {
+            let (n, raw): (i64, String) = c
+                .query_row(
+                    "SELECT count(*),max(payload_json) FROM market_notification_outbox
+                WHERE event_kind='usage_high' AND recipient_user_id=?1",
+                    params![user],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            assert!(!raw.contains('@') && raw.contains(SHARE));
+        }
+        assert_eq!(c.query_row("SELECT count(*) FROM operator_alert_signal_outbox WHERE kind='market_share_usage_high' AND transition='firing'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        c.execute("UPDATE share_request_logs SET cache_read_tokens=0,cache_creation_tokens=0 WHERE request_id LIKE 'usage-%'",[]).unwrap();
+    }
+    refresh(&conn, T + 35).await.unwrap();
+    refresh(&conn, T + 35 + DAY_MS).await.unwrap();
+    assert_eq!(read(&*conn.lock().await)["inputHigh"], true);
+    refresh(&conn, T + 35 + 2 * DAY_MS).await.unwrap();
+    let c = conn.into_inner();
+    assert_eq!(read(&c)["inputHigh"], false);
+    assert_eq!(view(&c, &sub, T + 35)["usedPicos"], "123000000");
+    assert_eq!(wallet_of(&c, "ann"), before);
+}

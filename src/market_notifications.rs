@@ -538,6 +538,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "API Key 额度已用完",
     },
     NotificationKind {
+        kind: "usage_high",
+        mandatory: true,
+        subject_en: "High reported usage",
+        subject_zh: "上报用量偏高",
+    },
+    NotificationKind {
         kind: "secret_exposed",
         mandatory: true,
         subject_en: "A request sent a key to a seller",
@@ -722,7 +728,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT id, audience, event_kind, object_kind, object_id, payload_json, mandatory,
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
-               AND (object_kind NOT IN ('token_price','secret_exposure') OR delivered_channels IS NOT 'superseded')
+               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
              ORDER BY created_at DESC, id DESC LIMIT 51",
         )
@@ -759,7 +765,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
         .query_row(
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
-               AND (object_kind NOT IN ('token_price','secret_exposure') OR delivered_channels IS NOT 'superseded')",
+               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')",
             params![user_id],
             |row| row.get(0),
         )
@@ -1398,6 +1404,7 @@ pub(crate) struct LocalizedCopy {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "usage_high" => Some(crate::token_market::usage_check::copy(p)),
         "secret_exposed" => Some(crate::secret_protection::copy(p)),
         "token_price_blocked" | "token_price_up" => {
             crate::token_market::price_notices::copy(event, p)

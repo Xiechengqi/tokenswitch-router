@@ -9,7 +9,7 @@ type Cost = { model: string; amount: string | null };
 type Tokens = { input: number; cached: number; output: number };
 type Switched = { requests: number; extra: string | null; names: string[] };
 type Model = Cost & { requests: number; switched?: Switched };
-type Request = Cost & Tokens & Pick<Call, "atMs" | "tool" | "status"> & { requested?: string };
+type Request = Cost & Tokens & { routerEstimate?: import("../usage-comparison").RouterEstimate } & Pick<Call, "atMs" | "tool" | "status"> & { requested?: string };
 export type DayUsage = { usedPicos: string; overflowUnits?: string } & ({ expired: true } | {
   expired: false;
   otherPicos: string;

@@ -146,8 +146,11 @@ impl Day {
         let mut explained = 0;
         let mut by_key = BTreeMap::<(Option<String>, Option<String>), (i128, u64)>::new();
         let mut logs = c.prepare(&format!(
-            "SELECT {USAGE_COLUMNS},client_family,status_code,t.id,t.name,k.usage_picos
+            "SELECT {USAGE_COLUMNS},client_family,status_code,t.id,t.name,k.usage_picos,
+                    x.input_count,x.output_count,x.thinking_off
              FROM share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
+             LEFT JOIN usage_observations x ON x.market='share' AND x.request_id=l.request_id
+                  AND x.buyer=?7 AND x.share_id=l.share_id AND x.installation=l.installation_id
              LEFT JOIN share_key_requests k ON k.request_id=l.request_id AND k.share_id=l.share_id AND k.installation_id=l.installation_id
              LEFT JOIN user_api_tokens t ON t.id=k.key_id AND t.user_id=?7
              WHERE user_email=?1 AND is_health_check=0 AND l.created_at BETWEEN ?2 AND ?3
@@ -184,6 +187,9 @@ impl Day {
                         r.get::<_, Option<String>>(13)?,
                     ),
                     r.get::<_, Option<String>>(14)?,
+                    r.get::<_, Option<u64>>(15)?
+                        .zip(r.get::<_, Option<u64>>(16)?)
+                        .zip(r.get::<_, Option<bool>>(17)?),
                 ))
             },
         )?;
@@ -198,7 +204,19 @@ impl Day {
                 .unwrap_or(clean)
         };
         for row in rows {
-            let (at, key, requested, tier, tokens, writes, tool, status, credential, priced) = row?;
+            let (
+                at,
+                key,
+                requested,
+                tier,
+                tokens,
+                writes,
+                tool,
+                status,
+                credential,
+                priced,
+                estimate,
+            ) = row?;
             let cached = tokens.cache_read + writes;
             let model = models.entry(key.clone()).or_insert_with_key(|key| Model {
                 price: price_at(key, price_end).and_then(execution_price),
@@ -235,6 +253,10 @@ impl Day {
             let row = || {
                 let mut row = json!({"atMs":at,"model":key,"tool":tool,"status":status,
                 "input":tokens.fresh_input,"cached":cached,"output":tokens.output,"amount":amount.map(|n|n.to_string())});
+                if let Some(((input, output), off)) = estimate {
+                    row["routerEstimate"] =
+                        json!({"input":input,"output":output,"thinkingOff":off});
+                }
                 if switched {
                     row["requested"] = json!(requested);
                 }

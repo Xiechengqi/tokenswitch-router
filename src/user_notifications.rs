@@ -31,14 +31,14 @@ const VISIBLE: &str = "WITH visible AS (
             'share_daily_quota_low', 'share_daily_quota_used',
             'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
-            'token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed',
+            'token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
             'token_listing_stopped', 'token_listing_resumed'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
-        AND (object_kind NOT IN ('token_price','secret_exposure') OR delivered_channels IS NOT 'superseded')
+        AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')
     UNION ALL
     SELECT e.id,
         CASE WHEN e.event_kind = 'share_termination_updated' THEN 'service' ELSE e.category END AS category,
@@ -205,6 +205,7 @@ fn feed_tx(
                     | "token_price_blocked"
                     | "token_price_up"
                     | "secret_exposed"
+                    | "usage_high"
             ))
             && let Some(copy) =
                 crate::market_notifications::localized_copy(&item.event_kind, &item.payload)

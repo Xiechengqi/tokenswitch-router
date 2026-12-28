@@ -212,6 +212,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             .as_ref()
             .and_then(|terms| estimates.get(&p.model, terms, ts));
         rows.push(json!({"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+            "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
             "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
             "protocol":p.api,"api":p.api,"stream":true,"textOnly":true,"tools":"local"}));
@@ -1068,6 +1069,8 @@ fn ledger_tx(
       SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
       'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
       'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
+      'routerEstimate',(SELECT json_object('input',input_count,'output',output_count,'thinkingOff',thinking_off)
+          FROM usage_observations WHERE market='token' AND request_id=o.id),
       'rule',coalesce((SELECT version FROM token_market_contracts WHERE order_id=o.id),1),
       'stopRule',CASE WHEN EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=o.id) THEN 2 ELSE 1 END,
       'evidence',(SELECT json(decision_json) FROM token_market_contracts WHERE order_id=o.id),

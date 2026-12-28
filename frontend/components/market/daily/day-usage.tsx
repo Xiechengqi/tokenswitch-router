@@ -1,4 +1,5 @@
 "use client";
+import { UsageLine } from "../usage-comparison";
 
 import * as React from "react";
 import { Button } from "@heroui/react";
@@ -90,6 +91,7 @@ export function Usage({ subscription, day }: { subscription: Subscription; day: 
                       {ok ? w("成功", "OK") : w("失败", "Failed")} {r.status}
                     </span>
                   </div>
+                  <UsageLine estimate={r.routerEstimate} input={r.input + r.cached} output={r.output} />
                 </li>
               );
             })}

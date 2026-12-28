@@ -99,6 +99,7 @@ pub(crate) struct ProxyStreamDetector {
     pending: Vec<u8>,
     scan_from: usize,
     max_event_bytes: usize,
+    pub(crate) usage: Option<crate::token_market::usage_check::Output>,
 }
 
 impl ProxyStreamDetector {
@@ -117,6 +118,7 @@ impl ProxyStreamDetector {
             pending: Vec::new(),
             scan_from: 0,
             max_event_bytes,
+            usage: None,
         }
     }
 
@@ -137,7 +139,7 @@ impl ProxyStreamDetector {
             }
             let boundary_end = event_end + delimiter_len;
             let event = self.pending[..event_end].to_vec();
-            let parsed = parse_event(self.protocol, &event);
+            let parsed = parse_event(self.protocol, &event, self.usage.as_mut());
             observation.meaningful_progress |= parsed.meaningful;
             observation.policy = crate::request_moderation::feedback::Signal::merge(
                 observation.policy,
@@ -176,7 +178,11 @@ struct ParsedEvent {
     status: Option<&'static str>,
 }
 
-fn parse_event(protocol: ProxyStreamProtocol, event: &[u8]) -> ParsedEvent {
+fn parse_event(
+    protocol: ProxyStreamProtocol,
+    event: &[u8],
+    usage: Option<&mut crate::token_market::usage_check::Output>,
+) -> ParsedEvent {
     let Ok(text) = std::str::from_utf8(event) else {
         return ParsedEvent {
             policy: None,
@@ -215,6 +221,9 @@ fn parse_event(protocol: ProxyStreamProtocol, event: &[u8]) -> ParsedEvent {
     let value = payload
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    if let (Some(output), Some(v)) = (usage, value.as_ref()) {
+        output.event(v, declared_event);
+    }
     let payload_keepalive = payload.as_deref().is_some_and(is_keepalive_name)
         || value
             .as_ref()

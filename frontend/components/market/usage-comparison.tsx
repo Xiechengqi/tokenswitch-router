@@ -1,0 +1,48 @@
+"use client";
+
+import { useLocaleText } from "@/components/i18n/locale-provider";
+
+export type RouterEstimate = { input: number; output: number; thinkingOff: boolean | number };
+export type UsageComparison = {
+  model: string;
+  hidden: number | null;
+  inputHigh: boolean;
+  outputHigh: boolean;
+  ratio: number | null;
+};
+
+export function UsageLine({ input, output, estimate }: {
+  input: number;
+  output: number;
+  estimate?: RouterEstimate | null;
+}) {
+  const { t, locale } = useLocaleText();
+  const n = (value: number) => value.toLocaleString(locale);
+  const hidden = estimate && !estimate.thinkingOff ? output - estimate.output : 0;
+  return (
+    <p className="min-w-0 text-xs leading-5 tabular-nums text-slate-600 [overflow-wrap:anywhere]">
+      {estimate ? t("market.usage.line", {
+        input: n(input), output: n(output), countedIn: n(estimate.input), countedOut: n(estimate.output),
+        rest: hidden > 0 ? t("market.usage.reasoning", { count: n(hidden) }) : "",
+      }) : t("market.usage.missing")}
+    </p>
+  );
+}
+
+export function UsageTrend({ value, showModel }: { value?: UsageComparison | null; showModel?: boolean }) {
+  const { t, locale } = useLocaleText();
+  if (!value) return null;
+  const high = value.inputHigh || value.outputHigh;
+  if (!high && value.hidden == null) return null;
+  const label = t(value.inputHigh && value.outputHigh ? "market.usage.both" : value.inputHigh ? "market.usage.input" : "market.usage.output");
+  const text = high
+    ? value.ratio == null ? label : t("market.usage.high", { label, ratio: value.ratio.toLocaleString(locale, { maximumFractionDigits: 1 }) })
+    : t("market.usage.hidden", { percent: Math.round(value.hidden! * 100) });
+  const detail = showModel ? value.model + " · " + text : text;
+  return (
+    <span title={detail} className={"col-span-full mt-1 block min-w-0 max-w-full truncate rounded-md px-2 py-1 text-xs tabular-nums " +
+      (high ? "bg-slate-100 font-medium text-amber-800" : "text-slate-600")}>
+      {text}{showModel && <span> · {value.model}</span>}
+    </span>
+  );
+}

@@ -64,6 +64,7 @@ export type Api = "responses" | "messages" | "chat" | "gemini";
 /** The buyer APIs each supplier accepts. */
 export type ApiRulesMap = Record<string, Api[]>;
 export type Model = {
+  usageComparison?: import("../usage-comparison").UsageComparison | null;
   api?: Api;
   endpoints?: Model[];
   quote?: string;
@@ -205,6 +206,7 @@ export type Summary = {
   unsettledSince?: number;
 };
 export type Order = {
+  routerEstimate?: import("../usage-comparison").RouterEstimate | null;
   api?: Api;
   timing?: { waitedMs: number; firstMs: number | null; totalMs: number } | null;
   paidOutMs?: number;

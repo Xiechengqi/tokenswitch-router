@@ -4120,3 +4120,71 @@ fn a_buyer_stays_within_a_few_accounts() {
     assert_eq!(ask(&[other], T, false, false).unwrap(), "other");
     assert!(ask(&without(&met), T + 86_400_001, false, false).is_ok());
 }
+
+#[test]
+fn usage_comparison_and_advisory_review_leave_each_charge_and_refund_unchanged() {
+    let run = |compare: bool, refund: bool| {
+        let c = memory(100);
+        let a = start(&c, &terms(&c), &[offer("p", "a")], T).unwrap();
+        let amount = ValueTokens {
+            fresh_input: 2_000,
+            cache_read: 8_000,
+            output: 1000,
+            ..Default::default()
+        };
+        if compare {
+            let input = usage_check::Input::new(&json!({"input":"a"}));
+            let mut obs = delivery::Observer::default();
+            assert!(obs.document(br#"{"status":"completed","output":[{"type":"message","content":[{"text":"abcd"}]}]}"#));
+            input.record_order(&c, &a, &obs, T).unwrap();
+            assert_eq!(c.query_row("SELECT output_count FROM usage_observations WHERE market='token' AND request_id=?1",params![a.order],|r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+        atomic(&c, |c| settle_tx(c, &a.order, Outcome::Complete(amount), T)).unwrap();
+        if compare {
+            atomic(&c, |c| {
+                evidence::comparison(c, &a.order, "usage_input_high", &json!({}), T + 1)
+            })
+            .unwrap();
+            let state = review::admin_state(&c, &a.order).unwrap();
+            assert_eq!(state["openException"], 1);
+            assert_eq!(state["holdSummary"], json!([]));
+            assert_eq!(state["payout"], "pending");
+        }
+        assert!(verified_tx(&c, &a.order).unwrap());
+        let paid = billed(&c, &a.order);
+        assert_eq!(paid.0, 51_148);
+        let buyer = wallet::wallet_snapshot_tx(&c, "b").unwrap().posted_units;
+        let apply = |state, at| {
+            atomic(&c, |c| {
+                payout_tx(
+                    c,
+                    &a.order,
+                    if state == "credited" {
+                        "router"
+                    } else {
+                        "owner"
+                    },
+                    state,
+                    "review",
+                    at,
+                )
+            })
+            .unwrap()
+        };
+        if refund {
+            apply("disputed", T + 2);
+            apply("refunded", T + 3);
+        } else {
+            apply("credited", T + MATURITY_MS);
+        }
+        (
+            paid,
+            buyer,
+            wallet::wallet_snapshot_tx(&c, "b").unwrap().posted_units,
+            wallet::wallet_snapshot_tx(&c, "s").unwrap().available_units,
+        )
+    };
+    for refund in [true, false] {
+        assert_eq!(run(false, refund), run(true, refund));
+    }
+}

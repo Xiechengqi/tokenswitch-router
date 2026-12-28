@@ -654,6 +654,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (208, include_str!("../schema/0208_share_keys.sql")),
     (209, include_str!("../schema/0209_secret_protection.sql")),
+    (210, include_str!("../schema/0210_usage_comparison.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1609,8 +1610,8 @@ mod tests {
     // Migration 198 adds PerPay revisions, quotes, orders, deliveries, receipts and decisions.
     // Migration 199 keeps the stock alerts buyers wait for across the markets.
     // Migration 208 adds call-only key requests, daily use and older key aliases.
-    // Migration 209 adds key protection settings and masked exposure records.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 430;
+    // Migration 210 adds independent usage observations and rolling comparisons.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 432;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

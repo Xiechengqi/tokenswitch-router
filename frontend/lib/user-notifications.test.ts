@@ -116,7 +116,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "secret_exposed", "token_price_blocked", "token_price_up",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];
@@ -324,4 +324,14 @@ test("an idle listing digest opens the focused Share in the seller workspace", (
   assert.equal(notificationTypeKey(eventKind), "marketNotifications.kind.share_daily_listing_idle");
   assert.equal(localizedNotice(entry, "zh-CN")?.summary, entry.payload.summaryZh);
   assert.equal(localizedNotice(entry, "en")?.summary, entry.payload.summaryEn);
+});
+
+test("usage notices open the affected subscription or the seller's listings", () => {
+  const notice = { ...item, eventKind: "usage_high", objectKind: "usage_comparison",
+    payload: { role: "buyer", subscriptionId: "s/1", summaryZh: "输入偏高", summaryEn: "High reported input" } };
+  assert.equal(localizedNotice(notice, "zh-CN")?.summary, notice.payload.summaryZh);
+  assert.equal(localizedNotice(notice, "en")?.summary, notice.payload.summaryEn);
+  assert.equal(notificationHref(notice), "/share-market/?view=mine&daily=s%2F1&adjust=usage");
+  assert.equal(notificationHref({ ...notice, payload: { tokenMarket: true } }), "/token-market/?view=selling");
+  assert.equal(notificationHref({ ...notice, payload: { role: "provider", shareId: "sh" } }), "/share-market/?view=selling&focus=sh");
 });

@@ -39,6 +39,7 @@ export type Offered = {
 };
 /** One row of the shop. */
 export type Item = Offered & {
+  usageComparison?: import("../usage-comparison").UsageComparison | null;
   id: string;
   totalDailyUsd: number;
   availableDailyUsd: number;

@@ -643,6 +643,9 @@ export function Details({
   const w = useWords(),
     labels = names(w);
   const { t } = useLocaleText();
+  labels.usage_input_high = t("market.usage.input");
+  labels.usage_output_high = t("market.usage.output");
+  labels.usage_high = t("market.usage.both");
   // Filled in after the page rendered; the server checks the deadline again.
   const [openedAt] = React.useState(() => Date.now());
   const billing = [

@@ -39,6 +39,7 @@ mod speed;
 pub(crate) mod spend;
 mod suggest;
 mod supply;
+pub(crate) mod usage_check;
 
 pub(crate) use estimates::EstimateBook;
 pub(crate) use key_vault::KeyVault;

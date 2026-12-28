@@ -22,6 +22,21 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if item.event_kind == "usage_high" {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage_comparisons u
+            WHERE u.episode=?1 AND ((?2='provider' AND u.seller=?3) OR (?2='buyer' AND EXISTS (
+                SELECT 1 FROM share_daily_subscriptions s WHERE s.id=?4 AND s.buyer_user_id=?3
+                AND s.share_id=u.source AND s.provider_user_id=u.seller AND s.status='active'))))",
+            params![
+                item.payload["episode"].as_str(),
+                item.payload["role"].as_str(),
+                item.recipient_user_id,
+                item.payload["subscriptionId"].as_str()
+            ],
+            |r| r.get(0),
+        )?);
+    }
     if item.event_kind == "secret_exposed" {
         return Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE id=?1
