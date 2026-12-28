@@ -145,7 +145,7 @@ pub(super) fn voucher_order_copy(p: &Value, lang: &str) -> (String, String) {
     (title, detail)
 }
 
-fn picos_usd(raw: &str) -> Option<String> {
+pub(super) fn picos_usd(raw: &str) -> Option<String> {
     let picos = raw.parse::<i128>().ok().filter(|n| *n >= 0)?;
     let cents = picos / 10_000_000_000;
     Some(format!("USD {}.{:02}", cents / 100, cents % 100))
@@ -220,7 +220,9 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("view", "catalog")
             .append_pair("scope", "mine")
             .append_pair("recordId", &record);
-        if item.event_kind == "client_lease_expiring" {
+        if item.event_kind == "client_lease_exit_free" {
+            url.query_pairs_mut().append_pair("leaseAction", "end");
+        } else if item.event_kind == "client_lease_expiring" {
             let renew = matches!(field(&item.payload, "term"), Some("monthly" | "trial"));
             url.query_pairs_mut()
                 .append_pair("leaseAction", if renew { "renew" } else { "backup" });
@@ -337,7 +339,13 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             if let Some(id) = field(&item.payload, "subscriptionId") {
                 url.query_pairs_mut().append_pair("daily", id);
             }
-            if matches!(
+            if super::renewal::action(item).is_some() {
+                url.query_pairs_mut().append_pair("adjust", "fit");
+            } else if item.event_kind == "share_daily_down"
+                && item.payload["overflowLimitUsd"].is_number()
+            {
+                url.query_pairs_mut().append_pair("adjust", "overflow");
+            } else if matches!(
                 item.event_kind.as_str(),
                 "share_daily_quota_low" | "share_daily_quota_used"
             ) && !item.payload["overflowLimitUsd"]
@@ -430,20 +438,17 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
     let client_action = client::action(item);
+    let refund = item.event_kind == "share_daily_refunded" && p["items"].is_array();
     let daily;
     let voucher;
     let (title, intro) = match item.event_kind.as_str() {
-        _ if client_action.is_some() => {
+        _ if client_action.is_some() || refund => {
             daily = super::bilingual(item).unwrap_or_default();
             (daily.0.as_str(), daily.1.as_str())
         }
         "market_sold" | "seller_income_week" => {
             let copy = super::seller::copy(&item.event_kind, p, true);
             daily = (copy.title_en, copy.en);
-            (daily.0.as_str(), daily.1.as_str())
-        }
-        "share_daily_down" | "share_daily_back" => {
-            daily = super::outage_copy(item);
             (daily.0.as_str(), daily.1.as_str())
         }
         "token_listing_stopped" | "token_listing_resumed" => (
@@ -661,7 +666,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
+        "share_daily_down"
+        | "share_daily_back"
+        | "share_daily_renewal"
+        | "share_daily_renewal_short"
+        | "share_daily_paused" => {
             daily = super::bilingual(item).unwrap();
             (daily.0.as_str(), daily.1.as_str())
         }
@@ -781,6 +790,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Wallet update",
             "Review the latest wallet activity after signing in.",
         ),
+    };
+    let plan = super::plan_advice(p, dashboard);
+    let intro = match &plan {
+        Some((zh, en, _)) => format!("{intro}\n\n{zh}\n\n{en}"),
+        None => intro.to_owned(),
     };
     let mut rows: Vec<(&str, String)> = Vec::new();
     if item.event_kind.starts_with("token_listing_")
@@ -1113,7 +1127,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         }
         rows.push(("Reservation", "None. First come, first served.".into()));
     }
-    let amount = if client_action.is_some() {
+    let amount = if client_action.is_some() || refund {
         None
     } else {
         amount(p)
@@ -1121,7 +1135,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if let Some(action) = client_action {
+    let cta = if let Some(action) = client_action.or_else(|| super::renewal::action(item)) {
         action
     } else if item.event_kind == "market_alert_matched" {
         "See what is available"
@@ -1140,16 +1154,20 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "Manage rental"
     } else if item.event_kind.starts_with("share_quota_") {
         "View rental"
-    } else if matches!(
-        item.event_kind.as_str(),
-        "share_daily_down"
-            | "share_daily_back"
-            | "share_daily_renewal"
-            | "share_daily_renewal_short"
-            | "share_daily_paused"
-    ) {
+    } else if refund
+        || matches!(
+            item.event_kind.as_str(),
+            "share_daily_down"
+                | "share_daily_back"
+                | "share_daily_renewal"
+                | "share_daily_renewal_short"
+                | "share_daily_paused"
+        )
+    {
         if role == "provider" {
             "查看挂售 / View listings"
+        } else if p["items"].is_array() {
+            "查看订阅 / View subscriptions"
         } else {
             "查看订阅 / View subscription"
         }
@@ -1192,11 +1210,12 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             .or_else(|| {
                 super::overflow_link(item, url).map(|u| ("Set up automatic pay-as-you-go", u))
             })
+            .or_else(|| plan.map(|(_, _, link)| ("看这份包月 / View plan", link)))
     });
     let extra_html = extra.as_ref().map(|(label,u)| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">{label}</a>", escape_html(u))).unwrap_or_default();
     let body = format!(
-        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
-        escape_html(intro).replace("\n\n", "<br><br>")
+        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;overflow-wrap:anywhere\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
+        escape_html(&intro).replace("\n\n", "<br><br>")
     );
     let outgoing = item.event_kind == "wallet_transfer_sent";
     let footer = if outgoing {
@@ -1204,7 +1223,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     } else {
         "TokenSwitch account notification. Sign in to review the latest details. Never share your sign-in codes or payment credentials."
     };
-    let html = crate::store::render_email_layout_with_footer(title, intro, &body, footer);
+    let html = crate::store::render_email_layout_with_footer(title, &intro, &body, footer);
     let facts = rows
         .iter()
         .map(|(k, v)| format!("{k}: {v}"))

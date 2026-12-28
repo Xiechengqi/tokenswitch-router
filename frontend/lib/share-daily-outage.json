@@ -81,6 +81,18 @@
     "zh": ["{share} 暂时用不了", "{reason}。问题在车主那边，不是你的 Key 或设置。停服期间按时长自动退款，当天结束后结算。急用可以先去 Token 市场按量用。"],
     "en": ["{share} is temporarily unavailable", "{reason}. Your key and settings are fine. Downtime refunds are automatic and settle at the end of each UTC day. For urgent requests, use the pay-as-you-go Token Market."]
   },
+  "buyerOffline": {
+    "zh": ["{share} 卖家设备离线", "{action}。停服期间按分钟自动退款，当天结束后结算。"],
+    "en": ["{share} seller offline", "{action} Downtime is refunded by the minute at the end of each UTC day."]
+  },
+  "continue": {
+    "zh": "已自动按量继续，今天最多 ${limit}，恢复后自动用回包月",
+    "en": "Pay-as-you-go started automatically with a ${limit} limit today. Your subscription resumes when the seller reconnects."
+  },
+  "enable": {
+    "zh": "打开按量继续，断线时程序不停",
+    "en": "Turn on pay-as-you-go to keep your program running when the seller goes offline."
+  },
   "buyerBack": {
     "zh": ["{share} 又能用了", "停了 {duration}。退款按 UTC 日逐日结算，每天结束后结算当天的部分。"],
     "en": ["{share} is available again", "Downtime was {duration}. Refunds settle separately at the end of each UTC day."]

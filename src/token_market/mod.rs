@@ -34,12 +34,14 @@ mod review;
 pub(crate) mod schedule;
 mod scheduler;
 mod source_requests;
+mod speed;
 pub(crate) mod spend;
 mod suggest;
 mod supply;
 
 pub(crate) use estimates::EstimateBook;
 pub(crate) use key_vault::KeyVault;
+pub(crate) use speed::SpeedBook;
 
 type Result<T> = std::result::Result<T, AppError>;
 

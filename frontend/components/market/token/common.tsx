@@ -72,6 +72,7 @@ export type Model = {
   coefficientPpm: number;
   price: Price | null;
   estimateMix?: EstimateMix | null;
+  speed?: { firstMsP50: number; firstMsP90: number; tokensPerSecP50: number | null; samples: number } | null;
   available: number;
   busy: number;
   requests: number;
@@ -105,6 +106,7 @@ export type Product = {
   revision?: number;
 };
 export type Supply = {
+  speed?: { firstMsP50: number; sourceFirstMsP50?: number };
   verification?: import("@/lib/types").MarketVerification;
   review?: { state: "open" | "declined"; createdMs: number; reason?: string | null; retryMs?: number | null };
   customModels?: string[];
@@ -200,6 +202,7 @@ export type Summary = {
 };
 export type Order = {
   api?: Api;
+  timing?: { waitedMs: number; firstMs: number | null; totalMs: number } | null;
   paidOutMs?: number;
   cancelMs?: number;
   rule?: number;

@@ -368,6 +368,7 @@ function OnlineMarketView({
             reload={reload}
             mine={authenticated ? {
               selected: mine, count: currentRows.length + missing.length, select: showMine,
+              interrupted: currentRows.some(row => row.outage?.startedAt != null),
               leave: () => selectCatalogScope(false),
               content: <>
                 <MarketWorkspaces model={{ ...rentals, rows: currentRows }} recent={recent} missing={missing} index={index} onChanged={reload} />

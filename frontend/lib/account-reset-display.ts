@@ -105,3 +105,25 @@ export function accountLedgerStatus(
   return { level, percent: Math.floor(1000 * used) / 10,
     days: remaining != null && Number.isFinite(remaining) && remaining > 0 ? Math.ceil(remaining) : null };
 }
+
+type LedgerRecovery = NonNullable<NonNullable<import("./types").AccountResetPreview["diagnostics"]>["recovery"]>;
+
+/** Older Clients cannot tell us which grants are blocked. Never infer that
+ * from the number of issues, or show an untrusted identifier as a command. */
+export function accountRecoveryDisplay(recovery: LedgerRecovery | undefined) {
+  if (!recovery || recovery.status === "healthy" || recovery.count < 1) return null;
+  const count = recovery.blockedUserCount;
+  const impact = count != null && Number.isSafeInteger(count) && count >= 0 && typeof recovery.ownerBlocked === "boolean"
+    ? count === 0 ? (recovery.ownerBlocked ? null : "none")
+      : recovery.ownerBlocked ? (count === 1 ? "owner" : "withOwner") : "users"
+    : null;
+  const single = recovery.count === 1;
+  const reasons = ["valueEvidence", "usageConflict", "terminalPending", "verification"] as const;
+  const reason = single ? reasons.find(key => key === recovery.checkReason) : undefined;
+  const ref = single && typeof recovery.requestRef === "string" && /^request_[0-9a-f]{16}$/.test(recovery.requestRef)
+    ? recovery.requestRef : null;
+  const preview = ref && recovery.offlinePreview === true && recovery.cause === "write"
+    && reason === "valueEvidence" && recovery.ownerBlocked === true
+    ? `tokenswitch-client config repair-share-usage --request-ref ${ref}` : null;
+  return { impact, reason, ref, preview } as const;
+}

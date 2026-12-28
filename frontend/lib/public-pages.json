@@ -9,9 +9,9 @@
   "/token-market/": {
     "name": "Token Market",
     "title": "Token Market | TokenSwitch",
-    "description": "Compare AI model prices, availability and success rates. Use one API and pay for actual usage.",
+    "description": "Compare AI model prices, availability and speed. Use one API and pay for actual usage.",
     "zhName": "Token 市场",
-    "zhDescription": "比较模型价格、可用供应和调用成功率。通过统一 API 调用，按实际用量付费。"
+    "zhDescription": "比价格、可用率和速度。通过统一 API 调用，按实际用量付费。"
   },
   "/share-market/": {
     "name": "Share Market",

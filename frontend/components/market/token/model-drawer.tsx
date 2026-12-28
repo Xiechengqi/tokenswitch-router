@@ -7,6 +7,7 @@ import { VerificationBadge } from "@/components/common/market-verification";
 import { ShareButton } from "@/components/market/daily/share-button";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { SegmentedControl } from "@/components/common/segmented-control";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
 import { formatTokenMillions } from "@/lib/token-units";
 import { cn } from "@/lib/utils";
@@ -29,6 +30,7 @@ import {
 import { apiNames } from "./endpoints";
 import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
 import { estimate100M, priceBadge } from "./pricing";
+import { firstToken, outputRate, seconds } from "./speed";
 import { SetupGuide } from "./setup-guide";
 import { TrialPane } from "./trial";
 
@@ -204,6 +206,31 @@ function Availability({ m }: { m: Model }) {
   );
 }
 
+function Speed({ speed }: Pick<Model, "speed">) {
+  const { t } = useLocaleText();
+  const few = t("market.token.few");
+  return (
+    <div className={muted + " grid gap-1 tabular-nums"}>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+        <dt>{t("market.token.firstTime")}</dt>
+        <dd className="text-right font-medium text-slate-900">
+          {speed ? t("market.token.percentiles", {
+            p50: seconds(t, speed.firstMsP50),
+            p90: seconds(t, speed.firstMsP90),
+          }) : few}
+        </dd>
+        <dt>{t("market.token.output")}</dt>
+        <dd className="text-right font-medium text-slate-900">
+          {speed?.tokensPerSecP50 == null
+            ? few
+            : t("market.token.rateEstimate", { rate: outputRate(t, speed.tokensPerSecP50) })}
+        </dd>
+      </dl>
+      {speed && <p className="text-right">{t("market.token.samples", { count: speed.samples })}</p>}
+    </div>
+  );
+}
+
 function EstimateDetails({ price, ppm, mix }: EstimateProps) {
   const w = useWords();
   const estimate = estimate100M(price, ppm, mix);
@@ -299,8 +326,8 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
   );
 }
 
-/** Name, discount, estimate and availability, aligned across suppliers. A phone puts the last under the name. */
-const COLUMNS = "grid-cols-[minmax(0,1fr)_3.75rem_5rem] sm:grid-cols-[minmax(0,1fr)_5rem_7rem_5rem]";
+/** On phones, availability and latency wrap under the supplier name. */
+const COLUMNS = "grid-cols-[minmax(0,1fr)_3.75rem_5rem] sm:grid-cols-[minmax(0,1fr)_4.5rem_6rem_4.5rem_5rem]";
 
 type Pane = "price" | "connect" | "try";
 
@@ -339,6 +366,7 @@ export function ModelDrawer({
   openKeys: (offer: Model) => void;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const names = useStatusNames();
   const [pane, setPane] = React.useState<Pane>("price");
   const [tried, setTried] = React.useState(false);
@@ -414,9 +442,12 @@ export function ModelDrawer({
                 <span className="text-right text-xs text-slate-500">{w("折扣", "Discount")}</span>
                 <span className="text-right text-xs text-slate-500">{w("每 1 亿 Token", "Per 100M")}</span>
                 <span className="hidden text-right text-xs text-slate-500 sm:block">{w("24h 可用", "24h up")}</span>
+                <span className="hidden text-right text-xs text-slate-500 sm:block">{t("market.token.first")}</span>
               </div>
               <div role="group" aria-label={w("选择供应商", "Choose a supplier")} className="grid gap-1.5">
-                {group.offers.map((v) => {
+                {group.offers.map((row) => {
+                  const v = row.endpoints?.find((e) => e.api === m.api) ?? row;
+                  const first = v.api === m.api ? v.speed?.firstMsP50 : null;
                   const on = v.supplier === m.supplier;
                   const status = offerStatus(v, catalog.open);
                   const total = estimates(v);
@@ -436,10 +467,11 @@ export function ModelDrawer({
                         <span className="flex min-w-0 items-center text-[13px] font-medium text-slate-900">
                           <Supplier id={v.supplier} />
                         </span>
-                        <span className="flex items-center gap-1.5 text-[11px] leading-4 text-slate-600">
+                        <span className="flex flex-wrap items-center gap-x-1.5 text-[11px] leading-4 text-slate-600">
                           <StatusDot status={status} />
                           {names[status]}
                           <span className="tabular-nums sm:hidden">· 24h {readyPercent(v)}</span>
+                          {first != null && <span className="basis-full tabular-nums sm:hidden">{firstToken(t, first)}</span>}
                         </span>
                       </span>
                       <span className="text-right">{v.price ? <Discount ppm={v.coefficientPpm} /> : "—"}</span>
@@ -447,6 +479,9 @@ export function ModelDrawer({
                         {total?.now ?? "—"}
                       </span>
                       <span className="hidden text-right tabular-nums text-slate-700 sm:block">{readyPercent(v)}</span>
+                      <span className="hidden text-right tabular-nums text-slate-700 sm:block">
+                        {first == null ? "—" : seconds(t, first)}
+                      </span>
                     </button>
                   );
                 })}
@@ -466,6 +501,7 @@ export function ModelDrawer({
             />
             {pane === "price" ? (
               <div role="tabpanel" aria-label={w("价格", "Pricing")} className="grid min-w-0 gap-5">
+                {apis}
                 <Tariff price={m.price} ppm={m.coefficientPpm} compare />
                 <div className="grid gap-1 border-t border-slate-200 pt-4">
                   <Availability m={m} />
@@ -477,6 +513,7 @@ export function ModelDrawer({
                         : w("暂无请求", "No requests")}
                     </span>
                   </p>
+                  <Speed speed={m.speed} />
                 </div>
                 <DetailRows>
                   {m.price?.rates["standard/base"] ? (

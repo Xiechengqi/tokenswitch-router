@@ -99,6 +99,13 @@ export function trialDuration(seconds: number, locale: string) {
   return parts.join(" ");
 }
 
+/** Downtime comes from five-minute checks, so seconds would be false precision.
+ * A wait is rounded up: nobody may be sent to the exit too early. */
+export function outageDuration(seconds: number, locale: string, wait = false) {
+  const unit = wait && seconds > 3600 ? 3600 : 60;
+  return trialDuration((wait ? Math.ceil : Math.floor)(seconds / unit) * unit, locale);
+}
+
 /** Disabling renewal keeps an already-paid monthly service until its period end. */
 export function walletReleaseScheduled(contract: WalletLifecycle | undefined, pricingModel: string) {
   return pricingModel === "prepaid_calendar_month" && contract?.status === "active" && contract.renewalPolicy === "manual";

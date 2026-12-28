@@ -10,7 +10,7 @@ import { shareMarketHref } from "@/lib/dashboard-nav";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { isHistorySubscription } from "@/components/dashboard/share-market/subscription-utils";
 import { lazyModule } from "@/components/common/lazy-module";
-import { loginRequested, useDaily, useWords } from "./common";
+import { DailyBuyer, loginRequested, useDaily, useWords } from "./common";
 import type { Buy as BuyComponent, Trial as TrialComponent } from "./checkout";
 import type { Manage as ManageComponent } from "./manage";
 import { joined, poolDeadline, poolFull, refusal, runningPool, WHOLE, type Catalog, type Item, type Pool, type Pools, type RenewalSummary, type Subscription } from "./model";
@@ -168,6 +168,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     </p>
   );
   return (
+    <DailyBuyer.Provider value={{ items: mine.data?.items, policy: catalog.data?.policy }}>
     <main className={marketPage}>
       <MarketHeader<View>
         title={w(publicPages["/share-market/"].zhName, publicPages["/share-market/"].name)}
@@ -227,11 +228,9 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
       ) : view === "mine" ? (
         <>
           <LazySubscriptions
-            items={mine.data?.items}
             summary={mine.data?.renewalSummary}
             loading={mine.loading}
             error={mine.error}
-            policy={catalog.data?.policy}
             focus={focus || undefined}
             changed={changed}
             offers={catalog.data?.items ?? []}
@@ -265,6 +264,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
       {buying ? <LazyBuy key={buying.id} item={buying} wanted={wanted} initialStart={buyStart} close={() => buy(undefined)} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
       {trying && catalog.data ? <LazyTrial item={trying} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
     </main>
+    </DailyBuyer.Provider>
   );
 }
 

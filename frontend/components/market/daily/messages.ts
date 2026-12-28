@@ -101,12 +101,14 @@ export function outageMessage(kind: string, p: Record<string, unknown>, w: Words
   if (kind !== "share_daily_down" && kind !== "share_daily_back") return;
   const back = kind === "share_daily_back";
   const seller = p.role === "provider";
-  const template = seller ? (back ? outage.providerBack : outage.providerDown) : (back ? outage.buyerBack : outage.buyerDown);
+  const offline = !seller && !back && typeof p.overflowLimitUsd === "number";
+  const template = seller ? (back ? outage.providerBack : outage.providerDown) : back ? outage.buyerBack : offline ? outage.buyerOffline : outage.buyerDown;
+  const action = Number(p.overflowLimitUsd) > 0 ? outage.continue : outage.enable;
   const cause = sellerCause(p.reason, p.outageResetMs, w, (ms) => new Date(ms).toLocaleString(w("zh-CN", "en")));
   const fill = (i: number) => interpolate(w(template.zh[i], template.en[i]), {
     share: typeof p.share === "string" ? p.share : "Share",
     reason: seller ? cause.label : buyerCause(p.reason, w),
-    action: cause.fix,
+    action: offline ? interpolate(w(action.zh, action.en), { limit: Number(p.overflowLimitUsd) }) : cause.fix,
     count: Number(p.affectedBuyers ?? 0),
     duration: duration(Number(p.downMs ?? 0), w),
   });

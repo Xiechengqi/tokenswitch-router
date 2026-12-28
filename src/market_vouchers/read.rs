@@ -92,6 +92,74 @@ pub(super) fn saved_receipt(
     ).optional().storage()
 }
 const CARD_FIELDS: &str = "'id',v.id,'batchId',v.batch_id,'faceMinor',v.face_minor,'state',v.state,'version',v.version,'frozen',v.frozen,'listingId',v.listing_id,'orderId',v.order_id,'exportId',v.export_id,'handedOffAt',v.handed_off_at,'handoffReviewAt',v.handoff_review_at";
+
+/// The date prefix bounds the seller index scan. Compare instants for the
+/// exact cutoff, including orders paid before the window but delivered in it.
+fn sales_sql(seller: &str, time: &str) -> String {
+    format!(
+        "SELECT d.id,d.buyer,d.paid_at,d.delivered_at FROM market_voucher_orders d
+         WHERE d.seller={seller} AND d.state='delivered' AND d.buyer<>d.seller AND d.paid_at IS NOT NULL
+           AND d.delivered_at>=date({time},'-90 days')
+           AND julianday(d.delivered_at) BETWEEN julianday({time})-90 AND julianday({time})"
+    )
+}
+
+// Take the newest 30 before ranking by duration. Round off Julian-day noise
+// at millisecond precision so an exact minute never reads as under a minute.
+const RELEASE_MINUTES: &str = "sample AS (
+    SELECT round((julianday(delivered_at)-julianday(paid_at))*86400000) AS ms
+    FROM sales ORDER BY julianday(delivered_at) DESC,id DESC LIMIT 30
+), ranked AS (
+    SELECT ms,row_number() OVER (ORDER BY ms) AS i,count(*) OVER () AS n FROM sample
+)
+SELECT avg(ms)/60000.0 FROM ranked WHERE n>=3 AND i BETWEEN (n+1)/2 AND (n+2)/2";
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SellerRecord {
+    sold: i64,
+    buyers: i64,
+    release_minutes: Option<f64>,
+    on_time_percent: Option<f64>,
+    new_seller: bool,
+}
+
+/// Both seller and handler deliveries are sales. Only a timely delivery by
+/// the seller earns credit. Both return decisions (including falsePayment)
+/// finish as 'returned', so neither enters the denominator.
+fn seller_record(c: &Connection, seller: &str, time: &str) -> Result<SellerRecord, AppError> {
+    c.query_row(
+        &format!(
+            "WITH sales AS ({sales})
+             SELECT count(*),count(DISTINCT buyer),(WITH {RELEASE_MINUTES}),
+                count(*) FILTER (WHERE julianday(o.paid_at)>=julianday(?2)-90 AND NOT ({late})
+                    AND EXISTS(SELECT 1 FROM market_voucher_events e WHERE e.object_kind='order'
+                        AND e.object_id=o.id AND e.action='delivered' AND e.actor=?1)),
+                count(*) FILTER (WHERE julianday(o.paid_at)>=julianday(?2)-90)
+                    + (SELECT count(*) FROM market_voucher_orders o WHERE o.seller=?1 AND o.buyer<>o.seller
+                       AND julianday(o.paid_at)>=julianday(?2)-90 AND {overdue}),
+                NOT EXISTS(SELECT 1 FROM market_voucher_orders WHERE seller=?1 AND state='delivered'
+                           AND buyer<>seller AND paid_at IS NOT NULL)
+             FROM sales o",
+            sales = sales_sql("?1", "?2"),
+            late = check_expired_sql("o.delivered_at"),
+            overdue = overdue_order_sql("?2"),
+        ),
+        params![seller, time],
+        |r| {
+            let on_time: i64 = r.get(3)?;
+            let total: i64 = r.get(4)?;
+            Ok(SellerRecord {
+                sold: r.get(0)?,
+                buyers: r.get(1)?,
+                release_minutes: r.get(2)?,
+                on_time_percent: (total >= 5).then(|| 100.0 * on_time as f64 / total as f64),
+                new_seller: r.get(5)?,
+            })
+        },
+    ).storage()
+}
+
 /// The JSON fields of one order; `time` and `owner` are the SQL placeholders
 /// holding the current time and the Owner's email (NULL when none is set).
 /// `stage` says who an open order waits on: the buyer's payment
@@ -108,12 +176,15 @@ const CARD_FIELDS: &str = "'id',v.id,'batchId',v.batch_id,'faceMinor',v.face_min
 fn order_fields(time: &str, owner: &str, admins: &str) -> String {
     format!(
         "'id',o.id,'faceMinor',o.face_minor,'quantity',o.quantity,'priceMinor',o.price_minor,'currency',o.currency,'multiplierBps',o.multiplier_bps,'fxRateMicros',o.fx_rate_micros,'method',o.method,'state',o.state,'deadline',o.deadline,'createdAt',o.created_at,'version',o.version,'lateState',o.late_state,'role',CASE WHEN o.buyer=?1 THEN 'buyer' WHEN o.seller=?1 THEN 'seller' ELSE 'handler' END,\
-'stage',CASE WHEN o.state='paid' AND julianday(o.paid_at)<=julianday({time})-1.0/24 THEN 'seller_overdue' \
+'stage',CASE WHEN o.state='paid' AND {expired} THEN 'seller_overdue' \
 WHEN o.state='awaiting_payment' THEN 'awaiting_payment' WHEN o.state='paid' THEN 'seller_check' WHEN o.state='disputed' THEN 'handler' \
 WHEN o.late_state='open' THEN 'late_review' END,\
-'sellerOverdue',json(CASE WHEN o.state IN('paid','disputed') AND julianday(o.paid_at)<=julianday({time})-1.0/24 AND (o.state='paid' OR {escalated}) THEN 'true' ELSE 'false' END),\
+'sellerOverdue',json(CASE WHEN {overdue} THEN 'true' ELSE 'false' END),\
+'releaseMinutes',CASE WHEN o.buyer=?1 AND o.state='paid' AND NOT ({expired}) THEN (WITH sales AS ({sales}),{RELEASE_MINUTES}) END,\
 'noResolver',json(CASE WHEN o.state='awaiting_payment' AND NOT {resolver} THEN 'true' ELSE 'false' END)",
-        escalated = escalated_sql!(),
+        expired = check_expired_sql(time),
+        overdue = overdue_order_sql(time),
+        sales = sales_sql("o.seller", time),
         resolver = trust::resolver_sql("o.buyer", "o.seller", owner, admins)
     )
 }
@@ -127,8 +198,13 @@ fn market_open(w: &WalletPolicy) -> bool {
 /// one face value (0 is all), or one listing by ID.
 #[derive(Clone, Copy)]
 enum Scope<'a> {
-    Page { before: &'a str, face: i64 },
+    Page {
+        before: &'a str,
+        face: i64,
+    },
     One(&'a str),
+    /// Balance alerts need the same eligibility checks but no seller history.
+    Stock(&'a str),
 }
 
 /// Active listings. `own` lists the caller's own listings, stock or not, each
@@ -156,7 +232,7 @@ fn listing_rows(
 ) -> Result<Vec<Value>, AppError> {
     // `?2` is the cursor, or the one listing ID; `?5` the face value (0 all).
     let (filter, cursor, face) = match scope {
-        Scope::Page { before, face: 0 } => ("l.id<?2 AND ?5=0", before, 0),
+        Scope::Page { before, face: 0 } | Scope::Stock(before) => ("l.id<?2 AND ?5=0", before, 0),
         Scope::Page { before, face } => ("l.id<?2 AND l.face_minor=?5", before, face),
         Scope::One(id) => ("l.id=?2 AND ?5=0", id, 0),
     };
@@ -175,10 +251,10 @@ fn listing_rows(
          FROM inventory WHERE ?3 OR (seller_hidden IS NULL AND stock>0 AND (currency!='CNY' OR ?6)) ORDER BY id DESC LIMIT 51"),
         params![user, cursor, own, time, face, pricing.rate_micros.is_some()],
     )?;
-    // Per seller: finance eligibility, dispute coverage and daily outflow
-    // budget in money units.
-    let mut sellers = std::collections::HashMap::<String, (bool, bool, i64)>::new();
-    for row in &mut rows {
+    // Share eligibility and history across all price tiers. The 51st row
+    // only signals that there is another page.
+    let mut sellers = std::collections::HashMap::new();
+    for row in rows.iter_mut().take(50) {
         let face = row["faceMinor"].as_i64().ok_or_else(missing)?;
         let bps = row["multiplierBps"].as_i64().ok_or_else(missing)?;
         let currency = row["currency"].as_str().ok_or_else(missing)?;
@@ -187,13 +263,18 @@ fn listing_rows(
         row["effectiveBps"] = json!(pricing.effective(bps));
         let seller = row["sellerTag"].as_str().ok_or_else(missing)?.to_owned();
         if !own {
-            let (safe, has_resolver, remaining) = match sellers.get(&seller) {
+            let (safe, has_resolver, remaining, record) = match sellers.get(&seller) {
                 Some(&known) => known,
                 None => {
                     let known = (
                         unheld(c, &seller)?,
                         trust::has_independent_resolver_tx(c, resolvers, user, &seller)?,
                         outflow_remaining(c, wallet, &seller, time)?,
+                        if matches!(scope, Scope::Stock(_)) {
+                            None
+                        } else {
+                            Some(seller_record(c, &seller, time)?)
+                        },
                     );
                     sellers.insert(seller.clone(), known);
                     known
@@ -205,6 +286,9 @@ fn listing_rows(
                 && outflow_fits(wallet, face, remaining)?;
             row["purchasable"] = json!(purchasable);
             row["noResolver"] = json!(!has_resolver);
+            if let Some(record) = record {
+                row["sellerRecord"] = json!(record);
+            }
         }
         row["sellerTag"] = json!(digest(format!("voucher-seller:{seller}"))[..12].to_uppercase());
     }
@@ -244,19 +328,29 @@ pub(super) fn public_listings(
     if q.before.len() > 100 || q.id.len() > 100 || (q.face != 0 && !FACES.contains(&q.face)) {
         return Err(invalid("Invalid voucher query"));
     }
+    let scope = if !q.id.is_empty() {
+        Scope::One(&q.id)
+    } else {
+        Scope::Page {
+            before: if q.before.is_empty() { "~" } else { &q.before },
+            face: q.face,
+        }
+    };
+    market_page(c, user, resolvers, scope, time)
+}
+
+fn market_page(
+    c: &Connection,
+    user: Option<&str>,
+    resolvers: &trust::Resolvers<'_>,
+    scope: Scope<'_>,
+    time: &str,
+) -> Result<Value, AppError> {
     let terms = policy(c)?;
     let pricing = Pricing::with_policy(c, &terms, time)?;
     let wallet = crate::market_wallet_policy::policy_tx(c)?;
     let open = market_open(&wallet);
     let mut out = if open {
-        let scope = if !q.id.is_empty() {
-            Scope::One(&q.id)
-        } else {
-            Scope::Page {
-                before: if q.before.is_empty() { "~" } else { &q.before },
-                face: q.face,
-            }
-        };
         page(listing_rows(
             c,
             &pricing,
@@ -287,7 +381,7 @@ pub(super) fn public_listings(
 
 /// Total face value in minor units of the cards this buyer could really buy
 /// now, across every public listing except their own. The loop deliberately
-/// reads `public_listings` itself: active stock, seller eligibility, wallet
+/// reads `market_page` itself: active stock, seller eligibility, wallet
 /// pause, resolver coverage, outflow limits and the CNY rate stay in the one
 /// shop projection instead of being copied here.
 pub(super) fn purchasable_face_minor(
@@ -296,10 +390,10 @@ pub(super) fn purchasable_face_minor(
     resolvers: &trust::Resolvers<'_>,
     time: &str,
 ) -> Result<i64, AppError> {
-    let mut q = PublicQuery::default();
+    let mut before = "~".to_owned();
     let mut total = 0_i128;
     loop {
-        let page = public_listings(c, Some(user), resolvers, &q, time)?;
+        let page = market_page(c, Some(user), resolvers, Scope::Stock(&before), time)?;
         let Some(items) = page["items"].as_array() else {
             break;
         };
@@ -313,10 +407,10 @@ pub(super) fn purchasable_face_minor(
         let Some(next) = page["next"].as_str() else {
             break;
         };
-        if next.is_empty() || next == q.before {
+        if next.is_empty() || next == before {
             break;
         }
-        q.before = next.to_owned();
+        before = next.to_owned();
     }
     Ok(i64::try_from(total).unwrap_or(i64::MAX))
 }
@@ -506,7 +600,7 @@ pub(super) fn get(
                 "SELECT json_object('currency',currency,'method',method,'instructions',instructions,'qr',qr,'version',version,'updatedAt',updated_at) FROM market_voucher_seller_payment WHERE seller=?1",
                 params![user],
             )?.into_iter().next();
-            Ok(json!({"payment": payment, "hasCards": has_cards}))
+            Ok(json!({"payment": payment, "hasCards": has_cards, "sellerRecord": seller_record(c,user,time)?}))
         }
         "listings" | "myListings" => {
             let own = q.view == "myListings";

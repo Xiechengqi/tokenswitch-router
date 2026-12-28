@@ -3,6 +3,7 @@ import { relativePrice } from "./market-price";
 import { ServerClock } from "@/lib/server-clock";
 import { ApiError, parseJson } from "@/lib/api";
 import { sameLoginContext } from "@/lib/password-auth";
+import type { MessageKey, MessageValues } from "./i18n";
 
 const USER = "/v1/market-wallet/vouchers";
 const ADMIN = "/v1/admin/market-finance/vouchers";
@@ -123,6 +124,14 @@ export type VoucherPaymentProfile = VoucherPayment & {
   version: number;
   updatedAt: string;
 };
+/** Sales in the past 90 days. Only newSeller looks at the entire history. */
+export type VoucherSellerRecord = {
+  sold: number;
+  buyers: number;
+  releaseMinutes: number | null;
+  onTimePercent: number | null;
+  newSeller: boolean;
+};
 /** Why buyers cannot see a listing of yours; null when they can. */
 export type ListingHiddenReason = "empty" | "closed" | "unverified" | "suspended" | "overdue" | "rate";
 export type Listing = Pick<VoucherPayment, "currency" | "method"> & {
@@ -135,6 +144,7 @@ export type Listing = Pick<VoucherPayment, "currency" | "method"> & {
   effectiveBps: number;
   stock: number;
   sellerTag: string;
+  sellerRecord?: VoucherSellerRecord;
   version: number;
   /** In the market: the viewer's own listing (shown, never buyable). */
   mine?: boolean;
@@ -164,6 +174,8 @@ export type Order = {
   stage: VoucherOrderStage | null;
   /** Paid order left unanswered, including one that moved to a handler. */
   sellerOverdue?: boolean;
+  /** Only for the buyer while waiting for an on-time seller check. */
+  releaseMinutes?: number | null;
   /** An unpaid order with no dispute handler eligible to act. */
   noResolver?: boolean;
 };
@@ -563,6 +575,40 @@ export function parseVoucherPercent(value: string, range?: Pick<VoucherPricing, 
   const bps = Number(text) * 100;
   if (bps < 100 || bps > 100_000) return null;
   return range && (bps < range.minMultiplierBps || bps > range.maxMultiplierBps) ? null : bps;
+}
+
+type Translate = (key: MessageKey, values?: MessageValues) => string;
+
+function releaseTime(minutes: number, t: Translate) {
+  return minutes < 1
+    ? t("walletVoucher.seller.underMinute")
+    : t("walletVoucher.seller.minutes", { minutes: Math.round(minutes) });
+}
+
+export function voucherSellerText(record: VoucherSellerRecord, t: Translate) {
+  const { sold, buyers, releaseMinutes, onTimePercent, newSeller } = record;
+  const orders = t(sold === 1 ? "walletVoucher.seller.order" : "walletVoucher.seller.orders", { count: sold });
+  const customers = t(buyers === 1 ? "walletVoucher.seller.buyer" : "walletVoucher.seller.buyers", { count: buyers });
+  const delivery = releaseMinutes === null ? null
+    : t("walletVoucher.seller.delivery", { time: releaseTime(releaseMinutes, t) });
+  const low = onTimePercent !== null && onTimePercent < 90;
+  const onTime = onTimePercent === null ? null : t("walletVoucher.seller.onTime", {
+    // Keep a result just below the warning threshold from reading as 90%.
+    percent: low && onTimePercent >= 89.5 ? "<90" : Math.round(onTimePercent),
+  });
+  const summary = [t("walletVoucher.seller.period"), orders, customers, delivery, onTime].filter(Boolean).join(" · ");
+  return {
+    sales: newSeller ? t("walletVoucher.seller.new") : orders,
+    delivery,
+    warning: low ? onTime : null,
+    checkout: newSeller ? t("walletVoucher.seller.advice") : summary,
+    inventory: newSeller ? t("walletVoucher.seller.firstSales") : summary,
+  };
+}
+
+export function voucherSellerWait(order: Pick<Order, "role" | "stage" | "sellerOverdue" | "releaseMinutes">, t: Translate) {
+  if (order.role !== "buyer" || order.stage !== "seller_check" || order.sellerOverdue || order.releaseMinutes == null) return null;
+  return t("walletVoucher.seller.wait", { time: releaseTime(order.releaseMinutes, t) });
 }
 
 type VoucherText = (en: string, zh: string) => string;

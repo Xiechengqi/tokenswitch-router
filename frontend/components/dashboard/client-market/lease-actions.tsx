@@ -2,6 +2,8 @@
 import { workspaceEntry } from "@/lib/client-workspace";
 
 import * as React from "react";
+import { useSearchParams } from "next/navigation";
+import { outageDuration } from "@/lib/client-checkout";
 import { Alert, Button, Modal, TextArea } from "@heroui/react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -22,6 +24,7 @@ export function LeaseActions({
   active,
   upgradeTarget,
   canEnd,
+  interrupted,
   showConsole = true,
   onChanged,
 }: {
@@ -29,6 +32,7 @@ export function LeaseActions({
   active: boolean;
   upgradeTarget?: string;
   canEnd: boolean;
+  interrupted: boolean;
   /** Off where the caller already shows a prominent console button. */
   showConsole?: boolean;
   onChanged: () => void;
@@ -41,7 +45,19 @@ export function LeaseActions({
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const [error, setError] = React.useState("");
-  const shareImpact = preview?.preview.shareImpact;
+  const { shareImpact, outage, outageWaiver } = preview?.preview ?? {};
+  const offline = preview ? outage?.startedAt != null : interrupted;
+  const query = useSearchParams();
+  const linked = showConsole && canEnd && query.get("recordId") === `lease:${id}` && query.get("leaseAction") === "end";
+  const opened = React.useRef(false);
+  // A notification opens the preview. Only a user gesture can confirm it.
+  React.useEffect(() => {
+    if (!linked) { opened.current = false; return; }
+    if (opened.current) return;
+    opened.current = true;
+    setEnding(true);
+    void run(async () => setPreview(await previewClientTermination(id)));
+  }, [linked, id]);
   const openHref = workspaceEntry(id);
   const reset = () => {
     setError("");
@@ -100,7 +116,7 @@ export function LeaseActions({
           </Button>
         </>
       )}
-      {active && upgradeTarget && <ClientUpgradeControl installationId={id} leased upgradeTarget={upgradeTarget} canInspect available />}
+      {active && !interrupted && upgradeTarget && <ClientUpgradeControl installationId={id} leased upgradeTarget={upgradeTarget} canInspect available />}
       {canEnd && (
         <Button
           size="sm"
@@ -129,13 +145,19 @@ export function LeaseActions({
               <Modal.Heading>{t("online.end")}</Modal.Heading>
             </Modal.Header>
             <Modal.Body className="grid gap-3">
-              <p>{t("online.endNotice")}</p>
+              <p>{t(offline ? "clientMarket.outage.endNotice" : "online.endNotice")}</p>
               {preview && (
                 <>
-                  <p>
-                    {t("clientTermination.compensation")} ·{" "}
-                    {formatWalletUnits(preview.preview.compensationUnits, "$", locale)}
-                  </p>
+                  <div className="grid min-w-0 gap-1">
+                    <p>{t("clientTermination.compensation")} · {formatWalletUnits(preview.preview.compensationUnits, "$", locale)}</p>
+                    {outageWaiver ? (
+                      <p className="text-xs font-medium text-emerald-800">{t("clientMarket.endReason.client_outage")}</p>
+                    ) : outage?.startedAt != null && preview.preview.compensationUnits !== "0" ? (
+                      <p className="text-xs text-amber-800">{t("clientMarket.outage.waitExit", {
+                        duration: outageDuration(outage.waitSeconds, locale, true),
+                      })}</p>
+                    ) : null}
+                  </div>
                   <p>
                     {t("clientTermination.return")} ·{" "}
                     {formatWalletUnits(preview.preview.returnUnits, "$", locale)}
@@ -161,7 +183,7 @@ export function LeaseActions({
                       </div>
                     </Alert>
                   ) : null}
-                  <div className="grid gap-1.5">
+                  {!outageWaiver && <div className="grid gap-1.5">
                     <span className="text-xs font-medium text-muted-foreground">{t("clientTermination.reason")}</span>
                     <CompactSelect
                       value={reason}
@@ -175,8 +197,8 @@ export function LeaseActions({
                         { value: "platform_issue", label: t("clientTermination.platformIssue") },
                       ]}
                     />
-                  </div>
-                  {reason !== "voluntary" && (
+                  </div>}
+                  {!outageWaiver && reason !== "voluntary" && (
                     <label className="grid gap-1.5">
                       <span className="text-xs font-medium text-muted-foreground">{t("clientTermination.claim")}</span>
                       <TextArea
@@ -199,7 +221,7 @@ export function LeaseActions({
               <Button
                 variant="primary"
                 className="min-h-11"
-                isDisabled={busy || (reason !== "voluntary" && !terminationExplanationValid(claim))}
+                isDisabled={busy || (!outageWaiver && reason !== "voluntary" && !terminationExplanationValid(claim))}
                 onPress={() =>
                   void run(async () => {
                     if (!preview || terminationPreviewExpired(preview)) {
@@ -209,8 +231,8 @@ export function LeaseActions({
                     try {
                       await onlineRequest("leases/" + encodeURIComponent(id) + "/end", "POST", {
                         previewId: preview.preview.previewId,
-                        reason,
-                        claim: reason === "voluntary" ? "" : claim,
+                        reason: outageWaiver ? "voluntary" : reason,
+                        claim: outageWaiver || reason === "voluntary" ? "" : claim,
                       });
                     } catch (e) {
                       if (e instanceof ApiError && e.status === 409)

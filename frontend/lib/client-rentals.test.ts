@@ -63,7 +63,10 @@ test("current rental actions require a valid matching live lifecycle", () => {
   assert.ok(parseClientRentalDetail({ ...detail(), record: current, rental }, record().id).rental);
   const aiReach = { claude: { state: "blocked", checkedAt: 1_790_000_000 }, openai: { state: "unknown", checkedAt: null } };
   assert.deepEqual(parseClientRentalDetail({ ...detail(), record: current, rental: { ...rental, aiReach } }, record().id).rental?.aiReach, aiReach);
-  for (const patch of [{ leaseId: "another-lease" }, { contractId: "foreign-contract" }, { openDispute: "true" }, { canDispute: null }]) {
+  const outage = { startedAt: 1790000000, continuousSeconds: 10800, weekSeconds: 172800, exitFree: true, waitSeconds: 0 };
+  const offline = { ...rental, outage, outageUnchargedSeconds: 7200 };
+  assert.deepEqual(parseClientRentalDetail({ ...detail(), record: current, rental: offline }, record().id).rental, offline);
+  for (const patch of [{ outage: { ...outage, weekSeconds: -1 } }, { outageUnchargedSeconds: "1" }, { leaseId: "another-lease" }, { contractId: "foreign-contract" }, { openDispute: "true" }, { canDispute: null }]) {
     assert.throws(() => parseClientRentalDetail({ ...detail(), record: current, rental: { ...rental, ...patch } }, record().id));
   }
 });

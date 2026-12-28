@@ -55,6 +55,7 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/token-market/me/keys/:key/rotate", post(keys::rotate))
         .route("/v1/token-market/me/keys/:key/reveal", get(keys::reveal))
         .route("/v1/token-market/me/spend", get(spend::me))
+        .route("/v1/token-market/me/plan-advice", get(spend::plan_advice))
         .route("/v1/token-market/me/try", post(experience))
         .route("/v1/token-market/me/intents/:action", post(intent))
         .route("/v1/token-market/me/orders", get(orders))
@@ -162,6 +163,11 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         .token_market_estimates
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    let speeds = state
+        .store
+        .token_market_speed
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     // One row for each supplier of a model, because each has its own price.
     for (supplier, p) in products
         .iter()
@@ -206,6 +212,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             .as_ref()
             .and_then(|terms| estimates.get(&p.model, terms, ts));
         rows.push(json!({"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+            "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
             "protocol":p.api,"api":p.api,"stream":true,"textOnly":true,"tools":"local"}));
     }
@@ -540,8 +547,16 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         schedules.insert(s.share_id.clone(), summary);
     }
     let busy = busy_today(&c, &rows, ts)?;
+    let speeds = state
+        .store
+        .token_market_speed
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     for row in &mut rows {
         if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
+            if let Some(own) = speeds.own(&user.user_id, row, ts) {
+                row["speed"] = own.clone();
+            }
             row["shareParallelLimit"] = json!(s.parallel_limit);
             row["busyToday"] = json!(busy.get(&s.share_id).copied().unwrap_or_default());
             let fixed = source_requests::fixed_models(s);
@@ -1027,7 +1042,16 @@ fn ledger_tx(
         }
         "seller" => ",'shareId',o.share_id,'payoutRestricted',o.payout='disputed','nextReviewMs',(SELECT min(review_ms) FROM token_market_restrictions WHERE order_id=o.id AND released_ms IS NULL)",
         _ => {
+            // Admission creates the order after its first wait. Later waits are
+            // already inside the order, and retries can repeat the same waitedMs.
             ",'canStop',o.status='active' AND o.cancel_ms IS NULL AND o.deadline_ms>?16 AND NOT EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=o.id AND candidate_ms IS NOT NULL),
+            'timing',CASE WHEN o.completed_ms IS NOT NULL THEN (SELECT json_object(
+                'totalMs',max(0,o.completed_ms-o.started_ms+initial),
+                'firstMs',max(0,output-o.started_ms+initial),'waitedMs',coalesce(waited,0))
+              FROM (SELECT coalesce(max(a.decision_json->>'waitedMs') FILTER(WHERE a.position=1),0) AS initial,
+                max(a.output_ms) FILTER(WHERE a.id=o.attempt_id) AS output,
+                max(a.decision_json->>'waitedMs') FILTER(WHERE a.decision_json->>'class' IN ('stream','reasoning') OR a.output_ms IS NOT NULL) AS waited
+                FROM token_market_attempts a WHERE a.order_id=o.id)) END,
             'referenceId',o.reference_id,'keyId',o.key_id,'keyLabel',(SELECT k.label FROM token_market_keys k WHERE k.id=o.key_id),
             'claim',(SELECT json_object('reason',k.reason,'createdMs',k.created_ms,'resolution',k.resolution,'closeReason',k.close_reason) FROM token_market_claims k WHERE k.order_id=o.id)"
         }

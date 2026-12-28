@@ -30,10 +30,16 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
+        "share_daily_refunded" if item.payload["items"].is_array() => {
+            Some("share_daily_refund_receipt")
+        }
         "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
             Some("share_daily_renewal_notice")
         }
         "client_ai_unreachable" => Some("client_ai_unreachable"),
+        "client_lease_down" | "client_lease_back" | "client_lease_exit_free" => {
+            Some("client_lease_outage_notice")
+        }
         "client_lease_expiring" => Some("client_lease_expiring"),
         "market_sold" => Some("market_sold"),
         "seller_income_week" => Some("seller_income_week"),
@@ -200,7 +206,38 @@ fn prepare_in_tx(
     time: &str,
     limits: &crate::config::ServiceNoticeLimits,
 ) -> Result<Prepared, AppError> {
-    let semantic = semantic_key(item, purpose);
+    let mut semantic = semantic_key(item, purpose);
+    if let Some(ids) = envelope.get("outageIds") {
+        // An attempted envelope is immutable. Only a pending channel may
+        // replace its obsolete list, never repeat a successful sibling.
+        let digest = hex::encode(Sha256::digest(ids.to_string()));
+        semantic.push_str(&format!(":{digest}"));
+        conn.execute(
+            "UPDATE market_notification_deliveries SET status=CASE WHEN status='claimed' THEN 'uncertain' ELSE 'suppressed' END,
+                 claim_token=NULL, claim_expires_at=NULL, last_error='outage list changed'
+             WHERE event_id=?1 AND channel=?2 AND semantic_key!=?3 AND (status IN ('queued','blocked_config')
+                OR (status='claimed' AND claim_expires_at<=?4))",
+            params![item.id,channel,semantic,time],
+        ).map_err(db_error("replace obsolete outage list"))?;
+        if let Some(status) = conn
+            .query_row(
+                "SELECT status FROM market_notification_deliveries
+             WHERE event_id=?1 AND channel=?2 AND semantic_key!=?3
+               AND status IN ('sent','failed','uncertain','claimed') LIMIT 1",
+                params![item.id, channel, semantic],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error("check previous outage delivery"))?
+        {
+            if status == "claimed" {
+                return Err(AppError::ServiceUnavailable(
+                    "previous outage delivery in flight".into(),
+                ));
+            }
+            return Ok(Prepared::Done(status));
+        }
+    }
     let id = Uuid::new_v4().to_string();
     let key = format!("market-delivery-{id}");
     conn.execute("INSERT OR IGNORE INTO market_notification_deliveries(id,event_id,recipient_user_id,channel,purpose,semantic_key,status,envelope_json,idempotency_key,next_attempt_at,created_at)
@@ -354,7 +391,7 @@ pub(super) async fn deliver(
     let Some(purpose) = purpose(item) else {
         return Ok("suppressed".into());
     };
-    let (recipient, content) = {
+    let (recipient, mut content) = {
         let live = policy::listing_live(state, item)
             .await
             .map_err(|e| failure(&e.to_string(), true, None))?;
@@ -377,14 +414,7 @@ pub(super) async fn deliver(
         }
         let recipient =
             recipient_tx(&conn, item).map_err(|e| failure(&e.to_string(), true, None))?;
-        let mut content = Claimed {
-            id: item.id.clone(),
-            recipient_user_id: item.recipient_user_id.clone(),
-            event_kind: item.event_kind.clone(),
-            payload: item.payload.clone(),
-            mandatory: item.mandatory,
-            attempts: item.attempts,
-        };
+        let mut content = item.clone();
         if purpose == "service_status_summary" {
             let (total, paused, active) = super::safety::digest_counts_tx(&conn, item)
                 .map_err(|e| failure(&e.to_string(), true, None))?;
@@ -447,9 +477,8 @@ pub(super) async fn deliver(
             .resend_api_key
             .as_deref()
             .is_some_and(|v| !v.trim().is_empty());
-    let (subject, html, text) = super::render_email(&content, &dashboard);
     let fingerprint = |key: &str| hex::encode(Sha256::digest(key.as_bytes()));
-    let email = json!({"target":recipient.email,"from":sender,"replyTo":state.config.resend_reply_to,"subject":subject,"html":html,"text":text,"credentialFingerprint":state.config.resend_api_key.as_deref().map(fingerprint)});
+    let email = json!({"target":recipient.email,"from":sender,"replyTo":state.config.resend_reply_to,"credentialFingerprint":state.config.resend_api_key.as_deref().map(fingerprint)});
     let mut channels = vec![(
         "email",
         email,
@@ -464,19 +493,50 @@ pub(super) async fn deliver(
             .telegram_bot
             .token()
             .map(str::to_string);
-        let (_, body) = super::render(&content, &dashboard);
-        channels.push(("telegram",json!({"target":chat,"text":body,"credentialFingerprint":token.as_deref().map(fingerprint)}),token.is_some(),token));
+        channels.push((
+            "telegram",
+            json!({"target":chat,"credentialFingerprint":token.as_deref().map(fingerprint)}),
+            token.is_some(),
+            token,
+        ));
     }
     let mut outcomes = Vec::new();
     let mut retry: Option<DeliveryFailure> = None;
-    for (channel, envelope, ready, credential) in channels {
+    for (channel, mut envelope, ready, credential) in channels {
         let prepared = {
             let live = policy::listing_live(state, item).await;
             let conn = state.store.conn.lock().await;
             let time = crate::market_wallet::now();
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
-            match live.and_then(|ok| Ok(ok && super::notice_current_tx(&conn, item, &time)?)) {
+            let current = live.and_then(|ok| {
+                if purpose == "share_daily_outage_notice"
+                    && let Some(items) = item.payload["items"].as_array()
+                {
+                    let live = crate::share_daily::outage_notices::current_items_tx(
+                        &conn,
+                        &item.recipient_user_id,
+                        &item.event_kind,
+                        items,
+                    )?;
+                    if live.is_empty() {
+                        return Ok(false);
+                    }
+                    let field = if item.payload["role"] == "buyer" {
+                        "subscriptionId"
+                    } else {
+                        "shareId"
+                    };
+                    envelope["outageIds"] = live.iter().map(|p| p[field].clone()).collect();
+                    content.payload = match live.as_slice() {
+                        [one] => one.clone(),
+                        _ => json!({"role":item.payload["role"],"items":live}),
+                    };
+                    return Ok(true);
+                }
+                Ok(ok && super::notice_current_tx(&conn, item, &time)?)
+            });
+            match current {
                 Err(e) => Err(e),
                 Ok(false) => super::policy::suppress_obsolete_deliveries_tx(&conn, item, &time)
                     .map(|lease| {
@@ -484,16 +544,39 @@ pub(super) async fn deliver(
                             .map(Prepared::Deferred)
                             .unwrap_or_else(|| Prepared::Done("superseded".into()))
                     }),
-                Ok(true) => prepare_with_limits_tx(
-                    &conn,
-                    item,
-                    channel,
-                    purpose,
-                    envelope,
-                    ready,
-                    &time,
-                    &state.config.service_notice_limits,
-                ),
+                Ok(true) => {
+                    crate::share_daily::plan_advice::recheck(
+                        &conn,
+                        &item.recipient_user_id,
+                        &mut content.payload,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(|e| failure(&e.to_string(), true, None))?;
+                    if channel == "email" {
+                        let (subject, html, text) = super::render_email(&content, &dashboard);
+                        envelope["subject"] = subject.into();
+                        envelope["html"] = html.into();
+                        envelope["text"] = text.into();
+                    } else {
+                        envelope["text"] = super::render(&content, &dashboard).1.into();
+                        if let Some(action) = super::renewal::action(&content)
+                            && let Some(url) = super::email::destination(&content, &dashboard)
+                        {
+                            envelope["button"] = action.into();
+                            envelope["url"] = url.into();
+                        }
+                    }
+                    prepare_with_limits_tx(
+                        &conn,
+                        item,
+                        channel,
+                        purpose,
+                        envelope,
+                        ready,
+                        &time,
+                        &state.config.service_notice_limits,
+                    )
+                }
             }
         };
         let prepared = match prepared {
@@ -534,13 +617,16 @@ pub(super) async fn deliver(
             )
             .await
         } else {
-            crate::telegram::send_message(
+            crate::telegram::send_message_with_button(
                 http,
                 credential.as_deref().unwrap_or(""),
                 value("target"),
                 None,
                 value("text"),
                 crate::telegram::TelegramParseMode::Plain,
+                a.envelope["button"]
+                    .as_str()
+                    .zip(a.envelope["url"].as_str()),
             )
             .await
             .map(|sent| {

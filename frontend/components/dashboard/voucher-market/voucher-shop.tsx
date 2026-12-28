@@ -10,6 +10,7 @@ import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
 import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import { Button, Modal } from "@heroui/react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
 import {
   buyQuantityLimit,
@@ -23,6 +24,7 @@ import {
   voucherMaxBatch,
   voucherPublicListings,
   voucherRead,
+  voucherSellerText,
   type Listing,
   type PublicVoucherMarket,
   type VoucherBuy,
@@ -30,7 +32,7 @@ import {
   type VoucherCheckout,
   type VoucherPricing,
 } from "@/lib/market-vouchers";
-import { sortVoucherErrandListings, voucherErrandAlertCriteria, voucherErrandCoverage, type VoucherErrandCoverage } from "@/lib/market-voucher-errand";
+import { sortVoucherListings, voucherErrandAlertCriteria, voucherErrandCoverage, type VoucherErrandCoverage } from "@/lib/market-voucher-errand";
 import { shortfallMinor as walletShortfallMinor } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import {
@@ -183,6 +185,7 @@ export function VoucherShop({
   buyerAllowance?: VoucherBuyerAllowance;
 }) {
   const t = useVText();
+  const { t: translate } = useLocaleText();
   const voucherErrorText = useVoucherErrorText();
   const [face, setFace] = React.useState(0);
   const showMine = !!mine?.selected;
@@ -209,19 +212,18 @@ export function VoucherShop({
   const missingMinor = errandState.errand && !errandState.covered && errandState.missingUnits
     ? walletShortfallMinor(errandState.missingUnits)
     : 0;
-  const loadedItems = market?.items ?? [];
   const coverageMap = React.useMemo(() => {
     const map = new Map<string, VoucherErrandCoverage>();
     if (!missingMinor || !market) return map;
-    for (const listing of loadedItems) {
+    for (const listing of market.items) {
       if (listing.mine || listing.purchasable === false || listing.priceMinor === null) continue;
       map.set(listing.id, voucherErrandCoverage(listing, missingMinor, market.pricing, buyerAllowance?.availableMinor));
     }
     return map;
-  }, [missingMinor, market, loadedItems, buyerAllowance?.availableMinor]);
+  }, [missingMinor, market, buyerAllowance?.availableMinor]);
   const items = React.useMemo(
-    () => missingMinor ? sortVoucherErrandListings(loadedItems, (listing) => coverageMap.get(listing.id)) : loadedItems,
-    [missingMinor, loadedItems, coverageMap],
+    () => market ? sortVoucherListings(market.items, market.pricing, coverageMap) : [],
+    [market, coverageMap],
   );
   const anyCover = [...coverageMap.values()].some((coverage) => coverage.covers);
   const coverageTotalMinor = [...coverageMap.values()].reduce((sum, coverage) => sum + coverage.upToMinor, 0);
@@ -417,6 +419,9 @@ export function VoucherShop({
         </p>
       ) : null}
 
+      {!showMine && market?.next ? (
+        <p className="text-xs text-slate-500">{translate("walletVoucher.sortLoaded")}</p>
+      ) : null}
       {!showMine && items.length ? (
         <ul className={VOUCHER_CARD_GRID}>
           {items.map((listing) => (
@@ -481,6 +486,7 @@ function VoucherBuyDialog({
   onOrdered: (orderId: string) => void;
 }) {
   const t = useVText();
+  const { t: translate } = useLocaleText();
   // A failed buy shows here, not again on the page behind.
   useClaimedError(work);
   /** The terms on screen; replaced by the current ones after a refused buy. */
@@ -553,10 +559,8 @@ function VoucherBuyDialog({
       const terms =
         now.version !== listing.version ||
         now.priceMinor !== listing.priceMinor;
-      if (now.stock !== listing.stock || terms) {
-        onChanged();
-        setListing(now);
-      }
+      if (now.stock !== listing.stock || terms) onChanged();
+      setListing(now);
       // Stock alone, or nothing, moved: the refusal had another reason
       // (its coded error stays).
       if (!terms) return;
@@ -697,6 +701,17 @@ function VoucherBuyDialog({
                       </dd>
                     </div>
                   </dl>
+                  <section className="grid min-w-0 gap-1 rounded-lg border border-slate-300 p-3 text-sm">
+                    <h3 className="flex flex-wrap items-baseline gap-x-2 font-medium text-slate-900">
+                      {t("Seller", "卖家")}
+                      {listing.sellerTag ? <span className="font-mono text-xs text-slate-600">#{listing.sellerTag}</span> : null}
+                    </h3>
+                    {listing.sellerRecord ? (
+                      <p className="text-sm leading-5 tabular-nums text-slate-700">
+                        {voucherSellerText(listing.sellerRecord, translate).checkout}
+                      </p>
+                    ) : null}
+                  </section>
                   <ol className="grid list-decimal gap-1 pl-5 text-xs leading-5 text-slate-500">
                     <li>
                       {t(

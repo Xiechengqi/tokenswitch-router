@@ -2,10 +2,12 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Check, Copy, Lock, RefreshCw, RotateCw } from "lucide-react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   faceLabel,
   money,
   voucherPrice,
+  voucherSellerText,
   type Card,
   type Listing,
 } from "@/lib/market-vouchers";
@@ -125,8 +127,10 @@ export function VoucherListingCard({
 }) {
   const t = useVText();
   const termsId = React.useId();
-  const { faceMinor, priceMinor, currency, method, stock, mine, sellerTag } =
+  const { t: translate } = useLocaleText();
+  const { faceMinor, priceMinor, currency, method, stock, mine, sellerRecord } =
     listing;
+  const seller = sellerRecord && voucherSellerText(sellerRecord, translate);
   const tier = voucherTier(faceMinor);
   const layers = Math.min(2, Math.max(0, stock - 1));
   const price = priceMinor === null ? "—" : money(priceMinor, currency);
@@ -195,17 +199,21 @@ export function VoucherListingCard({
               ) : null}
             </div>
           </div>
-          <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-2">
-            <div className="flex min-w-0 grow basis-28 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
-              <span className="font-medium whitespace-nowrap tabular-nums">
+          <div className="mt-auto flex min-h-9 items-center gap-2">
+            <div className="flex min-w-0 grow flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs tabular-nums [overflow-wrap:anywhere]">
+              <span className="font-medium">
                 {t(`${stock} in stock`, `${stock} 张在售`)}
               </span>
-              {mine ? (
-                <span className="voucher-muted">{t("Mine", "我的")}</span>
-              ) : sellerTag ? (
-                <span className="font-mono [overflow-wrap:anywhere]">
-                  <span className="sr-only">{t("Seller", "卖家")}{" "}</span>
-                  #{sellerTag}
+              {mine ? <span className="voucher-muted">{t("Mine", "我的")}</span> : null}
+              {seller ? (
+                <span className={sellerRecord?.newSeller ? "rounded bg-slate-100 px-1 text-slate-600" : "voucher-muted"}>
+                  {seller.sales}
+                </span>
+              ) : null}
+              {seller?.delivery ? <span className="voucher-muted">{seller.delivery}</span> : null}
+              {seller?.warning ? (
+                <span className="rounded bg-amber-100 px-1 font-medium text-amber-900">
+                  {seller.warning}
                 </span>
               ) : null}
             </div>
@@ -213,7 +221,7 @@ export function VoucherListingCard({
               <Button
                 size="sm"
                 variant="outline"
-                className="ml-auto h-9 shrink-0 outline-offset-[-2px]! outline-ring!"
+                className="ml-auto h-9 max-w-[44%] shrink-0 whitespace-normal text-center leading-tight outline-offset-[-2px]! outline-ring!"
                 aria-describedby={termsId}
                 // Listed but off sale for now (the server says why at checkout).
                 isDisabled={busy || listing.purchasable === false}

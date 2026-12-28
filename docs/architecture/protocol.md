@@ -342,7 +342,9 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 - `schema/0088_account_quota_projection.sql`追加nullable历史`started_at_ms/quota_source_ref/quota_source_epoch/quota_bucket_id`和active/retired stream表。旧created_at秒级日志保持unknown provenance，不乘1000伪造精确。请求日志wire新增可选`startedAtMs/quotaAttribution`；账号用量仍以Server投影为权威。
 - `POST /v1/shares/:share_id/account-reset-preview`要求Share owner并经已签名`/_ctl/preview_account_reset`读取Server当前config/cycle/逐用户用量；不消费券、不改policy。设置/preview的`QUOTA_CYCLE_CONFLICT`保持409及白名单只读details/previewRequired，前端应重新预览；市场managed grant仍只读。真实账号接受性与部署另行验收。
 - 只读详情为 `GET /v1/shares/:share_id/account-reset-details?expectedConfigRevision=N`，要求 Share owner。独立 Share 域名使用 `GET /share-api/share/account-reset-details` 与 `POST /share-api/share/account-reset-preview`，凭 owner API token 和当前 host 确定 Share。Router 签名调用 Server 的 `/_ctl/account_reset_details`。响应含当前来源与周期、覆盖起点、最后有效观测、待恢复数和账本健康，普通打开或重试详情不触发额度刷新。原配置修订过期时返回 409。
-- 详情与预览可携带 `diagnostics.cycleSyncStatus`、`cycleReason` 和 `recovery`。前两项描述账号周期观测。`recovery.status` 可为 `healthy`、`recovering`、`needsReview`，并提供异常数量、检查次数和检查时间。按 `nextRetryAtMs` 刷新时只读详情。管理员点击“重新检查”时以 `policies: {}` 调用已有预览端点，Client 核对该 Share 的本地计量证据并刷新投影。保留 `accountResetCapability` 和逐用户拒绝原因作为策略准入依据。旧 Client 只返回 `QUOTA_LEDGER_UNAVAILABLE` 时合并显示一次，已有窗口仍可查看。
+- 详情与预览可携带 `diagnostics.cycleSyncStatus`、`cycleReason` 和 `recovery`。前两项描述账号周期观测。`recovery.status` 可为 `healthy`、`recovering`、`needsReview`，并提供异常数量、检查次数和检查时间。按 `nextRetryAtMs` 刷新时只读详情。管理员点击“重新检查账本”时以 `policies: {}` 调用已有预览端点，Client 核对该 Share 的本地计量证据并刷新投影。保留 `accountResetCapability` 和逐用户拒绝原因作为策略准入依据。旧 Client 只返回 `QUOTA_LEDGER_UNAVAILABLE` 时合并显示一次，已有窗口仍可查看。
+- `diagnostics.recovery` 可附带 `blockedUserCount` 和 `ownerBlocked`，表示此项账本保护对当前生效授权的 API 准入影响。按用户去重，应用同一限额及窗口判断。缺失时保留通用状态，不能由异常数推断受阻人数。单笔异常可附带 `cause`、`requestRef` 和 `checkReason`。复核结果 `terminalPending`、`valueEvidence`、`usageConflict`、`verification` 分别表示缺少可证实终态、美元等值用量待核、计量冲突及其他核验失败。
+- `offlinePreview=true` 仅提示主机管理员可离线预览旧版开流故障。界面需同时确认单笔所有者写入故障、金额待核及 `request_[0-9a-f]{16}` 格式。普通详情和复核都不能发起离线结算更正。不要把原始请求 ID、邮箱、协议回执或底层错误传给界面。
 - 详情和预览中的 `ledgerHealth` 为同一 Client 所有 Share 共用的容量信息。`revisionCount/admissionLimit` 表示在线修订数及上限，`totalRevisions` 对应累计 `usageWatermark`，`archivedRevisions` 表示已归档的修订数。`requestCount` 为累计请求身份数。`hotBytes/hotByteLimit` 统计未压缩原文，`archivedBytes` 统计压缩块。`revisionsLast24h` 统计近 24 小时开始的请求对应的在线修订，`estimatedDaysRemaining` 取两项上限中较早到达者，无样本时可为空。`lowDiskSpace` 单独提示磁盘风险。新增字段均可选，保留 `capacityWarning` 和 `retentionPolicy`，新策略为 `losslessExactArchive`。
 - `level` 取 `normal/notice/warning/critical/limited`。占用达到 70%、85%、95% 或预计剩余 14、7、3 天时依次提醒。缺少级别的旧 Client 只按已有占用比回退。`capacityLimited` 仅在实际触限时为真，影响设有账号周期 Token 上限的用户发起新请求及新增、重新启用或改动此上限。Client 通过逐用户 `reason` 返回 `QUOTA_LEDGER_CAPACITY_LIMIT`，周期观测状态独立。普通周期、不限额、美元等值策略及在途结算不受这项容量限制。
 - `supportedUserTokenPeriods` 控制能否新选策略。已宣告来源支持、但只有六个普通周期时，“账号重置周期”在单人和批量编辑中可见、禁选，并解释原因。Server 未提供详情端点时返回 `ACCOUNT_RESET_DETAILS_UNAVAILABLE`，可依据已协商能力及原有预览继续编辑。离线时展示已有周期快照，重新取得有效预览后才可新启用。市场托管授权遵循原合同。
@@ -1102,7 +1104,11 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 模型列表分两种模式，取决于该用户在该 App 下的路由配置形态。这里的“配置形态”指该请求所属 Agent 的**有效规则集**：该 Agent 层在此 App 下有任意规则时只含本层规则；否则（含未识别 Agent）为默认层该 App 下的全部规则。
 
-**有效规则集为空**时（例如刚获授权、从未配置模型路由的用户），这个入口在该 App 上没有任何可路由目标。模型列表不返回空列表，而是返回与推理相同的 `404 user_model_route_not_configured`，`details` 只含 `appType`（按 Agent 层选路时另含 `agentKey` 与 `strict`），不含 `requestedModel`。空的 200 列表会让 Codex 等 CLI 只报“没有可用模型”，无从判断原因。用户拥有 Share 授权不会产生隐式路由，直连该 Share 的模型列表不受影响。
+**有效规则集为空**时（例如刚获授权、从未配置模型路由的用户），这个入口在该 App 上没有任何可路由目标。模型列表不返回空列表，而是返回与推理相同的 `404 user_model_route_not_configured`，`details` 含 `appType`（按 Agent 层选路时另含 `agentKey` 与 `strict`），不含 `requestedModel`。空的 200 列表会让 Codex 等 CLI 只报“没有可用模型”，无从判断原因。用户拥有 Share 授权不会产生隐式路由，直连该 Share 的模型列表不受影响。
+
+推理或模型列表返回上述 404 时，若用户有权选择该协议的 Share，`details.eligibleShares` 给出数量，`message` 引导用户到站点的 `/gateway/` 配置规则。数量按协议绑定和访问权限统计，不要求此刻在线，也不表示某个模型一定可用。没有可选 Share 时保留原文并省略该字段。
+
+[每日订阅](../share-market/daily-quota.md#接入与首次请求)的「统一地址」取自 `GET /v1/me/model-routing` 返回的 `apiBaseUrl`。买家点加入或确认合用后，页面通过原有 PUT 提交 `expectedRevision` 和完整默认层 `routes`，仅追加对应协议的 `*` 目标，省略 `agentLayers`。发生版本冲突时基于新版本重算并重试一次。该入口不改变精确匹配、会话粘滞或故障转移顺序。
 
 **透传模式**——当该 App 下**有且仅有**一条 `*` 全量路由（没有任何精确路由），且该目标 Share 通过与上一段**完全相同**的实时校验时，这个入口在该 App 上就是目标 Share 的纯转发层。此时模型列表请求按推理请求同样的方式改写 Host 并交给 `proxy_handler`，按第 8.4 节读取目标 Share 的真实目录，并应用 Router 模型限制。客户端因此拿到与直连该 Share 完全一致的响应，包括供应商自有字段。目标 Share 离线或隧道重连时，返回的错误也与直连该 Share 时一致。
 
@@ -1148,7 +1154,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 503 | `user_model_route_request_body_memory_budget_exhausted` / `user_model_route_request_body_decode_capacity_exhausted` / `user_model_route_request_body_decode_timeout` | Router 入口资源不足或解压超过预算，附 `Retry-After: 1`；不得归因 Share、切账号或触发其熔断 |
 | 422 | `user_model_route_model_required` | 无法取得非空 requested model |
 | 400 | `user_model_route_model_pattern_unsupported` | 配置的模型名含 `*` 但不等于 `*`；Router 不支持模式匹配 |
-| 404 | `user_model_route_not_configured` | 按 9.2 的分层顺序都没有映射，或模型列表请求时该 App 的有效规则集为空。`details` 含 `appType`，推理请求另含 `requestedModel`；按 Agent 层选路时另含 `agentKey` 与 `strict`（该 Agent 层在此协议下有规则却未命中时为 true） |
+| 404 | `user_model_route_not_configured` | 按 9.2 的分层顺序都没有映射，或模型列表请求时该 App 的有效规则集为空。`details` 含 `appType`，推理请求另含 `requestedModel`；按 Agent 层选路时另含 `agentKey` 与 `strict`（该 Agent 层在此协议下有规则却未命中时为 true）。有可选 Share 时另含数量 `eligibleShares` 和指向网关页的消息 |
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
 | 409 | `user_model_route_app_unavailable` | 首选不再绑定或开启该 App，且所有备选也都失效 |

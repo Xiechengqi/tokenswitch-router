@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { interpolate, messages, type AppLocale, type MessageKey, type MessageValues } from "./i18n-all";
 import {
   buyQuantityLimit,
   issueCapacity,
@@ -12,6 +13,8 @@ import {
   voucherOrderLane,
   voucherOrderOpen,
   voucherSellerStep,
+  voucherSellerText,
+  voucherSellerWait,
   voucherSellQuote,
   voucherUnitPrice,
   voucherWaiting,
@@ -134,6 +137,40 @@ test("a restricted buyer or an order without dispute coverage cannot reserve", (
 });
 
 const order = (role: Order["role"], stage: VoucherOrderStage | null) => ({ role, stage });
+
+const translate = (locale: AppLocale) => (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+
+test("seller text distinguishes first sales, small samples and low on-time rates", () => {
+  const zh = translate("zh-CN");
+  const fresh = { sold: 0, buyers: 0, releaseMinutes: null, onTimePercent: null, newSeller: true };
+  const first = voucherSellerText(fresh, zh);
+  assert.equal(first.sales, "新卖家");
+  assert.equal(first.checkout, "还没有成交记录，建议先买小面额。");
+  assert.equal(first.inventory, "交满 3 单后，买家会看到你的交卡速度。");
+  const two = voucherSellerText({ ...fresh, sold: 2, buyers: 1, newSeller: false }, zh);
+  assert.equal(two.sales, "成交 2 单");
+  assert.equal(two.delivery, null);
+  assert.equal(two.warning, null);
+  const usual = { sold: 12, buyers: 7, releaseMinutes: 3, onTimePercent: 90, newSeller: false };
+  const standard = voucherSellerText(usual, zh);
+  assert.equal(standard.checkout, "近 90 天 · 成交 12 单 · 7 位买家 · 约 3 分钟交卡 · 按时交卡 90%");
+  assert.equal(standard.inventory, standard.checkout);
+  assert.equal(standard.warning, null);
+  const low = voucherSellerText({ ...usual, releaseMinutes: 0.9, onTimePercent: 900 / 11 }, zh);
+  assert.equal(low.delivery, "不到 1 分钟交卡");
+  assert.equal(low.warning, "按时交卡 82%");
+  assert.equal(voucherSellerText({ ...usual, releaseMinutes: 0 }, translate("en")).delivery, "Delivery in under 1 min");
+});
+
+test("only buyers waiting within the seller's window get an estimate", () => {
+  const zh = translate("zh-CN");
+  const paid = { ...order("buyer", "seller_check"), releaseMinutes: 3 };
+  assert.equal(voucherSellerWait(paid, zh), "这位卖家通常约 3 分钟交卡。");
+  assert.equal(voucherSellerWait({ ...paid, releaseMinutes: null }, zh), null);
+  assert.equal(voucherSellerWait({ ...paid, role: "seller" }, zh), null);
+  assert.equal(voucherSellerWait({ ...paid, stage: "seller_overdue" }, zh), null);
+  assert.equal(voucherSellerWait({ ...paid, stage: "handler" }, zh), null);
+});
 
 test("orders group by who they wait on", () => {
   assert.equal(voucherOrderLane(order("buyer", "awaiting_payment")), "pay");

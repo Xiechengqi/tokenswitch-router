@@ -4,6 +4,8 @@ import { parseJson } from "@/lib/api";
 export type ClientTerminationPolicy = { version: number; rateBps: number; canEdit?: boolean };
 export type ClientTerminationPreview = {
   previewId: string;
+  outage?: import("./online-client-market").ClientLeaseOutage | null;
+  outageWaiver?: boolean;
   expiresAt: string;
   policyVersion: number;
   rateBps: number;

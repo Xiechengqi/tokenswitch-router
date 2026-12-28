@@ -22,12 +22,15 @@ use uuid::Uuid;
 mod breakdown;
 mod claims;
 pub(crate) mod control;
+mod fit;
 mod money;
 pub(crate) mod offers;
 pub(crate) mod orders;
 pub(crate) mod outage;
 pub(crate) mod outage_notices;
+pub(crate) mod plan_advice;
 mod pools;
+mod refund_notices;
 mod renewal;
 pub(crate) mod renewal_plan;
 mod routes;
@@ -40,8 +43,8 @@ pub(crate) mod views;
 pub(crate) mod whole;
 pub(crate) mod worker;
 
-pub(crate) use money::monthly_units_to_cents;
 use money::*;
+pub(crate) use money::{EXIT_MS, WEEK_MS, monthly_units_to_cents};
 pub(crate) use renewal::{retire_installation_tx, retire_share_tx};
 pub(crate) use routes::router;
 
@@ -274,12 +277,13 @@ struct Sub {
     created: i64,
     whole: bool,
     overflow_key: Option<String>,
+    overflow_outage: bool,
 }
 
 const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_id,buyer_email,provider_user_id,\
     entitlement_id,status,current_daily_usd,next_daily_usd,locked_rate_milli,period_min_usd,period_seq,\
     period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
-    exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id";
+    exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id,overflow_outage";
 
 fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
     Ok(Sub {
@@ -310,6 +314,7 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
         created: r.get(24)?,
         whole: r.get(25)?,
         overflow_key: r.get(26)?,
+        overflow_outage: r.get(27)?,
     })
 }
 
@@ -324,14 +329,17 @@ fn sub(c: &Connection, id: &str) -> Result<Sub> {
 }
 
 impl Sub {
+    fn in_period(&self, ts: i64) -> bool {
+        self.first_day
+            .is_some_and(|d| (d..d + PERIOD_DAYS).contains(&day_of(ts)))
+    }
+
     fn can_continue(&self, ts: i64) -> bool {
         !self.trial
             && !self.whole
             && self.status == "active"
             && self.current > 0
-            && self
-                .first_day
-                .is_some_and(|d| (d..d + PERIOD_DAYS).contains(&day_of(ts)))
+            && self.in_period(ts)
     }
 
     /// The first day this period no longer covers.
@@ -341,6 +349,14 @@ impl Sub {
     /// What the buyer has asked for after this period. 0 cancels.
     fn next(&self) -> i64 {
         self.next.unwrap_or(self.current)
+    }
+
+    fn next_min(&self) -> i64 {
+        self.period_min.unwrap_or(self.current).min(self.current)
+    }
+
+    fn accepts_next(&self, daily: i64) -> bool {
+        daily == 0 || (daily % STEP_USD == 0 && (self.next_min()..=self.current).contains(&daily))
     }
 }
 
@@ -440,6 +456,11 @@ fn buyers(c: &Connection, share: &str) -> Result<i64> {
         params![share],
         |r| r.get(0),
     )?)
+}
+
+fn notice_label(name: Option<String>) -> String {
+    name.filter(|s| !s.is_empty() && !s.contains('@') && !s.contains(char::is_control))
+        .unwrap_or_else(|| "Share".into())
 }
 
 fn notify(

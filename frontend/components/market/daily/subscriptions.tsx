@@ -11,24 +11,24 @@ import { modelName } from "@/components/market/token/model-groups";
 import { DASHBOARD_ACCOUNT_WALLET_PATH, WALLET_UPCOMING_ID } from "@/lib/dashboard-nav";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { cn } from "@/lib/utils";
+import { needsAttention, subscriptionQuota } from "./gateway";
+import { useGatewaySuggestions } from "./gateway-queue";
 import { ConnectDialog } from "./connect-dialog";
 import { Usage } from "./day-usage";
 import { firstUse } from "./connection";
 import { OverflowSettings } from "./overflow";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
-import { card, daily, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { card, daily, DailyBuyer, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
-import { canExpand, cost, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
 export function Subscriptions({
-  items,
   summary,
   loading,
   error,
-  policy,
   focus,
   changed,
   offers,
@@ -38,11 +38,9 @@ export function Subscriptions({
   autoAdjust,
   adjustHandled,
 }: {
-  items?: Subscription[];
   summary?: RenewalSummary | null;
   loading: boolean;
   error?: string;
-  policy?: Policy;
   focus?: string;
   changed: () => void;
   offers: Item[];
@@ -55,11 +53,20 @@ export function Subscriptions({
   const w = useWords();
   const { t } = useLocaleText();
   const clock = useClock();
+  const { items, policy } = React.useContext(DailyBuyer);
+  const now = useNow();
   // Money under review is neither short nor enough. The paused cards explain it.
   const reviewing = items?.some((s) => s.renewal?.waitingReason === "finance_hold");
   const forecast = reviewing ? undefined : renewalSummary(summary, w, clock.day);
   const [ended, showEnded] = React.useState(false);
   const running = downFirst((items ?? []).filter((s) => s.status !== "ended" && !(s.status === "closing" && s.kind === "trial")));
+  const { suggestions, alternatives, dialog } = useGatewaySuggestions(running, now, policy?.trialUsdMicros);
+  const urgent = running.filter(s => needsAttention(s, now));
+  const cards: React.ReactNode[] = [...urgent, ...running.filter(s => !urgent.includes(s))].map(s =>
+    s.kind === "trial" ? <TrialCard key={s.id} s={s} changed={changed} policy={policy} buy={() => buy(s.offerId)} />
+      : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open}
+          alternative={alternatives.get(s.id)} autoAdjust={s.id === focus ? autoAdjust : undefined} adjustHandled={adjustHandled} />);
+  cards.splice(urgent.length, 0, ...suggestions);
   const past = (items ?? []).filter((s) => !running.includes(s));
   React.useEffect(() => {
     if (focus && past.some((s) => s.id === focus)) showEnded(true);
@@ -90,7 +97,8 @@ export function Subscriptions({
           {forecast.href ? <a className="button button--primary h-9 shrink-0 text-sm" href={forecast.href}>{forecast.action}</a> : null}
         </div>
       ) : null}
-      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} changed={changed} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open} autoAdjust={s.id === focus ? autoAdjust : undefined} adjustHandled={adjustHandled} />))}
+      {cards}
+      {dialog}
       {past.length ? (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-past">
           <div className="flex items-center gap-2">
@@ -204,7 +212,7 @@ function Meter({ spent, quota, caption, continuing }: { spent: number; quota: nu
 
 type DaySelection = { day?: number; open: boolean; scroll?: boolean };
 
-function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHandled }: { s: Subscription; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void; autoAdjust?: string | null; adjustHandled?: () => void }) {
+function Card({ s, focused, changed, offers, policy, open, alternative, autoAdjust, adjustHandled }: { s: Subscription; alternative?: React.ReactNode; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void; autoAdjust?: string | null; adjustHandled?: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -235,7 +243,6 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
       leave(false);
       refresh();
     });
-  /** Of a whole Share only the next period can be changed: it comes or not. */
   const keep = (dailyUsd: number) =>
     task.run(async () => {
       await daily(`me/subscriptions/${s.id}/next`, "PUT", { dailyUsd, revision: s.revision });
@@ -247,26 +254,45 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
   const interrupted = s.outage && !!s.outageReason;
   const downMs = s.outageSinceMs == null ? s.exit?.continuousMs : now - s.outageSinceMs;
   const overflow = active && !s.whole ? s.overflow : null;
-  const quota = active && !s.whole && !s.outage && s.resetsAtMs > now ? dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) : "normal";
+  const quota = subscriptionQuota(s, now);
   const paid = quota === "exhausted" && !!overflow?.limitUsd;
-  const market = useData<Catalog>(overflow?.limitUsd && quota !== "normal" ? "models" : null, 0, 60_000);
+  const market = useData<Catalog>(overflow?.limitUsd && (quota !== "normal" || (s.outage && s.outageReason === "offline" && coversOutage(s))) ? "models" : null, 0, 60_000);
   const unsold = unsoldModels(s.models, market.data?.models);
   const halt = overflowHalt(overflow, s.models, unsold);
-  const continuing = paid && !halt;
+  const fallback = outageContinuation(s, halt);
+  const offline = fallback && fallback !== "prompt";
+  const continuing = (paid && !halt) || fallback === "running";
   const spent = money(overflow?.spentUnits ?? 0);
   const limit = overflow?.limitUsd ?? 0;
+  const enableOutage = () => {
+    if (!overflow?.limitUsd) return setSettings(true);
+    void task.run(async () => {
+      await daily(`me/subscriptions/${s.id}/overflow`, "PUT", { limitUsd: limit, revision: overflow.revision, outage: true });
+      refresh();
+    });
+  };
   const today = Math.floor(now / DAY);
   const [selection, select] = React.useState<DaySelection>();
   React.useEffect(() => select(undefined), [quota, today, s.periodStartMs]);
   const selected = selection ?? (quota === "normal" ? { open: false } : { day: today, open: true });
   const expandable = canExpand(s) && !s.pending;
+  const key = fitKey(s);
+  const [visibleKey, showFit] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    try { showFit(localStorage.getItem(key) ? null : key); } catch { showFit(key); }
+  }, [key]);
+  const dismissFit = () => {
+    showFit(null);
+    try { localStorage.setItem(key, "1"); } catch { /* Keep it hidden on this page. */ }
+  };
+  const fit = visibleKey === key && cardFit(s, quota);
   React.useEffect(() => {
     if (!autoAdjust) return;
-    // A notice opened after the reset, or after growing, asks for nothing.
     if (autoAdjust === "overflow" && overflow) setSettings(true);
-    if (autoAdjust === "1" && quota !== "normal" && expandable) openAdjust(suggestedDailyUsd(s));
+    const prefill = adjustPrefill(s, quota, autoAdjust);
+    if (prefill !== undefined) openAdjust(prefill);
     adjustHandled?.();
-  }, [adjustHandled, autoAdjust, expandable, overflow, quota, s]);
+  }, [adjustHandled, autoAdjust, overflow, quota, s]);
   const next = s.nextDailyUsd;
   const renewal = s.renewal;
   const pause = renewalPause(s, w, clock.at);
@@ -300,7 +326,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
   return (
     <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-sky-200")}>
       <CardHeader s={s} changed={refresh}
-        tag={<><Tag tone={state.tone}>{state.text}</Tag>{s.whole ? <Tag tone="sky">{w("整租", "Whole Share")}</Tag> : null}</>}>
+        tag={<>{!offline && <Tag tone={state.tone}>{state.text}</Tag>}{s.whole ? <Tag tone="sky">{w("整租", "Whole Share")}</Tag> : null}</>}>
         {s.whole && (active || s.status === "renewing") ? (
           s.nextDailyUsd === 0 ? (
             <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => void keep(s.currentDailyUsd)}>{w("恢复续订", "Renew after all")}</Button>
@@ -312,11 +338,22 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
         ) : null}
       </CardHeader>
 
-      {outage ? (
+      {offline ? (
+        <Notice compact tone={continuing ? "sky" : "danger"}
+          title={fallback === "running" ? t("shareMarket.overflow.offlineSpending", { spent, limit })
+            : fallback === "off" ? t("shareMarket.overflow.offlineStop")
+            : t("shareMarket.overflow.offlineHalt", { reason: t(`shareMarket.overflow.halt.${fallback}`), spent, limit })}
+          action={fallback === "off" ? (
+            <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={enableOutage}>{t("shareMarket.overflow.continue")}</Button>
+          ) : fallback === "balance" ? (
+            <a className="button button--outline h-9 text-sm" href={DASHBOARD_ACCOUNT_WALLET_PATH}>{t("shareMarket.overflow.topUp")}</a>
+          ) : null}
+        >{alternative}</Notice>
+      ) : outage ? (
         <Notice tone="danger" title={outage.title} action={
           <a className="button button--outline h-9 text-sm" href="/token-market/">{outage.action}</a>
         }>
-          {outage.detail}
+          {outage.detail}{alternative}
         </Notice>
       ) : null}
       {quota !== "normal" ? (
@@ -348,6 +385,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
             : quota === "exhausted"
             ? w(`${duration(s.resetsAtMs - now, w)}后恢复。`, `It resumes in ${duration(s.resetsAtMs - now, w)}.`)
             : w("用完后新请求会被拒绝，到重置后恢复。", "When it is gone, new requests are refused until the reset.")}
+          {alternative}
           <SwitchedExtraNote s={s} now={now} />
         </Notice>
       ) : null}
@@ -369,6 +407,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
           {!s.exit.reason || s.exit.reason === "outage"
             ? w("用不了的那些天已经按规则退款。也可以继续用，照常不变。", "Those days are refunded already. You can also stay; nothing changes.")
             : w("剩余的整天全额退款。也可以继续用，照常不变。", "All full days left are refunded. You can also stay; nothing changes.")}
+          {!offline && !outage && s.outage && alternative}
         </Notice>
       ) : null}
       {active && next > 0 && renewal?.needsConfirmation && !renewal.declined ? (
@@ -433,6 +472,12 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
                 </Button>
               </div>
             )}
+            {fallback === "prompt" && (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-amber-900">
+                {t("shareMarket.overflow.outagePrompt")}
+                <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={enableOutage}>{t("shareMarket.overflow.open")}</Button>
+              </div>
+            )}
             <div className="mt-2">
               <Facts
                 rows={[
@@ -444,6 +489,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
                     : []),
                   [w("同时请求", "At once"), s.parallelLimit === null ? w("不限", "No limit") : w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
                   [w("本期到", "Period ends"), clock.at(end)],
+                  ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                   [
                     w("下期", "Next period"),
                     s.status === "closing"
@@ -459,9 +505,25 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
                               {active && BigInt(renewal?.shortfallUnits ?? "0") > 0n ? <span className="ml-2 font-semibold text-amber-800">{w("余额不够", "Insufficient balance")}</span> : null}
                             </>)),
                   ],
-                  ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                 ]}
               />
+              {fit && (
+                <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-slate-50 p-2 text-sm text-slate-700">
+                  <p className="min-w-0 grow basis-56 wrap-anywhere leading-5 tabular-nums">
+                    {fit.unused ? t("shareMarket.fit.unused", { days: fit.days }) : <>
+                      {t("shareMarket.fit.peak", { days: fit.days, peak: used(fit.peakPicos).toFixed(2) })}{" "}
+                      {t("shareMarket.fit.saving", { daily: fit.dailyUsd, saving: money(fit.savingUnits) })}
+                    </>}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy}
+                      onPress={() => fit.unused ? cancel(true) : openAdjust(fit.dailyUsd)}>
+                      {fit.unused ? t("shareMarket.fit.stop") : t("shareMarket.fit.apply", { daily: fit.dailyUsd })}
+                    </Button>
+                    <Button size="sm" variant="ghost" className="h-9" onPress={dismissFit}>{t("shareMarket.fit.dismiss")}</Button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
           {detail?.periodStartMs ? <Calendar key={detail.periodStartMs} s={detail} subscription={s} selected={selected} select={select} now={now} changed={refresh} /> : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />}

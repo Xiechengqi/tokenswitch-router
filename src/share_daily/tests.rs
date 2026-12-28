@@ -7,6 +7,8 @@ use orders::Buyer;
 mod connection;
 mod day_usage;
 mod interruptions;
+mod plan_advice;
+mod quota_fit;
 mod renewals;
 mod whole_share;
 
@@ -403,13 +405,14 @@ fn used(c: &Connection, id: &str, day: i64, usd: i64, last: bool) {
 #[test]
 fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
     use crate::token_market::{KeyVault, overflow};
+    use usage::Reason;
     let (c, offer) = market();
     let who = buyer("ann");
     let id = subscribed(&c, &who, &offer, 30, T);
     let vault = KeyVault::for_test();
-    let set = |limit: Option<i64>, consent: bool, revision: i64| {
+    let configure = |limit: Option<i64>, consent: bool, revision: i64, outage: Option<bool>| {
         let input = serde_json::from_value(
-            json!({"limitUsd":limit, "revision":revision, "acceptPaidThirdParty":consent}),
+            json!({"limitUsd":limit, "revision":revision, "acceptPaidThirdParty":consent,"outage":outage}),
         )
         .unwrap();
         atomic(&c, |c| {
@@ -424,7 +427,17 @@ fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
             )
         })
     };
-    let get = |at| usage::overflow_tx(&c, SHARE, "ann", &who.email, at).unwrap();
+    let set = |limit, consent, revision| configure(limit, consent, revision, None);
+    let get = |at| {
+        usage::overflow_tx(&c, SHARE, "ann", &who.email, Reason::Quota, at)
+            .unwrap()
+            .grant
+    };
+    let offline = || {
+        usage::overflow_tx(&c, SHARE, "ann", &who.email, Reason::Outage, T)
+            .unwrap()
+            .grant
+    };
     c.execute("UPDATE token_market_settings SET enabled=0", [])
         .unwrap();
     assert!(set(Some(5), true, 0).is_err());
@@ -437,14 +450,25 @@ fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
     set(Some(5), true, 0).unwrap();
     let grant = get(T).unwrap();
     assert!(!grant.exhausted);
+    let first = offline().unwrap();
+    assert_eq!(first.key, grant.key);
+    first.verify(&c, T).unwrap();
+    // Simulate an existing 0205 Key with the migration's default.
+    c.execute("UPDATE share_daily_subscriptions SET overflow_outage=0", [])
+        .unwrap();
+    assert!(offline().is_none());
+    assert!(first.verify(&c, T).is_err());
+    grant.verify(&c, T).unwrap();
     assert!(
-        usage::overflow_tx(&c, SHARE, "bob", &who.email, T)
+        usage::overflow_tx(&c, SHARE, "bob", &who.email, Reason::Outage, T)
             .unwrap()
+            .grant
             .is_none()
     );
     assert!(
-        usage::overflow_tx(&c, SHARE, "ann", &buyer("bob").email, T)
+        usage::overflow_tx(&c, SHARE, "ann", &buyer("bob").email, Reason::Quota, T)
             .unwrap()
+            .grant
             .is_none()
     );
     let mut s = sub(&c, &id).unwrap();
@@ -472,6 +496,15 @@ fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
     assert!(!get(T).unwrap().exhausted);
     assert!(grant.verify(&c, T).is_err());
     set(Some(12), false, 1).unwrap();
+    assert!(offline().is_none());
+    configure(Some(12), false, 2, Some(true)).unwrap();
+    let outage = offline().unwrap();
+    assert_eq!(outage.key, grant.key);
+    set(Some(12), false, 3).unwrap();
+    outage.verify(&c, T).unwrap();
+    configure(Some(12), false, 4, Some(false)).unwrap();
+    assert!(offline().is_none());
+    assert!(outage.verify(&c, T).is_err());
     let key = get(T).unwrap().key;
     assert_eq!(key, grant.key);
     assert_eq!(
@@ -484,6 +517,8 @@ fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
     assert!(get(T).is_none());
     set(Some(5), true, 0).unwrap();
     set(None, false, 1).unwrap();
+    assert!(!sub(&c, &id).unwrap().overflow_outage);
+    assert!(offline().is_none());
     assert!(get(T).is_none());
     set(Some(5), true, 0).unwrap();
     renewal::close(&c, &sub(&c, &id).unwrap(), "test", T).unwrap();
@@ -1650,6 +1685,14 @@ fn outages_follow_reports_failed_requests_and_the_routers_own_silence() {
             from: T + 6 * m,
             to: Some(T + 16 * m)
         }
+    );
+    // The cause may only be known later. It does not move the start.
+    judge(None, Some(T + 17 * m), 0, T + 18 * m);
+    judge(Some("share_offline"), Some(T + 17 * m), 0, T + 19 * m);
+    judge(Some("quota_blocked"), Some(T + 17 * m), 0, T + 20 * m);
+    assert_eq!(
+        outage::current(&c, SHARE).unwrap(),
+        Some((T + 17 * m, "share_offline".into()))
     );
 }
 

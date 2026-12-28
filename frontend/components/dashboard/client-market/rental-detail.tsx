@@ -14,6 +14,7 @@ import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { MarketWalletRenewalCard } from "@/components/dashboard/market-wallet-renewal-card";
 import { MarketServiceDisputeControl } from "@/components/dashboard/market-service-dispute-control";
 import { ApiError } from "@/lib/api";
+import { outageDuration } from "@/lib/client-checkout";
 import { clientRentalLabel, getClientRentalDetail, CLIENT_RENTAL_MONEY_FIELDS,
   type ClientRentalRecord, type ClientRentalDetail } from "@/lib/client-rentals";
 import { rentalAuditMessagesEn } from "@/lib/client-rental-audit-messages";
@@ -72,6 +73,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   const changed = React.useCallback(() => { void load("refresh"); onChanged(); }, [load, onChanged]);
   const row = detail?.record;
   const rental = detail?.rental;
+  const outage = rental?.outage;
   const [afterTrial, setAfterTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const billedTime = useBilledTime();
   const money = (value: string) => formatWalletUnits(value, "$", locale);
@@ -110,6 +112,18 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
       {detail && row ? (
         <>
           <p className="break-all text-sm font-semibold">{clientRentalLabel(row)}</p>
+          {outage?.startedAt != null && (
+            <div role="status" className="grid min-w-0 gap-1 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm leading-5 text-amber-950">
+              <p>{t("clientMarket.outage.since", {
+                time: date(new Date(outage.startedAt * 1000).toISOString()),
+                duration: outageDuration(outage.continuousSeconds, locale),
+              })}</p>
+              {rental?.contractStatus === "trialing" ? <p>{t("clientMarket.outage.trialPaused")}</p>
+                : rental?.contractId && <p>{rental.outageUnchargedSeconds
+                  ? t("clientMarket.outage.uncharged", { duration: outageDuration(rental.outageUnchargedSeconds, locale) })
+                  : t("clientMarket.outage.pending")}</p>}
+            </div>
+          )}
           {row.status === "activation_failed" && <p role="status">{t("lease.activationFailed")}</p>}
           {rental && <LeaseExpiry drawer lease={rental} onChanged={changed}
             continueTrial={rental.afterTrial === "end" ? changeTrial : undefined} />}
@@ -155,7 +169,9 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               <p className="break-all text-xs text-muted-foreground">{t("workspace.setup")}</p>
             </>}
             {rental.holdStatus && <p className="text-xs text-muted-foreground">{t(`lease.hold.${rental.holdStatus}`)}</p>}
-            <LeaseActions id={rental.leaseId} upgradeTarget={rental.canUpgrade ? clientRentalLabel(row) : undefined} active={row.canOpen !== false && !!row.activatedAt && !row.endedAt} canEnd={!row.endedAt} onChanged={changed} />
+            <LeaseActions id={rental.leaseId} interrupted={outage?.startedAt != null}
+              upgradeTarget={rental.canUpgrade ? clientRentalLabel(row) : undefined}
+              active={row.canOpen !== false && !!row.activatedAt && !row.endedAt} canEnd={!row.endedAt} onChanged={changed} />
           </div>}
           {!rental ? (
             <RecordDetailList

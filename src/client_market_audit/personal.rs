@@ -2,7 +2,7 @@
 //! never return the Owner audit envelope or infer history from a live Host.
 use super::*;
 use crate::models::AuthSession;
-use crate::online_client_market::{ai_reach, expiry::ENDING_AT};
+use crate::online_client_market::{ai_reach, expiry::ENDING_AT, outage};
 use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::Next;
@@ -359,7 +359,15 @@ fn detail_tx(
             if let (Some(lease), Some(from)) =
                 (rental["leaseId"].as_str(), rental["billingFrom"].as_i64())
             {
-                if let Some(billed) = billed_time_tx(conn, lease, from)? {
+                let now = Utc::now().timestamp();
+                let status = outage::status_tx(conn, lease, now)?;
+                let billed = billed_time_tx(conn, lease, from)?;
+                if let Some(start) = status.as_ref().and_then(|s| s.started_at) {
+                    let (_, seconds, _) = outage::refunded_tx(conn, lease, start, now)?;
+                    rental["outageUnchargedSeconds"] = json!(seconds);
+                }
+                rental["outage"] = json!(status);
+                if let Some(billed) = billed {
                     rental["availableSeconds"] = json!(billed.available_seconds);
                     rental["unavailableSeconds"] = json!(billed.unavailable_seconds);
                     rental["settledThrough"] = json!(billed.settled_through);

@@ -11,9 +11,11 @@ import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { modelName } from "@/components/market/token/model-groups";
 import { explain } from "./messages";
-import { percent, planName, STEP, type Offered } from "./model";
+import { percent, planName, STEP, type Offered, type Policy, type Subscription } from "./model";
 
 export { discountText, useWords };
+/** The checkout receipt and subscription list share the buyer's live quota snapshot. */
+export const DailyBuyer = React.createContext<{ items?: Subscription[]; policy?: Policy }>({});
 export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
 
 export async function daily<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {

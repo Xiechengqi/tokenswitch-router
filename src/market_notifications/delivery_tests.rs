@@ -13,7 +13,6 @@ fn item(kind: &str, payload: Value) -> Claimed {
         recipient_user_id: "user".into(),
         event_kind: kind.into(),
         payload,
-        mandatory: false,
         attempts: 1,
     }
 }
@@ -218,6 +217,48 @@ fn renewal_channels_show_the_gap_and_link_to_the_card_and_top_up() {
 }
 
 #[test]
+fn only_a_numeric_renewal_fit_links_to_the_prefilled_editor() {
+    let kind = "share_daily_renewal";
+    let base = json!({"subscriptionId":"s/1","role":"buyer","shortfallUnits":"0","atMs":1_800_000_000_000_i64});
+    let original = localized_copy(kind, &base).unwrap();
+    for fit in [
+        Value::Null,
+        json!({"days":23,"unused":true,"peakPicos":"0"}),
+        json!({"days":23,"unused":false,"peakPicos":"12350000000000","dailyUsd":15,
+            "savingUnits": (27 * 8_640_000).to_string()}),
+    ] {
+        let mut notice = item(kind, base.clone());
+        notice.payload["fit"] = fit.clone();
+        let bell = localized_copy(kind, &notice.payload).unwrap();
+        let (_, html, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        if fit.is_null() {
+            assert_eq!((&bell.zh, &bell.en), (&original.zh, &original.en));
+        } else if fit["unused"] == true {
+            assert!(bell.zh.ends_with("最近 23 天没用过，不想续可以关掉续订。"));
+            assert!(bell.en.contains("turn off renewal"));
+        } else {
+            assert!(
+                bell.zh
+                    .ends_with("最近 23 天每天最多用 $12.35，改成每天 $15 下期省 $27.00。")
+            );
+            assert!(bell.en.contains("$15/day") && bell.en.contains("$27.00"));
+        }
+        for text in [&mail, &telegram] {
+            assert!(text.contains(&bell.zh) && text.contains(&bell.en));
+            assert_eq!(
+                text.contains("?view=mine&daily=s%2F1&adjust=fit"),
+                fit["dailyUsd"].is_number()
+            );
+        }
+        assert_eq!(
+            html.contains("改额度 / Change quota"),
+            fit["dailyUsd"].is_number()
+        );
+    }
+}
+
+#[test]
 fn daily_outages_explain_both_sides_in_both_channels() {
     for (role, link) in [
         ("provider", "/share-market/?view=selling&focus=sh%2F1"),
@@ -260,6 +301,126 @@ fn daily_outages_explain_both_sides_in_both_channels() {
             }
         }
     }
+}
+
+#[test]
+fn offline_messages_use_the_buyers_outage_consent_and_link_to_the_setting() {
+    for (limit, zh, en) in [
+        (
+            3,
+            "已自动按量继续，今天最多 $3，恢复后自动用回包月",
+            "a $3 limit today",
+        ),
+        (0, "打开按量继续，断线时程序不停", "Turn on pay-as-you-go"),
+    ] {
+        let notice = item(
+            "share_daily_down",
+            json!({"role":"buyer","reason":"offline",
+            "subscriptionId":"sub/1","share":"studio","overflowLimitUsd":limit}),
+        );
+        let (_, _, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        for text in [mail, telegram] {
+            assert!(text.contains(zh) && text.contains(en));
+            assert!(text.contains("?view=mine&daily=sub%2F1&adjust=overflow"));
+        }
+    }
+}
+
+#[test]
+fn daily_groups_share_the_same_bilingual_summary_and_list_links() {
+    let day = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
+        .unwrap()
+        .timestamp()
+        / 86400;
+    let parts = (1..=6)
+        .map(|i| {
+            json!({"share":format!("studio-{i}"),"reason":"offline",
+        "downMs":i*600_000,"amountUnits":"1468800"})
+        })
+        .collect::<Vec<_>>();
+    for (kind, title) in [
+        ("share_daily_down", "6 个 Share 停服：卖家的 Client 离线"),
+        ("share_daily_back", "6 个 Share 又能用了"),
+        ("share_daily_refunded", "12月27日中断退款 $1.02，已回到余额"),
+    ] {
+        let mut payload = json!({"role":"buyer","items":parts});
+        if kind == "share_daily_refunded" {
+            payload["day"] = json!(day);
+            payload["amountUnits"] = json!("8812800");
+        }
+        let notice = item(kind, payload);
+        assert!(purpose(&notice).is_some());
+        let copy = localized_copy(kind, &notice.payload).unwrap();
+        assert_eq!(copy.title_zh, title);
+        let (_, html, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        for text in [&mail, &telegram] {
+            for field in [&copy.title_zh, &copy.title_en, &copy.zh, &copy.en] {
+                assert!(text.contains(field));
+            }
+            assert!(
+                text.contains("studio-5")
+                    && text.contains("等 6 个")
+                    && text.contains("and 1 more")
+            );
+            assert!(!text.contains("studio-6") && !text.contains("daily="));
+            assert!(text.contains("/share-market/?view=mine"));
+            if kind == "share_daily_back" {
+                assert!(text.contains("最长停了 1 小时") && text.contains("Longest downtime: 1 h"));
+            }
+            if kind == "share_daily_refunded" {
+                assert!(text.contains("studio-1 $0.17") && !text.contains("USD 1.02"));
+            }
+        }
+        assert!(html.contains("overflow-wrap:anywhere"));
+    }
+    // Shares of one Client recover seconds apart, which is one duration to a reader.
+    let same = localized_copy(
+        "share_daily_back",
+        &json!({"role":"buyer","items":[{"share":"a","downMs":165_000},{"share":"b","downMs":175_000}]}),
+    )
+    .unwrap();
+    assert!(same.zh.contains("。停了 3 分钟") && same.en.contains(". Downtime: 3 min"));
+    let seller = item(
+        "share_daily_down",
+        json!({"role":"provider","items":[
+        {"share":"first","reason":"share_offline","affectedBuyers":3},
+        {"share":"second","reason":"share_offline","affectedBuyers":1}]}),
+    );
+    let (_, mail) = render(&seller, "https://router.example");
+    assert!(mail.contains("first（3 位买家）") && mail.contains("start the Client"));
+    assert!(mail.contains("view=selling") && !mail.contains("focus="));
+    assert!(purpose(&item("share_daily_refunded", json!({"amountUnits":"1"}))).is_none());
+}
+
+#[test]
+fn a_retry_can_shrink_the_outage_list_without_repeating_a_delivered_channel() {
+    let c = db();
+    let mut notice = task(&c);
+    notice.event_kind = "share_daily_down".into();
+    let prepare = |channel: &str, ids: Value, at: &str| {
+        let mut e = envelope();
+        e["outageIds"] = ids;
+        prepare_tx(
+            &c,
+            &notice,
+            channel,
+            "share_daily_outage_notice",
+            e,
+            true,
+            at,
+        )
+        .unwrap()
+    };
+    let mail = sending(prepare("email", json!(["a", "b"]), AT));
+    let tg = sending(prepare("telegram", json!(["a", "b"]), AT));
+    finish_attempt_tx(&c, &mail, &Ok("sent".into()), AT).unwrap();
+    finish_attempt_tx(&c, &tg, &Err(failure("busy", true, None)), AT).unwrap();
+    let later = "2026-10-25T12:05:00+00:00";
+    assert!(matches!(prepare("email",json!(["b"]),later),Prepared::Done(s) if s=="sent"));
+    let retry = sending(prepare("telegram", json!(["b"]), later));
+    assert_eq!(retry.envelope["outageIds"], json!(["b"]));
 }
 
 #[test]
@@ -1588,5 +1749,45 @@ fn token_spend_emails_are_ascii_actionable_and_do_not_expose_account_details() {
         assert!(!html.contains("evil.example") && !text.contains("evil.example"));
         assert!(!html.contains("buyer@example.test") && !text.contains("buyer@example.test"));
         assert!(!html.contains("买家私有名字") && !text.contains("买家私有名字"));
+    }
+}
+
+#[test]
+fn rental_outages_use_one_snapshot_and_a_scoped_action_on_both_channels() {
+    let host = "https://router.example";
+    for (kind, zh, en) in [
+        (
+            "client_lease_down",
+            "不可用的小时不收费",
+            "Unavailable hours",
+        ),
+        ("client_lease_back", "3 小时 10 分", "3 h 10 min"),
+        ("client_lease_exit_free", "最近 7 天", "last 7 days"),
+    ] {
+        let mut i = item(
+            kind,
+            json!({"leaseId":"a/b","clientLabel":"hempro","term":"monthly",
+            "startedAt":1792886400,"seconds":11400,"refundUnits":"691200","pending":true,"continuous":false}),
+        );
+        assert_eq!(purpose(&i), Some("client_lease_outage_notice"));
+        for text in [render_email(&i, host).2, render(&i, host).1] {
+            for expected in [zh, en, "hempro", "recordId=lease%3Aa%2Fb"] {
+                assert!(text.contains(expected));
+            }
+            assert_eq!(
+                text.contains("leaseAction=end"),
+                kind == "client_lease_exit_free"
+            );
+            if kind == "client_lease_back" {
+                assert!(text.contains("$0.08") && text.contains("整点结算"));
+            }
+        }
+        if kind != "client_lease_exit_free" {
+            i.payload["term"] = json!("trial");
+            let text = render(&i, host).1;
+            assert!(
+                text.contains("不计入试用") && !text.contains("退回") && !text.contains("refund")
+            );
+        }
     }
 }

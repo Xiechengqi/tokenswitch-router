@@ -360,6 +360,18 @@ pub async fn send_message(
     text: &str,
     parse_mode: TelegramParseMode,
 ) -> Result<TelegramSuccess, TelegramFailure> {
+    send_message_with_button(http, token, chat_id, topic_id, text, parse_mode, None).await
+}
+
+pub(crate) async fn send_message_with_button(
+    http: &reqwest::Client,
+    token: &str,
+    chat_id: &str,
+    topic_id: Option<i64>,
+    text: &str,
+    parse_mode: TelegramParseMode,
+    button: Option<(&str, &str)>,
+) -> Result<TelegramSuccess, TelegramFailure> {
     let token = require(Some(token), "Telegram bot token is not configured")?;
     let chat_id = require(Some(chat_id), "Telegram chat id is not configured")?;
     let body = match parse_mode {
@@ -376,6 +388,10 @@ pub async fn send_message(
     }
     if let Some(topic_id) = topic_id {
         payload["message_thread_id"] = serde_json::json!(topic_id);
+    }
+    if let Some((label, url)) = button {
+        payload["reply_markup"] =
+            serde_json::json!({"inline_keyboard":[[{"text":label,"url":url}]]});
     }
     let (result, http_status) = call(http, token, "sendMessage", &payload).await?;
     Ok(TelegramSuccess {

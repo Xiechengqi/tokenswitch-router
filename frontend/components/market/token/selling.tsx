@@ -2,6 +2,8 @@
 
 import { busyHint, lead, listingParallel, supplyState } from "./supply-state";
 import { apiIds, apiNames } from "./endpoints";
+import { firstToken, seconds } from "./speed";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   previewValueQuota,
   quotaConversionInput,
@@ -389,25 +391,30 @@ function capacityLabel(w: Words, s: Supply) {
   return s.capacityReason && causes[s.capacityReason];
 }
 
-/** Each model once, with its APIs. Offers in the same state share a chip. */
+/** Only combine APIs with the same state and observed speed. */
 function Models({ list, main }: { list: Supply[]; main: string }) {
   const w = useWords();
-  const chips = new Map<string, { model: string; apis: Api[]; note: string }>();
+  const { t } = useLocaleText();
+  const chips = new Map<string, { model: string; apis: Api[]; note: string; speed: string }>();
   for (const x of list) {
     if (!x.model) continue;
     const why = capacityLabel(w, x) || (x.reason !== main || x.cooldownUntil ? supplyState(w, x.reason).label : "");
     const until =
       x.cooldownUntil && list.length > 1 ? " · " + w("最早复查 ", "Check from ") + date(x.cooldownUntil) : "";
     const note = why ? why + until : "";
-    const id = JSON.stringify([x.model, note]);
-    const chip = chips.get(id) ?? { model: x.model, apis: [], note };
+    let speed = x.speed ? firstToken(t, x.speed.firstMsP50) : "";
+    if (x.speed?.sourceFirstMsP50 != null) {
+      speed += w("，", ", ") + t("market.token.source", { time: seconds(t, x.speed.sourceFirstMsP50) });
+    }
+    const id = JSON.stringify([x.model, note, speed]);
+    const chip = chips.get(id) ?? { model: x.model, apis: [], note, speed };
     if (x.api && !chip.apis.includes(x.api)) chip.apis.push(x.api);
     chips.set(id, chip);
   }
   if (!chips.size) return null;
   return (
     <ul className="flex min-w-0 flex-wrap gap-1">
-      {[...chips].map(([id, { model, apis, note }]) => (
+      {[...chips].map(([id, { model, apis, note, speed }]) => (
         <li
           key={id}
           title={model}
@@ -416,6 +423,7 @@ function Models({ list, main }: { list: Supply[]; main: string }) {
           <b className="font-semibold text-slate-900">{modelName(model)}</b>{" "}
           {apis.map((api) => apiNames[api]).join(" / ")}
           {note ? <span className="text-amber-800"> · {note}</span> : null}
+          {speed && <span className="block tabular-nums text-slate-700">{speed}</span>}
         </li>
       ))}
     </ul>

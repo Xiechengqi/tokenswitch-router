@@ -153,6 +153,7 @@ test("shop search matches title, public name, seller and country, case-insensiti
 test("rental end reasons include seller reclaim and completed trials", () => {
   assert.equal(endReasonKey("provider_reclaim"), "clientMarket.endReason.provider_reclaim");
   assert.equal(endReasonKey("trial_completed"), "clientMarket.endReason.trial_completed");
+  assert.equal(endReasonKey("client_outage"), "clientMarket.endReason.client_outage");
   assert.equal(endReasonKey("voluntary"), "clientTermination.voluntary");
   assert.equal(endReasonKey("something_new"), "clientTermination.systemExit");
   assert.equal(endReasonKey(null), "clientTermination.systemExit");

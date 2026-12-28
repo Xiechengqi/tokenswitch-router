@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
 import { publicPages } from "@/lib/public-pages";
@@ -54,6 +55,7 @@ export function TokenMarket() {
 
 function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const [params] = React.useState(
     () => new URLSearchParams(typeof window === "undefined" ? "" : window.location.search),
   );
@@ -156,7 +158,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   });
   const guided = !!progress && !!catalog.data?.open && catalog.data.models.length > 0;
   const intro: Record<View, string> = {
-    catalog: w("比价格和可用率，用多少付多少。", "Compare price and uptime. Pay for what you use."),
+    catalog: t("market.token.catalogIntro"),
     keys: w("创建 Key，限定额度和模型，再接入你的工具。", "Create a key, cap its spending and models, then connect your tools."),
     usage: w("看每次请求花了多少，有问题可以提交争议。", "See what each request cost, and dispute the ones that went wrong."),
     selling: w("用闲置账号接单，按实际用量收款。", "Let idle accounts take orders and get paid for actual usage."),

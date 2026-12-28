@@ -69,7 +69,7 @@ export function ClientShopFilters({
   onSort,
 }: {
   refreshButton: React.ReactNode;
-  mine?: { selected: boolean; count: number; select: () => void };
+  mine?: { selected: boolean; count: number; interrupted?: boolean; select: () => void };
   cards: ShopCountryCard[];
   continent: ShopContinent;
   onContinent: (next: ShopContinent) => void;
@@ -97,6 +97,10 @@ export function ClientShopFilters({
         >
           {mine && <button type="button" className={shopChip(mine.selected)} aria-pressed={mine.selected} onClick={mine.select}>
             {t("dashboard.mine")} <span className={shopChipCount(mine.selected)}>{mine.count}</span>
+            {mine.interrupted && <>
+              <span className="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden />
+              <span className="sr-only">{t("clientMarket.outage.alert")}</span>
+            </>}
           </button>}
           {SHOP_CONTINENTS.map((value) => {
             const members = inContinent(value);

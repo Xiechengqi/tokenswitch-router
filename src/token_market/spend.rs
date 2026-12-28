@@ -2,7 +2,7 @@
 //! background notices derived from them. The request path reads the same
 //! rules; it never scans usage or writes notice state.
 use super::*;
-use crate::{ServerState, market_wallet as wallet};
+use crate::{ServerState, market_wallet as wallet, share_daily, share_daily::orders::Buyer};
 use axum::{Json, extract::State, http::HeaderMap};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
@@ -252,6 +252,27 @@ fn balance_funding_tx(c: &Connection, buyer: &str, kind: &str) -> Result<bool> {
     )?)
 }
 
+/// The extra sentence of a balance notice. The notice goes out without it
+/// when it cannot be worked out.
+fn notice_advice(c: &Connection, buyer: &str, now: i64) -> Option<Value> {
+    let email = c.query_row(
+        "SELECT email_normalized FROM users WHERE id=?1",
+        params![buyer],
+        |r| r.get(0),
+    );
+    let account = Buyer {
+        id: buyer.into(),
+        email: email.optional().ok()??,
+    };
+    match share_daily::plan_advice::review(c, &account, now) {
+        Ok(advice) => (!advice.is_null()).then_some(advice),
+        Err(error) => {
+            tracing::warn!(%error, "work out the plan advice for a balance notice");
+            None
+        }
+    }
+}
+
 fn balance_notice_tx(
     c: &Connection,
     buyer: &str,
@@ -268,6 +289,9 @@ fn balance_notice_tx(
     });
     if let Some(hours) = balance_hours(balance) {
         payload["hoursLeft"] = json!(hours);
+    }
+    if let Some(advice) = notice_advice(c, buyer, now) {
+        payload["planAdvice"] = advice;
     }
     crate::market_notifications::enqueue_user_notification_tx(
         c,
@@ -512,6 +536,21 @@ pub(super) fn request_error(state: &ServerState, error: AppError) -> AppError {
             details,
         },
     }
+}
+
+/// The Share that would have been cheaper for the buyer's own recent usage.
+pub(super) async fn plan_advice(
+    State(state): State<ServerState>,
+    h: HeaderMap,
+) -> Result<Json<Value>> {
+    let u = control::reader(&state, &h, false).await?;
+    let buyer = Buyer {
+        id: u.user_id,
+        email: u.email,
+    };
+    let c = state.store.conn.lock().await;
+    let advice = share_daily::plan_advice::review(&c, &buyer, now())?;
+    Ok(Json(json!({ "advice": advice })))
 }
 
 pub(crate) async fn me(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {

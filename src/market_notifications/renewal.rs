@@ -9,6 +9,32 @@ fn cents(p: &Value) -> i64 {
     crate::market_common::ceil_minor_units(units)
 }
 
+fn suggestion(fit: &Value) -> Option<(String, String)> {
+    let days = fit["days"].as_i64()?;
+    if fit["unused"] == true {
+        return Some((
+            format!("最近 {days} 天没用过，不想续可以关掉续订。"),
+            format!(
+                "You haven’t used this subscription in the last {days} days. You can turn off renewal if you no longer need it."
+            ),
+        ));
+    }
+    let peak = email::picos_usd(fit["peakPicos"].as_str()?)?.replacen("USD ", "$", 1);
+    let daily = fit["dailyUsd"].as_i64()?;
+    let saving = dollars(&json!({"amountUnits":fit["savingUnits"]}))?;
+    Some((
+        format!("最近 {days} 天每天最多用 {peak}，改成每天 ${daily} 下期省 {saving}。"),
+        format!(
+            "Your highest daily usage in the last {days} days was {peak}. At ${daily}/day, you’d save {saving} next period."
+        ),
+    ))
+}
+
+pub(super) fn action(item: &Claimed) -> Option<&'static str> {
+    (item.event_kind == "share_daily_renewal" && item.payload["fit"]["dailyUsd"].is_i64())
+        .then_some("改额度 / Change quota")
+}
+
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     if !matches!(
         event,
@@ -29,7 +55,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     let at = when("atMs");
     let gap = cents(p);
     let amount = format!("${}.{:02}", gap / 100, gap % 100);
-    let (zh, en) = if event == "share_daily_paused" {
+    let (mut zh, mut en) = if event == "share_daily_paused" {
         let until = when("deadlineMs");
         match p["reason"].as_str() {
             Some("finance_hold") => (
@@ -91,6 +117,13 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             format!("Your balance covers the renewal. It will be charged automatically at {at}."),
         )
     };
+    if event == "share_daily_renewal"
+        && let Some((extra_zh, extra_en)) = suggestion(&p["fit"])
+    {
+        zh.push_str(&extra_zh);
+        en.push(' ');
+        en.push_str(&extra_en);
+    }
     Some(LocalizedCopy {
         title_zh: title_zh.into(),
         title_en: title_en.into(),

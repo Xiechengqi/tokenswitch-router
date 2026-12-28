@@ -22,7 +22,8 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 // unread counts and mark-all. The client cannot choose an audience or recipient.
 const VISIBLE: &str = "WITH visible AS (
     SELECT 'market:' || id AS id,
-        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring') THEN 'client' WHEN event_kind IN (
+        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring',
+            'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
@@ -178,7 +179,21 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
-        if (item.payload.get("leaseId").is_some()
+        if item.event_kind == "share_daily_renewal" {
+            crate::share_daily::renewal_plan::filter_fit_tx(
+                conn,
+                viewer.user_id,
+                &mut item.payload,
+            )?;
+        }
+        crate::share_daily::plan_advice::recheck(
+            conn,
+            viewer.user_id,
+            &mut item.payload,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()
             || item.payload.get("overflowLimitUsd").is_some()
             || matches!(

@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   accountCycleEnded,
   accountLedgerStatus,
+  accountRecoveryDisplay,
   accountPeriodOptions,
   accountResetBasisKey,
   accountResetBucketKey,
@@ -83,4 +84,24 @@ test("ledger distinguishes early legacy notices, growth, byte limits and capacit
   assert.equal(accountLedgerStatus({ ...legacy, hotBytes: 100, hotByteLimit: 100 }, false)?.level, "limited");
   assert.equal(accountLedgerStatus(legacy, true)?.level, "limited");
   assert.equal(accountLedgerStatus(undefined, false), null);
+});
+
+test("recovery separates blocked grants from incident count and shows only validated offline references", () => {
+  const legacy = { status: "needsReview", count: 1, cause: "write" } as const;
+  assert.equal(accountRecoveryDisplay(undefined), null);
+  assert.equal(accountRecoveryDisplay(legacy)?.impact, null);
+  const issue = { ...legacy, checkReason: "valueEvidence", requestRef: "request_0123456789abcdef",
+    blockedUserCount: 1, ownerBlocked: true, offlinePreview: true };
+  assert.equal(accountRecoveryDisplay(issue)?.impact, "owner");
+  assert.equal(accountRecoveryDisplay(issue)?.preview, "tokenswitch-client config repair-share-usage --request-ref request_0123456789abcdef");
+  assert.equal(accountRecoveryDisplay({ ...issue, blockedUserCount: 4 })?.impact, "withOwner");
+  assert.equal(accountRecoveryDisplay({ ...issue, ownerBlocked: false })?.impact, "users");
+  assert.equal(accountRecoveryDisplay({ ...issue, ownerBlocked: false, blockedUserCount: 0 })?.impact, "none");
+  assert.equal(accountRecoveryDisplay({ ...issue, blockedUserCount: -1 })?.impact, null);
+  assert.equal(accountRecoveryDisplay({ ...issue, count: 2 })?.ref, null);
+  assert.equal(accountRecoveryDisplay({ ...issue, checkReason: "other" })?.reason, undefined);
+  for (const override of [{cause:"conflict"}, {offlinePreview:false}, {ownerBlocked:false}, {count:2},
+    {checkReason:"verification"}, {requestRef:"request_0123456789abcdef --apply x"}, {requestRef:"raw-id"}]) {
+    assert.equal(accountRecoveryDisplay({ ...issue, ...override })?.preview, null);
+  }
 });

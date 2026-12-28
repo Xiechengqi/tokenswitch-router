@@ -19,8 +19,9 @@ enum Job {
     Outage,
     Exit,
     Settle,
+    Refund,
 }
-const JOBS: [Job; 13] = [
+const JOBS: [Job; 14] = [
     Job::Pool,
     Job::Unhandled,
     Job::Begin,
@@ -34,6 +35,7 @@ const JOBS: [Job; 13] = [
     Job::Outage,
     Job::Exit,
     Job::Settle,
+    Job::Refund,
 ];
 
 fn ids(c: &Connection, sql: &str, at: i64) -> Result<Vec<String>> {
@@ -78,7 +80,7 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
             "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 ORDER BY period_first_day,id LIMIT 500",
             ts,
         ),
-        Job::Outage => outage_notices::due(c, ts),
+        Job::Outage => outage_notices::due(c, ts, None),
         // Only Shares with recent trouble, a notice to take back, or a renter
         // who may leave for other reasons as well.
         Job::Exit => ids(
@@ -88,7 +90,11 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
                 AND (o.ended_ms IS NULL OR o.ended_ms>?1))) LIMIT 500",
             ts - WEEK_MS,
         ),
-        Job::Settle => settle::due(c, ts),
+        Job::Settle => {
+            refund_notices::start(c, ts)?;
+            settle::due(c, ts)
+        }
+        Job::Refund => refund_notices::due(c, ts),
     }
 }
 
@@ -120,6 +126,7 @@ fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
         Job::Outage => outage_notices::sweep(c, id, ts),
         Job::Exit => outage::notice(c, id, ts),
         Job::Settle => settle::lot_days(c, id, ts),
+        Job::Refund => refund_notices::send(c, id, ts),
     }
 }
 

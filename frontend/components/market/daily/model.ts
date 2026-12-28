@@ -103,9 +103,15 @@ export type RenewalSummary = {
   pausedUnits?: string;
   shortfallUnits: string;
 };
-type Overflow = { revision: number; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
+type Overflow = { revision: number; outage?: boolean; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
+type RecentUsage = { days: number; peakPicos: string; usedPicos: string[] };
+type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
+  ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
 export type Subscription = Offered & {
   id: string;
+  periodSeq: number;
+  recentUsage?: RecentUsage | null;
+  fit?: QuotaFit | null;
   overflow?: Overflow | null;
   everUsed?: boolean;
   sampleModel?: string | null;
@@ -319,6 +325,21 @@ export const used = (picos: string | null | undefined) => Number(BigInt(picos ??
 
 const PICOS_PER_USD = 1_000_000_000_000n;
 export type DailyQuotaState = "normal" | "low" | "exhausted";
+export function outageDefault(saved: Overflow) {
+  return !saved.limitUsd || saved.outage === true;
+}
+
+/** Agreed to for outages, or already spending because today's quota is gone. */
+export function coversOutage(s: Subscription) {
+  return !!s.overflow?.limitUsd && (!!s.overflow.outage || dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) === "exhausted");
+}
+
+export function outageContinuation(s: Subscription, halt: ReturnType<typeof overflowHalt>) {
+  if (s.kind !== "paid" || s.status !== "active" || s.whole || !s.overflow) return;
+  if (s.outage && s.outageReason === "offline") return coversOutage(s) ? halt ?? "running" : "off";
+  if (s.overflow.limitUsd && !s.overflow.outage) return "prompt";
+}
+
 export function overflowLimit(value: string) {
   return /^[1-9]\d{0,7}$/.test(value) && Number(value) <= 10_000_000 ? Number(value) : null;
 }
@@ -370,6 +391,27 @@ export function suggestedDailyUsd(s: Pick<Subscription, "currentDailyUsd" | "exp
   const room = s.expansion?.availableDailyUsd ?? 0;
   const wanted = Math.min(s.currentDailyUsd * 2, s.currentDailyUsd + room);
   return Math.max(s.currentDailyUsd, Math.floor(wanted / STEP) * STEP);
+}
+
+export const fitKey = (s: Pick<Subscription, "id" | "periodSeq">) => `share-daily-fit:${s.id}:${s.periodSeq}`;
+
+export function cardFit(s: Subscription, quota: DailyQuotaState) {
+  if (quota !== "normal" || s.outage || s.pending || s.exit?.allowed || s.renewal?.needsConfirmation ||
+      s.renewal?.declined || s.nextDailyUsd <= 0 || BigInt(s.renewal?.shortfallUnits ?? 0) > 0n) return null;
+  return s.fit;
+}
+
+/** A notice never supplies the amount. Only prefill a still-current suggestion. */
+export function adjustPrefill(s: Subscription, quota: DailyQuotaState, adjust: string) {
+  if (adjust === "1" && quota !== "normal" && !s.pending && canExpand(s)) return suggestedDailyUsd(s);
+  const fit = cardFit(s, quota);
+  if (adjust === "fit" && fit && !fit.unused) return fit.dailyUsd;
+}
+
+export function shortDays(recent: Subscription["recentUsage"], dailyUsd: number) {
+  if (!recent || dailyUsd <= 0) return 0;
+  const limit = BigInt(dailyUsd) * PICOS_PER_USD;
+  return recent.usedPicos.filter((used) => BigInt(used) > limit).length;
 }
 
 export const parallel = (daily: number, max: number) => Math.min(max, 4 + Math.floor(Math.max(0, daily - 15) / 15));

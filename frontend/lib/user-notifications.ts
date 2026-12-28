@@ -105,8 +105,9 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
 export function localizedNotice(item: UserNotification, locale: string) {
   const { eventKind, category, payload } = item;
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
-  if (category !== "system" && !["client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
-    "market_sold", "seller_income_week", "share_daily_renewal",
+  if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
+    "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
+    "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
   const title = zh && typeof payload.titleZh === "string" && payload.titleZh
@@ -128,11 +129,18 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
     }, backup];
   }
   const manage = { label: "clientRentals.manage", href } as const;
-  if (eventKind === "renewal_upcoming_shortfall") return [manage];
+  if (eventKind === "client_lease_exit_free") return [{ label: "online.end", href: href + "&leaseAction=end" }];
+  if (eventKind === "client_lease_down" || eventKind === "client_lease_back" || eventKind === "renewal_upcoming_shortfall") return [manage];
   if (eventKind === "client_termination_settled" && payload.role === "buyer") {
     return [manage, { label: "clientMarket.expiry.rentAgain", href: "/client-market/?view=catalog&scope=all" }];
   }
   return null;
+}
+
+export function hasQuotaFit({ eventKind, objectKind, payload }: UserNotification) {
+  const fit = payload.fit;
+  return objectKind === "share_daily" && eventKind === "share_daily_renewal" && payload.role === "buyer" &&
+    !!fit && typeof fit === "object" && "dailyUsd" in fit && typeof fit.dailyUsd === "number" && fit.dailyUsd > 0;
 }
 
 /** Links are constructed locally; never follow a URL from notification payloads. */
@@ -148,10 +156,13 @@ export function notificationHref(item: UserNotification): string {
     return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;
   }
   if (item.objectKind === "share_daily") {
+    if (Array.isArray(item.payload.items)) return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine");
     if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back")) {
       return shareMarketHref({ workspace: "selling", shareId: item.objectId });
     }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
+    if (hasQuotaFit(item)) return `${href}&adjust=fit`;
+    if (item.eventKind === "share_daily_down" && typeof item.payload.overflowLimitUsd === "number") return `${href}&adjust=overflow`;
     if (Number(item.payload.overflowLimitUsd) > 0) return href;
     return item.eventKind === "share_daily_quota_low" || item.eventKind === "share_daily_quota_used" ? `${href}&adjust=1` : href;
   }

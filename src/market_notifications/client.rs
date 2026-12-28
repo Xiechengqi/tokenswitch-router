@@ -1,11 +1,6 @@
 //! Buyer-only Client notices. The bell, email and Telegram use the same facts.
 use super::*;
 
-/// The bell writes amounts as $1.23 everywhere else.
-fn dollars(p: &Value) -> Option<String> {
-    email::amount(p).map(|v| v.replacen("USD ", "$", 1))
-}
-
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     p.get("leaseId")?.as_str()?;
     let entry = kind(event)?;
@@ -16,6 +11,71 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         .unwrap_or("Client");
     let (mut title_zh, mut title_en) = (entry.subject_zh, entry.subject_en);
     let (zh, en) = match event {
+        "client_lease_down" => {
+            let at = DateTime::from_timestamp(p["startedAt"].as_i64()?, 0)?
+                .format("%m-%d %H:%M UTC")
+                .to_string();
+            let (zh, en) = match p["term"].as_str()? {
+                "trial" => (
+                    "中断时间不计入试用。",
+                    "Downtime does not count toward your trial. ",
+                ),
+                "monthly" => (
+                    "不可用的小时不收费。",
+                    "Unavailable hours are not charged. ",
+                ),
+                _ => ("", ""),
+            };
+            (
+                format!("{label} 从 {at} 起连不上。{zh}机器上的数据还在，恢复后会通知你。"),
+                format!(
+                    "{label} has been offline since {at}. {en}Your data is still on the machine. We’ll let you know when it’s back."
+                ),
+            )
+        }
+        "client_lease_back" => {
+            let minutes = (p["seconds"].as_i64()? + 30) / 60;
+            let mut zh = format!(
+                "{label} 已恢复，这次中断 {}。",
+                outage_duration(minutes, true)
+            );
+            let mut en = format!(
+                "{label} is back online after {}.",
+                outage_duration(minutes, false)
+            );
+            if p["term"] == "trial" {
+                zh += "中断时间不计入试用。";
+                en += " Downtime does not count toward your trial.";
+            } else if p["term"] == "monthly" {
+                if let Some(raw) = p["refundUnits"].as_str().filter(|u| *u != "0") {
+                    let amount = dollars(&json!({"amountUnits":raw}))?;
+                    zh += &format!("已退回 {amount}。");
+                    en += &format!(" We’ve refunded {amount}.");
+                }
+                if p["pending"] == true {
+                    zh += "不收费的部分会在整点结算后退回。";
+                    en += " Any outstanding refund will be credited after hourly settlement.";
+                }
+            }
+            (zh, en)
+        }
+        "client_lease_exit_free" => {
+            if p["continuous"] == true {
+                (
+                    format!("{label} 已连续中断 48 小时，现在退租不用付补偿。"),
+                    format!(
+                        "{label} has been offline for 48 hours straight. You can now end the rental without paying compensation."
+                    ),
+                )
+            } else {
+                (
+                    format!("{label} 最近 7 天累计中断已满 48 小时，现在退租不用付补偿。"),
+                    format!(
+                        "{label} has been offline for a total of 48 hours in the last 7 days. You can now end the rental without paying compensation."
+                    ),
+                )
+            }
+        }
         "client_lease_expiring" => {
             let at = DateTime::from_timestamp(p["endsAt"].as_i64()?, 0)?
                 .format("%Y-%m-%d %H:%M UTC")
@@ -73,6 +133,10 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 "voluntary" | "provider_issue" | "platform_issue" => {
                     ("你已退租", "You ended the rental.")
                 }
+                crate::client_market_termination::OUTAGE_REASON => (
+                    "因机器中断免补偿退租",
+                    "You ended the rental without compensation due to downtime.",
+                ),
                 "provider_reclaim" => ("卖家已收回机器", "The seller reclaimed the machine."),
                 "trial_completed" => ("试用期已结束，未扣款", "The trial ended without a charge."),
                 _ => ("租约已结束", "The rental ended."),
@@ -124,9 +188,11 @@ pub(super) fn action(item: &Claimed) -> Option<&'static str> {
             "trial" => "试用后继续租用 / Continue after trial",
             _ => BACKUP,
         }),
-        "renewal_upcoming_shortfall" | "client_termination_settled" => {
-            Some("管理租约 / Manage rental")
-        }
+        "client_lease_exit_free" => Some("免补偿退租 / End rental without compensation"),
+        "client_lease_down"
+        | "client_lease_back"
+        | "renewal_upcoming_shortfall"
+        | "client_termination_settled" => Some("管理租约 / Manage rental"),
         _ => None,
     }
 }

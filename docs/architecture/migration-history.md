@@ -335,3 +335,4 @@ separate and is not versioned here.
 | 0203 | `0203_provider_income_sources.sql` | Views only: provider income gains daily Share subscriptions and the Share or Client that earned each amount |
 | 0204 | `0204_client_runtime_gc_protection.sql` | Keeps Client rental obligations and live Share subscriptions safe during offline unlisting and runtime cleanup |
 | 0205 | `0205_share_daily_overflow.sql` | Optional dedicated Token Market key for daily Share subscriptions and indexed key history for the UTC spending limit |
+| 0206 | `0206_share_daily_overflow_outage.sql` | Separate consent for daily Share continuation during seller outages, off for existing subscriptions |

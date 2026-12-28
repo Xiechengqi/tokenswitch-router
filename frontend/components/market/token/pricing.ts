@@ -117,6 +117,7 @@ function quote(price: Price, ppm: number, usage: typeof defaults) {
   const percent = (part: number, whole = TOKENS) => whole ? Number((100 * part / whole).toFixed(2)) + "%" : "—";
   return {
     total: displayCost(total, 2),
+    costUsd: Number(total) / 1e18,
     items,
     hitRate: percent(reads, TOKENS - output),
     outputShare: percent(output),

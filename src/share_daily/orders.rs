@@ -1045,12 +1045,11 @@ pub(super) fn set_next(
             json!({"status": s.status}),
         ));
     }
-    let min = s.period_min.unwrap_or(s.current).min(s.current);
-    if daily != 0 && (daily % STEP_USD != 0 || !(min..=s.current).contains(&daily)) {
+    if !s.accepts_next(daily) {
         return Err(invalid(
             "DAILY_QUOTA_INVALID",
             "The next period can keep, reduce or cancel the quota; expand to get more",
-            json!({"minDailyUsd": min, "maxDailyUsd": s.current, "stepUsd": STEP_USD}),
+            json!({"minDailyUsd": s.next_min(), "maxDailyUsd": s.current, "stepUsd": STEP_USD}),
         ));
     }
     c.execute(

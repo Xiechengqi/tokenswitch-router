@@ -1,6 +1,8 @@
 import type { Model } from "./common";
+import { estimate100M } from "./pricing";
 
 export type OfferStatus = "ready" | "busy" | "offline" | "unpriced" | "paused";
+export type ModelSort = "default" | "price" | "first";
 
 export function offerStatus(m: Model, open: boolean): OfferStatus {
   if (!open) return "paused";
@@ -11,24 +13,35 @@ export function offerStatus(m: Model, open: boolean): OfferStatus {
 
 export type ModelGroup = {
   model: string;
-  /** What a buyer can use now first, then by price. */
+  /** Available offers first, then the selected comparison. */
   offers: [Model, ...Model[]];
   status: OfferStatus;
 };
 
 const order: OfferStatus[] = ["ready", "busy", "offline", "paused", "unpriced"];
 
-/** One entry per model, in catalog order, led by the offer a request would use. */
-export function modelGroups(rows: Model[], open: boolean): ModelGroup[] {
+const latency = (m: Model) => m.speed?.firstMsP50 ?? Infinity;
+
+/** Sort by the offer shown on each card. This never changes request routing. */
+export function modelGroups(rows: Model[], open: boolean, sort: ModelSort = "default"): ModelGroup[] {
   const groups = new Map<string, Model[]>();
   for (const row of rows) groups.set(row.model, [...(groups.get(row.model) ?? []), row]);
   const rank = (m: Model) => order.indexOf(offerStatus(m, open));
-  return [...groups].map(([model, offers]) => {
+  const cards = [...groups].map(([model, offers]) => {
     offers.sort(
-      (a, b) => rank(a) - rank(b) || Number(!a.price) - Number(!b.price) || a.coefficientPpm - b.coefficientPpm,
+      (a, b) => rank(a) - rank(b) || Number(!a.price) - Number(!b.price) ||
+        (sort === "first" && latency(a) - latency(b)) || a.coefficientPpm - b.coefficientPpm || latency(a) - latency(b),
     );
     return { model, offers: offers as ModelGroup["offers"], status: offerStatus(offers[0], open) };
   });
+  if (sort === "default") return cards;
+  const value = (m: Model) => {
+    if (sort === "first") return latency(m);
+    return m.price ? estimate100M(m.price, m.coefficientPpm, m.estimateMix)?.costUsd ?? Infinity : Infinity;
+  };
+  return cards.map((card) => ({ card, value: value(card.offers[0]) }))
+    .sort((a, b) => a.value - b.value)
+    .map(({ card }) => card);
 }
 
 /** Share of the sampled minutes in the last 24 hours when the offer took requests. */

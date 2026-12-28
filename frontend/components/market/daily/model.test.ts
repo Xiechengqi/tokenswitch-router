@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, shortDays, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -37,6 +37,25 @@ test("pay-as-you-go accepts whole dollars up to the Token key ceiling", () => {
   for (const value of ["", "0", "-1", "5.1", "1e2", "10000001"]) assert.equal(overflowLimit(value), null);
 });
 
+test("outage consent defaults only on creation and the card reflects the one shared limit", () => {
+  const old = { revision: 1, limitUsd: 3 };
+  assert.equal(outageDefault({ revision: 0, outage: false }), true);
+  assert.equal(outageDefault(old), false);
+  const s = { kind: "paid", status: "active", outageReason: "offline", overflow: old } as Subscription;
+  assert.equal(outageContinuation(s, null), "prompt");
+  s.outage = true;
+  assert.equal(outageContinuation(s, null), "off");
+  assert.equal(outageContinuation({ ...s, overflow: { revision: 0 } }, null), "off");
+  // Today's quota is gone, so the buyer is paying as they go anyway.
+  assert.equal(outageContinuation({ ...s, currentDailyUsd: 20, usedTodayPicos: "20000000000000" }, null), "running");
+  s.overflow = { ...old, outage: true };
+  assert.equal(outageContinuation(s, null), "running");
+  for (const halt of ["balance", "limit", "unsold"] as const) assert.equal(outageContinuation(s, halt), halt);
+  assert.equal(outageContinuation({ ...s, outageReason: "account" }, null), undefined);
+  assert.equal(outageContinuation({ ...s, whole: true }, null), undefined);
+  assert.equal(outageContinuation({ ...s, kind: "trial" }, null), undefined);
+});
+
 test("the card never says it is paying when the next request would be refused", () => {
   const offer = (model: string, over = {}) => ({ model, price: {}, available: 1, busy: 0, ...over });
   const on = { revision: 1, limitUsd: 5 };
@@ -62,6 +81,36 @@ test("daily quota thresholds are exact integers", () => {
   assert.equal(dailyQuotaState((quota + 1n).toString(), 30), "exhausted");
   assert.equal(dailyQuotaState(quota.toString(), 0), "normal");
   assert.equal(dailyQuotaState("not-a-number", 30), "normal");
+});
+
+test("urgent notices take priority and a fit link uses only today's suggestion", () => {
+  const s = { currentDailyUsd: 30, nextDailyUsd: 30, status: "active",
+    fit: { days: 7, peakPicos: "12000000000000", unused: false, dailyUsd: 15, savingUnits: "194400000" },
+    expansion: { availableDailyUsd: 30, rateMilli: 50, days: 10 } } as Subscription;
+  assert.equal(cardFit(s, "normal"), s.fit);
+  assert.equal(adjustPrefill(s, "normal", "fit"), 15);
+  assert.equal(adjustPrefill(s, "low", "1"), 60);
+  assert.equal(adjustPrefill(s, "exhausted", "fit"), undefined);
+  for (const change of [{ outage: true }, { pending: {} }, { exit: { allowed: true } },
+    { renewal: { needsConfirmation: true } }, { renewal: { shortfallUnits: "1" } }, { nextDailyUsd: 0 }]) {
+    assert.equal(cardFit({ ...s, ...change } as Subscription, "normal"), null);
+  }
+  assert.equal(adjustPrefill({ ...s, fit: null }, "normal", "fit"), undefined);
+  const unused = { ...s, fit: { days: 7, peakPicos: "0", unused: true as const } };
+  assert.equal(adjustPrefill(unused, "normal", "fit"), undefined);
+});
+
+test("dismissal is scoped to one subscription period and short days compare exact picos", () => {
+  const s = { id: "a", periodSeq: 1 };
+  const hidden = new Set([fitKey(s)]);
+  assert.ok(hidden.has(fitKey({ ...s })));
+  assert.ok(!hidden.has(fitKey({ ...s, periodSeq: 2 })));
+  assert.ok(!hidden.has(fitKey({ ...s, id: "b" })));
+  const recent = { days: 7, peakPicos: "20000000000000", usedPicos: ["15000000000000", "15000000000001", "20000000000000"] };
+  assert.equal(shortDays(recent, 15), 2);
+  assert.equal(shortDays(recent, 20), 0);
+  assert.equal(shortDays(recent, 0), 0);
+  assert.equal(shortDays(null, 15), 0);
 });
 
 test("expansion needs a sellable remainder day and suggests doubling within it", () => {

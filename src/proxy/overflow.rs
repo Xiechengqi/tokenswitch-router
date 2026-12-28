@@ -1,7 +1,10 @@
 //! A Share refusal is a candidate, never a purchase. Only the outer HTTP
 //! handler consumes it, once the Share permits and routing loop are finished.
 use super::*;
-use crate::share_daily::usage::Overflow;
+use crate::share_daily::usage::{self, Continuation, Overflow, Reason};
+use axum::http::request::Parts;
+
+pub(super) const OFFLINE: &str = "share_offline";
 
 const CODE: &str = "value_quota_exhausted";
 const UNSUPPORTED: &str = "The Token Market does not support this endpoint.";
@@ -20,6 +23,184 @@ pub(super) fn refused(status: StatusCode, h: &HeaderMap) -> bool {
         && h.get_all("x-tokenswitch-error-code").iter().count() == 1
         && h.get("x-tokenswitch-upstream-sent")
             .is_none_or(|v| v == "0")
+}
+
+pub(super) fn offline(
+    path: &str,
+    subscribed: bool,
+    why: &str,
+    capture: Option<&ShareErrorCapture>,
+) -> Response {
+    let message = if subscribed {
+        "The seller's device is offline. You will be refunded by the minute during the outage."
+    } else {
+        "The seller's device is offline. Please try again later."
+    };
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    let body = crate::key_errors::protocol_body(
+        path,
+        status,
+        serde_json::json!({
+            "code": OFFLINE, "message": format!("{message} {why}").trim_end()
+        }),
+    );
+    if let Some(capture) = capture {
+        capture.record_body(
+            status,
+            body.to_string().as_bytes(),
+            Some("application/json"),
+        );
+    }
+    let mut r = json_response(status, body);
+    r.headers_mut().insert(
+        "x-tokenswitch-error-code",
+        HeaderValue::from_static(OFFLINE),
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+pub(super) struct Binding {
+    pub id: String,
+    installation: String,
+    subdomain: String,
+    pub open: bool,
+}
+
+pub(super) async fn binding(state: &ServerState, subdomain: &str) -> Option<Binding> {
+    use crate::db::OptionalExtension;
+    let c = state.store.conn.lock().await;
+    let (id, installation, subdomain): (String, String, String) = c.query_row(
+        "SELECT share_id,installation_id,subdomain FROM shares WHERE subdomain=?1 AND share_status='active'",
+        crate::db::params![subdomain], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    ).optional().ok()??;
+    let open = crate::share_daily::outage::open(&c, &id).unwrap_or(false);
+    Some(Binding {
+        id,
+        installation,
+        subdomain,
+        open,
+    })
+}
+
+pub(super) async fn lookup(
+    state: &ServerState,
+    share: &str,
+    buyer: &str,
+    email: &str,
+    reason: Reason,
+) -> Continuation {
+    let c = state.store.conn.lock().await;
+    usage::overflow_tx(
+        &c,
+        share,
+        buyer,
+        email,
+        reason,
+        Utc::now().timestamp_millis(),
+    )
+    .unwrap_or_else(|e| {
+        warn!(error=%e, "Share continuation unavailable");
+        Continuation::default()
+    })
+}
+
+pub(super) async fn no_route(
+    state: &ServerState,
+    parts: &Parts,
+    mut body: Body,
+    user_ip: &str,
+    binding: Binding,
+) -> Response {
+    let mut capture = ShareErrorCapture::request(state, parts, "user");
+    capture.share_id = Some(binding.id.clone());
+    capture.request_id = Some(
+        parts
+            .extensions
+            .get::<Arc<BodyContext>>()
+            .unwrap()
+            .request_id
+            .clone(),
+    );
+    let capture = StdMutex::new(capture);
+    let (actor, _) = match authenticate_share(
+        state,
+        parts,
+        &mut body,
+        user_ip,
+        (&binding.id, Some(&binding.installation), &binding.subdomain),
+        &capture,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    if let Err(response) = check_share_policy(state, parts, &binding.id, user_ip, &capture).await {
+        return response;
+    }
+    if let Err(response) = check_model_block(state, parts, &binding.id, &mut body).await {
+        return response;
+    }
+    // There is no metrics guard without a route. Record the Share failure
+    // before handing the original request to the outer purchase handler.
+    crate::share_daily::outage::observe(&binding.id, Some(&actor.email), 503, None, Some(OFFLINE));
+    disconnected(
+        state,
+        parts,
+        body,
+        (&binding.id, &actor.user_id, &actor.email),
+        &capture,
+    )
+    .await
+}
+
+pub(super) async fn disconnected(
+    state: &ServerState,
+    parts: &Parts,
+    body: Body,
+    (share, buyer, email): (&str, &str, &str),
+    capture: &StdMutex<ShareErrorCapture>,
+) -> Response {
+    let mut result = lookup(state, share, buyer, email, Reason::Outage).await;
+    if result.subscribed && result.grant.is_none() {
+        // The buyer may only have agreed to continue once the quota is gone.
+        // If it is, the seller being offline changes nothing.
+        result.grant = lookup(state, share, buyer, email, Reason::Quota)
+            .await
+            .grant
+            .filter(|grant| grant.exhausted);
+    }
+    let path = parts.uri.path();
+    warn!(method = %parts.method, path, share_id = share, subscribed = result.subscribed,
+        continues = result.grant.is_some(), "Share is offline");
+    let response = offline(
+        path,
+        result.subscribed,
+        "",
+        Some(&capture.lock().unwrap_or_else(|p| p.into_inner())),
+    );
+    let Some(grant) = result
+        .grant
+        .filter(|_| is_text_metric_request(&parts.method, path))
+    else {
+        return response;
+    };
+    let context = parts.extensions.get::<Arc<BodyContext>>().unwrap();
+    match read_proxy_request_body(state, context, &parts.headers, body, path, "direct").await {
+        Ok(raw) => attach(response, grant, parts, raw),
+        Err(error) => context.error_response(&error, false),
+    }
+}
+
+fn declined(path: &str, trigger: Reason, reset: i64, why: &str) -> Response {
+    match trigger {
+        Reason::Outage => offline(path, true, why, None),
+        Reason::Quota => denied(path, reset, why),
+    }
 }
 
 fn denied(path: &str, reset: i64, why: &str) -> Response {
@@ -42,8 +223,12 @@ fn denied(path: &str, reset: i64, why: &str) -> Response {
     r
 }
 
-pub(super) fn defer(grant: Overflow, parts: &axum::http::request::Parts, body: Bytes) -> Response {
-    let mut r = denied(parts.uri.path(), grant.reset_ms, UNSUPPORTED);
+pub(super) fn defer(grant: Overflow, parts: &Parts, body: Bytes) -> Response {
+    let response = declined(parts.uri.path(), grant.reason, grant.reset_ms, UNSUPPORTED);
+    attach(response, grant, parts, body)
+}
+
+fn attach(mut r: Response, grant: Overflow, parts: &Parts, body: Bytes) -> Response {
     if parts.extensions.get::<responses_ws::Turn>().is_none()
         && is_text_metric_request(&parts.method, parts.uri.path())
     {
@@ -105,6 +290,7 @@ pub(super) async fn finish(
         return response;
     };
     let reset = grant.reset_ms;
+    let trigger = grant.reason;
     let path = uri.path().to_owned();
     let state = state.clone();
     // The purchase runs the whole proxy again. Its own task starts on an empty
@@ -132,8 +318,9 @@ pub(super) async fn finish(
             r
         }
         Ok(r) => {
-            let mut error = denied(
+            let mut error = declined(
                 &path,
+                trigger,
                 reset,
                 "The Token Market could not complete this request.",
             );
@@ -144,13 +331,45 @@ pub(super) async fn finish(
             }
             error
         }
-        Err(e) => denied(&path, reset, reason(&e)),
+        Err(e) => declined(&path, trigger, reset, reason(&e)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn offline_is_retryable_in_each_protocol_and_only_buyers_see_refunds() {
+        for path in [
+            "/v1/responses",
+            "/v1/messages",
+            "/v1beta/models/gemini:generateContent",
+        ] {
+            for subscribed in [false, true] {
+                let r = offline(path, subscribed, "", None);
+                assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+                assert_eq!(r.headers()["x-tokenswitch-error-code"], OFFLINE);
+                let raw = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+                let v: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(v["code"], OFFLINE);
+                assert_eq!(
+                    v["error"]["message"].as_str().unwrap().contains("refunded"),
+                    subscribed
+                );
+                match path {
+                    "/v1/messages" => assert_eq!(v["error"]["type"], "overloaded_error"),
+                    "/v1/responses" => assert_eq!(v["error"]["code"], OFFLINE),
+                    _ => assert_eq!(v["error"]["status"], "UNAVAILABLE"),
+                }
+            }
+        }
+        let denied = declined("/v1/responses", Reason::Outage, 0, "Daily limit reached");
+        assert_eq!(denied.status(), 503);
+        assert!(!denied.headers().contains_key("x-tokenswitch-billing"));
+        assert!(denied.extensions().get::<Pending>().is_none());
+    }
 
     #[test]
     fn only_a_single_explicit_pre_output_quota_refusal_can_continue() {

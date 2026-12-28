@@ -10,7 +10,7 @@ fn end() -> i64 {
 }
 
 /// Each subscription costs $45. Leave exactly the requested number of dollars.
-fn purchases(count: i64, left: i64) -> (Connection, Vec<String>) {
+pub(super) fn purchases(count: i64, left: i64) -> (Connection, Vec<String>) {
     let (c, first) = market();
     user(&c, "cat", T);
     fund(&c, "cat", count * 45 + left);

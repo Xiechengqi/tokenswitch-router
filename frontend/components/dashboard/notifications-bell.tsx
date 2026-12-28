@@ -6,13 +6,14 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { clientLeaseActions, getNotifications, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
+import { clientLeaseActions, getNotifications, hasQuotaFit, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
 import { familyKeyName } from "@/components/market/daily/model";
 import { outageMessage, renewalTopup } from "@/components/market/daily/messages";
+import { noticeAdvice } from "@/components/market/token/plan-advice";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
 
@@ -201,10 +202,12 @@ export function NotificationsBell() {
           {items.map((item) => {
             const order = item.eventKind === "voucher_order_updated";
             const leaseActions = clientLeaseActions(item);
-            const amount = order || leaseActions ? null : payloadAmount(item.payload);
-            const outage = outageMessage(item.eventKind, item.payload, alertWords);
+            const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
+            const amount = order || leaseActions || dailyGroup ? null : payloadAmount(item.payload);
+            const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const alertCopy = localizedNotice(item, locale);
+            const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
               ? item.payload.criteria as Record<string, unknown>
               : {};
@@ -217,7 +220,7 @@ export function NotificationsBell() {
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", item.readAt ? "bg-transparent" : "bg-accent")} aria-hidden="true" />
               <div className="min-w-0 flex-1">
                 <p className="mb-0.5 text-[11px] text-muted-foreground">{t(`notificationCenter.category.${item.category}`)}</p>
-                <p className={cn("break-words", !item.readAt && "font-semibold")}>
+                <p className={cn("wrap-anywhere", !item.readAt && "font-semibold")}>
                   {outage?.title || alertCopy?.title || voucherCopy?.title || t(notificationKindKey(item.eventKind), {
                     services: typeof item.payload.services === "string" ? item.payload.services : "",
                   })}
@@ -247,6 +250,7 @@ export function NotificationsBell() {
                 {item.objectKind === "token_balance" && typeof item.payload.availableUnits === "string" ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">{formatWalletUnits(item.payload.availableUnits as string)}</p>
                 ) : null}
+                {advice ? <p className="mt-1 break-words text-xs leading-5 text-slate-600 tabular-nums">{alertWords(advice.zh, advice.en)}</p> : null}
                 {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
                 : item.objectKind === "share_daily" && typeof item.payload.share === "string" && !(Number(item.payload.count) > 1) ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
@@ -267,7 +271,7 @@ export function NotificationsBell() {
                     {item.payload.needsApproval === true ? ` · ${alertWords("需要卖家先批准", "Seller approval is required first")}` : ""}
                   </p>
                 ) : null}
-                {alertCopy?.summary ? <p className="mt-0.5 break-words text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
+                {alertCopy?.summary ? <p className="mt-0.5 wrap-anywhere text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
                 {item.category === "system" ? (() => {
                   const resolved = item.eventKind === "operator_alert_resolved";
                   return <>
@@ -286,8 +290,13 @@ export function NotificationsBell() {
                       <a key={label} href={href} className="inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(label)}</a>
                     ))}
                   </div>
+                ) : hasQuotaFit(item) ? (
+                  <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{t("shareMarket.fit.action")}</a>
                 ) : item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2">{t("notificationCenter.view")}</a>
+                ) : null}
+                {advice ? (
+                  <a href={advice.href} className="ml-3 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{alertWords("看这份包月", "View subscription")}</a>
                 ) : null}
                 {item.eventKind === "share_daily_quota_used" && item.payload.overflowLimitUsd === 0 && (
                   <a href={shareDailyHref("mine", item.objectId) + "&adjust=overflow"} className="ml-3 inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("shareMarket.overflow.enable")}</a>

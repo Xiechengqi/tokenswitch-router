@@ -203,20 +203,7 @@ fn settle_day(
         "refund",
         &time(ts)?,
     )?;
-    // Leaving refunds many days at once; the message about the end says so.
-    if now {
-        return Ok(());
-    }
-    notify(
-        c,
-        "buyer",
-        &s.buyer,
-        "share_daily_refunded",
-        s,
-        &format!("{}:{day}", l.id),
-        json!({"day": day, "amountUnits": units(back), "downSeconds": down}),
-        ts,
-    )
+    Ok(())
 }
 
 pub(super) fn unlocked(c: &Connection, ts: i64) -> Result<Vec<(String, i64)>> {

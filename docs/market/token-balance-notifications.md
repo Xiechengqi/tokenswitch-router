@@ -19,7 +19,7 @@
 
 ## 通知与去重
 
-四种买家可选通知登记在市场通知注册表：`token_balance_low`、`token_balance_out`、`token_key_limit_low`、`token_key_limit_used`。余额通知的对象是 `token_balance:<buyer>`，Key 通知的对象是 `token_key:<key id>`。
+四种买家可选通知登记在市场通知注册表：`token_balance_low`、`token_balance_out`、`token_key_limit_low`、`token_key_limit_used`。余额通知的对象是 `token_balance:<buyer>`，Key 通知的对象是 `token_key:<key id>`。包月更便宜时，余额通知另带 `planAdvice`，规则见 [每日额度](../share-market/daily-quota.md#给按量买家的包月建议)。
 
 后台每 60 秒在 Token Market 维护循环开始处扫描，独立于供给快照。候选来自：
 

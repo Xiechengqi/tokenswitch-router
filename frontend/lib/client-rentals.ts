@@ -36,6 +36,8 @@ export type ClientRentalDetail = {
     egressIp?: string | null; country?: string | null; egressDiffers?: boolean; title?: string | null;
     aiReach?: ClientAiReach;
     endingAt?: number | null;
+    outage?: import("./online-client-market").ClientLeaseOutage | null;
+    outageUnchargedSeconds?: number;
     reclaimEffectiveAt?: number | null; reclaimMode?: "notice" | "immediate" | null; reclaimReason?: "need_machine" | "tenant_violation" | "other" | null;
     afterTrial?: "continue" | "end" | null; contractStatus?: string | null;
     reclaimNote?: string | null;
@@ -64,6 +66,9 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && (v.activationDeadline === undefined || integer(v.activationDeadline))
     && (v.grantUntil === undefined || integer(v.grantUntil))
     && (v.endingAt == null || integer(v.endingAt))
+    && (v.outage == null || (object(v.outage) && nullableInteger(v.outage.startedAt)
+      && integer(v.outage.continuousSeconds) && integer(v.outage.weekSeconds)
+      && integer(v.outage.waitSeconds) && typeof v.outage.exitFree === "boolean"))
     && (v.holdStatus == null || ["active", "released", "captured"].includes(String(v.holdStatus)))
     && ["egressIp", "country", "title", "contractStatus"].every(k => v[k] === undefined || nullableText(v[k]))
     && (v.egressDiffers === undefined || typeof v.egressDiffers === "boolean")
@@ -72,7 +77,7 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && (v.reclaimMode == null || ["notice", "immediate"].includes(String(v.reclaimMode)))
     && (v.reclaimReason == null || ["need_machine", "tenant_violation", "other"].includes(String(v.reclaimReason)))
     && (v.afterTrial == null || ["continue", "end"].includes(String(v.afterTrial)))
-    && ["availableSeconds", "unavailableSeconds"].every(k => v[k] === undefined || integer(v[k]))
+    && ["availableSeconds", "unavailableSeconds", "outageUnchargedSeconds"].every(k => v[k] === undefined || integer(v[k]))
     && (v.settledThrough == null || time(v.settledThrough))
     && (v.reclaimNote == null || (typeof v.reclaimNote === "string" && Array.from(v.reclaimNote).length <= 2000))
     && typeof v.canDispute === "boolean" && typeof v.openDispute === "boolean");

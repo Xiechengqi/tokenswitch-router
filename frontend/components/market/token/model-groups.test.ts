@@ -59,3 +59,33 @@ test("availability needs samples", () => {
     "50.0%",
   );
 });
+
+test("fastest first token ranks the displayed supplier and puts missing samples last", () => {
+  const speed = (ms: number) => ({ firstMsP50: ms, firstMsP90: 5000, samples: 5, tokensPerSecP50: null });
+  const rows = [
+    offer("a", "unknown", 1),
+    offer("a", "slow", 1, { speed: speed(1200) }),
+    offer("a", "fast", 1),
+    offer("b", "fast", 1, { speed: speed(400) }),
+    offer("c", "fast", 1, { speed: speed(200), available: 0 }),
+  ];
+  assert.deepEqual(modelGroups(rows, true, "first").map((g) => [g.model, g.offers[0].supplier]), [
+    ["fast", "b"], ["slow", "a"], ["unknown", "a"],
+  ]);
+  assert.deepEqual(modelGroups(rows, true).map((g) => g.model), ["unknown", "slow", "fast"]);
+  // At the same price the card shows the faster supplier. A lower price still wins.
+  assert.deepEqual(modelGroups(rows, true)[2].offers.map((o) => o.supplier), ["b", "a", "c"]);
+});
+
+test("lowest price compares 100M estimates across models, including sub-cent differences", () => {
+  const price = (input: string) => ({
+    rates: { "standard/base": { input, output: "0", cacheRead: "0", cacheWrite5m: null, cacheWrite1h: null } },
+    longContextThreshold: null, longContextInclusive: false,
+  });
+  const rows = [
+    offer("a", "unpriced", 1),
+    offer("a", "higher", 100_000, { price: price("1001") }),
+    offer("b", "lower", 200_000, { price: price("500") }),
+  ];
+  assert.deepEqual(modelGroups(rows, true, "price").map((g) => g.model), ["lower", "higher", "unpriced"]);
+});

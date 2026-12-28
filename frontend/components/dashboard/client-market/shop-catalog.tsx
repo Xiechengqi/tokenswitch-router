@@ -79,7 +79,7 @@ export function ShopCatalog({
   refreshButton: React.ReactNode;
   /** Reloads the catalog from the server; the in-stock answer uses it. */
   reload: () => void;
-  mine?: { selected: boolean; count: number; select: () => void; leave: () => void; content: React.ReactNode };
+  mine?: { selected: boolean; count: number; interrupted?: boolean; select: () => void; leave: () => void; content: React.ReactNode };
   listings: OnlineListing[];
   loaded: boolean;
   authenticated: boolean;

@@ -775,6 +775,89 @@ fn timeout_worker_rolls_back_failed_money_movement_and_retries_without_starving_
     assert_clean(&conn, &later);
 }
 #[test]
+fn outage_exit_preview_and_confirmation_agree_even_as_the_week_rolls_over() {
+    // The last case has two resolved 24h outages, the first leaving the
+    // rolling week between the preview and confirmation.
+    for hours in [47, 48, 168] {
+        let (c, _) = fixture(2000, true, 0);
+        let start = time(START).unwrap();
+        let at = start + Duration::hours(hours);
+        let tx = c.transaction().unwrap();
+        tx.execute("WITH RECURSIVE slots(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM slots WHERE n<?4*12)
+            INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id)
+            SELECT ?1,?2,?3/300+n,?3+n*300,?4=168 AND (n/12 BETWEEN 24 AND 47 OR n/12>=72),'provider' FROM slots",
+            params![HOST,INSTALL,start.timestamp(),hours]).unwrap();
+        let p = preview_tx(&tx, INSTALL, "buyer", &at.to_rfc3339()).unwrap();
+        let waived = hours >= 48;
+        assert_eq!(p.outage_waiver, waived);
+        assert_eq!(
+            p.compensation_units,
+            if waived {
+                0
+            } else {
+                units_from_minor(200).unwrap()
+            }
+        );
+        assert_eq!(p.return_units, p.remaining_units - p.compensation_units);
+        let confirm = if hours == 168 {
+            at + Duration::seconds(1)
+        } else {
+            at
+        };
+        if hours == 168 {
+            assert!(
+                !outage::status_tx(&tx, INSTALL, confirm.timestamp())
+                    .unwrap()
+                    .unwrap()
+                    .exit_free
+            );
+        }
+        let request = TerminationRequest {
+            preview_id: p.preview_id,
+            reason: if waived {
+                "provider_issue"
+            } else {
+                "voluntary"
+            }
+            .into(),
+            claim: String::new(),
+        };
+        let now = confirm.to_rfc3339();
+        accept_tx(
+            &tx,
+            INSTALL,
+            Some("buyer"),
+            "client_release",
+            Some(&request),
+            &now,
+        )
+        .unwrap();
+        let t = read_tx(&tx, INSTALL).unwrap().unwrap();
+        assert_eq!(t.compensation_cap_units, p.compensation_units);
+        assert_eq!(t.reason == OUTAGE_REASON, waived);
+        assert!(!t.dispute_used);
+        assert!(settle_unconfirmed_cleanup_tx(&tx, INSTALL, HOST, &now).unwrap());
+        let settled = read_tx(&tx, INSTALL).unwrap().unwrap();
+        assert_eq!(
+            settled.returned_units,
+            t.remaining_units - t.compensation_cap_units
+        );
+        assert_eq!(settled.held_units, 0);
+        assert_eq!(settled.status, "completed");
+        let balance = wallet_snapshot_tx(&tx, "buyer").unwrap().available_units;
+        assert!(balance >= settled.returned_units);
+        if hours == 48 {
+            assert_eq!(balance, units_from_minor(2000).unwrap());
+        }
+        record_cleanup_confirmed_tx(&tx, INSTALL, HOST, &now).unwrap();
+        assert_eq!(
+            wallet_snapshot_tx(&tx, "buyer").unwrap().available_units,
+            balance
+        );
+    }
+}
+
+#[test]
 fn voluntary_exit_returns_unused_less_compensation_and_replays_exactly_once() {
     let (conn, id) = fixture(10000, true, 0);
     let at = deliver(&conn, &id, 20);

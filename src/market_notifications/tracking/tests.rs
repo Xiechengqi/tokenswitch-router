@@ -31,7 +31,6 @@ fn task(c: &Connection) -> Claimed {
             .unwrap(),
         recipient_user_id: "buyer".into(),
         event_kind: "wallet_transfer_received".into(),
-        mandatory: true,
         attempts: 1,
         payload: json!({"notificationTime":AT,"notificationEventKey":"event"}),
     }

@@ -100,6 +100,10 @@ pub(super) fn notice_current_tx(
         "market_access_rejected" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2 AND status='rejected')",
             params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access rejection notice")),
+        "client_lease_down" | "client_lease_back" | "client_lease_exit_free" => {
+            let at = DateTime::parse_from_rfc3339(time).map_err(|_| AppError::Internal("invalid Client notice time".into()))?;
+            crate::online_client_market::outage::current_tx(conn, &item.recipient_user_id, &item.event_kind, &item.payload, at.timestamp())
+        }
         "client_lease_expiring" => {
             let at = DateTime::parse_from_rfc3339(time).map_err(|_| AppError::Internal("invalid reminder time".into()))?;
             crate::online_client_market::expiry::current_tx(conn, at.timestamp(), &item.recipient_user_id, &item.payload)
@@ -255,7 +259,6 @@ pub(super) fn related_count_tx(
             recipient_user_id: item.recipient_user_id.clone(),
             event_kind: kind,
             payload: serde_json::from_str(&payload).unwrap_or_else(|_| json!({})),
-            mandatory: false,
             attempts: 0,
         };
         if notice_current_tx(conn, &other, time)? && !recipient_tx(conn, &other)?.opted_out {

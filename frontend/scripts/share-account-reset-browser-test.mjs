@@ -51,6 +51,7 @@ try {
     const errors = [];
     const reads = [];
     const quotaWrites = [];
+    const checks = [];
     let online = false;
     page.on("pageerror",error => errors.push(error.message));
     await page.addInitScript(() => {
@@ -66,12 +67,22 @@ try {
         reads.push([url.pathname,req.method(),req.headers().authorization,url.searchParams.get("expectedConfigRevision")]);
         if (!online) return route.fulfill({status:503, json:{message:"Server offline"}});
         return route.fulfill({json:{shareId:share.shareId,configRevision:5,accountQuotaCycle:cycle,
-          accountResetCapability:capability,diagnostics:{coverageFromMs:Date.parse(coverage)},rows:[],
+          accountResetCapability:capability,diagnostics:{coverageFromMs:Date.parse(coverage),
+            ...(entry === "dashboard" ? {ledgerError:true, recovery:{
+              count:1,status:"needsReview",cause:"write",checkReason:"valueEvidence",
+              blockedUserCount:1,ownerBlocked:true,attempts:7,firstAtMs:cycle.startsAtMs,lastAtMs:cycle.observedAtMs,
+              requestRef:"request_0123456789abcdef",offlinePreview:true,
+            }} : {})},rows:[],
           ledgerHealth:{revisionCount:465490,admissionLimit:1000000,capacityWarning:true,
             ...(entry==="dashboard"?{level:"warning",estimatedDaysRemaining:3.96,requestCount:83000,archivedRevisions:2000,
               hotBytes:2097152,archivedBytes:1048576,hotByteLimit:4294967296,revisionsLast24h:134000}:{})}}});
       }
-      if (url.pathname.includes("account-reset-preview") || req.method() === "PATCH") quotaWrites.push(url.pathname);
+      if (url.pathname.endsWith("/account-reset-preview")) {
+        checks.push([url.pathname,req.method(),req.postDataJSON()]);
+        return route.fulfill({json:{shareId:share.shareId,configRevision:5,accountQuotaCycle:cycle,
+          accountResetCapability:capability,diagnostics:{ledgerError:false, recovery:{count:0,status:"healthy"}},rows:[]}});
+      }
+      if (req.method() === "PATCH") quotaWrites.push(url.pathname);
       if (url.pathname.endsWith("/requested-model-blocks")) return route.fulfill({json:{shareId:share.shareId,revision:1,blockedModelsByApp:{}}});
       if (url.pathname === "/share-api/context") return route.fulfill({json:{subdomain:share.subdomain}});
       if (url.pathname === "/share-api/share") return route.fulfill({json:{share,auth:{authenticated:true,canManage:true,user:{email:ownerEmail}}}});
@@ -100,6 +111,20 @@ try {
     if (entry === "dashboard") assert.match(await tip.innerText(), /134,000 revisions/);
     await page.mouse.move(1,1);
     await tip.waitFor({ state:"hidden", timeout:5000 });
+    assert.deepEqual(checks,[]);
+    if (entry === "dashboard") {
+      await dialog.getByText(/Only the owner’s API requests/).waitFor({ timeout: 5000 });
+      await dialog.getByText(/USD-equivalent charge is still unconfirmed/).waitFor({ timeout: 5000 });
+      const preview = dialog.getByText("tokenswitch-client config repair-share-usage --request-ref request_0123456789abcdef");
+      assert.equal(await preview.isVisible(),false);
+      await dialog.getByText("Review details",{exact:true}).click();
+      await preview.waitFor({ timeout: 5000 });
+      await dialog.getByText(/Last checked/).waitFor({ timeout: 5000 });
+      assert.deepEqual(checks,[]);
+      await dialog.getByRole("button",{name:"Recheck ledger"}).click();
+      await preview.waitFor({ state:"detached", timeout:5000 });
+      assert.deepEqual(checks,[["/v1/shares/review-share/account-reset-preview","POST",{expectedConfigRevision:5,policies:{}}]]);
+    }
     await dialog.locator('button[aria-haspopup="listbox"]').filter({hasText:"Lifetime"}).click();
     const option=page.getByRole("option",{name:/Account reset cycle/i});
     await option.waitFor();

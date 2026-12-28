@@ -7,6 +7,37 @@ import sellerNotices from "./seller-notices.test.json";
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
 
+test("daily groups use the same localized copy as delivery and open the whole list", () => {
+  const payload = { items: [{ share: "one" }, { share: "two" }], role: "buyer",
+    titleZh: "两项通知", title: "Two updates", summaryZh: "甲、乙", summaryEn: "one, two" };
+  for (const eventKind of ["share_daily_down", "share_daily_back", "share_daily_refunded"]) {
+    const entry = { ...item, eventKind, objectKind: "share_daily", payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+    assert.equal(notificationHref(entry), "/share-market/?view=mine");
+    if (eventKind !== "share_daily_refunded") {
+      assert.equal(notificationHref({ ...entry, payload: { ...payload, role: "provider" } }), "/share-market/?view=selling");
+    }
+  }
+  const old = { ...item, eventKind: "share_daily_refunded", objectKind: "share_daily", payload: { share: "one", amountUnits: "88" } };
+  assert.equal(notificationHref(old), "/share-market/?view=mine&daily=one");
+  assert.equal(localizedNotice(old, "zh-CN")?.title, null);
+});
+
+test("Client outage notices open only the affected rental and only the waiver opens termination", () => {
+  const payload = { leaseId: "a/b", summaryZh: "断线", summaryEn: "Offline" };
+  for (const eventKind of ["client_lease_down", "client_lease_back", "client_lease_exit_free"]) {
+    const notice = { ...item, eventKind, objectKind: "client_lease", payload };
+    const end = eventKind === "client_lease_exit_free";
+    assert.equal(notificationHref(notice), "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb" + (end ? "&leaseAction=end" : ""));
+    assert.equal(clientLeaseActions(notice)?.[0].label, end ? "online.end" : "clientRentals.manage");
+    for (const locale of ["en", "zh-CN"] as const) {
+      assert.ok(messages[locale][notificationTypeKey(eventKind)]);
+      assert.equal(localizedNotice(notice, locale)?.summary, locale === "en" ? payload.summaryEn : payload.summaryZh);
+    }
+  }
+});
+
 test("Client deadlines open the exact rental and only offer valid actions", () => {
   const eventKind = "client_lease_expiring";
   const href = "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb";
@@ -187,9 +218,18 @@ test("notification links use existing local routes and cannot follow payload URL
     assert.equal(notificationHref({ ...notice, payload: { role: "buyer" } }), "/share-market/?view=mine&daily=one%2Ftwo");
     assert.equal(notificationHref({ ...notice, payload: { role: "provider" } }), "/share-market/?view=selling&focus=one%2Ftwo");
   }
+  for (const overflowLimitUsd of [0, 3]) {
+    const notice = { ...item, eventKind: "share_daily_down", objectKind: "share_daily", objectId: "sub/1", payload: { role: "buyer", overflowLimitUsd } };
+    assert.equal(notificationHref(notice), "/share-market/?view=mine&daily=sub%2F1&adjust=overflow");
+  }
   for (const eventKind of ["share_daily_renewal", "share_daily_renewal_short", "share_daily_paused"]) {
     assert.equal(notificationHref({ ...item, eventKind, objectKind: "share_daily", objectId: "sds_1", payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1");
   }
+  const renewal = { ...item, eventKind: "share_daily_renewal", objectKind: "share_daily", objectId: "s/1" };
+  assert.equal(notificationHref({ ...renewal, payload: { role: "buyer", fit: { dailyUsd: 15 } } }),
+    "/share-market/?view=mine&daily=s%2F1&adjust=fit");
+  assert.equal(notificationHref({ ...renewal, payload: { role: "buyer", fit: { unused: true } } }),
+    "/share-market/?view=mine&daily=s%2F1");
   for (const eventKind of ["share_daily_quota_low", "share_daily_quota_used"]) {
     const quota = { ...item, eventKind, objectKind: "share_daily", objectId: "sds_1" };
     assert.equal(notificationHref({ ...quota, payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1&adjust=1");

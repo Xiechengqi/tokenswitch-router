@@ -1074,6 +1074,7 @@ pub struct AppStore {
     /// The public market-guide projection, recomputed by one request at a time.
     pub(crate) market_guide: Arc<Mutex<Option<(std::time::Instant, serde_json::Value)>>>,
     pub(crate) token_market_estimates: Arc<StdRwLock<crate::token_market::EstimateBook>>,
+    pub(crate) token_market_speed: Arc<StdRwLock<crate::token_market::SpeedBook>>,
     pub(crate) token_market_keys: crate::token_market::KeyVault,
     pub(crate) token_market_rejections: Arc<crate::token_market::spend::Rejections>,
     metrics_enabled: bool,
@@ -1951,6 +1952,7 @@ impl AppStore {
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             token_market_estimates: Default::default(),
+            token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),
@@ -2232,6 +2234,7 @@ impl AppStore {
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             token_market_estimates: Default::default(),
+            token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),
@@ -8282,6 +8285,41 @@ impl AppStore {
             mode: self.agent_detect.mode(),
             capture_until: self.agent_audit.user_notice(user_id),
         }
+    }
+
+    /// The 404 hint needs only access and binding data, not the dashboard's
+    /// provider metadata, health projections or a write to the user profile.
+    pub(crate) async fn eligible_model_route_share_count(
+        &self,
+        user_id: &str,
+        email: &str,
+        app_type: &str,
+    ) -> Result<usize, AppError> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT s.share_id, 1, COALESCE(s.subdomain, ''), s.owner_email,
+                    COALESCE(s.user_grants_json, '{}'), COALESCE(s.free_access, 0),
+                    s.enabled_claude, s.enabled_codex, s.enabled_gemini, 1,
+                    EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=s.share_id
+                            AND b.user_id=?1 AND b.released_ms IS NULL)
+             FROM shares s JOIN installations i ON i.id=s.installation_id
+             JOIN share_bindings a ON a.share_id=s.share_id AND a.app_type=?2
+             WHERE i.lifecycle='active' AND i.client_activated_at IS NOT NULL",
+        )?;
+        let mut count = 0;
+        for row in stmt.query_map(params![user_id, app_type], |row| {
+            Ok((row.get::<_, String>(0)?, read_model_route_target(row, 1)?))
+        })? {
+            let (id, target) = row?;
+            let access = classify_model_route_target(target, email, app_type);
+            if matches!(
+                unless_rented(&conn, access, &id, email)?,
+                ModelRouteTargetAccess::Eligible { .. }
+            ) {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub async fn get_user_model_routing(

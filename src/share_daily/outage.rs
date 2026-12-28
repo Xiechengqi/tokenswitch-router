@@ -13,6 +13,7 @@ use std::{
 /// get through this Router either.
 const GAP_MS: i64 = 2 * MINUTE_MS;
 const REQUESTS: &str = "requests_failing";
+const OFFLINE: &str = "share_offline";
 
 #[derive(Default)]
 struct Watched {
@@ -30,9 +31,12 @@ struct Evidence {
     /// of them inside the window the list stays as it is until something works.
     failures: Vec<i64>,
     success: i64,
+    /// The latest failure found no tunnel to the seller's device.
+    offline: bool,
 }
 impl Evidence {
-    fn failed(&mut self, at: i64, needed: usize, window: i64) {
+    fn failed(&mut self, at: i64, needed: usize, window: i64, offline: bool) {
+        self.offline = offline;
         if self.failures.len() < needed {
             self.failures.retain(|earlier| at - earlier <= window);
             self.failures.push(at);
@@ -135,7 +139,7 @@ pub(crate) fn observe(
         if worked {
             evidence.worked(now());
         } else {
-            evidence.failed(now(), needed, window);
+            evidence.failed(now(), needed, window, code == Some(OFFLINE));
         }
     }
 }
@@ -193,7 +197,7 @@ pub(super) fn evaluated_ms(c: &Connection, share: &str) -> Result<i64> {
     .unwrap_or(0))
 }
 
-pub(super) fn open(c: &Connection, share: &str) -> Result<bool> {
+pub(crate) fn open(c: &Connection, share: &str) -> Result<bool> {
     exists(
         c,
         "SELECT EXISTS(SELECT 1 FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL)",
@@ -276,11 +280,14 @@ pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
             Some(evidence.clone())
         })
         .unwrap_or_default();
+    let failing_since = evidence.since(needed);
     judge(
         c,
         share,
-        reported.as_deref(),
-        evidence.since(needed),
+        reported
+            .as_deref()
+            .or_else(|| (failing_since.is_some() && evidence.offline).then_some(OFFLINE)),
+        failing_since,
         model_since,
         evidence.success.max(probe.unwrap_or(0)),
         ts,
@@ -342,6 +349,13 @@ fn judge(
             c.execute(
                 "UPDATE share_daily_outages SET ended_ms=?3 WHERE share_id=?1 AND started_ms=?2",
                 params![share, from, ts],
+            )?;
+        }
+        // Failing requests can open an outage before its cause is known.
+        (Some(_), Some((from, was))) if was == REQUESTS && reported.is_some() => {
+            c.execute(
+                "UPDATE share_daily_outages SET reason=?3 WHERE share_id=?1 AND started_ms=?2",
+                params![share, from, reported],
             )?;
         }
         _ => {}
@@ -466,15 +480,16 @@ mod tests {
     fn a_streak_needs_enough_failures_inside_the_window_and_no_success() {
         let window = 5 * MINUTE_MS;
         let mut seen = Evidence::default();
-        seen.failed(0, 3, window);
-        seen.failed(window + 1, 3, window);
-        seen.failed(window + 2, 3, window);
+        seen.failed(0, 3, window, false);
+        seen.failed(window + 1, 3, window, false);
+        seen.failed(window + 2, 3, window, false);
         assert_eq!(seen.since(3), None, "the first failure is too old");
-        seen.failed(window + 3, 3, window);
+        seen.failed(window + 3, 3, window, false);
         assert_eq!(seen.since(3), Some(window + 1));
         // Later failures do not move the start.
-        seen.failed(window * 9, 3, window);
+        seen.failed(window * 9, 3, window, true);
         assert_eq!(seen.since(3), Some(window + 1));
+        assert!(seen.offline, "the latest failure names the cause");
         seen.worked(window * 10);
         assert_eq!(seen.since(3), None);
         assert_eq!(seen.success, window * 10);
@@ -495,6 +510,7 @@ mod tests {
             (200, Some("upstream_error"), None, Some(false)),
             (200, Some("client_cancelled"), None, None),
             (504, Some("timeout"), None, Some(false)),
+            (503, None, Some("share_offline"), Some(false)),
             (429, None, None, Some(false)),
             (429, None, Some("value_quota_exhausted"), None),
             (429, None, Some("VALUE_QUOTA_BUSY"), None),

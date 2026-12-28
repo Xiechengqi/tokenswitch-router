@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
+import { endReasonKey } from "@/components/dashboard/client-market/host-utils";
 import { useAuth } from "@/components/auth/auth-provider";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -171,7 +172,7 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
             ["clientTermination.return", current.returnedUnits], ["clientTermination.compensation", current.compensationUnits],
             ["clientTermination.held", current.responsibility === "undetermined" ? cap : current.heldUnits],
           ] as const).map(([key, value]) => <React.Fragment key={key}><dt>{t(key)}</dt><dd className="text-right">{money(value)}</dd></React.Fragment>)}</dl>
-          <p className="text-xs">{t("clientTermination.reason")}: {t(current.reason === "provider_issue" ? "clientTermination.providerIssue" : current.reason === "platform_issue" ? "clientTermination.platformIssue" : current.reason === "voluntary" ? "clientTermination.voluntary" : "clientTermination.systemExit")}</p>
+          <p className="text-xs">{t("clientTermination.reason")}: {t(endReasonKey(current.reason))}</p>
           {current.claim ? <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{current.claim}</p> : null}
           {current.disputeDeadlineAt && current.responsibility === "undetermined" && !current.providerRespondedAt ? <p className="text-xs">{t("clientTermination.responseDeadline")}: {date(current.disputeDeadlineAt)}</p> : null}
           {(["buyer", "provider", "owner"] as const).filter(value => current.permissions[value]).length > 1 ? <div className="grid gap-1 text-xs"><span>{t("clientTermination.actingAs")}</span><CompactSelect ariaLabel={t("clientTermination.actingAs")} className="w-full" triggerClassName="h-11" value={role} disabled={busy || !!action} onChange={value => setRole(value as ClientTerminationRole)}

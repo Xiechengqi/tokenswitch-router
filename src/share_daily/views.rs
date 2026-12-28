@@ -77,6 +77,24 @@ fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Op
     }
 }
 
+/// Whether this buyer can start a subscription of this size right now.
+pub(super) fn buyable(c: &Connection, buyer: &str, id: &str, daily: i64, ts: i64) -> Result<bool> {
+    let subscribed = exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o USING(share_id)
+         WHERE o.id=?1 AND s.buyer_user_id=?2 AND s.kind='paid' AND s.status!='ended')",
+        params![id, buyer],
+    )?;
+    let (o, policy) = (offer(c, id)?, policy(c)?);
+    let left = o.total - sold(c, &o.share)?;
+    let full = buyers(c, &o.share)? >= policy.max_buyers;
+    Ok(!subscribed
+        && policy.sales_enabled
+        && o.status == "active"
+        && refusal(&o, &policy, left, full, daily).is_none()
+        && offers::ready(c, &o, ts).is_ok())
+}
+
 fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
     orders::choices(o.least(policy), left)
         .into_iter()
@@ -268,7 +286,7 @@ fn summary(
         "refundedUnits": number(refunded),
         "currentDailyUsd": s.current,
         "nextDailyUsd": s.next(),
-        "nextMinDailyUsd": s.period_min.unwrap_or(s.current).min(s.current),
+        "nextMinDailyUsd": s.next_min(),
         "lockedRateMilli": s.locked_rate,
         "parallelLimit": orders::concurrency(s.whole, s.current, &policy, shown.parallel_limit),
         "periodSeq": s.seq,
@@ -322,20 +340,30 @@ fn summary(
         view["buyerEmail"] = json!(s.email);
     } else {
         view["everUsed"] = json!(usage::ever_used(c, s)?);
-        if s.can_continue(ts) {
-            view["overflow"] = crate::token_market::overflow::view(
-                c,
-                &s.buyer,
-                &s.id,
-                s.overflow_key.as_deref(),
-                ts,
-            )?;
+        let setting = overflow(c, s, ts)?;
+        if !setting.is_null() {
+            view["overflow"] = setting;
         }
         view["sampleModel"] = json!(daily::sample_model_tx(c, &s.share, &o.app)?);
+        let review = fit::review(c, s, &o, &policy, ts)?;
+        view["fit"] = review.fit;
+        view["recentUsage"] = review.recent;
         if !s.trial {
             view["renewal"]["shortfallUnits"] = json!(units(due.map_or(0, |d| d.shortfall())));
             view["renewal"]["waitingReason"] = json!(renewal::waiting_reason(c, s)?);
         }
+    }
+    Ok(view)
+}
+
+pub(super) fn overflow(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
+    if !s.can_continue(ts) {
+        return Ok(Value::Null);
+    }
+    let mut view =
+        crate::token_market::overflow::view(c, &s.buyer, &s.id, s.overflow_key.as_deref(), ts)?;
+    if !view.is_null() {
+        view["outage"] = json!(s.overflow_outage);
     }
     Ok(view)
 }

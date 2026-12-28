@@ -16,7 +16,7 @@ import { useClientConsole } from "@/components/dashboard/client-console";
 import { ClientConsoleIcon } from "@/components/dashboard/client-ops-menu";
 import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "@/components/dashboard/share-market/market-share-card";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { trialDuration } from "@/lib/client-checkout";
+import { outageDuration, trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
 import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
@@ -153,10 +153,14 @@ function RentalCard({
   const reclaimAt = leaving ? null : lease.reclaimEffectiveAt ?? null;
   const trial = inTrial(lease);
   const trialOnly = trial && lease.afterTrial === "end";
+  const outage = active && lease.outage?.startedAt != null ? lease.outage : null;
   const date = (sec: number | null | undefined) =>
     sec ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(sec * 1000)) : "";
   const status = lease.releasedAt != null
     ? t(lease.activatedAt ? "lease.ended" : "workspace.failed")
+    : outage ? t(trial ? "clientMarket.outage.trial" : outage.continuousSeconds >= 3600 ? "clientMarket.outage.down" : "clientMarket.outage.recent", {
+      duration: outageDuration(outage.continuousSeconds, locale),
+    })
     : board?.offline && active ? t("workspace.offline")
     : active && !ready ? t("lease.unavailable")
     : reclaimAt
@@ -170,7 +174,7 @@ function RentalCard({
           : trial
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
-  const tone = reclaimAt || leaving || (active && (!ready || board?.offline)) ? "attention" : starting ? "pending" : "good";
+  const tone = outage || reclaimAt || leaving || (active && (!ready || board?.offline)) ? "attention" : starting ? "pending" : "good";
   // The status line already shows the trial time left and that a rental is ending.
   const leaseTerm = clientLeaseTerm(lease);
   const term = leaseTerm?.labelKey === "clientMarket.term.trial" || leaseTerm?.labelKey === "clientMarket.term.ending"
@@ -222,6 +226,13 @@ function RentalCard({
           {status}
         </p>
       </div>
+      {outage && lease.paidStarted && !reclaimAt && (
+        <p className="min-w-0 text-xs leading-5 text-amber-800">
+          {outage.exitFree ? t("clientMarket.outage.free") : t("clientMarket.outage.wait", {
+            duration: outageDuration(outage.waitSeconds, locale, true),
+          })}
+        </p>
+      )}
       <LeaseExpiry lease={lease} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
       <ClientAiReachStatus reach={lease.aiReach} />
 
@@ -288,6 +299,7 @@ function RentalCard({
         ) : <LeaseActions
           id={lease.leaseId}
           active={active}
+          interrupted={!!outage}
           canEnd={active || starting}
           showConsole={false}
           onChanged={onChanged}
