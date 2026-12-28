@@ -219,6 +219,7 @@ pub(crate) fn catalog(
             "monthlyUnits": units(day_fee(wanted, o.rate) * PERIOD_DAYS),
             // At any size: the smaller of the platform's and the Share's limit.
             "maxParallel": orders::concurrency(o.whole, i64::MAX, &policy, limit),
+            "shareParallel": limit,
             "parallelLimit": orders::concurrency(o.whole, wanted, &policy, limit),
             "uptimeMilli": uptime,
             "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
@@ -273,7 +274,9 @@ fn summary(
     });
     let rate = s.renewal_rate.unwrap_or(o.rate);
     let policy = policy(c)?;
-    let left = (o.total - sold(c, &s.share)?).max(0);
+    let parallel = orders::concurrency(s.whole, s.current, &policy, shown.parallel_limit);
+    let sold = sold(c, &s.share)?;
+    let left = (o.total - sold).max(0);
     let refunded: Option<i64> = c.query_row(
         "SELECT SUM(refund_units+CASE WHEN payout='refunded' THEN fee_units-refund_units ELSE 0 END)
          FROM share_daily_settlements WHERE subscription_id=?1 AND day>=?2",
@@ -300,7 +303,7 @@ fn summary(
         "nextDailyUsd": s.next(),
         "nextMinDailyUsd": s.next_min(),
         "lockedRateMilli": s.locked_rate,
-        "parallelLimit": orders::concurrency(s.whole, s.current, &policy, shown.parallel_limit),
+        "parallelLimit": parallel,
         "periodSeq": s.seq,
         "periodStartMs": s.first_day.map(|day| day * DAY_MS),
         "periodEndMs": s.period_end().map(|day| day * DAY_MS),
@@ -345,6 +348,17 @@ fn summary(
         // The seller granted this account access and sees it on the Client.
         view["buyerEmail"] = json!(s.email);
     } else {
+        if !s.whole && !s.trial {
+            if s.current > 0 && s.status == "active" {
+                view["minParallel"] = json!(concurrency::minimum(
+                    shown.parallel_limit,
+                    parallel,
+                    s.current,
+                    sold
+                ));
+            }
+            view["queueToday"] = concurrency::today(c, s, today)?;
+        }
         view["everUsed"] = json!(usage::ever_used(c, s)?);
         let setting = overflow(c, s, ts)?;
         if !setting.is_null() {
@@ -761,6 +775,7 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value
         "advice": advice,
         "contentImpact": content_notices::impact(c,o,ts)?,
         "soldDailyUsd": sold,
+        "pressure": if o.whole {Value::Null} else {concurrency::pressure(c, &o.share, shown.parallel_limit, &parts, ts)?},
         "soldParts": parts,
         "availableDailyUsd": (o.total - sold).max(0),
         "buyers": buyers(c, &o.share)?,

@@ -130,6 +130,7 @@ pub(super) fn withdraw(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result
 
 /// Ends the access. The subscription is over once the Client has confirmed.
 pub(super) fn revoke(c: &Connection, s: &Sub, ts: i64) -> Result<()> {
+    concurrency::REVOKED.send_replace(());
     if withdraw(c, s, "access withdrawn", ts)? {
         queue(c, s, Purpose::Revoke, 0, None, ts)?;
     } else if s.status == "closing" {

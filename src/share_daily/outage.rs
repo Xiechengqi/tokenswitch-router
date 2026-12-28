@@ -63,7 +63,8 @@ fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bo
         || code.ends_with("_rejected")
         || matches!(
             code.as_str(),
-            "value_quota_exhausted"
+            "tokenswitch_share_concurrency_limit_exceeded"
+                | "value_quota_exhausted"
                 | "value_quota_busy"
                 | "daily_model_not_priced"
                 | "market_price_unavailable"
@@ -525,7 +526,7 @@ mod tests {
                 429,
                 None,
                 Some("tokenswitch_share_concurrency_limit_exceeded"),
-                Some(false),
+                None,
             ),
             (401, None, None, Some(false)),
             (402, None, None, Some(false)),

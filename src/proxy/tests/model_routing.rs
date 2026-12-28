@@ -3,6 +3,7 @@ use crate::models::UserModelRouteInput;
 
 mod agent_layers;
 mod codex_catalog;
+mod daily_queue;
 mod request_body;
 
 const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;

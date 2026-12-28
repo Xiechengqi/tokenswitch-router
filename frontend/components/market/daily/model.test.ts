@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, selectedFamily, shortDays, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, selectedFamily, shortDays, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -178,6 +178,13 @@ test("time and concurrency", () => {
   assert.equal(parallel(15, 10), 4);
   assert.equal(parallel(30, 10), 5);
   assert.equal(parallel(500, 10), 10);
+});
+
+test("the minimum includes the purchase and uses the physical Share limit before the buyer cap", () => {
+  assert.deepEqual(parallelRange(item({ shareParallel: 12 }), 60), { max: 7, min: 3 });
+  assert.deepEqual(parallelRange(item({ shareParallel: 6 }), 15), { max: 4, min: 1 });
+  assert.deepEqual(parallelRange(item({ shareParallel: 12, soldParts: [] }), 30), { max: 5, min: 5 });
+  assert.deepEqual(parallelRange(item({ shareParallel: -1 }), 120), { max: 10, min: 10 });
 });
 
 test("daily downtime starts with the earliest applied lot covering that day", () => {

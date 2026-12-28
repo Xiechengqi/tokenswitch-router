@@ -129,6 +129,7 @@ Frontend assets are embedded at compile time; self-building requires `(cd fronte
 | `TOKENSWITCH_ROUTER_SSH_PUBLIC_ADDR` | `{TUNNEL_DOMAIN}:{SSH_PORT}` | SSH address handed to clients (use origin IP:port behind Cloudflare) |
 | `TOKENSWITCH_ROUTER_HTTP_MAX_CONNECTIONS` | `8192` | Inbound HTTP connection cap, at most half the process FD soft limit |
 | `TOKENSWITCH_ROUTER_SSH_*` | see docs | Inactivity/keepalive/channel/bridge timeouts and per-tunnel connection caps |
+| `TOKENSWITCH_SHARE_QUEUE_MS` | `30000` | Paid daily Share queue wait in ms, from 0 (off) to 120000. The unified gateway waits at most 2000 ms when another candidate remains. |
 | `TOKENSWITCH_ROUTER_PROXY_*` | see docs | Six-stage request boundaries: body upload, response headers, stream events, downstream stall, absolute lifetime; shared memory admission budget |
 | `TOKENSWITCH_ROUTER_DATA_DIR` | `$HOME/.tokenswitch-router` | Local file directory |
 | `TOKENSWITCH_ROUTER_DB_MODE` | `local` | `local` or `turso` (Embedded Replica) |

@@ -1,6 +1,8 @@
 mod client_connection;
 mod overflow;
 mod responses_ws;
+pub(crate) mod share_queue;
+use crate::share_daily::concurrency::Grant as DailyGrant;
 
 #[derive(Clone)]
 struct UnifiedIdentity {
@@ -524,12 +526,8 @@ impl Drop for ShareConcurrencyPermit {
 
 impl ShareConcurrencyPermit {
     fn persistent_reasoning(&self, enabled: bool) {
-        let mut requests = self
-            .registry
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = requests.get_mut(&self.lease_id) {
+        let mut requests = self.registry.lock();
+        if let Some(entry) = requests.running.get_mut(&self.lease_id) {
             entry.persistent_reasoning = enabled;
         }
     }
@@ -596,7 +594,7 @@ struct ShareRequestEntry {
 
 #[derive(Debug, Default)]
 struct ShareRequestRegistry {
-    requests: StdMutex<HashMap<String, ShareRequestEntry>>,
+    requests: StdMutex<share_queue::State>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -621,13 +619,20 @@ pub struct ReleasedShareRequest {
 }
 
 impl ShareRequestRegistry {
-    async fn try_acquire(
+    fn lock(&self) -> std::sync::MutexGuard<'_, share_queue::State> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn try_acquire(
         self: &Arc<Self>,
         request_id: &str,
         share_id: &str,
         app: Option<&str>,
         parallel_limit: i64,
         user_email: Option<&str>,
+        daily: Option<&mut share_queue::Attempt<'_>>,
     ) -> Result<ShareConcurrencyPermit, ConcurrencyLimitExceeded> {
         let app = app
             .map(str::trim)
@@ -637,25 +642,13 @@ impl ShareRequestRegistry {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_ascii_lowercase);
+        let mut requests = self.lock();
+        requests.admit(share_id, parallel_limit, daily)?;
         let now = Instant::now();
-        let mut requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = requests
-            .values()
-            .filter(|entry| entry.share_id == share_id)
-            .count();
-        if parallel_limit >= 0 && current >= parallel_limit as usize {
-            return Err(ConcurrencyLimitExceeded {
-                current,
-                limit: parallel_limit as usize,
-            });
-        }
         let lease_id = format!("lease_{}", Uuid::new_v4().simple());
         let cancellation = CancellationToken::new();
         let watchdog_timeout = Arc::new(AtomicBool::new(false));
-        requests.insert(
+        requests.running.insert(
             lease_id.clone(),
             ShareRequestEntry {
                 request_id: request_id.to_string(),
@@ -682,11 +675,7 @@ impl ShareRequestRegistry {
     }
 
     fn release_lease(&self, lease_id: &str) -> Option<ShareRequestEntry> {
-        let entry = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(lease_id);
+        let entry = self.lock().remove(lease_id);
         if let Some(entry) = entry.as_ref() {
             for release in &entry.keyed_releases {
                 release.release();
@@ -697,11 +686,8 @@ impl ShareRequestRegistry {
 
     fn attach_keyed_release(&self, lease_id: &str, release: KeyedConcurrencyRelease) {
         let attached = {
-            let mut requests = self
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = requests.get_mut(lease_id) {
+            let mut requests = self.lock();
+            if let Some(entry) = requests.running.get_mut(lease_id) {
                 entry.keyed_releases.push(release.clone());
                 true
             } else {
@@ -715,11 +701,7 @@ impl ShareRequestRegistry {
 
     fn set_phase(&self, lease_id: &str, phase: ShareRequestPhase) {
         let now = Instant::now();
-        if let Some(entry) = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(lease_id)
+        if let Some(entry) = self.lock().running.get_mut(lease_id)
             && entry.phase != phase
         {
             entry.phase = phase;
@@ -729,12 +711,7 @@ impl ShareRequestRegistry {
 
     fn record_progress(&self, lease_id: &str) {
         let now = Instant::now();
-        if let Some(entry) = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(lease_id)
-        {
+        if let Some(entry) = self.lock().running.get_mut(lease_id) {
             if entry.phase != ShareRequestPhase::Streaming {
                 entry.phase = ShareRequestPhase::Streaming;
                 entry.phase_started_at = now;
@@ -751,11 +728,9 @@ impl ShareRequestRegistry {
     ) -> Vec<ReleasedShareRequest> {
         let now = Instant::now();
         let removed = {
-            let mut requests = self
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut requests = self.lock();
             let lease_ids = requests
+                .running
                 .iter()
                 .filter(|(_, entry)| {
                     request_id.is_some_and(|value| entry.request_id == value)
@@ -786,11 +761,10 @@ impl ShareRequestRegistry {
     ) -> Vec<ReleasedShareRequest> {
         let now = Instant::now();
         let removed = {
-            let mut requests = self
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut requests = self.lock();
+            requests.prune();
             let stale = requests
+                .running
                 .iter()
                 .filter_map(|(lease_id, entry)| {
                     stale_share_request_reason(entry, config, now)
@@ -821,11 +795,8 @@ impl ShareRequestRegistry {
 
     async fn inflight_by_share(&self) -> HashMap<String, usize> {
         let mut result = HashMap::new();
-        let requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in requests.values() {
+        let requests = self.lock();
+        for entry in requests.running.values() {
             *result.entry(entry.share_id.clone()).or_default() += 1;
         }
         result
@@ -833,11 +804,8 @@ impl ShareRequestRegistry {
 
     async fn inflight_by_share_app(&self) -> HashMap<String, BTreeMap<String, usize>> {
         let mut result = HashMap::<String, BTreeMap<String, usize>>::new();
-        let requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in requests.values() {
+        let requests = self.lock();
+        for entry in requests.running.values() {
             if let Some(app) = entry.app.as_ref() {
                 *result
                     .entry(entry.share_id.clone())
@@ -853,11 +821,8 @@ impl ShareRequestRegistry {
         &self,
     ) -> HashMap<String, BTreeMap<String, BTreeMap<String, usize>>> {
         let mut result = HashMap::<String, BTreeMap<String, BTreeMap<String, usize>>>::new();
-        let requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in requests.values() {
+        let requests = self.lock();
+        for entry in requests.running.values() {
             let Some(user_email) = entry.user_email.as_ref() else {
                 continue;
             };
@@ -874,18 +839,17 @@ impl ShareRequestRegistry {
 
     async fn snapshot(&self) -> ShareRequestRegistrySnapshot {
         let now = Instant::now();
-        let requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requests = self.lock();
         ShareRequestRegistrySnapshot {
-            active_requests: requests.len(),
+            active_requests: requests.running.len(),
             oldest_inflight_age_secs: requests
+                .running
                 .values()
                 .map(|entry| now.duration_since(entry.started_at).as_secs())
                 .max()
                 .unwrap_or_default(),
             oldest_progress_age_secs: requests
+                .running
                 .values()
                 .map(|entry| now.duration_since(entry.last_progress_at).as_secs())
                 .max()
@@ -2389,9 +2353,14 @@ impl ProxyRegistry {
         parallel_limit: i64,
         user_email: Option<&str>,
     ) -> Result<ShareConcurrencyPermit, ConcurrencyLimitExceeded> {
-        self.share_requests
-            .try_acquire(request_id, share_id, app_type, parallel_limit, user_email)
-            .await
+        self.share_requests.try_acquire(
+            request_id,
+            share_id,
+            app_type,
+            parallel_limit,
+            user_email,
+            None,
+        )
     }
 
     async fn try_acquire_free_share_ip_permit(
@@ -2702,14 +2671,15 @@ async fn gateway_proxy_handler_inner(
                     &request_app,
                     "gateway",
                     Some(gateway.id.as_str()),
+                    StatusCode::CONFLICT,
                 );
             }
             return llm_concurrency_response(
                 &request_app,
                 "tokenswitch_share_concurrency_limit_exceeded",
                 "share",
-                exceeded.current,
-                exceeded.limit,
+                exceeded,
+                false,
                 &admission_request_id,
                 format!(
                     "Share concurrency limit has been reached ({}/{}). Wait for an in-flight request to finish.",
@@ -2736,14 +2706,15 @@ async fn gateway_proxy_handler_inner(
                         &request_app,
                         "gateway",
                         Some(gateway.id.as_str()),
+                        StatusCode::CONFLICT,
                     );
                 }
                 return llm_concurrency_response(
                     &request_app,
                     "tokenswitch_free_share_ip_concurrency_limit_exceeded",
                     "free_share_ip",
-                    exceeded.current,
-                    exceeded.limit,
+                    exceeded,
+                    false,
                     &admission_request_id,
                     format!(
                         "Free Share IP concurrency limit has been reached ({}/{}). Wait for an in-flight request to finish.",
@@ -3427,19 +3398,28 @@ async fn user_model_proxy_handler_inner(
     }
 }
 
+#[derive(Default)]
+struct DispatchProgress {
+    started: AtomicBool,
+    wait: std::sync::OnceLock<Duration>,
+}
+
 #[derive(Clone)]
 struct ModelRouteDispatch {
     group: String,
     number: u32,
     retry: bool,
-    started: Arc<AtomicBool>,
+    progress: Arc<DispatchProgress>,
+    has_next: bool,
     /// Response-header wait for this attempt when shorter than the default:
     /// a half-open probe, or what is left of the failover deadline.
     header_timeout: Option<Duration>,
 }
 impl ModelRouteDispatch {
     fn start(&self, metrics: &MetricsRegistry, cancellation: &CancellationToken) {
-        if !cancellation.is_cancelled() && !self.started.swap(true, Ordering::Relaxed) && self.retry
+        if !cancellation.is_cancelled()
+            && !self.progress.started.swap(true, Ordering::Relaxed)
+            && self.retry
         {
             metrics.record_model_route_failover();
         }
@@ -3764,6 +3744,7 @@ async fn execute_resolved_model_route(
     let mut probed = false;
     let mut last_response: Option<(Response, String, usize)> = None;
     let mut pending = None;
+    let mut busy = None;
     let mut model_blocked = false;
     let mut runtime_unavailable = false;
     let mut continued_search = false;
@@ -3915,12 +3896,13 @@ async fn execute_resolved_model_route(
             header_timeout = probe_header_timeout(header_timeout, body_bytes.len());
         }
         let mut attempt_parts = parts.clone();
-        let dispatched = Arc::new(AtomicBool::new(false));
+        let dispatched = Arc::new(DispatchProgress::default());
         attempt_parts.extensions.insert(ModelRouteDispatch {
             group: group.clone(),
             number: forwarded + 1,
             retry: previous_forward,
-            started: dispatched.clone(),
+            progress: dispatched.clone(),
+            has_next: !queue.is_empty(),
             header_timeout: (header_timeout < default_header_timeout).then_some(header_timeout),
         });
         let response = forward_to_selected_share(
@@ -3931,6 +3913,11 @@ async fn execute_resolved_model_route(
             &attempt_resolution,
         )
         .await;
+        let waited = dispatched.wait.get().copied().unwrap_or_default();
+        let duration_ms = started.elapsed().saturating_sub(waited).as_millis() as u64;
+        if let Some(start) = failover_started.as_mut() {
+            *start += waited;
+        }
         if response
             .extensions()
             .get::<crate::proxy_request_body::LocalIngressFailure>()
@@ -3941,7 +3928,7 @@ async fn execute_resolved_model_route(
             drop(guard);
             attempt.outcome = "ingress_rejected";
             attempt.status_code = Some(response.status().as_u16());
-            attempt.duration_ms = started.elapsed().as_millis() as u64;
+            attempt.duration_ms = duration_ms;
             trace.push(attempt);
             return ResolvedModelRouteExecution {
                 response,
@@ -3960,19 +3947,29 @@ async fn execute_resolved_model_route(
             model_blocked = true;
             attempt.outcome = "model_blocked";
             attempt.status_code = Some(response.status().as_u16());
-            attempt.duration_ms = started.elapsed().as_millis() as u64;
+            attempt.duration_ms = duration_ms;
             trace.push(attempt);
             drop(guard);
             continue;
         }
-        let did_forward = dispatched.load(Ordering::Relaxed);
+        let did_forward = dispatched.started.load(Ordering::Relaxed);
         forwarded += u32::from(did_forward);
         previous_forward |= did_forward;
         // An offline or locally refused probe cost nothing, so it does not count.
         probed |= probing && did_forward;
         let status = response.status();
         attempt.status_code = Some(status.as_u16());
-        attempt.duration_ms = started.elapsed().as_millis() as u64;
+        attempt.duration_ms = duration_ms;
+        if response.extensions().get::<share_queue::Busy>().is_some() {
+            // No seller attempt. A local wait cannot trip a breaker or turn a
+            // different candidate's quota/outage refusal into a purchase.
+            drop(guard);
+            attempt.outcome = "busy";
+            trace.push(attempt);
+            busy = Some((response, target_share_id.clone(), *priority));
+            continued_search |= !queue.is_empty();
+            continue;
+        }
         if response.extensions().get::<overflow::Pending>().is_some() {
             trace.push(attempt);
             drop(guard);
@@ -4058,7 +4055,8 @@ async fn execute_resolved_model_route(
     // An offline target may already be in breaker cooldown. Never bypass
     // that cooldown to send to the Share. Only consider a purchase once
     // all other eligible Shares have had their turn.
-    if pending.is_none()
+    if busy.is_none()
+        && pending.is_none()
         && parts.extensions.get::<UnifiedIdentity>().is_some()
         && !dashboard_test(peer, &parts.headers)
         && parts.extensions.get::<responses_ws::Turn>().is_none()
@@ -4103,7 +4101,9 @@ async fn execute_resolved_model_route(
             }
         }
     }
-    let (response, target_share_id, position) = if let Some(response) = pending {
+    let (response, target_share_id, position) = if let Some((response, target, position)) = busy {
+        (response, Some(target), Some(position))
+    } else if let Some(response) = pending {
         (response, None, None)
     } else if let Some((response, target, position)) = last_response {
         (response, Some(target), Some(position))
@@ -4638,11 +4638,7 @@ pub(crate) async fn model_route_not_configured(
     let message = if count > 0 {
         details["eligibleShares"] = serde_json::json!(count);
         let url = format!("{}/gateway/", state.config.web_origin());
-        if language
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.get(..2))
-            .is_some_and(|s| s.eq_ignore_ascii_case("zh"))
-        {
+        if chinese(language) {
             format!("没有匹配的规则。你有 {count} 份可用的 Share，请到统一网关配置规则 {url}")
         } else {
             format!(
@@ -5081,7 +5077,8 @@ async fn authenticate_share(
     user_ip: &str,
     (share_id, installation, subdomain): (&str, Option<&str>, &str),
     error_capture: &StdMutex<ShareErrorCapture>,
-) -> Result<(UserApiTokenPrincipal, Option<i64>), Response> {
+    shared: bool,
+) -> Result<(UserApiTokenPrincipal, Option<i64>, Option<DailyGrant>), Response> {
     let path = parts.uri.path();
     let path_and_query = parts.uri.path_and_query().map_or(path, |v| v.as_str());
     let simple_response = |status, reason: &str| {
@@ -5189,17 +5186,18 @@ async fn authenticate_share(
             share_id,
             infer_share_request_app_with_headers(path_and_query, &parts.headers).as_deref(),
             verified.map(|v| (v.hash.as_str(), &v.actor)),
+            shared,
         )
         .await;
-    if let Ok((_, scope)) = &access {
+    if let Ok((_, scope, _)) = &access {
         let mut capture = error_capture.lock().unwrap_or_else(|p| p.into_inner());
         capture.history_scope = *scope;
         capture.caller_email = Some(principal.email.clone());
         capture.skip = !is_llm_inference_request(&parts.method, path);
     }
     match access {
-        Ok((true, scope)) => Ok((principal, scope)),
-        Ok((false, _)) => {
+        Ok((true, scope, grant)) => Ok((principal, scope, grant)),
+        Ok((false, _, _)) => {
             if let Err(error) = state
                 .store
                 .ensure_not_blocked(share_id, &principal.email)
@@ -5327,6 +5325,13 @@ async fn check_model_block(
         *body = Body::from(raw);
     }
     Ok(())
+}
+
+fn chinese(language: Option<&HeaderValue>) -> bool {
+    language
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.get(..2))
+        .is_some_and(|s| s.eq_ignore_ascii_case("zh"))
 }
 
 fn dashboard_test(peer: SocketAddr, headers: &HeaderMap) -> bool {
@@ -6050,6 +6055,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // Only the in-process order allocator can construct this extension.
     // Never accept an HTTP header as a replacement for buyer authorization.
     let market = parts.extensions.get::<crate::token_market::Dispatch>();
+    let mut daily_grant = None;
     let mut allow_overflow = false;
     if let Some(d) = market {
         if skips_share_edge_auth
@@ -6071,13 +6077,18 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         api_user_email = Some(d.email.clone());
         api_user_id = Some(d.buyer.clone());
     } else if !skips_share_edge_auth && let Some(share_id) = route.share_id() {
-        let (principal, scope) = match authenticate_share(
+        let (principal, scope, grant) = match authenticate_share(
             &state,
             &parts,
             &mut body,
             &user_ip,
             (share_id, route.installation_id(), route.subdomain()),
             &error_capture,
+            route.parallel_limit > 0
+                && request_source == "user"
+                && is_text_metric_request(&method, &path)
+                && !crate::api::extract_router_api_token(&parts.headers)
+                    .is_some_and(|t| t.starts_with(diagnostic::PREFIX)),
         )
         .await
         {
@@ -6085,6 +6096,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             Err(response) => return response,
         };
         history_scope = scope;
+        daily_grant = grant;
         allow_overflow = eligible;
         api_user_email = Some(principal.email);
         api_user_id = Some(principal.user_id);
@@ -6207,7 +6219,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     {
         return response;
     }
-    let continuation = if allow_overflow
+    let mut continuation = if allow_overflow
         && let (Some(share), Some(buyer), Some(email)) = (
             route.share_id(),
             api_user_id.as_deref(),
@@ -6438,6 +6450,44 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     let share_permit = if skips_share_edge_auth {
         None
+    } else if let Some(grant) = daily_grant.as_ref() {
+        let email = api_user_email.as_deref().unwrap();
+        let app = infer_share_request_app(&path).unwrap();
+        let (permit, waited) = match share_queue::acquire(
+            &state,
+            &route,
+            admission_request_id.as_deref().unwrap(),
+            &app,
+            email,
+            grant,
+            &parts,
+            &error_capture,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(response) => return response,
+        };
+        if waited {
+            continuation = match share_queue::recheck(
+                &state,
+                &route,
+                &parts,
+                &body,
+                &user_ip,
+                &error_capture,
+                grant,
+                api_user_id.as_deref().unwrap(),
+                email,
+                allow_overflow,
+            )
+            .await
+            {
+                Ok(grant) => grant,
+                Err(response) => return response,
+            };
+        }
+        Some(permit)
     } else if let Some(share_id) = route.share_id.as_deref() {
         let request_app = infer_share_request_app(&path);
         match state
@@ -6472,7 +6522,15 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     .expect("Share admission requests always have a request id");
                 let app = request_app.as_deref().unwrap_or("codex");
                 if is_text_metric_request(&method, &path) && !is_share_router_probe {
-                    record_llm_admission_rejection(&state, &route, request_id, app, "direct", None);
+                    record_llm_admission_rejection(
+                        &state,
+                        &route,
+                        request_id,
+                        app,
+                        "direct",
+                        None,
+                        StatusCode::CONFLICT,
+                    );
                 }
                 let capture = error_capture
                     .lock()
@@ -6482,8 +6540,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     app,
                     "tokenswitch_share_concurrency_limit_exceeded",
                     "share",
-                    exceeded.current,
-                    exceeded.limit,
+                    exceeded,
+                    false,
                     request_id,
                     format!(
                         "Share concurrency limit has been reached ({}/{}). Wait for an in-flight request to finish.",
@@ -6525,7 +6583,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 let app = infer_share_request_app(&path).unwrap_or_else(|| "codex".to_string());
                 if is_text_metric_request(&method, &path) && !is_share_router_probe {
                     record_llm_admission_rejection(
-                        &state, &route, request_id, &app, "direct", None,
+                        &state,
+                        &route,
+                        request_id,
+                        &app,
+                        "direct",
+                        None,
+                        StatusCode::CONFLICT,
                     );
                 }
                 let capture = error_capture
@@ -6536,8 +6600,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     &app,
                     "tokenswitch_free_share_ip_concurrency_limit_exceeded",
                     "free_share_ip",
-                    exceeded.current,
-                    exceeded.limit,
+                    exceeded,
+                    false,
                     request_id,
                     format!(
                         "Free Share IP concurrency limit has been reached ({}/{}). Wait for an in-flight request to finish.",
@@ -6810,7 +6874,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     if let Some(dispatch) = model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
-        if dispatch.started.load(Ordering::Relaxed)
+        if dispatch.progress.started.load(Ordering::Relaxed)
             && let Some(guard) = share_llm_metrics_guard.as_mut()
         {
             guard.attempt = Some((dispatch.group, dispatch.number));
@@ -7618,8 +7682,8 @@ async fn handle_image_generation_stream_submit(
                 "codex",
                 "tokenswitch_share_concurrency_limit_exceeded",
                 "share",
-                exceeded.current,
-                exceeded.limit,
+                exceeded,
+                false,
                 &admission_request_id,
                 format!(
                     "Share concurrency limit has been reached ({}/{}). Wait for an in-flight request to finish.",
@@ -7642,8 +7706,8 @@ async fn handle_image_generation_stream_submit(
                     "codex",
                     "tokenswitch_free_share_ip_concurrency_limit_exceeded",
                     "free_share_ip",
-                    exceeded.current,
-                    exceeded.limit,
+                    exceeded,
+                    false,
                     &admission_request_id,
                     format!(
                         "Free Share IP concurrency limit has been reached ({}/{}). Wait for an in-flight request to finish.",
@@ -7670,8 +7734,8 @@ async fn handle_image_generation_stream_submit(
                 "codex",
                 "tokenswitch_image_concurrency_limit_exceeded",
                 "image",
-                exceeded.current,
-                exceeded.limit,
+                exceeded,
+                false,
                 &admission_request_id,
                 format!(
                     "Image generation concurrency limit has been reached ({}/{}). Wait for the active image request to finish.",
@@ -9213,12 +9277,18 @@ fn llm_concurrency_response(
     app: &str,
     code: &'static str,
     scope: &'static str,
-    current: usize,
-    limit: usize,
+    exceeded: ConcurrencyLimitExceeded,
+    retryable: bool,
     request_id: &str,
     message: String,
     capture: Option<&ShareErrorCapture>,
 ) -> Response {
+    let ConcurrencyLimitExceeded { current, limit } = exceeded;
+    let status = if retryable {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::CONFLICT
+    };
     let surface = InferenceSurface::from_app(app);
     let body = match surface {
         InferenceSurface::OpenAi => serde_json::json!({
@@ -9228,7 +9298,7 @@ fn llm_concurrency_response(
                 "code": code,
                 "param": Value::Null,
                 "details": {
-                    "retryable": false,
+                    "retryable": retryable,
                     "scope": scope,
                     "current": current,
                     "limit": limit,
@@ -9243,7 +9313,7 @@ fn llm_concurrency_response(
                 "message": message,
                 "code": code,
                 "details": {
-                    "retryable": false,
+                    "retryable": retryable,
                     "scope": scope,
                     "current": current,
                     "limit": limit,
@@ -9253,16 +9323,16 @@ fn llm_concurrency_response(
         }),
         InferenceSurface::Gemini => serde_json::json!({
             "error": {
-                "code": StatusCode::CONFLICT.as_u16(),
+                "code": status.as_u16(),
                 "message": message,
-                "status": "ABORTED",
+                "status": if retryable { "RESOURCE_EXHAUSTED" } else { "ABORTED" },
                 "details": [{
                     "@type": "type.googleapis.com/google.rpc.ErrorInfo",
                     "reason": code.to_ascii_uppercase(),
                     "domain": "tokenswitch",
                     "metadata": {
                         "code": code,
-                        "retryable": "false",
+                        "retryable": retryable.to_string(),
                         "scope": scope,
                         "current": current.to_string(),
                         "limit": limit.to_string(),
@@ -9274,9 +9344,9 @@ fn llm_concurrency_response(
     };
     if let Some(capture) = capture {
         let encoded = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
-        capture.record_body(StatusCode::CONFLICT, &encoded, Some("application/json"));
+        capture.record_body(status, &encoded, Some("application/json"));
     }
-    let mut response = json_response(StatusCode::CONFLICT, body);
+    let mut response = json_response(status, body);
     response
         .headers_mut()
         .insert("x-share-router-error", HeaderValue::from_static("true"));
@@ -9296,10 +9366,16 @@ fn llm_concurrency_response(
             .insert("x-tokenswitch-request-id", value.clone());
         response.headers_mut().insert("x-request-id", value);
     }
-    if surface == InferenceSurface::Anthropic {
+    if retryable {
         response
             .headers_mut()
-            .insert("x-should-retry", HeaderValue::from_static("false"));
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    }
+    if surface == InferenceSurface::Anthropic {
+        response.headers_mut().insert(
+            "x-should-retry",
+            HeaderValue::from_static(if retryable { "true" } else { "false" }),
+        );
     }
     response
 }
@@ -9311,6 +9387,7 @@ fn record_llm_admission_rejection(
     app_type: &str,
     route_type: &str,
     gateway_id: Option<&str>,
+    status: StatusCode,
 ) {
     state.metrics.record_llm_request(LlmRequestMetric {
         evidence: Default::default(),
@@ -9326,7 +9403,7 @@ fn record_llm_admission_rejection(
         actual_model: None,
         status: "error".into(),
         error_kind: Some("concurrency_limited".into()),
-        http_status: Some(StatusCode::CONFLICT.as_u16()),
+        http_status: Some(status.as_u16()),
         latency_ms: Some(0),
         ttft_ms: None,
         stream_started: false,
@@ -13120,8 +13197,11 @@ pub(crate) mod tests {
                 app,
                 "tokenswitch_share_concurrency_limit_exceeded",
                 "share",
-                4,
-                4,
+                ConcurrencyLimitExceeded {
+                    current: 4,
+                    limit: 4,
+                },
+                false,
                 "request-123",
                 "Share concurrency limit has been reached (4/4).".to_string(),
                 None,
@@ -15016,12 +15096,8 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             .unwrap();
         permit.mark_response_headers_received();
         {
-            let mut requests = proxy
-                .share_requests
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = requests.values_mut().next().unwrap();
+            let mut requests = proxy.share_requests.lock();
+            let entry = requests.running.values_mut().next().unwrap();
             entry.phase_started_at = Instant::now() - Duration::from_secs(6);
         }
         let config = crate::config::ProxyStreamConfig {
@@ -15032,12 +15108,8 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         assert!(proxy.release_stale_share_requests(&config).is_empty());
 
         {
-            let mut requests = proxy
-                .share_requests
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = requests.values_mut().next().unwrap();
+            let mut requests = proxy.share_requests.lock();
+            let entry = requests.running.values_mut().next().unwrap();
             entry.phase_started_at = Instant::now() - Duration::from_secs(601);
         }
         let released = proxy.release_stale_share_requests(&config);
@@ -15086,9 +15158,8 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         permit.persistent_reasoning(true);
         let mut entry = proxy
             .share_requests
-            .requests
             .lock()
-            .unwrap()
+            .running
             .values()
             .next()
             .unwrap()
@@ -15139,12 +15210,8 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         ];
         let now = Instant::now();
         {
-            let mut requests = proxy
-                .share_requests
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for entry in requests.values_mut() {
+            let mut requests = proxy.share_requests.lock();
+            for entry in requests.running.values_mut() {
                 match entry.request_id.as_str() {
                     "req-headers" => entry.phase_started_at = now - Duration::from_secs(121),
                     "req-first" => {

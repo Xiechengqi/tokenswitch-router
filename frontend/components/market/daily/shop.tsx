@@ -19,7 +19,7 @@ import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { Estimate, PrivateRecord } from "./whole";
 import {
-  choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, refusal, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
+  choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
 } from "./model";
 
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
@@ -379,6 +379,7 @@ export function Shop({
 
 function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: number; reset: string }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const down = item.uptimeMilli === null ? 0 : ((1000 - item.uptimeMilli) / 1000) * 7 * 24 * HOUR;
   const parts: [string, React.ReactNode][] = [
     [w("可用模型", "Models"), <>{item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")}<FixedModel model={item.fixedModel} /></>],
@@ -389,10 +390,10 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
             `整个账号 30 天，${item.maxParallel === null ? "同时请求数不限" : `最多 ${item.maxParallel} 个请求同时进行`}。车主每天最多自查 $5，用了多少你看得到。`,
             `The whole account for 30 days, ${item.maxParallel === null ? "any number of requests at once" : `up to ${item.maxParallel} requests at once`}. The seller may check it with up to $5 a day, and you see how much.`,
           )
-        : w(
-            `每天 $${wanted} 额度，最多 ${parallel(wanted, item.maxParallel ?? 10)} 个请求同时进行，每天 ${reset} 重置。`,
-            `$${wanted} of usage a day, up to ${parallel(wanted, item.maxParallel ?? 10)} requests at once, reset at ${reset}.`,
-          ),
+        : <>
+            {w(`每天 $${wanted} 额度，每天 ${reset} 重置。`, `$${wanted} of usage a day, reset at ${reset}. `)}
+            {t("shareMarket.queue.atOnce", parallelRange(item, wanted))}
+          </>,
     ],
     [
       w("近 7 天", "Last 7 days"),

@@ -151,3 +151,15 @@ test("idle listing facts and single-field edits in both languages", () => {
     assert.match(alone.empty, cn ? /没有能比较的同类/ : /No similar listings/);
   }
 });
+
+test("daily concurrency and queue notices show the same counts in both languages", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    const cn = locale === "zh-CN";
+    const m = messages[locale];
+    assert.match(interpolate(m["shareMarket.queue.atOnce"], { max: 7, min: 3 }), cn ? /最多 7.*至少 3/ : /Up to 7.*at least 3/);
+    assert.match(interpolate(m["shareMarket.queue.waited"], { queued: 3, seconds: 8 }), cn ? /3 次.*8 秒/ : /3.*8 s/);
+    assert.match(interpolate(m["shareMarket.queue.missed"], { missed: 1 }), cn ? /没轮到.*1 次/ : /1 couldn’t start/);
+    assert.match(interpolate(m["shareMarket.queue.seller"], { missed: 4, sold: 37, total: 12 }),
+      cn ? /4 次.*37.*12.*调高/ : /4 requests.*37.*12.*raising/);
+  }
+});

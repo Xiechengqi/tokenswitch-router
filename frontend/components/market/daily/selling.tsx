@@ -477,14 +477,19 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
             <span>{w("已售 ", "Sold ")}<b className="font-semibold text-slate-900">${offer.soldDailyUsd}</b>{w(`/天，${offer.buyers} 个买家`, ` a day to ${offer.buyers} buyers`)}{trials ? w(`，${trials} 人试用中`, `, ${trials} trying`) : ""}</span>
             <span>{w(`还能卖 $${offer.availableDailyUsd}/天`, `$${offer.availableDailyUsd} a day left`)}</span>
           </p>
+          {offer.pressure && (
+            <p className={cn(sub, "min-w-0 wrap-anywhere tabular-nums")}>
+              {t("shareMarket.queue.seller", { ...offer.pressure, total: offer.pressure.total ?? "∞" })}
+            </p>
+          )}
         </div>
       )}
       {impact ? (
         <Notice title={changeText(impact.changes, t, locale, true)}>
-          {t("shareMarket.change.impact", { buyers: impact.buyers, amount: money(impact.refundUnits) })}{" "}
+          {t("shareMarket.change.impact", { buyers: impact.buyers, amount: money(impact.refundUnits) })}{locale === "zh-CN" ? "" : " "}
           {impact.exitAtMs === null ? t("shareMarket.change.paused") : impact.exitAtMs <= now
             ? t("shareMarket.change.now")
-            : t("shareMarket.change.deadline", { time: clock.at(impact.exitAtMs) })}{" "}
+            : t("shareMarket.change.deadline", { time: clock.at(impact.exitAtMs) })}{locale === "zh-CN" ? "" : " "}
           {t("shareMarket.change.restore")}
         </Notice>
       ) : null}

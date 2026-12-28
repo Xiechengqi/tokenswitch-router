@@ -1123,6 +1123,7 @@ async fn main() -> Result<()> {
         result = &mut ssh_task => ServiceExit::Ssh(result),
         result = &mut http_task => ServiceExit::Http(result),
     };
+    proxy::share_queue::STOP.cancel();
     token_market::shutdown();
     let _ = background_shutdown_tx.send(true);
 
@@ -1200,6 +1201,10 @@ async fn main() -> Result<()> {
     }
     let background_result =
         stop_background_tasks(background_tasks, BACKGROUND_SHUTDOWN_TIMEOUT).await;
+    share_daily::concurrency::flush(
+        &*shutdown_database_sync_store.conn.lock().await,
+        chrono::Utc::now().timestamp_millis(),
+    );
     if database_sync_enabled && let Err(error) = shutdown_database_sync_store.sync_database() {
         tracing::warn!(error = %error, "final Turso Embedded Replica sync failed");
     }

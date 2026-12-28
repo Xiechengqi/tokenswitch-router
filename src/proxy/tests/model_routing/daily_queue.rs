@@ -1,0 +1,178 @@
+use super::*;
+
+const SHARE: &str = "queue-0";
+
+async fn occupied(backup: bool) -> (QueueFixture, ShareConcurrencyPermit) {
+    let f = QueueFixture::new(
+        [true, backup, false, false, false, false],
+        [StatusCode::OK; 6],
+    )
+    .await;
+    let installation = enable_outage(&f).await;
+    let grant = |email: &str, id: &str| {
+        serde_json::json!({
+            "email":email, "role":"shareto", "manager":"routerShareMarket", "entitlementId":id,
+            "policy":{"tokenPeriod":"day", "dailyQuota":true, "parallelLimit":1,
+                "valueQuota":{"limitUsdMicros":"30000000","tariffPolicyId":crate::share_value_pricing::TARIFF_POLICY}}
+        })
+    };
+    let grants = serde_json::json!({
+        "owner@example.com":grant("owner@example.com","ent"),
+        "other@example.com":grant("other@example.com","other"),
+    });
+    f.state.store.conn.lock().await.execute(
+        "UPDATE shares SET owner_email='seller@example.org',user_grants_json=?1,parallel_limit=1 WHERE share_id='queue-0'",
+        crate::db::params![grants.to_string()]).unwrap();
+    let proxy = &f.state.proxy;
+    let backend = proxy.route_by_share_id(SHARE).await.unwrap().backend;
+    proxy
+        .set_route_with_kind(
+            SHARE.into(),
+            backend,
+            RouteKind::Share,
+            Some(installation),
+            None,
+            Some(SHARE.into()),
+            None,
+            false,
+            1,
+            None,
+        )
+        .await;
+    let permit = proxy
+        .try_acquire_share_permit(
+            "running",
+            SHARE,
+            Some("codex"),
+            1,
+            Some("other@example.com"),
+        )
+        .await
+        .unwrap();
+    tokio::time::pause();
+    (f, permit)
+}
+
+async fn queued<'a>(
+    f: &'a QueueFixture,
+    request: impl Future<Output = Response> + 'a,
+) -> std::pin::Pin<Box<dyn Future<Output = Response> + 'a>> {
+    let mut call = Box::pin(request);
+    for _ in 0..100 {
+        assert!(
+            futures_util::poll!(&mut call).is_pending(),
+            "headers sent before admission"
+        );
+        if f.state.proxy.share_requests.lock().waiting(SHARE) == 1 {
+            return call;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("request did not join the daily queue");
+}
+
+#[tokio::test]
+async fn gateway_gives_a_busy_share_two_seconds_without_opening_either_breaker() {
+    let (f, _running) = occupied(true).await;
+    let mut call = queued(&f, f.request()).await;
+    tokio::time::advance(Duration::from_millis(1999)).await;
+    assert!(futures_util::poll!(&mut call).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::time::resume();
+    assert_eq!(call.await.status(), 200);
+    assert_eq!(f.counts(), vec![0, 1, 0, 0, 0, 0]);
+    assert!(!f.state.store.route_breakers.is_open(&f.route_id, SHARE));
+    assert!(
+        !f.state
+            .store
+            .route_breakers
+            .is_open(&f.target_scope().await, SHARE)
+    );
+}
+
+#[tokio::test]
+async fn cancelling_or_timing_out_never_sends_or_buys_a_request() {
+    let (f, _running) = occupied(false).await;
+    drop(queued(&f, direct_attempt(&f, &f.token)).await);
+    assert_eq!(f.state.proxy.share_requests.lock().waiting(SHARE), 0);
+    let call = queued(&f, direct_attempt(&f, &f.token)).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let response = call.await;
+    assert_eq!(response.status(), 429);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+    assert!(response.extensions().get::<overflow::Pending>().is_none());
+    assert_eq!(f.counts(), vec![0; 6]);
+}
+
+#[tokio::test]
+async fn a_wait_ends_on_route_rotation_or_subscription_revocation() {
+    for rotate in [true, false] {
+        let (f, _running) = occupied(false).await;
+        let call = queued(&f, direct_attempt(&f, &f.token)).await;
+        if rotate {
+            f.state
+                .proxy
+                .set_route(
+                    SHARE.into(),
+                    "127.0.0.1:1".into(),
+                    None,
+                    Some(SHARE.into()),
+                    None,
+                    false,
+                    1,
+                    None,
+                )
+                .await;
+        } else {
+            f.state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute(
+                    "UPDATE share_daily_subscriptions SET status='closing' WHERE id='sub'",
+                    [],
+                )
+                .unwrap();
+            crate::share_daily::concurrency::REVOKED.send_replace(());
+        }
+        let response = call.await;
+        assert_eq!(response.status(), if rotate { 503 } else { 403 });
+        assert!(response.extensions().get::<overflow::Pending>().is_none());
+        assert_eq!(f.state.proxy.share_requests.lock().waiting(SHARE), 0);
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn released_slot_rechecks_the_key_and_current_daily_quota() {
+    for revoke in [false, true] {
+        let (f, running) = occupied(false).await;
+        let call = queued(&f, direct_attempt(&f, &f.token)).await;
+        let c = f.state.store.conn.lock().await;
+        if revoke {
+            c.execute("UPDATE user_api_tokens SET revoked_at=created_at", [])
+                .unwrap();
+        } else {
+            c.execute("INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms)
+                VALUES('sub',unixepoch()/86400,'30000000000000',1,0,1)", []).unwrap();
+        }
+        drop(c);
+        drop(running);
+        let response = call.await;
+        assert_eq!(
+            response.extensions().get::<overflow::Pending>().is_some(),
+            !revoke
+        );
+        assert_eq!(f.counts(), vec![0; 6]);
+        assert_eq!(
+            f.state
+                .proxy
+                .share_request_registry_snapshot()
+                .await
+                .active_requests,
+            0
+        );
+        tokio::time::resume();
+    }
+}

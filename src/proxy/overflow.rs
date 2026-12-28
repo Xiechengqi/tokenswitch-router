@@ -126,13 +126,14 @@ pub(super) async fn no_route(
             .clone(),
     );
     let capture = StdMutex::new(capture);
-    let (actor, _) = match authenticate_share(
+    let (actor, _, _) = match authenticate_share(
         state,
         parts,
         &mut body,
         user_ip,
         (&binding.id, Some(&binding.installation), &binding.subdomain),
         &capture,
+        false,
     )
     .await
     {

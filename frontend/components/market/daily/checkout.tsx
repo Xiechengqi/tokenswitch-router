@@ -3,8 +3,8 @@
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Check, Loader2 } from "lucide-react";
-import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { useAuth } from "@/components/auth/auth-provider";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { Dialog } from "@/components/market/token/common";
 import { SpendWarning } from "@/components/wallet/upcoming-charges";
@@ -105,6 +105,7 @@ export function Balance({ quote, amount, refund = 0n }: { quote?: Quote; amount:
 }
 
 export function Buy({ item, wanted, initialStart, close, done }: { item: Item; wanted: number; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
+  const { t } = useLocaleText();
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -120,7 +121,6 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
   const requestKey = React.useRef({ quote: "", key: "" });
   const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli);
   const rate = quote?.rateMilli ?? item.rateMilli;
-  const { t } = useLocaleText();
   const offered = { ...item, ...quote?.service };
   const name = planName(offered);
   const title = item.whole ? w(`整租 ${name}`, `Rent the whole ${name}`) : w(`购买 ${name}`, `Buy ${name}`);
@@ -189,8 +189,8 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
           <p className={label}>{w("每日额度", "Daily quota")}</p>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
             <Stepper id="daily-buy" name={w("每日额度，美元", "Daily quota in dollars")} value={amount} options={options} onChange={setAmount} />
-            <span className={cn(sub, "tabular-nums")}>
-              {quote ? w(`最多 ${quote.parallelLimit} 个请求同时进行`, `Up to ${quote.parallelLimit} requests at once`) : null}
+            <span className={cn(sub, "min-w-0 wrap-anywhere tabular-nums")}>
+              {quote?.parallelLimit != null && quote.minParallel != null && t("shareMarket.queue.atOnce", { max: quote.parallelLimit, min: quote.minParallel })}
               <br />
               {w(`这个订阅可买 $${options[0]}～$${options.at(-1)}`, `$${options[0]} to $${options.at(-1)} available`)}
             </span>

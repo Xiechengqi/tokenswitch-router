@@ -37,6 +37,7 @@ pub(super) struct Quote {
     pub amount_units: String,
     /// None: as many as the upstream account takes.
     pub parallel_limit: Option<i64>,
+    pub min_parallel: Option<i64>,
     pub expires_ms: i64,
     pub funding: Value,
     pub service: Value,
@@ -330,6 +331,17 @@ fn save_quote(
     let amount = day_fee(added, rate) * days;
     let terms = crate::market_commission::terms_at_tx(c, &time(ts)?)?;
     let share = crate::share_market::daily::share_tx(c, &o.share)?.ok_or_else(stale)?;
+    let parallel_limit = concurrency(o.whole, total, policy, share.parallel_limit);
+    let min_parallel = if o.whole {
+        None
+    } else {
+        concurrency::minimum(
+            share.parallel_limit,
+            parallel_limit,
+            total,
+            sold(c, &o.share)? + added,
+        )
+    };
     let sold = content_notices::snapshot(c, &share)?;
     let q = Quote {
         id: id("sdq"),
@@ -341,7 +353,8 @@ fn save_quote(
         first_day: first,
         days,
         amount_units: units(amount),
-        parallel_limit: concurrency(o.whole, total, policy, share.parallel_limit),
+        parallel_limit,
+        min_parallel,
         expires_ms: ts + QUOTE_MS,
         funding: json!(funding(c, &buyer.id, amount, ts)?),
         service: json!({"providerIdentity":share.identity,"subscriptionLevel":sold.level,

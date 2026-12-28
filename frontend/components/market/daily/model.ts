@@ -50,7 +50,8 @@ export type Item = Offered & {
   capacity: Capacity | null;
   /** Days in the last 90 on which the seller used rented accounts privately. */
   privateDays: number;
-  /** Null when the Share has no limit of its own. */
+  /** Physical Share limit before the platform cap. */
+  shareParallel?: number | null;
   maxParallel: number | null;
   maxBuyers: number;
   /** Thousandths of the last seven days; null while it is too new to say. */
@@ -74,6 +75,7 @@ export type Quote = {
   days: number;
   amountUnits: string;
   parallelLimit: number | null;
+  minParallel?: number | null;
   expiresMs: number;
   funding: Funding;
   /** Only when switching: what the old subscription gives back. */
@@ -130,6 +132,8 @@ export type Subscription = Offered & {
   account: Rental | null;
   capacity: Capacity | null;
   parallelLimit: number | null;
+  minParallel?: number | null;
+  queueToday?: { queued: number; longestMs: number; missed: number } | null;
   periodStartMs: number | null;
   periodEndMs: number | null;
   resetsAtMs: number;
@@ -218,6 +222,7 @@ export type Offer = Offered &
     status: "active" | "paused" | "closed";
     revision: number;
     soldDailyUsd: number;
+    pressure?: { missed: number; sold: number; total: number | null } | null;
     soldParts: number[];
     availableDailyUsd: number;
     buyers: number;
@@ -446,6 +451,14 @@ export function shortDays(recent: Subscription["recentUsage"], dailyUsd: number)
 }
 
 export const parallel = (daily: number, max: number) => Math.min(max, 4 + Math.floor(Math.max(0, daily - 15) / 15));
+
+export function parallelRange(item: Item, daily: number) {
+  const max = parallel(daily, item.maxParallel ?? 10);
+  const total = item.shareParallel ?? 0;
+  const sold = item.soldParts.reduce((sum, n) => sum + n, daily);
+  const min = total > 0 ? Math.min(max, Math.max(1, Math.floor((total * daily) / sold))) : max;
+  return { max, min };
+}
 
 /** Every amount that can be bought. Nothing may be left that is smaller than
  * the seller's minimum: nobody could buy it. */

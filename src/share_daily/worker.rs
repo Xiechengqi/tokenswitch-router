@@ -187,6 +187,7 @@ async fn tick(state: &ServerState, next_listing_scan: &mut i64) -> Result<()> {
     let ts = now();
     let shares = {
         let c = state.store.conn.lock().await;
+        concurrency::flush(&c, ts);
         // An unused product costs one query.
         if !exists(
             &c,

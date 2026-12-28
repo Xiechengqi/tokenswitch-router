@@ -2063,3 +2063,66 @@ fn a_group_that_could_fill_up_without_reaching_its_target_is_refused() {
     assert_eq!(seen["items"].as_array().unwrap().len(), 3);
     assert!(!seen.to_string().contains("example.org"));
 }
+
+#[test]
+fn quote_expansion_and_buyer_and_seller_views_count_each_paid_quota_once() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let bob = buyer("bob");
+    let a = subscribed(&c, &ann, &offer, 90, T);
+    let q = orders::quote(&c, &bob, &offer, 30, false, T).unwrap();
+    assert_eq!((q.parallel_limit, q.min_parallel), (Some(5), Some(2)));
+    let b = subscribed(&c, &bob, &offer, 30, T);
+    let expansion = orders::expansion_quote(&c, &bob, &b, 90, T).unwrap();
+    assert_eq!(expansion.min_parallel, Some(4));
+    let day = day_of(T);
+    let sub = sub(&c, &b).unwrap();
+    assert_eq!(
+        views::mine(&c, &bob, T).unwrap()["items"][0]["minParallel"],
+        2
+    );
+    assert_eq!(
+        views::mine(&c, &ann, T).unwrap()["items"][0]["minParallel"],
+        6
+    );
+    assert!(concurrency::today(&c, &sub, day).unwrap().is_null());
+    let ends = sub.period_end().unwrap() * DAY_MS;
+    let left = |ts| concurrency::remaining(&c, &sub.entitlement, ts).unwrap();
+    assert_eq!(left(ends - 5000), Some(5000));
+    assert_eq!(left(ends + 1), Some(1000));
+    let other = views::buyer_sub(&c, &ann.id, &a).unwrap();
+    let key = format!("daily-queue:{SHARE}:{day}");
+    let misses = std::collections::BTreeMap::from([(T / 1000, 1)]);
+    event(
+        &c,
+        &key,
+        &sub.entitlement,
+        "concurrency",
+        json!({"queued":3,"longest_ms":8000,"misses":misses}),
+        T,
+    )
+    .unwrap();
+    // The buyer's own limit is told to the buyer, not to the seller.
+    event(
+        &c,
+        &key,
+        &sub.entitlement,
+        "concurrency",
+        json!({"queued":1,"longest_ms":10,"misses":{},"own":2}),
+        T,
+    )
+    .unwrap();
+    assert_eq!(
+        concurrency::today(&c, &sub, day).unwrap(),
+        json!({"queued":4,"longestMs":8000,"missed":3})
+    );
+    assert!(concurrency::today(&c, &other, day).unwrap().is_null());
+    assert!(concurrency::today(&c, &sub, day + 1).unwrap().is_null());
+    let pressure = views::selling(&c, "seller", T).unwrap()["items"][0]["pressure"].clone();
+    assert_eq!(pressure, json!({"missed":1,"sold":13,"total":8}));
+    assert!(
+        concurrency::pressure(&c, SHARE, Some(8), &[90, 30], T + DAY_MS)
+            .unwrap()
+            .is_null()
+    );
+}

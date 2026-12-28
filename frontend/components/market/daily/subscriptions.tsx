@@ -420,7 +420,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
           )}
           action={<Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void act("confirm-renewal", { rateMilli: renewal.rateMilli, changes })}>{t("shareMarket.change.accept")}</Button>}
         >
-          {changedService ? t(dearer ? "shareMarket.change.both" : "shareMarket.change.newService") + " " : null}
+          {changedService ? t(dearer ? "shareMarket.change.both" : "shareMarket.change.newService") + (locale === "zh-CN" ? "" : " ") : null}
           {t("shareMarket.change.expiry", { time: clock.at(end) })}
         </Notice>
       ) : null}
@@ -487,7 +487,9 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
                         ...(s.account.violations.length ? [[w("卖家私用记录", "Private use on record"), s.account.violations.map((v) => `${clock.day(v.day * DAY)} ${violationText(v.source, w)}`).join(w("、", ", "))]] : []),
                       ] as [React.ReactNode, React.ReactNode][])
                     : []),
-                  [w("同时请求", "At once"), s.parallelLimit === null ? w("不限", "No limit") : w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
+                  [w("同时请求", "At once"), s.parallelLimit === null ? w("不限", "No limit") : s.minParallel != null
+                    ? t("shareMarket.queue.atOnce", { max: s.parallelLimit, min: s.minParallel })
+                    : w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
                   [w("本期到", "Period ends"), clock.at(end)],
                   ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                   [
@@ -508,6 +510,14 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
                   ],
                 ]}
               />
+              {s.queueToday && (
+                <p className={cn(sub, "mt-2 wrap-anywhere tabular-nums")}>
+                  {[
+                    s.queueToday.queued ? t("shareMarket.queue.waited", { queued: s.queueToday.queued, seconds: Math.round(s.queueToday.longestMs / 1000) }) : "",
+                    s.queueToday.missed ? t("shareMarket.queue.missed", { missed: s.queueToday.missed }) : "",
+                  ].filter(Boolean).join(locale === "zh-CN" ? "" : " ")}
+                </p>
+              )}
               {fit && (
                 <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-slate-50 p-2 text-sm text-slate-700">
                   <p className="min-w-0 grow basis-56 wrap-anywhere leading-5 tabular-nums">

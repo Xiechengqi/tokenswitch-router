@@ -9937,8 +9937,9 @@ impl AppStore {
         share_id: &str,
         app_type: Option<&str>,
     ) -> Result<(bool, Option<i64>), AppError> {
-        self.share_invocation_access_checked(user_email, share_id, app_type, None)
+        self.share_invocation_access_checked(user_email, share_id, app_type, None, false)
             .await
+            .map(|(access, scope, _)| (access, scope))
     }
 
     pub(crate) async fn share_invocation_access_checked(
@@ -9947,10 +9948,18 @@ impl AppStore {
         share_id: &str,
         app_type: Option<&str>,
         verified: Option<(&str, &UserApiTokenPrincipal)>,
-    ) -> Result<(bool, Option<i64>), AppError> {
+        shared: bool,
+    ) -> Result<
+        (
+            bool,
+            Option<i64>,
+            Option<crate::share_daily::concurrency::Grant>,
+        ),
+        AppError,
+    > {
         let email = normalize_email(user_email)?;
         let Some(app_type) = app_type else {
-            return Ok((false, None));
+            return Ok((false, None, None));
         };
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
@@ -9976,10 +9985,12 @@ impl AppStore {
                 ));
             }
         }
-        let (access, scope) = inspect_share_access(&conn, &email, share_id, &app_type)?;
+        let (access, scope, grant) =
+            inspect_share_access(&conn, &email, share_id, &app_type, shared)?;
         Ok((
             matches!(access, ModelRouteTargetAccess::Eligible { .. }),
             scope,
+            grant,
         ))
     }
 
@@ -33109,7 +33120,7 @@ fn inspect_model_route_target(
     share_id: &str,
     app_type: &str,
 ) -> Result<ModelRouteTargetAccess, AppError> {
-    Ok(inspect_share_access(conn, email, share_id, app_type)?.0)
+    Ok(inspect_share_access(conn, email, share_id, app_type, false)?.0)
 }
 
 fn inspect_share_access(
@@ -33117,7 +33128,15 @@ fn inspect_share_access(
     email: &str,
     share_id: &str,
     app_type: &str,
-) -> Result<(ModelRouteTargetAccess, Option<i64>), AppError> {
+    shared: bool,
+) -> Result<
+    (
+        ModelRouteTargetAccess,
+        Option<i64>,
+        Option<crate::share_daily::concurrency::Grant>,
+    ),
+    AppError,
+> {
     let record = conn
         .query_row(
             "SELECT COALESCE(subdomain, ''), owner_email, COALESCE(user_grants_json, '{}'),
@@ -33151,8 +33170,12 @@ fn inspect_share_access(
         .optional()
         .map_err(|e| AppError::Internal(format!("inspect model route target failed: {e}")))?;
     let (record, scope) = record.unzip();
+    let grant = record
+        .as_ref()
+        .filter(|_| shared)
+        .and_then(|r| crate::share_daily::concurrency::shared_grant(&r.user_grants, email));
     let access = classify_model_route_target(record, email, app_type);
-    Ok((unless_rented(conn, access, share_id, email)?, scope))
+    Ok((unless_rented(conn, access, share_id, email)?, scope, grant))
 }
 
 /// An account that is rented out as a whole serves nobody but its renter and
