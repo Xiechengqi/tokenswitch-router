@@ -1245,7 +1245,13 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 - 其他额度最多记 5 分钟，有更早的重置时间就提前失效。UTC 每天前 10 分钟收到的拒绝最多记 2 分钟。
 - 拒绝之后实际发出的请求收到 2xx 时清除记录。此前已发出的请求即使较晚返回成功也不清除。计算 Token 数的请求不消耗额度，成功也不清除。
 
-**队列顺序与会话粘性**——Router 从请求头 `x-claude-code-session-id`、`session_id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id` 等，或正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`，以及含 `_session_` 的 `metadata.user_id`（Claude Code 格式）取客户端会话标识，与用户 ID 一起做 SHA-256 后作为键，不保存原值。目标返回 2xx 或重定向响应头后，同一规则下的会话优先使用这份 Share。切换成功后会话留在新的 Share，首选恢复也不主动切回。
+**队列顺序与会话粘性**——会话键只决定同一条规则里先用哪份 Share，不参与 Agent 识别、选层、鉴权或计费。目标返回 2xx 或重定向响应头后，同一会话优先使用这份 Share。切换成功后会话留在新的 Share，首选恢复也不主动切回。
+
+Router 先查请求头 `x-claude-code-session-id`、`claude-code-session-id`、`session_id`、`session-id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id`、`conversation_id`。再查正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`、`metadata.sessionId` 和含 `_session_` 的 `metadata.user_id`。最后依次查请求头 `x-session-affinity`、`x-grok-session-id`、`x-grok-conv-id`。不采用 `x-client-request-id`。
+
+没有标识且 `tools` 是非空数组时，取第一条带文字的用户消息。Messages 和 Chat Completions 查 `messages`，Responses 查 `input`（字符串直接用），Gemini 查 `contents`（省略角色也算用户）。只拼接文字，忽略系统提示、缓存标记、图片、文件和工具结果。`previous_response_id` 非空或 `thread.type` 为 `continue` 时不推算。标识和开头文字分别用不同前缀与用户 ID 一起做 SHA-256，不保存原文，也不写入日志。
+
+同一用户的两段对话开头完全相同时，会优先用同一份 Share，不影响回答。工具若总用固定开头，对话会集中到一份，满了照常换下一份。压缩历史后如果开头变了，按新会话处理，此时缓存也要重写。
 
 会话空闲 1 小时过期，停机时间也算在内。最多保留 16384 个会话，每用户最多 2048 个。达到用户上限先淘汰该用户最久未用的会话，否则达到总上限时淘汰全局最久未用的会话。保存规则时移除已删除的规则和目标对应的会话。
 
@@ -1253,7 +1259,7 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 
 启动时只恢复用户与规则主人一致、Share 仍在该规则队列里的有效记录。未来时间按刚使用处理。按最后使用时间恢复顺序和每份 Share 的会话数，仍遵守两个上限。文件缺失、超过 8 MiB、不是普通文件、格式错误或版本未知时从空开始。单条记录损坏只跳过该条。读写失败不影响转发，写失败后下次再试。熔断、排后和额度记录仍在重启时清空。
 
-`strategy: balanced` 时，新会话优先去活跃会话最少且未熔断的可用目标，并列时轮转。没有会话标识的请求在可用目标间轮转。之后仍按保存顺序切换。`priority` 时新会话从首选开始。
+`strategy: balanced` 时，新会话优先去活跃会话最少且未熔断的可用目标，并列时轮转。无法取得会话键的请求在可用目标间轮转。之后仍按保存顺序切换。`priority` 时新会话从首选开始。
 
 先按粘性或均衡策略排序，并将 WebSocket 续接限定在原目标。随后按正常、最近没答完、最近没有回应、额度用完的顺序分组。每组保留原有顺序，只有第一名变化才取消本次的粘性优先。只有一个目标或所有目标都被排后时保留原顺序。维护排后最后执行，优先级最高。
 

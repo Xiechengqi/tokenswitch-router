@@ -372,9 +372,23 @@ impl QueueFixture {
 
     /// A request carrying a client session id, as Codex and Claude Code send.
     async fn request_in_session(&self, session: Option<&str>) -> Response {
+        self.post_json(
+            "/v1/responses",
+            session,
+            Body::from(r#"{"model":"fixture-model","input":"fixture"}"#),
+        )
+        .await
+    }
+
+    fn post_json(
+        &self,
+        path: &str,
+        session: Option<&str>,
+        body: Body,
+    ) -> futures_util::future::BoxFuture<'static, Response> {
         let mut request = Request::builder()
             .method("POST")
-            .uri("/v1/responses")
+            .uri(path)
             .header("host", format!("api.{}", self.config.tunnel_domain))
             .header("authorization", format!("Bearer {}", self.token))
             .header("content-type", "application/json");
@@ -384,11 +398,27 @@ impl QueueFixture {
         user_model_proxy_handler(
             State(self.state.clone()),
             ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345)),
-            request
-                .body(Body::from(r#"{"model":"fixture-model","input":"fixture"}"#))
-                .unwrap(),
+            request.body(body).unwrap(),
         )
-        .await
+    }
+
+    fn chat_turn(
+        &self,
+        opening: &str,
+        turn: usize,
+        tools: bool,
+    ) -> futures_util::future::BoxFuture<'static, Response> {
+        use serde_json::json;
+        let mut messages = vec![json!({"role":"user","content":opening})];
+        for n in 1..turn {
+            messages.push(json!({"role":"assistant","content":"ok"}));
+            messages.push(json!({"role":"user","content":format!("next {n}")}));
+        }
+        let mut body = json!({"model":"fixture-model","messages":messages});
+        if tools {
+            body["tools"] = json!([{"type":"function","function":{"name":"read"}}]);
+        }
+        self.post_json("/v1/chat/completions", None, Body::from(body.to_string()))
     }
 
     /// Saves the fixture route again with another strategy.
@@ -1698,6 +1728,49 @@ async fn model_route_balanced_strategy_spreads_new_sessions() {
         StatusCode::OK
     );
     assert_eq!(f.counts(), vec![2, 1, 1, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn balanced_chat_pins_tool_conversations_and_rotates_plain_chat() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.set_strategy(crate::models::ModelRouteStrategy::Balanced)
+        .await;
+    for turn in 1..=4 {
+        assert_eq!(
+            f.chat_turn("start", turn, true).await.status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(f.counts(), [4, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        f.chat_turn("another", 1, true).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.counts(), [4, 1, 0, 0, 0, 0]);
+    for turn in 1..=4 {
+        assert_eq!(
+            f.chat_turn("start", turn, false).await.status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(f.counts(), [4, 1, 1, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn priority_tool_chat_stays_on_the_backup_after_the_primary_recovers() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    assert_eq!(f.chat_turn("start", 1, true).await.status(), StatusCode::OK);
+    f.primary_status.store(502, AtomicOrdering::SeqCst);
+    assert_eq!(f.chat_turn("start", 2, true).await.status(), StatusCode::OK);
+    assert_eq!(f.counts(), [2, 1, 0, 0, 0, 0]);
+    f.primary_status.store(200, AtomicOrdering::SeqCst);
+    assert_eq!(f.chat_turn("start", 3, true).await.status(), StatusCode::OK);
+    assert_eq!(f.counts(), [2, 2, 0, 0, 0, 0]);
+    assert_eq!(
+        f.chat_turn("another", 1, true).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.counts(), [3, 2, 0, 0, 0, 0]);
 }
 
 #[tokio::test]
