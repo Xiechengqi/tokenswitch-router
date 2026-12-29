@@ -593,6 +593,6 @@ fn pay_history_network_auth_switch_and_recovery_use_distinct_persistent_signals(
     tick();
     assert_eq!(edges().last().unwrap(), &(auth.into(), "resolved".into()));
     let leaked:i64=c.query_row("SELECT count(*) FROM operator_alert_signal_outbox
-        WHERE details_json LIKE '%@%' OR details_json LIKE '%BINANCE_%' OR details_json LIKE '%socks5%'",[],|r|r.get(0)).unwrap();
+        WHERE instr(details_json,'@') OR instr(details_json,'BINANCE_') OR instr(details_json,'socks5')",[],|r|r.get(0)).unwrap();
     assert_eq!(leaked, 0);
 }

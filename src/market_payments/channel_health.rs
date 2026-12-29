@@ -303,7 +303,7 @@ fn channel_names(kind: &str) -> (&'static str, &'static str) {
 
 // Only fixed product names and allowlisted reasons go into the alert, never
 // merchant labels, payment details, client errors or connection parameters.
-fn details(kind: &str, reason: &str, since: &str) -> serde_json::Value {
+pub(super) fn details(kind: &str, reason: &str, since: &str) -> serde_json::Value {
     let (zh, en) = channel_names(kind);
     let (why, why_en) = match reason {
         "no_alipay_account" => ("没有可用的支付宝账号", "no Alipay account is available"),

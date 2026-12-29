@@ -542,11 +542,7 @@ fn mark_unreadable_tx(conn: &Connection, account_id: &str, time: &str) -> Result
             "payment_secret_unreadable",
             "binance_pay_account",
             account_id,
-            serde_json::json!({
-                "accountId": account_id,
-                "summary": format!("Binance Pay since {time}: account secrets cannot be decrypted."),
-                "summaryZh": format!("币安支付自 {time} 起无法解开账号密钥。"),
-            }),
+            channel_health::details(GATEWAY_KIND, "secret_unreadable", time),
             time,
         )?;
     }
