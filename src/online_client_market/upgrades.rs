@@ -2,12 +2,15 @@ use super::*;
 use crate::models::{InstallationUpgradeTaskReportPayload, UpgradeInstallationStatusResponse};
 
 fn installation(conn: &Connection, lease: &str, buyer: &AuthSession) -> Result<String, AppError> {
+    use crate::store::client_web_sessions::LEASE_ACCESS;
     conn.query_row(
-        "SELECT r.installation_id FROM online_client_leases r
+        &format!(
+            "SELECT r.installation_id FROM online_client_leases r
          JOIN online_client_listings l ON l.installation_id = r.installation_id
          WHERE r.id = ?1 AND r.buyer_id = ?2 AND r.tenant_email = ?3
-           AND r.state = 'active' AND r.grant_until > unixepoch()
-           AND r.management_version = 2 AND l.exclusive_management",
+           AND {LEASE_ACCESS}
+           AND r.management_version = 2 AND l.exclusive_management"
+        ),
         params![lease, buyer.user_id, buyer.email],
         |row| row.get(0),
     )

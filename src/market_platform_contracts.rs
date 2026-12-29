@@ -101,6 +101,9 @@ struct UpdateWalletRenewalRequest {
     price_change: Option<price_changes::Seen>,
     auto_renew: bool,
     expected_policy: String,
+    /// The buyer confirmed that switching off a paused Client deletes its data now.
+    #[serde(default)]
+    end_now: bool,
 }
 
 fn wallet_renewal_view_tx(
@@ -170,6 +173,12 @@ fn set_wallet_renewal_tx(
     {
         return Err(AppError::Conflict(
             "this contract cannot change renewal policy".into(),
+        ));
+    }
+    // A page opened before the pause must not delete the workspace unasked.
+    if current.product_kind == "client_host" && current.status == "suspended" && !request.end_now {
+        return Err(AppError::Conflict(
+            "this rental is paused; reload and confirm before ending it".into(),
         ));
     }
     if request.auto_renew && crate::share_market::rentals::blocked(conn, contract_id)? {
@@ -247,11 +256,13 @@ fn set_wallet_renewal_tx(
             ));
         }
         if current.product_kind == "client_host" && !request.auto_renew {
-            crate::online_client_market::expiry::queue_contract_tx(
-                conn,
-                contract_id,
-                parse_time(at)?.timestamp(),
-            )?;
+            let now = parse_time(at)?.timestamp();
+            if current.status == "suspended" {
+                mark_for_confirmed_cleanup_tx(conn, contract_id, at)?;
+                crate::online_client_market::end_paused_tx(conn, contract_id, now)?;
+            } else {
+                crate::online_client_market::expiry::queue_contract_tx(conn, contract_id, now)?;
+            }
         }
     }
     wallet_renewal_view_tx(conn, contract_id, buyer)
@@ -502,6 +513,7 @@ pub(crate) fn cancel_at_period_end_tx(
         contract_id,
         buyer,
         &UpdateWalletRenewalRequest {
+            end_now: false,
             price_change: None,
             expected_policy: current.renewal_policy,
             auto_renew: false,
@@ -2844,8 +2856,7 @@ pub(crate) fn settle_client_monthly_evidence_tx(
     Ok(())
 }
 
-// A failed Client debit triggers workspace cleanup. Only resumable services
-// should tell their buyer that access is paused.
+// Unpaid Client trials go straight to cleanup. Only a paid renewal can resume.
 fn suspend_unfunded_tx(
     conn: &Connection,
     id: &str,
@@ -2862,7 +2873,7 @@ fn suspend_unfunded_tx(
         )
         .optional()
         .map_err(db_error("suspend unfunded renewal"))?;
-    if product.is_some_and(|kind| kind != "client_host") {
+    if product.is_some_and(|kind| kind != "client_host" || status == "active") {
         notify_contract_tx(conn, id, "contract_suspended", "insufficient_funds", now)?;
     }
     Ok(())
@@ -2876,7 +2887,7 @@ pub(crate) fn renew_monthly_contract_tx(
     now: &str,
 ) -> Result<bool, AppError> {
     let at = parse_time(now)?;
-    let (buyer, policy, status, price, sequence, anchor, stored_anchor, client): (
+    let (buyer, policy, status, price, sequence, anchor, stored_anchor, client, paused): (
         String,
         String,
         String,
@@ -2885,11 +2896,14 @@ pub(crate) fn renew_monthly_contract_tx(
         String,
         i64,
         Option<String>,
+        Option<String>,
     ) = conn
         .query_row(
             &format!(
                 "SELECT buyer_user_id, renewal_policy, status, {NEXT_PRICE},
-                current_period_sequence, paid_started_at, renewal_anchor_day, pc.lease_id
+                current_period_sequence, paid_started_at, renewal_anchor_day,
+                CASE WHEN c.product_kind='client_host' AND c.status='suspended' THEN c.product_ref ELSE pc.lease_id END,
+                CASE WHEN c.product_kind='client_host' THEN c.suspended_at END
          FROM market_platform_contracts c {PRICE_JOIN}
          WHERE id = ?1 AND billing_model = 'calendar_month'"
             ),
@@ -2904,11 +2918,19 @@ pub(crate) fn renew_monthly_contract_tx(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )
         .map_err(db_error("read monthly contract for renewal"))?;
     if policy != "automatic" || !matches!(status.as_str(), "active" | "suspended") || sequence < 1 {
+        return Ok(false);
+    }
+    // A direct retry must obey the same boundary as the wallet worker.
+    if let Some(since) = paused
+        && at >= suspension_deadline("client_host", parse_time(&since)?)
+        && enforce_suspension_timeout_tx(conn, contract_id, at)?
+    {
         return Ok(false);
     }
     let (end, period_status): (String, String) = conn
@@ -2930,7 +2952,10 @@ pub(crate) fn renew_monthly_contract_tx(
     if let Some(lease) = client.as_deref()
         && !price_changes::can_renew_tx(conn, lease, at.timestamp())?
     {
-        mark_for_confirmed_cleanup_tx(conn, contract_id, now)?;
+        // A paused lease may still be waiting for its extension receipt.
+        if status != "suspended" {
+            mark_for_confirmed_cleanup_tx(conn, contract_id, now)?;
+        }
         return Ok(false);
     }
     if crate::share_market::rentals::blocked(conn, contract_id)? {
@@ -3092,6 +3117,126 @@ fn monthly_shortfalls_tx(
     }))
 }
 
+struct TrialShortfall {
+    contract: String,
+    buyer: String,
+    end: DateTime<Utc>,
+    stage: &'static str,
+    missing: i64,
+}
+
+// Trial time moves with healthy service. Deduplicate by contract and window,
+// never by the estimate, and reuse the first-month affordability check.
+fn trial_shortfalls_tx(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    id: Option<&str>,
+) -> Result<Vec<TrialShortfall>, AppError> {
+    use crate::online_client_market::expiry::{TRIAL_END, window};
+    let mut stmt = conn.prepare(&format!("SELECT c.id,r.buyer_id,c.cycle_price_minor,{TRIAL_END} AS ends,
+            coalesce(json_extract(q.projection_json,'$.trialSeconds'),{TRIAL_END}-r.created_at)
+        FROM market_platform_contracts c JOIN online_client_leases r ON r.id=c.product_ref AND r.buyer_id=c.buyer_user_id
+        JOIN online_client_quotes q ON q.id=r.quote_id
+        WHERE c.product_kind='client_host' AND c.status='trialing' AND c.after_trial='continue'
+          AND c.paid_started_at IS NULL AND c.trial_seconds_remaining>0 AND c.cycle_price_minor>0
+          AND r.state='active' AND r.cutoff_at IS NULL AND r.released_at IS NULL
+          AND (r.reclaim_effective_at IS NULL OR r.reclaim_cancelled_at IS NOT NULL)
+          AND (?1 IS NULL OR c.id=?1) AND ends>?2 AND ends<=?3"))?;
+    let rows = stmt.query_map(
+        params![id, now.timestamp(), now.timestamp() + 72 * 3600],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (contract, buyer, price, end, duration) = row?;
+        let left = end - now.timestamp();
+        let Some(stage) = window(duration, left) else {
+            continue;
+        };
+        let missing = crate::market_wallet::wallet_quote_funding_tx(
+            conn,
+            &buyer,
+            price,
+            left,
+            &now.to_rfc3339(),
+        )?
+        .shortfall_units;
+        if missing > 0
+            && let Some(end) = DateTime::from_timestamp(end, 0)
+        {
+            result.push(TrialShortfall {
+                contract,
+                buyer,
+                end,
+                stage,
+                missing,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn queue_shortfall_tx(
+    conn: &Connection,
+    buyer: &str,
+    contract_id: &str,
+    key: &str,
+    mut payload: serde_json::Value,
+    missing: i64,
+    now: &str,
+) -> Result<usize, AppError> {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?1)",
+        params![key],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(0);
+    }
+    payload["contractId"] = contract_id.into();
+    payload["amountMinor"] =
+        (1 + (missing - 1) / crate::market_common::MONEY_UNITS_PER_MINOR).into();
+    attach_client_lease_tx(conn, contract_id, &mut payload)?;
+    crate::market_notifications::enqueue_user_notification_tx(
+        conn,
+        "buyer",
+        buyer,
+        "renewal_upcoming_shortfall",
+        "platform_contract",
+        contract_id,
+        key,
+        payload,
+        now,
+    )?;
+    Ok(1)
+}
+
+fn attach_client_lease_tx(
+    conn: &Connection,
+    id: &str,
+    payload: &mut serde_json::Value,
+) -> Result<(), AppError> {
+    if let Some((lease,label,sequence))=conn.query_row(
+        "SELECT r.id,coalesce(r.host_label,r.alias),c.current_period_sequence FROM market_platform_contracts c
+         JOIN online_client_leases r ON r.id=c.product_ref AND r.buyer_id=c.buyer_user_id
+         WHERE c.id=?1 AND c.product_kind='client_host'",
+        params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)),
+    ).optional()?{
+        payload["leaseId"]=lease.into();
+        payload["clientLabel"]=label.into();
+        payload["periodSequence"]=sequence.into();
+        payload["priceVersion"]=price_changes::funding_version_tx(conn,id)?.into();
+    }
+    Ok(())
+}
+
 /// Hourly reminders: expiring Client leases, automatic renewals that the
 /// free balance cannot cover, and metered services with less than a day of
 /// funded runway. Dedupe keys allow one reminder per window and period.
@@ -3133,44 +3278,31 @@ pub(crate) fn queue_funding_reminders_tx(
                     .map(|v| format!(":{v}"))
                     .unwrap_or_default()
             );
-            if conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?1)",
-                params![key],
-                |r| r.get::<_, bool>(0),
-            )? {
-                continue;
-            }
-            let mut payload = serde_json::json!({
-                "contractId": contract_id, "renewsAt": period_end,
-                "amountMinor": 1 + (missing - 1) / crate::market_common::MONEY_UNITS_PER_MINOR,
-            });
-            if let Some((lease, label)) = conn
-                .query_row(
-                    "SELECT r.id,coalesce(r.host_label,r.alias) FROM market_platform_contracts c
-                 JOIN online_client_leases r ON r.id=c.product_ref AND r.buyer_id=c.buyer_user_id
-                 WHERE c.id=?1 AND c.product_kind='client_host' AND c.buyer_user_id=?2",
-                    params![contract_id, buyer],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?
-            {
-                payload["priceVersion"] = version.into();
-                payload["leaseId"] = lease.into();
-                payload["clientLabel"] = label.into();
-            }
-            crate::market_notifications::enqueue_user_notification_tx(
+            queued += queue_shortfall_tx(
                 conn,
-                "buyer",
                 &buyer,
-                "renewal_upcoming_shortfall",
-                "platform_contract",
                 &contract_id,
                 &key,
-                payload,
+                serde_json::json!({"renewsAt":period_end}),
+                missing,
                 &now_text,
             )?;
-            queued += 1;
         }
+    }
+    for trial in trial_shortfalls_tx(conn, now, None)? {
+        let key = format!(
+            "renewal_upcoming_shortfall:{}:trial:{}",
+            trial.contract, trial.stage
+        );
+        queued += queue_shortfall_tx(
+            conn,
+            &trial.buyer,
+            &trial.contract,
+            &key,
+            serde_json::json!({"renewsAt":trial.end.to_rfc3339(),"trialWindow":trial.stage}),
+            trial.missing,
+            &now_text,
+        )?;
     }
     let metered = {
         let mut statement = conn
@@ -3237,7 +3369,9 @@ pub(crate) fn funding_notice_current_tx(
         return Ok(
             monthly_shortfalls_tx(conn, buyer, now)?.any(|(contract, at, _)| {
                 contract == id && expected_end == Some(at.to_rfc3339().as_str())
-            }),
+            }) || trial_shortfalls_tx(conn, now, Some(id))?
+                .iter()
+                .any(|t| t.buyer == buyer && expected_end == Some(t.end.to_rfc3339().as_str())),
         );
     }
     if kind != "wallet_low_runway" {
@@ -3297,7 +3431,7 @@ pub(crate) fn notify_contract_tx(
         .map_err(db_error("read contract for notification"))?;
     // updated_at is also a reconciliation cursor, not a state-change ID.
     // A continuous suspension must retain one notice even across worker retries.
-    let event_at = if kind == "contract_suspended" {
+    let event_at = if matches!(kind, "contract_suspended" | "contract_terminating_soon") {
         if status != "suspended" {
             return Err(AppError::Conflict(
                 "wallet contract is not suspended".into(),
@@ -3309,6 +3443,18 @@ pub(crate) fn notify_contract_tx(
     } else {
         &updated_at
     };
+    let mut payload = serde_json::json!({
+        "contractId": contract_id, "productKind":product_kind, "status":status,
+        "reason":reason, "suspensionStartedAt":suspended_at,
+    });
+    if product_kind == "client_host" && reason != "finance_hold" && kind != "contract_terminated" {
+        attach_client_lease_tx(conn, contract_id, &mut payload)?;
+        if let Some(start) = suspended_at.as_deref() {
+            payload["terminatesAt"] = suspension_deadline(&product_kind, parse_time(start)?)
+                .to_rfc3339()
+                .into();
+        }
+    }
     crate::market_notifications::enqueue_user_notification_tx(
         conn,
         "buyer",
@@ -3317,14 +3463,61 @@ pub(crate) fn notify_contract_tx(
         "platform_contract",
         contract_id,
         &format!("{kind}:{contract_id}:{event_at}"),
-        serde_json::json!({
-            "contractId": contract_id,
-            "productKind": product_kind,
-            "status": status,
-            "reason": reason,
-            "suspensionStartedAt": suspended_at,
-        }),
+        payload,
         now,
+    )
+}
+
+/// Revalidate the exact rental, paid month and pause, including a top-up that
+/// arrived before the next wallet pass. Share notices keep their own checks.
+pub(crate) fn client_contract_notice_current_tx(
+    conn: &Connection,
+    buyer: &str,
+    p: &serde_json::Value,
+    now: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    let Some(id) = p["contractId"].as_str() else {
+        return Ok(false);
+    };
+    let Some((since, price)) = conn
+        .query_row(
+            &format!(
+                "SELECT c.suspended_at,{NEXT_PRICE}
+        FROM market_platform_contracts c {PRICE_JOIN}
+        JOIN online_client_leases r ON r.id=c.product_ref AND r.buyer_id=c.buyer_user_id
+        WHERE c.id=?1 AND c.buyer_user_id=?2 AND c.product_kind='client_host' AND r.id=?3
+          AND c.current_period_sequence=?4 AND c.status=?5 AND c.suspension_cause IS NULL
+          AND r.state='active' AND r.released_at IS NULL AND r.cutoff_at IS NULL"
+            ),
+            params![
+                id,
+                buyer,
+                p["leaseId"].as_str(),
+                p["periodSequence"].as_i64(),
+                p["status"].as_str()
+            ],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let Some(since) = since else {
+        return Ok(p["status"] == "active");
+    };
+    let deadline = suspension_deadline("client_host", parse_time(&since)?);
+    if now >= deadline
+        || p["suspensionStartedAt"] != since
+        || p["terminatesAt"] != deadline.to_rfc3339()
+        || crate::market_reconcile::ensure_contract_finance_safe_tx(conn, id).is_err()
+    {
+        return Ok(false);
+    }
+    let Some(price) = price else { return Ok(false) };
+    let prior = prior_due_funding_units_tx(conn, buyer, Some(id), &now.to_rfc3339())?;
+    Ok(
+        crate::market_wallet::wallet_snapshot_tx(conn, buyer)?.available_units
+            < prior.saturating_add(units_from_minor(price)?),
     )
 }
 
@@ -3522,6 +3715,15 @@ pub(crate) fn suspension_terminate_days() -> i64 {
         .unwrap_or(7)
 }
 
+pub(crate) fn suspension_deadline(product: &str, since: DateTime<Utc>) -> DateTime<Utc> {
+    since
+        + if product == "client_host" {
+            chrono::Duration::hours(24)
+        } else {
+            chrono::Duration::days(suspension_terminate_days())
+        }
+}
+
 /// Reclaim failed trial conversions immediately. Paid services keep their
 /// configured suspension window and receive a warning before expiry.
 /// A suspension caused by a finance hold is the Router's problem, not the
@@ -3532,22 +3734,32 @@ fn enforce_suspension_timeout_tx(
     contract_id: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, AppError> {
-    let (suspended_at, cause, buyer, paid_started, trial_remaining): (
-        Option<String>, Option<String>, String, Option<String>, i64,
+    let (suspended_at, cause, buyer, paid_started, trial_remaining, product, automatic): (
+        Option<String>, Option<String>, String, Option<String>, i64, String, bool,
     ) = conn
         .query_row(
-            "SELECT suspended_at, suspension_cause, buyer_user_id, paid_started_at, trial_seconds_remaining
+            "SELECT suspended_at, suspension_cause, buyer_user_id, paid_started_at, trial_seconds_remaining,
+                    product_kind, renewal_policy='automatic'
              FROM market_platform_contracts WHERE id = ?1",
             params![contract_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
         )
         .map_err(db_error("read contract suspension"))?;
-    if crate::market_reconcile::ensure_contract_finance_safe_tx(conn, contract_id).is_err() {
+    let client = product == "client_host";
+    if let Err(error) = crate::market_reconcile::ensure_contract_finance_safe_tx(conn, contract_id)
+    {
+        if client && cause.is_none() && crate::market_reconcile::is_finance_hold(&error) {
+            conn.execute(
+                "UPDATE market_platform_contracts SET suspension_cause='finance_hold'
+                WHERE id=?1 AND status='suspended'",
+                params![contract_id],
+            )?;
+        }
         return Ok(false);
     }
     // An exhausted, never-paid trial has no resource-retention entitlement.
     // Use the existing confirmed cleanup rail; never publish an unclean Host.
-    if paid_started.is_none() && trial_remaining == 0 {
+    if (paid_started.is_none() && trial_remaining == 0) || (client && !automatic) {
         mark_for_confirmed_cleanup_tx(conn, contract_id, &now.to_rfc3339())?;
         return Ok(true);
     }
@@ -3564,16 +3776,41 @@ fn enforce_suspension_timeout_tx(
             params![contract_id, now.to_rfc3339()],
         )
         .map_err(db_error("restart contract suspension clock"))?;
+        if client {
+            notify_contract_tx(
+                conn,
+                contract_id,
+                "contract_suspended",
+                "insufficient_funds",
+                &now.to_rfc3339(),
+            )?;
+        }
         return Ok(false);
     }
-    let age = now - parse_time(&suspended_at)?;
-    let terminate_days = suspension_terminate_days();
+    let since = parse_time(&suspended_at)?;
+    let deadline = suspension_deadline(&product, since);
     let now_text = now.to_rfc3339();
-    if age >= chrono::Duration::days(terminate_days) {
+    if now >= deadline {
         mark_for_confirmed_cleanup_tx(conn, contract_id, &now_text)?;
         return Ok(true);
     }
-    if age >= chrono::Duration::days(SUSPENSION_WARNING_DAYS.min(terminate_days - 1).max(0)) {
+    if client {
+        if deadline - now <= chrono::Duration::hours(6) {
+            notify_contract_tx(
+                conn,
+                contract_id,
+                "contract_terminating_soon",
+                "insufficient_funds",
+                &now_text,
+            )?;
+        }
+    } else if now - since
+        >= chrono::Duration::days(
+            SUSPENSION_WARNING_DAYS
+                .min(suspension_terminate_days() - 1)
+                .max(0),
+        )
+    {
         crate::market_notifications::enqueue_user_notification_tx(
             conn,
             "buyer",
@@ -3584,7 +3821,7 @@ fn enforce_suspension_timeout_tx(
             &format!("contract_terminating_soon:{contract_id}:{suspended_at}"),
             serde_json::json!({
                 "contractId": contract_id,
-                "terminatesAt": (parse_time(&suspended_at)? + chrono::Duration::days(terminate_days)).to_rfc3339(),
+                "terminatesAt": deadline.to_rfc3339(),
             }),
             &now_text,
         )?;
@@ -4123,8 +4360,7 @@ fn reconcile_service_interval_tx(
 }
 
 /// Services that must not be suspended while a finance hold blocks settlement.
-/// Suspending a Client contract ends its lease and wipes the tenant's workspace
-/// for good, and a month that is already paid owes the buyer service. Nothing
+/// Clients and paid months keep serving during a platform hold. Nothing
 /// is lost by waiting: the settlement cursor stays put and catches up from the
 /// recorded health samples. The lease grant still bounds a Client's access.
 fn serves_through_finance_hold_tx(
@@ -4600,6 +4836,7 @@ pub(crate) mod tests {
             1234
         );
         let enable = UpdateWalletRenewalRequest {
+            end_now: false,
             price_change: None,
             auto_renew: true,
             expected_policy: "manual".into(),
@@ -4625,6 +4862,7 @@ pub(crate) mod tests {
                 "monthly",
                 "buyer",
                 &UpdateWalletRenewalRequest {
+                    end_now: false,
                     price_change: None,
                     auto_renew: false,
                     expected_policy: "automatic".into(),
@@ -4763,6 +5001,7 @@ pub(crate) mod tests {
             &id,
             "buyer",
             &UpdateWalletRenewalRequest {
+                end_now: false,
                 price_change: None,
                 auto_renew: false,
                 expected_policy: "automatic".into(),
@@ -4857,6 +5096,148 @@ pub(crate) mod tests {
         id
     }
 
+    fn suspended_month(client: bool) -> (Connection, String, DateTime<Utc>) {
+        let c = memory();
+        let start = "2026-01-01T00:00:00+00:00";
+        let end = "2026-02-01T00:00:00+00:00";
+        let id = if client {
+            client_monthly_fixture(&c, start, 0)
+        } else {
+            credit_verified_topup_tx(&c, "buyer", "fund", 1000, "receipt", start).unwrap();
+            let id = prepare_contract_tx(&c, &monthly("quote", true), start).unwrap();
+            activate_contract_tx(&c, &id, start, start).unwrap();
+            id
+        };
+        settle_monthly_segment_tx(&c, &id, "served", start, end, true, end).unwrap();
+        assert!(!renew_monthly_contract_tx(&c, &id, end).unwrap());
+        assert_eq!(
+            wallet_renewal_view_tx(&c, &id, "buyer").unwrap().status,
+            "suspended"
+        );
+        (c, id, parse_time(end).unwrap())
+    }
+
+    #[test]
+    fn paid_suspension_todos_and_timeouts_use_the_same_deadline() {
+        for (client, hours) in [(true, 24), (false, 7 * 24)] {
+            let (c, id, at) = suspended_month(client);
+            let due = at + chrono::Duration::hours(hours);
+            let todo =
+                crate::market_todos::find(&c, "buyer", false, at.timestamp_millis(), "lease_short");
+            assert_eq!(todo["deadlineMs"], due.timestamp_millis());
+            assert!(
+                !enforce_suspension_timeout_tx(&c, &id, due - chrono::Duration::seconds(1))
+                    .unwrap()
+            );
+            assert!(enforce_suspension_timeout_tx(&c, &id, due).unwrap());
+            assert_eq!(
+                wallet_renewal_view_tx(&c, &id, "buyer").unwrap().status,
+                "ending"
+            );
+        }
+    }
+
+    #[test]
+    fn wallet_retries_only_before_the_client_deadline_and_only_once() {
+        for minutes in [1439, 1440] {
+            let (c, id, at) = suspended_month(true);
+            let now = at + chrono::Duration::minutes(minutes);
+            credit_verified_topup_tx(&c, "buyer", "late", 1000, "recharge", &now.to_rfc3339())
+                .unwrap();
+            for _ in 0..2 {
+                reconcile_platform_contracts_tx(&c, now).unwrap();
+            }
+            let renewed = minutes == 1439;
+            let view = wallet_renewal_view_tx(&c, &id, "buyer").unwrap();
+            assert_eq!(view.status, if renewed { "active" } else { "ending" });
+            let start: Option<String> = c
+                .query_row(
+                    "SELECT period_start FROM market_platform_periods WHERE sequence=2",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(start, renewed.then(|| now.to_rfc3339()));
+            assert_eq!(
+                wallet_snapshot_tx(&c, "buyer").unwrap().available_units,
+                if renewed {
+                    0
+                } else {
+                    units_from_minor(1000).unwrap()
+                }
+            );
+            reconcile_wallet_tx(&c, "buyer").unwrap();
+        }
+    }
+
+    #[test]
+    fn switching_off_while_suspended_ends_the_client_as_manual() {
+        let (c, id, at) = suspended_month(true);
+        let off = |end_now| {
+            set_wallet_renewal_tx(
+                &c,
+                &id,
+                "buyer",
+                &UpdateWalletRenewalRequest {
+                    end_now,
+                    auto_renew: false,
+                    expected_policy: "automatic".into(),
+                    price_change: None,
+                },
+                &at.to_rfc3339(),
+            )
+        };
+        assert!(off(false).is_err());
+        assert_eq!(
+            wallet_renewal_view_tx(&c, &id, "buyer").unwrap().status,
+            "suspended"
+        );
+        let v = off(true).unwrap();
+        assert_eq!(v.status, "ending");
+        assert_eq!(v.renewal_policy, "manual");
+        assert_eq!(
+            c.query_row(
+                "SELECT reason FROM client_market_terminations WHERE compensation_cap_units=0",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "workspace_expired"
+        );
+    }
+
+    #[test]
+    fn held_client_does_not_lose_its_funding_window() {
+        let (c, id, at) = suspended_month(true);
+        c.execute(
+            "INSERT INTO market_finance_reconciliation_cases
+                (id, code, object_kind, object_id, status, created_at)
+             VALUES ('global-hold','token_order_orphan_journal','journal','stray','open',?1)",
+            params![at.to_rfc3339()],
+        )
+        .unwrap();
+        let later = at + chrono::Duration::hours(30);
+        reconcile_platform_contracts_tx(&c, later).unwrap();
+        assert_eq!(
+            wallet_renewal_view_tx(&c, &id, "buyer").unwrap().status,
+            "suspended"
+        );
+        c.execute(
+            "UPDATE market_finance_reconciliation_cases SET status='resolved',resolved_at=?1",
+            params![later.to_rfc3339()],
+        )
+        .unwrap();
+        reconcile_platform_contracts_tx(&c, later).unwrap();
+        assert_eq!(
+            wallet_renewal_view_tx(&c, &id, "buyer").unwrap().status,
+            "suspended"
+        );
+        assert!(
+            enforce_suspension_timeout_tx(&c, &id, later + chrono::Duration::hours(24)).unwrap()
+        );
+    }
+
     #[test]
     fn client_expiry_is_per_period_and_auto_renew_switches_to_the_funding_forecast() {
         use crate::online_client_market::expiry;
@@ -4886,6 +5267,7 @@ pub(crate) mod tests {
             &id,
             "buyer",
             &UpdateWalletRenewalRequest {
+                end_now: false,
                 price_change: None,
                 expected_policy: "manual".into(),
                 auto_renew: true,
@@ -4919,6 +5301,140 @@ pub(crate) mod tests {
                 .unwrap()
         );
         assert_eq!(queue_funding_reminders_tx(&c, late).unwrap(), 0);
+    }
+
+    #[test]
+    fn client_trial_conversion_warns_once_per_window_and_never_reserves_a_month() {
+        use chrono::Duration;
+        for (hours, windows) in [(96, vec![72, 24]), (8, vec![2])] {
+            let c = memory();
+            let start = "2026-01-01T00:00:00+00:00";
+            let id = client_monthly_fixture(&c, start, hours * 3600);
+            let end = parse_time(start).unwrap() + Duration::hours(hours);
+            let hold = reserve_wallet_tx(
+                &c,
+                "buyer",
+                "platform_contract",
+                "elsewhere",
+                "activation",
+                units_from_minor(40).unwrap(),
+                None,
+                start,
+            )
+            .unwrap();
+            for left in windows {
+                let at = end - Duration::hours(left);
+                assert_eq!(queue_funding_reminders_tx(&c, at).unwrap(), 1);
+                assert_eq!(queue_funding_reminders_tx(&c, at).unwrap(), 0);
+                let (missing,estimate):(i64,String)=c.query_row("SELECT json_extract(payload_json,'$.amountMinor'),json_extract(payload_json,'$.renewsAt')
+                    FROM market_notification_outbox WHERE event_kind='renewal_upcoming_shortfall' AND object_id=?1
+                      AND json_extract(payload_json,'$.leaseId')='installation-1' AND json_extract(payload_json,'$.trialWindow') IS NOT NULL LIMIT 1",params![id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+                assert_eq!(missing, 40);
+                assert_eq!(estimate, end.to_rfc3339());
+                assert!(
+                    funding_notice_current_tx(
+                        &c,
+                        "buyer",
+                        &id,
+                        "renewal_upcoming_shortfall",
+                        Some(&estimate),
+                        at
+                    )
+                    .unwrap()
+                );
+            }
+            let at = end - Duration::minutes(30);
+            release_hold_tx(&c, &hold, &at.to_rfc3339()).unwrap();
+            assert!(
+                !funding_notice_current_tx(
+                    &c,
+                    "buyer",
+                    &id,
+                    "renewal_upcoming_shortfall",
+                    Some(&end.to_rfc3339()),
+                    at
+                )
+                .unwrap()
+            );
+            assert_eq!(queue_funding_reminders_tx(&c, at).unwrap(), 0);
+            reserve_wallet_tx(
+                &c,
+                "buyer",
+                "platform_contract",
+                "last",
+                "activation",
+                units_from_minor(40).unwrap(),
+                None,
+                &at.to_rfc3339(),
+            )
+            .unwrap();
+            c.execute("UPDATE market_platform_contracts SET trial_seconds_remaining=0,last_evaluated_at=?1",params![end.to_rfc3339()]).unwrap();
+            assert!(!start_paid_trial_tx(&c, &id, &end.to_rfc3339(), &end.to_rfc3339()).unwrap());
+            reconcile_platform_contracts_tx(&c, end).unwrap();
+            assert_eq!(
+                wallet_renewal_view_tx(&c, &id, "buyer").unwrap().status,
+                "ending"
+            );
+            assert_eq!(c.query_row("SELECT count(*) FROM market_notification_outbox WHERE event_kind='contract_suspended'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+    }
+
+    #[test]
+    fn only_client_renewals_have_individual_pause_warning_and_resume_notices() {
+        for client in [true, false] {
+            let (c, id, at) = suspended_month(client);
+            let count = |kind: &str| {
+                c.query_row("SELECT count(*) FROM market_notification_outbox WHERE event_kind=?1 AND mandatory=1",params![kind],|r|r.get::<_,i64>(0)).unwrap()
+            };
+            let warning = if client { 18 } else { 5 * 24 };
+            let now = at + chrono::Duration::hours(warning);
+            assert_eq!(count("contract_suspended"), 1);
+            assert!(
+                !enforce_suspension_timeout_tx(&c, &id, now - chrono::Duration::seconds(1))
+                    .unwrap()
+            );
+            assert_eq!(count("contract_terminating_soon"), 0);
+            for _ in 0..2 {
+                assert!(!enforce_suspension_timeout_tx(&c, &id, now).unwrap());
+            }
+            assert_eq!(count("contract_terminating_soon"), 1);
+            let deadline = at + chrono::Duration::hours(if client { 24 } else { 168 });
+            let notice = |kind: &str| {
+                let raw:String=c.query_row("SELECT json_set(payload_json,'$.notificationEventKey',dedupe_key) FROM market_notification_outbox WHERE event_kind=?1",params![kind],|r|r.get(0)).unwrap();
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+            };
+            let pause = notice("contract_suspended");
+            let warn = notice("contract_terminating_soon");
+            assert_eq!(warn["terminatesAt"], deadline.to_rfc3339());
+            if client {
+                for p in [&pause, &warn] {
+                    assert_eq!(p["leaseId"], "installation-1");
+                    assert_eq!(p["terminatesAt"], deadline.to_rfc3339());
+                    assert_eq!(p["clientLabel"], "installation-1");
+                    assert!(client_contract_notice_current_tx(&c, "buyer", p, now).unwrap());
+                }
+                assert!(!client_contract_notice_current_tx(&c, "buyer", &warn, deadline).unwrap());
+                credit_verified_topup_tx(&c, "buyer", "late", 1000, "recharge", &now.to_rfc3339())
+                    .unwrap();
+                for _ in 0..2 {
+                    reconcile_platform_contracts_tx(&c, now).unwrap();
+                }
+                assert_eq!(count("contract_resumed"), 1);
+                let resumed = notice("contract_resumed");
+                assert!(client_contract_notice_current_tx(&c, "buyer", &resumed, now).unwrap());
+                assert!(!client_contract_notice_current_tx(&c, "buyer", &pause, now).unwrap());
+                assert!(!client_contract_notice_current_tx(&c, "buyer", &warn, now).unwrap());
+                c.execute(
+                    "UPDATE online_client_leases SET state='ending',cutoff_at=?1",
+                    params![now.timestamp()],
+                )
+                .unwrap();
+                assert!(!client_contract_notice_current_tx(&c, "buyer", &resumed, now).unwrap());
+            } else {
+                assert!(pause.get("leaseId").is_none() && warn.get("leaseId").is_none());
+                assert!(pause.get("terminatesAt").is_none());
+            }
+        }
     }
 
     #[test]
@@ -6289,11 +6805,12 @@ pub(crate) mod tests {
         assert_eq!(cause, None);
         assert_eq!(parse_time(&suspended_at).unwrap(), cleared);
         assert!(
-            !enforce_suspension_timeout_tx(&conn, &id, cleared + chrono::Duration::days(6))
+            !enforce_suspension_timeout_tx(&conn, &id, cleared + chrono::Duration::hours(23))
                 .unwrap()
         );
         assert!(
-            enforce_suspension_timeout_tx(&conn, &id, cleared + chrono::Duration::days(7)).unwrap()
+            enforce_suspension_timeout_tx(&conn, &id, cleared + chrono::Duration::hours(24))
+                .unwrap()
         );
     }
 

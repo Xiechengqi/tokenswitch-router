@@ -51,9 +51,13 @@ pub(super) fn automatic_exit_tx(c: &Connection, id: &str, cutoff: i64) -> Result
            WHEN c.renewal_policy='automatic' AND pc.lease_id IS NOT NULL AND ({}) IS NULL
              AND unixepoch(p.period_end)<=?2 THEN 'client_price_unconfirmed'
            WHEN c.after_trial='end' AND c.paid_started_at IS NULL AND c.trial_seconds_remaining=0 THEN 'trial_completed'
-           WHEN (c.status='suspended' AND c.suspension_cause IS NULL)
-             OR (c.status='ending' AND c.paid_started_at IS NULL AND c.after_trial='continue'
-                 AND c.trial_seconds_remaining=0 AND c.activated_at IS NOT NULL) THEN 'insufficient_funds'
+           WHEN c.status='ending' AND (
+                 (c.renewal_policy='automatic' AND c.paid_started_at IS NOT NULL AND p.status='closed'
+                  AND unixepoch(p.period_end)<=?2)
+                 OR (c.paid_started_at IS NULL AND c.after_trial='continue'
+                     AND c.trial_seconds_remaining=0 AND c.activated_at IS NOT NULL)) THEN 'insufficient_funds'
+           WHEN r.grant_until<=?2 AND (c.status='trialing'
+             OR (c.status='active' AND unixepoch(p.period_end)>?2)) THEN 'client_unreachable'
            ELSE 'workspace_expired' END
          FROM online_client_leases r {LEASE_TERM_JOINS} {} WHERE r.id=?1",price_changes::NEXT_PRICE,price_changes::PRICE_JOIN),
         params![id,cutoff], |r| Ok((r.get(0)?,r.get(1)?)),
@@ -84,12 +88,10 @@ fn children_finished(c: &Connection, id: &str, at: &str) -> Result<bool, AppErro
     Ok(subs.is_empty() && !pending)
 }
 
-/// An automatically renewing month is granted past its period end. The next
-/// period only exists after the wallet renews at the boundary, and the Client
-/// must acknowledge the extension; without this margin every renewal would cut
-/// the tenant off and a briefly offline Client would lose a paid lease. A failed
-/// or cancelled renewal changes the contract status and fences immediately.
-pub(super) const RENEWAL_GRACE_SECS: i64 = 7_200;
+/// Local self-cleanup margin only. The contract controls access and billing.
+pub(super) const RENEWAL_GRACE_SECS: i64 = 72 * 3600;
+// Refresh halfway through the extra day to keep 72 hours even between probes.
+pub(super) const TRIAL_GRANT_SECS: i64 = RENEWAL_GRACE_SECS + 24 * 3600;
 
 /// A seller's Client that never returns must not hold the buyer's money. Access
 /// and billing stopped at the cutoff; after this long the termination settles
@@ -573,10 +575,8 @@ fn apply_status(
                     .market()?;
                 }
             }
-            "active" if grant.is_none() && running.is_none() && l.until <= now => {
-                fence(c, id, &l.id, l.until)?;
-                return Ok(false);
-            }
+            // An empty receipt cannot distinguish suspension from expiry.
+            // Only the cycle below may time out an unacknowledged grant.
             _ => return Ok(false),
         }
         // An invalid or fenced receipt must not promote a legacy buyer's permissions.
@@ -845,6 +845,113 @@ pub(crate) async fn run(s: ServerState) -> anyhow::Result<()> {
         }
     }
 }
+pub(super) fn lease_cycle_tx(tx: &Connection, now: i64) -> Result<bool, AppError> {
+    let extensions = {
+        // A late suspension can begin near the end of the original grant.
+        // Cover it with a full offline margin, independent of the wallet timeout.
+        let mut stmt=tx.prepare(&format!("SELECT r.installation_id,r.id,
+                CASE WHEN c.id IS NULL AND q.cycle_price_minor=0 AND q.free_days IS NULL
+                           AND r.grant_until<?1+604800 THEN ?1+2592000
+                     WHEN c.status='trialing' AND r.grant_until<?1+?3-43200
+                         THEN ?1+max(?3,c.trial_seconds_remaining)
+                     WHEN c.status='suspended' AND c.paid_started_at IS NOT NULL AND c.renewal_policy='automatic'
+                         THEN unixepoch(c.suspended_at)+?2
+                     WHEN c.status='active' AND p.status='open' THEN
+                         unixepoch(p.period_end)+CASE WHEN c.renewal_policy='automatic' THEN ?2 ELSE 0 END
+                END AS desired_until
+                FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
+                {LEASE_TERM_JOINS}
+                WHERE r.state='active' AND desired_until>r.grant_until
+                AND NOT EXISTS(SELECT 1 FROM online_client_operations o WHERE o.installation_id=r.installation_id)
+                LIMIT 100")).market()?;
+        stmt.query_map(params![now, RENEWAL_GRACE_SECS, TRIAL_GRANT_SECS], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .market()?
+        .collect::<crate::db::Result<Vec<_>>>()
+        .market()?
+    };
+    for (inst, id, until) in extensions {
+        let seq = advance(tx, &inst)?;
+        tx.execute(
+            "UPDATE online_client_leases SET sequence=?2 WHERE id=?1",
+            params![id, seq],
+        )
+        .market()?;
+        queue(
+            tx,
+            &inst,
+            seq,
+            json!({"operation":"extend","leaseId":id,"expiresAt":until}),
+        )?;
+    }
+    let reclaims = {
+        let mut stmt = tx
+                .prepare(
+                    "SELECT installation_id,id FROM online_client_leases
+                     WHERE reclaim_effective_at<=?1 AND reclaim_cancelled_at IS NULL AND released_at IS NULL
+                       AND state IN ('starting','active') AND cutoff_at IS NULL LIMIT 100",
+                )
+                .market()?;
+        stmt.query_map(params![now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .market()?
+        .collect::<crate::db::Result<Vec<_>>>()
+        .market()?
+    };
+    let reclaimed = !reclaims.is_empty();
+    for (installation, id) in reclaims {
+        super::seller::deny_buyer_if_requested_tx(tx, &id)?;
+        super::seller::lease_event_tx(
+            tx,
+            &id,
+            &format!("reclaim:{now}:executed"),
+            "reclaim_executed",
+            now,
+        )?;
+        fence(tx, &installation, &id, now)?;
+    }
+    let expired = {
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT r.installation_id,r.id,
+                    CASE WHEN c.renewal_policy='manual' AND unixepoch(p.period_end)<=?1
+                         THEN unixepoch(p.period_end) ELSE min(r.grant_until,?1) END
+                FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
+                {LEASE_TERM_JOINS}
+                WHERE r.state IN ('starting','active') AND c.status IS NOT 'suspended'
+                AND (r.grant_until<=?1-300
+                    OR (r.grant_until<=?1 AND c.id IS NULL AND q.free_days IS NOT NULL)
+                    OR (c.renewal_policy='manual' AND unixepoch(p.period_end)<=?1)
+                    OR c.status IN ('ending','review_required')
+                    OR r.state='starting' AND r.created_at<?1-600)
+                -- A paid month can end within a second. Let the seller's reclaim close it.
+                AND r.reclaim_effective_at IS NOT ?1+1 LIMIT 100"
+            ))
+            .market()?;
+        stmt.query_map(params![now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .market()?
+        .collect::<crate::db::Result<Vec<_>>>()
+        .market()?
+    };
+    let fenced = reclaimed || !expired.is_empty();
+    for (installation, id, cutoff) in expired {
+        fence(tx, &installation, &id, cutoff)?;
+    }
+    Ok(fenced)
+}
+
 async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Result<(), AppError> {
     let ids = {
         let c = s.store.conn.lock().await;
@@ -859,93 +966,7 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
             )
             .market()?;
         }
-        let extensions = {
-            let mut stmt=tx.prepare("SELECT r.installation_id,r.id,
-                CASE WHEN coalesce(c.cycle_price_minor,q.cycle_price_minor)=0 THEN unixepoch()+2592000 WHEN c.status='trialing' THEN unixepoch()+max(86400,c.trial_seconds_remaining)
-                    ELSE unixepoch(p.period_end)+CASE WHEN c.renewal_policy='automatic' THEN ?1 ELSE 0 END END
-                FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
-                LEFT JOIN market_platform_contracts c ON c.product_ref=r.id AND c.product_kind='client_host'
-                LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence AND p.status='open'
-                WHERE r.state='active' AND NOT EXISTS(SELECT 1 FROM online_client_operations o WHERE o.installation_id=r.installation_id)
-                AND ((coalesce(c.cycle_price_minor,q.cycle_price_minor)=0 AND q.free_days IS NULL AND r.grant_until<unixepoch()+604800)
-                    OR (c.status='trialing' AND r.grant_until<unixepoch()+43200)
-                    OR (c.status='active' AND unixepoch(p.period_end)+CASE WHEN c.renewal_policy='automatic' THEN ?1 ELSE 0 END>r.grant_until)) LIMIT 100").market()?;
-            stmt.query_map(params![RENEWAL_GRACE_SECS], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .market()?
-            .collect::<crate::db::Result<Vec<_>>>()
-            .market()?
-        };
-        for (inst, id, until) in extensions {
-            let seq = advance(&tx, &inst)?;
-            tx.execute(
-                "UPDATE online_client_leases SET sequence=?2 WHERE id=?1",
-                params![id, seq],
-            )
-            .market()?;
-            queue(
-                &tx,
-                &inst,
-                seq,
-                json!({"operation":"extend","leaseId":id,"expiresAt":until}),
-            )?;
-        }
-        let reclaims = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT installation_id,id FROM online_client_leases
-                     WHERE reclaim_effective_at<=?1 AND reclaim_cancelled_at IS NULL AND released_at IS NULL
-                       AND state IN ('starting','active') AND cutoff_at IS NULL LIMIT 100",
-                )
-                .market()?;
-            stmt.query_map(params![now], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .market()?
-            .collect::<crate::db::Result<Vec<_>>>()
-            .market()?
-        };
-        let reclaimed = !reclaims.is_empty();
-        for (installation, id) in reclaims {
-            super::seller::deny_buyer_if_requested_tx(&tx, &id)?;
-            super::seller::lease_event_tx(
-                &tx,
-                &id,
-                &format!("reclaim:{now}:executed"),
-                "reclaim_executed",
-                now,
-            )?;
-            fence(&tx, &installation, &id, now)?;
-        }
-        let expired = {
-            let mut stmt=tx.prepare("SELECT r.installation_id,r.id,min(r.grant_until,?1) FROM online_client_leases r LEFT JOIN market_platform_contracts c ON c.product_ref=r.id AND c.product_kind='client_host'
-            WHERE r.state IN ('starting','active') AND ((r.grant_until<unixepoch()-300) OR (r.grant_until<=unixepoch() AND (c.id IS NULL AND EXISTS(SELECT 1 FROM online_client_quotes q WHERE q.id=r.quote_id AND q.free_days IS NOT NULL) OR c.id IS NOT NULL AND c.status!='trialing' AND NOT EXISTS(SELECT 1 FROM market_platform_periods p WHERE p.contract_id=c.id AND p.sequence=c.current_period_sequence AND unixepoch(p.period_end)>unixepoch())
-                AND (c.renewal_policy!='automatic' OR r.grant_until<unixepoch()-180))) OR c.status IN ('ending','review_required')
-                OR (c.status='suspended' AND NOT (c.renewal_policy='automatic' AND r.grant_until>?1
-                    AND EXISTS(SELECT 1 FROM online_client_price_changes WHERE lease_id=r.id)))
-                OR r.state='starting' AND r.created_at<unixepoch()-600)
-                -- A paid month can end within a second. Let the seller's reclaim close it.
-                AND r.reclaim_effective_at IS NOT ?1+1 LIMIT 100").market()?;
-            stmt.query_map(params![now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .market()?
-            .collect::<crate::db::Result<Vec<_>>>()
-            .market()?
-        };
-        let fenced = reclaimed || !expired.is_empty();
-        for (installation, id, cutoff) in expired {
-            fence(&tx, &installation, &id, cutoff)?;
-        }
+        let fenced = lease_cycle_tx(&tx, now)?;
         let endings = next_exiting_batch(&tx, ending_cursor)?;
         // A disconnected Client must not keep a third-party listing on sale.
         // A disputed child cannot roll back an already-committed parent fence.
@@ -1138,6 +1159,152 @@ pub(crate) fn apply_egress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MONTH_START: &str = "2026-01-01T00:00:00+00:00";
+    const MONTH_END: &str = "2026-02-01T00:00:00+00:00";
+    fn grant_fixture(trial: i64, grace: i64) -> (Connection, String, i64) {
+        let c = crate::test_support::database().unwrap();
+        let id = wallet::tests::client_monthly_fixture(&c, MONTH_START, trial);
+        let end =
+            chrono::DateTime::parse_from_rfc3339(if trial > 0 { MONTH_START } else { MONTH_END })
+                .unwrap()
+                .timestamp()
+                + trial;
+        c.execute(
+            "UPDATE online_client_leases SET grant_until=?1",
+            params![end + grace],
+        )
+        .unwrap();
+        (c, id, end)
+    }
+
+    fn extension(c: &Connection) -> (i64, i64) {
+        c.query_row("SELECT sequence,json_extract(request_json,'$.action.expiresAt') FROM online_client_operations
+            WHERE json_extract(request_json,'$.action.operation')='extend'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()
+    }
+
+    #[test]
+    fn long_grant_never_extends_a_manual_month_or_a_cancelled_renewal() {
+        for switched in [false, true] {
+            let (c, id, end) = grant_fixture(0, 72 * 3600);
+            if switched {
+                assert!(
+                    wallet::cancel_at_period_end_tx(&c, &id, "buyer", &iso(end - 60).unwrap())
+                        .unwrap()
+                );
+            } else {
+                c.execute(
+                    "UPDATE market_platform_contracts SET renewal_policy='manual'",
+                    [],
+                )
+                .unwrap();
+            }
+            let last = iso(end - 3600).unwrap();
+            wallet::settle_monthly_segment_tx(&c, &id, "served", MONTH_START, &last, true, &last)
+                .unwrap();
+            c.execute(
+                "UPDATE market_platform_contracts SET last_evaluated_at=?1",
+                params![last],
+            )
+            .unwrap();
+            assert!(!lease_cycle_tx(&c, end - 1).unwrap());
+            assert!(lease_cycle_tx(&c, end).unwrap());
+            assert_eq!(current(&c, "host-1").unwrap().unwrap().cutoff, Some(end));
+            assert_eq!(
+                c.query_row("SELECT reason FROM client_market_terminations", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+                "workspace_expired"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_extends_old_grants_trials_and_late_suspensions() {
+        let (c, _, end) = grant_fixture(0, 7200);
+        assert!(!lease_cycle_tx(&c, end - 1).unwrap());
+        assert_eq!(extension(&c).1, end + 72 * 3600);
+        let (c, _, end) = grant_fixture(3600, 12 * 3600);
+        assert!(!lease_cycle_tx(&c, end - 60).unwrap());
+        assert!(extension(&c).1 >= end - 60 + 72 * 3600);
+        let (c, id, end) = grant_fixture(0, 72 * 3600);
+        wallet::settle_monthly_segment_tx(
+            &c,
+            &id,
+            "served",
+            MONTH_START,
+            MONTH_END,
+            true,
+            MONTH_END,
+        )
+        .unwrap();
+        let pause = end + 60 * 3600;
+        assert!(!wallet::renew_monthly_contract_tx(&c, &id, &iso(pause).unwrap()).unwrap());
+        assert!(!lease_cycle_tx(&c, pause).unwrap());
+        assert!(extension(&c).1 >= pause + 24 * 3600);
+        let mut empty = status(extension(&c).0, None);
+        empty.owner_email = "provider@example.test".into();
+        empty.listed_owner = Some(empty.owner_email.clone());
+        assert!(!apply_status(&c, "host-1", empty.sequence, &empty, end + 72 * 3600).unwrap());
+        assert!(!lease_cycle_tx(&c, end + 72 * 3600 + 300).unwrap());
+        assert!(current(&c, "host-1").unwrap().unwrap().cutoff.is_none());
+    }
+
+    #[test]
+    fn paid_renewal_survives_restart_and_reconnect_or_refunds_an_unreachable_client() {
+        for reconnect in [true, false] {
+            let (c, id, end) = grant_fixture(0, 72 * 3600);
+            wallet::settle_monthly_segment_tx(
+                &c,
+                &id,
+                "served",
+                MONTH_START,
+                MONTH_END,
+                true,
+                MONTH_END,
+            )
+            .unwrap();
+            crate::market_wallet::credit_verified_topup_tx(
+                &c, "buyer", "renewal", 1000, "paid", MONTH_END,
+            )
+            .unwrap();
+            assert!(wallet::renew_monthly_contract_tx(&c, &id, MONTH_END).unwrap());
+            assert!(!lease_cycle_tx(&c, end + 3 * 3600).unwrap());
+            assert!(!lease_cycle_tx(&c, end + 71 * 3600).unwrap());
+            let (seq, until) = extension(&c);
+            let rental = current(&c, "host-1").unwrap().unwrap();
+            assert!(until > rental.until);
+            if reconnect {
+                let mut receipt = status(seq, Some(&rental));
+                receipt.owner_email = "provider@example.test".into();
+                receipt.listed_owner = Some(receipt.owner_email.clone());
+                receipt.grant.as_mut().unwrap().expires_at = until;
+                assert!(apply_status(&c, "host-1", seq, &receipt, end + 71 * 3600).unwrap());
+                assert_eq!(current(&c, "host-1").unwrap().unwrap().until, until);
+                assert!(!lease_cycle_tx(&c, rental.until + 300).unwrap());
+            } else {
+                assert!(!lease_cycle_tx(&c, rental.until + 299).unwrap());
+                assert!(lease_cycle_tx(&c, rental.until + 300).unwrap());
+                let reason:String=c.query_row("SELECT reason FROM client_market_terminations WHERE compensation_cap_units=0",[],|r|r.get(0)).unwrap();
+                assert_eq!(reason, "client_unreachable");
+                settle_offline(
+                    &c,
+                    &rental.id,
+                    rental.until,
+                    rental.until + OFFLINE_SETTLEMENT_SECS,
+                )
+                .unwrap();
+                assert_eq!(
+                    crate::market_wallet::wallet_snapshot_tx(&c, "buyer")
+                        .unwrap()
+                        .available_units,
+                    crate::market_wallet::units_from_minor(1000).unwrap()
+                );
+                crate::market_wallet::reconcile_wallet_tx(&c, "buyer").unwrap();
+            }
+        }
+    }
 
     #[test]
     fn offline_ending_leases_cannot_starve_later_child_settlements() {

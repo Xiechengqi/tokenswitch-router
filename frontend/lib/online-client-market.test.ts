@@ -29,6 +29,7 @@ test("each rental kind gets one business date line", () => {
     ["fixed free", free({ termEndsAt: paidEnd }), { labelKey: "clientMarket.term.ends", params: { date: paidEnd } }],
     ["pending activation", paid({ state: "starting" }), { labelKey: "clientMarket.term.billingOnActivation", params: {} }],
     ["active, renews", paid({ paidThrough: paidEnd, nextChargeAt: paidEnd }), { labelKey: "clientMarket.term.nextCharge", params: { date: paidEnd } }],
+    ["paused, deadline replaces old paid date", paid({ paidThrough: paidEnd, suspensionEndsAt: paidEnd + 86400 }), null],
     ["active, renewal off", paid({ paidThrough: paidEnd }), { labelKey: "clientMarket.term.paidThrough", params: { date: paidEnd } }],
     ["ending", paid({ state: "ending", paidThrough: paidEnd, endedAt: ended }), { labelKey: "clientMarket.term.ended", params: { date: ended } }],
     ["cleaning without a date", paid({ state: "cleaning", paidThrough: paidEnd }), { labelKey: "clientMarket.term.ending", params: {} }],

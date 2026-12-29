@@ -10,6 +10,10 @@ use serde_json::Value;
 use serde_json::json;
 
 pub(super) fn enrich_service_tx(conn: &Connection, item: &mut Claimed) -> Result<(), AppError> {
+    // Individual rental notices already carry the machine name and lease link.
+    if item.payload["leaseId"].is_string() {
+        return Ok(());
+    }
     let Some(id) = item.payload.get("contractId").and_then(Value::as_str) else {
         return Ok(());
     };

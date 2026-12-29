@@ -38,6 +38,7 @@ export type ClientRentalDetail = {
     aiReach?: ClientAiReach;
     change?: ClientLeaseChange | null;
     endingAt?: number | null;
+    suspensionEndsAt?: number | null;
     priceChange?: import("./online-client-market").ClientPriceChange | null;
     nextPriceMinor?: number | null;
     autoRenew?: boolean;
@@ -72,6 +73,7 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && (v.activationDeadline === undefined || integer(v.activationDeadline))
     && (v.grantUntil === undefined || integer(v.grantUntil))
     && (v.endingAt == null || integer(v.endingAt))
+    && (v.suspensionEndsAt == null || integer(v.suspensionEndsAt))
     && (v.change == null || validLeaseChange(v.change))
     && (v.outage == null || (object(v.outage) && nullableInteger(v.outage.startedAt)
       && integer(v.outage.continuousSeconds) && integer(v.outage.weekSeconds)

@@ -236,6 +236,8 @@ export type ClientLeaseTermFields = {
   nextPriceMinor?: number | null;
   followingMonthAt?: number;
 
+  /** Deadline to fund a paused paid rental, in Unix seconds. */
+  suspensionEndsAt?: number | null;
   /** End of the paid month, once one is paid and the contract still runs. */
   paidThrough?: number | null;
   /** The next wallet charge: only a running rental set to renew. */
@@ -267,6 +269,7 @@ export function clientLeaseTerm(lease: ClientLeaseTermFields & { state: string; 
       ? { labelKey: "clientMarket.term.ended", params: { date: lease.endedAt } }
       : { labelKey: "clientMarket.term.ending", params: {} };
   }
+  if (lease.suspensionEndsAt) return null;
   if ((lease.trialSecondsRemaining ?? 0) > 0) return { labelKey: "clientMarket.term.trial", params: { seconds: lease.trialSecondsRemaining! } };
   if (lease.nextChargeAt) return { labelKey: "clientMarket.term.nextCharge", params: { date: lease.nextChargeAt } };
   if (lease.paidThrough) return { labelKey: "clientMarket.term.paidThrough", params: { date: lease.paidThrough } };

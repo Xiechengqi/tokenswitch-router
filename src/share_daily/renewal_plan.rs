@@ -146,7 +146,7 @@ fn project(
     preview: Option<&str>,
     mut bell: Option<(&Holds, &mut List)>,
 ) -> Result<Plan> {
-    use crate::market_platform_contracts::{due_funding_claims_tx, suspension_terminate_days};
+    use crate::market_platform_contracts::{due_funding_claims_tx, suspension_deadline};
     use crate::share_market::rentals::RENEWAL_BLOCKED;
     use FinanceScope::*;
     let holds = bell.as_ref().map_or(&Holds::Clear, |b| b.0);
@@ -163,23 +163,24 @@ fn project(
         let sql = format!("SELECT rental.id,{RENEWAL_BLOCKED},CASE WHEN rental.status='suspended'
                 AND rental.paid_started_at IS NOT NULL AND rental.suspension_cause IS NOT 'finance_hold'
                 THEN rental.suspended_at END,
-                ({safe} AND {} AND {})
+                ({safe} AND {} AND {}), rental.product_kind
             FROM market_platform_contracts rental WHERE rental.buyer_user_id=?1
               AND rental.status IN ('active','trialing','suspended','ending')",
             holds.safe(Provider("rental.provider_user_id")),holds.safe(Contract("rental.id")));
-        for (id, blocked, suspended, allowed) in rows(c, &sql, params![buyer], |r| {
+        for (id, blocked, suspended, allowed, product) in rows(c, &sql, params![buyer], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, bool>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, bool>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })? {
-            contracts.insert(id, (blocked, suspended, allowed));
+            contracts.insert(id, (blocked, suspended, allowed, product));
         }
     }
     for claim in claims {
-        let Some((blocked, suspended, true)) = contracts.remove(&claim.contract_id) else {
+        let Some((blocked, suspended, true, product)) = contracts.remove(&claim.contract_id) else {
             continue;
         };
         if claim.due_at <= now {
@@ -188,10 +189,9 @@ fn project(
                 && committed > available
                 && let Some(at) = suspended
             {
-                let by = DateTime::parse_from_rfc3339(&at)
-                    .map_err(|_| AppError::Internal("invalid suspension time".into()))?
-                    .timestamp_millis()
-                    + suspension_terminate_days() * DAY_MS;
+                let since = DateTime::parse_from_rfc3339(&at)
+                    .map_err(|_| AppError::Internal("invalid suspension time".into()))?;
+                let by = suspension_deadline(&product, since.to_utc()).timestamp_millis();
                 if by > ts {
                     recovery = Some(recovery.map_or(by, |prior| prior.min(by)));
                     lease_count += 1;

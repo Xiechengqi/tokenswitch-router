@@ -35,13 +35,76 @@ fn count(c: &Connection, sql: &str) -> i64 {
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+fn check_exit(c: &Connection, reason: &str) {
+    assert_eq!(c.query_row("SELECT reason FROM client_market_terminations WHERE compensation_cap_units=0 AND compensation_units=0",[],|r|r.get::<_,String>(0)).unwrap(),reason);
+}
+
+#[test]
+fn suspended_workspace_is_kept_until_timeout_with_or_without_a_price_change() {
+    for changed in [false, true] {
+        let (c, id) = paid();
+        if changed {
+            pending(&c, 1200, true);
+        }
+        close(&c, &id);
+        assert!(!wallet::renew_monthly_contract_tx(&c, &id, END).unwrap());
+        let until = seconds(END) + 24 * 3600;
+        assert!(!reconcile::lease_cycle_tx(&c, until - 1).unwrap());
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM online_client_leases WHERE state='active' AND cutoff_at IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM online_client_operations WHERE json_extract(request_json,'$.action.operation')='fence'"
+            ),
+            0
+        );
+        funds(&c, 1200);
+        let at = reconcile::iso(until).unwrap();
+        assert!(!wallet::resume_suspended_contract_tx(&c, &id, &at).unwrap());
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM market_platform_contracts WHERE status='ending' AND suspended_at IS NULL"
+            ),
+            1
+        );
+        assert!(reconcile::lease_cycle_tx(&c, until).unwrap());
+        check_exit(&c, "insufficient_funds");
+        crate::client_market_termination::cleanup_confirmed_tx(&c, LEASE, "host-1", &at).unwrap();
+        assert_eq!(
+            count(&c, "SELECT returned_units FROM client_market_terminations"),
+            0
+        );
+        assert_eq!(
+            wallet_snapshot_tx(&c, "buyer").unwrap().available_units,
+            1200 * UNIT
+        );
+        crate::market_wallet::reconcile_wallet_tx(&c, "buyer").unwrap();
+    }
+}
+
+#[test]
+fn provider_can_reclaim_a_paused_client_without_a_penalty() {
+    let (c, id) = paid();
+    close(&c, &id);
+    assert!(!wallet::renew_monthly_contract_tx(&c, &id, END).unwrap());
+    let _ = reclaim(&c, "notice", seconds(END) + 1).unwrap();
+    check_exit(&c, "provider_reclaim");
+}
+
 #[test]
 fn agreed_price_is_charged_once_per_month_including_late_restart_and_resume() {
     for pause in [false, true] {
         let (c, id) = paid();
         pending(&c, 1200, true);
         close(&c, &id);
-        let retry = "2026-02-01T00:12:00+00:00";
+        let retry = "2026-02-01T23:59:00+00:00";
         if pause {
             assert!(!wallet::renew_monthly_contract_tx(&c, &id, END).unwrap());
             assert_eq!(
@@ -84,7 +147,7 @@ fn agreed_price_is_charged_once_per_month_including_late_restart_and_resume() {
             ),
             1000 * UNIT
         );
-        let next = "2026-03-01T00:12:00+00:00";
+        let next = "2026-03-01T23:59:00+00:00";
         wallet::settle_monthly_segment_tx(&c, &id, "served2", retry, next, true, next).unwrap();
         assert!(wallet::renew_monthly_contract_tx(&c, &id, next).unwrap());
         assert_eq!(
@@ -114,6 +177,8 @@ fn unapproved_increase_expires_even_after_restart_without_debit_or_refund() {
         ),
         1
     );
+    assert!(reconcile::lease_cycle_tx(&c, seconds(END) + 600).unwrap());
+    check_exit(&c, "client_price_unconfirmed");
     assert_eq!(count(&c, "SELECT count(*) FROM market_platform_periods"), 1);
     assert_eq!(
         count(&c, "SELECT refunded_units FROM market_platform_periods"),

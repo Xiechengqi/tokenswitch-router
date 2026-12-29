@@ -202,20 +202,21 @@ pub(super) fn schedule_tx(
     // running trial is made trial-only (below) — the current paid month, the
     // trial's remaining time, or a fixed free term. Open-ended free rentals
     // have none (grant_until is only a rolling window for them).
-    let (installation, state, buyer, cutoff, pending, paid_end): (String, String, String, Option<i64>, bool, Option<i64>) = tx
+    let (installation, state, buyer, cutoff, pending, paid_end, paused): (String, String, String, Option<i64>, bool, Option<i64>, bool) = tx
         .query_row(
             "SELECT r.installation_id,r.state,r.buyer_id,r.cutoff_at,
                     r.reclaim_effective_at IS NOT NULL AND r.reclaim_cancelled_at IS NULL,
                     CASE WHEN c.id IS NULL AND q.free_days IS NOT NULL THEN r.grant_until
                          WHEN c.status IN ('pending_activation','trialing') AND c.paid_started_at IS NULL
                               AND c.trial_seconds_remaining>0 THEN unixepoch()+c.trial_seconds_remaining
-                         WHEN c.status='active' THEN unixepoch(p.period_end) END
+                         WHEN c.status='active' THEN unixepoch(p.period_end) END,
+                    c.status IS 'suspended' AND c.paid_started_at IS NOT NULL AND c.suspension_cause IS NULL
                FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
                LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
                LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
               WHERE r.id=?1 AND r.seller_id=?2 AND r.released_at IS NULL",
             params![lease, seller_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()
         .market()?
@@ -252,7 +253,7 @@ pub(super) fn schedule_tx(
     let at_end = v.mode == "period_end";
     let effective = if at_end {
         price_changes::reclaim_at_tx(tx, lease, now)?
-    } else if v.mode == "immediate" || state == "starting" {
+    } else if v.mode == "immediate" || state == "starting" || paused {
         now
     } else {
         match paid_end {
