@@ -2,6 +2,7 @@ import { ApiError } from "@/lib/api";
 import { messages, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { faceLabel, money, voucherReopenReason } from "@/lib/market-vouchers";
 import { formatMinorUsd, topupBounds } from "@/lib/market-wallet-money";
+import { passwordLimitText, retrySeconds } from "@/lib/password-limit";
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
 
@@ -203,18 +204,8 @@ function buyingErrorText(
   return undefined;
 }
 
-function retrySeconds(cause: unknown) {
-  const seconds = (cause as { details?: { retryAfterSeconds?: unknown } } | null)?.details?.retryAfterSeconds
-    ?? (cause instanceof ApiError ? cause.retryAfterSeconds : undefined);
-  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 0;
-}
-
 function codeText(cause: unknown, code: string, t: Translate) {
-  if (code === "PASSWORD_RATE_LIMITED") {
-    const minutes = Math.ceil(retrySeconds(cause) / 60);
-    if (!minutes) return t("moneyError.passwordLater");
-    return t(minutes === 1 ? "moneyError.passwordMinute" : "moneyError.password", { minutes });
-  }
+  if (code === "PASSWORD_RATE_LIMITED") return passwordLimitText(cause, t);
   if (cause instanceof ApiError && code === "MARKET_TOPUP_AMOUNT_OUT_OF_RANGE") {
     const range = topupBounds(cause.details);
     return range ? t("marketWallet.error.amountOutOfRange", {
