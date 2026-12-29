@@ -1315,7 +1315,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 
 `GET /v1/me/model-routing/traffic?after=<cursor>&instance=<instanceId>`，Session 鉴权，`Cache-Control: no-store`，实现在 `src/model_route_traffic.rs`。
 
-**记录范围：** 返回当前用户经统一入口发出、且已解析出请求模型的推理请求；每次执行记一条事件。不记录直连 Share URL、模型列表、`/test` 诊断，也不记录认证、路径、请求体或缺少模型等更早的拒绝。规则解析阶段被拒的请求（未配置、首选不可用等）记为已结束的事件，带 `statusCode`/`errorCode`，没有 `routeId`。
+**记录范围：** 返回当前用户经统一入口发出、且已解析出请求模型的推理请求。每次执行记一条事件。不记录直连 Share URL、模型列表、`/test` 诊断，也不记录认证、路径、请求体或缺少模型等更早的拒绝。站点内容审核或规则解析阶段被拒的请求记为已结束的事件，带 `statusCode` 和 `errorCode`，没有 `routeId`。请求页按错误码区分审核未通过、没有匹配的规则、权限撤销、接口不支持和 Share 不可用。
 
 **存储与容量：** 只在进程内存中保存，按结束时间保留 15 分钟，仍在进行中的事件一直保留。每个用户最多 200 条；全局最多 20,000 条，满时淘汰事件最多那个用户的最早事件；最多 4,096 个用户，满时不再记录新用户，也不驱逐已有用户。重启后清空，多实例之间互不可见。
 
@@ -1325,13 +1325,18 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - 规则：`appType`、`requestedModel`、`routeId`、`revision`、`matchedWildcard`。
 - Agent：`agentKey`（识别出的 Agent，仅观察时也填写）、`variant`、`conflict`、`matchedLayer`（`agent` / `default`，未命中规则时为 null）、`inherited`、`ruleset`、`observed`（指纹识别出 Agent 但 Owner 模式不是 `route`，未参与选层）。旧 Router 不返回这些字段，客户端按缺省值（null / false / `none`）解析。
 - 进度：`startedAt`、`phase`，以及最终 `statusCode`、`errorCode`。
-- 可选的 `answerEnd` 说明收到 2xx 后的回答结果。`upstream_error` 表示回答到一半失败，`timeout` 表示等待内容超时，`connection_lost` 表示和 Share 的连接断开，`ended_early` 表示协议错误或缺少必要的结束事件。这四种都计入失败，保留原状态码。`client_left` 表示工具先断开（包括等响应头时），不算失败，也不计入成功率分母。答完时省略该字段。旧 Router 缺少该字段时，页面沿用原来的阶段和状态码判断。
+- 可选的 `answerEnd` 说明回答如何结束，保留原状态码。`upstream_error` 表示回答到一半失败，`timeout` 表示等待内容超时，`connection_lost` 表示和 Share 的连接断开，`ended_early` 表示协议错误或缺少必要的结束事件。这四种都算请求和 Share 失败。
+- 收到 2xx 后，`rejected` 表示回答里报错、请求被拒绝，只算请求失败。`too_long` 表示回答达到时长上限而中断，算请求和 Share 失败。两者都不增加或清除「没答完」记录。
+- `client_left` 表示工具先断开（包括等响应头时），不算失败，也不计入成功率分母。答完或无法判定是否答完时省略 `answerEnd`。`incomplete`、`interrupted`、`cancelled` 等流结束信号不生成该字段。缺少该字段时，页面沿用阶段和状态码判断。
 - 落点：`targetShareId`、`position`、`continuedSearch`，以及 `attempts`（与 `/test` saved_route 结构相同，最多 6 项）。
 - `attempts[].reason` 可选。Router 等待响应头超时为 `no_response`，保留 `statusCode: 504`，计入该 Share 的失败数。请求页按这一步的 `durationMs` 显示等待秒数。非流式请求和缩短等待的尝试也标明原因，Client 或上游返回的 504 不标记。
-- 因额度用完返回 403 时为 `quota`，保留 `statusCode: 403`。该次尝试不计入 Share 的失败数。仅因额度切换且最终答完的请求算成功，不进入失败筛选。最终返回 403 的请求仍算失败。缺少 `reason` 的旧记录沿用原判断。
+- `quota` 表示额度用完（403），`tools` 表示不提供请求里的内置工具，`rejected` 表示上游拒绝了请求本身，`own_limit` 表示用户同时发出的请求已达上限。这四种尝试和状态码为 400、413、422 的尝试均不计入 Share 失败数。原因不明时省略 `reason`，旧记录仍可按状态码判断。
+- `busy` 表示正忙、没有空位。收到正忙响应（`outcome: "response"`）算 Share 失败。排队后仍未发出（`outcome: "busy"`）可带 `own_limit` 或 `busy`，和其他跳过项一样，不计入 Share 的转发数和失败数。
 - 耗时：`headersMs`（到最终响应头）、`durationMs`（到正文结束）。
 
-事件不含正文、Key、IP、邮箱或上游错误内容。
+整条请求按最终结果计算成功率。最终失败仍计入成功率分母，并出现在「只看有失败的」里。仅因请求本身或额度问题换到下一份 Share 并成功的请求不进入失败筛选。
+
+新增原因仅供页面显示，不改变路由决策或工具收到的响应。事件不含正文、Key、IP、邮箱或上游错误内容。
 
 **阶段（`phase`）：**
 

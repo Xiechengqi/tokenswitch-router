@@ -3623,6 +3623,29 @@ fn upload_failure(status: StatusCode, headers: &HeaderMap) -> bool {
     )
 }
 
+/// Display only. Keep unknown codes (including unrelated Share errors) out of the trace.
+fn model_route_attempt_reason(
+    code: Option<&str>,
+    tools: bool,
+    request_rejected: bool,
+) -> Option<&'static str> {
+    if tools {
+        return Some("tools");
+    }
+    if request_rejected {
+        return Some("rejected");
+    }
+    match code? {
+        "tokenswitch_user_concurrency_limit_exceeded" => Some("own_limit"),
+        "tokenswitch_share_concurrency_limit_exceeded"
+        | "tokenswitch_provider_account_concurrency_limit_exceeded"
+        | "tokenswitch_image_concurrency_limit_exceeded"
+        | "tokenswitch_free_share_ip_concurrency_limit_exceeded"
+        | "value_quota_busy" => Some("busy"),
+        _ => None,
+    }
+}
+
 /// Statuses that move a request on to the next target.
 fn model_route_status_is_failoverable(status: StatusCode) -> bool {
     matches!(
@@ -4156,6 +4179,17 @@ async fn execute_resolved_model_route(
                 .quotas
                 .success(&resolution.user_id, target_share_id, sent);
         }
+        let code = share_error_code(status, response.headers());
+        let tools = refusals::tools(status, response.headers());
+        let request_rejected = did_forward
+            && (response
+                .extensions()
+                .get::<crate::request_moderation::feedback::Signal>()
+                .is_some()
+                || code.is_some_and(crate::models::is_devin_request_rejection));
+        if attempt.reason.is_none() {
+            attempt.reason = model_route_attempt_reason(code, tools, request_rejected);
+        }
         if response.extensions().get::<share_queue::Busy>().is_some() {
             // No seller attempt. A local wait cannot trip a breaker or turn a
             // different candidate's quota/outage refusal into a purchase.
@@ -4173,13 +4207,6 @@ async fn execute_resolved_model_route(
             continued_search |= !queue.is_empty();
             continue;
         }
-        let request_rejected = did_forward
-            && (response
-                .extensions()
-                .get::<crate::request_moderation::feedback::Signal>()
-                .is_some()
-                || share_error_code(status, response.headers())
-                    .is_some_and(crate::models::is_devin_request_rejection));
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
         // A lost HTTP response does not prove that the selected Client
@@ -4189,7 +4216,6 @@ async fn execute_resolved_model_route(
             && model_route_status_is_failoverable(status);
         // Missing headers affect preference only, never either breaker.
         let transport = response.extensions().get::<TunnelFailure>().is_some();
-        let tools = refusals::tools(status, response.headers());
         let (target_outcome, route_outcome) = if transport || router_timeout || tools || quota {
             (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
         } else {
