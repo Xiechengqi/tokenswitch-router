@@ -187,7 +187,7 @@ fn vouchers(
          WHERE (vo.buyer=?1 AND vo.state='awaiting_payment')
             OR (vo.seller=?1 AND vo.late_state='open' AND vo.seller IS NOT
                 (SELECT e.actor FROM market_voucher_events e WHERE e.object_kind='order'
-                 AND e.object_id=vo.id ORDER BY e.id DESC LIMIT 1))
+                 AND e.object_id=vo.id AND e.action!='askedBuyer' ORDER BY e.id DESC LIMIT 1))
             OR (vo.seller=?1 AND vo.state='paid' AND {seller_safe} AND {buyer_safe} AND {verified}
                 AND NOT EXISTS(SELECT 1 FROM market_voucher_cards k WHERE k.order_id=vo.id AND k.frozen=1))"))?;
     for row in q.query_map(params![user], |r| {
@@ -233,8 +233,13 @@ fn vouchers(
     }
     if owner {
         let count = c.query_row(
-            "SELECT count(*) FROM market_voucher_orders INDEXED BY voucher_open_cases WHERE
-            (state='disputed' OR late_state='open') AND buyer!=?1 AND seller!=?1",
+            "SELECT count(*) + (SELECT count(*) FROM market_financial_risk_events r
+                JOIN market_voucher_orders o ON o.id=r.object_id AND o.buyer=r.subject_id
+                WHERE r.kind='c2c_false_payment' AND o.buyer!=?1 AND o.seller!=?1
+                AND (SELECT action FROM market_voucher_events WHERE object_kind='order'
+                     AND object_id=o.id ORDER BY id DESC LIMIT 1)='appealed')
+             FROM market_voucher_orders INDEXED BY voucher_open_cases WHERE
+             (state='disputed' OR late_state='open') AND buyer!=?1 AND seller!=?1",
             params![user],
             |r| r.get(0),
         )?;

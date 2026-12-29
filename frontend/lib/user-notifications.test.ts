@@ -317,7 +317,8 @@ test("notification center labels cover every category and known new kind in both
 });
 
 const voucher = { quantity: 2, faceMinor: 1000, payMinor: 7200, currency: "CNY", minutes: 10,
-  dueAt: "2026-12-27T16:30:00Z", deliveredBy: "seller", note: "PRIVATE", instructions: "PRIVATE" };
+  dueAt: "2026-12-27T16:30:00Z", deliveredBy: "seller", note: "PRIVATE", instructions: "PRIVATE",
+  reason: "PRIVATE", question: "PRIVATE", appeal: "PRIVATE", email: "PRIVATE@example.test" };
 
 test("voucher notices tell each party and the handler what happened in both languages", () => {
   for (const [action, roles, zh, en] of [
@@ -334,17 +335,24 @@ test("voucher notices tell each party and the handler what happened in both lang
     ["cancelled", "seller", "买家取消了订单", "Buyer cancelled the order"],
     ["expired", "buyer", "订单已超时", "Voucher order expired"],
     ["expired", "seller", "订单超时未付款", "Voucher order expired unpaid"],
-    ["disputed", "buyer seller", "订单已发起争议", "Voucher dispute opened"],
+    ["disputed", "buyer", "卖家对付款有异议", "The seller disputes your payment"],
+    ["disputed", "seller", "买家说已付款，请查收款账户", "The buyer reports payment"],
     ["disputed", "handler", "卡密订单有新争议", "New voucher dispute"],
-    ["escalated", "buyer seller", "逾期未交卡，已转入争议", "Overdue delivery escalated"],
+    ["escalated", "buyer", "卖家逾期没处理，已转给处理人", "The seller missed the deadline"],
+    ["escalated", "seller", "逾期未交卡，已转入争议", "Overdue delivery escalated"],
     ["escalated", "handler", "逾期未交卡，争议待处理", "Overdue voucher delivery needs review"],
     ["late", "seller", "买家报告了迟到付款", "Buyer reported a late payment"],
     ["late", "handler", "迟到付款待核对", "Late payment needs review"],
-    ["returned", "buyer seller", "争议已处理，卡密已归还卖家", "Dispute resolved: vouchers returned"],
+    ["returned", "buyer", "裁决：卡密归还卖家", "Decision: vouchers returned to the seller"],
+    ["returned", "seller", "争议已处理，卡密已归还卖家", "Dispute resolved: vouchers returned"],
     ["falsePayment", "buyer seller", "已核实虚假付款", "False payment confirmed"],
     ["clearRestriction", "buyer seller", "本单的买家限制已解除", "Buyer restriction cleared"],
     ["lateClosed", "buyer seller", "迟付案件已结案", "Late payment case closed"],
     ["note", "buyer seller", "订单有新证据", "Evidence added to the order"],
+    ["note", "handler", "订单有新回应", "New reply on a voucher order"],
+    ["asked", "buyer seller", "处理人有问题要你回答", "The handler has a question for you"],
+    ["appealed", "handler", "买家申诉", "Buyer appeal"],
+    ["upheld", "buyer", "维持原判", "Decision upheld"],
   ]) {
     for (const role of roles.split(" ")) {
       for (const locale of ["zh-CN", "en"]) {
@@ -354,6 +362,14 @@ test("voucher notices tell each party and the handler what happened in both lang
         assert.ok(notice.summary);
         const text = notice.title + notice.summary;
         assert.doesNotMatch(text, /PRIVATE|undefined|\{|Invalid Date/);
+        if (action === "disputed" && role !== "handler") {
+          assert.ok(text.includes(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(voucher.dueAt))));
+          assert.match(text, locale === "en" ? /without your reply/ : /处理人可以直接裁决/);
+        }
+        if (["disputed", "escalated"].includes(action) && role === "buyer")
+          assert.match(text, locale === "en" ? /transaction ID/ : /付款时间和流水号/);
+        if (action === "returned" && role === "buyer")
+          assert.match(text, locale === "en" ? /Open the order to see why/ : /打开订单看理由/);
         if (action === "paymentReminder")
           assert.match(text, locale === "en" ? /10 min.*I have paid/ : /10 分钟后作废。已转账请点「我已付款」/);
         if (action === "expired" && role === "buyer")
@@ -382,7 +398,8 @@ test("voucher amounts and receipts distinguish a seller delivery from an award",
   for (const locale of ["zh-CN", "en"]) {
     const award = voucherOrderNotice({ ...delivery, deliveredBy: "handler" }, locale);
     assert.ok(award);
-    assert.match(award.title, /争议已处理：卡密交给买家|vouchers awarded to the buyer/);
+    assert.match(award.title, /裁决：卡密交给买家|vouchers awarded to the buyer/);
+    assert.match(award.summary, /打开订单看理由|Open the order to see why/);
     assert.doesNotMatch(award.summary, /12\.34|已收|receipt/);
   }
 });

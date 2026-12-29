@@ -5,7 +5,7 @@ import { suggestedTokenTopupUnits, walletTopupCheckoutHref, walletTopupHref } fr
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { interpolate, messages, type MessageKey } from "@/lib/i18n";
-import { faceLabel, money } from "./market-vouchers";
+import { faceLabel, money } from "./voucher-text";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
@@ -106,7 +106,7 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   const [title, ...clauses] = lines;
   return {
     title: interpolate(title, { dueAt: facts.dueAt ?? "到期时" }),
-    summary: clauses.map(line => interpolate(line, facts)).filter(line => !line.includes("{")).join(lang === "zh" ? "，" : ". "),
+    summary: clauses.map(line => interpolate(line, facts)).filter(line => !line.includes("{")).join(lang === "en" ? ". " : p.action === "disputed" ? "。" : "，"),
   };
 }
 

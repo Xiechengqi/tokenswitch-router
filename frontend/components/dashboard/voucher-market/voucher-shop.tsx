@@ -543,7 +543,7 @@ function VoucherBuyDialog({
   const price = listing.priceMinor;
   const valid = !gone && !checking && price !== null && n >= 1 && n <= max;
   const limitId = React.useId();
-  const orders = voucherCheckoutOrders(checkout, listing.id, max, t);
+  const orders = voucherCheckoutOrders(checkout, listing.id, max, t, work.refusedOrder);
   const limitText = buyLimitText(limit.reason, max, checkout, orders.reason, t);
   const rate = listing.currency === "CNY" ? pricing.usdCnyRateMicros : null;
   const close = () => {

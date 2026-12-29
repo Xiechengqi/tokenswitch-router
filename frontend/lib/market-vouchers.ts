@@ -38,7 +38,7 @@ export type VoucherAccess = {
 };
 /** Why the account may not place new orders now (`VOUCHER_BUYER_RESTRICTED`). */
 export type VoucherBuyerRestriction =
-  | { reason: "falsePayment" }
+  | { reason: "falsePayment"; orderId?: string | null }
   | { reason: "unpaid"; limit: number; until: string };
 /**
  * The face value the caller may reserve in their next order: the per-order
@@ -174,6 +174,7 @@ export type Order = {
   createdAt: string;
   version: number;
   lateState: string | null;
+  appealPending?: boolean;
   checkDueAt?: string | null;
   escalatesAt?: string | null;
   freeCancelUntil?: string;
@@ -212,7 +213,31 @@ export type OrderDetail = Order & {
   reopenReason?: string | null;
   missingCards?: number;
   parties?: { buyer: string; seller: string };
+  history?: {
+    bought: number;
+    unpaid: number;
+    falsePayments: number;
+    sold: number;
+    onTimePercent?: number;
+    awardsToBuyer: number;
+  };
+  dispute?: VoucherDisputeDetail | null;
 };
+export type VoucherDisputeDetail = {
+  kind: "disputed" | "escalated" | "late";
+  openedBy: "buyer" | "seller" | "system";
+  openedAt: string;
+  buyer: Statement | null;
+  seller: Statement | null;
+  question: Statement | null;
+  questionCount: number;
+  decision: Statement | null;
+  appeal: Statement | null;
+  review: Statement | null;
+  buyerDueAt: string | null;
+  sellerDueAt: string | null;
+};
+type Statement = Pick<OrderEvent, "action" | "at" | "note">;
 export type OrderEvent = {
   id: string;
   action: string;
@@ -276,7 +301,7 @@ export type VoucherCommand =
       action: "order";
       orderId: string;
       version: number;
-      operation: "paid" | "cancel" | "withdraw" | "deliver" | "dispute" | "note" | "late";
+      operation: "paid" | "cancel" | "withdraw" | "deliver" | "dispute" | "note" | "late" | "appeal";
       note?: string;
     }
   | ({ action: "policy" } & VoucherPolicy)
@@ -285,9 +310,10 @@ export type VoucherCommand =
       action: "resolve";
       orderId: string;
       version: number;
-      decision: "deliver" | "return" | "falsePayment" | "closeLate" | "clearRestriction";
+      decision: "deliver" | "return" | "falsePayment" | "closeLate" | "clearRestriction" | "uphold";
       reason: string;
     }
+  | { action: "ask"; orderId: string; version: number; target: "buyer" | "seller" | "both"; question: string }
   | { action: "handler"; email: string; version: number; enabled: boolean }
   | { action: "suspend"; userId: string; version: number; suspended: boolean; reason: string };
 export type VoucherBuy = {
@@ -814,7 +840,12 @@ export function downloadText(name: string, text: string, type = "text/plain") {
  * - `restricted`: buying is paused (`VoucherBuyerAllowance.restriction`).
  */
 export type VoucherBuyLimitReason = "batch" | "stock" | "checking" | VoucherOrderLimitReason;
-export function voucherCheckoutOrders(checkout: VoucherCheckout | null, listingId: string, max: number, t: VoucherText) {
+export function voucherCheckoutOrders(checkout: VoucherCheckout | null, listingId: string, max: number, t: VoucherText, refusedOrder?: string) {
+  const restricted = checkout?.restriction;
+  const id = restricted?.reason === "falsePayment" ? restricted.orderId : refusedOrder;
+  if (voucherId(id)) {
+    return { reason: "", links: [{ id, label: t("View decision", "查看裁决订单") }] };
+  }
   const blocked = checkout?.reason === "openOrders" && max < 1;
   const orders = checkout?.openOrders ?? [];
   const links = blocked

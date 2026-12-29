@@ -1272,6 +1272,60 @@ fn voucher_payment_notices_follow_actual_order_state_before_delivery() {
 }
 
 #[test]
+fn voucher_questions_and_appeals_expire_before_external_delivery() {
+    let c = crate::test_support::database().unwrap();
+    for id in ["user", "seller", "handler"] {
+        crate::market_finance_auth::test_session(&c, id);
+    }
+    c.execute(
+        "INSERT INTO market_voucher_dispute_handlers VALUES('handler',1,1,'seller',?1)",
+        params![AT],
+    )
+    .unwrap();
+    c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+        VALUES('l','seller',100,'USD',90,'Bank','account',1,1,?1)",params![AT]).unwrap();
+    c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,paid_at,created_ip)
+        VALUES('o','l',1,'seller','user',100,1,90,'USD','Bank','account','disputed',?1,?1,?1,'ip')",params![AT]).unwrap();
+    let question = item(
+        "voucher_order_updated",
+        json!({"action":"asked","orderId":"o","role":"buyer","status":"disputed"}),
+    );
+    assert_eq!(purpose(&question), Some("voucher_review"));
+    assert!(notice_current_tx(&c, &question, AT).unwrap());
+    c.execute(
+        "UPDATE market_voucher_orders SET state='returned',version=3 WHERE id='o'",
+        [],
+    )
+    .unwrap();
+    assert!(!notice_current_tx(&c, &question, AT).unwrap());
+    let mut appeal = item(
+        "voucher_order_updated",
+        json!({"action":"appealed","orderId":"o","role":"handler","status":"returned","version":3}),
+    );
+    appeal.recipient_user_id = "handler".into();
+    assert_eq!(purpose(&appeal), Some("voucher_review"));
+    assert!(!notice_current_tx(&c, &appeal, AT).unwrap());
+    c.execute("INSERT INTO market_financial_risk_events VALUES('risk','c2c_false_payment','user','o','{}',?1)",params![AT]).unwrap();
+    assert!(notice_current_tx(&c, &appeal, AT).unwrap());
+    c.execute(
+        "UPDATE market_voucher_orders SET version=4 WHERE id='o'",
+        [],
+    )
+    .unwrap();
+    assert!(!notice_current_tx(&c, &appeal, AT).unwrap());
+    appeal.payload["version"] = json!(4);
+    c.execute("INSERT INTO market_financial_risk_events VALUES('clear','c2c_false_payment_cleared','user','risk','{}',?1)",params![AT]).unwrap();
+    assert!(!notice_current_tx(&c, &appeal, AT).unwrap());
+    assert!(
+        purpose(&item(
+            "voucher_order_updated",
+            json!({"action":"note","role":"handler"})
+        ))
+        .is_none()
+    );
+}
+
+#[test]
 fn voucher_overdue_checks_both_recipients_before_each_channel() {
     let c = crate::test_support::database().unwrap();
     for id in ["user", "seller"] {
