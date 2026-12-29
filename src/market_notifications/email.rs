@@ -187,6 +187,15 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if matches!(
+        item.event_kind.as_str(),
+        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+    ) {
+        url.set_path("/wallet-checkout/");
+        url.query_pairs_mut()
+            .append_pair("topup", field(&item.payload, "orderId")?);
+        return Some(url.to_string());
+    }
     if item.event_kind == "market_maintenance" {
         let product = &item.payload["items"][0];
         let id = field(product, "id")?;
@@ -556,7 +565,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             || refund
             || matches!(
                 item.event_kind.as_str(),
-                "market_maintenance" | "finance_hold"
+                "market_maintenance"
+                    | "finance_hold"
+                    | "topup_credited_received"
+                    | "topup_refunded"
+                    | "topup_duplicate_payment"
             ) =>
         {
             daily = super::bilingual(item).unwrap_or_default();
@@ -1269,6 +1282,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             ("delivered", "buyer") => "Redeem now",
             _ => "View order",
         }
+    } else if matches!(
+        item.event_kind.as_str(),
+        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+    ) {
+        "查看充值单 / View top-up"
     } else if item.event_kind.starts_with("topup_") {
         "View top-up"
     } else if item.event_kind == "earnings_converted" {
