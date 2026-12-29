@@ -1,4 +1,4 @@
-//! Process-local session affinity for explicit model routes.
+//! Session affinity for explicit model routes.
 //!
 //! A conversation that moves between targets loses the upstream prompt cache
 //! of every account it leaves. The route queue therefore keeps a session on
@@ -6,9 +6,12 @@
 //! saved order (or, for `balanced` routes, from the least-used target).
 //! Session keys are hashed before they are stored; nothing else about the
 //! request is kept. Bounded (globally and per user, least recently used
-//! first), idle entries expire after an hour, and the state is lost on
-//! restart like the circuit breakers. Every operation is logarithmic or
-//! bounded by the size of one route.
+//! first), idle entries expire after an hour, including time offline. A
+//! background writer saves changed pins to gateway-sessions.json every
+//! 30 seconds and after HTTP drains. Only pins still in the owner's queue
+//! are restored. Requests never touch the file.
+mod persistence;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -135,6 +138,7 @@ struct Inner {
     /// Per-route turn counters for `balanced` routes; bounded by a reset.
     round_robin: HashMap<String, u64>,
     next_seq: u64,
+    dirty: bool,
 }
 
 impl Inner {
@@ -149,6 +153,7 @@ impl Inner {
         let Some(entry) = sessions.sessions.remove(key) else {
             return;
         };
+        self.dirty = true;
         if let Some(count) = sessions.counts.get_mut(&entry.target) {
             *count -= 1;
             if *count == 0 {
@@ -208,6 +213,18 @@ impl RouteAffinity {
         let now = Instant::now();
         let mut inner = self.lock();
         inner.expire(now);
+        Self::assign_at(&mut inner, route, user_id, session, target, now);
+    }
+
+    fn assign_at(
+        inner: &mut Inner,
+        route: &str,
+        user_id: &str,
+        session: SessionKey,
+        target: &str,
+        now: Instant,
+    ) {
+        inner.dirty = true;
         // Re-pinning replaces the old entry and its place in the order.
         inner.remove(route, &session.0);
         // A lost pin only costs one cache miss, never a failed request.

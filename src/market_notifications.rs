@@ -615,6 +615,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "请求中有密钥发给了卖家",
     },
     NotificationKind {
+        kind: "login_password_changed",
+        mandatory: true,
+        subject_en: "Login password changed",
+        subject_zh: "登录密码已修改",
+    },
+    NotificationKind {
         kind: "token_price_blocked",
         mandatory: false,
         subject_en: "Token Market price exceeds your cap",
@@ -665,25 +671,30 @@ pub(crate) fn enqueue_user_notification_tx(
     {
         return Ok(());
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO market_notification_outbox
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO market_notification_outbox
          (id, audience, recipient_user_id, event_kind, object_kind, object_id, dedupe_key,
           payload_json, mandatory, status, next_attempt_at, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', ?10, ?10)",
-        params![
-            Uuid::new_v4().to_string(),
-            audience,
-            recipient_user_id,
-            event_kind,
-            object_kind,
-            object_id,
-            dedupe_key,
-            payload.to_string(),
-            entry.mandatory,
-            time
-        ],
-    )
-    .map_err(db_error("enqueue market notification"))?;
+            params![
+                Uuid::new_v4().to_string(),
+                audience,
+                recipient_user_id,
+                event_kind,
+                object_kind,
+                object_id,
+                dedupe_key,
+                payload.to_string(),
+                entry.mandatory,
+                time
+            ],
+        )
+        .map_err(db_error("enqueue market notification"))?;
+    // A fresh password event is unique. A skipped insert must roll it back.
+    if event_kind == "login_password_changed" && inserted != 1 {
+        return Err(AppError::Internal("password notice was not queued".into()));
+    }
     Ok(())
 }
 
@@ -1765,6 +1776,31 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "share_daily_claim" | "token_claim" => claim_copy(p),
         "usage_high" => Some(crate::token_market::usage_check::copy(p)),
         "secret_exposed" => Some(crate::secret_protection::copy(p)),
+        "login_password_changed" => {
+            let (title_zh, title_en) = if p["firstSet"] == true {
+                ("登录密码已设置", "Login password set")
+            } else {
+                ("登录密码已修改", "Login password changed")
+            };
+            let (zh, en) = if p["source"] == "local_cli" {
+                (
+                    "由站长在服务器上修改。",
+                    "Changed by the operator on the server. ",
+                )
+            } else {
+                ("", "")
+            };
+            Some(LocalizedCopy {
+                title_zh: title_zh.into(),
+                title_en: title_en.into(),
+                zh: format!(
+                    "{zh}所有旧登录已退出。如果不是你改的，请立即用邮箱验证码登录并重设密码。"
+                ),
+                en: format!(
+                    "{en}All previous sessions were signed out. If this wasn't you, sign in with an email code and reset your password now."
+                ),
+            })
+        }
         "token_price_blocked" | "token_price_up" => {
             crate::token_market::price_notices::copy(event, p)
         }
@@ -1881,6 +1917,11 @@ fn bilingual(item: &Claimed) -> Option<(String, String)> {
 }
 
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
+    if item.event_kind == "login_password_changed" {
+        let notice = email::password_notice(item, dashboard);
+        let text = notice.text(false);
+        return (notice.title, text);
+    }
     if let Some(notice) = market_copy::notice(item, dashboard) {
         let text = notice.text(item.event_kind.starts_with("token_balance_"));
         return (notice.title, text);

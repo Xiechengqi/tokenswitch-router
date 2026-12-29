@@ -850,7 +850,8 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
     for event in KINDS
         .iter()
         .map(|entry| entry.kind)
-        .filter(|event| *event != "email_check")
+        // Neither is a receipt. The password notice keeps its own subject and has its own test.
+        .filter(|event| !matches!(*event, "email_check" | "login_password_changed"))
         .chain(["refund_status"])
     {
         let english = ([

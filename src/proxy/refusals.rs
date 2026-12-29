@@ -264,6 +264,7 @@ pub(super) enum Cause {
     Unavailable,
     Busy,
     Blocked,
+    History,
     Http(u16),
 }
 
@@ -275,6 +276,8 @@ struct Hint {
     app: String,
     lang: Language,
     cause: Cause,
+    // A completed gateway JSON peek can also settle the final 400 hint.
+    needs_history_hint: Option<bool>,
     attempts: Vec<(String, Cause)>,
     total: usize,
     original: Option<(&'static str, Value)>,
@@ -303,6 +306,7 @@ pub(super) fn tag(
             app: app(parts),
             lang: Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)),
             cause,
+            needs_history_hint: None,
             attempts: Vec::new(),
             total: 0,
             original: None,
@@ -360,7 +364,7 @@ pub(super) fn model_denied(status: u16, header: Option<&str>, body: &Value) -> b
             && message.contains("is not found for API version")
 }
 
-pub(super) async fn no_model(parts: &Parts, r: &mut Response) -> bool {
+pub(super) async fn queue_refusal(parts: &Parts, r: &mut Response) -> Option<&'static str> {
     const LIMIT: usize = 64 * 1024;
     let status = r.status();
     let headers = r.headers();
@@ -372,7 +376,7 @@ pub(super) async fn no_model(parts: &Parts, r: &mut Response) -> bool {
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
             .is_some_and(|len| len > LIMIT as u64)
     {
-        return false;
+        return None;
     }
     let json = headers
         .get(header::CONTENT_TYPE)
@@ -384,18 +388,31 @@ pub(super) async fn no_model(parts: &Parts, r: &mut Response) -> bool {
                 || mime.starts_with("application/") && mime.ends_with("+json")
         });
     let body = if json {
-        let Some(body) = peek_json(r.body_mut(), LIMIT).await else {
-            return false;
-        };
-        body
+        peek_json(r.body_mut(), LIMIT).await?
     } else {
         Value::Null
     };
+    if status == StatusCode::BAD_REQUEST {
+        let codes = [
+            share_error_code(status, r.headers()),
+            body["error"]["code"].as_str(),
+            body["code"].as_str(),
+        ];
+        let encrypted = codes.contains(&Some(ENCRYPTED));
+        let history = encrypted || codes.contains(&Some("conversation_history_unreadable"));
+        if json && let Some(hint) = r.extensions_mut().get_mut::<Hint>() {
+            hint.needs_history_hint = Some(encrypted);
+        }
+        if history {
+            return Some("history");
+        }
+    }
     model_denied(
         status.as_u16(),
         share_error_code(status, r.headers()),
         &body,
     )
+    .then_some("no_model")
 }
 
 /// Keep the prefix and the stream outside the timeout. The first frame we
@@ -498,17 +515,20 @@ pub(super) fn summarize(
     for a in trace.iter().filter(|a| a.outcome != "budget_exhausted") {
         hint.total += 1;
         if hint.total <= 3 {
-            let cause = Some(Cause::Blocked)
-                .filter(|_| a.reason == Some("no_model"))
-                .or_else(|| reasons.get(&a.target_share_id).copied())
-                .unwrap_or_else(|| match a.outcome {
-                    "offline" => Cause::Offline(false),
-                    "unauthorized" | "app_unavailable" => Cause::Access,
-                    "busy" => Cause::Busy,
-                    "model_blocked" => Cause::Blocked,
-                    "response" => Cause::Http(a.status_code.unwrap_or(503)),
-                    _ => Cause::Unavailable,
-                });
+            let cause = match a.reason {
+                Some("no_model") => Some(Cause::Blocked),
+                Some("history") => Some(Cause::History),
+                _ => None,
+            }
+            .or_else(|| reasons.get(&a.target_share_id).copied())
+            .unwrap_or_else(|| match a.outcome {
+                "offline" => Cause::Offline(false),
+                "unauthorized" | "app_unavailable" => Cause::Access,
+                "busy" => Cause::Busy,
+                "model_blocked" => Cause::Blocked,
+                "response" => Cause::Http(a.status_code.unwrap_or(503)),
+                _ => Cause::Unavailable,
+            });
             hint.attempts.push((a.target_share_id.clone(), cause));
         }
     }
@@ -532,6 +552,7 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
             Cause::Unavailable => Refusal::Unavailable.short(),
             Cause::Busy => ("busy", "繁忙"),
             Cause::Blocked => ("model unavailable", "模型不可用"),
+            Cause::History => ("can't open this conversation", "打不开这段对话"),
             Cause::Http(status) => {
                 en.push(format!("{name} HTTP {status}"));
                 zh.push(format!("{name} 返回 {status}"));
@@ -628,6 +649,10 @@ async fn history_hint(mut r: Response, app: &str, lang: Language) -> Response {
         *r.body_mut() = Body::from(bytes);
         return r;
     }
+    history_message(r, app, lang)
+}
+
+fn history_message(r: Response, app: &str, lang: Language) -> Response {
     let en = "Another account wrote part of this conversation. This Share can't open it. Start a new conversation. The seller can prevent this by updating Client.";
     let zh = "这段对话有一部分是另一个账号写的，这份 Share 打不开。请新开一段对话。卖家升级 Client 后不会再出现。";
     let message = match lang {
@@ -644,7 +669,11 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
     let stopped = r.extensions_mut().remove::<overflow::Stopped>();
     let Some(mut hint) = hint else { return r };
     if matches!(hint.cause, Cause::Http(400)) && r.status() == StatusCode::BAD_REQUEST {
-        return history_hint(r, &hint.app, hint.lang).await;
+        return match hint.needs_history_hint {
+            Some(true) => history_message(r, &hint.app, hint.lang),
+            Some(false) => r,
+            None => history_hint(r, &hint.app, hint.lang).await,
+        };
     }
     let local_summary = matches!(hint.cause, Cause::Busy | Cause::Blocked);
     if r.status().is_success()

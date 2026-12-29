@@ -304,6 +304,12 @@ async fn main() -> Result<()> {
         federation.clone(),
     )?;
     let store = AppStore::new(&config)?;
+    store.restore_gateway_sessions(&config.data_dir).await;
+    match alerting.store().open_email_failure().await {
+        Ok(Some(details)) => store.platform_email.resume(&details),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "open email alert could not be resumed"),
+    }
     // A missing master key may be generated only for a database that has never
     // stored payment credentials; otherwise every stored secret would become
     // unreadable without any visible error.
@@ -653,13 +659,22 @@ async fn main() -> Result<()> {
             Ok(())
         },
     );
-    let (moderation_stop, moderation_stopped) = watch::channel(false);
+    // Keep both writers alive through the last HTTP request.
+    let (writers_stop, writers_stopped) = watch::channel(false);
+    let session_writer = background_task_health.spawn_loop(
+        "gateway session writer",
+        state
+            .store
+            .route_affinity
+            .clone()
+            .run_writer(config.data_dir.clone(), writers_stopped.clone()),
+    );
     let moderation_writer = background_task_health.clone().spawn(
         "moderation event writer",
         crate::request_moderation::run_writer(
             request_moderation.clone(),
             state.store.clone(),
-            moderation_stopped,
+            writers_stopped,
         ),
     );
     let protection_task = spawn_background_task(
@@ -1170,8 +1185,9 @@ async fn main() -> Result<()> {
         }
     };
 
-    let _ = moderation_stop.send(true);
+    let _ = writers_stop.send(true);
     let mut background_tasks = vec![
+        ("gateway session writer", session_writer),
         ("moderation event writer", moderation_writer),
         ("Router federation", federation_task),
         ("Router upgrade recovery", upgrade_recovery_task),

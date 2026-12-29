@@ -17,7 +17,7 @@ import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import type { AlertCriteria } from "@/components/market/alerts/messages";
 import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
-import { Block, choice, chosen, Discount, discountText, FixedModel, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
+import { Block, choice, chosen, Discount, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
 import { BuyerAccess } from "./access";
 import { shareReason } from "./messages";
 import { offerShare } from "./share";
@@ -290,7 +290,7 @@ export function Shop({
               <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
                   <div className="contents min-w-0 lg:block">
-                    <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
+                    <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}<InterruptionTag steady={item.steady} w={w} /><PrivateRecord days={item.privateDays} /></>}>
                       <span className="flex min-w-0 items-center gap-2">
                         <span className="truncate">{item.shareName}</span>
                         <button

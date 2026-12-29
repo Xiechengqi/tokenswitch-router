@@ -151,7 +151,7 @@ test("the failure filter ignores request-specific switches but keeps final error
   const ok = { ...quota, targetShareId: "b", position: 1, reason: undefined, statusCode: 200 };
   for (const [statusCode, reason] of [
     [403, "quota"], [403, "tools"], [403, "rejected"], [429, "own_limit"],
-    [403, "no_model"], [404, "no_model"],
+    [400, "history"], [403, "no_model"], [404, "no_model"],
     [400, undefined], [413, undefined], [422, undefined],
   ] as const) {
     const attempt = { ...quota, statusCode, reason };

@@ -258,11 +258,11 @@ SSH 转发通道建立超时（默认 15 秒）时，Router 立即断开该通�
 
 ### 用户登录与密码救援
 
-Router 默认邮箱验证码登录，可选密码登录。`store::password_auth` 使用 Argon2id（64 MiB / t=3 / p=1），限制两个并发计算任务，并在计算前持久化邮箱、来源、设备与全局尝试预算。网页改密和本机 CLI 共用 credential version-CAS 事务，同时写 hash、撤销全部旧 Session（含 refresh 宽限）、审计与邮件 outbox；不改变 API Token、角色或资金。
+Router 默认邮箱验证码登录，可选密码登录。`store::password_auth` 使用 Argon2id（64 MiB / t=3 / p=1），限制两个并发计算任务，并在计算前持久化邮箱、来源、设备与全局尝试预算。网页改密和本机 CLI 共用版本校验事务，更新密码哈希、撤销全部旧 Session（含 refresh 宽限）、记录审计，并在 `market_notification_outbox` 写入一条 `login_password_changed`。入队失败时事务回滚。改密不改变 API Token、角色或资金。
 
 `user_sessions` 保存真实认证方式、原始邮箱验证时间和登录事件 ID。刷新仅继承这些事实，不续期最近 10 分钟的邮箱证明。旧 Session 不追认新证明。Session 解析和 refresh 使用权威数据库写事务检查 `auth_version`，包括 Turso 委派到主库的事务读取。
 
-`user_cli` 通过受限本机 Unix socket 在线管理任意已有用户；只有 root／服务 UID 可用。显式离线模式复用进程锁和项目数据库层，不运行迁移、不建用户、不自动回退写库。安全通知为英文带样式邮件，冻结内容和幂等键，限次退避重试，发送失败不回滚改密。详见 [密码登录与本机管理](password-authentication.md)。
+`user_cli` 通过受限本机 Unix socket 在线管理任意已有用户；只有 root／服务 UID 可用。显式离线模式复用进程锁和项目数据库层，不运行迁移、不建用户、不自动回退写库。每次设置或修改密码，本人的铃铛都会保留一条通知。邮件和已启用的 Telegram 使用英文，发送失败不回滚改密。再次改密会停发此前尚未发出的通知。详见[密码登录与本机管理](password-authentication.md)。
 
 ### SSH 面
 
@@ -437,12 +437,12 @@ Router 拿到进程锁后，`src/run_health.rs` 先读数据目录的 `router-ru
 | `Share Market` | 5s | managed grant、免费期限与 Share 租约状态对账 |
 | `Market wallet delivery` | 5s | 处理钱包合同的试用、服务计费、月租续期与余额不足状态。在线 Client 租约由市场任务按合同状态续期或回收 |
 | `market payments` | 30s（Webhook 可即时唤醒）；Binance Pay 轮询 3s；网关扫描每 10min 检查一次；审计 1h | 充值订单对账与补偿查单、Binance Pay 到账匹配、Provider 收入成熟解锁及自动计入钱包、每日／每周孤儿已付单扫描、财务不变量审计 |
-| `market notifications` | 10s；提醒 1h | 钱包与 Provider 通知 outbox（邮件 / Telegram）；续费与余额不足提醒 |
+| `market notifications` | 10s；提醒 1h | 投递钱包、Provider 和登录密码变更通知（邮件 / Telegram），处理续费与余额不足提醒 |
 | `Market notification tracking` | — | 采集市场通知邮件的 Resend 投递回执（只观测，不触发重发） |
 | `USD/CNY market FX` | 15min | 获取并验证 USD/CNY 展示汇率 |
 | `USD tariff delivery` | — | 向 Server 下发已发布的 Share 美元等值价目并跟踪 ACK |
 | `Router federation` | — | Router 节点发现与对端验证 |
-| `password security notifications` | — | 改密确认邮件 outbox |
+| `password security notifications` | — | 仅处理升级前已排队的改密邮件 |
 | `local user administration` | — | `admin/user-password.sock` 本机用户管理通道 |
 | `Agent detection policy` | 10s | 刷新 Owner 的 Agent 识别策略 |
 | `request moderation` | 30s | 落盘请求审核规则计数并加载其他实例的配置变更 |

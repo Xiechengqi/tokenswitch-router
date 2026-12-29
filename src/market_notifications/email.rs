@@ -183,6 +183,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
+    if item.event_kind == "login_password_changed" {
+        url.set_path("/account/security/");
+        return Some(url.to_string());
+    }
     if item.event_kind == "secret_exposed" {
         if item.payload["tokenMarket"] == true {
             url.set_path("/token-market/");
@@ -519,7 +523,32 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+pub(super) fn password_notice(item: &Claimed, dashboard: &str) -> market_copy::Notice {
+    let source = if item.payload["source"] == "local_cli" {
+        "local_cli (operator on the server)"
+    } else {
+        "web"
+    };
+    market_copy::Notice {
+        title: "Your TokenSwitch login password changed".into(),
+        intro: "All previous login sessions were revoked. If this was not you, sign in with an email code and reset your password, or contact the Router operator.".into(),
+        rows: vec![
+            ("Recorded", field(&item.payload, "notificationTime").unwrap_or_default().into()),
+            ("Source", source.into()),
+        ],
+        cta: "Open TokenSwitch",
+        url: destination(item, dashboard),
+        ..Default::default()
+    }
+}
+
 pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String) {
+    if item.event_kind == "login_password_changed" {
+        let notice = password_notice(item, dashboard);
+        let html = layout(&notice, "Never share your sign-in codes or password.");
+        let text = notice.text(false);
+        return (notice.title, html, text);
+    }
     if let Some(notice) = market_copy::notice(item, dashboard) {
         let footer = "请登录 TokenSwitch 查看最新详情。请勿分享登录验证码或付款凭证。 / Sign in to TokenSwitch for the latest details. Never share sign-in codes or payment credentials.";
         let text = format!("TokenSwitch\n\n{}\n\n{footer}", notice.text(false));

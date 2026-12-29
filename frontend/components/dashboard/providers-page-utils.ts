@@ -1,5 +1,7 @@
 import { ApiError } from "@/lib/api";
 import { buildDashboardHref, DASHBOARD_SHARE_MARKET_PATH } from "@/lib/dashboard-nav";
+import type { MessageKey, MessageValues } from "@/lib/i18n";
+import { percent } from "@/components/market/daily/model";
 import { offerParams } from "@/components/market/daily/route";
 import { PROVIDER_CATEGORY_ORDER, providerCategory } from "@/lib/provider-presentation";
 import type {
@@ -7,6 +9,7 @@ import type {
   MarketProviderDailySupply,
   MarketProviderDetail,
   MarketProviderRankGeneration,
+  MyMarketProvider,
   ShareProviderCategory,
 } from "@/lib/types";
 
@@ -37,7 +40,10 @@ export function hasAvailableSupply({ inventory }: MarketProvider, market: Provid
 }
 
 export function sortedDailySupply(items: MarketProviderDailySupply[]) {
-  return [...items].sort((a, b) => Number(b.available) - Number(a.available) || a.rateMilli - b.rateMilli);
+  return [...items].sort((a, b) =>
+    Number(b.available) - Number(a.available)
+    || (a.available ? Number(a.steady === false) - Number(b.steady === false) : 0)
+    || a.rateMilli - b.rateMilli);
 }
 
 /** Quota left but not `available`: the Share is offline or has all its buyers. */
@@ -124,6 +130,44 @@ export function formatBasisPointScore(value: number | undefined, locale: string)
     minimumFractionDigits: score > 0 && score < 10 ? 1 : 0,
   }).format(score);
   return `${formatted} / 100`;
+}
+
+function paidUptime(service: number, down: number) {
+  return percent((service - down) * 1000 / service);
+}
+
+/** The server reports zero paid time for older rankings and small samples. */
+export function providerUptime({ shareServiceSeconds, shareDownSeconds }: MarketProvider["quality"]) {
+  return shareServiceSeconds ? paidUptime(shareServiceSeconds, shareDownSeconds) : null;
+}
+
+export function rowQuality(provider: MarketProvider, locale: string) {
+  const uptime = providerUptime(provider.quality);
+  if (uptime) return { label: "providers.uptime", value: uptime } as const;
+  if (!isFormallyRanked(provider)) return null;
+  return { label: "providers.component.serviceQuality", value: formatBasisPointScore(provider.components.serviceQualityBps, locale) } as const;
+}
+
+type Translate = (key: MessageKey, values?: MessageValues) => string;
+
+export function downtimeHours(seconds: number, t: Translate) {
+  if (seconds < 3600) return t("providerStanding.lessThanHour");
+  const count = Math.round(seconds / 3600);
+  return t(count === 1 ? "providerStanding.hour" : "providerStanding.hours", { count });
+}
+
+export function standingDowntime({ standing, downtime }: Pick<MyMarketProvider, "standing" | "downtime">, t: Translate) {
+  const quality = standing?.quality;
+  if (!quality?.shareServiceSeconds) return null;
+  const { shareServiceSeconds: service, shareDownSeconds: down } = quality;
+  if ((service - down) / service >= 0.995) return null;
+  return {
+    summary: t("providerStanding.downtime", { duration: downtimeHours(down, t), uptime: paidUptime(service, down) }),
+    shares: (downtime ?? []).map(({ shareName, downSeconds, serviceSeconds }) =>
+      t("providerStanding.downtimeShare", {
+        name: shareName, duration: downtimeHours(downSeconds, t), uptime: paidUptime(serviceSeconds, downSeconds),
+      })),
+  };
 }
 
 /** A formal rank is only safe to show when all public rank fields agree. */
