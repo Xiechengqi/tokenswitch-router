@@ -370,3 +370,64 @@ fn same_day_limit_opt_out_and_a_last_minute_outage() {
     assert_eq!(note_count(&c, "seller", IDLE), 2);
     assert_eq!(notice(&c)["shareId"], "share-b");
 }
+
+#[test]
+fn shop_and_quote_use_one_fresh_bound_observation_without_account_details() {
+    let (c, id) = market();
+    let reset = T + WEEK_MS / 2;
+    let quota = |at: i64, used: i64| {
+        json!({"status":"ok","plan":"Pro 20x","queriedAt":at,
+        "tiers":[{"label":"1w","utilization":used,"resetsAt":time(reset).unwrap(),"limit":123456}]})
+    };
+    let providers = json!({"codex":[
+        {"app":"codex","id":"somebody-else","name":"Other","enabled":true,"quotaBlocked":true,"quota":quota(T,100)},
+        {"app":"codex","id":"private-id","name":"Official","enabled":true,"accountEmail":"private@example.org","quota":quota(T-1,42)}
+    ]});
+    c.execute(
+        "UPDATE shares SET bindings_json='{\"codex\":\"private-id\"}',app_providers_json=?1",
+        params![providers.to_string()],
+    )
+    .unwrap();
+    c.execute("INSERT INTO share_daily_capacity(share_id,window_days,used_milli,metered_picos,observed_ms)
+        VALUES(?1,7,500,'350000000000000',?2)",params![SHARE,T]).unwrap();
+    let runtime = |at, used, blocked| {
+        let value = json!({"codex":{"app":"codex","kind":"official","quota":quota(at,used),"quotaBlocked":blocked}});
+        c.execute(
+            "UPDATE shares SET app_runtimes_json=?1",
+            params![value.to_string()],
+        )
+        .unwrap();
+    };
+    runtime(T - 2, 100, false);
+    let item = || views::catalog(&c, None, 30, None, T).unwrap()["items"][0].clone();
+    let before = item();
+    assert_eq!(
+        before["officialLimits"],
+        json!({"state":"ok","observedMs":T-1,"runsOutMs":null,
+        "windows":[{"name":"seven_day","usedMilli":420,"resetsAtMs":reset}]})
+    );
+    assert!(before["capacity"].is_null());
+    assert_eq!(before["subscriptionLevel"], "Pro 20x");
+    for private in ["@", "private-id", "somebody-else", "123456", "dailyUsd"] {
+        assert!(!before.to_string().contains(private), "{private}");
+    }
+    runtime(T, 86, false);
+    let quote = orders::quote(&c, &buyer("ann"), &id, 30, 7, false, T).unwrap();
+    let tight = item();
+    assert_eq!(tight["officialLimits"]["state"], "tight");
+    assert_eq!(tight["officialLimits"], quote.official_limits);
+    assert_eq!(tight["trial"], true);
+    assert!(tight["blockedReason"].is_null());
+    let seller = views::selling(&c, "seller", T).unwrap();
+    assert_eq!(seller["items"][0]["officialLimits"], quote.official_limits);
+    subscribed(&c, &buyer("ann"), &id, 30, T);
+    assert_eq!(
+        views::mine(&c, &buyer("ann"), T).unwrap()["items"][0]["officialLimits"],
+        quote.official_limits
+    );
+    runtime(T, 100, true);
+    let down = item();
+    assert_eq!(down["blockedReason"], "quota_blocked");
+    assert_eq!(down["officialLimits"]["state"], "full");
+    assert_eq!(down["outageResetMs"], reset);
+}

@@ -10,6 +10,7 @@ fn number(units: Option<i64>) -> String {
 }
 
 struct Shown {
+    limits: limits::Limits,
     name: Option<String>,
     parallel_limit: Option<i64>,
     provider: Value,
@@ -35,9 +36,13 @@ pub(super) fn fixed_model(cap: &crate::share_market::ShareMarketAppCapability) -
         .filter(|_| cap.model_mode == "fixed")
 }
 
-fn shown(c: &Connection, share: &str) -> Result<Shown> {
+fn shown(c: &Connection, share: &str, ts: i64) -> Result<Shown> {
     let name = share_name(c, share)?;
     let bound = daily::share_tx(c, share)?;
+    let limits = bound
+        .as_ref()
+        .map(|s| limits::view(s, ts))
+        .unwrap_or_default();
     let search = search::support(c, share, bound.as_ref())?;
     let parallel_limit = bound.as_ref().and_then(|s| s.parallel_limit);
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
@@ -51,6 +56,7 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
     models.dedup();
     let fixed_model = capability.as_ref().and_then(fixed_model).map(str::to_owned);
     Ok(Shown {
+        limits,
         search,
         name,
         parallel_limit,
@@ -65,7 +71,13 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
 }
 
 /// The reason this many dollars cannot be bought here, if any.
-fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Option<&'static str> {
+pub(super) fn refusal(
+    o: &Offer,
+    policy: &Policy,
+    left: i64,
+    full: bool,
+    wanted: i64,
+) -> Option<&'static str> {
     let min = o.least(policy);
     if full {
         Some("buyers_full")
@@ -197,7 +209,7 @@ pub(crate) fn catalog(
                 Some(buyer) => !own && subscription.is_none() && !orders::tried(c, buyer, &o)?,
                 None => true,
             };
-        let shown = shown(c, &o.share)?;
+        let shown = shown(c, &o.share, ts)?;
         let limit = shown.parallel_limit;
         items.push(json!({
             "id": o.id,
@@ -211,6 +223,8 @@ pub(crate) fn catalog(
             "provider": shown.provider,
             "providerIdentity": shown.identity,
             "subscriptionLevel": shown.subscription_level,
+            "officialLimits": shown.limits.official,
+            "outageResetMs": shown.limits.reset.filter(|_| blocked.as_deref() == Some("quota_blocked")),
             "models": shown.models,
             "fixedModel": shown.fixed_model,
             "totalDailyUsd": o.total,
@@ -264,7 +278,7 @@ fn summary(
 ) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let outage = outage::current(c, &s.share)?;
-    let shown = shown(c, &s.share)?;
+    let shown = shown(c, &s.share, ts)?;
     let today = day_of(ts);
     let used = match week {
         Some(week) => (!s.whole).then(|| week.today()),
@@ -388,6 +402,13 @@ fn summary(
     } else {
         view["speed"] = json!(speed);
         if s.status != "ended" {
+            view["officialLimits"] = shown.limits.official;
+            if outage
+                .as_ref()
+                .is_some_and(|(_, reason)| reason == "quota_blocked")
+            {
+                view["outageResetMs"] = json!(shown.limits.reset);
+            }
             view["maintenance"] = json!(maintenance::view(
                 c,
                 &s.installation,
@@ -711,7 +732,7 @@ pub(super) fn candidates(
         let Some(share) = daily::share_tx(c, &id)? else {
             continue;
         };
-        let shown = shown(c, &id)?;
+        let shown = shown(c, &id, ts)?;
         let listed: Option<String> = c
             .query_row(
                 "SELECT id FROM share_daily_offers WHERE share_id=?1 AND status!='closed'",
@@ -824,7 +845,7 @@ fn offer_view(
     policy: &Policy,
     speeds: &speed::Book,
 ) -> Result<Value> {
-    let shown = shown(c, &o.share)?;
+    let shown = shown(c, &o.share, ts)?;
     let (fees, refunds, commissions, credited, waiting): (
         Option<i64>,
         Option<i64>,
@@ -891,7 +912,7 @@ fn offer_view(
         "outage": outage.is_some(),
         "outageReason": reason,
         "outageSinceMs": outage.as_ref().map(|(start, _)| start),
-        "outageResetMs": if reason == Some("quota_blocked") { daily::quota_reset_tx(c, &o.share, ts)? } else { None },
+        "outageResetMs": shown.limits.reset.filter(|_| reason == Some("quota_blocked")),
         "affectedBuyers": affected,
         "settledUnits": number(fees),
         "refundedUnits": number(refunds),
@@ -900,6 +921,7 @@ fn offer_view(
         "escrowUnits": number(waiting),
         "createdMs": since,
     });
+    view["officialLimits"] = shown.limits.official;
     view["allowWebSearch"] = json!(o.allow_web_search);
     view["webSearch"] = json!(shown.search);
     let performance = speeds.get(&o.id);

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
@@ -13,6 +14,7 @@ use crate::ServerState;
 use crate::db::{OptionalExtension, params};
 use crate::error::AppError;
 use crate::market_provider_rank as rank;
+use crate::share_daily::supply::{self, DailySupply};
 
 const PUBLIC_CACHE_CONTROL: &str = "public, max-age=60, stale-while-revalidate=300";
 const GENERATION_STALE_AFTER_SECS: i64 =
@@ -61,9 +63,13 @@ pub struct MarketProviderRankComponentsView {
     pub supply_breadth_bps: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct MarketProviderInventoryView {
+    pub daily_share_count: i64,
+    pub daily_available_count: i64,
+    pub token_share_count: i64,
+    pub has_token_market: bool,
     pub active_share_count: i64,
     pub available_share_seats: i64,
     pub host_total: i64,
@@ -154,6 +160,7 @@ pub struct MarketProviderClientSupplyView {
 pub struct MarketProviderDetailView {
     #[serde(flatten)]
     pub provider: MarketProviderView,
+    pub daily_supply: Vec<DailySupply>,
     pub share_supply: Vec<MarketProviderShareSupplyView>,
     pub client_supply: Vec<MarketProviderClientSupplyView>,
 }
@@ -173,18 +180,8 @@ struct StoredMetrics {
     fulfillment_successes: i64,
     #[serde(default)]
     fulfillment_total: i64,
-    #[serde(default)]
-    active_share_count: i64,
-    #[serde(default)]
-    available_share_seats: i64,
-    #[serde(default)]
-    host_total: i64,
-    #[serde(default)]
-    idle_host_total: i64,
-    #[serde(default)]
-    country_count: i64,
-    #[serde(default)]
-    app_count: i64,
+    #[serde(flatten)]
+    inventory: MarketProviderInventoryView,
     #[serde(default)]
     performance_samples: i64,
 }
@@ -350,11 +347,12 @@ fn internal_provider_views(
         .map_err(map_db("read public Market Provider rank"))?;
     let mut providers = Vec::with_capacity(rows.len());
     for row in rows {
-        let metrics = serde_json::from_str::<StoredMetrics>(&row.17).map_err(|error| {
+        let mut metrics = serde_json::from_str::<StoredMetrics>(&row.17).map_err(|error| {
             AppError::Internal(format!(
                 "decode published Market Provider metrics failed: {error}"
             ))
         })?;
+        metrics.inventory.update_market_flags();
         let official = official_email.as_deref() == Some(row.2.as_str());
         let public_display_name = public_provider_display_name(&row.0, &row.3);
         providers.push(InternalProviderView {
@@ -384,16 +382,7 @@ fn internal_provider_views(
                 },
                 independent_buyer_count: row.13,
                 observation_days: row.14,
-                inventory: MarketProviderInventoryView {
-                    active_share_count: metrics.active_share_count,
-                    available_share_seats: metrics.available_share_seats,
-                    host_total: metrics.host_total,
-                    idle_host_total: metrics.idle_host_total,
-                    country_count: metrics.country_count,
-                    app_count: metrics.app_count,
-                    has_share_market: metrics.active_share_count > 0,
-                    has_client_market: metrics.host_total > 0,
-                },
+                inventory: metrics.inventory,
                 quality: MarketProviderQualityView {
                     share_probe_successes: metrics.share_probe_successes,
                     share_probe_total: metrics.share_probe_total,
@@ -427,7 +416,7 @@ fn exploration_key(generation_id: &str, provider_id: &str) -> [u8; 32] {
 /// The name Share Market cards show (the subdomain). A Share's own name is
 /// free text that is often its owner's email, so it never leaves here; a
 /// Share without a subdomain gets a stable anonymous label instead.
-fn public_share_name(listing_id: &str, subdomain: &str) -> String {
+pub(crate) fn public_share_name(listing_id: &str, subdomain: &str) -> String {
     let subdomain = subdomain.trim();
     if !subdomain.is_empty() && !subdomain.contains('@') {
         return subdomain.to_string();
@@ -695,7 +684,7 @@ async fn get_market_provider(
 ) -> Result<Response, AppError> {
     let conn = state.store.conn.lock().await;
     let generation = latest_generation_view(&conn, Utc::now())?;
-    let mut provider = published_providers(
+    let provider = published_providers(
         &conn,
         &generation.id,
         state.config.official_provider_email(),
@@ -704,31 +693,143 @@ async fn get_market_provider(
     .find(|provider| provider.id == id)
     .cloned()
     .ok_or_else(provider_not_found)?;
-    let share_supply = share_supply(&conn, &id)?;
-    let client_supply = client_supply(&conn, &id)?;
+    let live = live_supply(&conn, Some(&id), Utc::now().timestamp_millis())?
+        .remove(&id)
+        .ok_or_else(provider_not_found)?;
     drop(conn);
-    apply_live_inventory(&mut provider.inventory, &share_supply, &client_supply);
-    let detail = MarketProviderDetailView {
-        share_supply,
-        client_supply,
-        provider,
-    };
-    public_json(&headers, &detail)
+    public_json(&headers, &live.detail(provider))
 }
 
-/// The detail lists live supply, so its counts replace the generation's
-/// snapshot: a drawer must not say "3 available" above an empty list.
+#[derive(Default)]
+pub(crate) struct LiveSupply {
+    pub inventory: MarketProviderInventoryView,
+    pub token_only: i64,
+    daily: Vec<DailySupply>,
+    seats: Vec<MarketProviderShareSupplyView>,
+    clients: Vec<MarketProviderClientSupplyView>,
+}
+
+impl LiveSupply {
+    fn detail(self, mut provider: MarketProviderView) -> MarketProviderDetailView {
+        provider.inventory = self.inventory;
+        MarketProviderDetailView {
+            provider,
+            daily_supply: self.daily,
+            share_supply: self.seats,
+            client_supply: self.clients,
+        }
+    }
+}
+
+impl MarketProviderInventoryView {
+    // Older generations store only the seat and host counts.
+    fn update_market_flags(&mut self) {
+        self.has_share_market = self.active_share_count > 0 || self.daily_share_count > 0;
+        self.has_client_market = self.host_total > 0;
+        self.has_token_market = self.token_share_count > 0;
+    }
+}
+
+/// Read live offers once for the generation, or only the requested seller in
+/// detail. Group by Share before counting Token listings that add a supply unit.
+pub(crate) fn live_supply(
+    conn: &crate::db::Connection,
+    only: Option<&str>,
+    ts: i64,
+) -> Result<HashMap<String, LiveSupply>, AppError> {
+    let mut stmt = conn.prepare(
+        "WITH listed(profile,share_id,daily,token) AS (
+            SELECT p.id,o.share_id,1,0 FROM share_daily_offers o
+            JOIN market_provider_profiles p ON p.user_id=o.provider_user_id
+            WHERE (?1 IS NULL OR p.id=?1) AND o.status='active'
+              AND (SELECT sales_enabled FROM share_daily_policy WHERE id=1)
+            UNION ALL
+            SELECT p.id,l.share_id,0,1 FROM token_market_listings l
+            JOIN market_provider_profiles p ON p.user_id=l.seller
+            WHERE (?1 IS NULL OR p.id=?1) AND l.retired_ms IS NULL AND l.applied_ms IS NOT NULL
+              AND l.applied_ms<=?2 AND (l.expires_ms IS NULL OR l.expires_ms>?2)
+              AND (SELECT enabled FROM token_market_settings WHERE id=1)
+        ), items AS (
+            SELECT profile,share_id,MAX(daily) AS daily,MAX(token) AS token
+            FROM listed GROUP BY profile,share_id
+        )
+        SELECT p.id,p.user_id,MAX(i.daily),
+               COUNT(DISTINCT CASE WHEN i.token THEN i.share_id END),
+               COUNT(DISTINCT CASE WHEN i.token AND NOT i.daily THEN i.share_id END),
+               GROUP_CONCAT(DISTINCT b.app_type)
+        FROM market_provider_profiles p
+        LEFT JOIN items i ON i.profile=p.id
+        LEFT JOIN shares s ON s.share_id=i.share_id
+        LEFT JOIN share_bindings b ON b.share_id=s.share_id AND (
+            (b.app_type='claude' AND s.enabled_claude!=0)
+            OR (b.app_type='codex' AND s.enabled_codex!=0)
+            OR (b.app_type='gemini' AND s.enabled_gemini!=0))
+        WHERE p.status IN ('active','paused') AND (?1 IS NULL OR p.id=?1)
+          AND (?1 IS NOT NULL OR i.profile IS NOT NULL
+               OR EXISTS (SELECT 1 FROM share_market_listings l WHERE l.market_provider_id=p.id
+                          AND l.status='active' AND l.deleted_at IS NULL)
+               OR EXISTS (SELECT 1 FROM online_client_supply c WHERE c.seller_id=p.user_id AND c.state='listed'))
+        GROUP BY p.id")?;
+    let mut result = HashMap::new();
+    for row in stmt.query_map(params![only, ts], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<bool>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    })? {
+        let (id, seller, has_daily, token_share_count, token_only, apps) = row?;
+        let seats = share_supply(conn, &id)?;
+        let clients = client_supply(conn, &id)?;
+        let daily = match seller.filter(|_| has_daily == Some(true)) {
+            Some(seller) => supply::for_seller(conn, &seller, ts)?,
+            None => Vec::new(),
+        };
+        if only.is_none()
+            && seats.is_empty()
+            && clients.is_empty()
+            && daily.is_empty()
+            && token_share_count == 0
+        {
+            continue;
+        }
+        let mut inventory = MarketProviderInventoryView {
+            daily_share_count: daily.len() as i64,
+            daily_available_count: daily.iter().filter(|d| d.available).count() as i64,
+            token_share_count,
+            ..Default::default()
+        };
+        apply_live_inventory(&mut inventory, &seats, &clients, apps.as_deref());
+        result.insert(
+            id,
+            LiveSupply {
+                inventory,
+                token_only,
+                daily,
+                seats,
+                clients,
+            },
+        );
+    }
+    Ok(result)
+}
+
 fn apply_live_inventory(
     inventory: &mut MarketProviderInventoryView,
     share_supply: &[MarketProviderShareSupplyView],
     client_supply: &[MarketProviderClientSupplyView],
+    apps: Option<&str>,
 ) {
     inventory.active_share_count = share_supply.len() as i64;
     inventory.available_share_seats = share_supply.iter().map(|row| row.available_seats).sum();
     inventory.app_count = share_supply
         .iter()
-        .flat_map(|row| row.apps.iter())
-        .collect::<std::collections::BTreeSet<_>>()
+        .flat_map(|row| row.apps.iter().map(String::as_str))
+        .chain(apps.into_iter().flat_map(|a| a.split(',')))
+        .collect::<HashSet<_>>()
         .len() as i64;
     inventory.host_total = client_supply.iter().map(|row| row.total_hosts).sum();
     inventory.idle_host_total = client_supply.iter().map(|row| row.idle_hosts).sum();
@@ -736,8 +837,7 @@ fn apply_live_inventory(
         .iter()
         .filter(|row| row.country_code != "—")
         .count() as i64;
-    inventory.has_share_market = inventory.active_share_count > 0;
-    inventory.has_client_market = inventory.host_total > 0;
+    inventory.update_market_flags();
 }
 
 const DISPLAY_NAME_MIN_CHARS: usize = 2;
@@ -1030,6 +1130,7 @@ mod tests {
                     app_count: 1,
                     has_share_market: true,
                     has_client_market: false,
+                    ..Default::default()
                 },
                 quality: MarketProviderQualityView {
                     share_probe_successes: 1,
@@ -1119,6 +1220,77 @@ mod tests {
                         && provider.public.rank_position.is_none()
                 })
         );
+    }
+
+    #[test]
+    fn v2_inventory_defaults_new_counts_to_zero() {
+        let saved: StoredMetrics =
+            serde_json::from_str(r#"{"activeShareCount":2,"availableShareSeats":1,"hostTotal":3}"#)
+                .unwrap();
+        let mut inventory = saved.inventory;
+        inventory.update_market_flags();
+        assert_eq!(inventory.daily_share_count, 0);
+        assert_eq!(inventory.daily_available_count, 0);
+        assert_eq!(inventory.token_share_count, 0);
+        assert!(!inventory.has_token_market);
+        assert!(inventory.has_share_market && inventory.has_client_market);
+    }
+
+    #[test]
+    fn daily_detail_only_exposes_public_offer_fields_and_token_count() {
+        let c = database();
+        c.execute_batch("INSERT INTO users(id,email_normalized,created_at,last_login_at)
+            VALUES('private-user','owner@example.org','now','now');
+            INSERT INTO market_provider_profiles(id,user_id,canonical_email,display_name,claim_state,status,created_at,updated_at)
+            VALUES('mp_public','private-user','owner@example.org','Shop','claimed','active','now','now');
+            UPDATE share_daily_policy SET sales_enabled=1,min_daily_usd=15;
+            UPDATE token_market_settings SET enabled=1;
+            INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,subdomain,owner_email,app_type,
+                token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at)
+            VALUES('internal-share','pool','device','owner@example.org','name@example.org','owner@example.org','claude',
+                -1,0,0,'active','now','9999-12-31T23:59:59Z','now');
+            INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
+                total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+            VALUES('offer','internal-share','device','private-user','owner@example.org','claude','anthropic',100,5,200,'active',1,1);
+            INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
+            VALUES('private-operation','token-secret','device','owner@example.org','private-user','market','pool','[]',0,1);").unwrap();
+        let detail = || {
+            live_supply(&c, Some("mp_public"), 1000)
+                .unwrap()
+                .remove("mp_public")
+                .unwrap()
+                .detail(provider("mp_public", "ranked").public)
+        };
+        let response = detail();
+        let json = serde_json::to_string(&response).unwrap();
+        for private in [
+            "@",
+            "private-user",
+            "userId",
+            "buyer",
+            "internal-share",
+            "token-secret",
+            "private-operation",
+            "income",
+        ] {
+            assert!(!json.contains(private), "{private}");
+        }
+        assert_eq!(response.daily_supply.len(), 1);
+        assert_eq!(
+            response.daily_supply[0].share_name,
+            public_share_name("offer", "")
+        );
+        assert_eq!(response.daily_supply[0].min_daily_usd, 15);
+        assert!(!response.daily_supply[0].available);
+        assert_eq!(response.provider.inventory.token_share_count, 1);
+        assert_eq!(response.provider.inventory.active_share_count, 0);
+        assert!(response.provider.inventory.has_share_market);
+        c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+            .unwrap();
+        let response = detail();
+        assert!(response.daily_supply.is_empty());
+        assert!(!response.provider.inventory.has_share_market);
+        assert!(response.provider.inventory.has_token_market);
     }
 
     #[test]
@@ -1371,6 +1543,7 @@ mod tests {
                     total_hosts: 1,
                 },
             ],
+            None,
         );
         assert_eq!(inventory.available_share_seats, 0);
         assert_eq!(inventory.active_share_count, 1);

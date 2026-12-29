@@ -1,3 +1,4 @@
+import { validChangeWaiver, type ClientLeaseChange } from "./client-lease-change";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 
@@ -6,6 +7,7 @@ export type ClientTerminationPreview = {
   previewId: string;
   outage?: import("./online-client-market").ClientLeaseOutage | null;
   outageWaiver?: boolean;
+  changeWaiver?: ClientLeaseChange | null;
   expiresAt: string;
   policyVersion: number;
   rateBps: number;
@@ -20,6 +22,7 @@ export type ClientTerminationPreview = {
 export type ClientTerminationRequest = { previewId: string; reason: "voluntary" | "provider_issue" | "platform_issue"; claim: string };
 export type ClientTerminationResolution = "provider_waiver" | "owner_decision" | "buyer_withdrawal" | "timeout_waiver";
 export type ClientTermination = {
+  changeWaiver?: ClientLeaseChange | null;
   id: string; installationId: string; hostId: string; contractId: string | null; periodId: string | null;
   buyerUserId: string; providerUserId: string; policyVersion: number; rateBps: number;
   periodAmountUnits: string; remainingUnits: string; compensationCapUnits: string; returnedUnits: string;
@@ -64,6 +67,7 @@ function validWorkRecord(value: unknown): boolean {
     && ["cleanup_pending", "cleanup_failed", "finance_pending", "disputed", "completed"].includes(value.status as string)
     && ATTENTION.includes(value.attention as string) && typeof value.actionRequired === "boolean"
     && typeof value.disputeUsed === "boolean" && typeof value.chatAvailable === "boolean"
+    && validChangeWaiver(value.changeWaiver)
     && typeof value.reason === "string" && typeof value.claim === "string" && typeof value.responsibility === "string"
     && Number.isSafeInteger(value.version) && (value.version as number) >= 0;
 }
@@ -127,7 +131,11 @@ export async function previewClientTermination(installationId: string): Promise<
   const response = await authFetch(`/v1/client-market/clients/${encodeURIComponent(installationId)}/termination-preview`, { method: "POST", cache: "no-store" });
   const receivedAt = Date.now();
   const date = Date.parse(response.headers.get("Date") ?? "");
-  return { preview: await parseJson<ClientTerminationPreview>(response), receivedAt, serverNow: Number.isFinite(date) ? date : null };
+  const preview = await parseJson<ClientTerminationPreview>(response);
+  if (!validChangeWaiver(preview.changeWaiver) || (preview.changeWaiver && preview.compensationUnits !== "0")) {
+    throw new Error("Invalid termination waiver");
+  }
+  return { preview, receivedAt, serverNow: Number.isFinite(date) ? date : null };
 }
 /** Whether a preview read has expired on the server clock; unknown clocks never expire locally. */
 export function terminationPreviewExpired(read: ClientTerminationPreviewRead, now = Date.now()) {

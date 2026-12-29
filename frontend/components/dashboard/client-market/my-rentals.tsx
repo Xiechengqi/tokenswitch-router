@@ -25,7 +25,7 @@ import { formatUsdMoney } from "@/lib/market-money";
 import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
-import { CLIENT_MARKET_POLL_MS } from "./host-utils";
+import { CLIENT_MARKET_POLL_MS, leaseChangeText } from "./host-utils";
 import { LeaseActions } from "./lease-actions";
 import { LeaseExpiry } from "./lease-expiry";
 import { ClientEgressLine } from "./online-shop";
@@ -208,7 +208,8 @@ function RentalCard({
           : trial
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
-  const tone = outage || reclaimAt || leaving || (active && (!ready || disconnected)) ? "attention" : starting ? "pending" : "good";
+  const change = leaseChangeText(lease.change, locale, t, "buyer", lease.outage?.exitFree);
+  const tone = change || outage || reclaimAt || leaving || (active && (!ready || disconnected)) ? "attention" : starting ? "pending" : "good";
   // The status line already shows the trial time left and that a rental is ending.
   const leaseTerm = clientLeaseTerm(lease);
   const term = leaseTerm?.labelKey === "clientMarket.term.trial" || leaseTerm?.labelKey === "clientMarket.term.ending"
@@ -263,7 +264,9 @@ function RentalCard({
           {status}
         </p>
       </div>
-      {outage && lease.paidStarted && !reclaimAt && (
+      {change ? (
+        <p role="status" className="min-w-0 text-xs leading-5 text-amber-800">{change}</p>
+      ) : outage && lease.paidStarted && !reclaimAt && (
         <p className="min-w-0 text-xs leading-5 text-amber-800">
           {outage.exitFree ? t("clientMarket.outage.free") : t("clientMarket.outage.wait", {
             duration: outageDuration(outage.waitSeconds, locale, true),

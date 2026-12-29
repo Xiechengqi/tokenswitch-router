@@ -22,7 +22,7 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 // unread counts and mark-all. The client cannot choose an audience or recipient.
 const VISIBLE: &str = "WITH visible AS (
     SELECT 'market:' || id AS id,
-        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring',
+        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
@@ -39,6 +39,9 @@ const VISIBLE: &str = "WITH visible AS (
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')
+        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
+            OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
+                AND o.buyer=?1 AND o.state='awaiting_payment' AND julianday(o.deadline)>julianday('now')))
     UNION ALL
     SELECT e.id,
         CASE WHEN e.event_kind = 'share_termination_updated' THEN 'service' ELSE e.category END AS category,
@@ -180,6 +183,14 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
+        if item.event_kind == "voucher_order_updated"
+            && item.payload["action"] == "paymentReminder"
+            && let Some(deadline) = item.payload["dueAt"].as_str()
+            && let Ok(left) =
+                crate::market_vouchers::payment_minutes_left(deadline, &crate::market_wallet::now())
+        {
+            item.payload["minutes"] = json!(left.max(1));
+        }
         if item.event_kind == "share_daily_renewal" {
             crate::share_daily::renewal_plan::filter_fit_tx(
                 conn,
@@ -194,6 +205,9 @@ fn feed_tx(
             chrono::Utc::now().timestamp_millis(),
         )?;
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || (item.payload["role"].is_string()
+                && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
+                    .is_some())
             || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()
             || item.payload.get("overflowLimitUsd").is_some()
@@ -495,7 +509,11 @@ pub(crate) async fn store_owner_alerts(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin Owner notification batch"))?;
     for alert in alerts {
-        let level = if alert.details["ruleVersion"] == 2 || alert.kind == "fd_pressure" {
+        let level = if alert.details["ruleVersion"] == 2
+            || matches!(
+                alert.kind.as_str(),
+                "fd_pressure" | "host_disk_pressure" | "host_memory_pressure"
+            ) {
             crate::notification_kinds::alert_level(&alert.kind, &alert.severity)
         } else {
             crate::notification_kinds::level_for(&alert.kind)

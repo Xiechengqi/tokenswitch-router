@@ -1,0 +1,440 @@
+use super::*;
+
+#[test]
+fn every_kind_has_a_delivery_purpose_or_is_explicitly_in_app_only() {
+    assert_eq!(
+        IN_APP_ONLY,
+        [
+            "share_daily_started",
+            "share_daily_sold",
+            "topup_closed_unpaid",
+            "earnings_converted"
+        ]
+    );
+    for entry in KINDS {
+        let role = match entry.kind {
+            "voucher_order_updated" => "seller",
+            "share_daily_self_use"
+            | "share_daily_private_use"
+            | "token_restricted"
+            | "token_released"
+            | "token_unlist_failed" => "provider",
+            _ => "buyer",
+        };
+        let notice = item(
+            entry.kind,
+            json!({"role":role,"items":[],"action":"paid","stage":"settled","actorRole":"system"}),
+        );
+        assert_eq!(
+            purpose(&notice).is_none(),
+            IN_APP_ONLY.contains(&entry.kind),
+            "{}",
+            entry.kind
+        );
+    }
+}
+
+#[test]
+fn external_audiences_follow_the_event_and_actor() {
+    for (event, reason, buyer, seller) in [
+        ("share_pool_reached", "", true, true),
+        ("share_pool_failed", "not_delivered", true, true),
+        ("share_pool_bound", "", true, false),
+        ("share_daily_failed", "client_refused", true, false),
+        ("share_daily_failed", "exit", false, false),
+        ("share_daily_failed", "plan_changed", false, false),
+        ("share_daily_ended", "balance", true, true),
+        ("share_daily_ended", "exit", false, true),
+        ("share_daily_declined", "", true, false),
+        ("share_daily_exit_available", "", true, false),
+        ("share_daily_self_use", "", false, true),
+        ("share_daily_private_use", "", false, true),
+        ("token_dismissed", "", true, true),
+        ("token_refunded", "", true, true),
+        ("token_matured", "", true, true),
+        ("token_restricted", "", false, true),
+        ("token_released", "", false, true),
+        ("token_unlist_failed", "", false, true),
+    ] {
+        for (role, expected) in [("buyer", buyer), ("provider", seller)] {
+            let notice = item(event, json!({"role":role,"reason":reason}));
+            assert_eq!(
+                purpose(&notice).is_some(),
+                expected,
+                "{event} {reason} {role}"
+            );
+        }
+    }
+    for (stage, actor, buyer, seller) in [
+        ("accepted", "buyer", false, true),
+        ("accepted", "system", true, true),
+        ("respond:2", "provider", true, false),
+        ("waive:3", "provider", true, false),
+        ("withdraw:4", "buyer", false, true),
+        ("resolve:5", "owner", true, true),
+        ("settled", "buyer", true, true),
+        ("timeout:6", "provider", true, true),
+    ] {
+        for (role, expected) in [("buyer", buyer), ("provider", seller)] {
+            let notice = item(
+                "share_termination_updated",
+                json!({"role":role,"actorRole":actor,"stage":stage}),
+            );
+            assert_eq!(purpose(&notice).is_some(), expected, "{stage} {role}");
+        }
+    }
+}
+
+#[test]
+fn optional_updates_stay_in_the_bell_and_mandatory_updates_ignore_opt_out() {
+    let conn = crate::test_support::database().unwrap();
+    for (event, mandatory) in [
+        ("share_pool_reached", false),
+        ("share_daily_failed", false),
+        ("share_daily_private_use", true),
+        ("token_refunded", true),
+        ("share_termination_updated", true),
+    ] {
+        conn.execute(
+            "INSERT INTO market_notification_preferences VALUES('user',?1,0,?2)",
+            params![event, AT],
+        )
+        .unwrap();
+        let role = if event == "share_daily_private_use" {
+            "provider"
+        } else {
+            "buyer"
+        };
+        let notice = item(event, json!({"role":role,"stage":"settled"}));
+        enqueue_user_notification_tx(
+            &conn,
+            role,
+            "user",
+            event,
+            "object",
+            "id",
+            event,
+            notice.payload.clone(),
+            AT,
+        )
+        .unwrap();
+        assert!(purpose(&notice).is_some());
+        assert_eq!(recipient_tx(&conn, &notice).unwrap().opted_out, !mandatory);
+        let view = preferences_tx(&conn, "user").unwrap();
+        let pref = view.iter().find(|p| p.event_kind == event).unwrap();
+        assert_eq!(
+            (pref.mandatory, pref.enabled, pref.in_app_only),
+            (mandatory, mandatory, false)
+        );
+    }
+    assert_eq!(feed_tx(&conn, "user", None).unwrap().unread, 5);
+    let prefs = serde_json::to_value(preferences_tx(&conn, "user").unwrap()).unwrap();
+    let only: Vec<_> = prefs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["inAppOnly"] == true)
+        .map(|p| p["eventKind"].as_str().unwrap())
+        .collect();
+    assert_eq!(only, ["share_daily_started", "share_daily_sold"]);
+}
+
+#[test]
+fn stale_instructions_are_superseded_but_results_still_send() {
+    let c = db();
+    let now = DateTime::parse_from_rfc3339(AT).unwrap().timestamp_millis();
+    c.execute("INSERT INTO share_daily_pools(id,provider_user_id,provider_email,plan,total_daily_usd,min_daily_usd,
+        rate_milli,trial_enabled,target_daily_usd,status,closes_ms,reached_ms,bind_by_ms,created_ms)
+        VALUES('p','seller','s@example.org','chatgpt_pro_20x',100,30,50,0,60,'reached',1,1,?1,1)", params![now+1]).unwrap();
+    c.execute_batch("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+        app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+        VALUES('o','share','client','seller','s@example.org','codex','codex_oauth',100,30,50,'active',1,1);
+        INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+        provider_user_id,entitlement_id,status,exit_notice_ms,created_ms,updated_ms)
+        VALUES('s','paid','o','share','client','user','u@example.org','seller','e','active',1,1,1);").unwrap();
+    let check = |notice: &Claimed, time: &str, current: bool| {
+        assert!(purpose(notice).is_some());
+        assert_eq!(
+            delivery::skip_obsolete_tx(&c, notice, time, true).unwrap(),
+            (!current).then_some("superseded"),
+            "{} {}",
+            notice.event_kind,
+            notice.payload
+        );
+    };
+    let reached = item("share_pool_reached", json!({"poolId":"p","role":"buyer"}));
+    let reminder = item(
+        "share_pool_reached",
+        json!({"poolId":"p","role":"provider","reminder":true}),
+    );
+    for notice in [&reached, &reminder] {
+        check(notice, AT, true);
+        check(notice, "2026-10-25T12:00:00.001Z", false);
+    }
+    c.execute(
+        "UPDATE share_daily_pools SET status='bound',offer_id='o',ended_ms=2",
+        [],
+    )
+    .unwrap();
+    for notice in [&reached, &reminder] {
+        check(notice, AT, false);
+    }
+    let exit = item(
+        "share_daily_exit_available",
+        json!({"subscriptionId":"s","role":"buyer"}),
+    );
+    let decline = |on: bool| {
+        item(
+            "share_daily_declined",
+            json!({"subscriptionId":"s","role":"buyer","declined":on}),
+        )
+    };
+    check(&exit, AT, true);
+    check(&decline(true), AT, false);
+    check(&decline(false), AT, true);
+    c.execute(
+        "UPDATE share_daily_subscriptions SET seller_declined=1,exit_notice_ms=NULL",
+        [],
+    )
+    .unwrap();
+    check(&exit, AT, false);
+    check(&decline(true), AT, true);
+    check(&decline(false), AT, false);
+    c.execute_batch(
+        "UPDATE share_daily_subscriptions SET seller_declined=0;
+                     UPDATE share_daily_offers SET status='closed';",
+    )
+    .unwrap();
+    check(&decline(true), AT, true);
+    check(&decline(false), AT, false);
+    c.execute(
+        "UPDATE share_daily_subscriptions SET status='ended',exit_notice_ms=1",
+        [],
+    )
+    .unwrap();
+    check(&exit, AT, false);
+    check(&decline(true), AT, false);
+    let own = item(
+        "share_daily_self_use",
+        json!({"day":now/86_400_000,"role":"provider"}),
+    );
+    check(&own, AT, true);
+    check(&own, "2026-10-26T00:00:00Z", false);
+    for kind in [
+        "share_pool_bound",
+        "share_pool_failed",
+        "share_daily_failed",
+        "share_daily_ended",
+        "token_refunded",
+        "token_dismissed",
+    ] {
+        check(&item(kind, json!({"role":"buyer"})), AT, true);
+    }
+}
+
+fn update(event: &str, role: &str, reason: &str) -> Claimed {
+    let at = DateTime::parse_from_rfc3339("2026-12-30T08:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    item(
+        event,
+        json!({"role":role,"reason":reason,"bindByMs":at,"startsMs":at,"atMs":at,"deadlineMs":at,
+        "subscriptionId":"sub","terminationId":"term 1","orderId":"order","model":"model-1","amountUnits":"155520000",
+        "shareName":"other@example.org","senderEmail":"other@example.org","recipientEmail":"other@example.org"}),
+    )
+}
+
+#[test]
+fn email_and_telegram_use_the_same_bilingual_snapshot_and_action() {
+    let root = "https://router.example";
+    for role in ["buyer", "provider"] {
+        let seller = role == "provider";
+        for event in [
+            "share_pool_reached",
+            "share_pool_bound",
+            "share_pool_failed",
+            "share_daily_failed",
+            "share_daily_ended",
+            "share_daily_declined",
+            "share_daily_exit_available",
+            "share_daily_self_use",
+            "share_daily_private_use",
+            "share_termination_updated",
+            "token_restricted",
+            "token_released",
+            "token_dismissed",
+            "token_refunded",
+            "token_matured",
+            "token_unlist_failed",
+        ] {
+            let mut n = update(event, role, "");
+            n.payload["stage"] = json!("settled");
+            if purpose(&n).is_none() {
+                continue;
+            }
+            let link = match event {
+                "share_termination_updated" => "/share-market/?terminationId=term+1",
+                e if e.starts_with("share_pool") => "/share-market/?view=pools",
+                e if e.starts_with("token_") && seller => "/token-market/?view=selling&order=order",
+                e if e.starts_with("token_") => "/token-market/?view=usage&order=order",
+                _ if seller => "/share-market/?view=selling",
+                _ => "/share-market/?view=mine&daily=sub",
+            };
+            let copy = localized_copy(event, &n.payload).unwrap();
+            let (subject, html, text) = render_email(&n, root);
+            let (title, telegram) = render(&n, root);
+            assert!(
+                subject.contains(&title)
+                    && title.contains(&copy.title_zh)
+                    && title.contains(&copy.title_en),
+                "{event}"
+            );
+            assert!(html.contains(&link.replace('&', "&amp;")), "{event}");
+            for output in [&text, &telegram] {
+                assert!(
+                    output.contains(&copy.zh) && output.contains(&copy.en),
+                    "{event}"
+                );
+                assert!(
+                    output.contains(&format!("{root}{link}"))
+                        && output.contains(updates::action(event, &n.payload).unwrap()),
+                    "{event}"
+                );
+                assert!(!output.contains("other@example.org") && !output.contains("Provider"));
+            }
+            assert!(!html.contains("other@example.org"));
+        }
+    }
+}
+
+#[test]
+fn group_copy_uses_deadlines_recipient_and_failure_reason() {
+    let mut n = update("share_pool_reached", "provider", "");
+    n.payload["reminder"] = json!(true);
+    let (title, body) = render(&n, "https://router.example");
+    for phrase in ["还剩不到 6 小时", "Less than 6 hours"] {
+        assert!(title.contains(phrase));
+    }
+    for phrase in [
+        "12 月 30 日 08:00（UTC）",
+        "Dec 30 at 08:00 UTC",
+        "7 天",
+        "7 days",
+    ] {
+        assert!(body.contains(phrase));
+    }
+    let text =
+        |event, role, reason| render(&update(event, role, reason), "https://router.example").1;
+    let buyer = text("share_pool_reached", "buyer", "");
+    assert!(
+        buyer.contains("全额退回") && buyer.contains("without charge") && !buyer.contains("7 天")
+    );
+    let bound = text("share_pool_bound", "buyer", "");
+    assert!(
+        bound.contains("08:00（UTC）")
+            && bound.contains("到时才扣款")
+            && bound.contains("only be charged then")
+    );
+    for (reason, zh, en) in [
+        ("target_missed", "没凑满", "Too few"),
+        ("cancelled", "取消", "cancelled"),
+        ("gave_up", "取消", "cancelled"),
+        ("not_delivered", "没按时", "missed the deadline"),
+    ] {
+        let body = text("share_pool_failed", "buyer", reason);
+        for phrase in [zh, en, "冻结的 $18.00 已退回", "not charged"] {
+            assert!(body.contains(phrase));
+        }
+        assert!(!body.contains("7 天"));
+        let seller = text("share_pool_failed", "provider", reason);
+        assert_eq!(
+            seller.contains("7 天") && seller.contains("7 days"),
+            reason == "not_delivered"
+        );
+    }
+}
+
+#[test]
+fn quota_copy_explains_the_cause_and_only_promises_a_return_when_applicable() {
+    let mut n = update("share_daily_failed", "buyer", "client_refused");
+    let copy = localized_copy(&n.event_kind, &n.payload).unwrap();
+    assert!(
+        copy.zh.contains("额度没开通，$18.00 已退回钱包可用余额") && copy.en.contains("$18.00")
+    );
+    n.payload["expanded"] = json!(true);
+    let copy = localized_copy(&n.event_kind, &n.payload).unwrap();
+    assert!(copy.zh.contains("加量失败") && !copy.zh.contains("不受影响"));
+    assert!(!copy.en.contains("unchanged"));
+    n.payload["kept"] = json!(true);
+    let copy = localized_copy(&n.event_kind, &n.payload).unwrap();
+    assert!(
+        copy.zh.contains("原有额度不受影响") && copy.en.contains("original quota is unchanged")
+    );
+    for (reason, zh, en) in [
+        ("balance", "余额不够", "balance"),
+        ("cancelled", "买家取消", "turned off"),
+        ("seller_declined", "卖家不再", "declined"),
+        ("price_not_confirmed", "新价格", "new price"),
+        ("content_not_confirmed", "服务变更", "service changes"),
+        ("unavailable", "不可用", "unavailable"),
+        ("share_deleted", "下架", "off the market"),
+        ("offer_closed", "下架", "off the market"),
+        ("client_retired", "设备", "device"),
+        ("client_subdomain_takeover", "设备", "device"),
+        ("owner_changed", "更换卖家", "changed sellers"),
+        ("exit", "提前退出", "left early"),
+        ("unknown", "已结束", "ended"),
+    ] {
+        let copy = localized_copy("share_daily_ended", &json!({"reason":reason})).unwrap();
+        assert!(copy.zh.contains(zh) && copy.en.contains(en), "{reason}");
+        assert!(!copy.zh.contains("退款") && !copy.en.contains("refund"));
+    }
+    for (reason, zh, en) in [
+        ("private_use", "自查", "self-check"),
+        ("downgraded", "降级", "downgraded"),
+        ("outage", "不可用", "unavailable"),
+    ] {
+        let copy = localized_copy("share_daily_exit_available", &json!({"reason":reason})).unwrap();
+        assert!(copy.zh.contains(zh) && copy.en.contains(en) && copy.en.contains("refund"));
+    }
+    for (declined, zh, en) in [
+        (true, "下期不扣款", "not be charged"),
+        (false, "恢复续订", "allows renewal"),
+    ] {
+        let copy = localized_copy("share_daily_declined", &json!({"declined":declined})).unwrap();
+        assert!(copy.zh.contains(zh) && copy.en.contains(en));
+    }
+}
+
+#[test]
+fn claim_amounts_and_termination_stages_are_explicit() {
+    for event in ["token_dismissed", "token_refunded", "token_matured"] {
+        for role in ["buyer", "provider"] {
+            let copy = localized_copy(event, &update(event, role, "").payload).unwrap();
+            for body in [&copy.zh, &copy.en] {
+                assert!(body.contains("model-1") && body.contains("$18.00"));
+            }
+            if event == "token_dismissed" {
+                assert!(copy.zh.contains("不退款") && copy.en.contains("no refund"));
+            }
+        }
+    }
+    for (stage, zh, en) in [
+        ("accepted", "回应", "Respond by"),
+        ("settled", "已结算", "settled"),
+        ("respond:2", "回应", "responded"),
+        ("waive:3", "减免", "waived"),
+        ("withdraw:4", "撤回", "withdrew"),
+        ("resolve:5", "裁定", "decided"),
+        ("timeout:6", "超时", "deadline passed"),
+    ] {
+        let mut n = update("share_termination_updated", "provider", "");
+        n.payload["stage"] = json!(stage);
+        n.payload["returnedUnits"] = json!("8640000");
+        let copy = localized_copy(&n.event_kind, &n.payload).unwrap();
+        assert!(copy.zh.contains(zh) && copy.en.contains(en), "{stage}");
+        if stage == "settled" {
+            assert!(copy.zh.contains("$1.00") && copy.en.contains("$1.00"));
+        }
+    }
+}

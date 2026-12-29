@@ -17,7 +17,7 @@ use crate::{
     market_wallet::{Posting, credit_wallet_from_liability_tx, post_journal_tx, serialize_units},
     market_wallet_policy::db_error,
     models::AuthSession,
-    online_client_market::outage,
+    online_client_market::{changes, outage},
 };
 
 #[cfg(test)]
@@ -193,6 +193,32 @@ fn share_impact_tx(conn: &Connection, lease_id: &str) -> Result<ShareImpact, App
 const WAIVER: &str = "outage:";
 const NO_FEE: &str = "free:";
 pub(crate) const OUTAGE_REASON: &str = "client_outage";
+pub(crate) const COUNTRY_REASON: &str = "client_country_changed";
+pub(crate) const AI_REASON: &str = "client_ai_blocked";
+
+#[derive(Default)]
+struct ExitTerms {
+    cap: i64,
+    outage: Option<outage::Status>,
+    outage_waiver: bool,
+    change_waiver: Option<changes::Status>,
+}
+
+impl ExitTerms {
+    fn reason(&self) -> Option<&'static str> {
+        if self.outage_waiver {
+            Some(OUTAGE_REASON)
+        } else {
+            self.change_waiver.as_ref().map(|s| {
+                if s.country.is_some() {
+                    COUNTRY_REASON
+                } else {
+                    AI_REASON
+                }
+            })
+        }
+    }
+}
 
 fn exit_terms_tx(
     conn: &Connection,
@@ -200,13 +226,23 @@ fn exit_terms_tx(
     b: &Basis,
     at: &str,
     validated_preview: Option<&str>,
-) -> Result<(i64, bool, Option<outage::Status>), AppError> {
-    let status = outage::status_tx(conn, lease, time(at)?.timestamp())?;
+    saved_change: Option<changes::Status>,
+) -> Result<ExitTerms, AppError> {
+    let now = time(at)?.timestamp();
+    let outage = outage::status_tx(conn, lease, now)?;
     let eligible = b.eligible && !b.reclaiming && b.rate > 0;
-    let waived = eligible
-        && (status.as_ref().is_some_and(|s| s.exit_free)
+    let outage_waiver = eligible
+        && (outage.as_ref().is_some_and(|s| s.exit_free)
             || validated_preview.is_some_and(|id| id.starts_with(WAIVER)));
-    let cap = if eligible && !waived {
+    let change_waiver = if b.eligible && !b.reclaiming {
+        match saved_change {
+            Some(s) => Some(s),
+            None => changes::status_tx(conn, lease, now)?.and_then(changes::Status::confirmed),
+        }
+    } else {
+        None
+    };
+    let cap = if eligible && !outage_waiver && change_waiver.is_none() {
         compensation(b.amount, b.remaining, b.rate)?
     } else {
         0
@@ -216,7 +252,12 @@ fn exit_terms_tx(
             "termination terms changed; reload".into(),
         ));
     }
-    Ok((cap, waived, status))
+    Ok(ExitTerms {
+        cap,
+        outage,
+        outage_waiver,
+        change_waiver,
+    })
 }
 
 #[derive(Serialize)]
@@ -225,6 +266,7 @@ struct Preview {
     preview_id: String,
     outage: Option<outage::Status>,
     outage_waiver: bool,
+    change_waiver: Option<changes::Status>,
     expires_at: String,
     policy_version: i64,
     rate_bps: i64,
@@ -267,7 +309,12 @@ fn preview_tx(
     } else {
         b
     };
-    let (cap, outage_waiver, outage) = exit_terms_tx(conn, installation, &b, at, None)?;
+    let ExitTerms {
+        cap,
+        outage_waiver,
+        outage,
+        change_waiver,
+    } = exit_terms_tx(conn, installation, &b, at, None, None)?;
     let prefix = if outage_waiver {
         WAIVER
     } else if cap == 0 {
@@ -285,14 +332,25 @@ fn preview_tx(
     )
     .map_err(db_error("expire Client termination previews"))?;
     conn.execute(
-        "INSERT INTO client_termination_previews VALUES (?1,?2,?3,?4,?5,?6)",
-        params![id, installation, buyer, b.period, b.policy, expires],
+        "INSERT INTO client_termination_previews
+         (id,installation_id,buyer_user_id,period_id,policy_version,expires_at,change_waiver_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            id,
+            installation,
+            buyer,
+            b.period,
+            b.policy,
+            expires,
+            change_waiver.as_ref().map(|s| json!(s).to_string())
+        ],
     )
     .map_err(db_error("create Client termination preview"))?;
     Ok(Preview {
         preview_id: id,
         outage,
         outage_waiver,
+        change_waiver,
         expires_at: expires,
         policy_version: b.policy,
         rate_bps: b.rate,
@@ -372,6 +430,7 @@ pub(crate) fn accept_tx(
     } else {
         String::new()
     };
+    let mut saved_change = None;
     let (reason, claim, responsibility) = if voluntary {
         if actor != Some(b.buyer.as_str()) {
             return Err(AppError::Forbidden(
@@ -381,11 +440,11 @@ pub(crate) fn accept_tx(
         let req = request.ok_or_else(|| {
             AppError::Conflict("preview immediate termination before confirming".into())
         })?;
-        let valid: bool = conn
+        let valid = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM client_termination_previews WHERE id=?1
+                "SELECT change_waiver_json FROM client_termination_previews WHERE id=?1
             AND installation_id=?2 AND buyer_user_id=?3 AND period_id IS ?4 AND policy_version=?5
-            AND julianday(expires_at)>julianday(?6))",
+            AND julianday(expires_at)>julianday(?6)",
                 params![
                     req.preview_id,
                     installation,
@@ -394,14 +453,18 @@ pub(crate) fn accept_tx(
                     b.policy,
                     at
                 ],
-                |r| r.get(0),
+                |r| r.get::<_, Option<String>>(0),
             )
+            .optional()
             .map_err(db_error("validate Client termination preview"))?;
-        if !valid {
-            return Err(AppError::Conflict(
-                "termination preview expired or period changed; reload".into(),
-            ));
-        }
+        let frozen = valid.ok_or_else(|| {
+            AppError::Conflict("termination preview expired or period changed; reload".into())
+        })?;
+        saved_change = frozen
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| AppError::Conflict("invalid termination preview; reload".into()))?;
         if !matches!(
             req.reason.as_str(),
             "voluntary" | "provider_issue" | "platform_issue"
@@ -435,19 +498,21 @@ pub(crate) fn accept_tx(
         crate::market_platform_contracts::settle_client_termination_tail_tx(conn, c, at)?;
     }
     let b = basis_tx(conn, installation)?;
-    let (cap, waived, _) = if voluntary {
+    let terms = if voluntary {
         exit_terms_tx(
             conn,
             installation,
             &b,
             at,
             request.map(|r| r.preview_id.as_str()),
+            saved_change,
         )?
     } else {
-        (0, false, None)
+        ExitTerms::default()
     };
-    let (reason, claim, responsibility) = if waived {
-        (OUTAGE_REASON, "", "none")
+    let cap = terms.cap;
+    let (reason, claim, responsibility) = if let Some(waiver) = terms.reason() {
+        (waiver, "", "none")
     } else {
         (reason, claim, responsibility)
     };
@@ -461,11 +526,11 @@ pub(crate) fn accept_tx(
     let id = Uuid::new_v4().to_string();
     conn.execute("INSERT INTO client_market_terminations (id,installation_id,host_id,contract_id,period_id,
         buyer_user_id,provider_user_id,policy_version,rate_bps,period_amount_units,remaining_units,
-        compensation_cap_units,reason,claim,responsibility,status,cutoff_at,updated_at,dispute_used,dispute_opened_at)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'cleanup_pending',?16,?16,?17,?18)",
+        compensation_cap_units,reason,claim,responsibility,status,cutoff_at,updated_at,dispute_used,dispute_opened_at,change_waiver_json)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'cleanup_pending',?16,?16,?17,?18,?19)",
         params![id,installation,b.host,b.contract,b.period,b.buyer,b.provider,b.policy,b.rate,b.amount,b.remaining,
             cap,reason,claim,responsibility,at, i64::from(responsibility=="undetermined" && cap>0),
-            (responsibility=="undetermined" && cap>0).then_some(at)])
+            (responsibility=="undetermined" && cap>0).then_some(at),terms.change_waiver.as_ref().map(|s|json!(s).to_string())])
         .map_err(db_error("record Client termination"))?;
     if let Some(c) = b.contract.as_deref() {
         conn.execute("UPDATE market_platform_contracts SET renewal_policy='manual',status=CASE
@@ -526,6 +591,7 @@ pub(crate) struct Termination {
     #[serde(serialize_with = "serialize_units")]
     pub held_units: i64,
     pub reason: String,
+    pub change_waiver: Option<changes::Status>,
     pub claim: String,
     pub responsibility: String,
     pub status: String,
@@ -560,7 +626,7 @@ fn read_tx(conn: &Connection, installation: &str) -> Result<Option<Termination>,
         t.dispute_opened_at,NULL,t.provider_responded_at,
         (SELECT action FROM client_termination_events WHERE termination_id=t.id
             AND action IN ('provider_waiver','owner_decision','buyer_withdrawal','timeout_waiver') ORDER BY version DESC,created_at DESC LIMIT 1),
-        EXISTS(SELECT 1 FROM chat_rooms WHERE installation_id=t.installation_id)
+        EXISTS(SELECT 1 FROM chat_rooms WHERE installation_id=t.installation_id),t.change_waiver_json
         FROM client_market_terminations t LEFT JOIN client_termination_compensations c ON c.id=t.id WHERE t.installation_id=?1",
         params![installation],|r|Ok(Termination{id:r.get(0)?,installation_id:r.get(1)?,host_id:r.get(2)?,contract_id:r.get(3)?,
             period_id:r.get(4)?,buyer_user_id:r.get(5)?,provider_user_id:r.get(6)?,policy_version:r.get(7)?,rate_bps:r.get(8)?,
@@ -570,7 +636,8 @@ fn read_tx(conn: &Connection, installation: &str) -> Result<Option<Termination>,
             version:r.get(22)?,updated_at:r.get(23)?,unlock_at:r.get(24)?,credited_units:r.get(25)?,
             client_subdomain:r.get(26)?,buyer_email:r.get(27)?,provider_email:r.get(28)?,decision_note:r.get(29)?,
             dispute_opened_at:r.get(30)?,dispute_deadline_at:r.get(31)?,provider_responded_at:r.get(32)?,
-            resolution:r.get(33)?,chat_available:r.get(34)?}))
+            resolution:r.get(33)?,chat_available:r.get(34)?,
+            change_waiver:r.get::<_,Option<String>>(35)?.and_then(|s|serde_json::from_str(&s).ok())}))
         .optional().map_err(db_error("read Client termination"))?
         .map(|mut t| {
             // Preserve sub-millisecond precision: SQLite strftime would round
@@ -841,7 +908,7 @@ pub(crate) fn cleanup_confirmed_tx(
 
 /// Public access and billing already stopped at the cutoff, so the buyer's
 /// money does not depend on the seller's Client coming back. After the offline
-/// timeout or a qualifying outage the termination settles as for cleanup. No
+/// timeout or a verified waiver the termination settles as for cleanup. No
 /// cleanup receipt is written: the listing stays occupied until the Client
 /// returns and confirms its workspace was deleted, and that later receipt does
 /// not settle a second time.

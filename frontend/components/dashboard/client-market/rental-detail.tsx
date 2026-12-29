@@ -22,7 +22,7 @@ import { rentalAuditMessagesEn } from "@/lib/client-rental-audit-messages";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { formatUsdMoney } from "@/lib/market-money";
 import type { MessageKey } from "@/lib/i18n";
-import { CLIENT_MARKET_POLL_MS, endReasonKey } from "./host-utils";
+import { CLIENT_MARKET_POLL_MS, endReasonText, leaseChangeText } from "./host-utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
 import { ClientEgressLine, useBilledTime } from "./online-shop";
 import { ClientAiReachStatus } from "./client-ai-reach";
@@ -75,6 +75,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   const row = detail?.record;
   const rental = detail?.rental;
   const outage = rental?.outage;
+  const change = leaseChangeText(rental?.change, locale, t, "buyer", outage?.exitFree);
   const [afterTrial, setAfterTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const billedTime = useBilledTime();
   const money = (value: string) => formatWalletUnits(value, "$", locale);
@@ -114,6 +115,11 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
         <>
           <p className="break-all text-sm font-semibold">{clientRentalLabel(row)}</p>
           <MaintenanceLine plan={rental?.maintenance} />
+          {change && (
+            <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm leading-5 text-amber-950">
+              {change}
+            </p>
+          )}
           {outage?.startedAt != null && (
             <div role="status" className="grid min-w-0 gap-1 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm leading-5 text-amber-950">
               <p>{t("clientMarket.outage.since", {
@@ -193,7 +199,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               <h5 className="text-sm font-medium">{t("clientRentals.settlement")}</h5>
               <RecordDetailList
                 items={[
-                  { label: t("clientRentals.reason"), value: t(endReasonKey(detail.settlement.reason)) },
+                  { label: t("clientRentals.reason"), value: endReasonText(detail.settlement.reason, detail.settlement.changeWaiver, locale, t) },
                   {
                     label: t("clientRentals.responsibility"),
                     value: t(

@@ -3,10 +3,10 @@
 use super::*;
 
 fn notify(c: &Connection, id: &str, kind: &str, seq: i64, ts: i64) -> Result<()> {
-    let (buyer, seller): (String, String) = c.query_row(
-        "SELECT buyer,seller FROM token_market_orders WHERE id=?1",
+    let (buyer, seller, model, paid): (String, String, String, i64) = c.query_row(
+        "SELECT buyer,seller,model,paid_units FROM token_market_orders WHERE id=?1",
         params![id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     for (role, uid) in [("buyer", buyer), ("provider", seller)] {
         crate::market_notifications::enqueue_user_notification_tx(
@@ -17,7 +17,7 @@ fn notify(c: &Connection, id: &str, kind: &str, seq: i64, ts: i64) -> Result<()>
             "token_order",
             id,
             &format!("token:{id}:{seq}:{role}"),
-            json!({"orderId":id,"role":role}),
+            json!({"orderId":id,"role":role,"model":model,"amountUnits":paid.to_string()}),
             &time(ts)?,
         )?;
     }

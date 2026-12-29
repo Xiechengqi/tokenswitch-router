@@ -672,6 +672,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
         218,
         include_str!("../schema/0218_share_daily_web_search.sql"),
     ),
+    (219, include_str!("../schema/0219_client_lease_changes.sql")),
+    (
+        220,
+        include_str!("../schema/0220_voucher_reopened_orders.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1227,6 +1232,52 @@ mod tests {
     }
 
     #[test]
+    fn migration_219_starts_at_current_egress_and_keeps_old_previews() {
+        let c = memory_connection();
+        install_schema_through(&c, 218);
+        let lease = |id| {
+            crate::test_support::online_lease(
+                &c,
+                id,
+                "host",
+                "seller",
+                "buyer",
+                "2026-01-01T00:00:00Z",
+            )
+        };
+        crate::test_support::online_listing(&c, "host", "seller", "seller@example.test");
+        lease("old");
+        c.execute_batch(
+            "UPDATE online_client_leases SET state='released',released_at=unixepoch();",
+        )
+        .unwrap();
+        lease("live");
+        c.execute_batch("INSERT INTO client_termination_previews VALUES('outage:old','live','buyer',NULL,0,'2030-01-01T00:00:00Z');
+          UPDATE online_client_listings SET egress_ip='192.0.2.10',country_code='JP',
+            check_json=json_object('aiReach',json_object(
+              'claude',json_object('state','ok','checkedAt',unixepoch()),
+              'openai',json_object('state','ok','checkedAt',unixepoch()-86401)));").unwrap();
+        apply(&c).unwrap();
+        c.execute_batch("UPDATE online_client_listings SET egress_ip='192.0.2.11',country_code='SG',cycle_price_minor=200;
+            UPDATE online_client_leases SET grant_until=grant_until+3600;").unwrap();
+        let yes = |sql| c.query_row(sql, [], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(yes(
+            "SELECT original_egress_ip IS NULL FROM online_client_leases WHERE id='old'"
+        ));
+        assert!(yes("SELECT original_egress_ip='192.0.2.10' AND original_country='JP'
+           AND json_extract(original_ai_json,'$.claude')='ok' AND json_extract(original_ai_json,'$.openai')='unknown'
+           AND change_checks_json IS NULL FROM online_client_leases WHERE id='live'"));
+        assert!(yes(
+            "SELECT change_waiver_json IS NULL FROM client_termination_previews WHERE id='outage:old'"
+        ));
+        c.execute_batch("UPDATE online_client_leases SET state='released',released_at=unixepoch() WHERE id='live';").unwrap();
+        lease("new");
+        assert!(yes(
+            "SELECT original_country='SG' AND original_egress_ip='192.0.2.11' FROM online_client_leases WHERE id='new'"
+        ));
+    }
+
+    #[test]
     fn migration_212_keeps_existing_daily_periods_and_payments() {
         let c = memory_connection();
         install_schema_through(&c, 211);
@@ -1472,6 +1523,49 @@ mod tests {
             )
             .is_err(),
             "one live listing per seller and face"
+        );
+    }
+
+    #[test]
+    fn migration_223_keeps_closed_orders_sealed_and_limits_recovery_to_one() {
+        let c = memory_connection();
+        install_schema_through(&c, 218);
+        let at = "2026-12-29T00:00:00Z";
+        for user in ["buyer", "seller"] {
+            c.execute("INSERT INTO users(id,email_normalized,created_at,last_login_at) VALUES(?1,?1,?2,?2)",params![user,at]).unwrap();
+        }
+        c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+            VALUES('l','seller',100,'USD',90,'Bank','account',1,1,?1)",params![at]).unwrap();
+        c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,created_ip)
+            VALUES('original','l',1,'seller','buyer',100,1,90,'USD','Bank','account','expired',?1,?1,'ip')", params![at]).unwrap();
+        apply(&c).unwrap();
+        assert!(c.query_row("SELECT state='expired' AND price_minor=90 AND reopened_from IS NULL FROM market_voucher_orders WHERE id='original'",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert!(
+            c.execute(
+                "UPDATE market_voucher_orders SET state='paid',paid_at=?1 WHERE id='original'",
+                params![at]
+            )
+            .is_err()
+        );
+        let reopen = |id: &str| {
+            c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,paid_at,deadline,created_ip,reopened_from)
+            VALUES(?1,'l',1,'seller','buyer',100,1,90,'USD','Bank','account','paid',?2,?2,?2,'ip','original')",params![id,at])
+        };
+        reopen("restored").unwrap();
+        assert!(reopen("duplicate").is_err());
+        assert!(
+            c.execute(
+                "UPDATE market_voucher_orders SET reopened_from=NULL WHERE id='restored'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            c.execute(
+                "UPDATE market_voucher_orders SET price_minor=100 WHERE id='restored'",
+                []
+            )
+            .is_err()
         );
     }
 

@@ -35,11 +35,11 @@
     "zhDescription": "使用邮箱验证码或密码登录，管理你的 Client、Share、API Key 和账户余额。"
   },
   "/providers/": {
-    "name": "Providers",
-    "title": "Providers | TokenSwitch",
-    "description": "Compare providers by service history, availability, and the Share daily quota or clients they offer.",
+    "name": "Suppliers",
+    "title": "Suppliers | TokenSwitch",
+    "description": "Compare service records, daily Share quotas, Token listings and available Clients.",
     "zhName": "供应商",
-    "zhDescription": "查看供应商的服务记录、可用率、Share 每日额度和可租 Client。"
+    "zhDescription": "查看供应商的服务记录、Share 每日额度、Token 挂售和可租 Client。"
   },
   "/vouchers/": {
     "name": "Vouchers",

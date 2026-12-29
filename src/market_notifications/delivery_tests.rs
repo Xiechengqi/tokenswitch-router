@@ -3,6 +3,8 @@ use super::delivery::{
 };
 use super::*;
 
+mod market_updates;
+
 const AT: &str = "2026-10-25T12:00:00+00:00";
 fn item(kind: &str, payload: Value) -> Claimed {
     let mut payload = payload;
@@ -770,22 +772,23 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         );
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
-            let bilingual = matches!(
-                kind.kind,
-                "token_claim"
-                    | "share_daily_claim"
-                    | "usage_high"
-                    | "secret_exposed"
-                    | "token_price_blocked"
-                    | "token_price_up"
-                    | "share_daily_listing_idle"
-                    | "share_daily_changed"
-                    | "share_daily_down"
-                    | "share_daily_back"
-                    | "share_daily_renewal"
-                    | "share_daily_renewal_short"
-                    | "share_daily_paused"
-            );
+            let bilingual = updates::action(kind.kind, &item.payload).is_some()
+                || matches!(
+                    kind.kind,
+                    "token_claim"
+                        | "share_daily_claim"
+                        | "usage_high"
+                        | "secret_exposed"
+                        | "token_price_blocked"
+                        | "token_price_up"
+                        | "share_daily_listing_idle"
+                        | "share_daily_changed"
+                        | "share_daily_down"
+                        | "share_daily_back"
+                        | "share_daily_renewal"
+                        | "share_daily_renewal_short"
+                        | "share_daily_paused"
+                );
             assert_eq!(output.is_ascii(), !bilingual, "{}", kind.kind);
             for secret in [
                 "内部原始状态",
@@ -1004,7 +1007,7 @@ fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
             );
             assert!(!text.contains("PRIVATE_ACCOUNT") && !text.contains('{'));
             let cta = match (action, role) {
-                ("paid" | "reminder", "seller") => "Check the payment",
+                ("paid" | "reminder" | "late", "seller") => "Check the payment",
                 ("delivered", "buyer") => "Redeem now",
                 _ => "View order",
             };
@@ -1040,11 +1043,77 @@ fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
 }
 
 #[test]
+fn voucher_payment_notices_follow_actual_order_state_before_delivery() {
+    let c = crate::test_support::database().unwrap();
+    for id in ["user", "seller"] {
+        crate::market_finance_auth::test_session(&c, id);
+    }
+    c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+        VALUES('l','seller',100,'USD',90,'Bank','account',1,1,?1)",params![AT]).unwrap();
+    let deadline = "2026-10-25T12:10:00Z";
+    let notice = |id: &str, status: &str, action: &str| {
+        let seller = action == "reopened";
+        let mut n = item(
+            "voucher_order_updated",
+            json!({"orderId":id,"action":action,"role":if seller {"seller"} else {"buyer"},
+            "status":status,"minutes":10,"payMinor":90,"currency":"USD","dueAt":deadline}),
+        );
+        if seller {
+            n.recipient_user_id = "seller".into();
+        }
+        n
+    };
+    for state in ["paid", "cancelled", "expired"] {
+        c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,created_ip)
+            VALUES(?1,'l',1,'seller','user',100,1,90,'USD','Bank','account','awaiting_payment','2026-10-25T11:40:00Z',?2,'ip')",params![state,deadline]).unwrap();
+        let warning = notice(state, "awaiting_payment", "paymentReminder");
+        assert_eq!(purpose(&warning), Some("voucher_payment_reminder"));
+        assert!(notice_current_tx(&c, &warning, AT).unwrap());
+        assert!(!notice_current_tx(&c, &warning, deadline).unwrap());
+        let (_, _, body) = render_email(&warning, "https://router.example");
+        assert!(body.contains("10 min") && body.contains("I have paid"));
+        assert!(
+            render(&warning, "https://router.example")
+                .1
+                .contains("10 分钟后作废")
+        );
+        c.execute("UPDATE market_voucher_orders SET state=?1,paid_at=CASE WHEN ?1='paid' THEN ?2 END WHERE id=?1",params![state,AT]).unwrap();
+        assert!(!notice_current_tx(&c, &warning, AT).unwrap());
+    }
+    let late = notice("expired", "expired", "expired");
+    assert_eq!(purpose(&late), Some("voucher_order_expired"));
+    assert!(notice_current_tx(&c, &late, deadline).unwrap());
+    assert!(!notice_current_tx(&c, &late, "2026-10-26T12:11:00Z").unwrap());
+    c.execute(
+        "UPDATE market_voucher_orders SET late_state='closed' WHERE id='expired'",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,paid_at,deadline,created_ip,reopened_from)
+        VALUES('new','l',1,'seller','user',100,1,90,'USD','Bank','account','paid',?1,?1,?1,'ip','expired')",params![deadline]).unwrap();
+    assert!(!notice_current_tx(&c, &late, deadline).unwrap());
+    let restored = notice("new", "paid", "reopened");
+    assert_eq!(purpose(&restored), Some("voucher_payment_reported"));
+    assert!(notice_current_tx(&c, &restored, deadline).unwrap());
+    assert!(
+        render_email(&restored, "https://router.example")
+            .2
+            .contains("Check the payment")
+    );
+    c.execute(
+        "UPDATE market_voucher_orders SET state='delivered',delivered_at=?1 WHERE id='new'",
+        params![deadline],
+    )
+    .unwrap();
+    assert!(!notice_current_tx(&c, &restored, deadline).unwrap());
+}
+
+#[test]
 fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
     for kind in ["topup_closed_unpaid", "earnings_converted", "refund_status"] {
         assert!(purpose(&item(kind, json!({}))).is_none());
     }
-    for action in ["ordered", "note", "cancelled", "expired"] {
+    for action in ["ordered", "note", "cancelled"] {
         for role in ["buyer", "seller"] {
             assert!(
                 purpose(&item(
@@ -1054,6 +1123,19 @@ fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
                 .is_none()
             );
         }
+    }
+    for (action, role) in [
+        ("expired", "seller"),
+        ("paymentReminder", "seller"),
+        ("reopened", "buyer"),
+    ] {
+        assert!(
+            purpose(&item(
+                "voucher_order_updated",
+                json!({"action":action,"role":role})
+            ))
+            .is_none()
+        );
     }
     assert!(purpose(&item("voucher_seller_changed", json!({"suspended":true}))).is_some());
     assert!(
@@ -1856,6 +1938,45 @@ fn token_spend_emails_are_ascii_actionable_and_do_not_expose_account_details() {
         assert!(!html.contains("evil.example") && !text.contains("evil.example"));
         assert!(!html.contains("buyer@example.test") && !text.contains("buyer@example.test"));
         assert!(!html.contains("买家私有名字") && !text.contains("买家私有名字"));
+    }
+}
+
+#[test]
+fn lease_changes_use_localized_names_and_links_for_each_party_without_ips() {
+    for (role, target) in [
+        ("buyer", "recordId=lease%3Aa%2Fb"),
+        ("provider", "view=selling&focus=host"),
+    ] {
+        let i = item(
+            "client_lease_changed",
+            json!({"leaseId":"a/b","role":role,"listingId":"host",
+            "clientLabel":"myclient","fromIp":"192.0.2.1","toIp":"192.0.2.2",
+            "change":{"country":{"from":"JP","to":"SG","pending":false},"services":["Claude","OpenAI"]}}),
+        );
+        assert_eq!(purpose(&i), Some("client_lease_changed"));
+        let (_, html, text) = render_email(&i, "https://router.example");
+        assert!(!html.contains("192.0.2."));
+        for body in [text, render(&i, "https://router.example").1] {
+            for word in [
+                "日本",
+                "新加坡",
+                "Japan",
+                "Singapore",
+                "Claude / OpenAI",
+                target,
+            ] {
+                assert!(body.contains(word), "{word}");
+            }
+            assert!(!body.contains("192.0.2."));
+            assert_eq!(body.contains("leaseAction=end"), role == "buyer");
+            assert!(body.contains(if role == "buyer" {
+                "剩余租金会退回"
+            } else {
+                "换回日本"
+            }));
+        }
+        let copy = localized_copy("client_lease_restored", &i.payload).unwrap();
+        assert!(copy.zh.contains("已换回日本") && copy.en.contains("again"));
     }
 }
 

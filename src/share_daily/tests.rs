@@ -1347,6 +1347,31 @@ fn a_deleted_share_returns_every_day_that_was_not_delivered() {
 }
 
 #[test]
+fn a_failed_increase_says_whether_the_subscription_goes_on() {
+    for deleted in [false, true] {
+        let (c, offer) = market();
+        let ann = buyer("ann");
+        let id = subscribed(&c, &ann, &offer, 30, T);
+        let quote = orders::expansion_quote(&c, &ann, &id, 45, T).unwrap();
+        orders::expand(&c, &ann, &id, &quote.id, "key-grow-kept", None, T).unwrap();
+        if deleted {
+            atomic(&c, |c| retire_share_tx(c, SHARE, "share_deleted", T + 1000)).unwrap();
+        } else {
+            client(&c, false, T + 1000);
+        }
+        let failed: (bool, bool) = c
+            .query_row(
+                "SELECT payload_json->>'expanded',payload_json->>'kept' FROM market_notification_outbox
+                 WHERE recipient_user_id='ann' AND event_kind='share_daily_failed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(failed, (true, !deleted));
+    }
+}
+
+#[test]
 fn a_trial_costs_nothing_ends_by_itself_and_makes_way_for_a_purchase() {
     let (c, offer) = market();
     let (ann, bob) = (buyer("ann"), buyer("bob"));
@@ -1973,6 +1998,7 @@ fn a_group_reserves_money_and_gives_it_back_when_the_target_is_missed() {
     assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
     sound(&c);
     join(&c, "ann", &id, 30, T + 3).unwrap();
+    join(&c, "bob", &id, 30, T + 3).unwrap();
     sound(&c);
     pass(&c, T + 3 * DAY_MS - 1);
     assert_eq!(pool_state(&c, &id).0, "open");
@@ -1981,6 +2007,9 @@ fn a_group_reserves_money_and_gives_it_back_when_the_target_is_missed() {
         pool_state(&c, &id),
         ("failed".into(), Some("target_missed".into()))
     );
+    for user in ["ann", "bob", "seller"] {
+        assert_eq!(note_count(&c, user, "share_pool_failed"), 1);
+    }
     assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
     sound(&c);
     // Missing the target is nobody's fault.
@@ -2006,6 +2035,9 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     );
     join(&c, "bob", &id, 60, T).unwrap();
     assert_eq!(pool_state(&c, &id).0, "reached");
+    for user in ["ann", "bob", "seller"] {
+        assert_eq!(note_count(&c, user, "share_pool_reached"), 1);
+    }
     let todo = |user| crate::market_todos::find(&c, user, false, T, "pool_bind");
     assert_eq!(todo("seller")["objectId"], id);
     assert_eq!(todo("seller")["deadlineMs"], T + DAY_MS);
@@ -2035,6 +2067,11 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     bind("share-b", later).unwrap();
     assert!(todo("seller").is_null());
     assert_eq!(pool_state(&c, &id).0, "bound");
+    for user in ["ann", "bob"] {
+        assert_eq!(note_count(&c, user, "share_pool_bound"), 1);
+    }
+    assert_eq!(note_count(&c, "seller", "share_pool_bound"), 0);
+    assert!(!pools::due(&c, T + 19 * HOUR_MS).unwrap().contains(&id));
     assert_eq!((wallet_of(&c, "ann"), wallet_of(&c, "bob")), held);
     // Both orders are of the same moment, so only their sizes are certain.
     let mut parts = sold_parts(&c, "share-b").unwrap();
@@ -2091,6 +2128,60 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
 }
 
 #[test]
+fn only_the_seller_gets_one_six_hour_reminder() {
+    let (c, _) = market();
+    let id = pools::create(&c, &seller(), &group(), T).unwrap();
+    join(&c, "ann", &id, 90, T).unwrap();
+    join(&c, "bob", &id, 30, T + HOUR_MS).unwrap();
+    let boundary = T + 18 * HOUR_MS;
+    pass(&c, boundary - 1);
+    pass(&c, boundary);
+    for user in ["ann", "bob", "seller"] {
+        assert_eq!(note_count(&c, user, "share_pool_reached"), 1);
+    }
+    pass(&c, boundary + 1);
+    assert!(!pools::due(&c, boundary + 2).unwrap().contains(&id));
+    pass(&c, boundary + 2);
+    assert_eq!(note_count(&c, "seller", "share_pool_reached"), 2);
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM market_notification_outbox
+        WHERE payload_json->>'reminder'=1 AND recipient_user_id='seller'
+        AND dedupe_key LIKE '%:reminder'"
+        ),
+        1
+    );
+    for user in ["ann", "bob"] {
+        assert_eq!(note_count(&c, user, "share_pool_reached"), 1);
+    }
+}
+
+#[test]
+fn cancelled_pools_notify_only_buyers_and_never_remind() {
+    for daily in [30, 60] {
+        let (c, _) = market();
+        let id = pools::create(&c, &seller(), &group(), T).unwrap();
+        join(&c, "ann", &id, 30, T).unwrap();
+        join(&c, "bob", &id, daily, T).unwrap();
+        pools::cancel(&c, "seller", &id, T + 1).unwrap();
+        pass(&c, T + 19 * HOUR_MS);
+        for user in ["ann", "bob"] {
+            assert_eq!(note_count(&c, user, "share_pool_failed"), 1);
+        }
+        assert_eq!(note_count(&c, "seller", "share_pool_failed"), 0);
+        assert_eq!(
+            total(
+                &c,
+                "SELECT count(*) FROM market_notification_outbox
+            WHERE payload_json->>'reminder'=1"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
 fn a_seller_who_does_not_deliver_returns_everything_and_has_to_wait() {
     let (c, _) = market();
     let id = pools::create(&c, &seller(), &group(), T).unwrap();
@@ -2109,6 +2200,9 @@ fn a_seller_who_does_not_deliver_returns_everything_and_has_to_wait() {
         pool_state(&c, &id),
         ("failed".into(), Some("not_delivered".into()))
     );
+    for user in ["ann", "bob", "seller"] {
+        assert_eq!(note_count(&c, user, "share_pool_failed"), 1);
+    }
     for name in ["ann", "bob"] {
         assert_eq!(wallet_of(&c, name), (1000 * USD, 0));
     }

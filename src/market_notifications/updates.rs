@@ -1,0 +1,271 @@
+//! Share and Token updates use the same event snapshot in all three channels.
+use super::*;
+
+pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
+    Some(match event {
+        "share_pool_reached" if p["role"] == "provider" => "上线 Share / Bring Share online",
+        "share_pool_reached" | "share_pool_bound" | "share_pool_failed" => {
+            "查看拼团 / View group buy"
+        }
+        "share_daily_self_use" | "share_daily_private_use" => "查看挂售 / View listings",
+        "share_daily_ended" if p["role"] == "provider" => "查看挂售 / View listings",
+        "share_daily_failed"
+        | "share_daily_ended"
+        | "share_daily_declined"
+        | "share_daily_exit_available" => "查看订阅 / View subscription",
+        "share_termination_updated" => "查看退租进度 / View rental termination",
+        "token_unlist_failed" => "查看挂售 / View listings",
+        "token_restricted" | "token_released" | "token_dismissed" | "token_refunded"
+        | "token_matured" => "查看订单 / View order",
+        _ => return None,
+    })
+}
+
+fn utc(ms: &Value) -> Option<(String, String)> {
+    let at = DateTime::from_timestamp_millis(ms.as_i64()?)?;
+    Some((
+        at.format("%-m 月 %-d 日 %H:%M（UTC）").to_string(),
+        at.format("%b %-d at %H:%M UTC").to_string(),
+    ))
+}
+
+fn ended(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "balance" => ("余额不够续订。", "There was not enough balance to renew."),
+        "cancelled" => ("买家取消了续订。", "The buyer turned off renewal."),
+        "seller_declined" => ("卖家不再续订。", "The seller declined renewal."),
+        "price_not_confirmed" => (
+            "买家没有确认新价格。",
+            "The buyer did not confirm the new price.",
+        ),
+        "content_not_confirmed" => (
+            "买家没有确认服务变更。",
+            "The buyer did not accept the service changes.",
+        ),
+        "offer_closed" | "share_deleted" => {
+            ("Share 已下架。", "The Share was taken off the market.")
+        }
+        "unavailable" => (
+            "续订时 Share 一直不可用。",
+            "The Share stayed unavailable during renewal.",
+        ),
+        "client_retired" | "client_subdomain_takeover" => (
+            "原设备已停止提供这个 Share。",
+            "The original device stopped serving this Share.",
+        ),
+        "owner_changed" => ("Share 已更换卖家。", "The Share changed sellers."),
+        "exit" => ("买家已提前退出。", "The buyer left early."),
+        _ => ("订阅已结束。", "The subscription ended."),
+    }
+}
+
+pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
+    let entry = kind(event)?;
+    let mut title = (entry.subject_zh, entry.subject_en);
+    let seller = p["role"] == "provider";
+    let reason = p["reason"].as_str().unwrap_or_default();
+    let (zh, en) = match event {
+        "share_pool_reached" => {
+            let (zh, en) = utc(&p["bindByMs"]).unwrap_or_else(|| ("截止时间".into(), "the deadline".into()));
+            if seller {
+                title = if p["reminder"] == true {
+                    ("拼团上线还剩不到 6 小时", "Less than 6 hours to bring your Share online")
+                } else {
+                    ("拼团已成团，请上线 Share", "Group buy ready, bring your Share online")
+                };
+                (format!("拼团已成团，请在 {zh} 前上线 Share。没按时上线，买家全额退款，你 7 天内不能再发起拼团。"),
+                 format!("Bring your Share online by {en}. If you miss the deadline, buyers get a full refund and you cannot start another group buy for 7 days."))
+            } else {
+                (format!("人数够了，卖家要在 {zh} 前上线 Share。没按时上线就全额退回，不收费。"),
+                 format!("Enough buyers joined. The seller must bring the Share online by {en}. Otherwise all reserved funds are released without charge."))
+            }
+        }
+        "share_pool_bound" => {
+            let (zh, en) = utc(&p["startsMs"]).unwrap_or_else(|| ("下次每日重置时".into(), "the next daily reset".into()));
+            (format!("Share 已上线，额度从 {zh} 开始使用，到时才扣款。"),
+             format!("The Share is online. Your quota starts on {en}. You will only be charged then."))
+        }
+        "share_pool_failed" => {
+            title = ("拼团未成功", "Group buy fell through");
+            let (zh, en) = match reason {
+                "target_missed" => ("截止前没凑满。", "Too few buyers joined by the deadline."),
+                "cancelled" | "gave_up" => ("卖家取消了拼团。", "The seller cancelled the group buy."),
+                "not_delivered" => ("卖家没按时上线 Share。", "The seller missed the deadline to bring the Share online."),
+                _ => ("拼团已结束。", "The group buy ended."),
+            };
+            if seller {
+                let mut body = (format!("{zh}买家已全额退款。"), format!("{en} Buyers received a full refund."));
+                if reason == "not_delivered" {
+                    body.0.push_str("你 7 天内不能再发起拼团。");
+                    body.1.push_str(" You cannot start another group buy for 7 days.");
+                }
+                body
+            } else {
+                let amount = dollars(p).unwrap_or_default();
+                (format!("{zh}冻结的 {amount} 已退回，没有扣款。"),
+                 format!("{en} The reserved funds ({amount}) are available again. You were not charged."))
+            }
+        }
+        "share_daily_failed" => {
+            let amount = dollars(p).unwrap_or_default();
+            if p["expanded"] == true {
+                title = ("每日额度加量失败", "Quota increase failed");
+                // The subscription itself may have ended together with the increase.
+                let kept = p["kept"] == true;
+                (format!("加量失败，{amount} 已退回钱包可用余额。{}", if kept { "原有额度不受影响。" } else { "" }),
+                 format!("The increase failed. {amount} is available in your wallet again.{}", if kept { " Your original quota is unchanged." } else { "" }))
+            } else {
+                (format!("额度没开通，{amount} 已退回钱包可用余额。"),
+                 format!("Your quota did not start. {amount} is available in your wallet again."))
+            }
+        }
+        "share_daily_ended" => {
+            let (zh, en) = ended(reason);
+            (format!("{zh}这份订阅不会再扣续订费。"), format!("{en} There will be no further renewal charges."))
+        }
+        "share_daily_declined" => {
+            let (zh, en) = utc(&p["atMs"]).unwrap_or_else(|| ("本期结束时".into(), "the end of this period".into()));
+            if p["declined"] == true {
+                (format!("卖家不再续订，额度到 {zh} 结束。本期不受影响，下期不扣款。"),
+                 format!("The seller declined renewal. Your quota continues until {en}. You will not be charged for another period."))
+            } else {
+                (format!("卖家已恢复续订。请在 {zh} 前查看续订设置和余额。"),
+                 format!("The seller allows renewal again. Check your renewal settings and balance before {en}."))
+            }
+        }
+        "share_daily_exit_available" => {
+            let (zh, en) = match reason {
+                "private_use" => ("卖家超出了整租账号的自查额度。", "The seller exceeded the account's self-check allowance."),
+                "downgraded" => ("整租账号的套餐降级了。", "The account was downgraded."),
+                _ => ("Share 长时间不可用。", "The Share was unavailable for an extended period."),
+            };
+            (format!("{zh}你可以继续使用，也可以提前退出，退回剩余天数的费用。"),
+             format!("{en} You can stay or leave now for a refund of the remaining days."))
+        }
+        "share_daily_self_use" => (
+            "今天的 $5 自查额度快用完了。请停止使用整租账号，超额后买家可以退款退出。".into(),
+            "Your $5 daily self-check allowance is nearly used up. Stop using the rented account today. If you go over, the buyer can leave with a refund.".into()),
+        "share_daily_private_use" => (
+            "整租账号已记录私用。请停止使用，买家可以退款退出。".into(),
+            "Personal use of the rented account was recorded. Stop using it. The buyer can leave with a refund.".into()),
+        "share_termination_updated" => termination(p),
+        "token_unlist_failed" => (
+            "已停止接新订单，但未能移除授权。请检查挂售并移除授权。".into(),
+            "New orders have stopped, but access is still active. Check your listing and remove access.".into()),
+        "token_restricted" | "token_released" | "token_dismissed" | "token_refunded" | "token_matured" => token(event, p, seller),
+        _ => return None,
+    };
+    Some(LocalizedCopy {
+        title_zh: title.0.into(),
+        title_en: title.1.into(),
+        zh,
+        en,
+    })
+}
+
+fn token(event: &str, p: &Value, seller: bool) -> (String, String) {
+    let model = p["model"]
+        .as_str()
+        .and_then(email::clean_text)
+        .filter(|s| !s.contains('@'))
+        .unwrap_or("Token");
+    let (zh, en) = match event {
+        "token_restricted" => (
+            "收益已冻结，暂不结算。请查看订单。",
+            "Earnings are on hold. Check the order for details.",
+        ),
+        "token_released" => (
+            "收益已解冻，将按正常时间结算。",
+            "The hold was lifted. Earnings will settle on schedule.",
+        ),
+        "token_dismissed" => (
+            "申诉已驳回，不退款。",
+            "The claim was dismissed. There is no refund.",
+        ),
+        "token_refunded" if seller => (
+            "款项已退回买家钱包，这笔订单没有收益。",
+            "The buyer was refunded. You will not earn money on this order.",
+        ),
+        "token_refunded" => (
+            "款项已退回你的钱包可用余额。",
+            "The refund is available in your wallet.",
+        ),
+        _ => (
+            "收益已结算给卖家，申诉未经裁决已关闭，不退款。",
+            "The seller was paid. The claim closed without a ruling or refund.",
+        ),
+    };
+    let sum = dollars(p).map(|v| format!(" ({v})")).unwrap_or_default();
+    (
+        format!("{model} 订单{sum}，{zh}"),
+        format!("{model} order{sum}. {en}"),
+    )
+}
+
+fn termination(p: &Value) -> (String, String) {
+    let stage = p["stage"].as_str().unwrap_or_default().split(':').next();
+    if stage == Some("accepted")
+        && p["role"] == "provider"
+        && let Some((zh, en)) = utc(&p["deadlineMs"])
+    {
+        return (
+            format!("买家申请退租并提出申诉。请在 {zh} 前回应，逾期将免除补偿。"),
+            format!(
+                "The buyer requested termination and disputed compensation. Respond by {en} or compensation will be waived."
+            ),
+        );
+    }
+    let (zh, en) = match stage {
+        Some("accepted") => (
+            "已收到退租申请，费用待结算。",
+            "The termination request was received. Settlement is pending.",
+        ),
+        Some("respond") => (
+            "卖家已回应退租申诉，补偿待审核。",
+            "The seller responded. Compensation is under review.",
+        ),
+        Some("waive") => (
+            "卖家已减免退租补偿。",
+            "The seller reduced or waived compensation.",
+        ),
+        Some("withdraw") => (
+            "买家已撤回退租申诉，同意支付补偿。",
+            "The buyer withdrew the claim and accepted compensation charges.",
+        ),
+        Some("resolve") => (
+            "平台已裁定退租补偿。",
+            "The platform decided the compensation claim.",
+        ),
+        Some("timeout") => (
+            "处理超时，剩余退租补偿已自动免除。",
+            "The deadline passed. Remaining compensation was waived automatically.",
+        ),
+        Some("settled") => ("退租费用已结算。", "Rental charges have been settled."),
+        _ => (
+            "请查看退租进度和费用。",
+            "Check the termination details and charges.",
+        ),
+    };
+    let mut body = (zh.to_owned(), en.to_owned());
+    for (key, zh, en) in [
+        (
+            "returnedUnits",
+            "已退回买家钱包",
+            "Returned to the buyer's wallet",
+        ),
+        ("heldUnits", "暂时冻结", "Still on hold"),
+        (
+            "compensationUnits",
+            "卖家获得补偿",
+            "Compensation for the seller",
+        ),
+    ] {
+        if p[key].as_str().is_some_and(|n| n != "0")
+            && let Some(amount) = dollars(&json!({"amountUnits":p[key]}))
+        {
+            body.0.push_str(&format!("{zh} {amount}。"));
+            body.1.push_str(&format!(" {en} {amount}."));
+        }
+    }
+    body
+}

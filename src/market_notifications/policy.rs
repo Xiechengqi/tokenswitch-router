@@ -118,6 +118,11 @@ pub(super) fn notice_current_tx(
                     OR (?5='handler' AND u.id NOT IN(o.buyer,o.seller) AND (o.state='disputed' OR o.late_state='open')
                         AND EXISTS(SELECT 1 FROM market_voucher_dispute_handlers h WHERE h.user_id=u.id AND h.enabled=1)))
                AND (?6!='reminder' OR (o.state='paid' AND ?5='seller'))
+               AND (?6!='paymentReminder' OR (o.state='awaiting_payment' AND ?5='buyer'))
+               AND (?6!='expired' OR (o.state='expired' AND ?5='buyer' AND o.late_state IS NULL
+                    AND julianday(?4)<=julianday(o.deadline,'+1 day')
+                    AND NOT EXISTS(SELECT 1 FROM market_voucher_orders r WHERE r.reopened_from=o.id)))
+               AND (?6!='reopened' OR (o.state='paid' AND ?5='seller' AND o.reopened_from IS NOT NULL))
                AND (?6 NOT IN('late','lateClosed') OR o.late_state=CASE WHEN ?6='late' THEN 'open' ELSE 'closed' END)
                AND (?6 NOT IN('falsePayment','clearRestriction') OR o.version=?7)
                AND (o.state!='awaiting_payment' OR julianday(o.deadline)>julianday(?4)))",
@@ -156,6 +161,10 @@ pub(super) fn notice_current_tx(
         "market_access_rejected" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2 AND status='rejected')",
             params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access rejection notice")),
+        "client_lease_changed" => {
+            let at = DateTime::parse_from_rfc3339(time).map_err(|_| AppError::Internal("invalid Client notice time".into()))?;
+            crate::online_client_market::changes::current_tx(conn, &item.recipient_user_id, &item.payload, at.timestamp())
+        }
         "client_lease_down" | "client_lease_back" | "client_lease_exit_free" => {
             let at = DateTime::parse_from_rfc3339(time).map_err(|_| AppError::Internal("invalid Client notice time".into()))?;
             crate::online_client_market::outage::current_tx(conn, &item.recipient_user_id, &item.event_kind, &item.payload, at.timestamp())
@@ -183,6 +192,31 @@ pub(super) fn notice_current_tx(
         "market_maintenance" => {
             let at=DateTime::parse_from_rfc3339(time).map_err(|_|AppError::Internal("invalid maintenance time".into()))?;
             crate::share_daily::maintenance::current_tx(conn,&item.recipient_user_id,&item.payload,at.timestamp_millis())
+        }
+        "share_pool_reached" => {
+            let now = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid pool notice time".into()))?;
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM share_daily_pools WHERE id=?1 AND status='reached' AND bind_by_ms>?2)",
+                params![field("poolId"), now.timestamp_millis()], |r| r.get(0),
+            )?)
+        }
+        "share_daily_exit_available" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions
+             WHERE id=?1 AND buyer_user_id=?2 AND status='active' AND exit_notice_ms IS NOT NULL)",
+            params![field("subscriptionId"), item.recipient_user_id], |r| r.get(0),
+        )?),
+        "share_daily_declined" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o ON o.id=s.offer_id
+             WHERE s.id=?1 AND s.buyer_user_id=?2 AND s.status IN ('pending','active')
+             AND (s.seller_declined=1 OR o.status='closed')=?3)",
+            params![field("subscriptionId"), item.recipient_user_id, item.payload["declined"].as_bool()],
+            |r| r.get(0),
+        )?),
+        "share_daily_self_use" => {
+            let now = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid own use notice time".into()))?;
+            Ok(item.payload["day"].as_i64() == Some(now.timestamp_millis().div_euclid(86_400_000)))
         }
         "share_daily_changed" => {
             let at = DateTime::parse_from_rfc3339(time)

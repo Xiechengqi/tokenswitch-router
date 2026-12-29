@@ -70,6 +70,32 @@ test("current rental actions require a valid matching live lifecycle", () => {
     assert.throws(() => parseClientRentalDetail({ ...detail(), record: current, rental: { ...rental, ...patch } }, record().id));
   }
 });
+test("live changes may be pending but settlement only accepts confirmed countries and known services", () => {
+  const current = { ...record(), group: "current", status: "paid", endedAt: null };
+  const live = (change: unknown) => parseClientRentalDetail({ ...detail(), record: current, rental: {
+    leaseId: current.installationId, contractId: current.contractId, canDispute: false, openDispute: false, change,
+  } }, current.id).rental?.change;
+  const saved = (changeWaiver: unknown) => parseClientRentalDetail({ ...detail(), settlement: {
+    reason: "client_country_changed", heldUnits: "0", returnedUnits: "100", compensationUnits: "0",
+    responsibility: "none", cutoffAt: at, cleanupConfirmedAt: null, changeWaiver,
+  } }, current.id).settlement?.changeWaiver;
+  const country = { from: "JP", to: "SG", pending: false };
+  const change = { country, services: ["Claude", "OpenAI"] };
+  const pending = { country: { ...country, pending: true }, services: [] };
+  assert.deepEqual(live(pending), pending);
+  assert.throws(() => saved(pending));
+  for (const value of [undefined, null, change, { country: null, services: ["OpenAI"] }]) {
+    assert.deepEqual(live(value), value);
+    assert.deepEqual(saved(value), value);
+  }
+  for (const bad of [{ country: null, services: [] }, { ...change, services: ["Claude", "Claude"] },
+    { ...change, services: ["unknown"] }, { country: { ...country, to: "JP" }, services: [] },
+    { country: { ...country, from: "192.0.2.1" }, services: [] }]) {
+    assert.throws(() => live(bad));
+    assert.throws(() => saved(bad));
+  }
+});
+
 test("buyer checkout reveals the rented workspace in the catalog and the market gates Owner audit before any read", () => {
   assert.doesNotMatch(source("components/dashboard/account-client-section.tsx"), /ClientRentalRecords/);
   const market = source("components/dashboard/client-market-page.tsx");

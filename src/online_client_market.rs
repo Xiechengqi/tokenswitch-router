@@ -21,10 +21,13 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(crate) mod ai_reach;
+pub(crate) mod changes;
 pub(crate) mod expiry;
 pub(crate) mod lifecycle;
 pub(crate) mod outage;
 mod reconcile;
+#[cfg(test)]
+pub(crate) use reconcile::apply_egress;
 pub(crate) use reconcile::run;
 mod seller;
 mod shares;
@@ -1936,6 +1939,8 @@ struct SellerItem {
     started_at: Option<i64>,
     end_reason: Option<String>,
     interrupted: bool,
+    change: Option<changes::Status>,
+    change_waiver: Option<Value>,
     /// Business dates; `endedAt` also dates the history row.
     #[serde(flatten)]
     term: LeaseTerm,
@@ -2071,7 +2076,8 @@ fn seller_items(
                 CASE WHEN r.released_at IS NULL AND r.activated_at IS NOT NULL
                      THEN coalesce(max(unixepoch(p.period_start),r.activated_at),r.activated_at) END,
                 c.id, l.seller_id=r.seller_id AND l.unlist_pending=1, 0, r.buyer_id,
-                {LEASE_TERM_COLUMNS}
+                {LEASE_TERM_COLUMNS},
+                (SELECT t.change_waiver_json FROM client_market_terminations t WHERE t.installation_id=r.id)
            FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
            JOIN online_client_listings l ON l.installation_id=r.installation_id
            {LEASE_TERM_JOINS}
@@ -2082,7 +2088,7 @@ fn seller_items(
                 l.title, l.paused_at IS NOT NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, l.unlist_pending=1,
                 EXISTS(SELECT 1 FROM online_client_operations o WHERE o.installation_id=l.installation_id AND o.sequence=l.sequence
                   AND (l.state='locking' OR (l.unlist_pending=1 AND json_extract(o.request_json,'$.action.operation')='unlist'))),
-                NULL, {NO_LEASE_TERM}
+                NULL, {NO_LEASE_TERM}, NULL
            FROM online_client_listings l LEFT JOIN online_client_supply inventory ON inventory.installation_id=l.installation_id
            LEFT JOIN installation_client_tunnels t ON t.installation_id=l.installation_id
           WHERE l.seller_id=?1 AND (?2 IS NULL OR l.installation_id=?2) AND (?3 IS NULL OR ?3='current')
@@ -2121,6 +2127,10 @@ fn seller_items(
                     started_at: row.get(13)?,
                     end_reason: row.get(14)?,
                     interrupted: false,
+                    change: None,
+                    change_waiver: row
+                        .get::<_, Option<String>>(25)?
+                        .and_then(|v| serde_json::from_str(&v).ok()),
                     term: LeaseTerm::read(row, 20)?,
                     billing_from: row.get(15)?,
                     contract_id: row.get(16)?,
@@ -2142,6 +2152,7 @@ fn seller_items(
             item.share_use = client_share_use(conn, &item.id)?;
         }
         if item.state == "active" {
+            item.change = changes::status_tx(conn, &item.id, stamp())?;
             item.interrupted =
                 outage::status_tx(conn, &item.id, stamp())?.is_some_and(|s| s.started_at.is_some());
         }
@@ -2369,6 +2380,7 @@ fn buyer_leases(
             && let Some(id) = row["leaseId"].as_str()
         {
             let status = outage::status_tx(c, id, now)?;
+            row["change"] = json!(changes::status_tx(c, id, now)?);
             row["maintenance"] = json!(maintenance::view(
                 c,
                 row["installationId"].as_str().unwrap(),

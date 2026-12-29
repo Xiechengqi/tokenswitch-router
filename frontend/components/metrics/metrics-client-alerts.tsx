@@ -400,9 +400,15 @@ function IncidentRow({
   const summary = zh ? incident.copy?.summaryZh : incident.copy?.summaryEn;
   const trigger = zh ? incident.triggerCopy?.summaryZh : incident.triggerCopy?.summaryEn;
   const retired = incident.details.reason === "rule_replaced";
-  const evaluation = incident.details.evaluation;
-  const stateNote = typeof evaluation === "string" && ["awaiting_traffic", "sampling_unavailable", "verifying_recovery", "observing"].includes(evaluation)
-    ? t(("metrics.llm." + evaluation) as MessageKey) : null;
+  const { evaluation, recoveryMinutes } = incident.details;
+  let stateNote = null;
+  if (evaluation === "recovering" && typeof recoveryMinutes === "number") {
+    stateNote = t("metrics.alerts.recovering", { minutes: recoveryMinutes });
+  } else if (evaluation === "unavailable") {
+    stateNote = t("metrics.alerts.unavailable");
+  } else if (typeof evaluation === "string" && ["awaiting_traffic", "sampling_unavailable", "verifying_recovery", "observing"].includes(evaluation)) {
+    stateNote = t(("metrics.llm." + evaluation) as MessageKey);
+  }
   const isBusy = busy.startsWith(`incident:${incident.id}:`);
   return (
     <div className="grid gap-3 rounded-md border bg-background p-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">

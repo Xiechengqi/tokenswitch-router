@@ -1,4 +1,5 @@
 "use client";
+import { leaseChangeText } from "./host-utils";
 import { workspaceEntry } from "@/lib/client-workspace";
 
 import * as React from "react";
@@ -45,7 +46,8 @@ export function LeaseActions({
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const [error, setError] = React.useState("");
-  const { shareImpact, outage, outageWaiver } = preview?.preview ?? {};
+  const { shareImpact, outage, outageWaiver, changeWaiver } = preview?.preview ?? {};
+  const waived = outageWaiver || !!changeWaiver;
   const offline = preview ? outage?.startedAt != null : interrupted;
   const query = useSearchParams();
   const linked = showConsole && canEnd && query.get("recordId") === `lease:${id}` && query.get("leaseAction") === "end";
@@ -150,8 +152,10 @@ export function LeaseActions({
                 <>
                   <div className="grid min-w-0 gap-1">
                     <p>{t("clientTermination.compensation")} · {formatWalletUnits(preview.preview.compensationUnits, "$", locale)}</p>
-                    {outageWaiver ? (
-                      <p className="text-xs font-medium text-emerald-800">{t("clientMarket.endReason.client_outage")}</p>
+                    {waived ? (
+                      <p className="text-xs font-medium text-emerald-800">
+                        {leaseChangeText(changeWaiver, locale, t, "preview", outageWaiver) || t("clientMarket.endReason.client_outage")}
+                      </p>
                     ) : outage?.startedAt != null && preview.preview.compensationUnits !== "0" ? (
                       <p className="text-xs text-amber-800">{t("clientMarket.outage.waitExit", {
                         duration: outageDuration(outage.waitSeconds, locale, true),
@@ -183,7 +187,7 @@ export function LeaseActions({
                       </div>
                     </Alert>
                   ) : null}
-                  {!outageWaiver && <div className="grid gap-1.5">
+                  {!waived && <div className="grid gap-1.5">
                     <span className="text-xs font-medium text-muted-foreground">{t("clientTermination.reason")}</span>
                     <CompactSelect
                       value={reason}
@@ -198,7 +202,7 @@ export function LeaseActions({
                       ]}
                     />
                   </div>}
-                  {!outageWaiver && reason !== "voluntary" && (
+                  {!waived && reason !== "voluntary" && (
                     <label className="grid gap-1.5">
                       <span className="text-xs font-medium text-muted-foreground">{t("clientTermination.claim")}</span>
                       <TextArea
@@ -221,7 +225,7 @@ export function LeaseActions({
               <Button
                 variant="primary"
                 className="min-h-11"
-                isDisabled={busy || (!outageWaiver && reason !== "voluntary" && !terminationExplanationValid(claim))}
+                isDisabled={busy || (!waived && reason !== "voluntary" && !terminationExplanationValid(claim))}
                 onPress={() =>
                   void run(async () => {
                     if (!preview || terminationPreviewExpired(preview)) {
@@ -231,8 +235,8 @@ export function LeaseActions({
                     try {
                       await onlineRequest("leases/" + encodeURIComponent(id) + "/end", "POST", {
                         previewId: preview.preview.previewId,
-                        reason: outageWaiver ? "voluntary" : reason,
-                        claim: outageWaiver || reason === "voluntary" ? "" : claim,
+                        reason: waived ? "voluntary" : reason,
+                        claim: waived || reason === "voluntary" ? "" : claim,
                       });
                     } catch (e) {
                       if (e instanceof ApiError && e.status === 409)

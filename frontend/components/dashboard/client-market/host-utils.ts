@@ -1,4 +1,5 @@
-import type { MessageKey } from "@/lib/i18n";
+import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
+import { validLeaseChange, type ClientLeaseChange } from "@/lib/client-lease-change";
 import type { ListingAvailability, OnlineListing } from "@/lib/online-client-market";
 import type { DashboardClient } from "@/lib/types";
 
@@ -266,6 +267,54 @@ export function matchesShopQuery(
 
 export const SHOP_PAGE_SIZE = 24;
 
+type Translate = (key: MessageKey, values?: MessageValues) => string;
+const regions: Partial<Record<AppLocale, Intl.DisplayNames>> = {};
+
+export function regionName(code: string | null | undefined, locale: AppLocale, t: Translate) {
+  const normalized = (code || "").toUpperCase();
+  if (!/^[A-Z]{2}$/.test(normalized)) return t("clientMarket.shop.unknownRegion");
+  const names = regions[locale] ??= new Intl.DisplayNames([locale], { type: "region" });
+  return names.of(normalized) || normalized;
+}
+
+/** List every cause, but describe the right to leave just once. */
+export function leaseChangeText(
+  change: ClientLeaseChange | null | undefined, locale: AppLocale, t: Translate,
+  view: "buyer" | "seller" | "preview" | "record", outage = false,
+) {
+  if (!validLeaseChange(change)) return "";
+  const { country, services } = change;
+  const parts: string[] = [];
+  const restore: string[] = [];
+  const from = country ? regionName(country.from, locale, t) : "";
+  if (country) {
+    parts.push(t(view === "buyer" ? "clientMarket.change.country" : "clientMarket.change.moved", {
+      from, to: regionName(country.to, locale, t),
+    }));
+    if (country.pending) {
+      parts.push(t(outage || services.length ? "clientMarket.change.checking" :
+        view === "seller" ? "clientMarket.change.sellerPending" : "clientMarket.change.pending", { from }));
+    } else if (view === "seller") restore.push(t("clientMarket.change.restoreCountry", { from }));
+  }
+  if (services.length) {
+    const names = { services: services.join(locale === "en" ? " and " : " 和 ") };
+    parts.push(t("clientMarket.change.ai", names));
+    if (view === "seller") restore.push(t("clientMarket.change.restoreAi", names));
+  }
+  if (outage) parts.push(t("clientMarket.change.outage"));
+  if (restore.length) {
+    parts.push(t("clientMarket.change.seller", { restore: restore.join(locale === "en" ? " and " : "并") }));
+  } else if (outage || services.length || !country?.pending) {
+    parts.push(t(view === "preview" ? "clientMarket.change.preview" :
+      view === "record" ? "clientMarket.change.record" : "clientMarket.change.free"));
+  }
+  return parts.join(locale === "en" ? " " : "");
+}
+
+export function endReasonText(reason: string, change: ClientLeaseChange | null | undefined, locale: AppLocale, t: Translate) {
+  return leaseChangeText(change, locale, t, "record", reason === "client_outage") || t(endReasonKey(reason));
+}
+
 /** Why a Client rental ended, including a seller reclaim and a completed trial. */
 export function endReasonKey(reason: string | null | undefined): MessageKey {
   switch (reason) {
@@ -277,6 +326,9 @@ export function endReasonKey(reason: string | null | undefined): MessageKey {
       return "clientTermination.platformIssue";
     case "client_outage":
       return "clientMarket.endReason.client_outage";
+    case "client_country_changed":
+    case "client_ai_blocked":
+      return `clientMarket.endReason.${reason}`;
     case "provider_reclaim":
       return "clientMarket.endReason.provider_reclaim";
     case "trial_completed":

@@ -14,6 +14,7 @@ import { AUDIT_ATTENTION, AUDIT_STATUSES, getRentalAudit, getRentalAuditDetail, 
 import { rentalAuditMessagesEn } from "@/lib/client-rental-audit-messages";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import type { MessageKey } from "@/lib/i18n";
+import { endReasonText } from "./host-utils";
 import { useLoginContextKey } from "@/lib/use-login-context";
 
 /** The Router owner, or nobody. Shared by the market tabs and this panel. */
@@ -74,6 +75,8 @@ function ClientAudit({ onTerminationOpen, revision }: { onTerminationOpen: (id: 
           [t("rentalAudit.buyer"), record.buyerEmail], [t("rentalAudit.provider"), record.providerEmail], ["IP", record.hostIp ? `${record.hostIp}${record.hostPort ? `:${record.hostPort}` : ""}` : null],
           [t("rentalAudit.created"), time(record.createdAt)], [t("rentalAudit.activated"), time(record.activatedAt)], [t("rentalAudit.ended"), time(record.endedAt)],
           [t("rentalAudit.cleanupAt"), time(record.cleanupConfirmedAt)], [t("rentalAudit.offer"), record.offerRevision?.toString() ?? null],
+          [t("clientRentals.reason"), detail.settlement
+            ? endReasonText(detail.settlement.reason, detail.settlement.changeWaiver, locale, t) : null],
           [t("rentalAudit.price"), price], [t("rentalAudit.renewal"), renewal],
           [t("rentalAudit.trial"), record.trialSecondsRemaining === null ? "—" : `${detail.trialConsumedSeconds} / ${record.trialSecondsRemaining}`],
         ];

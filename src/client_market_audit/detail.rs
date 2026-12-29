@@ -58,11 +58,12 @@ pub(super) fn record_detail_tx(
     let trial_consumed:i64=conn.query_row("SELECT COALESCE(SUM(consumed_seconds),0) FROM market_platform_trial_segments WHERE contract_id=?1",
         params![contract],|r|r.get(0)).map_err(db_error("read audited trial consumption"))?;
     let settlement=conn.query_row(
-        "SELECT held_units,returned_units,compensation_units,reason,responsibility,cutoff_at,cleanup_confirmed_at
+        "SELECT held_units,returned_units,compensation_units,reason,responsibility,cutoff_at,cleanup_confirmed_at,change_waiver_json
          FROM client_market_terminations WHERE id=?1",params![record["terminationId"].as_str()],|r|Ok(json!({
             "heldUnits":r.get::<_,i64>(0)?.to_string(),"returnedUnits":r.get::<_,i64>(1)?.to_string(),
             "compensationUnits":r.get::<_,i64>(2)?.to_string(),"reason":r.get::<_,String>(3)?,"responsibility":r.get::<_,String>(4)?,
-            "cutoffAt":r.get::<_,String>(5)?,"cleanupConfirmedAt":r.get::<_,Option<String>>(6)?
+            "cutoffAt":r.get::<_,String>(5)?,"cleanupConfirmedAt":r.get::<_,Option<String>>(6)?,
+            "changeWaiver":r.get::<_,Option<String>>(7)?.and_then(|v|serde_json::from_str::<Value>(&v).ok())
          }))).optional().map_err(db_error("read audited termination facts"))?;
     Ok(
         json!({"record":record,"periods":periods,"periodsNextCursor":periods_next,"events":events,

@@ -83,6 +83,8 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   if (!lines) return null;
   const { quantity, faceMinor, payMinor, currency, dueAt } = p;
   const facts: Record<string, string> = {};
+  if (typeof p.minutes === "number" && Number.isSafeInteger(p.minutes) && p.minutes > 0)
+    facts.minutes = String(p.minutes);
   if (typeof quantity === "number" && Number.isSafeInteger(quantity) && quantity > 0 &&
       typeof faceMinor === "number" && Number.isSafeInteger(faceMinor) && faceMinor > 0) {
     const face = faceLabel(faceMinor);
@@ -107,8 +109,12 @@ export function localizedNotice(item: UserNotification, locale: string) {
   const { eventKind, category, payload } = item;
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
+    "client_lease_changed", "client_lease_restored",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
     "share_daily_claim", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
+    "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
+    "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
+    "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
     "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
@@ -131,7 +137,16 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
     }, backup];
   }
   const manage = { label: "clientRentals.manage", href } as const;
-  if (eventKind === "client_lease_exit_free") return [{ label: "online.end", href: href + "&leaseAction=end" }];
+  if (eventKind === "client_lease_changed" || eventKind === "client_lease_restored") {
+    if (payload.role === "provider") return [{
+      label: "notificationCenter.viewListings",
+      href: clientMarketMineHref(typeof payload.listingId === "string" ? payload.listingId : undefined),
+    }];
+    if (eventKind === "client_lease_restored") return [manage];
+  }
+  if (eventKind === "client_lease_exit_free" || eventKind === "client_lease_changed") {
+    return [{ label: "online.end", href: href + "&leaseAction=end" }];
+  }
   if (eventKind === "client_lease_down" || eventKind === "client_lease_back" || eventKind === "renewal_upcoming_shortfall") return [manage];
   if (eventKind === "client_termination_settled" && payload.role === "buyer") {
     return [manage, { label: "clientMarket.expiry.rentAgain", href: "/client-market/?view=catalog&scope=all" }];

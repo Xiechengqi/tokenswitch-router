@@ -1,4 +1,5 @@
 "use client";
+import { LimitLine } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 import { UsageTrend } from "../usage-comparison";
 
@@ -215,6 +216,7 @@ export function Buy({ item, wanted, initialStart, initialDays, close, done }: { 
     >
       <UsageTrend value={item.usageComparison} showModel />
       <MaintenanceLine plan={quote ? quote.maintenance : item.maintenance} shop />
+      <LimitLine source={quote ?? item} context={item.whole ? "whole" : "daily"} />
       <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} />
       <p className={sub}>{searchTerms(quote ? quote.webSearchPricePicos : item.webSearchPricePicos, item.whole, w)}</p>
       {!item.own && <SellerRequestNotice />}
@@ -383,6 +385,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
     >
       <UsageTrend value={item.usageComparison} showModel />
       <MaintenanceLine plan={item.maintenance} shop />
+      <LimitLine source={item} context="daily" />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       <p className={sub}>{searchTerms(item.webSearchPricePicos, item.whole, w)}</p>

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "@/lib/api";
-import type { MarketProvider } from "@/lib/types";
+import type { MarketProvider, MarketProviderDailySupply } from "@/lib/types";
+import { isSeatLink, marketTarget } from "@/components/market/daily/route";
 import {
   actorBoundValue,
+  availableShares,
   basisPointsScore,
+  dailySupplyHref,
+  dailySupplySoldOut,
   filterMarketProviders,
   formatBasisPointScore,
   hasAvailableSupply,
@@ -13,6 +17,7 @@ import {
   providerMarketFilter,
   rankProgress,
   shareSupplyGroups,
+  sortedDailySupply,
 } from "./providers-page-utils";
 
 test("private snapshots are hidden synchronously when the authenticated actor changes", () => {
@@ -43,6 +48,10 @@ function provider(
     inventory: {
       activeShareCount: 0,
       availableShareSeats: 0,
+      dailyShareCount: 0,
+      dailyAvailableCount: 0,
+      tokenShareCount: 0,
+      hasTokenMarket: false,
       hostTotal: 0,
       idleHostTotal: 0,
       countryCount: 0,
@@ -156,9 +165,65 @@ test("available-only follows the selected market and search matches the shown na
 
 test("the market filter from the address falls back to every market", () => {
   assert.equal(providerMarketFilter("share"), "share");
+  assert.equal(providerMarketFilter("token"), "token");
   assert.equal(providerMarketFilter("client"), "client");
   assert.equal(providerMarketFilter("hosts"), "all");
   assert.equal(providerMarketFilter(null), "all");
+});
+
+test("daily and Token supplies filter independently, including sold-out daily offers", () => {
+  const base = provider("base").inventory;
+  const daily = provider("daily", {
+    inventory: { ...base, hasShareMarket: true, dailyShareCount: 2, dailyAvailableCount: 1 },
+  });
+  const token = provider("token", {
+    inventory: { ...base, hasTokenMarket: true, tokenShareCount: 2 },
+  });
+  const both = provider("both", {
+    inventory: { ...token.inventory, hasShareMarket: true, dailyShareCount: 1 },
+  });
+  const sellers = [daily, token, both];
+  assert.deepEqual(filterMarketProviders(sellers, { market: "token" }), [token, both]);
+  assert.deepEqual(filterMarketProviders(sellers, { market: "share" }), [daily, both]);
+  assert.deepEqual(filterMarketProviders(sellers, { market: "share", availableOnly: true }), [daily]);
+  assert.deepEqual(filterMarketProviders(sellers, { market: "client" }), []);
+  assert.equal(hasAvailableSupply(both, "token"), true);
+  assert.equal(availableShares({ ...daily.inventory, availableShareSeats: 2 }), 3);
+});
+
+const offer: MarketProviderDailySupply = {
+  id: "offer-1",
+  shareName: "Studio",
+  providerIdentity: null,
+  totalDailyUsd: 100,
+  availableDailyUsd: 30,
+  minDailyUsd: 15,
+  rateMilli: 100,
+  whole: false,
+  available: true,
+};
+
+test("buyable offers come first, with each group ordered by price", () => {
+  const sold = { ...offer, available: false, rateMilli: 10 };
+  const items = [{ ...sold, rateMilli: 20 }, { ...offer, rateMilli: 200 }, sold, offer];
+  assert.deepEqual(sortedDailySupply(items).map((item) => item.rateMilli), [100, 200, 10, 20]);
+  assert.equal(dailySupplyHref(sold), null);
+  assert.equal(dailySupplySoldOut(sold), false);
+  assert.equal(dailySupplySoldOut({ ...sold, availableDailyUsd: 10 }), true);
+});
+
+test("daily links select the minimum, all remaining quota for a small remainder, or a whole Share", () => {
+  for (const [left, whole, amount] of [[30, false, 15], [25, false, 25], [15, false, 15], [10, true, 10]] as const) {
+    const href = dailySupplyHref({ ...offer, whole, availableDailyUsd: left, minDailyUsd: whole ? 10 : 15 });
+    assert.ok(href);
+    const url = new URL(href, "https://example.org");
+    assert.equal(url.pathname, "/share-market/");
+    assert.equal(isSeatLink(url.searchParams), false);
+    const target = marketTarget(url.searchParams);
+    assert.equal(target.offer, offer.id);
+    assert.equal(target.dailyUsd, amount);
+    assert.equal(target.whole, whole);
+  }
 });
 
 test("rank progress reports each threshold separately", () => {

@@ -6,7 +6,7 @@ const SLOT: i64 = 300;
 // Three probes in a row. Each runs a few seconds into its slot, so the first
 // and the last can be slightly less than two slots apart.
 const STABLE: i64 = 2 * SLOT - 60;
-const EXIT: i64 = crate::share_daily::EXIT_MS / 1000;
+pub(super) const EXIT: i64 = crate::share_daily::EXIT_MS / 1000;
 const WEEK: i64 = crate::share_daily::WEEK_MS / 1000;
 
 #[derive(Default, Debug, Serialize)]

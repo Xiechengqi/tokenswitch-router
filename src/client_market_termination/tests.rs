@@ -775,6 +775,307 @@ fn timeout_worker_rolls_back_failed_money_movement_and_retries_without_starving_
     assert_clean(&conn, &later);
 }
 #[test]
+fn changed_egress_needs_two_checks_and_notifies_both_parties_once() {
+    let (c, _) = fixture(2000, true, 0);
+    let start = time(START).unwrap().timestamp();
+    set_original_egress(&c);
+    let probe = |hour: i64, ip, country: Option<&str>| {
+        let now = start + hour * 3600;
+        crate::online_client_market::apply_egress(
+            &c,
+            HOST,
+            ip,
+            country.map(str::to_string),
+            &json!({}),
+            now,
+        )
+        .unwrap();
+        changes::status_tx(&c, INSTALL, now).unwrap()
+    };
+    let count = |table, kind| {
+        c.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE event_kind=?1"),
+            params![kind],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let notices = || {
+        (
+            count("market_notification_outbox", changes::CHANGED),
+            count("user_notification_events", changes::RESTORED),
+        )
+    };
+    for hour in [0, 1] {
+        assert!(probe(hour, "192.0.2.1", Some("SG")).is_none()); // geo label only
+        assert!(probe(hour, "192.0.2.2", Some("JP")).is_none()); // same country
+    }
+    assert!(
+        probe(2, "192.0.2.3", Some("SG"))
+            .unwrap()
+            .country
+            .unwrap()
+            .pending
+    );
+    assert!(count("user_notification_events", "client_egress_changed") > 0);
+    assert!(probe(3, "192.0.2.3", None).is_none());
+    assert!(
+        probe(4, "192.0.2.3", Some("SG"))
+            .unwrap()
+            .confirmed()
+            .is_none()
+    );
+    assert!(probe(5, "192.0.2.1", Some("JP")).is_none());
+    assert_eq!(notices(), (0, 0));
+    probe(6, "192.0.2.3", Some("SG"));
+    let country = probe(7, "192.0.2.3", Some("SG"))
+        .unwrap()
+        .confirmed()
+        .unwrap()
+        .country
+        .unwrap();
+    assert_eq!((country.from.as_str(), country.to.as_str()), ("JP", "SG"));
+    probe(8, "192.0.2.4", Some("SG"));
+    assert_eq!(notices(), (2, 0));
+    let payload:String=c.query_row("SELECT payload_json FROM market_notification_outbox WHERE event_kind=?1 AND recipient_user_id='buyer'",params![changes::CHANGED],|r|r.get(0)).unwrap();
+    assert!(!payload.contains("192.0.2."));
+    let p = serde_json::from_str(&payload).unwrap();
+    assert!(changes::current_tx(&c, "buyer", &p, start + 8 * 3600).unwrap());
+    assert!(probe(9, "192.0.2.5", Some("JP")).is_none());
+    probe(10, "192.0.2.5", Some("JP"));
+    assert_eq!(notices(), (2, 2));
+    assert!(!changes::current_tx(&c, "buyer", &p, start + 10 * 3600).unwrap());
+    probe(11, "192.0.2.3", Some("SG"));
+    probe(12, "192.0.2.3", Some("SG"));
+    assert_eq!(notices(), (4, 2));
+    c.execute(
+        "UPDATE online_client_leases SET cutoff_at=?1",
+        params![start + 12 * 3600],
+    )
+    .unwrap();
+    assert!(
+        changes::status_tx(&c, INSTALL, start + 12 * 3600)
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn set_original_egress(c: &Connection) {
+    c.execute("UPDATE online_client_leases SET original_egress_ip='192.0.2.1',original_country='JP',original_ai_json=?1",
+        params![json!({"claude":"ok","openai":"blocked"}).to_string()]).unwrap();
+    c.execute(
+        "UPDATE online_client_listings SET egress_ip='192.0.2.1',country_code='JP'",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn ai_requires_fresh_continuous_evidence_and_checkout_success() {
+    let (c, _) = fixture(2000, true, 0);
+    set_original_egress(&c);
+    let start = time(START).unwrap().timestamp();
+    let probe = |hour: i64, state| {
+        let now = start + hour * 3600;
+        crate::online_client_market::apply_egress(
+            &c,
+            HOST,
+            "192.0.2.1",
+            Some("JP".into()),
+            &json!({"claude":state,"openai":"blocked"}),
+            now,
+        )
+        .unwrap();
+        changes::status_tx(&c, INSTALL, now).unwrap()
+    };
+    for h in [0, 24, 47] {
+        assert!(probe(h, "blocked").is_none());
+    }
+    assert!(probe(48, "unknown").is_none());
+    for h in [49, 73, 98, 122, 145] {
+        assert!(probe(h, "blocked").is_none());
+    }
+    assert_eq!(probe(146, "blocked").unwrap().services, ["Claude"]);
+    assert_eq!(probe(147, "blocked").unwrap().services, ["Claude"]);
+    let last = start + 147 * 3600;
+    assert!(
+        changes::status_tx(&c, INSTALL, last + 86400)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        changes::status_tx(&c, INSTALL, last + 86401)
+            .unwrap()
+            .is_none()
+    );
+    assert!(probe(172, "blocked").is_none());
+    assert!(probe(173, "ok").is_none());
+    assert!(probe(174, "ok").is_none());
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM market_notification_outbox WHERE event_kind=?1",
+            params![changes::CHANGED],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM user_notification_events WHERE event_kind=?1",
+            params![changes::RESTORED],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn changed_exit_excludes_trials_free_self_rentals_and_missing_baselines() {
+    for mode in ["trial", "free", "self", "unknown"] {
+        let c = match mode {
+            "trial" => fixture(2000, true, 3600).0,
+            "unknown" => fixture(2000, true, 0).0,
+            _ => {
+                let c = crate::test_support::database().unwrap();
+                crate::test_support::online_listing(&c, HOST, "provider", "provider@example.test");
+                crate::test_support::online_lease(
+                    &c,
+                    INSTALL,
+                    HOST,
+                    "provider",
+                    if mode == "self" { "provider" } else { "buyer" },
+                    START,
+                );
+                c
+            }
+        };
+        if mode != "unknown" {
+            set_original_egress(&c);
+        }
+        for h in [0, 1, 24, 48] {
+            let at = time(START).unwrap().timestamp() + h * 3600;
+            crate::online_client_market::apply_egress(
+                &c,
+                HOST,
+                "192.0.2.2",
+                Some("SG".into()),
+                &json!({"claude":"blocked"}),
+                at,
+            )
+            .unwrap();
+            assert!(
+                changes::status_tx(&c, INSTALL, at).unwrap().is_none(),
+                "{mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn verified_changes_survive_recovery_only_for_the_valid_preview_and_balance_both_wallets() {
+    for expected in [COUNTRY_REASON, AI_REASON] {
+        let (c, id) = fixture(10000, true, 0);
+        set_original_egress(&c);
+        let at = deliver(&c, &id, 20);
+        let now = time(&at).unwrap().timestamp();
+        let changed_country = expected == COUNTRY_REASON;
+        for h in [48, 24, 1, 0] {
+            let (ip, region, state) = if changed_country {
+                ("192.0.2.2", "SG", "ok")
+            } else {
+                ("192.0.2.1", "JP", "blocked")
+            };
+            crate::online_client_market::apply_egress(
+                &c,
+                HOST,
+                ip,
+                Some(region.into()),
+                &json!({"claude":state}),
+                now - h * 3600,
+            )
+            .unwrap();
+        }
+        let p = preview_tx(&c, INSTALL, "buyer", &at).unwrap();
+        assert!(!p.outage_waiver);
+        assert_eq!(
+            p.change_waiver.as_ref().unwrap().country.is_some(),
+            changed_country
+        );
+        assert_eq!(p.compensation_units, 0);
+        assert_eq!(p.return_units, units_from_minor(8000).unwrap());
+        crate::online_client_market::apply_egress(
+            &c,
+            HOST,
+            "192.0.2.1",
+            Some("JP".into()),
+            &json!({"claude":"ok"}),
+            now + 1,
+        )
+        .unwrap();
+        let confirm = (time(&at).unwrap() + Duration::seconds(119)).to_rfc3339();
+        let terms = exit_terms_tx(
+            &c,
+            INSTALL,
+            &basis_tx(&c, INSTALL).unwrap(),
+            &confirm,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(terms.cap > 0 && terms.reason().is_none());
+        let req = TerminationRequest {
+            preview_id: p.preview_id,
+            reason: "provider_issue".into(),
+            claim: "no dispute".into(),
+        };
+        let expired = (time(&at).unwrap() + Duration::seconds(120)).to_rfc3339();
+        assert!(
+            accept_tx(
+                &c,
+                INSTALL,
+                Some("buyer"),
+                "client_release",
+                Some(&req),
+                &expired
+            )
+            .is_err()
+        );
+        accept_tx(
+            &c,
+            INSTALL,
+            Some("buyer"),
+            "client_release",
+            Some(&req),
+            &confirm,
+        )
+        .unwrap();
+        record_cleanup_confirmed_tx(&c, INSTALL, HOST, &confirm).unwrap();
+        let t = read_tx(&c, INSTALL).unwrap().unwrap();
+        assert_eq!(t.reason, expected);
+        assert_eq!(json!(t.change_waiver), json!(p.change_waiver));
+        assert!(t.claim.is_empty() && !t.dispute_used);
+        assert_eq!(t.responsibility, "none");
+        assert_eq!(
+            (t.held_units, t.compensation_units, t.compensation_cap_units),
+            (0, 0, 0)
+        );
+        assert_eq!(t.returned_units, t.remaining_units);
+        assert_eq!(
+            wallet_snapshot_tx(&c, "buyer").unwrap().available_units,
+            p.return_units
+        );
+        assert_eq!(
+            wallet_snapshot_tx(&c, "provider").unwrap().available_units,
+            0
+        );
+        crate::market_wallet::reconcile_wallet_tx(&c, "provider").unwrap();
+        assert_clean(&c, &confirm);
+    }
+}
+
+#[test]
 fn outage_exit_preview_and_confirmation_agree_even_as_the_week_rolls_over() {
     // The last case has two resolved 24h outages, the first leaving the
     // rolling week between the preview and confirmation.

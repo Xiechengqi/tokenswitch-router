@@ -1,4 +1,5 @@
 "use client";
+import { LimitLine, LimitWindows } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 import { UsageTrend } from "../usage-comparison";
 
@@ -32,7 +33,7 @@ const PRESETS = [15, 30, 60, 120, 180];
 const GRID =
   "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)_minmax(13.5rem,1.4fr)_8rem_11rem]";
 
-export function whyNot(item: Item, wanted: number, w: Words) {
+export function whyNot(item: Item, wanted: number, w: Words, at: (ms: number) => string) {
   const left = item.availableDailyUsd;
   switch (refusal(item, wanted)) {
     case null:
@@ -48,7 +49,7 @@ export function whyNot(item: Item, wanted: number, w: Words) {
     case "remainder":
       return w(`买完只剩 $${left - wanted}，别人买不了`, `It would leave $${left - wanted}, too little to sell`);
     default:
-      return shareReason(item.blockedReason, w);
+      return shareReason(item.blockedReason, w, item.outageResetMs ? at(item.outageResetMs) : undefined);
   }
 }
 
@@ -354,6 +355,7 @@ export function Shop({
                   </div>
                 </div>
                 <MaintenanceLine plan={item.maintenance} shop />
+                <LimitLine source={item} />
                 {open !== item.id && <UsageTrend value={item.usageComparison} showModel highOnly />}
                 {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} /> : null}
               </li>
@@ -375,9 +377,10 @@ export function Shop({
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}</>}>
-                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
+                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w, clock.at)}
                     <SpeedLine speed={item.speed} showModel={sort === "first"} />
                     <MaintenanceLine plan={item.maintenance} shop />
+                    {item.blockedReason !== "quota_blocked" && <LimitLine source={item} />}
                     <SellerHistory compact record={item.sellerRecord} />
                   </Who>
                   {item.own ? (
@@ -432,6 +435,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
     <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
       <UsageTrend value={item.usageComparison} showModel />
       <SpeedDetails speed={item.speed} />
+      <LimitWindows windows={item.officialLimits?.windows} />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-3">

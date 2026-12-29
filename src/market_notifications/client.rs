@@ -1,14 +1,94 @@
-//! Buyer-only Client notices. The bell, email and Telegram use the same facts.
+//! Client notices. The bell, email and Telegram use the same facts.
 use super::*;
+use crate::online_client_market::changes;
+
+// Snapshot of Intl.DisplayNames(type: region) for ISO 3166-1, XK and EU.
+// Mail has no browser locale, so use the same two display names as the catalog.
+fn region(code: &str, lang: usize) -> &str {
+    static NAMES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../assets/region-names.json")).unwrap()
+    });
+    NAMES[code][lang].as_str().unwrap_or(code)
+}
+
+fn change_copy(p: &Value, label: &str, back: bool) -> Option<LocalizedCopy> {
+    let s: changes::Status = serde_json::from_value(p["change"].clone()).ok()?;
+    let seller = p["role"] == "provider";
+    let mut zh = if seller {
+        "你租出的 Client"
+    } else {
+        "你租的 Client"
+    }
+    .to_owned();
+    if label != "Client" {
+        zh += &format!(" {label}");
+    }
+    zh.push(' ');
+    let mut en = format!("{label} ");
+    let mut restore_zh = Vec::new();
+    let mut restore_en = Vec::new();
+    if let Some(c) = &s.country {
+        let (from, origin) = (region(&c.from, 0), region(&c.from, 1));
+        if back {
+            zh += &format!("已换回{from}。");
+            en += &format!("is back in {origin}. ");
+        } else {
+            zh += &format!("从{from}换到了{}。", region(&c.to, 0));
+            en += &format!("moved from {origin} to {}. ", region(&c.to, 1));
+            restore_zh.push(format!("换回{from}"));
+            restore_en.push(format!("switch back to {origin}"));
+        }
+    }
+    if !s.services.is_empty() {
+        let names = s.services.join(" / ");
+        if s.country.is_some() {
+            en += "It ";
+        }
+        if back {
+            zh += &format!("已能连上 {names}。");
+            en += &format!("can reach {names} again. ");
+        } else {
+            zh += &format!("已连续 48 小时连不上 {names}。");
+            en += &format!("has been unable to reach {names} for 48 hours. ");
+            restore_zh.push(format!("恢复 {names} 访问"));
+            restore_en.push(format!("restore access to {names}"));
+        }
+    }
+    let (title_zh, title_en) = if back {
+        zh += "这项免费退租条件已取消。";
+        en += "This reason for ending the rental for free no longer applies.";
+        ("Client 租用条件已恢复", "Client rental conditions restored")
+    } else if seller {
+        zh += &format!("租客现在可以免费退租。{}后取消。", restore_zh.join("并"));
+        en += &format!(
+            "The renter can end the rental for free until you {}.",
+            restore_en.join(" and ")
+        );
+        ("租客现在可以免费退租", "Your renter can now leave for free")
+    } else {
+        zh += "你可以免费退租，剩余租金会退回。";
+        en += "You can end the rental for free and get the unused rent back.";
+        ("你现在可以免费退租", "You can now end your rental for free")
+    };
+    Some(LocalizedCopy {
+        title_zh: title_zh.into(),
+        title_en: title_en.into(),
+        zh,
+        en,
+    })
+}
 
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     p.get("leaseId")?.as_str()?;
-    let entry = kind(event)?;
     let label = p["clientLabel"]
         .as_str()
         .or_else(|| p["clientReference"].as_str())
         .and_then(email::clean_text)
         .unwrap_or("Client");
+    if matches!(event, changes::CHANGED | changes::RESTORED) {
+        return change_copy(p, label, event == changes::RESTORED);
+    }
+    let entry = kind(event)?;
     let (mut title_zh, mut title_en) = (entry.subject_zh, entry.subject_en);
     let (zh, en) = match event {
         "client_lease_down" => {
@@ -137,6 +217,14 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                     "因机器中断免补偿退租",
                     "You ended the rental without compensation due to downtime.",
                 ),
+                crate::client_market_termination::COUNTRY_REASON => (
+                    "因出口国家变化免费退租",
+                    "You ended the rental for free after the country changed.",
+                ),
+                crate::client_market_termination::AI_REASON => (
+                    "因连续 48 小时连不上模型服务，已免费退租",
+                    "You ended the rental for free after 48 hours without access to an AI service.",
+                ),
                 "provider_reclaim" => ("卖家已收回机器", "The seller reclaimed the machine."),
                 "trial_completed" => ("试用期已结束，未扣款", "The trial ended without a charge."),
                 _ => ("租约已结束", "The rental ended."),
@@ -183,6 +271,8 @@ const BACKUP: &str = "下载备份 / Download backup";
 pub(super) fn action(item: &Claimed) -> Option<&'static str> {
     item.payload.get("leaseId")?.as_str()?;
     match item.event_kind.as_str() {
+        changes::CHANGED if item.payload["role"] == "provider" => Some("查看挂售 / View listing"),
+        changes::CHANGED => Some("免费退租 / End rental for free"),
         "client_lease_expiring" => Some(match item.payload["term"].as_str()? {
             "monthly" => "开启自动续租 / Enable auto-renewal",
             "trial" => "试用后继续租用 / Continue after trial",

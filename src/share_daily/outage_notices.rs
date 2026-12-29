@@ -243,6 +243,12 @@ fn collect(
         .optional()?,
     );
     let decision = decisions.len();
+    let quota_down = kind == DOWN && run.reason == "quota_blocked";
+    let reset = if quota_down {
+        limits::quota_reset_tx(c, share, ts)?
+    } else {
+        None
+    };
     decisions.push(Decision {
         subject,
         since: run.since,
@@ -255,6 +261,9 @@ fn collect(
         // The outbox is the in-app feed. A new subscriber, a different
         // seller or someone who opted out never inherits a recovery.
         let mut p = json!({"share": label, "role": role, "outageSinceMs": run.latest.from});
+        if quota_down {
+            p["outageResetMs"] = json!(reset);
+        }
         if kind == DOWN
             && let Some(until) = window
         {
@@ -301,10 +310,6 @@ fn collect(
         } else {
             p["reason"] = json!(run.reason);
             p["affectedBuyers"] = json!(subs.len());
-            if run.reason == "quota_blocked" {
-                p["outageResetMs"] =
-                    json!(crate::share_market::daily::quota_reset_tx(c, share, ts)?);
-            }
         }
         groups
             .entry((role, user.to_owned(), kind, run.reason.clone()))

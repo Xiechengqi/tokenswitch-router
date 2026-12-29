@@ -27,6 +27,7 @@ pub(crate) struct Buyer {
 pub(super) struct Quote {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maintenance: Option<Value>,
+    pub official_limits: Value,
     pub id: String,
     pub kind: &'static str,
     pub offer_id: String,
@@ -356,6 +357,7 @@ fn save_quote(
             None
         },
         maintenance: maintenance::view(c, &o.installation, ts, None, None)?,
+        official_limits: limits::view(&share, ts).official,
         id: id("sdq"),
         kind: if s.is_some() { "expand" } else { "base" },
         offer_id: o.id.clone(),
@@ -997,7 +999,8 @@ pub(super) fn fail(c: &Connection, s: &Sub, lot: &Lot, reason: &str, ts: i64) ->
         "share_daily_failed",
         s,
         &lot.id,
-        json!({"reason": reason, "amountUnits": units(lot.amount)}),
+        json!({"reason": reason, "amountUnits": units(lot.amount), "expanded": lot.expand,
+            "kept": lot.expand && s.status == "active"}),
         ts,
     )
 }

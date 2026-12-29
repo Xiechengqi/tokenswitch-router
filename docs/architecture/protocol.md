@@ -723,6 +723,19 @@ Client 只回传分类，例如 `"aiReach":{"openai":"unknown","claude":"blocked
 {"aiReach":{"openai":{"state":"unknown","checkedAt":null},"claude":{"state":"blocked","checkedAt":1798329600}}}
 ```
 
+#### Client 租约的出口变化与免费退租
+
+成交时，Router 在租约上保存已验证的出口 IP、国家和 Claude、OpenAI 各自的状态。续租和修改挂售条款都保留这份记录。迁移 0219 用当前挂售值回填尚未截止的租约，从升级后开始计算，不追溯历史。
+
+仅对正在付费、尚未截止的有效租约逐小时复查。自租、试用和免费租约不参与。
+
+- 国家和 IP 都与成交时不同，连续两次小时复查确认后可免费退租。首次换 IP 仍通知租客。缺少国家、同国换 IP、同一 IP 重新标注国家均不成立。
+- 每项服务单独计算。成交时为 `ok`，随后从首次 `blocked` 到最新一次 `blocked` 满 48 小时才成立。检测失败、缺项、`unknown` 或相邻两次结果间隔超过 24 小时会中断计时。超过 24 小时未更新的结果失效。
+- 租客租约、个人详情的 `rental` 和卖家挂售行返回可选的 `change`。例如 `{"country":{"from":"JP","to":"SG","pending":true},"services":["Claude"]}` 表示国家待复查，Claude 已满足免费退租条件。没有国家变化时 `country` 为 `null`，没有符合条件的服务时 `services` 为空数组。
+- 条件成立时，双方各收到一次 `client_lease_changed` 站内通知和邮件。邮件不含完整 IP。租客链接打开退租预览，卖家链接定位挂售。换回原国家或服务恢复 `ok` 后，对应资格取消。只对已通知的变化发送 `client_lease_restored` 站内通知。
+
+退租预览的 `outageWaiver` 表示停机豁免，`changeWaiver` 仅含已确认的变化。恢复后，原预览在同一账期和规则版本下仍有效 120 秒（从打开预览起算）。租客确认后按原流程退回全部剩余租金，补偿为零，不产生赔付争议。多项同时成立时，退租记录的 `reason` 依次优先取 `client_outage`、`client_country_changed`、`client_ai_blocked`。退租记录、双方历史详情和站长审计保留 `changeWaiver`，旧记录可缺省。
+
 ### 7.2 Share / Client Market 统一准入
 
 准入按 share/free、share/paid、client_host/free、client_host/paid 隔离。免费默认 blacklist，付费默认 whitelist；关系支持邮箱预授权，首次使用绑定已验证用户。每个作用域可设置 inherit / allow / deny。准入不创建信用或债务，余额是否足够由钱包报价与提交事务判断。
@@ -748,12 +761,12 @@ Client 只回传分类，例如 `"aiReach":{"openai":"unknown","claude":"blocked
 
 | 方法 | 路径 | 契约 |
 |---|---|---|
-| `GET` | `/v1/market-providers` | 公开当前 last-good generation 和 Provider 排名列表；strong ETag，允许 public cache |
-| `GET` | `/v1/market-providers/:id` | 公开 Provider 详情、Share listing 与 Client Host 国家实时供给 |
+| `GET` | `/v1/market-providers` | 公开最新完整排名和库存快照。inventory 新增 dailyShareCount、dailyAvailableCount、tokenShareCount、hasTokenMarket。hasShareMarket 包含每日额度和旧车位。支持强 ETag 和公共缓存 |
+| `GET` | `/v1/market-providers/:id` | 公开供应商详情。dailySupply 列出每日挂售和可买状态，Token 只给数量。实时库存覆盖快照，保留旧车位和 Client 地区分组 |
 | `GET` | `/v1/account/market-provider` | 登录用户自己的 Provider 资料、当前排名条目与门槛 |
 | `PUT` | `/v1/account/market-provider/display-name` | 修改公开名称（`{displayName}`，空字符串恢复默认） |
 
-v1 权重固定为服务质量 45%、有效选择 30%、履约 15%、供给广度 10%；正式名次要求至少 3 个不同 Router 买家账户和 7 个观测日。免费选择权重为付费选择的 0.25；pending Share grant、自租和一天内释放不算有效选择，`grant_failed` 进入履约失败分母。自租按用户 ID 和双方 canonical email 双重排除；Share 历史质量、选择、履约和性能按显式的 listing Provider 半开时间窗归属，关闭、重开或换主不会移动旧证据；当前供给只统计与公开 catalog 一致的 active Share/可见 seat。这里的账户去重不是 KYC 或完整反女巫证明。TTFT/TPS 明确为 display-only。官方身份没有 score boost，探索展示不改写 `rankPosition`。
+v3 按服务质量、有效选择、履约、供给广度分别计 45%、30%、15%、10%。正式排名至少需要 3 位独立买家和 7 个观测日。跨市场买家去重，试用和自购不计。每日额度须有实际交付，Token 须在两个不同的 UTC 日付费使用。每日额度履约只计付费基础期次，失败只计设备拒绝或超时。Share 观测和请求按挂售时段及安装归属去重。TTFT 和 TPS 仅作展示，官方标记与探索位不影响名次。
 
 一个 generation 只有在完整 entries 与 `published` 状态同事务提交后才可见。`building` 或 `failed` generation 不得替换 last-good；超过 30 分钟只标记 `stale`，不能用不完整新数据覆盖。没有任何已发布代次时端点返回 503。推荐模式由 `TOKENSWITCH_ROUTER_MARKET_PROVIDER_RECOMMENDATION_MODE=off|shadow|on` 控制，默认 `shadow`；Share/Client 响应携带 `recommendationMode`，只有 `on` 改变推荐顺序，显式价格、空闲和可用率排序不受推荐模式影响。
 

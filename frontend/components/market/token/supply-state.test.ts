@@ -32,7 +32,7 @@ test("a partial first day uses the selected APIs' week, without a zero-day share
   assert.equal(hint(zh, s, more)?.text, "刚挂出不到一天。最近 7 天市场上这些模型有 227 次请求。");
   assert.match(hint(en, s, more)!.text, /less than a day.*227 requests.*last 7 days/);
   assert.equal(demandDetail(zh, s), undefined);
-  assert.equal(hint(zh, { ...s, requests7d: 0 })?.text, "最近 7 天没有买家用过这些模型。");
+  assert.equal(hint(zh, { ...s, requests7d: 0 })?.text, "最近 7 天没有买家用过你挂的模型和接口。");
   assert.equal(hint(en, row("ready")), undefined);
 });
 
@@ -42,9 +42,9 @@ test("no buyers suggests only the busiest available offer left out", () => {
     offer("smaller", 100), offer("gpt-6.3-astra", 227),
     { ...offer("not-for-sale", 500), eligible: false }, { ...offer("already", 900), selected: true },
   ];
-  assert.equal(hint(zh, s, more)?.text, "最近 2 天没有买家用过这些模型。GPT-6.3 Astra 有 227 次请求，可在挂售设置里加上。");
-  assert.equal(hint(en, s, more)?.text, "No buyers used these models in the last 2 days. GPT-6.3 Astra had 227 requests. You can add it in listing settings.");
-  assert.equal(hint(en, s, [offer("quiet", 0)])?.text, "No buyers used these models in the last 2 days.");
+  assert.equal(hint(zh, s, more)?.text, "最近 2 天没有买家用过你挂的模型和接口。GPT-6.3 Astra（Chat Completions）有 227 次请求，可在挂售设置里加上。");
+  assert.equal(hint(en, s, more)?.text, "No buyers used your listed models and APIs in the last 2 days. GPT-6.3 Astra (Chat Completions) had 227 requests. You can add it in listing settings.");
+  assert.equal(hint(en, s, [offer("quiet", 0)])?.text, "No buyers used your listed models and APIs in the last 2 days.");
 });
 
 test("lower prices use the buyer discount and link to daily sales only when needed", () => {

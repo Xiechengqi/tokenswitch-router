@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { messages } from "@/lib/i18n-all";
+import { interpolate, type AppLocale, type MessageKey, type MessageValues } from "@/lib/i18n";
+import type { ClientLeaseChange } from "@/lib/client-lease-change";
 import {clientMarketWorkspaceFromQuery,clientMarketTenantFromQuery,onlineShopSpecLine,
   onlineListingAvailability,onlineListingBuyerAction,onlineListingDirectlyRentable,onlineListingApprovable,onlineListingApprovalPending,onlineListingCatalogVisible,onlineListingInStock,onlineListingRentable,onlineStatusKey,preferredListingClient,
   aggregateOnlineShopCountries,shopContinentForCountry,SHOP_CONTINENTS,shopReliability,
-  sortShopListings,matchesShopQuery,endReasonKey} from "./host-utils";
+  sortShopListings,matchesShopQuery,endReasonKey,endReasonText,leaseChangeText} from "./host-utils";
 
 test("seller and rental links select their workspace", () => {
   assert.equal(clientMarketWorkspaceFromQuery("selling", null), "selling");
@@ -157,4 +160,37 @@ test("rental end reasons include seller reclaim and completed trials", () => {
   assert.equal(endReasonKey("voluntary"), "clientTermination.voluntary");
   assert.equal(endReasonKey("something_new"), "clientTermination.systemExit");
   assert.equal(endReasonKey(null), "clientTermination.systemExit");
+});
+
+test("Client exit copy distinguishes rechecks, services, simultaneous changes and downtime in both languages", () => {
+  const country = { from: "JP", to: "SG", pending: false };
+  const moved: ClientLeaseChange = { country, services: [] };
+  const pending = { ...moved, country: { ...country, pending: true } };
+  const both: ClientLeaseChange = { country, services: ["Claude", "OpenAI"] };
+  for (const locale of ["zh-CN", "en"] as AppLocale[]) {
+    const zh = locale === "zh-CN";
+    const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+    const buyer = (change: ClientLeaseChange) => leaseChangeText(change, locale, t, "buyer");
+    assert.equal(buyer(moved), t("clientMarket.change.country", { from: zh ? "日本" : "Japan", to: zh ? "新加坡" : "Singapore" })
+      + (zh ? "" : " ") + t("clientMarket.change.free"));
+    assert.ok(buyer(pending).endsWith(t("clientMarket.change.pending")));
+    for (const service of both.services) {
+      const one = buyer({ country: null, services: [service] });
+      assert.ok(one.includes(service) && one.includes("48") && one.endsWith(t("clientMarket.change.free")));
+      assert.ok(!one.includes(service === "Claude" ? "OpenAI" : "Claude"));
+    }
+    const names = zh ? "Claude 和 OpenAI" : "Claude and OpenAI";
+    assert.ok(buyer({ ...both, country: null }).includes(names));
+    const seller = leaseChangeText(both, locale, t, "seller");
+    assert.ok(seller.includes(zh ? "换回日本并恢复" : "switch back to Japan and restore") && seller.includes(names));
+    const preview = leaseChangeText(both, locale, t, "preview", true);
+    for (const part of [zh ? "新加坡" : "Singapore", names, t("clientMarket.change.outage")]) {
+      assert.ok(preview.includes(part) && endReasonText("client_outage", both, locale, t).includes(part));
+    }
+    assert.equal(preview.split(t("clientMarket.change.preview")).length, 2);
+    assert.doesNotMatch(preview, /。\s/);
+    assert.doesNotMatch(leaseChangeText(pending, locale, t, "buyer", true), /确认后|If confirmed/);
+    assert.equal(endReasonText("client_ai_blocked", null, locale, t), t("clientMarket.endReason.client_ai_blocked"));
+    assert.equal(endReasonText("client_country_changed", undefined, locale, t), t("clientMarket.endReason.client_country_changed"));
+  }
 });
