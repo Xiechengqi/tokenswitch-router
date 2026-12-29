@@ -508,6 +508,188 @@ async fn reminders_group_by_kind_and_wait_after_the_oldest_case_closes() {
     assert_eq!(next[0].details["durationSecs"], 599);
 }
 
+#[tokio::test(start_paused = true)]
+async fn busy_checks_finish_without_leaving_blocking_workers_queued() {
+    let (_dir, state) = fixture();
+    let store = state.alerting.store();
+    let id = fire(store, "market_token_usage_rejected", "token_order", "busy").await;
+    let busy = state.store.conn.lock().await;
+    for at in [NOW, NOW + 60, NOW + 120] {
+        assert!(!store.close_settled(&state.store, at).await.unwrap());
+    }
+    assert_eq!(
+        store.incident(id.clone()).await.unwrap().unwrap().status,
+        "firing"
+    );
+    drop(busy);
+    assert!(store.close_settled(&state.store, NOW + 180).await.unwrap());
+    assert_eq!(
+        store.incident(id).await.unwrap().unwrap().status,
+        "resolved"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cycle_attempts_delivery_while_locked_and_catches_up_once() {
+    use tokio::time::{Duration, timeout};
+    let (_dir, mut state) = fixture();
+    // Exercise the real send/finish path. The HTTPS-only client rejects
+    // loopback HTTP locally, before opening any socket.
+    Arc::get_mut(&mut state.alerting).unwrap().bark_http =
+        reqwest::Client::builder().https_only(true).build().unwrap();
+    {
+        let mut settings = state.dynamic.write().await;
+        settings.alerting.bark_enabled = true;
+        settings.alerting.bark_device_key = Some("fixture-key".into());
+        settings.alerting.bark_server_url = "http://127.0.0.1".into();
+    }
+    let service = &state.alerting;
+    let store = service.store();
+    let queued = fire(store, "share_control_dead_letter", "share", "s").await;
+    let busy = state.store.conn.lock().await;
+    crate::store::enqueue_operator_alert_signal_tx(
+        &busy,
+        "delayed",
+        "client_offline:client:x",
+        "firing",
+        "client_offline",
+        "client",
+        Some("x"),
+        "warning",
+        "offline",
+        "offline",
+        json!({}),
+        chrono::DateTime::from_timestamp(NOW, 0).unwrap(),
+    )
+    .unwrap();
+    let mut last_check = None;
+    timeout(
+        Duration::from_secs(6),
+        service.process_cycle(&state.store, "worker", &mut last_check),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(last_check.is_none());
+    let deliveries = store.list_deliveries(10).await.unwrap();
+    let bark = deliveries.iter().find(|d| d.channel == "bark").unwrap();
+    assert_eq!(bark.incident_id, queued);
+    assert_eq!((bark.status.as_str(), bark.attempts), ("retry", 1));
+    assert_eq!(store.overview_counts().await.unwrap().active, 1);
+    drop(busy);
+    for _ in 0..2 {
+        service
+            .process_cycle(&state.store, "worker", &mut last_check)
+            .await
+            .unwrap();
+    }
+    assert!(last_check.is_some());
+    let incidents = store.list_incidents(10, true).await.unwrap();
+    assert_eq!(incidents.len(), 2);
+    let delayed = incidents
+        .iter()
+        .find(|i| i.kind == "client_offline")
+        .unwrap();
+    assert_eq!(delayed.occurrence_count, 1);
+    assert!(store.pending_in_app_events().await.unwrap().is_empty());
+    let main = state.store.conn.lock().await;
+    assert!(main.query_row(
+        "SELECT status='completed' AND attempts=1 FROM operator_alert_signal_outbox WHERE source_event_id='delayed'",
+        [], |r| r.get::<_, bool>(0)).unwrap());
+    assert_eq!(
+        main.query_row(
+            "SELECT COUNT(*) FROM user_notification_events WHERE id='alert-incident:'||?1",
+            crate::db::params![delayed.id],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_lost_mid_batch_keeps_the_signal_order_and_repeats_nothing() {
+    use tokio::time::{Duration, sleep};
+    let (_dir, state) = fixture();
+    let service = &state.alerting;
+    let store = service.store();
+    let signal = |conn: &crate::db::Connection, id: &str, client: &str, transition: &str, at| {
+        crate::store::enqueue_operator_alert_signal_tx(
+            conn,
+            id,
+            &format!("client_offline:client:{client}"),
+            transition,
+            "client_offline",
+            "client",
+            Some(client),
+            "warning",
+            "offline",
+            "offline",
+            json!({}),
+            chrono::DateTime::from_timestamp(at, 0).unwrap(),
+        )
+        .unwrap();
+    };
+    let busy = state.store.conn.lock().await;
+    signal(&busy, "a-down", "a", "firing", NOW);
+    signal(&busy, "b-down", "b", "firing", NOW + 1);
+    let mut last_check = None;
+    // The claim is first in the queue. The next holder keeps the connection
+    // for longer than the whole limit, before anything is acknowledged.
+    let (checked, _, _) = tokio::join!(
+        biased;
+        service.process_main_database(
+            &state.store,
+            "worker",
+            &mut last_check,
+            3600,
+            Default::default(),
+        ),
+        async {
+            let _held = state.store.conn.lock().await;
+            sleep(Duration::from_secs(10)).await;
+        },
+        async { drop(busy) },
+    );
+    assert!(!checked && last_check.is_none());
+    assert_eq!(store.overview_counts().await.unwrap().active, 2);
+    {
+        let conn = state.store.conn.lock().await;
+        // B recovers while its first signal still waits for the lease.
+        signal(&conn, "b-up", "b", "resolved", NOW + 2);
+    }
+    for _ in 0..2 {
+        service
+            .process_cycle(&state.store, "worker", &mut last_check)
+            .await
+            .unwrap();
+        let conn = state.store.conn.lock().await;
+        conn.execute(
+            "UPDATE operator_alert_signal_outbox SET claim_expires_at='2000-01-01T00:00:00+00:00'
+             WHERE status='claimed'",
+            [],
+        )
+        .unwrap();
+    }
+    let incidents = store.list_incidents(10, false).await.unwrap();
+    assert_eq!(incidents.len(), 2);
+    for incident in incidents {
+        let open = incident.entity_id.as_deref() == Some("a");
+        assert_eq!(incident.status, if open { "firing" } else { "resolved" });
+        assert_eq!(incident.occurrence_count, 1);
+    }
+    let conn = state.store.conn.lock().await;
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM operator_alert_signal_outbox WHERE status!='completed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn cycle_only_reminds_after_settled_incidents_close_successfully() {
     let (_dir, state) = fixture();

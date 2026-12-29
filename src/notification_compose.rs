@@ -139,13 +139,26 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
             return;
         }
         "router_task_stopped" => return,
-        crate::entry_health::KIND => {
-            let (zh, en) = entry_address(trigger);
-            copy.summary_zh = format!("{zh} 已恢复。");
-            copy.summary_en = format!("{en} is reachable again.");
+        crate::entry_health::KIND | crate::database_watch::KIND => {
+            let database = kind == crate::database_watch::KIND;
+            if database {
+                copy.summary_zh = "主数据库已恢复响应。".into();
+                copy.summary_en = "The main database is responding again.".into();
+            } else {
+                let (zh, en) = entry_address(trigger);
+                copy.summary_zh = format!("{zh} 已恢复。");
+                copy.summary_en = format!("{en} is reachable again.");
+            }
             if let Some(secs) = facts["outageSecs"].as_u64().or(duration) {
                 let (zh, en) = alert_duration(secs);
-                copy.summary_zh.push_str(&format!("中断了{zh}。"));
+                let verb = if !database {
+                    "中断了"
+                } else if secs < 60 {
+                    "卡了"
+                } else {
+                    "卡了 "
+                };
+                copy.summary_zh.push_str(&format!("{verb}{zh}。"));
                 copy.summary_en
                     .push_str(&format!(" The outage lasted {en}."));
             }
@@ -297,6 +310,7 @@ pub(crate) fn task_names(name: &str) -> (&str, &str) {
         "local user administration" => ("本地用户管理", "Local user administration"),
         "cleanup" => ("过期数据清理", "Expired data cleanup"),
         "database sync" => ("数据库同步", "Database sync"),
+        "database watch" => ("主数据库检查", "Main database checks"),
         "IP blacklist logger" => ("IP 黑名单日志", name),
         "Share request watchdog" => ("Share 请求监控", name),
         "Agent detection policy" => ("Agent 识别策略更新", "Agent detection policy updates"),
@@ -468,8 +482,10 @@ fn alert_action(
 pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let mut copy = incident_copy(kind, title, state, facts);
     let actions = (copy.action_zh.take(), copy.action_en.take());
-    if matches!(kind, "platform_email_failing" | crate::entry_health::KIND)
-        && let (Some(zh), Some(en)) = actions
+    if matches!(
+        kind,
+        "platform_email_failing" | crate::entry_health::KIND | crate::database_watch::KIND
+    ) && let (Some(zh), Some(en)) = actions
     {
         copy.summary_zh.push_str(&zh);
         copy.summary_en.push(' ');
@@ -834,6 +850,11 @@ fn missing_summary(copy: &AlertCopy, kind: &str, facts: &serde_json::Value) -> (
     (zh.into(), en.into())
 }
 
+fn alert_since(facts: &serde_json::Value) -> Option<String> {
+    let since = chrono::DateTime::from_timestamp(facts["since"].as_i64()?, 0)?;
+    Some(since.format("%Y-%m-%d %H:%M UTC").to_string())
+}
+
 fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let resolved = state == "resolved";
     let kind = match kind {
@@ -903,13 +924,14 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
                 append_worst(&mut copy, &facts["worst"], failed);
             }
         }
+    } else if kind == crate::database_watch::KIND {
+        if let (Some(entry), Some(since)) = (entry, alert_since(facts)) {
+            let data = serde_json::json!({"since":since});
+            copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, &data);
+            copy.summary_en = notification_kinds::fill(entry.copy.summary_en, &data);
+        }
     } else if kind == crate::entry_health::KIND {
-        if let (Some(entry), Some(since)) = (
-            entry,
-            facts["since"]
-                .as_i64()
-                .and_then(|s| chrono::DateTime::from_timestamp(s, 0)),
-        ) {
+        if let (Some(entry), Some(since)) = (entry, alert_since(facts)) {
             let (address_zh, address_en) = entry_address(facts);
             let reason = facts["reason"].as_str().unwrap_or_default();
             let (zh, en, _, _) = notification_kinds::entry_reason(reason);
@@ -918,22 +940,18 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
                 .filter(|s| reason == "http" && (100..=599).contains(s))
                 .map(|s| format!(" (HTTP {s})"))
                 .unwrap_or_default();
-            let mut data = serde_json::json!({"address":address_zh, "since":since.format("%Y-%m-%d %H:%M UTC").to_string(), "reason":format!("{zh}{status}")});
+            let mut data = serde_json::json!({"address":address_zh, "since":since, "reason":format!("{zh}{status}")});
             copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, &data);
             data["address"] = address_en.into();
             data["reason"] = format!("{en}{status}").into();
             copy.summary_en = notification_kinds::fill(entry.copy.summary_en, &data);
         }
     } else if kind == "platform_email_failing" {
-        if let (Some(entry), Some(since), Some(count)) = (
-            entry,
-            facts["since"]
-                .as_i64()
-                .and_then(|s| chrono::DateTime::from_timestamp(s, 0)),
-            facts["count"].as_u64(),
-        ) {
+        if let (Some(entry), Some(since), Some(count)) =
+            (entry, alert_since(facts), facts["count"].as_u64())
+        {
             let (zh, en, _, _) = email_reason(facts);
-            let mut data = serde_json::json!({"since":since.format("%Y-%m-%d %H:%M UTC").to_string(), "count":count, "reason":zh});
+            let mut data = serde_json::json!({"since":since, "count":count, "reason":zh});
             copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, &data);
             data["reason"] = en.into();
             copy.summary_en = notification_kinds::fill(entry.copy.summary_en, &data);
@@ -1177,6 +1195,7 @@ impl ComposedNotice {
                         | "token_model_unavailable"
                         | "platform_email_failing"
                         | crate::entry_health::KIND
+                        | crate::database_watch::KIND
                         | "router_unexpected_exit"
                         | "router_task_stopped"
                 ) {
@@ -1271,6 +1290,10 @@ impl ComposedNotice {
         }
         if let Some(action) = &self.action_zh {
             lines.push(format!("建议：{action}"));
+        }
+        if self.kind == crate::database_watch::KIND {
+            lines.push(self.summary_en.clone());
+            lines.extend(self.action_en.iter().cloned());
         }
         for (key, value) in &self.facts {
             lines.push(format!("{key}: {value}"));
@@ -1959,6 +1982,44 @@ mod tests {
         assert_eq!(done.summary_zh, "充值对账已恢复。");
         assert_eq!(done.summary_en, "Top-up reconciliation is running again.");
         assert!(done.action_en.is_none() && done.action_zh.is_none());
+    }
+
+    #[test]
+    fn database_notices_give_instructions_without_exposing_diagnostics() {
+        let kind = crate::database_watch::KIND;
+        let facts = json!({"since":1767225600, "error":"internal_error", "sql":"private_query"});
+        let notice = run_notice(kind, "firing", facts.clone());
+        assert_eq!(notice.level, NoticeLevel::Action);
+        assert!(notice.facts.is_empty());
+        let copy = alert_copy(kind, "", "firing", &facts);
+        assert!(copy.summary_zh.contains("先看服务器负载"));
+        assert!(copy.summary_en.contains("Check server load"));
+        for text in [notice.telegram_plain(), notice.bark_body_with_header()] {
+            for phrase in [
+                "2026-01-01 00:00 UTC",
+                "登录、下单",
+                "负载很高就等它降下来",
+                "重启 Router",
+                "一两分钟",
+                "Sign-in, orders",
+                "wait for it to drop",
+                "restart Router",
+                "minute or two",
+            ] {
+                assert!(text.contains(phrase), "{phrase}");
+            }
+            for raw in [kind, "internal_error", "private_query", "1767225600"] {
+                assert!(!text.contains(raw));
+            }
+        }
+        let done = run_notice(
+            kind,
+            "resolved",
+            json!({"outageSecs":1064,"durationSecs":990}),
+        );
+        assert_eq!(done.summary_zh, "主数据库已恢复响应。卡了 17 分钟。");
+        assert!(done.summary_en.contains("The outage lasted 17 minutes."));
+        assert!(done.action_zh.is_none() && done.action_en.is_none());
     }
 
     #[test]

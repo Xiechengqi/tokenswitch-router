@@ -1,7 +1,7 @@
 import type { useLocaleText } from "@/components/i18n/locale-provider";
-import type { AlertChannelState, RouterEntry } from "@/lib/types";
+import type { AlertChannelState, MetricsSnapshot, RouterEntry } from "@/lib/types";
 import { ownerAlertEmailWorks, type OwnerAlertEmail } from "@/lib/alerting";
-import { formatDateTime } from "@/lib/utils";
+import { formatDateTime, formatNumber } from "@/lib/utils";
 
 type Text = Pick<ReturnType<typeof useLocaleText>, "locale" | "t">;
 
@@ -41,6 +41,26 @@ export function PublicEntries({ entries, locale, t }: Text & { entries?: RouterE
         ))}
       </dl>
     </section>
+  );
+}
+
+export function DatabaseHealth({ database, locale, t }: Text & Pick<MetricsSnapshot, "database">) {
+  if (!database) return null;
+  const wait = (ms: number) => {
+    if (ms < 1) return t("metrics.database.underOneMs");
+    if (ms < 1000) return t("metrics.database.ms", { value: ms });
+    return t("metrics.database.seconds", { value: formatNumber(Math.round(ms / 100) / 10, locale) });
+  };
+  const stuck = "since" in database;
+  return (
+    <dl className="flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-1 rounded-xl border bg-card px-4 py-3">
+      <dt className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("metrics.database.title")}</dt>
+      <dd className={`min-w-0 text-sm tabular-nums [overflow-wrap:anywhere] ${stuck ? "text-rose-700" : "text-slate-700"}`}>
+        {stuck
+          ? t("metrics.database.stuck", { time: formatDateTime(database.since * 1000, locale) })
+          : t("metrics.database.healthy", { last: wait(database.lastWaitMs), peak: wait(database.hourMaxMs) })}
+      </dd>
+    </dl>
   );
 }
 

@@ -203,7 +203,8 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 /** Only open market alerts can supply a dashboard path. Never follow a payload URL. */
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
-  if (item.category === "system" && item.objectKind === "incident" && item.payload.kind === "router_entry_unreachable") return "/metrics/?tab=router";
+  if (item.category === "system" && item.objectKind === "incident"
+    && (item.payload.kind === "router_entry_unreachable" || item.payload.kind === "router_database_stuck")) return "/metrics/?tab=router";
   if (["topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)
     || (item.eventKind === "topup_closed_unpaid" && item.payload.channel === "perpay")) {
     return walletTopupCheckoutHref(item.objectId);

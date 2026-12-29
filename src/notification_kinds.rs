@@ -649,6 +649,19 @@ pub const KINDS: &[NoticeKind] = &[
         Some("打开 Token 市场「管理 → 路由」，查看各 Share 为什么不能接单。"),
     ),
     action(
+        crate::database_watch::KIND,
+        NO_FLAP,
+        ROUTER,
+        "Main database not responding",
+        "主数据库没有响应",
+        "The main database has not responded since {since}. Sign-in, orders and most requests will stall.",
+        "从 {since} 起，主数据库没有响应。登录、下单和大部分请求都会卡住。",
+        Some(
+            "Check server load first. If it is high, wait for it to drop. Otherwise, restart Router. It may take a minute or two to stop.",
+        ),
+        Some("先看服务器负载。负载很高就等它降下来。负载不高就重启 Router。停止可能要等一两分钟。"),
+    ),
+    action(
         crate::entry_health::KIND,
         NO_FLAP,
         ROUTER,
@@ -1435,6 +1448,7 @@ mod tests {
             "router_unexpected_exit",
             "router_task_stopped",
             "router_entry_unreachable",
+            "router_database_stuck",
             "fd_pressure",
             "host_cpu_pressure",
             "host_memory_pressure",

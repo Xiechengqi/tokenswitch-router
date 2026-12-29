@@ -39,6 +39,18 @@ use self::store::MetricsStore;
 
 const CPU_WINDOW_SECS: i64 = 300;
 
+// A lock timeout leaves the Client state unknown. Preserve actual query
+// errors for the existing alert and bound the same read on the dashboard.
+async fn read_clients(store: &AppStore) -> Result<Option<models::ClientMetricsSnapshot>, AppError> {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        store.client_metrics_snapshot(chrono::Utc::now()),
+    )
+    .await
+    .ok()
+    .transpose()
+}
+
 pub(crate) fn metrics_health(incidents: &[AlertIncident], unavailable: bool) -> MetricsHealth {
     // The list is limited only after firing incidents and their highest severity come first.
     match incidents
@@ -130,6 +142,7 @@ impl AlertRouterBaselineState {
 #[derive(Debug)]
 pub struct MetricsRegistry {
     pub(crate) run_health: Arc<crate::run_health::RunHealth>,
+    pub(crate) database: Arc<crate::database_watch::DatabaseWatch>,
     pub(crate) entry_health: Option<Arc<crate::entry_health::EntryHealth>>,
     enabled: bool,
     sample_interval_secs: u64,
@@ -206,6 +219,7 @@ impl MetricsRegistry {
         let sample_interval_secs = config.sample_interval_secs.max(1);
         Arc::new(Self {
             run_health: Default::default(),
+            database: Default::default(),
             entry_health,
             enabled: config.enabled,
             sample_interval_secs,
@@ -332,11 +346,11 @@ impl MetricsRegistry {
             let mut baseline = self.alert_router_baseline.lock().await;
             (baseline.previous_for(&router), baseline.committed.is_some())
         };
-        let (clients, client_metrics_error) =
-            match app_store.client_metrics_snapshot(chrono::Utc::now()).await {
-                Ok(clients) => (Some(clients), None),
-                Err(error) => (None, Some(error.to_string())),
-            };
+        let (clients, client_metrics_error) = match read_clients(app_store).await {
+            Ok(clients) => (clients, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let client_timeout = clients.is_none() && client_metrics_error.is_none();
         // Stalled or incomplete projection must not clear an open service incident.
         let projection = self.writer.status();
         let mut llm = if projection.is_current(host.timestamp) && !projection.backfilling {
@@ -387,6 +401,13 @@ impl MetricsRegistry {
                     &self.run_health.status(),
                     app_store.platform_email.snapshot(),
                 );
+                if client_timeout {
+                    // The database watch owns lock waits. This sample says
+                    // nothing about an earlier Client query failure.
+                    conditions
+                        .unavailable
+                        .insert("client_metrics_unavailable:router:router".into());
+                }
                 if let Some(entries) = &self.entry_health {
                     entries.add_conditions(&mut conditions);
                 } else {
@@ -457,17 +478,24 @@ impl MetricsRegistry {
         } else {
             None
         };
-        let clients = app_store
-            .client_metrics_snapshot(chrono::Utc::now())
-            .await
-            .map_err(|_| unavailable.push("clients"))
-            .ok();
+        let clients = read_clients(app_store).await.ok().flatten();
+        if clients.is_none() {
+            unavailable.push("clients");
+        }
         let active = alerting
             .active_incidents()
             .await
             .map_err(|_| unavailable.push("incidents"))
             .unwrap_or_default();
         let incidents = active.incidents;
+        // Keep the original start visible through restarts and until the
+        // third quick acquisition confirms recovery.
+        let database = incidents
+            .iter()
+            .find(|i| i.kind == crate::database_watch::KIND)
+            .and_then(|i| i.details["since"].as_i64())
+            .map(|since| crate::database_watch::Status::Stuck { since })
+            .or_else(|| self.database.snapshot());
         let alerts = incidents
             .iter()
             .map(|incident| MetricEvent {
@@ -507,6 +535,7 @@ impl MetricsRegistry {
         };
         let status = metrics_health(&incidents, !self.enabled || !unavailable.is_empty());
         Ok(MetricsSnapshot {
+            database,
             entries: self.entry_health.as_ref().map(|health| health.snapshot()),
             stopped_tasks: self
                 .run_health

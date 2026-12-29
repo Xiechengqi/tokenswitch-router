@@ -37,8 +37,8 @@ pub struct AlertConditions {
     pub firing: Vec<AlertCondition>,
     pub unavailable: HashSet<String>,
     pub unavailable_kinds: HashSet<String>,
-    /// First of the two successful entry checks that confirm recovery.
-    pub entry_recovered_at: std::collections::HashMap<String, i64>,
+    /// First successful check in a confirmed recovery streak.
+    pub recovered_at: std::collections::HashMap<String, i64>,
     /// Seconds between samples when it can exceed the default gap allowance.
     pub interval_secs: u64,
 }

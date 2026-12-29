@@ -6,11 +6,12 @@ pub mod store;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::Utc;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -29,6 +30,7 @@ const DELIVERY_CLAIM_SECS: i64 = 60;
 const MAX_DELIVERIES_PER_CYCLE: usize = 20;
 const MAX_SIGNALS_PER_CYCLE: usize = 50;
 const MAX_DELIVERY_ATTEMPTS: u32 = 12;
+const MAIN_DATABASE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct AlertingService {
@@ -99,15 +101,16 @@ impl AlertingService {
         Ok(())
     }
 
-    pub async fn reconcile_clock(
+    pub(crate) async fn reconcile_scope(
         &self,
+        scope: &str,
         conditions: AlertConditions,
         now: i64,
     ) -> Result<(), AppError> {
         let settings = self.settings().await;
         self.store
             .reconcile_conditions(
-                "clock".into(),
+                scope.into(),
                 conditions,
                 now,
                 settings.repeat_interval_secs,
@@ -339,62 +342,17 @@ impl AlertingService {
             .suppress_disabled_deliveries(enabled_channels, now)
             .await?;
 
-        let signals = app_store
-            .claim_operator_alert_signals(
+        // Outbound sends stay outside the limit, so every one records its
+        // outcome.
+        let checked = self
+            .process_main_database(
+                app_store,
                 worker_id,
-                Utc::now(),
-                DELIVERY_CLAIM_SECS,
-                MAX_SIGNALS_PER_CYCLE,
+                last_check,
+                settings.repeat_interval_secs,
+                policy,
             )
-            .await?;
-        for signal in signals {
-            let source_event_id = signal.source_event_id.clone();
-            let attempts = signal.attempts;
-            match self.store.ingest_signal(signal, policy.clone()).await {
-                Ok(_) => {
-                    app_store
-                        .complete_operator_alert_signal(&source_event_id, worker_id, Utc::now())
-                        .await?;
-                }
-                Err(error) => {
-                    let delay = retry_delay_secs(attempts, &source_event_id);
-                    app_store
-                        .retry_operator_alert_signal(
-                            &source_event_id,
-                            worker_id,
-                            &error.to_string(),
-                            Utc::now() + chrono::Duration::seconds(delay),
-                            Utc::now(),
-                        )
-                        .await?;
-                    warn!(source_event_id, error = %error, "operator alert signal deferred");
-                }
-            }
-        }
-
-        let check_due = last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-        if check_due {
-            *last_check = Some(Instant::now());
-            let check_at = Utc::now().timestamp();
-            if let Err(error) = self.store.close_settled(app_store, check_at).await {
-                warn!(%error, "market alert check deferred");
-            } else if let Err(error) = self
-                .store
-                .remind_signals(check_at, settings.repeat_interval_secs, policy)
-                .await
-            {
-                warn!(%error, "market alert reminders deferred");
-            }
-        }
-
-        // Independent of outbound channel availability and delivery retries.
-        // Persist first, acknowledge second so a crash can only repeat a safe,
-        // idempotent export rather than lose a notification.
-        if let Err(error) = self.mirror_in_app_events(app_store, now).await {
-            // Inbox failures must not prevent an existing outbound alert.
-            // Unacknowledged events remain retryable on the next cycle.
-            warn!(error = %error, "in-app alert export deferred");
-        }
+            .await;
 
         for _ in 0..MAX_DELIVERIES_PER_CYCLE {
             let Some(delivery) = self
@@ -464,17 +422,102 @@ impl AlertingService {
         }
         // Let the bell mirror and outbound channels finish first. A failed
         // fallback pass is independent and can wait for the next minute.
-        if check_due && self.owner_mail.configured {
+        if checked && self.owner_mail.configured {
             let admins = self.dynamic.read().await.admin_emails.clone();
-            if let Err(error) = self
-                .owner_mail
-                .queue(app_store, self, admins, Utc::now())
-                .await
-            {
+            let queue = self.owner_mail.queue(app_store, self, admins, Utc::now());
+            if let Err(error) = before(Instant::now() + MAIN_DATABASE_WAIT, queue).await {
                 warn!(%error, "owner alert email check deferred");
             }
         }
         Ok(())
+    }
+
+    /// Returns whether the minute check ran. All waits for the main database
+    /// share one limit. Past it, only a free connection is still used.
+    async fn process_main_database(
+        &self,
+        app_store: &AppStore,
+        worker_id: &str,
+        last_check: &mut Option<Instant>,
+        repeat_interval_secs: i64,
+        policy: AlertDeliveryPolicy,
+    ) -> bool {
+        let deadline = Instant::now() + MAIN_DATABASE_WAIT;
+        let now = Utc::now().timestamp();
+        let claim = app_store.claim_operator_alert_signals(
+            worker_id,
+            Utc::now(),
+            DELIVERY_CLAIM_SECS,
+            MAX_SIGNALS_PER_CYCLE,
+        );
+        let signals = match before(deadline, claim).await {
+            Ok(signals) => signals,
+            Err(error) => {
+                warn!(%error, "operator alert signals deferred");
+                return false;
+            }
+        };
+        for signal in signals {
+            let source_event_id = signal.source_event_id.clone();
+            let attempts = signal.attempts;
+            // Ingest the whole claimed batch even after the limit. Leaving a
+            // firing signal to its lease would let a newer recovery overtake
+            // it, and the incident would then stay open.
+            let ingested = self.store.ingest_signal(signal, policy.clone()).await;
+            let saved = async {
+                let Err(error) = &ingested else {
+                    return app_store
+                        .complete_operator_alert_signal(&source_event_id, worker_id, Utc::now())
+                        .await;
+                };
+                let delay = retry_delay_secs(attempts, &source_event_id);
+                warn!(source_event_id, %error, "operator alert signal deferred");
+                app_store
+                    .retry_operator_alert_signal(
+                        &source_event_id,
+                        worker_id,
+                        &error.to_string(),
+                        Utc::now() + chrono::Duration::seconds(delay),
+                        Utc::now(),
+                    )
+                    .await
+            };
+            if let Err(error) = before(deadline, saved).await {
+                // The lease expires and the repeat is dropped by its event ID.
+                warn!(source_event_id, %error, "operator alert signal not acknowledged");
+            }
+        }
+
+        let check_due = last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            && Instant::now() < deadline;
+        if check_due {
+            *last_check = Some(Instant::now());
+            let check_at = Utc::now().timestamp();
+            match before(deadline, self.store.close_settled(app_store, check_at)).await {
+                Ok(true) => {
+                    if let Err(error) = self
+                        .store
+                        .remind_signals(check_at, repeat_interval_secs, policy)
+                        .await
+                    {
+                        warn!(%error, "market alert reminders deferred");
+                    }
+                }
+                // An unchecked case might be settled. Do not remind about it.
+                Ok(false) => debug!("market alert reminders wait for the main database"),
+                Err(error) => warn!(%error, "market alert check deferred"),
+            }
+        }
+
+        // Independent of outbound channel availability and delivery retries.
+        // Persist first, acknowledge second so a crash can only repeat a safe,
+        // idempotent export rather than lose a notification.
+        if let Err(error) = before(deadline, self.mirror_in_app_events(app_store, now)).await {
+            // Inbox failures must not prevent an existing outbound alert.
+            // Unacknowledged events remain retryable on the next cycle.
+            warn!(error = %error, "in-app alert export deferred");
+        }
+        check_due
     }
 
     async fn mirror_in_app_events(&self, app_store: &AppStore, now: i64) -> Result<(), AppError> {
@@ -487,6 +530,20 @@ impl AlertingService {
             .complete_in_app_events(events.into_iter().map(|event| event.id).collect(), now)
             .await
     }
+}
+
+/// Dropping the wait leaves the connection's queue. Finished work is kept.
+async fn before<T>(
+    deadline: Instant,
+    work: impl Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::ServiceUnavailable(
+                "timed out waiting for the main database".into(),
+            ))
+        })
 }
 
 pub async fn run_alerting_service(

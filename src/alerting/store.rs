@@ -300,13 +300,15 @@ impl AlertStore {
                 .into_iter()
                 .map(|i| (i.fingerprint.clone(), i))
                 .collect();
-            if scope == "metrics" {
+            if matches!(scope.as_str(), "metrics" | crate::database_watch::SCOPE) {
                 let cutoffs = active.values().map(|i| (i.id.clone(), now)).collect();
                 let mut evidence = trigger_evidence(&tx, &cutoffs)?;
                 for incident in active.values_mut() {
                     incident.trigger = evidence.remove(&incident.id);
                 }
-                llm::retire_old_rules(&tx, &mut active, now)?;
+                if scope == "metrics" {
+                    llm::retire_old_rules(&tx, &mut active, now)?;
+                }
             }
 
             // The site-wide rule may open or close on this very sample.
@@ -427,7 +429,7 @@ impl AlertStore {
                     continue;
                 }
                 let mut details = serde_json::json!({ "reason": "condition_cleared" });
-                if let Some(recovered) = conditions.entry_recovered_at.get(&incident.fingerprint)
+                if let Some(recovered) = conditions.recovered_at.get(&incident.fingerprint)
                     && let Some(since) =
                         incident.trigger.as_ref().unwrap_or(&incident.details)["since"].as_i64()
                 {
@@ -585,12 +587,17 @@ impl AlertStore {
         &self,
         app: &crate::store::AppStore,
         now: i64,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let store = self.clone();
         let main = app.conn.clone();
         spawn_blocking(move || {
             let mut conn = store.open()?;
             let mut ready = Vec::new();
+            let mut complete = true;
+            // A dropped JoinHandle does not stop a blocking worker, so it must
+            // never queue for the connection. Ride out ordinary contention,
+            // with one short allowance for the whole pass.
+            let give_up = std::time::Instant::now() + std::time::Duration::from_millis(500);
             for incident in load_active_incidents_for_scope_tx(&conn, "client")? {
                 let done = match incident.close_rule() {
                     Rule::Manual | Rule::Signal => false,
@@ -599,8 +606,22 @@ impl AlertStore {
                         let Some(id) = incident.entity_id.as_deref().filter(|id| !id.trim().is_empty()) else {
                             continue;
                         };
+                        let guard = loop {
+                            match main.try_lock() {
+                                Ok(guard) => break Some(guard),
+                                Err(_) if std::time::Instant::now() < give_up => {
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        let Some(guard) = guard else {
+                            complete = false;
+                            continue;
+                        };
                         // Hold the business connection for one query only.
-                        let result = rule.check(&main.blocking_lock(), id, now);
+                        let result = rule.check(&guard, id, now);
+                        drop(guard);
                         result.unwrap_or_else(|error| {
                             tracing::warn!(%error, incident_id=%incident.id, "market alert check failed");
                             false
@@ -611,15 +632,15 @@ impl AlertStore {
                     ready.push(incident);
                 }
             }
-            if ready.is_empty() {
-                return Ok(());
+            if !ready.is_empty() {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| AppError::Internal(format!("begin market alert closure: {e}")))?;
+                for checked in ready {
+                    close_if_unchanged_tx(&tx, &checked, now)?;
+                }
+                tx.commit().map_err(|e| AppError::Internal(format!("commit market alert closure: {e}")))?;
             }
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| AppError::Internal(format!("begin market alert closure: {e}")))?;
-            for checked in ready {
-                close_if_unchanged_tx(&tx, &checked, now)?;
-            }
-            tx.commit().map_err(|e| AppError::Internal(format!("commit market alert closure: {e}")))
+            Ok(complete)
         }).await.map_err(|e| AppError::Internal(format!("market alert check task: {e}")))?
     }
 
@@ -1895,8 +1916,11 @@ fn open_ranked_tx(
 }
 
 fn recovery_secs(kind: &str) -> i64 {
-    // The producer already confirmed recovery with a delivery or two checks.
-    if matches!(kind, "platform_email_failing" | crate::entry_health::KIND) {
+    // The producer already confirmed recovery.
+    if matches!(
+        kind,
+        "platform_email_failing" | crate::entry_health::KIND | crate::database_watch::KIND
+    ) {
         return 0;
     }
     match crate::notification_kinds::flap_suppress_secs_for(kind) {
@@ -2123,7 +2147,10 @@ fn observe_condition_tx(
     };
 
     // A restart can reset the in-memory streak during the same outage.
-    if condition.kind == crate::entry_health::KIND {
+    if matches!(
+        condition.kind.as_str(),
+        crate::entry_health::KIND | crate::database_watch::KIND
+    ) {
         condition.details["since"] = incident.details["since"].clone();
     }
     if condition_severity == "warning"
@@ -2585,7 +2612,10 @@ fn alert_path(
     id: Option<&str>,
     facts: &serde_json::Value,
 ) -> String {
-    if kind == crate::entry_health::KIND {
+    if matches!(
+        kind,
+        crate::entry_health::KIND | crate::database_watch::KIND
+    ) {
         return "/metrics/?tab=router".into();
     }
     crate::notification_kinds::market_alert_path(kind, transition, entity, id, facts)
