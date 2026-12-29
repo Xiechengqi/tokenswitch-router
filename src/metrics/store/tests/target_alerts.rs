@@ -490,7 +490,14 @@ async fn site_coverage_uses_the_original_worst_and_the_start_of_continuous_failu
     assert_eq!(refired[0].incident_id, site[0].incident_id);
     assert_eq!(refired[0].details["worst"][0]["share"], "again");
     for t in (2180..=2300).step_by(30) {
-        assert!(tick(&store, t, &snapshot(&c, t)).await.is_empty(), "{t}");
+        // A quiet reopening does not reset the reminder clock, so one is due.
+        let changes = tick(&store, t, &snapshot(&c, t)).await;
+        assert!(
+            changes
+                .iter()
+                .all(|e| e.transition == "reminder" && e.incident_id == site[0].incident_id),
+            "{t}"
+        );
     }
 }
 
