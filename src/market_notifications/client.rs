@@ -300,10 +300,7 @@ pub(super) fn action(item: &Claimed) -> Option<&'static str> {
 pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)> {
     match item.event_kind.as_str() {
         "client_lease_expiring" => Some((BACKUP, format!("{}backup", link.strip_suffix("renew")?))),
-        "client_termination_settled" => Some((
-            "再租一台 / Rent another Client",
-            catalog(link)?,
-        )),
+        "client_termination_settled" => Some(("再租一台 / Rent another Client", catalog(link)?)),
         changes::CHANGED | "client_lease_exit_free" if item.payload["role"] != "provider" => {
             Some(("选购 Client / Browse Clients", catalog(link)?))
         }
