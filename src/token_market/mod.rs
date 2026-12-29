@@ -19,6 +19,7 @@ mod evidence;
 mod stops;
 pub(crate) use evidence::record_receipt;
 mod failure;
+mod keep_open;
 mod key_vault;
 mod keys;
 pub(crate) mod listing;
