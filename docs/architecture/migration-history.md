@@ -350,3 +350,4 @@ separate and is not versioned here.
 | 0218 | `0218_share_daily_web_search.sql` | Store daily web search support, terms, quoted prices and period entitlements. / 记录每日额度的联网搜索能力、条款、报价和账期权益。 |
 | 0219 | `0219_client_lease_changes.sql` | Save and backfill Client lease egress and AI access, track hourly checks and preserve free exit reasons. / 保存并回填 Client 租约成交时的出口和模型服务状态，记录复查结果及免费退租原因。 |
 | 0220 | `0220_voucher_reopened_orders.sql` | Link a reopened voucher order to its original once and protect that link from edits. / 卡密订单最多恢复一次。新订单与原单的关联不可修改。 |
+| 0221 | `0221_share_daily_access.sql` | Let buyers request access to daily quota and pool offers; keep existing requests and the pending scope. / 每日额度和拼团支持申请准入，保留原有申请和待审范围。 |

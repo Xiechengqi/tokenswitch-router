@@ -677,7 +677,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         220,
         include_str!("../schema/0220_voucher_reopened_orders.sql"),
     ),
-    (228, include_str!("../schema/0228_share_daily_access.sql")),
+    (221, include_str!("../schema/0221_share_daily_access.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1233,9 +1233,9 @@ mod tests {
     }
 
     #[test]
-    fn migration_228_preserves_access_requests_and_the_pending_scope() {
+    fn migration_221_preserves_access_requests_and_the_pending_scope() {
         let c = memory_connection();
-        install_schema_through(&c, 227);
+        install_schema_through(&c, 220);
         let insert = |id: &str, buyer: &str, target: &str, status: &str, model: &str| {
             c.execute(
                 "INSERT INTO market_access_requests (
@@ -1274,7 +1274,7 @@ mod tests {
                 }).unwrap().collect::<crate::db::Result<Vec<_>>>().unwrap()
         };
         let before = snapshot();
-        upgrade_schema_through(&c, 228);
+        upgrade_schema_through(&c, 221);
         assert_eq!(snapshot(), before);
         let request = |id, buyer, kind| insert(id, buyer, kind, "requested", "daily_quota");
         assert!(request("duplicate", "one", "share_daily_offer").is_err());
