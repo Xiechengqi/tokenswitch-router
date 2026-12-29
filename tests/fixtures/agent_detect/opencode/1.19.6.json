@@ -1,96 +1,69 @@
 [
   {
-    "source": "opencode 1.19.6 binary strings (same UA and session headers)",
+    "source": "OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/anthropic",
     "appType": "claude",
     "path": "/v1/messages",
     "headers": [
-      [
-        "user-agent",
-        "opencode/latest/1.19.6/cli"
-      ],
-      [
-        "x-opencode-session-id",
-        "ses_01JQ"
-      ],
-      [
-        "x-session-affinity",
-        "aff_01JQ"
-      ],
-      [
-        "x-session-id",
-        "aff_01JQ"
-      ],
-      [
-        "x-opencode-project",
-        "prj_01"
-      ],
-      [
-        "x-opencode-session",
-        "aff_01JQ"
-      ]
+      ["user-agent", "opencode/1.19.6 ai-sdk/provider-utils/4.0.46 runtime/bun/1.4.4"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
     ],
-    "expected": {
-      "agent": "opencode",
-      "variant": "cli"
-    }
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
   },
   {
-    "source": "opencode 1.19.6 binary strings (same UA and session headers)",
+    "source": "OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      ["user-agent", "opencode/1.19.6 ai-sdk/provider-utils/4.0.40 runtime/bun/1.4.4"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
+  },
+  {
+    "source": "OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/google",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent",
+    "headers": [
+      ["user-agent", "opencode/1.19.6 ai-sdk/provider-utils/4.0.27 runtime/bun/1.4.4"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
+  },
+  {
+    "source": "OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai-compatible",
     "appType": "codex",
     "path": "/v1/chat/completions",
     "headers": [
-      [
-        "user-agent",
-        "opencode/latest/1.19.6/cli"
-      ],
-      [
-        "x-opencode-session-id",
-        "ses_01JQ"
-      ],
-      [
-        "x-session-affinity",
-        "aff_01JQ"
-      ],
-      [
-        "x-session-id",
-        "aff_01JQ"
-      ],
-      [
-        "x-opencode-project",
-        "prj_01"
-      ],
-      [
-        "x-opencode-session",
-        "aff_01JQ"
-      ],
-      [
-        "x-opencode-parent-session-id",
-        "ses_00AA"
-      ],
-      [
-        "x-parent-session-id",
-        "ses_00AA"
-      ]
+      ["user-agent", "opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
     ],
-    "expected": {
-      "agent": "opencode",
-      "variant": "cli+subagent"
-    },
-    "note": "subagent session"
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
   },
   {
-    "source": "opencode 1.19.6 binary strings (same UA and session headers)",
-    "appType": "claude",
-    "path": "/v1/messages",
+    "source": "OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai-compatible 子会话",
+    "appType": "codex",
+    "path": "/v1/chat/completions",
     "headers": [
-      [
-        "user-agent",
-        "opencode/latest/1.19.6/cli"
-      ]
+      ["user-agent", "opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"],
+      ["x-opencode-parent-session-id", "parent-placeholder"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-parent-session-id", "parent-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
     ],
-    "expected": {
-      "agent": null
-    },
-    "note": "UA without session headers"
+    "expected": {"agent": "opencode", "variant": "subagent", "conflict": false}
   }
 ]

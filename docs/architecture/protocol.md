@@ -1196,7 +1196,7 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 | App | 统一 Host 允许的完整推理路径白名单 | requested model 来源 | 模型列表 |
 |---|---|---|---|
 | Claude | `POST /v1/messages`、`POST /v1/messages/count_tokens` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Claude |
-| Codex/OpenAI | `POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/completions`、`POST /v1/images/generations`、`POST /v1/embeddings` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Codex |
+| Codex/OpenAI | `POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/images/generations` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Codex |
 | Gemini | `POST /v1beta/models/:model:{action}`、`POST /gemini/v1beta/models/:model:{action}`、`POST /gemini/v1/models/:model:{action}`、`POST /v1/models/:model:{action}`；`action` 仅允许 `generateContent`、`streamGenerateContent`、`countTokens`、`embedContent`、`batchEmbedContents` | URL 中 `/models/` 后、动作冒号前的模型段做 UTF-8 percent decode 后得到的非空值 | `GET /v1beta/models[/<id>]`、`/gemini/v1beta/models[/<id>]`、`/gemini/v1/models[/<id>]` 或选中 Gemini 的 `/v1/models[/<id>]` |
 
 **模型列表和单个模型**适用于 Share 直连、统一入口和单通配转发。只处理 GET，末尾斜杠可省略。读取目录免费，不占 Router 的推理并发，不计入调用次数、首次使用和可用率。Key 的当日消费上限和 Share 的每日额度用完后仍可读目录。回退到 Client 时保留其授权、绑定和并发校验。
@@ -1214,15 +1214,15 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 
 上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。地址写法不影响 Agent 识别、选层、鉴权或计费。像 `/v1/v1/v1/messages`、`/anthropic/v1/messages` 这样的路径仍返回 404，不转发，也不写入请求记录。
 
-白名单的收录标准是**能否确定性地提取出模型名**，因为统一 Host 靠模型名选路——提取不到就无从决定转发给哪个 Share。据此：
+白名单只收录 Client 已支持、网关能从请求中确定模型名的推理接口和辅助接口。网关用模型名选择 Share。
 
-- 推理与其辅助端点只要请求体带必填 `model`（如 `count_tokens`、`embeddings`），就应当收录，它们在直连入口可用、在统一入口也必须可用；
-- 模型名可选或根本不存在的端点（`multipart` 音频与图像编辑、`model` 可省略的审核端点）不收录。强行收录只会把直连能成功的请求变成统一入口的 400，反而扩大而非缩小两个入口的差距；
-- Share 的 Web 路径与 `/_share-router/**` 控制面**永不**收录。它们不是推理端点，且统一 Host 是纯 API Key 入口，不得从这里暴露控制面。
+- Claude 的 `count_tokens` 从请求体的必填字段 `model` 取模型名。Gemini 的动作接口从路径取模型名。
+- 不收录模型名可省略或无法提取的接口，例如审核、`multipart` 音频和图像编辑。
+- 不收录 Share 的 Web 路径和 `/_share-router/**` 控制接口。
 
 **Agent 识别**只使用客户端原生指纹。鉴权通过后，Router 根据协议、路径模板、允许读取的请求头值及其他头的存在性进行匹配。多条规则同时命中时标记冲突，Agent 为空。无匹配或冲突的请求使用默认层。
 
-已知 `agentKey` 为 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi`、`codebuddy`、`workbuddy`、`freehand`。后三个的指纹与接入方式见 `docs/architecture/agent-routing.md`；其中 FreeHand 只有 OpenAI 兼容请求（Responses、Chat Completions、模型列表）能按指纹识别。
+已知 `agentKey` 为 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi`、`codebuddy`、`workbuddy`、`freehand`。OpenCode、pi 等工具的指纹与接入方式见[网关 Agent 专门路由](agent-routing.md)。FreeHand 只有 OpenAI 兼容请求（Responses、Chat Completions、模型列表）能按指纹识别。
 
 Owner 模式为 `route` 时，唯一匹配的指纹选择对应 Agent 层。`observe` 只记录识别结果，识别成功时实时路径显示 `observed: true`。`off` 跳过检测。后两种模式均走默认层。管理接口的规则测试可选择目标层，生成的 curl 只请求标准网关入口。
 
@@ -1430,7 +1430,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 503 | `share_account_unavailable` | 买家已通过鉴权，卖家账号暂时不可用且未接上按量继续。中断成立前带 `Retry-After: 5`，成立后带 `x-should-retry: false`。仅付费按日订阅显示退款和接续设置链接。 |
 | 503 或 403 | `share_offline` | 重启重连超时或等待已满返回 503。平时卖家设备断线，每天额度订阅显示按分钟退款说明和订阅链接，带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
-| 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
+| 404 | `user_model_route_not_configured` | 有可用 Share 时提示到统一网关配规则。若 `details.strict` 为 true，提示该工具的单独规则未包含这个模型，可以补上模型或沿用默认规则。没有可用 Share 时提示去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
 
 尚未发出保活响应时，这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线、卖家账号暂时不可用和等待响应头超时外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。全部尝试都因额度用完而失败时，沿用最后一份的额度提示、重置时间和可用的扩容链接。其他多份 Share 均失败的情况最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。除额度错误和 `SHARE_CAPABILITY_DISABLED` 外，有效订阅买家遇到卖家侧 401 或 Client 同时报告账号认证失败的 403 时，Router 也会改写响应，不转发上游原文和响应头。买家 Key 错误、身份要求、滥用拦截、入口签名错误、模型限制、内容审核、工具权限和买家额度仍按原规则处理。其他上游错误在保活前原样返回。保活后保留符合该协议的错误 JSON，纯文本等其他格式改为该协议的错误提示。卖家错误记录保留原文。
 

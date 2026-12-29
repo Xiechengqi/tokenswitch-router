@@ -189,5 +189,55 @@
       "agent": null
     },
     "note": "browser identity"
+  },
+  {
+    "source": "pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "google-generative-ai",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      ["user-agent", "pi/1.7.0 (linux; bun/1.4.4; x64)"],
+      ["x-goog-api-client", "google-genai-sdk/3.6.1 gl-node/v26.3.0"]
+    ],
+    "expected": {"agent": "pi", "variant": "bun", "conflict": false}
+  },
+  {
+    "source": "pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "anthropic-messages",
+    "appType": "claude",
+    "path": "/v1/messages?beta=true",
+    "headers": [
+      ["user-agent", "pi/1.7.0 (linux; bun/1.4.4; x64)"],
+      ["x-stainless-lang", "js"],
+      ["x-stainless-package-version", "0.129.0"],
+      ["x-stainless-runtime", "node"]
+    ],
+    "expected": {"agent": "pi", "variant": "bun", "conflict": false}
+  },
+  {
+    "source": "pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "openai-responses",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      ["user-agent", "pi/1.7.0 (linux; bun/1.4.4; x64)"],
+      ["x-stainless-lang", "js"],
+      ["x-stainless-package-version", "7.59.0"],
+      ["x-stainless-runtime", "node"]
+    ],
+    "expected": {"agent": "pi", "variant": "bun", "conflict": false}
+  },
+  {
+    "source": "pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "openai-completions",
+    "appType": "codex",
+    "path": "/v1/chat/completions",
+    "headers": [
+      ["user-agent", "pi/1.7.0 (linux; bun/1.4.4; x64)"],
+      ["x-stainless-lang", "js"],
+      ["x-stainless-package-version", "7.59.0"],
+      ["x-stainless-runtime", "node"]
+    ],
+    "expected": {"agent": "pi", "variant": "bun", "conflict": false}
   }
 ]

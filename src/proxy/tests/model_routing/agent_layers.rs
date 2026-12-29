@@ -165,6 +165,110 @@ async fn agent_layer_with_rules_never_falls_back_to_the_default_layer() {
     assert_eq!(json["details"]["appType"], "codex");
     assert_eq!(json["details"]["requestedModel"], "fixture-model");
     assert_eq!(f.counts(), vec![0; 6]);
+    check_opencode_rules(&f).await;
+}
+
+fn check_opencode_rules(f: &QueueFixture) -> futures_util::future::BoxFuture<'_, ()> {
+    use crate::agent_detect::policy::DetectionMode;
+    Box::pin(async move {
+        // OpenCode 1.4.0，官方发布包，本机实测，2026-12-29（@ai-sdk/openai）。
+        let path = "/v1/responses";
+        let ua = (
+            "user-agent",
+            "opencode/1.4.0 ai-sdk/provider-utils/4.0.21 runtime/bun/1.3.11",
+        );
+        let session = ("x-session-affinity", "affinity-placeholder");
+        let store = &f.state.store;
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE installations SET client_activated_at=created_at",
+                [],
+            )
+            .unwrap();
+        let url = format!("{}/gateway/", f.config.web_origin());
+        // No OpenCode rules yet. The default wildcard still applies.
+        assert_eq!(
+            f.send_with_headers(path, &[ua, session]).await.status(),
+            200
+        );
+        assert_eq!(f.take_seen(), [(1, path.into(), false)]);
+        f.save_rules(2, vec![]).await;
+        let (status, doc) = error_json(
+            f.send_with_headers(path, &[ua, session, ("accept-language", "zh-CN")])
+                .await,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(doc["details"]["strict"], false);
+        assert_eq!(
+            doc["message"],
+            format!("没有匹配的规则。你有 6 份可用的 Share，请到统一网关配置规则：{url}")
+        );
+
+        store
+            .replace_user_model_routing_layers(
+                &f.config,
+                "owner@example.com",
+                3,
+                vec![UserModelRouteInput {
+                    target_share_id: "queue-1".into(),
+                    ..quota::rule("*", false)
+                }],
+                Some(vec![UserModelRoutingAgentLayerInput {
+                    agent_key: "opencode".into(),
+                    routes: vec![quota::rule("other-model", false)],
+                }]),
+                &HashSet::new(),
+            )
+            .await
+            .unwrap();
+        for (lang, message) in [
+            (
+                "zh-CN",
+                format!(
+                    "OpenCode 有单独的规则，但没有包含这个模型。请到统一网关加上，或改为沿用默认规则：{url}"
+                ),
+            ),
+            (
+                "en-US",
+                format!(
+                    "OpenCode has its own rules, but they don't cover this model. Add it in the gateway or switch to the default rules. {url}"
+                ),
+            ),
+        ] {
+            let (status, doc) = error_json(
+                f.send_with_headers(path, &[ua, session, ("accept-language", lang)])
+                    .await,
+            )
+            .await;
+            assert_eq!(status, 404);
+            assert_eq!(doc["code"], "user_model_route_not_configured");
+            assert_eq!(
+                doc["details"],
+                serde_json::json!({
+                    "appType":"codex", "agentKey":"opencode", "strict":true, "requestedModel":"fixture-model",
+                    "eligibleShares":6, "url":url
+                })
+            );
+            assert_eq!(doc["message"], message);
+            assert_eq!(doc["error"]["message"], message);
+        }
+        assert!(f.take_seen().is_empty());
+        for mode in [DetectionMode::Observe, DetectionMode::Off] {
+            let mut policy = store.agent_detect.policy();
+            policy.mode = mode;
+            policy.version += 1;
+            store.agent_detect.install(policy);
+            assert_eq!(
+                f.send_with_headers(path, &[ua, session]).await.status(),
+                200
+            );
+            assert_eq!(f.take_seen(), [(1, path.into(), false)]);
+        }
+    })
 }
 
 /// Chat fingerprints observed with CodeBuddy CLI 2.191.3 and WorkBuddy 5.13.1.

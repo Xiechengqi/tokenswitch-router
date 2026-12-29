@@ -1,6 +1,12 @@
 # 网关 Agent 专门路由
 
-当前规则集为 `2026-12-25.1`。原六款客户端的规则来源见[归档方案 §3](../history/model-hub-agent-routing-plan.md)。本页记录后续版本与指纹变更。
+当前规则集为 `2026-12-29.1`。最早六款客户端的资料见[归档方案 §3](../history/model-hub-agent-routing-plan.md)。OpenCode 和 pi 的识别条件以本页的实测记录为准。
+
+## 2026-12-29 识别变更
+
+网关现在能识别 OpenCode 1.x 和 pi 的 Gemini 请求。没有为工具单独配置规则时，请求继续使用默认规则。
+
+如果你为工具单独配过规则，请检查同一接口下用到的所有模型，包括生成标题的小模型。网关只用这组规则，里面没有匹配的模型或 `*` 时会返回 404，即使默认规则能匹配。请在统一网关补上缺少的模型，或让该工具沿用默认规则。
 
 ## 接入和选路
 
@@ -17,6 +23,35 @@
 
 ## 指纹版本表
 
+### OpenCode
+
+2026-12-29 用官方发布包在本机实测。每个版本都测了 `@ai-sdk/anthropic`、`@ai-sdk/openai`、`@ai-sdk/google` 和 `@ai-sdk/openai-compatible`，分别调用 Messages、Responses、Gemini 和 Chat Completions。子会话用 Chat Completions 验证。
+
+| 版本 | User-Agent 首段 | 会话头 | 子会话额外携带 |
+| --- | --- | --- | --- |
+| 1.4.0、1.14.34 | `opencode/<版本>` | `x-session-affinity` | `x-parent-session-id` |
+| 1.17.15、1.18.30 | `opencode/<版本>` | 上一行加 `x-session-id` | `x-parent-session-id` |
+| 1.19.6 | `opencode/1.19.6` | 上一行加 `x-opencode-session-id` | `x-parent-session-id`、`x-opencode-parent-session-id` |
+| 2.7.0 | `opencode/latest/2.7.0/cli` | 上一行加 `x-opencode-project`、`x-opencode-session`、`x-opencode-client` | 同 1.19.6 |
+
+1.x 的 UA 按空白分段，首段必须是 `opencode/` 后接三段数字版本，可以带 `-beta.1` 这样的后缀，首段里不能再有斜杠。实测后面还有 `ai-sdk/provider-utils/<版本> runtime/bun/<版本>`，识别时不要求这两段。旧样本把 1.19.6 的 UA 写成了带渠道和客户端的形式，现已按实测更正。
+
+两种 UA 都要求有 `x-opencode-session-id` 或 `x-session-affinity`，只检查头是否存在。1.x 主会话的 `variant` 为空，出现任一父会话头时记为 `subagent`。2.x 继续从 `opencode/<渠道>/<版本>/<客户端>` 取客户端名，只有 `x-opencode-parent-session-id` 会让变体加上 `+subagent`。样本见 `tests/fixtures/agent_detect/opencode/`。
+
+### pi
+
+2026-12-29 用 pi 1.7.0 官方发布包在本机实测。四种接口的 UA 都是 `pi/1.7.0 (linux; bun/1.4.4; x64)`，变体都取 UA 中的运行环境名 `bun`。
+
+| 接口 | 实测 SDK 请求头 |
+| --- | --- |
+| Anthropic Messages | `x-stainless-lang: js`、`x-stainless-runtime: node`，SDK 0.129.0 |
+| OpenAI Responses、Chat Completions | `x-stainless-lang: js`、`x-stainless-runtime: node`，SDK 7.59.0 |
+| Gemini（`google-generative-ai`） | `x-goog-api-client: google-genai-sdk/3.6.1 gl-node/v26.3.0`，没有 `x-stainless-*` 头 |
+
+所有接口都要求完整 UA，包含版本、平台、运行环境和架构。只有 `gemini` 协议使用 Google SDK 的判断，要求 `x-goog-api-client` 以 `google-genai-sdk/` 开头，且没有任何 `x-stainless-*` 头。其他协议仍要求 Stainless 的语言为 `js`，Node 环境的运行时头为 `node`，Bun 环境可以是 `node` 或 `unknown`。样本见 `tests/fixtures/agent_detect/pi/1.7.0.json`，两款工具的反例见 `tests/fixtures/agent_detect/negative/2026-12-29.json`。
+
+### CodeBuddy 和 WorkBuddy
+
 | 客户端版本 | Chat 实测 User-Agent 结构 | 证据 |
 | --- | --- | --- |
 | CodeBuddy CLI 2.191.1、2.191.2、2.191.3 | `CLI/<版本> CodeBuddy/<版本>` | Router 请求记录 |
@@ -25,7 +60,9 @@
 
 两款闭源客户端的自动识别仅适用于 `codex` 的 `/v1/chat/completions` 和 `/v1/models`。要求注释前同时有独立的 CLI 与产品标识，各自带三段数字版本，顺序不限。单独的产品名、只有 CLI、通用 SDK 和其他协议不会触发这两条规则。模型目录使用与 Chat 相同的识别规则，已用构造请求验证，尚未观测到上述 CLI 主动发现模型。回归样本见 `tests/fixtures/agent_detect/buddy.json`。
 
-本轮同步的其他来源如下，原六款客户端的识别规则未变。
+### 上游源码
+
+下表记录各客户端最近一次核对的源码。2026-12-29 同步了 OpenCode 和 pi。源码仓库的最新标签与实测发布包版本可能不同。
 
 | 来源 | 提交 | 标签 |
 | --- | --- | --- |
@@ -33,8 +70,8 @@
 | claude-code | `6db6a63d593b` | v2.1.348 |
 | codex | `1d81b7db0f9f` | rust-v0.178.0 |
 | agy | `d7df0f306eff` | 1.5.32 |
-| opencode | `bd7edc7f0b6d` | v2.5.1 |
-| pi | `ad224e730343` | v1.10.0 |
+| opencode | `294b36055567` | v2.7.0 |
+| pi | `c5896f350e57` | v1.12.0 |
 
 ## FreeHand
 

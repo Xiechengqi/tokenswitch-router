@@ -56,6 +56,10 @@ fn only_one_unambiguous_base_path_correction_is_allowed() {
         "/models/m%3Aunknown",
         "/models/:countTokens",
         "/v1/responses/compact",
+        "/embeddings",
+        "/v1/v1/embeddings",
+        "/completions",
+        "/v1/v1/completions",
         "/images/edits",
         "/audio/transcriptions",
         "/v1/messages/v1/messages",
@@ -92,16 +96,9 @@ async fn openai_requests_reach_the_standard_share_endpoints() {
         ("/v1/v1/responses", "/v1/responses"),
         ("/chat/completions", "/v1/chat/completions"),
         ("/images/generations", "/v1/images/generations"),
-        ("/completions", "/v1/completions"),
     ] {
         assert_eq!(f.send_with_headers(path, &[]).await.status(), 200, "{path}");
         assert_eq!(f.take_seen(), [(0, expected.into(), false)]);
-    }
-    // The Share check refuses embeddings today, so only the sameness is asserted.
-    let standard = error_json(f.send_with_headers("/v1/embeddings", &[]).await).await;
-    for path in ["/embeddings", "/v1/v1/embeddings"] {
-        let actual = error_json(f.send_with_headers(path, &[]).await).await;
-        assert_eq!(actual, standard, "{path}");
     }
 }
 
@@ -151,6 +148,12 @@ async fn model_lists_keep_the_protocol_selected_by_headers() {
 async fn unsupported_paths_never_reach_a_share() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     for path in [
+        "/v1/embeddings",
+        "/embeddings",
+        "/v1/v1/embeddings",
+        "/v1/completions",
+        "/completions",
+        "/v1/v1/completions",
         "/v1/responses/compact",
         "/v1/audio/transcriptions",
         "/v1/images/edits",
@@ -239,11 +242,21 @@ async fn only_supported_calls_create_one_traffic_event_each() {
 #[tokio::test]
 async fn direct_share_keeps_its_original_path_checks() {
     let f = token_counts::fixture(200).await;
-    for (path, status) in [("/messages", 404), ("/v1/v1/messages", 403)] {
+    for (path, status) in [
+        ("/messages", 404),
+        ("/v1/v1/messages", 403),
+        ("/v1/embeddings", 403),
+    ] {
         let res = call_with_key(&f, "queue-0", path, Some(&f.token)).await;
         assert_eq!(res.status(), status, "{path}");
     }
     assert_eq!(f.counts(), [0; 6]);
+    // A direct Share still passes completions to its Client.
+    let path = "/v1/completions";
+    f.primary_status.store(404, AtomicOrdering::SeqCst);
+    let res = call_with_key(&f, "queue-0", path, Some(&f.token)).await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(f.take_seen(), [(0, path.into(), false)]);
 }
 
 #[tokio::test]
@@ -350,8 +363,13 @@ fn every_recorded_fingerprint_is_detected_the_same_after_a_correction() {
                     wrong.push(bare.to_owned());
                 }
                 for wrong in wrong {
+                    // One case uses `/v1/embeddings`, which the gateway does not serve.
+                    let Some(app) = &expected.0 else {
+                        assert_eq!(base_path::corrected(&wrong), None, "{wrong}");
+                        continue;
+                    };
                     let fixed = base_path::corrected(&wrong).unwrap();
-                    assert_eq!(fixed, path, "{wrong}");
+                    assert_eq!(fixed, path, "{app} {wrong}");
                     let actual = detect(&format!("{fixed}?{query}"), &headers);
                     assert_eq!(actual, expected, "{} {wrong}", file.display());
                 }
@@ -372,30 +390,35 @@ async fn native_fingerprints_keep_the_same_agent_and_layer() {
     }
 
     let f = token_counts::fixture(200).await;
+    f.state.store.conn.lock().await.execute_batch(
+        "UPDATE shares SET enabled_gemini=1 WHERE share_id IN ('queue-0','queue-1');
+         INSERT INTO share_bindings(share_id,app_type,provider_id,gemini_profile_id,gemini_driver_id)
+         SELECT share_id,'gemini','fixture-provider','gemini.google_api_key','http.gemini_native'
+         FROM shares WHERE share_id IN ('queue-0','queue-1');"
+    ).unwrap();
     let rule = |app: &str, share: &str| UserModelRouteInput {
         app_type: app.into(),
         target_share_id: share.into(),
         ..quota::rule("*", false)
     };
-    let layers = [
-        ("claude-code", "claude"),
-        ("codex", "codex"),
-        ("pi", "claude"),
-    ]
-    .into_iter()
-    .map(|(agent, app)| UserModelRoutingAgentLayerInput {
+    let apps = ["claude", "codex", "gemini"];
+    let layer = |agent: &str, apps: &[&str]| UserModelRoutingAgentLayerInput {
         agent_key: agent.into(),
-        routes: vec![rule(app, "queue-0")],
-    })
-    .collect();
+        routes: apps.iter().map(|app| rule(app, "queue-0")).collect(),
+    };
     f.state
         .store
         .replace_user_model_routing_layers(
             &f.config,
             OWNER,
             2,
-            vec![rule("claude", "queue-1"), rule("codex", "queue-1")],
-            Some(layers),
+            apps.map(|app| rule(app, "queue-1")).into(),
+            Some(vec![
+                layer("claude-code", &["claude"]),
+                layer("codex", &["codex"]),
+                layer("pi", &["claude", "gemini"]),
+                layer("opencode", &apps),
+            ]),
             &HashSet::new(),
         )
         .await
@@ -406,6 +429,15 @@ async fn native_fingerprints_keep_the_same_agent_and_layer() {
         ("claude-code/2.1.329.json", 0),
         ("codex/0.172.0.json", 0),
         ("pi/1.7.0.json", 0),
+        ("pi/1.7.0.json", 6),
+        ("opencode/1.4.0.json", 0),
+        ("opencode/1.18.30.json", 1),
+        ("opencode/1.19.6.json", 0),
+        ("opencode/1.19.6.json", 1),
+        ("opencode/1.19.6.json", 2),
+        ("opencode/1.19.6.json", 3),
+        ("opencode/1.19.6.json", 4),
+        ("opencode/2.7.0.json", 1),
         ("negative/2026-11-30.json", 0),
         ("negative/2026-11-30.json", 3),
     ] {
@@ -425,7 +457,10 @@ async fn native_fingerprints_keep_the_same_agent_and_layer() {
         };
         for path in [
             case.path.as_str(),
-            case.path.strip_prefix("/v1").unwrap(),
+            case.path
+                .strip_prefix("/v1beta")
+                .or_else(|| case.path.strip_prefix("/v1"))
+                .unwrap(),
             &format!("/v1{}", case.path),
         ] {
             let res = f.send_with_headers(path, &headers).await;
