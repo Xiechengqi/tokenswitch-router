@@ -6,16 +6,20 @@ const WARNING: &str = "llm_service_warning_30s";
 const CRITICAL: &str = "llm_service_critical_30s";
 const RECOVERY: &str = "llm_service_recovery_60s";
 
-pub(super) fn reconcile(
+pub(super) fn retire_old_rules(
     tx: &Transaction<'_>,
-    sample: &MetricsSample,
+    active: &mut HashMap<String, StoredIncident>,
     now: i64,
-    repeat: i64,
-    policy: &AlertDeliveryPolicy,
-) -> Result<Option<AlertTransition>, AppError> {
-    if let Some(old) = load_active_incident_by_fingerprint_tx(tx, "llm_error_rate:router:router")? {
-        let mut silent = policy.clone();
-        silent.enabled = false;
+) -> Result<(), AppError> {
+    for key in [
+        "llm_error_rate:router:router",
+        "llm_target_failing:router:router",
+    ] {
+        let Some(old) = active.remove(key) else {
+            continue;
+        };
+        // No channel gets a recovery, but the in-app entry closes in place. Skipping
+        // it would leave that entry marked as firing forever.
         resolve_incident_tx(
             tx,
             &old,
@@ -23,10 +27,72 @@ pub(super) fn reconcile(
             "Alert rule replaced",
             serde_json::json!({"reason":"rule_replaced"}),
             now,
-            &silent,
+            &AlertDeliveryPolicy::default(),
         )?;
     }
-    let active = load_active_incident_by_fingerprint_tx(tx, FINGERPRINT)?;
+    Ok(())
+}
+
+/// When the open site-wide incident last fired, and what it named then. A
+/// re-fire reopens the same incident, so its first firing can be long past.
+pub(super) fn last_opening(
+    tx: &Transaction<'_>,
+    incident_id: &str,
+) -> Result<Option<(i64, Option<serde_json::Value>)>, AppError> {
+    tx.query_row(
+        "SELECT occurred_at, details_json FROM alert_transitions
+         WHERE incident_id = ?1 AND transition IN ('firing','reopened','escalated')
+           AND rowid > COALESCE((SELECT MAX(rowid) FROM alert_transitions
+                                 WHERE incident_id = ?1 AND transition = 'resolved'), 0)
+         ORDER BY rowid LIMIT 1",
+        [incident_id],
+        |r| {
+            Ok((
+                r.get(0)?,
+                serde_json::from_str(&r.get::<_, String>(1)?).ok(),
+            ))
+        },
+    )
+    .optional()
+    .map_err(|e| AppError::Internal(format!("read LLM alert opening: {e}")))
+}
+
+/// A rolling window eventually forgets the first failure. Keep its time while
+/// this Share continues to qualify, separately from the 30-second firing timer.
+pub(super) fn exclude_covered(
+    tx: &Transaction<'_>,
+    pending: &mut Vec<AlertCondition>,
+    start: i64,
+    trigger: Option<&serde_json::Value>,
+    now: i64,
+    gap: i64,
+) -> Result<(), AppError> {
+    let worst = trigger.and_then(|t| t["worst"].as_array());
+    let key = |c: &AlertCondition| format!("onset:{}", c.fingerprint);
+    let observed = pending
+        .iter()
+        .filter(|c| c.kind == "llm_target_failing")
+        .map(|c| (key(c), c.details["firstFailureAt"].as_i64().unwrap_or(now)))
+        .collect();
+    let starts = candidate_starts(tx, "metrics", &observed, now, gap)?;
+    pending.retain(|c| {
+        c.kind != "llm_target_failing"
+            || (!worst.is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["share"].as_str() == c.entity_id.as_deref())
+            }) && !(start..start.saturating_add(600)).contains(&starts[&key(c)]))
+    });
+    Ok(())
+}
+
+pub(super) fn reconcile(
+    tx: &Transaction<'_>,
+    active: Option<StoredIncident>,
+    sample: &MetricsSample,
+    now: i64,
+    repeat: i64,
+    policy: &AlertDeliveryPolicy,
+) -> Result<Option<AlertTransition>, AppError> {
     let window = sample.snapshot.as_ref().map(|s| &s.service);
     let last_failure = active
         .as_ref()
@@ -53,6 +119,7 @@ pub(super) fn reconcile(
             };
         return observe_condition_tx(
             tx,
+            active,
             AlertCondition {
                 fingerprint: FINGERPRINT.into(),
                 scope: "metrics".into(),

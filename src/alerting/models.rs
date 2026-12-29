@@ -36,6 +36,7 @@ impl MetricsSample {
 pub struct AlertConditions {
     pub firing: Vec<AlertCondition>,
     pub unavailable: HashSet<String>,
+    pub unavailable_kinds: HashSet<String>,
     /// Seconds between samples when it can exceed the default gap allowance.
     pub interval_secs: u64,
 }

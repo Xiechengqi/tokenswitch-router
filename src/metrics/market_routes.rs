@@ -183,9 +183,10 @@ fn supply_refused(conn: &Connection, start_ms: i64, end_ms: i64) -> rusqlite::Re
     )
 }
 
-/// All matching models contribute to the totals. Only the five most affected
-/// are named, in the same order as the table.
-pub(super) fn unavailable_details(rows: &[ModelRefusal]) -> Option<Value> {
+/// refusals.sql returns one row per model, ordered by refusal count. Its latest
+/// supply refusal assigns that model to exactly one alert.
+pub(super) fn unavailable_details(rows: &[ModelRefusal]) -> Vec<(Option<&str>, Value)> {
+    let mut alerts = Vec::new();
     let mut models = Vec::new();
     let mut count = 0;
     let mut total = 0;
@@ -198,18 +199,32 @@ pub(super) fn unavailable_details(rows: &[ModelRefusal]) -> Option<Value> {
         {
             continue;
         }
-        count += 1;
-        total += refused;
-        if models.len() < 5 {
-            models.push(serde_json::json!({
-                "model": row.model, "refused": refused, "admitted": row.admitted,
-                "busy": row.busy, "reason": row.reason,
-            }));
+        let Some(model) = super::llm_targets::label(&row.model) else {
+            continue;
+        };
+        let reason = super::llm_targets::label(&row.reason).unwrap_or("other");
+        let entry = serde_json::json!({
+            "model": model, "refused": refused, "admitted": row.admitted,
+            "busy": row.busy, "reason": reason,
+        });
+        if reason == "not_listed" {
+            count += 1;
+            total += refused;
+            if models.len() < 5 {
+                models.push(entry);
+            }
+        } else {
+            alerts.push((Some(model), serde_json::json!({
+                "windowSeconds": SUPPLY_WINDOW_SECS, "refused": refused, "modelCount": 1, "models": [entry],
+            })));
         }
     }
-    (count > 0).then(|| serde_json::json!({
-        "windowSeconds": SUPPLY_WINDOW_SECS, "refused": total, "modelCount": count, "models": models,
-    }))
+    if count > 0 {
+        alerts.push((None, serde_json::json!({
+            "windowSeconds": SUPPLY_WINDOW_SECS, "refused": total, "modelCount": count, "models": models,
+        })));
+    }
+    alerts
 }
 
 #[derive(Debug, Clone, Default)]
@@ -496,6 +511,9 @@ pub(crate) mod tests {
     fn at(conn: &Connection, end_ms: i64) -> Option<Value> {
         let rows = model_refusals(conn, end_ms - SUPPLY_WINDOW_SECS * 1000, end_ms, None).unwrap();
         unavailable_details(&rows)
+            .into_iter()
+            .next()
+            .map(|(_, details)| details)
     }
 
     #[test]
@@ -636,6 +654,25 @@ pub(crate) mod tests {
         let page = model_refusals(&conn, 0, 120_000, Some(50)).unwrap();
         assert_eq!(page.len(), 10);
         assert_eq!(page[9].model, "m3");
+    }
+
+    #[test]
+    fn a_model_switching_supply_reasons_is_counted_only_on_the_latest_side() {
+        let mut items = vec![decision(0, None)];
+        for (t, listed) in [(60_000, false), (120_000, true), (180_000, false)] {
+            let mut d = decision(t, None);
+            d.requests = 2;
+            if !listed {
+                d.candidates = json!([]);
+            }
+            items.push(d);
+            let rows = model_refusals(&routes(&items), 0, t + 1, None).unwrap();
+            let alerts = unavailable_details(&rows);
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].0, listed.then_some("m"));
+            assert_eq!(alerts[0].1["refused"], 1 + 2 * (t / 60_000));
+            assert_eq!(alerts[0].1["models"][0]["reason"] == "not_listed", !listed);
+        }
     }
 
     #[test]

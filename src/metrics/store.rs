@@ -1676,6 +1676,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_clean_restarts_keep_the_original_exit_until_a_stable_run() {
+        for restarts in [1, 2] {
+            let dir = TestDirectory::new().unwrap();
+            let store = AlertStore::new(dir.path().join("restarts.db"));
+            let (first, _) = RunRecord::next(None, 90, None, None);
+            let (mut record, mut run) = RunRecord::next(Some(first), 100, None, Some(93));
+            assert!(observe_run(&store, 100, &run).await.is_empty());
+            let warning = observe_run(&store, 130, &run).await.remove(0);
+            let mut start = 100;
+            for _ in 0..restarts {
+                record.stop(dir.path(), start + 120);
+                start += 125;
+                (record, run) =
+                    RunRecord::next(RunRecord::read(dir.path()).unwrap(), start, None, None);
+                for t in [start, start + 65] {
+                    assert!(observe_run(&store, t, &run).await.is_empty());
+                }
+                let active = store.list_incidents(5, true).await.unwrap();
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].id, warning.incident_id);
+                assert_eq!(active[0].details, warning.details);
+            }
+            assert!(run.unexpected_exit(start + 599).is_some());
+            assert!(run.unexpected_exit(start + 600).is_none());
+            for t in [599, 600, 659] {
+                assert!(observe_run(&store, start + t, &run).await.is_empty());
+            }
+            let closed = observe_run(&store, start + 660, &run).await;
+            assert_eq!(closed.len(), 1);
+            assert_eq!(closed[0].transition, "resolved");
+            assert_eq!(closed[0].incident_id, warning.incident_id);
+            record.stop(dir.path(), start + 660);
+            let (_, clean) = RunRecord::next(
+                RunRecord::read(dir.path()).unwrap(),
+                start + 665,
+                None,
+                None,
+            );
+            assert!(clean.unexpected_exit(start + 665).is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn ten_eight_second_runs_share_one_incident() {
         let dir = TestDirectory::new().unwrap();
         let path = dir.path().join("short-runs.db");
@@ -1929,8 +1972,97 @@ mod tests {
         assert!(empty.snapshot().failing_since.is_none());
     }
 
+    fn supply_alerts(
+        now: i64,
+        rows: Option<&[crate::metrics::market_routes::ModelRefusal]>,
+    ) -> AlertConditions {
+        crate::metrics::build_alert_conditions(
+            &host_sample(now, 0),
+            Some(25.0),
+            &Default::default(),
+            None,
+            &Default::default(),
+            rows,
+            None,
+            &Default::default(),
+            Default::default(),
+        )
+    }
+
     #[tokio::test]
-    async fn supply_has_one_warning_and_requires_five_observed_minutes_to_resolve() {
+    async fn unlisted_models_share_one_slot_and_listed_models_compete_by_refusals() {
+        use crate::metrics::market_routes::tests::decision;
+        let dir = TestDirectory::new().unwrap();
+        let metrics = MetricsStore::new(dir.path().join("routes.db"), 7);
+        let store = AlertStore::new(dir.path().join("alerts.db"));
+        let mut items = Vec::new();
+        for t in [0, 60_000] {
+            for n in 1..=20 {
+                let mut d = decision(t, None);
+                d.model = format!("fake-{n}");
+                d.requests = 2;
+                d.candidates = serde_json::json!([]);
+                items.push(d);
+            }
+            for n in 1..=6 {
+                let mut d = decision(t, None);
+                d.model = format!("m{n}");
+                d.requests = n + 1;
+                items.push(d);
+            }
+            for name in ["sk-private", "private@email.test"] {
+                let mut d = decision(t, None);
+                d.model = name.into();
+                d.requests = 100;
+                items.push(d);
+            }
+        }
+        metrics.insert_routes(items).await.unwrap();
+        let rows = metrics.supply_window(90).await.unwrap();
+        let conditions = supply_alerts(90, Some(&rows));
+        assert_eq!(conditions.firing.len(), 7);
+        assert!(!format!("{conditions:?}").contains("private"));
+        let tick = |now, rows| {
+            store.reconcile_conditions(
+                "metrics".into(),
+                supply_alerts(now, rows),
+                now,
+                300,
+                Default::default(),
+            )
+        };
+        assert!(tick(90, Some(&rows)).await.unwrap().is_empty());
+        let opened = tick(120, Some(&rows)).await.unwrap();
+        assert_eq!(opened.len(), 5);
+        assert_eq!(opened[0].details["modelCount"], 20);
+        assert_eq!(opened[0].details["models"].as_array().unwrap().len(), 5);
+        assert_eq!(opened[0].details["refused"], 80);
+        let active = store.list_incidents(10, true).await.unwrap();
+        assert_eq!(
+            active
+                .iter()
+                .filter(|i| i.fingerprint == "token_model_unavailable:router:router")
+                .count(),
+            1
+        );
+        for n in 3..=6 {
+            assert!(
+                active
+                    .iter()
+                    .any(|i| i.fingerprint == format!("token_model_unavailable:model:m{n}"))
+            );
+        }
+        assert!(tick(150, None).await.unwrap().is_empty());
+        let held = store.list_incidents(10, true).await.unwrap();
+        assert_eq!(held.len(), 5);
+        assert!(
+            held.iter()
+                .all(|i| i.details["evaluation"] == "unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn unlisted_supply_has_one_warning_and_requires_five_observed_minutes_to_resolve() {
         use crate::metrics::market_routes::tests::decision;
         let dir = TestDirectory::new().unwrap();
         let metrics = MetricsStore::new(dir.path().join("routes.db"), 7);
@@ -1940,24 +2072,20 @@ mod tests {
             for t in [start, start + 60_000] {
                 let mut d = decision(t, None);
                 d.model = model.into();
+                d.candidates = serde_json::json!([]);
                 d.requests = 10_000;
                 items.push(d);
             }
         }
         metrics.insert_routes(items).await.unwrap();
         let tick = |now, rows| {
-            let conditions = crate::metrics::build_alert_conditions(
-                &host_sample(now, 0),
-                Some(25.0),
-                &Default::default(),
-                None,
-                &Default::default(),
-                rows,
-                None,
-                &Default::default(),
+            store.reconcile_conditions(
+                "metrics".into(),
+                supply_alerts(now, rows),
+                now,
+                300,
                 Default::default(),
-            );
-            store.reconcile_conditions("metrics".into(), conditions, now, 300, Default::default())
+            )
         };
         let two = metrics.supply_window(90).await.unwrap();
         let three = metrics.supply_window(210).await.unwrap();
@@ -2001,6 +2129,7 @@ mod tests {
         let closed = tick(1665, Some(&[])).await.unwrap();
         assert_eq!(closed[0].transition, "resolved");
         assert_eq!(closed[0].incident_id, opened[0].incident_id);
+        assert_eq!(closed[0].details["trigger"], opened[0].details);
         assert_eq!(store.list_incidents(10, false).await.unwrap().len(), 1);
     }
 

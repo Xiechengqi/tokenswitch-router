@@ -53,6 +53,8 @@ struct StoredIncident {
     title: String,
     message: String,
     details: serde_json::Value,
+    // Loaded in one batch for a metrics sample. Never overwrite the firing facts.
+    trigger: Option<serde_json::Value>,
     occurrence_count: u64,
     started_at: i64,
     last_seen_at: i64,
@@ -273,7 +275,6 @@ impl AlertStore {
                     AppError::Internal(format!("begin alert reconcile failed: {error}"))
                 })?;
             let mut transitions = Vec::new();
-            let mut observed = HashSet::new();
             let max_gap = service.as_ref().map_or_else(
                 || {
                     i64::try_from(conditions.interval_secs.saturating_mul(2).saturating_add(1))
@@ -282,7 +283,52 @@ impl AlertStore {
                 },
                 |s| s.max_gap_secs(),
             );
-            let mut target = None;
+            let mut active: HashMap<_, _> = load_active_incidents_for_scope_tx(&tx, &scope)?
+                .into_iter()
+                .map(|i| (i.fingerprint.clone(), i))
+                .collect();
+            if scope == "metrics" {
+                let cutoffs = active.values().map(|i| (i.id.clone(), now)).collect();
+                let mut evidence = trigger_evidence(&tx, &cutoffs)?;
+                for incident in active.values_mut() {
+                    incident.trigger = evidence.remove(&incident.id);
+                }
+                llm::retire_old_rules(&tx, &mut active, now)?;
+            }
+
+            // The site-wide rule may open or close on this very sample.
+            let mut site = match active.get(llm::FINGERPRINT) {
+                Some(i) => llm::last_opening(&tx, &i.id)?,
+                None => None,
+            };
+            if let Some(sample) = &service {
+                if sample.snapshot.is_none() {
+                    conditions
+                        .unavailable
+                        .insert("llm_rate_limit:router:router".into());
+                }
+                if let Some(transition) = llm::reconcile(
+                    &tx,
+                    active.remove(llm::FINGERPRINT),
+                    sample,
+                    now,
+                    repeat_interval_secs,
+                    &delivery_policy,
+                )? {
+                    if transition.transition == "resolved" {
+                        site = None;
+                    } else if site.is_none() {
+                        site = Some((now, Some(transition.details.clone())));
+                    }
+                    transitions.push(transition);
+                }
+            }
+
+            let mut occupied = HashMap::<String, usize>::new();
+            for incident in active.values() {
+                *occupied.entry(incident.kind.clone()).or_default() += 1;
+            }
+            let mut pending = Vec::new();
             for condition in conditions.firing {
                 if condition.scope != scope {
                     return Err(AppError::Internal(format!(
@@ -290,14 +336,19 @@ impl AlertStore {
                         condition.scope
                     )));
                 }
-                observed.insert(condition.fingerprint.clone());
-                // The site-wide rule may fire on this very sample. Evaluate it first.
-                if condition.kind == "llm_target_failing" {
-                    target = Some(condition);
+                let current = active.remove(&condition.fingerprint);
+                if current.is_none()
+                    && matches!(
+                        condition.kind.as_str(),
+                        "llm_target_failing" | "token_model_unavailable"
+                    )
+                {
+                    pending.push(condition);
                     continue;
                 }
                 if let Some(transition) = observe_condition_tx(
                     &tx,
+                    current,
                     condition,
                     now,
                     max_gap,
@@ -308,41 +359,11 @@ impl AlertStore {
                 }
             }
 
-            if let Some(sample) = &service {
-                if sample.snapshot.is_none() {
-                    conditions
-                        .unavailable
-                        .insert("llm_rate_limit:router:router".into());
-                }
-                if let Some(transition) =
-                    llm::reconcile(&tx, sample, now, repeat_interval_secs, &delivery_policy)?
-                {
-                    transitions.push(transition);
-                }
-                observed.insert(llm::FINGERPRINT.into());
-            }
-            if let Some(condition) = target
-                && (load_active_incident_by_fingerprint_tx(&tx, llm::FINGERPRINT)?.is_none()
-                    || load_active_incident_by_fingerprint_tx(&tx, &condition.fingerprint)?
-                        .is_some())
-                && let Some(transition) = observe_condition_tx(
-                    &tx,
-                    condition,
-                    now,
-                    max_gap,
-                    repeat_interval_secs,
-                    &delivery_policy,
-                )?
-            {
-                transitions.push(transition);
-            }
-
-            let unresolved = load_active_incidents_for_scope_tx(&tx, &scope)?;
-            for incident in unresolved {
-                if observed.contains(&incident.fingerprint) {
-                    continue;
-                }
+            // Only incidents absent from the complete observation set can recover.
+            let mut recovering = Vec::new();
+            for incident in active.into_values() {
                 if conditions.unavailable.contains(&incident.fingerprint)
+                    || conditions.unavailable_kinds.contains(&incident.kind)
                     || (matches!(incident.kind.as_str(), "fd_pressure" | "ssh_emfile")
                         && service
                             .as_ref()
@@ -366,15 +387,16 @@ impl AlertStore {
                     update_evaluation_tx(&tx, &incident, None, None)?;
                     continue;
                 }
+                recovering.push((format!("recovery:{}", incident.fingerprint), incident));
+            }
+            let timers = recovering
+                .iter()
+                .map(|(key, _)| (key.as_str(), now))
+                .collect();
+            let starts = candidate_starts(&tx, &scope, &timers, now, max_gap)?;
+            for (key, incident) in recovering {
                 let duration = recovery_secs(&incident.kind);
-                if !sustained(
-                    &tx,
-                    &scope,
-                    &format!("recovery:{}", incident.fingerprint),
-                    now,
-                    duration,
-                    max_gap,
-                )? {
+                if now.saturating_sub(starts[&key]) < duration {
                     // Normal samples also count toward time below the critical
                     // threshold, even if the reading later returns to warning.
                     if critical_pressure(&incident)
@@ -396,6 +418,18 @@ impl AlertStore {
                 if incident.kind == "router_task_stopped" {
                     details["name"] = incident.details["name"].clone();
                 }
+                if incident.kind == "llm_target_failing" {
+                    let targets = service
+                        .as_ref()
+                        .and_then(|s| s.snapshot.as_ref())
+                        .and_then(|s| s.targets.as_ref());
+                    details["allSucceeded"] = incident
+                        .trigger
+                        .as_ref()
+                        .zip(targets)
+                        .is_some_and(|(trigger, t)| t.succeeded_after(trigger, incident.started_at))
+                        .into();
+                }
                 if let Some(transition) = resolve_incident_tx(
                     &tx,
                     &incident,
@@ -405,13 +439,37 @@ impl AlertStore {
                     now,
                     &delivery_policy,
                 )? {
+                    *occupied.get_mut(&incident.kind).unwrap() -= 1;
                     transitions.push(transition);
                 }
+            }
+            if !pending.is_empty() {
+                let firing_gap = max_gap.max(CONDITION_CANDIDATE_MAX_GAP_SECS);
+                if let Some((start, trigger)) = site {
+                    llm::exclude_covered(
+                        &tx,
+                        &mut pending,
+                        start,
+                        trigger.as_ref(),
+                        now,
+                        firing_gap,
+                    )?;
+                }
+                transitions.extend(open_ranked_tx(
+                    &tx,
+                    pending,
+                    occupied,
+                    now,
+                    firing_gap,
+                    &delivery_policy,
+                )?);
             }
             // `<>` also drops timers dated in the future after a clock step back.
             tx.execute(
                 "DELETE FROM alert_condition_candidates
-                 WHERE scope = ?1 AND last_seen_at <> ?2",
+                 WHERE scope = ?1 AND (last_seen_at <> ?2 OR fingerprint IN (
+                    SELECT fingerprint FROM alert_incidents WHERE scope = ?1 AND resolved_at IS NULL
+                 ))",
                 params![scope, now],
             )
             .map_err(|error| {
@@ -1691,6 +1749,41 @@ fn ensure_alert_column(
 
 /// Non-observed candidates are deleted by the surrounding scope transaction.
 /// Checking the sample gap also breaks continuity across process downtime.
+fn candidate_starts(
+    tx: &Transaction<'_>,
+    scope: &str,
+    candidates: &HashMap<impl serde::Serialize, i64>,
+    now: i64,
+    max_gap: i64,
+) -> Result<HashMap<String, i64>, AppError> {
+    if candidates.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let error = |e| AppError::Internal(format!("observe alert condition duration: {e}"));
+    let mut stmt = tx
+        .prepare(
+            "INSERT INTO alert_condition_candidates(fingerprint,scope,first_seen_at,last_seen_at)
+         SELECT key, ?2, value, ?3 FROM json_each(?1) WHERE true
+         ON CONFLICT(fingerprint) DO UPDATE SET
+         first_seen_at=CASE WHEN ?3-last_seen_at BETWEEN 0 AND ?4
+                            THEN first_seen_at ELSE excluded.first_seen_at END,
+         last_seen_at=?3 RETURNING fingerprint, first_seen_at",
+        )
+        .map_err(error)?;
+    stmt.query_map(
+        params![
+            serde_json::json!(candidates).to_string(),
+            scope,
+            now,
+            max_gap
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .map_err(error)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(error)
+}
+
 fn sustained(
     tx: &Transaction<'_>,
     scope: &str,
@@ -1699,17 +1792,45 @@ fn sustained(
     duration: i64,
     max_gap: i64,
 ) -> Result<bool, AppError> {
-    let first: i64 = tx
-        .query_row(
-            "INSERT INTO alert_condition_candidates(fingerprint,scope,first_seen_at,last_seen_at)
-         VALUES (?1,?2,?3,?3) ON CONFLICT(fingerprint) DO UPDATE SET
-         first_seen_at=CASE WHEN ?3-last_seen_at BETWEEN 0 AND ?4 THEN first_seen_at ELSE ?3 END,
-         last_seen_at=?3 RETURNING first_seen_at",
-            params![key, scope, now, max_gap],
-            |r| r.get(0),
+    let starts = candidate_starts(tx, scope, &HashMap::from([(key, now)]), now, max_gap)?;
+    Ok(now.saturating_sub(starts[key]) >= duration)
+}
+
+/// Time every eligible candidate, including those waiting for a slot. Existing
+/// incidents have already been observed or resolved and never compete here.
+fn open_ranked_tx(
+    tx: &Transaction<'_>,
+    mut pending: Vec<AlertCondition>,
+    mut occupied: HashMap<String, usize>,
+    now: i64,
+    max_gap: i64,
+    policy: &AlertDeliveryPolicy,
+) -> Result<Vec<AlertTransition>, AppError> {
+    const LIMIT: usize = 5;
+    let timers = pending
+        .iter()
+        .map(|c| (c.fingerprint.as_str(), now))
+        .collect();
+    let starts = candidate_starts(tx, "metrics", &timers, now, max_gap)?;
+    pending.sort_by_key(|c| {
+        std::cmp::Reverse(
+            c.details["failed"]
+                .as_u64()
+                .or_else(|| c.details["refused"].as_u64())
+                .unwrap_or(0),
         )
-        .map_err(|e| AppError::Internal(format!("observe alert condition duration: {e}")))?;
-    Ok(now.saturating_sub(first) >= duration)
+    });
+    let mut opened = Vec::new();
+    for condition in pending {
+        let count = occupied.entry(condition.kind.clone()).or_default();
+        if *count < LIMIT
+            && now.saturating_sub(starts[&condition.fingerprint]) >= CONDITION_FIRING_GRACE_SECS
+        {
+            opened.push(create_incident_tx(tx, &condition, None, now, policy)?);
+            *count += 1;
+        }
+    }
+    Ok(opened)
 }
 
 fn recovery_secs(kind: &str) -> i64 {
@@ -1779,13 +1900,13 @@ fn downgrade_ready(
 
 fn observe_condition_tx(
     tx: &Transaction<'_>,
+    active: Option<StoredIncident>,
     mut condition: AlertCondition,
     now: i64,
     max_gap: i64,
     repeat_interval_secs: i64,
     policy: &AlertDeliveryPolicy,
 ) -> Result<Option<AlertTransition>, AppError> {
-    let active = load_active_incident_by_fingerprint_tx(tx, &condition.fingerprint)?;
     // An overloaded host samples late. Firing tolerates that; only recovery
     // needs the strict gap, or memory exhaustion would silence its own alert.
     let firing_gap = max_gap.max(CONDITION_CANDIDATE_MAX_GAP_SECS);
@@ -2100,6 +2221,7 @@ fn create_incident_tx(
         title: condition.title.clone(),
         message: condition.message.clone(),
         details: condition.details.clone(),
+        trigger: None,
         occurrence_count: 1,
         started_at: now,
         last_seen_at: now,
@@ -2231,11 +2353,11 @@ fn resolve_incident_tx(
     if source_event_id.is_some() && crate::notification_compose::is_market_alert(&incident.kind) {
         details["trigger"] = incident.details.clone();
     }
+    if let Some(trigger) = &incident.trigger {
+        details["trigger"] = trigger.clone();
+    }
     if incident.kind == "ssh_emfile" {
-        let mut evidence = trigger_evidence(tx, &HashMap::from([(incident.id.clone(), now)]))?;
-        if let Some(trigger) = evidence.remove(&incident.id) {
-            details["trigger"] = trigger;
-        } else {
+        if incident.trigger.is_none() {
             details["lastFailureSample"] = incident.details.clone();
         }
         details["ruleVersion"] = 2.into();
@@ -2331,28 +2453,12 @@ fn enqueue_deliveries_tx(
 ) -> Result<(), AppError> {
     let notice = compose_delivery_notice(incident, transition, policy);
     for channel in &policy.channels {
-        let recovery_for_previously_targeted_channel = transition.transition == "resolved"
-            && tx
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM alert_deliveries
-                        WHERE incident_id = ?1 AND channel = ?2
-                     )",
-                    params![incident.id, channel.channel],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!(
-                        "check prior alert channel delivery failed: {error}"
-                    ))
-                })?
-                != 0;
         let transition_level =
             crate::notification_kinds::alert_level(&incident.kind, &transition.severity);
-        if !transition_level.meets(crate::notification_kinds::NoticeLevel::parse(
+        let meets = transition_level.meets(crate::notification_kinds::NoticeLevel::parse(
             &channel.min_severity,
-        )) && !recovery_for_previously_targeted_channel
-        {
+        ));
+        if !meets && transition.transition != "resolved" {
             continue;
         }
         let payload = if channel.channel == super::channels::TELEGRAM_CHANNEL {
@@ -2364,7 +2470,10 @@ fn enqueue_deliveries_tx(
             "INSERT OR IGNORE INTO alert_deliveries (
                 id, incident_id, transition_id, channel, status, payload_text,
                 attempts, next_attempt_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, 0, ?6, ?6, ?6)",
+             ) SELECT ?1, ?2, ?3, ?4, 'pending', ?5, 0, ?6, ?6, ?6
+               WHERE ?7 OR EXISTS (
+                   SELECT 1 FROM alert_deliveries WHERE incident_id = ?2 AND channel = ?4
+               )",
             params![
                 Uuid::new_v4().to_string(),
                 incident.id,
@@ -2372,6 +2481,7 @@ fn enqueue_deliveries_tx(
                 channel.channel,
                 payload,
                 transition.occurred_at,
+                meets,
             ],
         )
         .map_err(|error| AppError::Internal(format!("enqueue alert delivery failed: {error}")))?;
@@ -2585,8 +2695,8 @@ fn with_trigger_evidence(
         .iter()
         .filter(|i| {
             i.resolved_at.is_some()
-                && (i.kind == "llm_error_rate"
-                    || (i.kind == "ssh_emfile" && !i.details["trigger"].is_object()))
+                && matches!(i.kind.as_str(), "llm_error_rate" | "ssh_emfile")
+                && !i.details["trigger"].is_object()
         })
         .map(|i| (i.id.clone(), i.last_transition_at))
         .collect();
@@ -2660,6 +2770,7 @@ fn map_incident_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredIncident>
         title: row.get(8)?,
         message: row.get(9)?,
         details: serde_json::from_str(&details_raw).unwrap_or_else(|_| serde_json::json!({})),
+        trigger: None,
         occurrence_count: row.get::<_, i64>(11)?.max(0) as u64,
         started_at: row.get(12)?,
         last_seen_at: row.get(13)?,
@@ -3091,6 +3202,50 @@ mod tests {
             region: String::new(),
             channels: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_target_is_retired_without_a_recovery_delivery() {
+        let store = test_store("legacy-target");
+        let old = AlertCondition {
+            fingerprint: "llm_target_failing:router:router".into(),
+            kind: "llm_target_failing".into(),
+            ..warning_condition()
+        };
+        let fired = {
+            let mut conn = store.open().unwrap();
+            let tx = conn.transaction().unwrap();
+            let fired = create_incident_tx(&tx, &old, None, 100, &no_delivery()).unwrap();
+            tx.commit().unwrap();
+            fired
+        };
+        store
+            .complete_in_app_events(vec![fired.id], 110)
+            .await
+            .unwrap();
+        let policy = AlertDeliveryPolicy {
+            enabled: true,
+            channels: vec![AlertChannelPolicy {
+                channel: "telegram".into(),
+                min_severity: "warning".into(),
+            }],
+            ..no_delivery()
+        };
+        let changes = store
+            .reconcile_conditions("metrics".into(), vec![], 120, 300, policy)
+            .await
+            .unwrap();
+        assert!(changes.is_empty());
+        let retired = store.incident(fired.incident_id).await.unwrap().unwrap();
+        assert_eq!(retired.resolved_at, Some(120));
+        assert_eq!(retired.details["reason"], "rule_replaced");
+        assert!(retired.copy.summary_zh.ends_with("原规则已停用。"));
+        // The in-app entry of this incident closes instead of staying open.
+        let in_app = store.pending_in_app_events().await.unwrap();
+        assert_eq!(in_app.len(), 1);
+        assert_eq!(in_app[0].transition, "resolved");
+        assert_eq!(in_app[0].incident_id, retired.id);
+        assert!(store.list_deliveries(10).await.unwrap().is_empty());
     }
 
     #[tokio::test]

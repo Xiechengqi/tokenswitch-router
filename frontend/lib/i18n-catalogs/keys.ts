@@ -3950,6 +3950,7 @@ export type MessageKey =
   | "metrics.alerts.channelsDesc"
   | "metrics.alerts.close"
   | "metrics.alerts.closedByOwner"
+  | "metrics.alerts.confirmingClear"
   | "metrics.alerts.critical"
   | "metrics.alerts.criticalDesc"
   | "metrics.alerts.deliveries"
