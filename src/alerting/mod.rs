@@ -19,7 +19,7 @@ use crate::error::AppError;
 use crate::store::AppStore;
 
 use self::models::{
-    AlertChannelPolicy, AlertChannelState, AlertChannelTestResponse, AlertCondition,
+    AlertChannelPolicy, AlertChannelState, AlertChannelTestResponse, AlertConditions,
     AlertDeliveryPolicy, AlertIncident, AlertingOverview,
 };
 use self::store::{AlertDeliveryResult, AlertStore};
@@ -78,7 +78,7 @@ impl AlertingService {
 
     pub async fn reconcile_metrics(
         &self,
-        conditions: Vec<AlertCondition>,
+        conditions: AlertConditions,
         now: i64,
         sample: models::MetricsSample,
     ) -> Result<(), AppError> {
@@ -98,22 +98,13 @@ impl AlertingService {
 
     pub async fn reconcile_clock(
         &self,
-        conditions: Vec<AlertCondition>,
-        now: i64,
-    ) -> Result<(), AppError> {
-        self.reconcile_scope("clock", conditions, now).await
-    }
-
-    async fn reconcile_scope(
-        &self,
-        scope: &str,
-        conditions: Vec<AlertCondition>,
+        conditions: AlertConditions,
         now: i64,
     ) -> Result<(), AppError> {
         let settings = self.settings().await;
         self.store
             .reconcile_conditions(
-                scope.into(),
+                "clock".into(),
                 conditions,
                 now,
                 settings.repeat_interval_secs,

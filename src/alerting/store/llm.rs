@@ -37,8 +37,8 @@ pub(super) fn reconcile(
     let failed = window.map_or(0, |w| w.failed);
     let warning = failed >= 3 && rate.is_some_and(|r| r >= 0.10);
     let critical = failed >= 5 && rate.is_some_and(|r| r >= 0.25);
-    let warn_ready = warning && sustained(tx, WARNING, now, 30, max_gap)?;
-    let critical_ready = critical && sustained(tx, CRITICAL, now, 30, max_gap)?;
+    let warn_ready = warning && sustained(tx, "metrics", WARNING, now, 30, max_gap)?;
+    let critical_ready = critical && sustained(tx, "metrics", CRITICAL, now, 30, max_gap)?;
     let mut facts = serde_json::json!({"ruleVersion":2, "windowSeconds":300, "sampleAt":now,
         "rpm":sample.snapshot.as_ref().map(|s| s.rpm), "service":window, "lastFailureAt":last_failure});
     if warn_ready || (warning && active.is_some()) {
@@ -50,7 +50,7 @@ pub(super) fn reconcile(
             };
         return observe_condition_tx(
             tx,
-            &AlertCondition {
+            AlertCondition {
                 fingerprint: FINGERPRINT.into(),
                 scope: "metrics".into(),
                 kind: "llm_error_rate".into(),
@@ -62,6 +62,7 @@ pub(super) fn reconcile(
                 details: facts,
             },
             now,
+            max_gap,
             repeat,
             policy,
         );
@@ -73,7 +74,7 @@ pub(super) fn reconcile(
         && window
             .and_then(|w| w.last_success_at)
             .is_some_and(|s| s > last_failure.unwrap_or(incident.started_at));
-    if recovery && sustained(tx, RECOVERY, now, 60, max_gap)? {
+    if recovery && sustained(tx, "metrics", RECOVERY, now, 60, max_gap)? {
         facts["reason"] = "condition_cleared".into();
         facts["startedAt"] = incident.started_at.into();
         return resolve_incident_tx(

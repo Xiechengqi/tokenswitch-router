@@ -495,7 +495,11 @@ pub(crate) async fn store_owner_alerts(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin Owner notification batch"))?;
     for alert in alerts {
-        let level = if alert.details["ruleVersion"] == 2 || alert.kind == "fd_pressure" {
+        let level = if alert.details["ruleVersion"] == 2
+            || matches!(
+                alert.kind.as_str(),
+                "fd_pressure" | "host_disk_pressure" | "host_memory_pressure"
+            ) {
             crate::notification_kinds::alert_level(&alert.kind, &alert.severity)
         } else {
             crate::notification_kinds::level_for(&alert.kind)

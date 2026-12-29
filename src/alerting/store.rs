@@ -11,13 +11,11 @@ use uuid::Uuid;
 use crate::error::AppError;
 
 use super::models::{
-    AlertCondition, AlertDelivery, AlertDeliveryClaim, AlertDeliveryPolicy, AlertIncident,
-    AlertOverviewCounts, AlertTransition, OperatorAlertSignal, severity_rank,
+    AlertCondition, AlertConditions, AlertDelivery, AlertDeliveryClaim, AlertDeliveryPolicy,
+    AlertIncident, AlertOverviewCounts, AlertTransition, OperatorAlertSignal, severity_rank,
 };
 
-/// A condition must stay absent for this long before an incident is resolved.
-/// Metrics are intentionally sampled much more frequently; the grace period
-/// absorbs threshold jitter without hiding a sustained recovery.
+/// Fallback for kinds without a longer recovery window.
 const CONDITION_RECOVERY_GRACE_SECS: i64 = 60;
 const CONDITION_FIRING_GRACE_SECS: i64 = 30;
 const CONDITION_CANDIDATE_MAX_GAP_SECS: i64 = 120;
@@ -227,14 +225,14 @@ impl AlertStore {
     pub async fn reconcile_conditions(
         &self,
         scope: String,
-        conditions: Vec<AlertCondition>,
+        conditions: impl Into<AlertConditions>,
         now: i64,
         repeat_interval_secs: i64,
         delivery_policy: AlertDeliveryPolicy,
     ) -> Result<Vec<AlertTransition>, AppError> {
         self.reconcile_samples(
             scope,
-            conditions,
+            conditions.into(),
             now,
             repeat_interval_secs,
             delivery_policy,
@@ -246,7 +244,7 @@ impl AlertStore {
     pub(super) async fn reconcile_samples(
         &self,
         scope: String,
-        conditions: Vec<AlertCondition>,
+        mut conditions: AlertConditions,
         now: i64,
         repeat_interval_secs: i64,
         delivery_policy: AlertDeliveryPolicy,
@@ -262,7 +260,15 @@ impl AlertStore {
                 })?;
             let mut transitions = Vec::new();
             let mut observed = HashSet::new();
-            for condition in conditions {
+            let max_gap = service.as_ref().map_or_else(
+                || {
+                    i64::try_from(conditions.interval_secs.saturating_mul(2).saturating_add(1))
+                        .unwrap_or(i64::MAX)
+                        .max(CONDITION_CANDIDATE_MAX_GAP_SECS)
+                },
+                |s| s.max_gap_secs(),
+            );
+            for condition in conditions.firing {
                 if condition.scope != scope {
                     return Err(AppError::Internal(format!(
                         "alert scope mismatch: expected {scope}, got {}",
@@ -272,8 +278,9 @@ impl AlertStore {
                 observed.insert(condition.fingerprint.clone());
                 if let Some(transition) = observe_condition_tx(
                     &tx,
-                    &condition,
+                    condition,
                     now,
+                    max_gap,
                     repeat_interval_secs,
                     &delivery_policy,
                 )? {
@@ -283,7 +290,9 @@ impl AlertStore {
 
             if let Some(sample) = &service {
                 if sample.snapshot.is_none() {
-                    observed.insert("llm_rate_limit:router:router".into());
+                    conditions
+                        .unavailable
+                        .insert("llm_rate_limit:router:router".into());
                 }
                 if let Some(transition) =
                     llm::reconcile(&tx, sample, now, repeat_interval_secs, &delivery_policy)?
@@ -298,24 +307,53 @@ impl AlertStore {
                 if observed.contains(&incident.fingerprint) {
                     continue;
                 }
-                if let Some(sample) = &service {
-                    if incident.kind == "fd_pressure" && sample.fd_usage_percent.is_none() {
-                        continue;
-                    }
-                    if incident.kind == "ssh_emfile"
-                        && !(sample.fd_headroom_restored(&incident.details)
-                            && sustained(
-                                &tx,
-                                "ssh_fd_recovery",
-                                now,
-                                CONDITION_RECOVERY_GRACE_SECS,
-                                sample.max_gap_secs(),
-                            )?)
-                    {
-                        continue;
-                    }
+                if conditions.unavailable.contains(&incident.fingerprint)
+                    || (matches!(incident.kind.as_str(), "fd_pressure" | "ssh_emfile")
+                        && service
+                            .as_ref()
+                            .is_some_and(|s| s.fd_usage_percent.is_none()))
+                {
+                    update_evaluation_tx(&tx, &incident, Some("unavailable"), None)?;
+                    continue;
                 }
-                if now.saturating_sub(incident.last_seen_at) < CONDITION_RECOVERY_GRACE_SECS {
+                if incident.kind == "ssh_emfile"
+                    && let Some(sample) = &service
+                    && !(sample.fd_headroom_restored(&incident.details)
+                        && sustained(
+                            &tx,
+                            &scope,
+                            "ssh_fd_recovery",
+                            now,
+                            CONDITION_RECOVERY_GRACE_SECS,
+                            max_gap,
+                        )?)
+                {
+                    update_evaluation_tx(&tx, &incident, None, None)?;
+                    continue;
+                }
+                let duration = recovery_secs(&incident.kind);
+                if !sustained(
+                    &tx,
+                    &scope,
+                    &format!("recovery:{}", incident.fingerprint),
+                    now,
+                    duration,
+                    max_gap,
+                )? {
+                    // Normal samples also count toward time below the critical
+                    // threshold, even if the reading later returns to warning.
+                    if critical_pressure(&incident)
+                        && downgrade_ready(&tx, &incident, now, max_gap)?
+                    {
+                        tx.execute(
+                            "UPDATE alert_incidents SET severity = 'warning' WHERE id = ?1",
+                            [&incident.id],
+                        )
+                        .map_err(|e| {
+                            AppError::Internal(format!("downgrade pressure incident: {e}"))
+                        })?;
+                    }
+                    update_evaluation_tx(&tx, &incident, Some("recovering"), Some(duration / 60))?;
                     continue;
                 }
                 if let Some(transition) = resolve_incident_tx(
@@ -330,9 +368,10 @@ impl AlertStore {
                     transitions.push(transition);
                 }
             }
+            // `<>` also drops timers dated in the future after a clock step back.
             tx.execute(
                 "DELETE FROM alert_condition_candidates
-                 WHERE scope = ?1 AND last_seen_at < ?2",
+                 WHERE scope = ?1 AND last_seen_at <> ?2",
                 params![scope, now],
             )
             .map_err(|error| {
@@ -1407,6 +1446,21 @@ fn init_alert_db(conn: &Connection) -> Result<(), AppError> {
         DROP INDEX IF EXISTS idx_alert_transitions_in_app;",
     )
     .map_err(|error| AppError::Internal(format!("index in-app alerts failed: {error}")))?;
+    // Older flap suppression reopened incidents without exporting the new
+    // state. Append only the missing in-app event, leaving deliveries intact.
+    conn.execute(
+        "INSERT INTO alert_transitions
+            (id, incident_id, transition, severity, message, details_json, occurred_at)
+         SELECT lower(hex(randomblob(16))), i.id, 'reopened', i.severity, i.message,
+                i.details_json, i.last_transition_at
+         FROM alert_incidents i
+         WHERE i.resolved_at IS NULL AND i.scope IN ('metrics', 'clock')
+           AND (SELECT t.transition FROM alert_transitions t WHERE t.incident_id = i.id
+                AND t.transition IN ('firing', 'escalated', 'resolved', 'reopened')
+                ORDER BY t.rowid DESC LIMIT 1) = 'resolved'",
+        [],
+    )
+    .map_err(|error| AppError::Internal(format!("repair in-app alert state failed: {error}")))?;
     Ok(())
 }
 
@@ -1452,10 +1506,11 @@ fn ensure_alert_column(
     Ok(())
 }
 
-/// Non-observed candidates are deleted by the surrounding metrics transaction.
+/// Non-observed candidates are deleted by the surrounding scope transaction.
 /// Checking the sample gap also breaks continuity across process downtime.
 fn sustained(
     tx: &Transaction<'_>,
+    scope: &str,
     key: &str,
     now: i64,
     duration: i64,
@@ -1464,76 +1519,132 @@ fn sustained(
     let first: i64 = tx
         .query_row(
             "INSERT INTO alert_condition_candidates(fingerprint,scope,first_seen_at,last_seen_at)
-         VALUES (?1,'metrics',?2,?2) ON CONFLICT(fingerprint) DO UPDATE SET
-         first_seen_at=CASE WHEN ?2-last_seen_at BETWEEN 0 AND ?3 THEN first_seen_at ELSE ?2 END,
-         last_seen_at=?2 RETURNING first_seen_at",
-            params![key, now, max_gap],
+         VALUES (?1,?2,?3,?3) ON CONFLICT(fingerprint) DO UPDATE SET
+         first_seen_at=CASE WHEN ?3-last_seen_at BETWEEN 0 AND ?4 THEN first_seen_at ELSE ?3 END,
+         last_seen_at=?3 RETURNING first_seen_at",
+            params![key, scope, now, max_gap],
             |r| r.get(0),
         )
-        .map_err(|e| AppError::Internal(format!("observe metrics condition duration: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("observe alert condition duration: {e}")))?;
     Ok(now.saturating_sub(first) >= duration)
+}
+
+fn recovery_secs(kind: &str) -> i64 {
+    match crate::notification_kinds::flap_suppress_secs_for(kind) {
+        0 => CONDITION_RECOVERY_GRACE_SECS,
+        seconds => seconds,
+    }
+}
+
+fn update_evaluation_tx(
+    tx: &Transaction<'_>,
+    incident: &StoredIncident,
+    evaluation: Option<&str>,
+    minutes: Option<i64>,
+) -> Result<(), AppError> {
+    if incident.details["evaluation"].as_str() == evaluation
+        && incident.details["recoveryMinutes"].as_i64() == minutes
+    {
+        return Ok(());
+    }
+    let mut details = incident.details.clone();
+    if let Some(fields) = details.as_object_mut() {
+        fields.remove("evaluation");
+        fields.remove("recoveryMinutes");
+    }
+    if let Some(state) = evaluation {
+        details["evaluation"] = state.into();
+    }
+    if let Some(minutes) = minutes {
+        details["recoveryMinutes"] = minutes.into();
+    }
+    tx.execute(
+        "UPDATE alert_incidents SET details_json = ?2 WHERE id = ?1",
+        params![incident.id, details.to_string()],
+    )
+    .map_err(|e| AppError::Internal(format!("update alert evaluation: {e}")))?;
+    Ok(())
+}
+
+fn critical_pressure(incident: &StoredIncident) -> bool {
+    incident.severity == "critical"
+        && matches!(
+            incident.kind.as_str(),
+            "host_disk_pressure" | "host_memory_pressure" | "fd_pressure"
+        )
+}
+
+fn downgrade_ready(
+    tx: &Transaction<'_>,
+    incident: &StoredIncident,
+    now: i64,
+    max_gap: i64,
+) -> Result<bool, AppError> {
+    sustained(
+        tx,
+        &incident.scope,
+        &format!("downgrade:{}", incident.fingerprint),
+        now,
+        recovery_secs(&incident.kind),
+        max_gap,
+    )
 }
 
 fn observe_condition_tx(
     tx: &Transaction<'_>,
-    condition: &AlertCondition,
+    mut condition: AlertCondition,
     now: i64,
+    max_gap: i64,
     repeat_interval_secs: i64,
     policy: &AlertDeliveryPolicy,
 ) -> Result<Option<AlertTransition>, AppError> {
-    // One severity source of truth: the registry level, not whatever string a
-    // producer happened to pass.
-    let condition_severity = crate::notification_kinds::severity_for_level(
+    let active = load_active_incident_by_fingerprint_tx(tx, &condition.fingerprint)?;
+    // An overloaded host samples late. Firing tolerates that; only recovery
+    // needs the strict gap, or memory exhaustion would silence its own alert.
+    let firing_gap = max_gap.max(CONDITION_CANDIDATE_MAX_GAP_SECS);
+    // Time above warning and time above critical independently. A first
+    // critical sample can complete the warning window, but cannot page.
+    if matches!(
+        condition.kind.as_str(),
+        "host_disk_pressure" | "host_memory_pressure"
+    ) && condition.severity == "critical"
+        && !active.as_ref().is_some_and(critical_pressure)
+        && !sustained(
+            tx,
+            &condition.scope,
+            &format!("critical:{}", condition.fingerprint),
+            now,
+            CONDITION_FIRING_GRACE_SECS,
+            firing_gap,
+        )?
+    {
+        condition.severity = "warning".into();
+    }
+    let mut condition_severity = crate::notification_kinds::severity_for_level(
         crate::notification_kinds::alert_level(&condition.kind, &condition.severity),
     );
-    let Some(mut incident) = load_active_incident_by_fingerprint_tx(tx, &condition.fingerprint)?
-    else {
-        if condition_severity != "critical" && condition.fingerprint != llm::FINGERPRINT {
-            tx.execute(
-                "INSERT INTO alert_condition_candidates (
-                    fingerprint, scope, first_seen_at, last_seen_at
-                 ) VALUES (?1, ?2, ?3, ?3)
-                 ON CONFLICT(fingerprint) DO UPDATE SET
-                    first_seen_at = CASE
-                        WHEN excluded.last_seen_at - alert_condition_candidates.last_seen_at > ?4
-                        THEN excluded.last_seen_at
-                        ELSE alert_condition_candidates.first_seen_at
-                    END,
-                    last_seen_at = excluded.last_seen_at",
-                params![
-                    condition.fingerprint,
-                    condition.scope,
-                    now,
-                    CONDITION_CANDIDATE_MAX_GAP_SECS
-                ],
-            )
-            .map_err(|error| {
-                AppError::Internal(format!("observe alert candidate failed: {error}"))
-            })?;
-            let first_seen_at = tx
-                .query_row(
-                    "SELECT first_seen_at FROM alert_condition_candidates WHERE fingerprint = ?1",
-                    params![condition.fingerprint],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!("read alert candidate failed: {error}"))
-                })?;
-            if now.saturating_sub(first_seen_at) < CONDITION_FIRING_GRACE_SECS {
-                return Ok(None);
-            }
+    let Some(mut incident) = active else {
+        if condition_severity != "critical"
+            && condition.fingerprint != llm::FINGERPRINT
+            && !sustained(
+                tx,
+                &condition.scope,
+                &condition.fingerprint,
+                now,
+                CONDITION_FIRING_GRACE_SECS,
+                firing_gap,
+            )?
+        {
+            return Ok(None);
         }
         tx.execute(
             "DELETE FROM alert_condition_candidates WHERE fingerprint = ?1",
             params![condition.fingerprint],
         )
         .map_err(|error| AppError::Internal(format!("promote alert candidate failed: {error}")))?;
-        // Flap suppression: a condition that resolved moments ago and fires
-        // again is the same episode, not a new one. Fold the re-fire into the
-        // recently resolved incident (fresh timestamps, occurrence +1) instead
-        // of opening a new incident and paging again.
-        let flap_window = crate::notification_kinds::flap_suppress_secs_for(&condition.kind);
-        if flap_window > 0 {
+        // Only LLM service failures fold a re-fire into a resolved incident.
+        if condition.fingerprint == llm::FINGERPRINT {
+            let flap_window = crate::notification_kinds::flap_suppress_secs_for(&condition.kind);
             let recent: Option<(String, i64, String)> = tx
                 .query_row(
                     "SELECT id, COALESCE(last_resolved_at, resolved_at), severity FROM alert_incidents
@@ -1549,9 +1660,6 @@ fn observe_condition_tx(
             if let Some((incident_id, last_resolved_at, prior_severity)) = recent
                 && now.saturating_sub(last_resolved_at) < flap_window
             {
-                let registry_severity = crate::notification_kinds::severity_for_level(
-                    crate::notification_kinds::alert_level(&condition.kind, &condition.severity),
-                );
                 tx.execute(
                     "UPDATE alert_incidents
                      SET severity = ?2, status = 'firing', title = ?3, message = ?4,
@@ -1563,7 +1671,7 @@ fn observe_condition_tx(
                      WHERE id = ?1",
                     params![
                         incident_id,
-                        registry_severity,
+                        condition_severity,
                         condition.title,
                         condition.message,
                         condition.details.to_string(),
@@ -1573,33 +1681,34 @@ fn observe_condition_tx(
                 .map_err(|error| {
                     AppError::Internal(format!("reopen flapping alert incident failed: {error}"))
                 })?;
-                if condition.fingerprint == llm::FINGERPRINT {
-                    let reopened = load_incident_by_id_tx(tx, &incident_id)?.ok_or_else(|| {
-                        AppError::Internal("missing reopened LLM incident".into())
-                    })?;
-                    let upgraded =
-                        severity_rank(registry_severity) > severity_rank(&prior_severity);
-                    return insert_transition_tx(
-                        tx,
-                        &reopened,
-                        None,
-                        if upgraded { "escalated" } else { "reopened" },
-                        &condition.message,
-                        condition.details.clone(),
-                        None,
-                        None,
-                        now,
-                        upgraded,
-                        policy,
-                    )
-                    .map(Some);
-                }
-                return Ok(None);
+                let reopened = load_incident_by_id_tx(tx, &incident_id)?
+                    .ok_or_else(|| AppError::Internal("missing reopened LLM incident".into()))?;
+                let upgraded = severity_rank(condition_severity) > severity_rank(&prior_severity);
+                return insert_transition_tx(
+                    tx,
+                    &reopened,
+                    None,
+                    if upgraded { "escalated" } else { "reopened" },
+                    &condition.message,
+                    condition.details,
+                    None,
+                    None,
+                    now,
+                    upgraded,
+                    policy,
+                )
+                .map(Some);
             }
         }
-        return create_incident_tx(tx, condition, None, now, policy).map(Some);
+        return create_incident_tx(tx, &condition, None, now, policy).map(Some);
     };
 
+    if condition_severity == "warning"
+        && critical_pressure(&incident)
+        && !downgrade_ready(tx, &incident, now, max_gap)?
+    {
+        condition_severity = "critical";
+    }
     let previous_severity = incident.severity.clone();
     let previous_status = incident.status.clone();
     let silence_expired =
@@ -2382,7 +2491,7 @@ mod tests {
             severity: "warning".into(),
             title: "Disk pressure".into(),
             message: "Disk usage is elevated".into(),
-            details: serde_json::json!({ "diskUsagePercent": 91.0 }),
+            details: serde_json::json!({ "diskUsagePercent": 82.0 }),
         }
     }
 
@@ -2518,7 +2627,7 @@ mod tests {
         store
             .reconcile_samples(
                 "metrics".into(),
-                vec![],
+                AlertConditions::default(),
                 now,
                 300,
                 no_delivery(),
@@ -2711,7 +2820,7 @@ mod tests {
         let sample = |now, percent, previous| {
             store.reconcile_samples(
                 "metrics".into(),
-                vec![],
+                AlertConditions::default(),
                 now,
                 300,
                 no_delivery(),
@@ -2738,7 +2847,12 @@ mod tests {
         ] {
             assert!(sample(now, percent, previous).await.unwrap().is_empty());
         }
-        let resolved = sample(360, Some(20.0), true).await.unwrap().remove(0);
+        // The headroom check completes at 360. The resource recovery window
+        // starts then, and still requires continuous samples.
+        for now in (360..1260).step_by(10) {
+            assert!(sample(now, Some(20.0), true).await.unwrap().is_empty());
+        }
+        let resolved = sample(1260, Some(20.0), true).await.unwrap().remove(0);
         assert_eq!(resolved.details["trigger"]["newErrors"], 3);
         let db = store.open().unwrap();
         db.execute("UPDATE alert_incidents SET details_json = '{\"reason\":\"condition_cleared\"}' WHERE id = ?1", [&event.incident_id]).unwrap();
@@ -2759,8 +2873,17 @@ mod tests {
             .await
             .expect("retain incident during recovery grace");
         assert_eq!(store.list_incidents(10, true).await.unwrap().len(), 1);
+        let active = store.list_incidents(10, true).await.unwrap().remove(0);
+        assert_eq!(active.details["recoveryMinutes"], 1);
+        assert!(
+            store
+                .reconcile_conditions("metrics".into(), Vec::new(), 160, 300, no_delivery())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         store
-            .reconcile_conditions("metrics".into(), Vec::new(), 160, 300, no_delivery())
+            .reconcile_conditions("metrics".into(), Vec::new(), 170, 300, no_delivery())
             .await
             .expect("resolve incident");
         let incidents = store
@@ -2769,7 +2892,191 @@ mod tests {
             .expect("list incidents");
         assert_eq!(incidents.len(), 1);
         assert_eq!(incidents[0].status, "resolved");
-        assert_eq!(incidents[0].resolved_at, Some(160));
+        assert_eq!(incidents[0].resolved_at, Some(170));
+    }
+
+    #[tokio::test]
+    async fn recovery_resets_on_relapse_missing_data_and_sample_gaps() {
+        let store = test_store("resource-recovery");
+        let tick = |now, conditions: AlertConditions| {
+            store.reconcile_conditions("metrics".into(), conditions, now, 3600, no_delivery())
+        };
+        let high = || vec![warning_condition()].into();
+        assert!(tick(0, high()).await.unwrap().is_empty());
+        let firing = tick(30, high()).await.unwrap().remove(0);
+        let current = || store.incident(firing.incident_id.clone());
+        for start in [60, 960, 1860, 2820] {
+            for minute in 0..14 {
+                assert!(
+                    tick(start + minute * 60, AlertConditions::default())
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let recovering = current().await.unwrap().unwrap();
+            assert_eq!(recovering.details["evaluation"], "recovering");
+            assert_eq!(recovering.details["recoveryMinutes"], 15);
+            match start {
+                60 => {
+                    assert!(tick(900, high()).await.unwrap().is_empty());
+                    let again = current().await.unwrap().unwrap();
+                    assert!(again.details.get("evaluation").is_none());
+                    assert!(again.details.get("recoveryMinutes").is_none());
+                }
+                960 => {
+                    let mut missing = AlertConditions::default();
+                    missing.unavailable.insert(recovering.fingerprint);
+                    assert!(tick(1800, missing).await.unwrap().is_empty());
+                    let held = current().await.unwrap().unwrap();
+                    assert_eq!(held.details["evaluation"], "unavailable");
+                    assert!(held.details.get("recoveryMinutes").is_none());
+                    assert_eq!((held.last_seen_at, held.occurrence_count), (900, 2));
+                }
+                // No sample from 2640 to 2820. The timer must restart.
+                _ => {}
+            }
+        }
+        assert!(
+            tick(3660, AlertConditions::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let resolved = tick(3720, AlertConditions::default())
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(resolved.transition, "resolved");
+        assert_eq!(resolved.incident_id, firing.incident_id);
+        assert!(tick(3730, high()).await.unwrap().is_empty());
+        let next = tick(3760, high()).await.unwrap().remove(0);
+        assert_eq!(next.transition, "firing");
+        assert_ne!(next.incident_id, firing.incident_id);
+    }
+
+    #[tokio::test]
+    async fn late_samples_still_fire_but_never_count_as_recovery() {
+        let store = test_store("late-samples");
+        let sample = |firing: Vec<AlertCondition>, now, snapshot| {
+            store.reconcile_samples(
+                "metrics".into(),
+                firing.into(),
+                now,
+                3600,
+                no_delivery(),
+                Some(crate::alerting::models::MetricsSample {
+                    snapshot,
+                    interval: 5,
+                    fd_usage_percent: Some(1.0),
+                    has_previous_process_sample: true,
+                    system_file_slots_available: Some(true),
+                }),
+            )
+        };
+        let critical = || {
+            let mut condition = warning_condition();
+            condition.severity = "critical".into();
+            condition
+        };
+        let mut limited = condition();
+        limited.fingerprint = "llm_rate_limit:router:router".into();
+        limited.kind = "llm_rate_limit".into();
+        assert!(
+            sample(vec![critical()], 100, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Memory exhaustion can delay a 5 second sample by a minute.
+        let fired = sample(vec![critical(), limited.clone()], 160, None)
+            .await
+            .unwrap();
+        assert_eq!(fired[0].severity, "critical");
+        sample(vec![critical(), limited], 190, None).await.unwrap();
+        for now in (250..=1450).step_by(60) {
+            assert!(sample(Vec::new(), now, None).await.unwrap().is_empty());
+        }
+        let active = store.list_incidents(10, true).await.unwrap();
+        assert_eq!(active.len(), 2);
+        for incident in active {
+            let expected = if incident.kind == "llm_rate_limit" {
+                "unavailable"
+            } else {
+                "recovering"
+            };
+            assert_eq!(incident.details["evaluation"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn clock_step_back_discards_timers_dated_in_the_future() {
+        let store = test_store("clock-step-back");
+        let tick = |conditions: Vec<AlertCondition>, now| {
+            store.reconcile_conditions("metrics".into(), conditions, now, 3600, no_delivery())
+        };
+        tick(vec![warning_condition()], 5_000).await.unwrap();
+        assert_eq!(
+            tick(vec![warning_condition()], 5_030).await.unwrap().len(),
+            1
+        );
+        for now in (5_040..5_900).step_by(60) {
+            assert!(tick(Vec::new(), now).await.unwrap().is_empty());
+        }
+        // The clock steps back while the fault is present again.
+        assert!(
+            tick(vec![warning_condition()], 5_870)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for now in (5_930..6_830).step_by(60) {
+            assert!(tick(Vec::new(), now).await.unwrap().is_empty());
+        }
+        assert_eq!(
+            tick(Vec::new(), 6_830).await.unwrap()[0].transition,
+            "resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn init_appends_only_missing_reopened_events_without_deliveries() {
+        let store = test_store("repair-reopened");
+        let conn = store.open().unwrap();
+        conn.execute_batch(
+            "INSERT INTO alert_incidents (id, fingerprint, scope, kind, entity_kind, severity,
+                status, title, message, started_at, last_seen_at, last_transition_at, resolved_at)
+             VALUES ('active','a','clock','router_clock_assurance_lost','router','warning',
+                     'firing','a','a',10,60,50,NULL),
+                    ('closed','b','metrics','host_cpu_pressure','router','warning',
+                     'resolved','b','b',10,20,20,20),
+                    ('correct','c','metrics','host_memory_pressure','router','critical',
+                     'firing','c','c',10,30,30,NULL);
+             INSERT INTO alert_transitions (id,incident_id,transition,severity,message,occurred_at,in_app_synced_at)
+             VALUES ('1','active','firing','warning','a',100,101),
+                    ('2','active','resolved','warning','a',20,21),
+                    ('3','active','reminder','warning','a',60,NULL),
+                    ('4','closed','resolved','warning','b',20,21),
+                    ('5','correct','resolved','warning','c',100,101),
+                    ('6','correct','escalated','critical','c',30,31);"
+        ).unwrap();
+        init_alert_db(&conn).unwrap();
+        init_alert_db(&conn).unwrap();
+        let pending = store.pending_in_app_events().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].incident_id, "active");
+        assert_eq!(pending[0].transition, "reopened");
+        assert_eq!(pending[0].occurred_at, 50);
+        assert!(store.list_deliveries(10).await.unwrap().is_empty());
+        assert_eq!(
+            store
+                .incident("closed".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .resolved_at,
+            Some(20)
+        );
     }
 
     #[tokio::test]
@@ -3061,7 +3368,11 @@ mod tests {
             .await
             .unwrap();
         store
-            .reconcile_conditions("metrics".into(), Vec::new(), 170, 300, policy)
+            .reconcile_conditions("metrics".into(), Vec::new(), 120, 300, policy.clone())
+            .await
+            .unwrap();
+        store
+            .reconcile_conditions("metrics".into(), Vec::new(), 180, 300, policy)
             .await
             .unwrap();
 
@@ -3071,9 +3382,9 @@ mod tests {
             .iter()
             .find(|delivery| delivery.status == "superseded")
             .expect("stale firing delivery must be superseded");
-        assert!(store.retry_delivery(stale.id.clone(), 171).await.is_err());
+        assert!(store.retry_delivery(stale.id.clone(), 181).await.is_err());
         let recovery = store
-            .claim_delivery("worker".into(), 170, 30)
+            .claim_delivery("worker".into(), 180, 30)
             .await
             .unwrap()
             .expect("recovery delivery must retain the previously targeted channel");

@@ -172,8 +172,8 @@ pub const KINDS: &[NoticeKind] = &[
         METRIC_FLAP_SECS,
         "Host CPU pressure",
         "主机 CPU 负载过高",
-        "Host CPU usage reached {cpuPercent}%.",
-        "主机 CPU 使用率已达 {cpuPercent}%。",
+        "Host CPU averaged {cpuPercent}% over the last 5 minutes.",
+        "最近 5 分钟主机 CPU 平均使用率 {cpuPercent}%。",
         Some("Check for runaway processes; sustained load slows request proxying."),
         Some("检查异常进程；持续高负载会拖慢请求转发。"),
     ),
@@ -772,10 +772,14 @@ pub fn level_for(kind: &str) -> NoticeLevel {
         .unwrap_or(NoticeLevel::Record)
 }
 
-/// LLM service failures and FD pressure can escalate within one incident. Other notice kinds
-/// keep their registered delivery level.
+/// Service failures and resource pressure can escalate within one incident.
 pub fn alert_level(kind: &str, severity: &str) -> NoticeLevel {
-    if matches!(kind, "llm_error_rate" | "fd_pressure") && severity == "critical" {
+    if severity == "critical"
+        && matches!(
+            kind,
+            "llm_error_rate" | "fd_pressure" | "host_disk_pressure" | "host_memory_pressure"
+        )
+    {
         NoticeLevel::Action
     } else {
         level_for(kind)
