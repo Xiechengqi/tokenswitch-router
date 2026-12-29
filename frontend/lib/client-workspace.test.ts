@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canEnter, workspaceEntry, workspaceHref, workspaceIntent, workspaceWindow } from "./client-workspace";
+import { canEnter, workspaceEntry, workspaceHref, workspaceIntent, workspaceStep, workspaceWindow } from "./client-workspace";
 import type { OnlineLease } from "./online-client-market";
 
 const lease = { state: "active", alias: "tenant", clientUrl: "https://tenant.example.org",
@@ -26,5 +26,20 @@ test("only a live lease and matching host can launch, including legacy alias lea
     { clientUrl: "https://tenant:password@tenant.test" }, { clientUrl: "https://other.test" },
     { clientUrl: "javascript:void(0)" }, { clientUrl: "broken" }]) {
     assert.equal(canEnter({ ...lease, ...patch }), false, JSON.stringify(patch));
+  }
+});
+
+test("a new rental has one current setup step until its first successful call", () => {
+  const empty = { account: false, pending: false, connected: false, called: false };
+  const step = (setup?: OnlineLease["setup"], patch: Partial<OnlineLease> = {}, offline = false) =>
+    workspaceStep({ ...lease, setup, ...patch }, offline);
+  assert.equal(step(empty), "add");
+  assert.equal(step(empty, { selfRental: true }), "add");
+  assert.equal(step({ ...empty, pending: true }), "pending");
+  assert.equal(step({ ...empty, account: true }), "connect");
+  assert.equal(step({ ...empty, account: true, connected: true }), "test");
+  for (const done of [step({ account: true, connected: true, called: true, pending: false }), step(undefined),
+    step(empty, {}, true), step(empty, { state: "ending" }), step(empty, { reclaimEffectiveAt: 1 }), step(empty, { cutoffAt: 1 })]) {
+    assert.equal(done, undefined);
   }
 });

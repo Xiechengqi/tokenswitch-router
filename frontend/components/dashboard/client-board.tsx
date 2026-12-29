@@ -1090,6 +1090,7 @@ export function ClientBoard({
     : undefined;
   const policyEditorClient = policyClientForShare(policyClient);
   const connectShareId = connectShare?.shareId || "";
+  const connectLeaseId = workspaces.rows.find(row => row.shareIds?.includes(connectShareId))?.leaseId;
   const currentConnectShare = connectShareId ? shareById.get(connectShareId) || null : null;
   const selectedClientUrl = clientTunnelDisplayUrl(selectedClient?.clientTunnel?.tunnelUrl);
   const selectedDeadline = selectedClient ? clientOfflineDeadline(selectedClient) : undefined;
@@ -1669,7 +1670,7 @@ export function ClientBoard({
       <ShareConnectDialog
         share={currentConnectShare}
         initialTab={connectShare?.test ? "test" : "setup"}
-        clientLeaseId={workspaces.rows.find(row => row.shareIds?.includes(connectShareId))?.leaseId}
+        clientLeaseId={connectLeaseId}
         autoImage={connectShare?.image}
         directApiUrl={routingShareById.get(connectShareId)?.directApiUrl}
         open={!!currentConnectShare && canConnectShare(currentConnectShare)}

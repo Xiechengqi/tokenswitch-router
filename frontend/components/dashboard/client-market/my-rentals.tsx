@@ -150,7 +150,7 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
   );
 }
 
-export function RentalCard({
+function RentalCard({
   onEnter, board, lease, openConsole, disconnected, shares, connect,
   highlighted,
   onChanged,
