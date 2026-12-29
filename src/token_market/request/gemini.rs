@@ -207,14 +207,15 @@ fn turn(v: &mut Value, r: &mut Reader) -> Result<()> {
     ) {
         return Err(invalid("a turn needs a known role"));
     }
+    let files = !matches!(v["role"].as_str(), Some("model" | "system"));
     let o = v
         .as_object_mut()
         .ok_or_else(|| invalid("a turn must be an object"))?;
     o.retain(|k, v| !v.is_null() && matches!(k.as_str(), "role" | "parts"));
-    parts(o.get_mut("parts").unwrap_or(&mut Value::Null), r)
+    parts(o.get_mut("parts").unwrap_or(&mut Value::Null), r, files)
 }
 
-fn parts(v: &mut Value, r: &mut Reader) -> Result<()> {
+fn parts(v: &mut Value, r: &mut Reader, files: bool) -> Result<()> {
     let list = list(v, "parts", MAX_ITEMS)?;
     let empty = list.is_empty();
     for mut part in std::mem::take(list) {
@@ -231,7 +232,9 @@ fn parts(v: &mut Value, r: &mut Reader) -> Result<()> {
             return Err(unsupported("file links or file IDs"));
         }
         if let Some(v) = o.get_mut("inlineData") {
-            inline(v, r)?
+            if inline(v, r, files)? {
+                o.retain(|k, _| k == "inlineData");
+            }
         }
         if let Some(call) = o.get_mut("functionCall") {
             only(call, &["id", "name", "args"])?
@@ -241,9 +244,16 @@ fn parts(v: &mut Value, r: &mut Reader) -> Result<()> {
             if let Some(v) = reply.get_mut("parts") {
                 for part in super::list(v, "parts", MAX_ITEMS)? {
                     camel(part);
-                    match part.get_mut("inlineData") {
-                        Some(v) => inline(v, r)?,
-                        None => return Err(unsupported("this content in a tool result")),
+                    if part.get("fileData").is_some() {
+                        return Err(unsupported("file links or file IDs in a tool result"));
+                    }
+                    let data = part
+                        .get_mut("inlineData")
+                        .ok_or_else(|| unsupported("this content in a tool result"))?;
+                    if inline(data, r, true)? {
+                        part.as_object_mut()
+                            .unwrap()
+                            .retain(|k, _| k == "inlineData");
                     }
                 }
             }
@@ -283,8 +293,12 @@ fn only(v: &mut Value, keys: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn inline(v: &mut Value, r: &mut Reader) -> Result<()> {
+fn inline(v: &mut Value, r: &mut Reader, files: bool) -> Result<bool> {
     camel(v);
+    if files && v["mimeType"] == "application/pdf" {
+        r.gemini_file(v)?;
+        return Ok(true);
+    }
     r.image(
         v["mimeType"].as_str().unwrap_or_default(),
         v["data"].as_str().unwrap_or_default(),
@@ -292,7 +306,7 @@ fn inline(v: &mut Value, r: &mut Reader) -> Result<()> {
     if let Some(o) = v.as_object_mut() {
         o.retain(|k, _| matches!(k.as_str(), "mimeType" | "data"))
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Signatures belong to the account that made them. A call still needs one.

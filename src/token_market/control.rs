@@ -1087,8 +1087,9 @@ fn ledger_tx(
       SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
       'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
       'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
-      'routerEstimate',(SELECT json_object('input',input_count,'output',output_count,'thinkingOff',thinking_off)
+      'routerEstimate',json(coalesce((SELECT json_object('input',input_count,'output',output_count,'thinkingOff',thinking_off)
           FROM usage_observations WHERE market='token' AND request_id=o.id),
+          (SELECT decision_json->'pdfEstimate' FROM token_market_attempts WHERE id=o.attempt_id))),
       'rule',coalesce((SELECT version FROM token_market_contracts WHERE order_id=o.id),1),
       'stopRule',CASE WHEN EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=o.id) THEN 2 ELSE 1 END,
       'evidence',(SELECT json(decision_json) FROM token_market_contracts WHERE order_id=o.id),

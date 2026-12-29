@@ -84,7 +84,7 @@ pub(super) fn read(m: &mut Map<String, Value>, r: &mut Reader) -> Result<Head> {
             *v = json!({"type":"function","function":{"name":v["function"]["name"]}})
         }
     }
-    without_tools(m, |v| v != "auto" && v != "none")?;
+    without_tools(m, r, |v| v != "auto" && v != "none")?;
     let limit = limit(m, &["max_completion_tokens", "max_tokens"])?;
     let stream = streams(m)?;
     if stream {
@@ -162,6 +162,7 @@ fn message(v: &mut Value, r: &mut Reader) -> Result<()> {
         };
         o.insert("content".into(), empty);
     }
+    let files = matches!(o["role"].as_str(), Some("user" | "tool"));
     match &mut o["content"] {
         Value::Null | Value::String(_) => {}
         v => {
@@ -174,6 +175,10 @@ fn message(v: &mut Value, r: &mut Reader) -> Result<()> {
                         json!({"type":"text","text":part["refusal"]})
                     }
                     "text" | "refusal" => return Err(invalid("a text part has no text")),
+                    "file" if files => {
+                        r.openai_file(part, true)?;
+                        continue;
+                    }
                     "image_url" => {
                         let mut image = part["image_url"].take();
                         if image.is_string() {

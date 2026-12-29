@@ -1218,8 +1218,8 @@ export function Selling({
             <li>{w("美元额度按官方价扣减。", "Dollar limits count list price.")}</li>
             <li>
               {w(
-                "只转发文本、图片和买家自己执行的工具，不会用你的账号联网搜索或生成图片。",
-                "Only text, images and tools the buyer runs are forwarded. Your account never searches the web or creates images.",
+                "只转发文本、图片、PDF 和买家自己执行的工具，不会用你的账号联网搜索或生成图片。",
+                "Only text, images, PDFs and tools the buyer runs are forwarded. Your account never searches the web or creates images.",
               )}
             </li>
             <li>

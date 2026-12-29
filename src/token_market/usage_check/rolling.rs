@@ -159,6 +159,7 @@ fn page(c: &Connection, cursor: (i64, i64), end: i64) -> Result<Vec<Row>> {
             input: Input {
                 count: r.get(9)?,
                 off: r.get(10)?,
+                pdf: false,
             },
             visible: r.get(11)?,
             report,
@@ -364,7 +365,11 @@ mod tests {
                 if second && i == 0 { "other" } else { "one" },
                 reported,
                 1000,
-                Input { count: 10_000, off },
+                Input {
+                    count: 10_000,
+                    off,
+                    pdf: false,
+                },
                 visible,
             );
         }

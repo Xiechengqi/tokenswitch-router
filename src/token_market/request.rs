@@ -1,6 +1,6 @@
 //! What a buyer may send. Everything a request may reference has to be
 //! inside it: no stored resources, media links or tools run by the seller's
-//! account. Tools the buyer runs locally exchange text and inline images.
+//! account. Tools the buyer runs locally exchange text, inline images and PDFs.
 //!
 //! Real clients keep adding optional fields. An unknown one is left out and
 //! reported, never forwarded and never a reason to refuse. Only content or
@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 mod chat;
+mod documents;
 mod gemini;
 mod messages;
 mod native;
@@ -39,6 +40,7 @@ pub(super) struct Request {
     pub removed: Vec<String>,
     /// Optional fields left out of `doc`.
     pub dropped: Vec<String>,
+    documents: documents::Documents,
     pub bounds: super::billing::Bounds,
     /// No first byte is expected soon.
     pub slow: bool,
@@ -47,11 +49,25 @@ pub(super) struct Request {
 fn unsupported(what: &str) -> AppError {
     AppError::coded_bad_request(
         "token_market_unsupported",
-        format!(
-            "Token Market does not support {what}. Send text, inline images and tools you run yourself"
-        ),
+        format!("Token Market does not support {what}."),
         json!({}),
     )
+}
+
+pub(super) fn explain(mut error: AppError, zh: bool) -> AppError {
+    if let AppError::Coded {
+        code: "token_market_unsupported",
+        message,
+        ..
+    } = &mut error
+    {
+        message.push_str(if zh {
+            " 仅支持文本、内联图片、内联 PDF 和你自己执行的工具。"
+        } else {
+            " Send text, inline images, inline PDFs and tools you run yourself."
+        });
+    }
+    error
 }
 
 /// What reading a request took out of it, and what it counted.
@@ -61,6 +77,7 @@ struct Reader {
     fields: BTreeSet<String>,
     images: u64,
     image_bytes: u64,
+    documents: documents::Documents,
 }
 /// The parts of a request every API has.
 struct Head {
@@ -150,11 +167,14 @@ impl Reader {
         self.image(mime, data)
     }
     fn finish(self, api: super::Api, doc: Value, head: Head, body: usize) -> Request {
-        // Base64 weighs one quarter token a byte. Count images as images.
-        let text = weigh_all(&doc, false).saturating_sub(self.image_bytes);
-        let estimate = text.div_ceil(4) + self.images * IMAGE_TOKENS;
-        let cap =
-            (body as u64).saturating_sub(self.image_bytes) + self.images * IMAGE_CAP + INPUT_MARGIN;
+        // Base64 weighs one quarter token a byte. Price the media separately.
+        let encoded = self.image_bytes + self.documents.bytes;
+        let text = weigh_all(&doc, false).saturating_sub(encoded);
+        let estimate = text.div_ceil(4) + self.images * IMAGE_TOKENS + self.documents.estimate;
+        let cap = (body as u64).saturating_sub(encoded)
+            + self.images * IMAGE_CAP
+            + self.documents.cap
+            + INPUT_MARGIN;
         Request {
             api,
             model: head.model,
@@ -162,6 +182,7 @@ impl Reader {
             session: head.session,
             removed: self.tools,
             dropped: self.fields.into_iter().collect(),
+            documents: self.documents,
             slow: head.slow,
             bounds: super::billing::Bounds {
                 input_estimate: estimate,
@@ -216,14 +237,28 @@ fn session(v: Option<Value>) -> Option<String> {
         .map(str::to_owned)
 }
 /// Without any tool left, the options about tools make a request invalid.
-fn without_tools(m: &mut Map<String, Value>, forced: impl Fn(&Value) -> bool) -> Result<()> {
+fn without_tools(
+    m: &mut Map<String, Value>,
+    r: &Reader,
+    forced: impl Fn(&Value) -> bool,
+) -> Result<()> {
     if m.get("tools")
         .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
     {
         return Ok(());
     }
     if m.get("tool_choice").is_some_and(forced) {
-        return Err(unsupported("a required tool that is not available"));
+        let choice = &m["tool_choice"];
+        let name = choice["name"]
+            .as_str()
+            .or_else(|| choice["function"]["name"].as_str());
+        if let Some(name) = name
+            .filter(|s| hosted(s))
+            .or_else(|| r.tools.first().map(String::as_str))
+        {
+            return Err(unsupported(&format!("the hosted tool `{name}`")));
+        }
+        return Err(unsupported("a required tool without a definition"));
     }
     for key in ["tools", "tool_choice", "parallel_tool_calls"] {
         m.remove(key);
@@ -331,8 +366,8 @@ fn keep(item: &mut Map<String, Value>, keys: &[&str]) {
     item.retain(|k, _| k == "type" || keys.contains(&k.as_str()));
 }
 
-/// Text and inline images, in a message or a tool result.
-fn content(v: &mut Value, r: &mut Reader) -> Result<()> {
+/// Text and inline media, in a message or a tool result.
+fn content(v: &mut Value, r: &mut Reader, files: bool) -> Result<()> {
     if v.is_string() || v.is_null() {
         return Ok(());
     }
@@ -344,6 +379,10 @@ fn content(v: &mut Value, r: &mut Reader) -> Result<()> {
             "input_image" => {
                 r.data_url(&part["image_url"])?;
                 true
+            }
+            "input_file" if files => {
+                r.openai_file(part, false)?;
+                continue;
             }
             _ => return Err(unsupported(&format!("the content type `{kind}`"))),
         };
@@ -384,8 +423,13 @@ fn item(v: &mut Value, r: &mut Reader) -> Result<bool> {
     {
         return Err(invalid("a message needs a known role and content"));
     }
+    let files = kind == "message" && v["role"] == "user"
+        || matches!(
+            kind.as_str(),
+            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output"
+        );
     if let Some(v) = v.get_mut(body) {
-        content(v, r)?
+        content(v, r, files)?
     }
     let object = v.as_object_mut().ok_or_else(|| unsupported("this input"))?;
     match kind.as_str() {
@@ -415,7 +459,7 @@ fn item(v: &mut Value, r: &mut Reader) -> Result<bool> {
 
 /// Quarter tokens of everything the model reads. Sealed reasoning is
 /// opaque to us, so it raises the cap through the body size only.
-// Admission subtracts the validated image bytes itself. The independent
+// Admission subtracts the validated media bytes itself. The independent
 // comparison sees the final wire document, including Share-native shapes.
 pub(super) fn weigh_all(v: &Value, compare: bool) -> u64 {
     match v {
@@ -539,7 +583,7 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
     if let Some(v) = m.get_mut("tools") {
         tools(v, false, &mut r)?;
     }
-    without_tools(m, |v| v != "auto" && v != "none")?;
+    without_tools(m, &r, |v| v != "auto" && v != "none")?;
     match m.get_mut("input") {
         Some(Value::String(s)) if !s.trim().is_empty() => {}
         Some(Value::Array(a)) if !a.is_empty() && a.len() <= MAX_ITEMS => {

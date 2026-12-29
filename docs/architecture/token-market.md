@@ -239,7 +239,10 @@ curl -iN "$MARKET_BASE/responses" \
 
 - **可选字段**：客户端会不断增加可选字段。已知字段保留，未知的顶层字段去掉后照常执行，响应头 `X-TokenSwitch-Removed-Fields` 列出名称。`metadata`、`user`、`client_metadata`、条目 ID 等可识别买家的内容直接去掉。`service_tier`、`speed` 等加速选项也会去掉，一律按标准档执行。
 - **明确拒绝**：去掉后会改变答案的内容返回 400 `token_market_unsupported`，并指出具体字段。包括 `previous_response_id`、`conversation`、后台任务、`mcp_servers`、`container`、`cachedContent`、一次生成多个答案，以及图片或音频输出。调用者须发送完整历史。
-- **图片输入**：用户消息和工具结果都可带图片，只接受内联 base64（PNG、JPEG、GIF、WebP），每次最多 100 张。图片链接和文件 ID 会被拒绝，避免卖家账号访问买家指定的地址。输入预估每张按 1,600 Token 计，结算仍以上游用量为准。PDF、音频和视频暂不支持。模型或供应商是否识图由上游决定。
+- **图片和文件输入**：用户消息和工具结果都可内联发送 base64 图片或 PDF。拒绝链接、文件 ID、其他文件、音频和视频，避免卖家账号访问买家指定的地址。图片支持 PNG、JPEG、GIF 和 WebP，每次最多 100 张，每张预估 1,600 Token。模型是否识图由上游决定。
+- **PDF 格式**：Messages 用 `document`，Gemini 用 `inlineData`，媒体类型均为 `application/pdf`。Responses 的 `input_file` 和 Chat 的 `file` 在 `file_data` 中传 PDF data URL。Messages 的 `text` 文档转成文字，`content` 文档展开为文字和图片，按普通内容检查。
+- **PDF 派单**：首次派单和换来源都优先从当前能接单且能读 PDF 的来源中选择。Messages 支持 Claude 订阅和 API Key，Responses 和 Chat 仅支持 OpenAI API Key，Gemini 支持 Gemini API。没有合适来源时照常派单。其他来源（包括 ChatGPT 订阅和自定义来源）只收到原位置的未读说明。加密、缺少 `%PDF-` 开头或超过 100 页的文件在所有来源都换成说明，提示模型先提取文字或告知买家。响应头 `X-TokenSwitch-Removed-Files` 给出本次替换数。会话仍按原请求识别，不记录文件名和内容。
+- **PDF 用量**：建单前统计普通对象和压缩对象流中的页数，每个请求最多解压 32 MiB。每页预估 4,000 Token，上限 6,000 Token。页数未知时按文件每 50 KiB 向上取整，预估 1 至 100 页，上限按 100 页算。实际转发 PDF 时，订单详情仍显示输入预估，订单不进入 `usage_observations`。全部换成说明时照常比较用量。结算仍以上游用量为准。
 - **工具**：支持由调用方执行的 `function`、`custom`、`local_shell`、`namespace` 和 `execution=client` 的 `tool_search`，Codex、Claude Code 和 Gemini CLI 可直接使用。联网搜索、图片生成、文件检索、代码解释器、远程 MCP 等托管工具会从请求中移除，响应头 `X-TokenSwitch-Removed-Tools` 列出名称。延迟加载的工具改为直接加载。Client 再次核对，含托管工具的订单不执行。
 - **推理内容**：Responses 的加密推理、Messages 的 `thinking` 签名和 Gemini 的 `thoughtSignature` 只能由生成它的上游账号解开。更换供给时，Router 移除或替换先前账号写入的部分，其余历史不变。Messages 使用固定思考预算时，保留当前工具循环中的内容。Chat 的 `reasoning_content` 是明文，原样保留。
 - **亲和**：会话标识用于让同一会话留在原 Share，取自请求头 `session_id`、`x-session-id`、`x-claude-code-session-id`，或正文的 `prompt_cache_key` 与 Claude Code 写在 `metadata.user_id` 中的会话部分。原值不会发给卖家。Router 按买家、Key、模型和实际供给生成上游会话与缓存范围。没有会话标识时，不同 Key 的缓存仍相互隔离。

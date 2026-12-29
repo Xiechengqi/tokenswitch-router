@@ -520,8 +520,11 @@ async fn execute(
         return Err(too_large(state));
     }
     let bytes = raw.clone();
+    let zh = crate::proxy::chinese(h.get(header::ACCEPT_LANGUAGE));
     let prepare = move || -> Result<_> {
-        let request = endpoint.parse(&bytes)?;
+        let request = endpoint
+            .parse(&bytes)
+            .map_err(|e| request::explain(e, zh))?;
         let normalized = Bytes::from(encode(&request.doc)?);
         Ok((request, normalized))
     };
@@ -752,6 +755,7 @@ async fn execute(
                         }),
                     ts,
                     scheduler::Options {
+                        prefer_pdf: request.needs_pdf(),
                         may_wait: budget > 0,
                         waited_ms,
                         class: traffic(&request),
@@ -860,10 +864,9 @@ async fn execute(
         Admission::New(a, secret, scope) => (*a, secret, scope),
     };
     let order = a.order.clone();
-    let removed = [
-        ("x-tokenswitch-removed-tools", request.removed.join(",")),
-        ("x-tokenswitch-removed-fields", request.dropped.join(",")),
-    ];
+    let removed_tools = request.removed.join(",");
+    let removed_fields = request.dropped.join(",");
+    let mut removed_files = String::new();
     let plan = Generation {
         has_secrets,
         // A cache key can be shared across conversations. Only an explicit
@@ -884,7 +887,7 @@ async fn execute(
     // Once admitted, even a failed request has a durable order the
     // buyer can inspect. Pre-admission errors intentionally have no ID.
     let preview = b.session.is_some();
-    let mut response = forward(state, &b, peer, a, secret, plan)
+    let mut response = forward(state, &b, peer, a, secret, plan, &mut removed_files)
         .await
         .unwrap_or_else(|error| {
             let error = request_error(error);
@@ -903,7 +906,11 @@ async fn execute(
             .headers_mut()
             .insert("x-should-retry", header::HeaderValue::from_static("false"));
     }
-    for (name, value) in removed {
+    for (name, value) in [
+        ("x-tokenswitch-removed-tools", removed_tools),
+        ("x-tokenswitch-removed-fields", removed_fields),
+        ("x-tokenswitch-removed-files", removed_files),
+    ] {
         if !value.is_empty()
             && let Ok(value) = value.parse()
         {
@@ -939,6 +946,7 @@ async fn forward(
     mut a: Attempt,
     secret: String,
     plan: Generation,
+    removed_files: &mut String,
 ) -> Result<Response> {
     let Generation {
         has_secrets,
@@ -1024,6 +1032,12 @@ async fn forward(
             .to_string(),
         );
         let mut doc = input.for_account(a.foreign_items);
+        let (removed, sent_pdf) = input.prepare_files(&mut doc, binding.supplier());
+        *removed_files = if removed > 0 {
+            removed.to_string()
+        } else {
+            String::new()
+        };
         if api == Api::Responses {
             doc["prompt_cache_key"] = json!(scope);
         }
@@ -1063,12 +1077,14 @@ async fn forward(
                 ),
             },
         };
-        let comparison = usage_check::Input::new(&doc).for_model(
-            &state.store,
-            &a.offer.share,
-            &binding.installation,
-            &a.model,
-        );
+        let comparison =
+            usage_check::Input::for_order(&doc, sent_pdf.then_some(input.bounds.input_estimate))
+                .for_model(
+                    &state.store,
+                    &a.offer.share,
+                    &binding.installation,
+                    &a.model,
+                );
         let body = Bytes::from(encode(&doc)?);
         let mut request = axum::http::Request::builder()
             .method(Method::POST)
@@ -1203,6 +1219,7 @@ async fn forward(
                                     }),
                                     ts,
                                     scheduler::Options {
+                                        prefer_pdf: input.needs_pdf(),
                                         may_wait: budget > 0,
                                         waited_ms,
                                         class: traffic(&input),
