@@ -79,6 +79,23 @@ impl Language {
             Self::Both => format!("{en} {zh}：{url}"),
         }
     }
+
+    fn text(self, en: String, zh: String) -> String {
+        match self {
+            Self::English => en,
+            Self::Chinese => zh,
+            Self::Both => format!("{en} {zh}"),
+        }
+    }
+}
+
+pub(super) fn unsupported_path(config: &Config, parts: &Parts) -> String {
+    let entry = config.tunnel_url("api");
+    let path: String = parts.uri.path().chars().take(80).collect();
+    Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)).text(
+        format!("The gateway has no address {path}. Set your tool's base URL to {entry}, or {entry}/v1 if the tool doesn't add /v1 itself."),
+        format!("网关没有 {path} 这个地址。工具里的地址填 {entry}，工具不会自己加 /v1 的，填 {entry}/v1"),
+    )
 }
 
 impl Refusal {
@@ -270,11 +287,7 @@ pub(super) fn late_error(app: &str, status: StatusCode, language: Option<&Header
         "这份 Share 未能完成请求（HTTP {}），这次可能已经产生用量。",
         status.as_u16()
     );
-    let message = match Language::from(language) {
-        Language::Chinese => zh,
-        Language::English => en,
-        Language::Both => format!("{en} {zh}"),
-    };
+    let message = Language::from(language).text(en, zh);
     crate::key_errors::protocol_body(
         protocol_path(app),
         status,

@@ -9,7 +9,7 @@ export const modelHubAgentMessagesEn = {
   "modelHub.agent.access.note.buddyChat": "Use OpenAI Chat Completions with your gateway API key and a model from this layer. Enter the base URL including /v1.",
   "modelHub.agent.access.note.freehandGateway": "Keep /v1. FreeHand supports detection for Responses and Chat Completions. Messages calls use the default layer.",
   "modelHub.agent.access.note.noVersion": "Do not add /v1: this CLI appends the version path itself.",
-  "modelHub.agent.access.note.noVersionPi": "Do not add /v1: pi's anthropic-messages API appends /v1/messages itself, so a base ending in /v1 fails.",
+  "modelHub.agent.access.note.noVersionPi": "Do not add /v1: pi's anthropic-messages API appends /v1/messages itself.",
   "modelHub.agent.access.note.v1beta": "The Gemini protocol uses /v1beta, not /v1.",
   "modelHub.agent.access.note.httpsOnly": "The gateway URL must use HTTPS unless it points at localhost.",
 
@@ -43,7 +43,7 @@ export const modelHubAgentMessagesZh = {
   "modelHub.agent.access.note.buddyChat": "选择 OpenAI Chat Completions，填写网关 API Key 和本层模型名。自定义模型的基础地址需保留 /v1。",
   "modelHub.agent.access.note.freehandGateway": "地址需以 /v1 结尾。可自动识别 Responses 和 Chat Completions，Messages 请求走默认层。",
   "modelHub.agent.access.note.noVersion": "不要加 /v1：该 CLI 会自行拼接版本路径。",
-  "modelHub.agent.access.note.noVersionPi": "不要加 /v1：pi 的 anthropic-messages 会自行拼接 /v1/messages，base 以 /v1 结尾会出错。",
+  "modelHub.agent.access.note.noVersionPi": "不要加 /v1：pi 的 anthropic-messages 会自行拼接 /v1/messages。",
   "modelHub.agent.access.note.v1beta": "Gemini 协议使用 /v1beta，不是 /v1。",
   "modelHub.agent.access.note.httpsOnly": "网关地址除 localhost 外必须使用 HTTPS。",
 
