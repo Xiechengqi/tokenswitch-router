@@ -98,6 +98,7 @@ fn live(c: &Connection, id: &str, ts: i64) -> Result<Option<Live>> {
                 | "share_missing"
                 | "share_inactive"
                 | "share_expired"
+                | "share_tokens_exhausted"
                 | "runtime_stale"
                 | "required_app_disabled"
         )
