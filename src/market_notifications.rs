@@ -1696,6 +1696,11 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             let facts = json!({"credit":money("creditMinor"), "fee":money("feeMinor"),
                 "ordered":text("ordered"), "received":text("received"), "reference":text("reference")});
             if p["channel"] == "perpay" {
+                let mut facts = facts;
+                // The sign is added here: stored payload text is limited to ASCII.
+                if let Some(fen) = p["receivedFen"].as_i64() {
+                    facts["received"] = json!(format!("¥{}.{:02}", fen / 100, fen % 100));
+                }
                 let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
                     ("支付宝付款已退回", "Alipay payment returned",
                      "支付宝付款已退回，未入账。退款编号为 {reference}。",

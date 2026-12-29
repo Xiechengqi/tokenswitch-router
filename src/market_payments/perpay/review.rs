@@ -244,7 +244,7 @@ fn payment(
         o,
         &target,
         "topup_credited_received",
-        json!({"received":format!("¥{amount}"),"creditMinor":credit,"feeMinor":fee}),
+        json!({"receivedFen":fen,"creditMinor":credit,"feeMinor":fee}),
         time,
     )?;
     Ok(json!({"orderId":target,"creditMinor":credit,"feeMinor":fee}))

@@ -944,6 +944,19 @@ fn short_payment_uses_only_the_frozen_quote_and_fee_and_cannot_be_credited_twice
     assert!(load(&c, &o.id).unwrap().review.is_none());
     assert_eq!(balance(&c, &o.user), 661 * 86400);
     assert_eq!(notices(&c, "topup_credited_received"), 1);
+    let sent: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox WHERE event_kind='topup_credited_received'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let copy = crate::market_notifications::localized_copy(
+        "topup_credited_received",
+        &serde_json::from_str(&sent).unwrap(),
+    )
+    .unwrap();
+    assert!(copy.zh.contains("实收 ¥50.00。") && copy.en.contains("received ¥50.00"));
     assert_eq!(
         crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
         0

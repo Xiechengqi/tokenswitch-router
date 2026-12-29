@@ -2419,7 +2419,11 @@ fn dujiaopay_outcomes_are_bilingual_without_binance_wording() {
 #[test]
 fn perpay_review_outcomes_reach_both_channels_in_both_languages() {
     for (event, zh, en) in [
-        ("topup_credited_received", "已入账 $6.61", "credited $6.61"),
+        (
+            "topup_credited_received",
+            "支付宝实收 ¥50.00。扣除维护费 $0.35，已入账 $6.61。",
+            "We received ¥50.00 via Alipay and credited $6.61",
+        ),
         (
             "topup_refunded",
             "退款编号为 R_123456",
@@ -2429,7 +2433,7 @@ fn perpay_review_outcomes_reach_both_channels_in_both_languages() {
     ] {
         let i = item(
             event,
-            json!({"channel":"perpay","orderId":"order/a","received":"¥50.00",
+            json!({"channel":"perpay","orderId":"order/a","receivedFen":5000,
             "creditMinor":661,"feeMinor":35,"reference":"R_123456"}),
         );
         assert!(purpose(&i).is_some());
