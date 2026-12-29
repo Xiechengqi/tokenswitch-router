@@ -187,17 +187,14 @@ async fn offline_wait_keeps_its_retry_advice_without_a_forward() {
     for _ in 0..3 {
         assert_eq!(f.request().await.status(), 503);
     }
+    let scope = f.target_scope().await;
+    assert!(f.state.store.route_breakers.is_open(&scope, ID));
+    // With its tunnel gone, the Share's own offline answer comes first.
     let r = f.request().await;
     assert_eq!(r.status(), 503);
-    let retry = r.headers()[header::RETRY_AFTER]
-        .to_str()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    let details = &read(r).await["details"];
-    assert_eq!(details["retryAfterSeconds"], retry);
-    assert_eq!(details["cause"], "offline");
-    assert_eq!(details["scope"], "account");
+    assert_eq!(r.headers()["x-tokenswitch-error-code"], "share_offline");
+    assert!(r.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(f.quota_attempts().await[0].outcome, "breaker_open");
     assert_eq!(f.counts(), [0; 6]);
 }
 
