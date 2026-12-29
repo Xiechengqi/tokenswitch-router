@@ -875,6 +875,7 @@ export default {
  "shareMarket.tokens": "Token limit",
  "shareMarket.tokensMillions": "Token limit (M)",
  "shareMarket.unavailable": "Unavailable",
+ "shareMarket.uptime.excludesPlatform": "Platform downtime is not included.",
  "shareMarket.usage.byKey": "By key",
  "shareMarket.usage.unattributed": "Requests with no recorded key",
  "shareMarket.workspace.catalog": "Find a seat",

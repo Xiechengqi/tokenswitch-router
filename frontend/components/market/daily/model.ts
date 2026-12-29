@@ -219,7 +219,7 @@ export type Subscription = Offered & {
   } | null;
   expansion: { availableDailyUsd: number; rateMilli: number; days: number } | null;
   outage: boolean;
-  outageReason?: "account" | "quota" | "offline" | null;
+  outageReason?: "account" | "quota" | "offline" | "platform" | null;
   outageSinceMs?: number | null;
   exit: { allowed: boolean; reason: "outage" | "private_use" | "downgraded" | ServiceChange["kind"] | null; changes?: ServiceChange[]; continuousMs: number; weekMs: number; requiredMs: number } | null;
   trialEndsMs: number | null;

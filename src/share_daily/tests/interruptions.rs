@@ -110,6 +110,113 @@ fn paid_buyers_and_one_seller_get_one_pair_across_restarts_and_short_gaps() {
 }
 
 #[test]
+fn a_restart_is_private_and_changes_only_seller_quality() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = subscribed(&c, &ann, &offer, 30, T);
+    crate::market_provider_rank::tests::daily_listing(&c, "hidden-seller", "hidden-client");
+    c.execute(
+        "UPDATE share_daily_offers SET status='paused' WHERE id='hidden-client'",
+        [],
+    )
+    .unwrap();
+    let start = T + 5 * MINUTE_MS;
+    let end = start + 5 * MINUTE_MS;
+    let at = T + HOUR_MS;
+    for share in [SHARE, "hidden-client"] {
+        outage::judge_for_test(&c, share, None, None, 0, T);
+    }
+    let mut tracker = restart::Tracker::new(start);
+    tracker.before_evaluation(&c, start).unwrap();
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM share_daily_events WHERE kind='router_started'
+        AND json_extract(detail_json,'$.online.hidden-client')='hidden-seller'"
+        ),
+        1
+    );
+    for share in [SHARE, "hidden-client"] {
+        outage::judge_for_test(&c, share, None, None, 0, start);
+        outage::judge_for_test(&c, share, Some("share_offline"), None, 0, start + MINUTE_MS);
+        outage::judge_for_test(&c, share, None, None, 0, end);
+    }
+    let spans = outage::spans(&c, SHARE, T).unwrap();
+    assert_eq!(outage::uptime(&c, SHARE, T, at).unwrap(), Some(933));
+    tracker.after_evaluation(&c, end).unwrap();
+    assert_eq!(outage::spans(&c, SHARE, T).unwrap(), spans);
+    alive(&c, at);
+    let catalog = views::catalog(&c, None, 30, None, at).unwrap();
+    let item = &catalog["items"][0];
+    assert_eq!(item["uptimeMilli"], 1000);
+    assert_eq!(item["uptimeDays"][6], 1000);
+    assert_eq!(item["steady"], true);
+    let detail = views::buyer_detail(&c, "ann", &id, at).unwrap();
+    let outages = detail["outages"].as_array().unwrap();
+    assert_eq!(outages.len(), 2);
+    assert!(
+        outages
+            .iter()
+            .all(|o| o["reason"] == "platform" && o.as_object().unwrap().len() == 3)
+    );
+    let evidence = views::evidence(&c, &id, at).unwrap();
+    assert_eq!(evidence["outages"][0]["reason"], outage::ROUTER_RESTART);
+    assert_eq!(evidence["outages"][1]["reason"], outage::ROUTER_GAP);
+    // Both renderers read the shared catalog, even though no platform alert is sent.
+    let buyer_copy = crate::market_notifications::localized_copy(
+        DOWN,
+        &json!({"role":"buyer","reason":outages[0]["reason"]}),
+    )
+    .unwrap();
+    assert!(buyer_copy.zh.starts_with("平台停机或重启。"));
+    assert!(
+        buyer_copy
+            .en
+            .starts_with("The platform was down or restarting.")
+    );
+    let seller_copy = crate::market_notifications::localized_copy(
+        DOWN,
+        &json!({"role":"provider","reason":outage::ROUTER_RESTART}),
+    )
+    .unwrap();
+    assert!(
+        seller_copy
+            .title_zh
+            .contains("Router 重启，Client 还没连上")
+    );
+    assert!(
+        seller_copy
+            .title_en
+            .contains("The Router restarted and the Client was reconnecting")
+    );
+    sweep(&c, at);
+    assert_eq!(note_count(&c, "ann", DOWN), 0);
+    stop(&c, at, "authentication_failed");
+    sweep(&c, at + WAIT);
+    for response in [
+        catalog,
+        detail,
+        views::mine(&c, &ann, at).unwrap(),
+        evidence,
+        views::admin(&c).unwrap(),
+        views::selling(&c, "seller", at).unwrap(),
+        payload(&c, "ann", DOWN),
+        payload(&c, "seller", DOWN),
+    ] {
+        let body = response.to_string();
+        for secret in [
+            "hidden-client",
+            "hidden-seller",
+            "router_started",
+            "router_start_checked",
+            "lastSeenMs",
+        ] {
+            assert!(!body.contains(secret));
+        }
+    }
+}
+
+#[test]
 fn a_later_blip_never_hides_the_recovery_of_an_announced_outage() {
     let (c, offer) = market();
     subscribed(&c, &buyer("ann"), &offer, 30, T);
@@ -119,7 +226,9 @@ fn a_later_blip_never_hides_the_recovery_of_an_announced_outage() {
     // The Router itself was away when the recovery notice came due.
     stop(&c, T + 3 * WAIT - 1, "router_gap");
     recover(&c, T + 4 * WAIT);
+    stop(&c, T + 4 * WAIT, outage::ROUTER_RESTART);
     let blip = T + 4 * WAIT + MINUTE_MS;
+    recover(&c, blip);
     stop(&c, blip, "requests_failing");
     recover(&c, blip + MINUTE_MS);
     sweep(&c, blip + WAIT);
@@ -590,6 +699,80 @@ fn separate_clients_and_distinct_causes_remain_separate_even_with_one_buyer_labe
 }
 
 const REFUND: &str = "share_daily_refunded";
+
+#[test]
+fn outage_labels_never_change_the_bill_or_the_exit_clock() {
+    for whole in [false, true] {
+        for (gap, offline) in [("test", "share_offline"), ("router_gap", "router_restart")] {
+            let (c, id) = if whole {
+                let (c, _, id) = whole_share::rented();
+                (c, id)
+            } else {
+                let (c, offer) = market();
+                let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+                used(&c, &id, day_of(T), 0, true);
+                (c, id)
+            };
+            let s = sub(&c, &id).unwrap();
+            let end = T + 7 * HOUR_MS;
+            let split = end - MINUTE_MS;
+            c.execute(
+                "INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason)
+                VALUES(?1,?2,?3,?4),(?1,?3,?5,?6)",
+                params![s.share, T, split, gap, end, offline],
+            )
+            .unwrap();
+            assert_eq!(
+                outage::spans(&c, &s.share, T).unwrap(),
+                [
+                    Span {
+                        from: T,
+                        to: Some(split)
+                    },
+                    Span {
+                        from: split,
+                        to: Some(end)
+                    }
+                ]
+            );
+            let clock = settle::exit_view(&c, &s, end).unwrap().unwrap();
+            assert_eq!(
+                (clock.continuous_ms, clock.week_ms),
+                (7 * HOUR_MS, 7 * HOUR_MS)
+            );
+            assert!(!clock.allowed());
+            let before = wallet_of(&c, "ann").0;
+            pass(&c, (day_of(T) + 1) * DAY_MS + HOUR_MS);
+            let bill = c
+                .query_row(
+                    "SELECT service_seconds,down_seconds,refund_units,commission_units
+                FROM share_daily_settlements WHERE subscription_id=?1",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(bill, (50_400, 25_200, 6_480_000, 648_000));
+            assert_eq!(wallet_of(&c, "ann").0 - before, 6_480_000);
+            let uptime = outage::uptime(&c, &s.share, T, T + 14 * HOUR_MS).unwrap();
+            let ranked = crate::market_provider_rank::seller_downtime(
+                &c,
+                "seller",
+                DateTime::from_timestamp_millis(T + DAY_MS).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(uptime, Some(if gap == "test" { 500 } else { 1000 }));
+            assert_eq!(ranked.is_empty(), gap != "test");
+            sound(&c);
+        }
+    }
+}
 
 fn half_day(c: &Connection) -> i64 {
     // Service starts at 10:00. Seven of the remaining fourteen hours were lost.

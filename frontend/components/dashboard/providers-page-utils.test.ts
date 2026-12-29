@@ -150,8 +150,8 @@ test("paid uptime replaces the row score only when the ranking has enough data",
   }
   assert.equal(rowQuality(seller(86_400, 86_400), "en")?.value, "0.0%");
   assert.equal(zh("providers.uptimeDays", { days: 90 }), "近 90 天可用");
-  assert.match(zh("providers.method.window.serviceQuality"), /买家付费期间的可用时长.*。断线会扣分。/);
-  assert.match(en("providers.method.window.serviceQuality"), /Downtime lowers the score/);
+  assert.match(zh("providers.method.window.serviceQuality"), /买家付费期间的可用时长.*。断线会扣分。平台停机和重启造成的断线不算。$/);
+  assert.match(en("providers.method.window.serviceQuality"), /Downtime lowers the score\. Downtime caused by the platform itself does not count\.$/);
 });
 
 test("seller downtime stays hidden without data and at or above 99.5% uptime", () => {
@@ -172,7 +172,8 @@ test("seller downtime uses the overall totals and each Share's own denominator i
   });
   assert.match(standingDowntime(view, en)!.summary, /311 hours.*94.0%/);
   assert.deepEqual(standingDowntime(view, en)!.shares, ["night-pro · Down for 214 hours · 74.3% uptime"]);
-  assert.equal(zh("providerStanding.downtimeHint"), "几个买家同时受影响时分别计算，和退款一致。");
+  assert.equal(zh("providerStanding.downtimeHint"), "几个买家同时受影响时分别计算。平台停机和重启造成的断线不算，买家照样退款。");
+  assert.equal(en("providerStanding.downtimeHint"), "Each affected buyer counts separately. Downtime caused by the platform does not count here. Buyers are still refunded.");
   assert.equal(zh("providerStanding.viewListings"), "查看挂售");
   assert.equal(en("providerStanding.viewListings"), "View listings");
   assert.equal(downtimeHours(59, zh), "不到 1 小时");

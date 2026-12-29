@@ -19,11 +19,13 @@ use crate::models::{
     ClientChatVisitImportItem,
 };
 use crate::notifications::{
-    NotificationTemplateContext, mask_email_address, mask_email_like_tokens,
+    NotificationTemplateContext, email_retry::EmailQueue::Chat, mask_email_address,
+    mask_email_like_tokens,
 };
 
 enum ChatDeliveryOutcome<'a> {
     Sent(&'a str),
+    PlatformRejected(&'a str),
     Retry {
         error: &'a str,
         next_attempt_at: DateTime<Utc>,
@@ -1809,10 +1811,13 @@ impl AppStore {
                 "chat:{room_id}:{owner_generation}:{}",
                 window_started_at.replace([':', '+'], "-")
             );
+            // The room, owner generation and window are the stable identity.
+            // Only the Resend suffix can change after a definitive rejection.
             let delivery_id = tx
                 .query_row(
-                    "SELECT id FROM chat_email_deliveries WHERE idempotency_key = ?1",
-                    params![idempotency_key],
+                    "SELECT id FROM chat_email_deliveries
+                     WHERE idempotency_key = ?1 OR idempotency_key GLOB ?2",
+                    params![idempotency_key, format!("{idempotency_key}:resend:*")],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
@@ -1820,33 +1825,34 @@ impl AppStore {
                     AppError::Internal(format!("read existing chat delivery failed: {error}"))
                 })?
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
-            tx.execute(
-                "INSERT OR IGNORE INTO chat_email_deliveries (
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO chat_email_deliveries (
                     id, room_id, installation_id, client_label, owner_generation,
                     recipient, from_address, reply_to, subject, html_body, text_body,
                     idempotency_key, status, attempts, not_before, created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                            'pending', 0, ?13, ?14, ?14)",
-                params![
-                    delivery_id,
-                    room_id,
-                    installation_id,
-                    client_label,
-                    owner_generation,
-                    recipient,
-                    sender,
-                    template.reply_to,
-                    email.subject,
-                    email.html,
-                    email.text,
-                    idempotency_key,
-                    window_ends_at,
-                    now.to_rfc3339(),
-                ],
-            )
-            .map_err(|error| {
-                AppError::Internal(format!("insert chat email delivery failed: {error}"))
-            })?;
+                    params![
+                        delivery_id,
+                        room_id,
+                        installation_id,
+                        client_label,
+                        owner_generation,
+                        recipient,
+                        sender,
+                        template.reply_to,
+                        email.subject,
+                        email.html,
+                        email.text,
+                        idempotency_key,
+                        window_ends_at,
+                        now.to_rfc3339(),
+                    ],
+                )
+                .map_err(|error| {
+                    AppError::Internal(format!("insert chat email delivery failed: {error}"))
+                })?;
             for (event_id, _, _, _) in &events {
                 tx.execute(
                     "INSERT OR IGNORE INTO chat_email_delivery_items (delivery_id, event_id)
@@ -1863,15 +1869,19 @@ impl AppStore {
                 .collect::<Vec<_>>();
             for event_id in &event_ids {
                 tx.execute(
-                    "UPDATE chat_email_events SET status = 'batched', updated_at = ?2
+                    "UPDATE chat_email_events
+                     SET status = COALESCE((
+                         SELECT status FROM chat_email_deliveries
+                         WHERE id = ?3 AND status IN ('sent','dead_letter','cancelled')
+                     ), 'batched'), updated_at = ?2
                      WHERE id = ?1 AND status = 'pending'",
-                    params![event_id, now.to_rfc3339()],
+                    params![event_id, now.to_rfc3339(), delivery_id],
                 )
                 .map_err(|error| {
                     AppError::Internal(format!("mark chat event batched failed: {error}"))
                 })?;
             }
-            stats.deliveries_created += 1;
+            stats.deliveries_created += inserted;
             stats.events_batched += event_ids.len();
         }
         tx.commit().map_err(|error| {
@@ -1880,11 +1890,23 @@ impl AppStore {
         Ok(stats)
     }
 
+    #[cfg(test)]
     pub async fn claim_client_chat_delivery(
         &self,
         worker_id: &str,
         now: DateTime<Utc>,
         lease_secs: i64,
+    ) -> Result<Option<ChatDeliveryClaim>, AppError> {
+        self.claim_client_chat_delivery_with_template(worker_id, now, lease_secs, None)
+            .await
+    }
+
+    pub(crate) async fn claim_client_chat_delivery_with_template(
+        &self,
+        worker_id: &str,
+        now: DateTime<Utc>,
+        lease_secs: i64,
+        template: Option<&NotificationTemplateContext>,
     ) -> Result<Option<ChatDeliveryClaim>, AppError> {
         let conn = self.conn.lock().await;
         let tx = conn
@@ -1892,9 +1914,10 @@ impl AppStore {
             .map_err(|error| {
                 AppError::Internal(format!("begin chat delivery claim failed: {error}"))
             })?;
+        Chat.expire_tx(&tx, now)?;
         let id = tx
             .query_row(
-                "SELECT id FROM chat_email_deliveries
+                "SELECT id, not_before > created_at AS backlog FROM chat_email_deliveries
                  WHERE (
                      status IN ('pending', 'retry')
                      AND not_before <= ?1
@@ -1902,21 +1925,32 @@ impl AppStore {
                  ) OR (
                      status = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?1
                  )
-                 ORDER BY COALESCE(next_attempt_at, not_before) ASC, created_at ASC, id ASC
+                 ORDER BY backlog, COALESCE(next_attempt_at, not_before) ASC, created_at ASC, id ASC
                  LIMIT 1",
                 params![now.to_rfc3339()],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()
             .map_err(|error| {
                 AppError::Internal(format!("select chat delivery claim failed: {error}"))
             })?;
-        let Some(id) = id else {
+        let Some((id, backlog)) = id else {
             tx.commit().map_err(|error| {
                 AppError::Internal(format!("commit empty chat claim failed: {error}"))
             })?;
             return Ok(None);
         };
+        if backlog {
+            let Some(template) = template.filter(|t| t.delivery_configured) else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if Chat.backlog_is_full_tx(&tx, &id, now)? {
+                tx.commit()?;
+                return Ok(None);
+            }
+            Chat.refresh_tx(&tx, &id, template)?;
+        }
         let changed = tx
             .execute(
                 "UPDATE chat_email_deliveries
@@ -1985,12 +2019,24 @@ impl AppStore {
             .query_row(
                 "SELECT d.room_id, d.owner_generation, d.recipient,
                         r.status, r.owner_generation, r.owner_email_snapshot,
-                        lower(trim(i.owner_email)), i.owner_verified_at
+                        lower(trim(i.owner_email)), i.owner_verified_at,
+                        d.not_before > d.created_at AND EXISTS (
+                            SELECT 1 FROM chat_visits v WHERE v.room_id = d.room_id
+                              AND v.user_id = COALESCE(r.owner_user_id_snapshot,
+                                  (SELECT id FROM users WHERE email_normalized = lower(d.recipient)))
+                              AND v.last_read_seq >= (
+                                  SELECT MAX(m.seq) FROM chat_email_delivery_items di
+                                  JOIN chat_email_events e ON e.id = di.event_id
+                                  JOIN chat_messages m ON m.id = e.message_id
+                                  WHERE di.delivery_id = d.id
+                              )
+                        )
                  FROM chat_email_deliveries d
                  INNER JOIN chat_rooms r ON r.id = d.room_id
                  LEFT JOIN installations i ON i.id = r.installation_id
-                 WHERE d.id = ?1 AND d.status = 'claimed' AND d.claim_owner = ?2",
-                params![delivery_id, worker_id],
+                 WHERE d.id = ?1 AND d.status = 'claimed' AND d.claim_owner = ?2
+                   AND d.claim_expires_at > ?3",
+                params![delivery_id, worker_id, now.to_rfc3339()],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -2001,6 +2047,7 @@ impl AppStore {
                         row.get::<_, String>(5)?,
                         row.get::<_, Option<String>>(6)?,
                         row.get::<_, Option<String>>(7)?,
+                        row.get::<_, bool>(8)?,
                     ))
                 },
             )
@@ -2017,6 +2064,7 @@ impl AppStore {
             room_owner,
             installation_owner,
             owner_verified_at,
+            already_read,
         )) = delivery
         else {
             tx.commit().map_err(|error| {
@@ -2031,7 +2079,22 @@ impl AppStore {
                 .as_deref()
                 .is_some_and(|owner| owner.eq_ignore_ascii_case(&recipient))
             && owner_verified_at.is_some();
-        if !valid {
+        if valid && already_read {
+            tx.execute(
+                "UPDATE chat_email_deliveries SET status = 'cancelled', claim_owner = NULL,
+                     attempts = attempts - 1,
+                     claim_expires_at = NULL, next_attempt_at = NULL, updated_at = ?2,
+                     error_message = 'chat owner already read all messages before email retry'
+                 WHERE id = ?1",
+                params![delivery_id, now.to_rfc3339()],
+            )?;
+            tx.execute(
+                "UPDATE chat_email_events SET status = 'cancelled', updated_at = ?2
+                 WHERE status = 'batched' AND id IN (
+                     SELECT event_id FROM chat_email_delivery_items WHERE delivery_id = ?1)",
+                params![delivery_id, now.to_rfc3339()],
+            )?;
+        } else if !valid {
             if let (Some(owner), Some(_)) = (installation_owner, owner_verified_at) {
                 ensure_room_for_verified_owner_tx(
                     &tx,
@@ -2047,7 +2110,7 @@ impl AppStore {
         tx.commit().map_err(|error| {
             AppError::Internal(format!("commit chat delivery validation failed: {error}"))
         })?;
-        Ok(valid)
+        Ok(valid && !already_read)
     }
 
     pub async fn mark_client_chat_delivery_sent(
@@ -2086,6 +2149,22 @@ impl AppStore {
         .await
     }
 
+    pub(crate) async fn mark_client_chat_delivery_rejected(
+        &self,
+        delivery_id: &str,
+        worker_id: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        self.finish_client_chat_delivery(
+            delivery_id,
+            worker_id,
+            ChatDeliveryOutcome::PlatformRejected(error),
+            now,
+        )
+        .await
+    }
+
     pub async fn mark_client_chat_delivery_dead_letter(
         &self,
         delivery_id: &str,
@@ -2109,9 +2188,19 @@ impl AppStore {
         outcome: ChatDeliveryOutcome<'_>,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
+        let conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| {
+                AppError::Internal(format!("begin chat delivery finish failed: {error}"))
+            })?;
         let (status, provider_message_id, error, next_attempt_at) = match outcome {
             ChatDeliveryOutcome::Sent(provider_message_id) => {
                 ("sent", Some(provider_message_id), None, None)
+            }
+            ChatDeliveryOutcome::PlatformRejected(error) => {
+                let (status, next) = Chat.reject_tx(&tx, delivery_id, worker_id, now)?;
+                (status, None, Some(error), next)
             }
             ChatDeliveryOutcome::Retry {
                 error,
@@ -2119,12 +2208,6 @@ impl AppStore {
             } => ("retry", None, Some(error), Some(next_attempt_at)),
             ChatDeliveryOutcome::DeadLetter(error) => ("dead_letter", None, Some(error), None),
         };
-        let conn = self.conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| {
-                AppError::Internal(format!("begin chat delivery finish failed: {error}"))
-            })?;
         let changed = tx
             .execute(
                 "UPDATE chat_email_deliveries
@@ -2268,6 +2351,7 @@ impl AppStore {
     pub async fn requeue_client_chat_delivery(
         &self,
         delivery_id: &str,
+        template: &NotificationTemplateContext,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         validate_public_id(delivery_id, "delivery id")?;
@@ -2277,10 +2361,12 @@ impl AppStore {
             .map_err(|error| {
                 AppError::Internal(format!("begin chat delivery requeue failed: {error}"))
             })?;
+        // Manual retry must not erase evidence that an earlier request could
+        // have reached Resend, even if the next attempt is explicitly refused.
         let changed = tx
             .execute(
                 "UPDATE chat_email_deliveries
-                 SET status = 'retry', attempts = 0, next_attempt_at = ?2,
+                 SET status = 'retry', attempts = MIN(attempts, 1), next_attempt_at = ?2,
                      claim_owner = NULL, claim_expires_at = NULL, error_message = NULL,
                      updated_at = ?2
                  WHERE id = ?1 AND status = 'dead_letter'
@@ -2317,6 +2403,16 @@ impl AppStore {
                 "only current, visible dead-letter chat deliveries can be requeued".into(),
             ));
         }
+        if template.delivery_configured {
+            Chat.refresh_tx(&tx, delivery_id, template)?;
+        }
+        // An explicit retry is no longer automatic catch-up. Keeping the marker
+        // would expire a message older than 24 hours before it is ever sent.
+        tx.execute(
+            "UPDATE chat_email_deliveries SET not_before = MIN(not_before, created_at)
+             WHERE id = ?1",
+            params![delivery_id],
+        )?;
         tx.execute(
             "UPDATE chat_email_events
              SET status = 'batched', updated_at = ?2

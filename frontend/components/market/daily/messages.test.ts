@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, messages } from "@/lib/i18n-all";
-import { accessMessage, changeText, continuationMessage, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage } from "./messages";
+import { accessMessage, buyerCause, changeText, continuationMessage, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -128,6 +128,34 @@ test("seller cards allow missing fields and use the affected count and known res
   assert.match(sellingOutage(model, HOUR, en, at)!.fix, /^Check the upstream account and model settings/);
   assert.equal(outageReason("model_unavailable", zh), "模型检测连续失败");
   assert.equal(outageReason("model_unavailable", en), "Model checks keep failing");
+});
+
+test("buyers see platform downtime and sellers and site owners see the restart", () => {
+  for (const w of [zh, en]) {
+    const platform = w("平台停机或重启", "The platform was down or restarting");
+    const restart = w("Router 重启，Client 还没连上", "The Router restarted and the Client was reconnecting");
+    assert.equal(buyerCause("platform", w), platform);
+    const card = subscriptionOutage({ ...active, outageReason: "platform" }, w)!;
+    assert.ok(card.detail.startsWith(platform));
+    assert.doesNotMatch(card.title + card.detail, /卖家|车主|账号|seller|account|Client|Router/);
+    assert.equal(outageReason("router_restart", w), restart);
+    assert.equal(outageReason("router_gap", w), w("Router 停机", "The Router was down"));
+    const offer = { outage: true, outageSinceMs: 0, outageReason: "router_restart", buyers: 1 } as Offer;
+    assert.ok(sellingOutage(offer, HOUR, w, String)!.title.startsWith(restart));
+  }
+});
+
+test("seven-day uptime excludes platform downtime only when there is a record", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    const w = locale === "zh-CN" ? zh : en;
+    const show = (uptime: number | null, whole = false) =>
+      weekUptime(uptime, whole, (key) => messages[locale][key], w);
+    const suffix = w("。不含平台停机。", ". Platform downtime is not included.");
+    assert.ok(show(1000).endsWith(suffix));
+    assert.ok(show(900).endsWith(suffix));
+    assert.ok(show(900, true).endsWith(suffix));
+    assert.equal(show(null), w("刚上架，还没有记录。", "Just listed. No records yet."));
+  }
 });
 
 test("only the seller sees the remedy and each UTC day settles separately", () => {
