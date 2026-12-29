@@ -163,6 +163,8 @@ where
 }
 
 mod browser_accounts;
+#[cfg(test)]
+mod email_code_tests;
 mod share_keys;
 mod ui_assets;
 mod ui_seo;
@@ -4275,12 +4277,41 @@ async fn request_client_web_email_code(
     ))
 }
 
+// Only login endpoints expose these codes. Other uses of the same challenge
+// (such as proving ownership of a connection) keep their existing errors.
+fn map_email_verification_error(error: AppError) -> AppError {
+    use crate::store::password_auth::coded;
+
+    match &error {
+        AppError::Unauthorized(message) if message == "invalid verification code" => {
+            coded(StatusCode::UNAUTHORIZED, "email_code_invalid", message)
+        }
+        AppError::Unauthorized(message) if message == "verification code expired or not found" => {
+            coded(StatusCode::UNAUTHORIZED, "email_code_expired", message)
+        }
+        AppError::TooManyRequests(message)
+            if message == "too many invalid verification attempts" =>
+        {
+            coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                "email_code_attempts",
+                message,
+            )
+        }
+        _ => error,
+    }
+}
+
 async fn verify_email_code(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(input): Json<VerifyEmailCodeRequest>,
 ) -> Result<Response, AppError> {
-    let response = state.store.verify_email_code(&state.config, input).await?;
+    let response = state
+        .store
+        .verify_email_code(&state.config, input)
+        .await
+        .map_err(map_email_verification_error)?;
     browser_accounts::signed_in(&state, &headers, response).await
 }
 
@@ -4347,7 +4378,8 @@ async fn verify_client_web_email_code(
         state
             .store
             .verify_client_web_email_code(&state.config, input)
-            .await?,
+            .await
+            .map_err(map_email_verification_error)?,
     ))
 }
 
@@ -4690,29 +4722,41 @@ pub(crate) async fn resolve_my_model_routing(
             Some(crate::store::ModelRoutePrimaryUnavailable::Missing) => "missing",
             Some(crate::store::ModelRoutePrimaryUnavailable::AppUnavailable) => "app_unavailable",
             Some(crate::store::ModelRoutePrimaryUnavailable::Unauthorized) => "unauthorized",
-            None if state
-                .store
-                .route_breakers
-                .scoped_cooldown(&resolution.route_id, &account, &target_share_id)
-                .is_some_and(|c| c.rejecting) =>
-            {
-                "circuit_open"
+            None => {
+                let cooldowns = state.store.route_breakers.scoped_cooldowns(
+                    &resolution.route_id,
+                    &account,
+                    &target_share_id,
+                );
+                let rejecting = cooldowns.wait.is_some_and(|c| c.rejecting);
+                if rejecting && cooldowns.last_resort.is_none() {
+                    "circuit_open"
+                } else if !state
+                    .proxy
+                    .route_by_share_id(&target_share_id)
+                    .await
+                    .is_some_and(|route| route.subdomain() == subdomain)
+                {
+                    "offline"
+                } else if rejecting {
+                    "last_resort"
+                } else {
+                    "eligible"
+                }
             }
-            None if !state
-                .proxy
-                .route_by_share_id(&target_share_id)
-                .await
-                .is_some_and(|route| route.subdomain() == subdomain) =>
-            {
-                "offline"
-            }
-            None => "eligible",
         };
         response.candidates.push(UserModelRoutingResolveCandidate {
             target_share_id,
             position,
             status,
         });
+    }
+    if response.candidates.iter().any(|c| c.status == "eligible") {
+        for candidate in &mut response.candidates {
+            if candidate.status == "last_resort" {
+                candidate.status = "circuit_open";
+            }
+        }
     }
     // The real request fails closed here: report the error it would return.
     let no_reachable_backup = resolution

@@ -2461,3 +2461,72 @@ fn dujiaopay_outcomes_are_bilingual_without_binance_wording() {
         }
     }
 }
+
+#[test]
+fn client_price_notices_explain_consent_and_link_to_review_then_backup() {
+    let host = "https://router.example";
+    let price = item(
+        "client_price_increase",
+        json!({"leaseId":"r","clientLabel":"demo","oldPriceMinor":900,"priceMinor":1200,"effectiveAt":1792886400,"action":"increase"}),
+    );
+    assert!(kind("client_price_increase").unwrap().mandatory);
+    let warning = item(
+        "client_lease_expiring",
+        json!({"leaseId":"r","clientLabel":"demo","term":"price","endsAt":1792886400}),
+    );
+    for i in [&price, &warning] {
+        let (_, html, mail) = render_email(i, host);
+        for text in [html, mail, render(i, host).1] {
+            for word in [
+                "demo",
+                "UTC",
+                "查看新价",
+                "View new price",
+                "leaseAction=renew",
+                "leaseAction=backup",
+            ] {
+                assert!(text.contains(word), "{word}");
+            }
+            if i.event_kind == "client_price_increase" {
+                assert!(text.contains("$9.00") && text.contains("$12.00"));
+            } else {
+                assert!(text.contains("新价还没同意") && text.contains("deleted"));
+            }
+        }
+    }
+}
+
+#[test]
+fn perpay_review_outcomes_reach_both_channels_in_both_languages() {
+    for (event, zh, en) in [
+        (
+            "topup_credited_received",
+            "支付宝实收 ¥50.00。扣除维护费 $0.35，已入账 $6.61。",
+            "We received ¥50.00 via Alipay and credited $6.61",
+        ),
+        (
+            "topup_refunded",
+            "退款编号为 R_123456",
+            "Refund reference R_123456",
+        ),
+        ("topup_closed_unpaid", "未入账", "No wallet credit"),
+    ] {
+        let i = item(
+            event,
+            json!({"channel":"perpay","orderId":"order/a","receivedFen":5000,
+            "creditMinor":661,"feeMinor":35,"reference":"R_123456"}),
+        );
+        assert!(purpose(&i).is_some());
+        let (subject, html, text) = render_email(&i, "https://router.example");
+        let (_, telegram) = render(&i, "https://router.example");
+        assert!(!subject.contains("币安") && !subject.contains("Binance"));
+        for output in [html, text, telegram] {
+            assert!(output.contains(zh) && output.contains(en), "{event}");
+            assert!(output.contains("支付宝") && output.contains("Alipay"));
+            assert!(
+                !output.contains("币安") && !output.contains("Binance") && !output.contains("链上")
+            );
+            assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
+        }
+    }
+}

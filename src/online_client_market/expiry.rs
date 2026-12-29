@@ -3,14 +3,16 @@
 //! identity stays fixed even when the estimate changes.
 use super::*;
 
-pub(crate) const ENDING_AT: &str = "CASE
+pub(crate) fn ending_at() -> String {
+    format!("CASE
     WHEN r.state!='active' OR r.cutoff_at IS NOT NULL OR r.released_at IS NOT NULL THEN NULL
     WHEN r.reclaim_cancelled_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_effective_at
     WHEN c.id IS NULL AND q.free_days IS NOT NULL THEN r.grant_until
     WHEN c.status='trialing' AND c.after_trial='end' AND c.paid_started_at IS NULL
         AND c.trial_seconds_remaining>0 THEN coalesce(unixepoch(c.last_evaluated_at),r.activated_at)+c.trial_seconds_remaining
-    WHEN c.status='active' AND c.renewal_policy='manual' AND p.status='open' THEN unixepoch(p.period_end)
-    END";
+    WHEN c.status='active' AND (c.renewal_policy='manual' OR ({}) IS NULL) AND p.status='open' THEN unixepoch(p.period_end)
+    END",price_changes::NEXT_PRICE)
+}
 
 const HOUR: i64 = 3600;
 
@@ -34,15 +36,18 @@ struct Reminder {
 }
 
 fn due(c: &Connection, now: i64, lease: Option<&str>) -> Result<Vec<Reminder>, AppError> {
+    let ending_at = ending_at();
+    let price_join = price_changes::PRICE_JOIN;
     let mut stmt = c.prepare(&format!(
-        "SELECT r.id,r.buyer_id,coalesce(r.host_label,r.alias),{ENDING_AT} AS ends,
+        "SELECT r.id,r.buyer_id,coalesce(r.host_label,r.alias),{ending_at} AS ends,
             coalesce(p.id,'initial'),
             CASE WHEN r.reclaim_cancelled_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN 'reclaim'
-                 WHEN c.id IS NULL THEN 'free' WHEN c.status='trialing' THEN 'trial' ELSE 'monthly' END,
+                 WHEN c.id IS NULL THEN 'free' WHEN c.status='trialing' THEN 'trial'
+                 WHEN c.renewal_policy='automatic' THEN 'price' ELSE 'monthly' END,
             CASE WHEN c.status='trialing' THEN json_extract(q.projection_json,'$.trialSeconds') END,
-            coalesce(unixepoch(p.period_start),r.created_at)
+            coalesce(unixepoch(p.period_start),r.created_at),pc.version
          FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
-         {LEASE_TERM_JOINS}
+         {LEASE_TERM_JOINS} {price_join}
          WHERE r.state='active' AND (?1 IS NULL OR r.id=?1) AND ends>?2 AND ends<=?3
            AND (c.id IS NULL OR c.buyer_user_id=r.buyer_id)
            AND NOT EXISTS(SELECT 1 FROM client_market_terminations t WHERE t.installation_id=r.id)"
@@ -58,11 +63,17 @@ fn due(c: &Connection, now: i64, lease: Option<&str>) -> Result<Vec<Reminder>, A
             let Some(stage) = window(duration, end - now) else {
                 return Ok(None);
             };
+            let term = r.get::<_, String>(5)?;
+            let suffix = if term == "price" {
+                format!(":{}", &r.get::<_, String>(8)?)
+            } else {
+                String::new()
+            };
             Ok(Some(Reminder {
-                key: format!("client_lease_expiring:{lease}:{period}:{stage}"),
+                key: format!("client_lease_expiring:{lease}:{period}{suffix}:{stage}"),
                 buyer: r.get(1)?,
                 payload: json!({"leaseId":lease, "clientLabel":r.get::<_,String>(2)?,
-                "endsAt":end, "term":r.get::<_,String>(5)?}),
+                "endsAt":end, "term":term}),
                 lease,
             }))
         })
@@ -70,6 +81,33 @@ fn due(c: &Connection, now: i64, lease: Option<&str>) -> Result<Vec<Reminder>, A
     rows.filter_map(Result::transpose)
         .collect::<crate::db::Result<_>>()
         .market()
+}
+
+pub(super) fn scheduled_tx(
+    c: &Connection,
+    lease: &str,
+    buyer: &str,
+    end: i64,
+    now: i64,
+) -> Result<(), AppError> {
+    let label: String = c
+        .query_row(
+            "SELECT coalesce(host_label,alias) FROM online_client_leases WHERE id=?1",
+            params![lease],
+            |r| r.get(0),
+        )
+        .market()?;
+    crate::market_notifications::enqueue_user_notification_tx(
+        c,
+        "buyer",
+        buyer,
+        "client_lease_expiring",
+        "client_lease",
+        lease,
+        &format!("client_lease_expiring:{lease}:scheduled:{now}"),
+        json!({"leaseId":lease,"term":"reclaim","endsAt":end,"clientLabel":label,"scheduledAt":now}),
+        &reconcile::iso(now)?,
+    )
 }
 
 pub(crate) fn queue_contract_tx(c: &Connection, id: &str, now: i64) -> Result<(), AppError> {
@@ -121,6 +159,12 @@ pub(crate) fn current_tx(
     let Some(lease) = p["notificationObjectId"].as_str() else {
         return Ok(false);
     };
+    if let Some(requested) = p["scheduledAt"].as_i64() {
+        return c.query_row("SELECT EXISTS(SELECT 1 FROM online_client_leases WHERE id=?1 AND buyer_id=?2
+            AND state='active' AND cutoff_at IS NULL AND released_at IS NULL AND reclaim_cancelled_at IS NULL
+            AND reclaim_requested_at=?3 AND reclaim_effective_at=?4 AND reclaim_effective_at>?5)",
+            params![lease,buyer,requested,p["endsAt"].as_i64(),now+72*HOUR],|r|r.get(0)).market();
+    }
     Ok(due(c, now, Some(lease))?.iter().any(|r| {
         r.buyer == buyer
             && p["notificationEventKey"] == r.key

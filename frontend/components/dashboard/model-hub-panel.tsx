@@ -21,7 +21,7 @@ import { routeShareTraffic, trafficEnded } from "@/lib/model-routing-traffic";
 import {
   copyRulesForLayer, findRuleLayer, firstRoutingProblem, protocolOutlet, requestHadFailure, requestTool, requestedModelSuggestions,
   routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets, visibleLayerProtocols,
-  type ProtocolOutlet, type RoutingDraft, type RoutingEdit,
+  type RoutingDraft, type RoutingEdit,
 } from "@/lib/model-routing-view";
 import type { ModelRoutingApp } from "@/lib/types";
 import { useModelRoutingTraffic } from "@/lib/use-model-routing-traffic";
@@ -30,14 +30,14 @@ import { cn } from "@/lib/utils";
 import { ModelHubAddShare } from "./model-hub-add-share";
 import { ModelHubConnectDrawer } from "./model-hub-connect-drawer";
 import type { ModelRoutingController } from "./model-hub-controller";
+import { OutletSentence } from "./model-hub-destination";
 import { ModelHubRequests } from "./model-hub-requests";
 import { ModelHubRuleEditor, modelRouteEditorId } from "./model-hub-rule-editor";
 import { ModelHubSaveBar } from "./model-hub-save-bar";
-import { targetReason, type QueueAction } from "./model-hub-share-queue";
+import { type QueueAction } from "./model-hub-share-queue";
 import { ModelHubTestDrawer } from "./model-hub-test-drawer";
 import { ModelHubLayerLogo, ModelHubToolList, modelHubLayerName, type ToolRequestStats } from "./model-hub-tool-list";
 
-type T = ReturnType<typeof useLocaleText>["t"];
 type View = "routes" | "requests";
 const PROTOCOL_KEYS: Record<ModelRoutingProtocol, MessageKey> = {
   claude: "modelHub.protocol.claude", codex: "modelHub.protocol.codex", gemini: "modelHub.protocol.gemini",
@@ -299,8 +299,8 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
             return <button key={item} type="button" role="tab" aria-selected={on} className={chip(on)} onClick={() => setSavedProtocol(item)}>
               <ShareAppLogo app={item} size={14} />{protocolLabel(item)}
               {agentKey && !state.inherited ? <span className={cn("text-[11px] font-normal", on ? "text-sky-700" : "text-slate-500")}>{t("gateway.protocol.own")}</span> : null}
-              {bad ? <span className={cn("model-route-dot", state.allExhausted ? "bg-amber-500" : "bg-rose-500")}>
-                <span className="sr-only">{t(state.allExhausted ? "gateway.quota.used" : "gateway.tools.noneReady")}</span>
+              {bad ? <span className={cn("model-route-dot", state.allExhausted || state.lastResort ? "bg-amber-500" : "bg-rose-500")}>
+                <span className="sr-only">{t(state.lastResort ? "gateway.tools.lastResort" : state.allExhausted ? "gateway.quota.used" : "gateway.tools.noneReady")}</span>
               </span> : null}
             </button>;
           })}
@@ -414,20 +414,4 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
 function LinkButton({ href, quiet = false, children }: { href: string; quiet?: boolean; children: React.ReactNode }) {
   return <Link href={href} className={cn("inline-flex h-9 items-center rounded-lg border px-3 text-[13px] font-medium text-slate-900 transition-colors duration-200 hover:bg-slate-50 pointer-coarse:h-11", focusRing,
     quiet ? "border-slate-200" : "border-slate-300 bg-white shadow-sm hover:border-slate-400")}>{children}</Link>;
-}
-
-/** Where requests go right now, as one sentence with the Share name in bold. */
-function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: T }) {
-  const { rules, wildcard, targets, current, balanced, ready } = outlet;
-  if (!rules.length) return t("gateway.now.noRules");
-  if (!wildcard) return t("gateway.now.exactOnly");
-  if (!current) return t(outlet.allExhausted ? "gateway.quota.used" : "gateway.now.noneReady");
-  if (balanced && ready > 1) return t("gateway.now.balanced", { count: ready });
-  const first = targets[0];
-  const mark = "\u0000";
-  const text = current !== first
-    ? t("gateway.now.fallback", { name: mark, first: shareDisplayName(first.share, first.shareId), reason: targetReason(first, t) })
-    : t(targets.length > 1 ? "gateway.now.withBackup" : "gateway.now.single", { name: mark });
-  const [before, after] = text.split(mark);
-  return <>{before}<strong className="font-mono font-semibold text-slate-900">{shareDisplayName(current.share, current.shareId)}</strong>{after}</>;
 }

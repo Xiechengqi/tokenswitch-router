@@ -258,6 +258,10 @@ SSH 转发通道建立超时（默认 15 秒）时，Router 立即断开该通�
 
 ### 用户登录与密码救援
 
+网页和 Client Web 的登录验证码共用发信流程。单次邮件请求总超时为 15 秒，不自动重试。邮件未配置、发送失败或超时都返回 503 `email_code_unavailable`。响应不含服务商原文、邮箱、密钥或账号状态。失败不写入验证码记录，不触发新的冷却，也不作废之前仍有效的验证码。超时后才送达的那封邮件里的验证码无效。登录框和 `/client-login/` 的处理一致：首次发送失败时提供「用密码登录」链接并保留邮箱；重发失败时回到输码页，提示之前的验证码仍可用。
+
+冷却中返回 429 `email_code_cooldown`，`details.retryAfterSeconds` 给出还需等待的秒数。邮箱、认证来源或 IP 达到发送上限时返回 429 `email_code_rate_limited`。验证码错误返回 401 `email_code_invalid`，过期或找不到返回 401 `email_code_expired`，输错次数过多返回 429 `email_code_attempts`。这些错误保留原英文 `message`，登录框按错误码显示中英文提示。
+
 Router 默认邮箱验证码登录，可选密码登录。`store::password_auth` 使用 Argon2id（64 MiB / t=3 / p=1），限制两个并发计算任务，并在计算前持久化邮箱、来源、设备与全局尝试预算。网页改密和本机 CLI 共用版本校验事务，更新密码哈希、撤销全部旧 Session（含 refresh 宽限）、记录审计，并在 `market_notification_outbox` 写入一条 `login_password_changed`。入队失败时事务回滚。改密不改变 API Token、角色或资金。
 
 `user_sessions` 保存真实认证方式、原始邮箱验证时间和登录事件 ID。刷新仅继承这些事实，不续期最近 10 分钟的邮箱证明。旧 Session 不追认新证明。Session 解析和 refresh 使用权威数据库写事务检查 `auth_version`，包括 Turso 委派到主库的事务读取。

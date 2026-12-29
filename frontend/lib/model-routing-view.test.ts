@@ -5,7 +5,7 @@ import {
   copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
   requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
-import type { ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
+import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
 
 const share = (shareId: string, extra: Partial<UserModelRoutingShare> = {}): UserModelRoutingShare => ({
   shareId, shareName: shareId, subdomain: shareId, directApiUrl: "", access: "owner", freeAccess: false, isOnline: true, apps: ["codex"], ...extra,
@@ -54,6 +54,26 @@ test("suggested Shares are online, pass the model through and have the most quot
 });
 
 const daily = { limitUsd: 20, usedPicos: "7700000000000", resetsAtMs: Date.UTC(2030, 0, 2), exhausted: false, subscriptionId: "sub" };
+test("only a live Share held by a route failure or sign-in failure is a last resort", () => {
+  const failure: ModelRouteCooldown = { routeId: "r", targetShareId: "a", remainingSecs: 40, scope: "route", reason: "failure" };
+  const outlet = (cooldown: ModelRouteCooldown, primary = share("a"), backup = false) =>
+    protocolOutlet(profile([primary, share("b")], { routeCooldowns: [cooldown] }),
+      { routes: [rule("r", "*", "a", backup ? ["b"] : [])], agentLayers: [] }, "default", "codex");
+  const only = outlet(failure);
+  assert.equal(only.current, null);
+  assert.equal(only.lastResort?.shareId, "a");
+  assert.equal(only.targets[0].state, "cooling");
+  assert.equal(outlet({ ...failure, scope: "account", reason: "unauthorized", remainingSecs: 0 }).lastResort?.shareId, "a");
+  for (const reason of ["rate_limited", "offline", "failure", undefined] as const) {
+    assert.equal(outlet({ ...failure, scope: "account", reason }).lastResort, null);
+  }
+  assert.equal(outlet(failure, share("a", { isOnline: false })).lastResort, null);
+  assert.equal(outlet(failure, share("a", { myQuota: { ...daily, exhausted: true } })).lastResort, null);
+  const withBackup = outlet(failure, share("a"), true);
+  assert.equal(withBackup.current?.shareId, "b");
+  assert.equal(withBackup.lastResort, null);
+});
+
 test("new rules use the tighter of the daily quota and every official window, with empty Shares last", () => {
   const data = profile([
     share("empty", { ...left(99), myQuota: { ...daily, exhausted: true } }),

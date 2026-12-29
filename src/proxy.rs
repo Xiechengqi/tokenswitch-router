@@ -3523,7 +3523,8 @@ fn upload_failure(status: StatusCode, headers: &HeaderMap) -> bool {
     )
 }
 
-/// Display only. Keep unknown codes (including unrelated Share errors) out of the trace.
+/// Known capacity refusals are neutral in both breakers. Keep unknown codes
+/// (including unrelated Share errors) out of the trace.
 fn model_route_attempt_reason(
     code: Option<&str>,
     tools: bool,
@@ -3711,14 +3712,11 @@ fn model_route_queue_order(
 /// Header commitment, probe pacing and ACL/usage attribution are identical.
 ///
 /// Targets run in queue order (`model_route_queue_order`), each forwarded at
-/// most once. Only one target whose cooldown ended is probed per request; the
-/// others are deferred to the end of the queue. A request pinned to a working
-/// target never probes another one. A probe therefore never keeps a request
-/// from a working target, and a request with nothing else left still tries
-/// them all. Once failover has outlasted one response-header wait, no further
-/// forward starts. The trace stays in execution order with one entry per
-/// target: a retried deferral replaces its earlier `breaker_open` entry at the
-/// end.
+/// most once. After one half-open probe, other probes wait at the tail.
+/// Only after those targets run out, and before any purchase, try live
+/// Shares held back by failures or sign-in errors without claiming a probe.
+/// Both passes share the failover deadline and replace each retried target's
+/// earlier `breaker_open` entry with its actual result at the end.
 async fn execute_resolved_model_route(
     state: &ServerState,
     peer: SocketAddr,
@@ -3810,8 +3808,11 @@ async fn execute_resolved_model_route(
     let mut trace = Vec::with_capacity(candidates.len());
     let mut reasons = HashMap::new();
     let mut deferred = vec![false; candidates.len()];
+    let mut last_resorts = VecDeque::new();
+    let mut last_pass = false;
     let mut probed = false;
     let mut last_response: Option<(Response, String, usize)> = None;
+    let mut local_response = None;
     let mut pending = None;
     let mut busy = None;
     let mut model_blocked = false;
@@ -3820,9 +3821,16 @@ async fn execute_resolved_model_route(
     let group = Uuid::new_v4().simple().to_string();
     let mut forwarded = 0u32;
     let mut previous_forward = false;
-    while let Some(index) = queue.pop_front() {
+    loop {
+        if queue.is_empty() && !last_resorts.is_empty() {
+            last_pass = true;
+            queue = std::mem::take(&mut last_resorts);
+        }
+        let Some(index) = queue.pop_front() else {
+            break;
+        };
         let (target_share_id, subdomain, priority, unavailable) = &candidates[index];
-        let retry = deferred[index];
+        let retry = deferred[index] || last_pass;
         if retry {
             // Share IDs are unique within a route.
             trace.retain(|attempt: &crate::models::ModelRouteAttempt| {
@@ -3878,7 +3886,7 @@ async fn execute_resolved_model_route(
                 Err(error) => {
                     attempt.outcome = "app_unavailable";
                     trace.push(attempt);
-                    last_response =
+                    local_response =
                         Some((error.into_response(), target_share_id.clone(), *priority));
                     continue;
                 }
@@ -3901,29 +3909,42 @@ async fn execute_resolved_model_route(
                 may_probe,
             )
         };
-        let mut permit = acquire();
-        if matches!(permit, ScopedPermit::Rejected)
-            && active
-            && breakers.tunnel_restored(&target_scope, target_share_id)
-        {
-            permit = acquire();
-        }
-        let guard = match permit {
-            ScopedPermit::Rejected => {
-                runtime_unavailable = true;
+        let cooldowns =
+            || breakers.scoped_cooldowns(&resolution.route_id, &target_scope, target_share_id);
+        let (guard, last_resort) = if last_pass {
+            // Another request may have cleared the wait or hit a rate limit
+            // since this Share was skipped. Never take a probe on this pass.
+            let current = cooldowns();
+            if !active || (current.wait.is_some() && current.last_resort.is_none()) {
                 attempt.outcome = "breaker_open";
                 trace.push(attempt);
                 continue;
             }
-            ScopedPermit::ProbeDeferred => {
-                runtime_unavailable = true;
-                attempt.outcome = "breaker_open";
-                deferred[index] = true;
-                trace.push(attempt);
-                queue.push_back(index);
-                continue;
+            // With the wait already cleared, this is an ordinary attempt.
+            (None, current.last_resort)
+        } else {
+            let mut permit = acquire();
+            if matches!(permit, ScopedPermit::Rejected)
+                && active
+                && breakers.tunnel_restored(&target_scope, target_share_id)
+            {
+                permit = acquire();
             }
-            ScopedPermit::Allowed { guard } => guard,
+            match permit {
+                ScopedPermit::Allowed { guard } => (guard, None),
+                ScopedPermit::Rejected | ScopedPermit::ProbeDeferred => {
+                    runtime_unavailable = true;
+                    attempt.outcome = "breaker_open";
+                    trace.push(attempt);
+                    if matches!(permit, ScopedPermit::ProbeDeferred) {
+                        deferred[index] = true;
+                        queue.push_back(index);
+                    } else if active && cooldowns().last_resort.is_some() {
+                        last_resorts.push_back(index);
+                    }
+                    continue;
+                }
+            }
         };
         let probing = guard.is_some();
         if !active {
@@ -4090,6 +4111,7 @@ async fn execute_resolved_model_route(
         if attempt.reason.is_none() {
             attempt.reason = model_route_attempt_reason(code, tools, request_rejected);
         }
+        let has_next = !queue.is_empty() || !last_resorts.is_empty();
         if response.extensions().get::<share_queue::Busy>().is_some() {
             // No seller attempt. A local wait cannot trip a breaker or turn a
             // different candidate's quota/outage refusal into a purchase.
@@ -4097,18 +4119,13 @@ async fn execute_resolved_model_route(
             attempt.outcome = "busy";
             trace.push(attempt);
             busy = Some((response, target_share_id.clone(), *priority));
-            continued_search |= !queue.is_empty();
+            continued_search |= has_next;
             continue;
         }
-        if response.extensions().get::<overflow::Pending>().is_some() {
-            trace.push(attempt);
-            drop(guard);
-            pending.get_or_insert(response);
-            continued_search |= !queue.is_empty();
-            continue;
-        }
+        let purchase = response.extensions().get::<overflow::Pending>().is_some();
+        let capacity = matches!(attempt.reason, Some("busy" | "own_limit"));
         let transport = response.extensions().get::<TunnelFailure>().is_some();
-        let refusal = if did_forward && !transport && attempt.reason.is_none() {
+        let refusal = if did_forward && !purchase && !transport && attempt.reason.is_none() {
             refusals::queue_refusal(&parts, &mut response).await
         } else {
             None
@@ -4126,7 +4143,7 @@ async fn execute_resolved_model_route(
                 && model_route_status_is_failoverable(status)
         };
         let (target_outcome, route_outcome) =
-            if transport || router_timeout || tools || quota || refusal.is_some() {
+            if transport || router_timeout || tools || quota || capacity || refusal.is_some() {
                 (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
             } else {
                 model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
@@ -4148,17 +4165,40 @@ async fn execute_resolved_model_route(
                 _ => BreakerOutcome::Neutral,
             };
         }
-        state
-            .store
-            .record_user_model_route_outcomes(
-                resolution,
-                app_type,
-                target_share_id,
-                guard,
-                target_outcome,
-                route_outcome,
-            )
-            .await;
+        if let Some(seen) = last_resort {
+            // Ordinary 403/408/5xx responses count as account successes.
+            // Here only a real 2xx or an explicit account wait can write.
+            if status.is_success() || matches!(target_outcome, BreakerOutcome::RateLimited { .. }) {
+                breakers.record_last_resort(
+                    &resolution.route_id,
+                    &target_scope,
+                    target_share_id,
+                    seen,
+                    crate::route_breaker::RecordFence::Route {
+                        user_id: &resolution.user_id,
+                        revision: resolution.revision,
+                    },
+                    target_outcome,
+                );
+            }
+        } else if !purchase {
+            state
+                .store
+                .record_user_model_route_outcomes(
+                    resolution,
+                    app_type,
+                    target_share_id,
+                    guard,
+                    target_outcome,
+                    route_outcome,
+                )
+                .await;
+        }
+        if purchase {
+            pending.get_or_insert(response);
+            continued_search |= has_next;
+            continue;
+        }
         if let Some(original) = deferred_for_maintenance
             && did_forward
             && (status.is_success() || status.is_redirection())
@@ -4181,12 +4221,25 @@ async fn execute_resolved_model_route(
                 target_share_id,
             );
         }
-        if failoverable && (!queue.is_empty() || pending.is_some()) {
+        // A retryable failure on the last pass must not replace a real
+        // answer already received, including its status and Retry-After.
+        if last_pass && failoverable && last_response.is_some() {
+            continue;
+        }
+        // The last pass still owes an offline or rate-limited Share its
+        // purchase check, as if the cooling Share had been skipped.
+        if failoverable && (has_next || pending.is_some() || last_pass) {
             if did_forward {
                 failover_started.get_or_insert_with(Instant::now);
             }
-            continued_search = true;
-            last_response = Some((response, target_share_id.clone(), *priority));
+            continued_search |= has_next || pending.is_some();
+            let attempted = Some((response, target_share_id.clone(), *priority));
+            if did_forward && !transport && !router_timeout {
+                last_response = attempted;
+                local_response = None;
+            } else {
+                local_response = attempted;
+            }
             continue;
         }
         refusals::summarize(&mut response, &trace, &reasons);
@@ -4198,9 +4251,12 @@ async fn execute_resolved_model_route(
             continued_search,
         };
     }
-    // An offline target may already be in breaker cooldown. Never bypass
-    // that cooldown to send to the Share. Only consider a purchase once
-    // all other eligible Shares have had their turn.
+    let mut last_response = if last_pass {
+        last_response.or(local_response)
+    } else {
+        local_response.or(last_response)
+    };
+    // Only consider an offline or rate-limited purchase after both passes.
     if busy.is_none()
         && pending.is_none()
         && parts.extensions.get::<UnifiedIdentity>().is_some()

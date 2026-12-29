@@ -29,6 +29,7 @@ import { formatUsdMoney } from "@/lib/market-money";
 import { trialDuration } from "@/lib/client-checkout";
 import {
   cancelOnlineReclaim,
+  withdrawClientPrice,
   clientDisplayName,
   clientLeaseTerm,
   clientLeaseTermText,
@@ -40,6 +41,7 @@ import {
   type OnlineSellerItem,
 } from "@/lib/online-client-market";
 import { ClientListingAddDialog } from "./client-listing-add-dialog";
+import { priceLine } from "./price-changes";
 import { ClientListingEditDialog } from "./client-listing-terms";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-reclaim-dialog";
 import { endReasonKey, endReasonText, leaseChangeText, onlineStatusKey } from "./host-utils";
@@ -139,7 +141,7 @@ export function SellerWorkspace({
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [unlisting, setUnlisting] = React.useState<{ installationId: string; name: string } | null>(null);
-  const [editing, setEditing] = React.useState<OnlineListing | null>(null);
+  const [editing, setEditing] = React.useState<{ listing: OnlineListing; rental?: OnlineSellerItem } | null>(null);
   const [reclaiming, setReclaiming] = React.useState<ClientReclaimTarget | null>(null);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [historyPage, setHistoryPage] = React.useState(1);
@@ -230,9 +232,9 @@ export function SellerWorkspace({
   };
   const income = (item: OnlineSellerItem) =>
     item.incomeUnits != null ? formatWalletUnits(item.incomeUnits, "$", locale) : item.cyclePriceMinor ? "—" : formatUsdMoney(0, locale);
-  const editButton = (listing: OnlineListing | undefined) =>
+  const editButton = (listing: OnlineListing | undefined, rental?: OnlineSellerItem) =>
     listing?.state === "listed" ? (
-      <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={() => setEditing(listing)}>
+      <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={() => setEditing({ listing, rental })}>
         <PencilLine className="size-3.5" aria-hidden />
         {t("clientMarket.edit.action")}
       </Button>
@@ -307,6 +309,7 @@ export function SellerWorkspace({
     const listing = item.listingId ? listingById.get(item.listingId) : undefined;
     const rented = sellerItemRented(item);
     const change = leaseChangeText(item.change, locale, t, "seller");
+    const pendingPrice = item.priceChange;
     const pendingReclaim = item.reclaimEffectiveAt != null && ["starting", "active"].includes(item.state);
     const cancellable = pendingReclaim && (item.reclaimEffectiveAt ?? 0) * 1000 > Date.now();
     const retrying = !rented && (item.syncRetryAvailable ?? (item.state === "locking" || item.state === "unlocking"));
@@ -340,6 +343,14 @@ export function SellerWorkspace({
             </span>}
             <ViolationBadge count={item.violations30d} />
             {term ? <span>{term}</span> : null}
+            {pendingPrice && <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-slate-800">
+              <span>{priceLine("seller", item.cyclePriceMinor, pendingPrice, locale, t)}</span>
+              <Button size="sm" variant="outline" className="h-9 text-xs" isDisabled={busy}
+                onPress={() => void action(async () => {
+                  await withdrawClientPrice(item.id, pendingPrice);
+                  toast.success(t("clientMarket.price.withdrawn"));
+                })}>{t("clientMarket.price.withdraw")}</Button>
+            </div>}
             {billed(item)}
             {item.incomeUnits != null ? (
               <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })} {item === firstEarned && <SellBalanceLink />}</span>
@@ -393,12 +404,12 @@ export function SellerWorkspace({
             ) : null}
             {item.reclaimable && item.reclaimMode !== "immediate" ? (
               <Button size="sm" variant={cancellable ? "ghost" : "outline"} className="h-9" isDisabled={busy}
-                onPress={() => setReclaiming({ leaseId: item.id, name: nameOf(item), escalate: pendingReclaim, starting: item.state === "starting" })}>
+                onPress={() => setReclaiming({ leaseId: item.id, name: nameOf(item), escalate: pendingReclaim, starting: item.state === "starting", paidThrough: item.followingMonthAt ? item.paidThrough : null, withdrawsPrice: !!pendingPrice })}>
                 <ClockAlert className="size-3.5" aria-hidden />
                 {t(pendingReclaim ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
               </Button>
             ) : null}
-            {!attention(item) ? editButton(listing) : null}
+            {!attention(item) ? editButton(listing, rented ? item : undefined) : null}
             {!attention(item) ? pauseButton(item, listing) : null}
             {unlist}
           </>
@@ -420,7 +431,7 @@ export function SellerWorkspace({
                   {t("clientMarket.shop.sellerActions")}
                 </summary>
                 <div className="flex flex-wrap gap-2">
-                  {editButton(listing)}
+                  {editButton(listing, rented ? item : undefined)}
                   {pauseButton(item, listing)}
                 </div>
               </details>
@@ -632,7 +643,7 @@ export function SellerWorkspace({
           </Modal.Dialog>
         </Modal.Container>
       </Modal.Backdrop>
-      <ClientListingEditDialog listing={editing} onClose={() => setEditing(null)} onSaved={onChanged} sharedPaidAccess={listings.some((listing) => listing.cyclePriceMinor > 0 && listing.state === "listed" && listing.installationId !== editing?.installationId)} />
+      <ClientListingEditDialog listing={editing?.listing ?? null} rental={editing?.rental} onClose={() => setEditing(null)} onSaved={onChanged} sharedPaidAccess={listings.some((listing) => listing.cyclePriceMinor > 0 && listing.state === "listed" && listing.installationId !== editing?.listing.installationId)} />
       <ClientReclaimDialog
         target={reclaiming}
         onClose={() => setReclaiming(null)}

@@ -49,8 +49,8 @@ export function LeaseActions({
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const [error, setError] = React.useState("");
-  const { shareImpact, outage, outageWaiver, changeWaiver } = preview?.preview ?? {};
-  const waived = outageWaiver || !!changeWaiver;
+  const { shareImpact, outage, outageWaiver, priceWaiver, changeWaiver } = preview?.preview ?? {};
+  const waived = outageWaiver || priceWaiver || !!changeWaiver;
   const offline = preview ? outage?.startedAt != null : interrupted;
   const query = useSearchParams();
   const linked = showConsole && canEnd && query.get("recordId") === `lease:${id}` && query.get("leaseAction") === "end";
@@ -158,7 +158,7 @@ export function LeaseActions({
                     <p>{t("clientTermination.compensation")} · {formatWalletUnits(preview.preview.compensationUnits, "$", locale)}</p>
                     {waived ? (
                       <p className="text-xs font-medium text-emerald-800">
-                        {leaseChangeText(changeWaiver, locale, t, "preview", outageWaiver) || t("clientMarket.endReason.client_outage")}
+                        {priceWaiver ? t("clientMarket.endReason.client_price_increase") : leaseChangeText(changeWaiver, locale, t, "preview", outageWaiver) || t("clientMarket.endReason.client_outage")}
                       </p>
                     ) : outage?.startedAt != null && preview.preview.compensationUnits !== "0" ? (
                       <p className="text-xs text-amber-800">{t("clientMarket.outage.waitExit", {

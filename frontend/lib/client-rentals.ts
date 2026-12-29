@@ -38,6 +38,10 @@ export type ClientRentalDetail = {
     aiReach?: ClientAiReach;
     change?: ClientLeaseChange | null;
     endingAt?: number | null;
+    priceChange?: import("./online-client-market").ClientPriceChange | null;
+    nextPriceMinor?: number | null;
+    autoRenew?: boolean;
+    cyclePriceMinor?: number;
     maintenance?: import("./market-maintenance").Maintenance | null;
     outage?: import("./online-client-market").ClientLeaseOutage | null;
     outageUnchargedSeconds?: number;

@@ -12,6 +12,8 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
     let role = text_field(item, "role");
     let exited = item.payload["reason"] == "exit";
     match item.event_kind.as_str() {
+        // Only an explicit Alipay review outcome warrants an external receipt.
+        "topup_closed_unpaid" if item.payload["channel"] == "perpay" => Some("topup_review_closed"),
         event if IN_APP_ONLY.contains(&event) => None,
         "email_check" => Some("email_check"),
         "refund_status" => None,
@@ -80,6 +82,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "client_lease_down" | "client_lease_back" | "client_lease_exit_free" => {
             Some("client_lease_outage_notice")
         }
+        "client_price_increase" | "client_price_changed" => Some("client_price_change"),
         "client_lease_expiring" => Some("client_lease_expiring"),
         "market_sold" => Some("market_sold"),
         "seller_income_week" => Some("seller_income_week"),

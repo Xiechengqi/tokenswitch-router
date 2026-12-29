@@ -178,6 +178,93 @@ async fn disconnect_upload_errors_and_a_real_504_are_not_missing_headers() {
 }
 
 #[tokio::test]
+async fn a_parallel_request_can_recover_a_share_while_its_probe_is_in_flight() {
+    let f = fixture().await;
+    f.save_rules(1, vec![quota::rule("*", false)]).await;
+    f.open(0);
+    f.end_cooldown(0);
+    let hold = f.primary_headers_gate.write().await;
+    let probe = f.at_primary(f.request()).await;
+    let parallel = f.at_primary(f.request()).await;
+    assert!(f.state.store.route_breakers.rejects(&f.route_id, A));
+    drop(hold);
+    assert_eq!(parallel.await.status(), 200);
+    assert!(!f.state.store.route_breakers.rejects(&f.route_id, A));
+    assert_eq!(probe.await.status(), 200);
+    assert_eq!(f.counts(), [2, 0, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn a_failure_counts_again_once_another_request_cleared_the_wait() {
+    use crate::route_breaker::{BreakerOutcome, BreakerPermit};
+    let mut statuses = [StatusCode::BAD_GATEWAY; 6];
+    statuses[0] = StatusCode::TOO_MANY_REQUESTS;
+    let f = QueueFixture::new([true; 6], statuses).await;
+    let mut rule = quota::rule("*", false);
+    (rule.target_share_id, rule.candidates) = (B.into(), vec![A.into()]);
+    f.save_rules(1, vec![rule]).await;
+    f.open(1);
+    let hold = f.primary_headers_gate.write().await;
+    let call = f.at_primary(f.request()).await;
+    let breakers = &f.state.store.route_breakers;
+    f.end_cooldown(1);
+    let BreakerPermit::Allowed { guard: Some(guard) } = breakers.acquire(&f.route_id, B, true)
+    else {
+        panic!("probe unavailable")
+    };
+    breakers.record(&f.route_id, B, Some(guard), BreakerOutcome::Success);
+    assert!(!breakers.needs_record(&f.route_id, B, BreakerOutcome::Success));
+    drop(hold);
+    assert_eq!(call.await.status(), 429);
+    assert_eq!(f.counts(), [1, 1, 0, 0, 0, 0]);
+    assert!(breakers.needs_record(&f.route_id, B, BreakerOutcome::Success));
+}
+
+#[tokio::test]
+async fn a_late_success_cannot_clear_a_revised_rule_or_a_new_opening() {
+    use crate::route_breaker::{BreakerOutcome, BreakerPermit};
+    for save in [true, false] {
+        let f = fixture().await;
+        f.save_rules(1, vec![quota::rule("*", false)]).await;
+        f.open(0);
+        let hold = f.primary_headers_gate.write().await;
+        let call = f.at_primary(f.request()).await;
+        let breakers = &f.state.store.route_breakers;
+        if save {
+            f.save_rules(2, vec![quota::rule("*", true)]).await;
+        } else {
+            f.end_cooldown(0);
+            let BreakerPermit::Allowed { guard: Some(guard) } =
+                breakers.acquire(&f.route_id, A, true)
+            else {
+                panic!("probe unavailable")
+            };
+            breakers.record(
+                &f.route_id,
+                A,
+                Some(guard),
+                BreakerOutcome::Failure { retry_after: None },
+            );
+        }
+        drop(hold);
+        assert_eq!(call.await.status(), 200);
+        assert!(breakers.is_open(&f.route_id, A));
+    }
+}
+
+#[tokio::test]
+async fn last_resort_streams_keep_the_full_header_wait_and_timeout_is_neutral() {
+    let mut f = fixture().await;
+    f.save_rules(1, vec![quota::rule("*", false)]).await;
+    f.state.config.proxy_stream.response_header_timeout_secs = 35;
+    f.open(0);
+    assert_eq!(f.time_out(f.stream_call(0, None)).await.status(), 504);
+    assert!(f.held().is_some(), "only a full wait counts as no response");
+    assert!(f.state.store.route_breakers.is_open(&f.route_id, A));
+    assert_eq!(f.counts()[0], 1);
+}
+
+#[tokio::test]
 async fn one_concurrent_trial_then_any_headers_restore_the_saved_order() {
     let f = fixture().await;
     f.silence(0);
