@@ -2374,6 +2374,15 @@ fn compose_delivery_notice(
 ) -> crate::notification_compose::ComposedNotice {
     let href = if policy.dashboard_url.trim().is_empty() {
         String::new()
+    } else if incident.kind == "market_binance_possible_refund"
+        && let Some(id) = transition.details["orderId"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        format!(
+            "{}/operations/?section=finance&view=cases&topup={id}",
+            policy.dashboard_url.trim_end_matches('/')
+        )
     } else {
         format!(
             "{}/metrics/?tab=alerts&incident={}",

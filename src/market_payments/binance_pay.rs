@@ -2062,6 +2062,50 @@ fn evaluate_in_savepoint_tx(
     }
 }
 
+// The outgoing payment is only a hint. Keep the most recent eligible order
+// and an opaque signal key, never the recipient or the outgoing transfer.
+fn signal_possible_refund_tx(
+    conn: &Connection,
+    runtime: &MarketPaymentsRuntime,
+    account_id: &str,
+    transaction: &PayTransaction,
+    time: &str,
+) -> Result<(), AppError> {
+    let Some(uid) = transaction.receiver_info.uid() else {
+        return Ok(());
+    };
+    let key = transaction.key();
+    if key.is_empty() {
+        return Ok(());
+    }
+    let at = transaction.transaction_time;
+    let tags = serde_json::json!(payer_tags(runtime, &uid));
+    let order: Option<String> = conn.query_row(
+        "SELECT t.order_id FROM market_binance_pay_transfers t
+         JOIN market_topup_orders o ON o.id=t.order_id
+         WHERE t.status='matched' AND o.status='credited' AND t.currency=?1
+           AND t.transaction_time_ms BETWEEN ?2 AND ?3
+           AND t.payer_fingerprint IN (SELECT value FROM json_each(?4))
+           AND o.amount_minor > (SELECT COALESCE(SUM(a.amount_minor),0)
+               FROM market_topup_owner_actions a WHERE a.order_id=o.id AND a.action='reverse_external_refund')
+         ORDER BY t.transaction_time_ms DESC,t.order_id LIMIT 1",
+        params![transaction.currency.trim().to_ascii_uppercase(),at.saturating_sub(30*86_400_000),at,tags.to_string()],
+        |row| row.get(0),
+    ).optional().map_err(db_error("match possible Binance refund"))?;
+    if let Some(id) = order {
+        let signal = hex::encode(Sha256::digest(format!("{account_id}:{key}")));
+        enqueue_owner_signal_tx(
+            conn,
+            "binance_possible_refund",
+            "binance_pay_refund",
+            &signal,
+            serde_json::json!({"orderId":id}),
+            time,
+        )?;
+    }
+    Ok(())
+}
+
 /// Record one fetched transaction. Returns the key when it is new and
 /// should be evaluated.
 fn record_transaction_tx(
@@ -2071,12 +2115,15 @@ fn record_transaction_tx(
     transaction: &PayTransaction,
     time: &str,
 ) -> Result<Option<String>, AppError> {
-    let key = transaction.key();
-    let currency = transaction.currency.trim().to_ascii_uppercase();
     let units = parse_decimal_units(&transaction.amount, 100_000_000);
-    if units.as_ref().is_ok_and(|units| *units <= 0) {
+    if transaction.amount.trim().starts_with('-') || units == Ok(0) {
+        if units.is_ok_and(|value| value < 0) {
+            signal_possible_refund_tx(conn, runtime, account_id, transaction, time)?;
+        }
         return Ok(None);
     }
+    let key = transaction.key();
+    let currency = transaction.currency.trim().to_ascii_uppercase();
     let amount_minor = units
         .as_ref()
         .ok()
@@ -2565,11 +2612,11 @@ fn apply_poll_result_tx(
             return Ok(());
         }
     };
-    let previous_health: String = conn
+    let (previous_health, cursor): (String, Option<i64>) = conn
         .query_row(
-            "SELECT health FROM market_binance_pay_accounts WHERE id = ?1",
+            "SELECT health,poll_cursor_ms FROM market_binance_pay_accounts WHERE id = ?1",
             params![job.account_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(db_error("read Binance Pay account health"))?;
     conn.execute(
@@ -2605,6 +2652,14 @@ fn apply_poll_result_tx(
         )?;
     }
     for transaction in &fetched.transactions {
+        // Completed signals can be pruned after one day. When catching up
+        // after downtime, skip old outgoing rows in the already covered prefix.
+        if transaction.amount.trim().starts_with('-')
+            && cursor.is_some_and(|end| transaction.transaction_time <= end)
+            && transaction.transaction_time <= time_at.timestamp_millis() - 86_400_000
+        {
+            continue;
+        }
         let Some(key) = record_transaction_tx(conn, runtime, &job.account_id, transaction, &time)?
         else {
             continue;

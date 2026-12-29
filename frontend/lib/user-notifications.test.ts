@@ -563,3 +563,16 @@ test("DujiaoPay outcomes use the channel receipt in the bell and open the local 
     assert.equal(notificationHref(entry), "/wallet-checkout/?topup=payment%2F1");
   }
 });
+
+test("reversal receipts open the exact order and keep the fallback for older receipts", () => {
+  const old = { ...item, eventKind: "topup_reversed", objectId: "refund/1", payload: { amountMinor: 500 } };
+  assert.equal(localizedNotice(old, "zh-CN"), null);
+  assert.equal(notificationHref(old), "/wallet-checkout/?topup=refund%2F1");
+  const payload = { titleZh: "充值已冲正", title: "Top-up reversed", summaryZh: "从钱包扣回 $2.00。", summaryEn: "We deducted $2.00." };
+  const entry = { ...old, payload };
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+  const signal = { ...item, category: "system" as const, eventKind: "operator_alert_firing", objectKind: "incident",
+    payload: { kind: "market_binance_possible_refund", orderId: "credited-1" } };
+  assert.equal(notificationHref(signal), "/operations/?section=finance&view=cases&topup=credited-1");
+});

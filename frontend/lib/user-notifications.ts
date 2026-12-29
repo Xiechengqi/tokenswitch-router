@@ -123,6 +123,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     return { title: copy[notificationKindKey(eventKind)], summary };
   }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
+  if (eventKind === "topup_reversed" && !payload.titleZh) return null;
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
@@ -130,7 +131,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
     "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
-    "topup_credited_received", "topup_refunded", "topup_duplicate_payment",
+    "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed",
     "finance_hold", "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
@@ -191,9 +192,11 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
-  if (["topup_credited_received", "topup_refunded", "topup_duplicate_payment"].includes(item.eventKind)) {
+  if (["topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)) {
     return walletTopupCheckoutHref(item.objectId);
   }
+  if (item.eventKind === "operator_alert_firing" && item.payload.kind === "market_binance_possible_refund"
+    && typeof item.payload.orderId === "string") return financeDeskHref("cases", item.payload.orderId);
   if (item.eventKind === "market_maintenance" && Array.isArray(item.payload.items)) {
     const product = item.payload.items[0];
     if (typeof product?.id === "string") {

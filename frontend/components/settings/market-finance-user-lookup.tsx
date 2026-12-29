@@ -8,7 +8,9 @@ import { Loader2, Search } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
-import { lookupMarketFinanceUser, type MarketFinanceTopup, type MarketFinanceUserLookup, type MarketWalletTopup } from "@/lib/market-wallet-api";
+import { getMarketFinanceTopups, lookupMarketFinanceUser, type MarketFinanceTopup, type MarketFinanceUserLookup } from "@/lib/market-wallet-api";
+import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
+import { fullyReversed, reversalForm } from "@/lib/topup-reversal";
 import { MarketFinanceTopupOwnerActionDialog } from "@/components/settings/market-finance-topup-owner-actions";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { paymentTokenLabel } from "@/lib/market-payment-tokens";
@@ -24,13 +26,16 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
   const [error, setError] = React.useState("");
   const [notice, setNotice] = React.useState("");
   const [reverseTarget, setReverseTarget] = React.useState<MarketFinanceTopup | null>(null);
-  // Credited top-ups are not in the recovery queue, so reversal starts here.
-  const toFinanceTopup = (order: MarketWalletTopup): MarketFinanceTopup => ({
-    id: order.id, userId: result?.userId ?? "", channelId: order.channelId, merchantOrderId: order.id,
-    gatewayOrderId: null, amountMinor: order.amountMinor, status: order.status,
-    createdAt: order.createdAt, updatedAt: order.createdAt, buyerAbandonedAt: order.buyerAbandonedAt,
-    userEmail: result?.email ?? null, orderMode: order.orderMode,
-  });
+  const openReversal = async (id: string) => {
+    setBusy(true); setNotice(""); setError("");
+    try {
+      const [order] = (await getMarketFinanceTopups(undefined, id)).items;
+      if (order?.id === id && reversalForm(order).canReverse) setReverseTarget(order);
+      else setError(t("settings.marketFinance.owner.conflict"));
+    } catch (cause) {
+      setError(ownerErrorText(t, cause));
+    } finally { setBusy(false); }
+  };
   const units = (raw: string) => formatWalletUnits(raw, "$", locale);
   const isZero = (raw: string) => { try { return BigInt(raw) === 0n; } catch { return false; } };
 
@@ -62,8 +67,8 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
         <InfoHint>{t("settings.marketFinance.lookup.note")}</InfoHint>
       </div>
       <form className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end" onSubmit={(event) => void submit(event)}>
-        <OwnerField className="flex-1" type="email" label={t("settings.marketFinance.lookup.email")} value={email} onChange={(event) => setEmail(event.target.value)} maxLength={320} placeholder="buyer@example.com" />
-        <Button type="submit" variant="outline" className="min-h-11 whitespace-nowrap" isDisabled={busy || !email.trim()}>
+        <OwnerField className="flex-1" inputClassName="h-9" type="email" label={t("settings.marketFinance.lookup.email")} value={email} onChange={(event) => setEmail(event.target.value)} maxLength={320} placeholder="buyer@example.com" />
+        <Button type="submit" variant="outline" className="h-9 whitespace-nowrap" isDisabled={busy || !email.trim()}>
           {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Search className="size-4" aria-hidden="true" />}
           {t("settings.marketFinance.lookup.search")}
         </Button>
@@ -116,8 +121,11 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
                 {result.topups.length ? <ul className="grid gap-1">{result.topups.slice(0, 20).map((order) => (
                   <li key={order.id} className="flex min-w-0 flex-wrap justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1.5 text-xs">
                     <span className="min-w-0"><span className="font-medium tabular-nums">{formatMinorUsd(order.amountMinor)}</span> <span className="text-muted-foreground">· {ownerDateText(order.createdAt, locale)}{order.paymentTokenId ? ` · ${paymentTokenLabel(order.paymentTokenId).label}` : ""}</span></span>
-                    <span className="flex items-center gap-2">{codeLabel(t, "marketWallet.status.", order.status)}
-                      {order.status === "credited" ? <Button size="sm" variant="outline" className="min-h-11 whitespace-nowrap" onPress={() => { setNotice(""); setReverseTarget(toFinanceTopup(order)); }}>
+                    <span className="flex flex-wrap items-center gap-2">
+                      {fullyReversed(order) ? t("settings.marketFinance.topupRecovery.fullyReversed") : codeLabel(t, "marketWallet.status.", order.status)}
+                      {order.correctionOrderId && <a className="inline-flex h-9 items-center text-accent hover:underline" href={financeDeskHref("cases", order.correctionOrderId)}>{t("walletPage.viewCorrection")}</a>}
+                      {order.perpay ? <a className="inline-flex h-9 items-center text-accent hover:underline" href={perpayOrderHref(order.id)}>{t("perpay.owner.title")}</a>
+                      : reversalForm(order).canReverse ? <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" isDisabled={busy} onPress={() => void openReversal(order.id)}>
                         {t("settings.marketFinance.topupRecovery.reverse")}
                       </Button> : null}
                     </span>

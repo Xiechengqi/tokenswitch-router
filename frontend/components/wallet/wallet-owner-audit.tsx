@@ -12,6 +12,7 @@ import {
   type MarketFinanceTopup,
 } from "@/lib/market-wallet-api";
 import { formatMinorUsd } from "@/lib/market-wallet-money";
+import { fullyReversed } from "@/lib/topup-reversal";
 import { walletErrorText } from "@/lib/wallet-errors";
 
 const HEADING = "shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-slate-500";
@@ -50,6 +51,7 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
   const time = (value: string) => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
   const statusText = (status: string) =>
     ({
+      credited: translate("marketWallet.status.credited"),
       review_required: t("Needs review", "待人工核对"),
       create_unknown: t("Creation unknown", "创建结果未知"),
       pending: t("Unpaid, stale", "未付款（滞留）"),
@@ -91,7 +93,7 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
                 <p className="text-sm text-slate-700">
                   <strong className="tabular-nums text-slate-900">{formatMinorUsd(order.amountMinor)}</strong>
                   {" · "}
-                  <span className={order.status === "review_required" ? "font-medium text-amber-700" : undefined}>{statusText(order.status)}</span>
+                  <span className={order.status === "review_required" ? "font-medium text-amber-700" : undefined}>{fullyReversed(order) ? translate("settings.marketFinance.topupRecovery.fullyReversed") : statusText(order.status)}</span>
                 </p>
                 <p className="break-all text-xs text-slate-500">
                   {order.userEmail ?? order.userId} · {time(order.createdAt)}
@@ -99,8 +101,8 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
               </div>
               {order.gatewayKind === "perpay"
                 ? <Link href={perpayOrderHref(order.id)} className={ROW_ACTION}>{translate("perpay.owner.title")}</Link>
-                : <button type="button" className={ROW_ACTION} onClick={() => { setNotice(""); setOpen(order); }}>
-                {t("Handle", "处理")}
+                : fullyReversed(order) ? null : <button type="button" className={ROW_ACTION} onClick={() => { setNotice(""); setOpen(order); }}>
+                {order.status === "credited" ? translate("settings.marketFinance.topupRecovery.reverse") : t("Handle", "处理")}
               </button>}
             </li>
           ))}
@@ -108,7 +110,7 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
       ) : null}
       {open ? (
         <MarketFinanceTopupOwnerActionDialog
-          action="credit" topup={open} allowCancel
+          action={open.status === "credited" ? "reverse" : "credit"} topup={open} allowCancel={open.status !== "credited"}
           onClose={() => setOpen(null)}
           onDone={async (message) => {
             setOpen(null);

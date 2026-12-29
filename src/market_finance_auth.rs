@@ -234,12 +234,18 @@ mod tests {
 
     #[test]
     fn only_the_finance_owner_can_preview_or_commit_payment_decisions() {
+        use axum::response::IntoResponse;
         let mut config = crate::store::tests::test_config("payment-owner");
         config.router_owner_email = Some("owner@example.test".into());
         assert!(matches!(
             require_owner(&config, "admin@example.test"),
             Err(AppError::Forbidden(_))
         ));
+        let denied = require_owner(&config, "buyer@example.test").unwrap_err();
+        assert_eq!(
+            denied.into_response().status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
         require_owner(&config, "owner@example.test").unwrap();
     }
 

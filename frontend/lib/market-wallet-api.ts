@@ -119,6 +119,8 @@ export type BinanceBuyerPayment = {
 };
 
 export type MarketWalletTopup = {
+  reversedMinor?: number;
+  reversedCreditMinor?: number;
   correctsOrderId?: string;
   correctionOrderId?: string;
   binancePayments?: BinanceBuyerPayment[];
@@ -407,6 +409,9 @@ export type MarketFinanceCase = {
 
 export type MarketFinanceTopup = {
   gatewayKind?: MarketPaymentGatewayKind;
+  reversedMinor?: number;
+  refundRecorded?: boolean;
+  correctionOrderId?: string | null;
   id: string;
   userId: string;
   channelId: string;
@@ -688,8 +693,8 @@ export async function getMarketFinanceCases(cursor?: string, code?: string) {
   );
 }
 
-export async function getMarketFinanceTopups(cursor?: string) {
-  const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+export async function getMarketFinanceTopups(cursor?: string, orderId?: string) {
+  const query = orderId ? `?orderId=${encodeURIComponent(orderId)}` : cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
   return parseJson<MarketWalletPage<MarketFinanceTopup>>(
     await authFetch(`/v1/admin/market-finance/topups${query}`, { cache: "no-store" }),
   );
@@ -972,6 +977,10 @@ export type MarketTopupReverseResult = {
   feeMinor: number;
   fromWalletMinor: number;
   shortfallMinor: number;
+  walletVersion: number;
+  reversedMinor: number;
+  remainingMinor: number;
+  refundRecorded: boolean;
   reversed: boolean;
 };
 
@@ -979,6 +988,9 @@ export async function reverseMarketFinanceTopup(id: string, input: {
   amountMinor: number;
   evidenceReference: string;
   reasonCode: string;
+  refundConfirmed: boolean;
+  expectedWalletVersion?: number;
+  expectedReversedMinor?: number;
   dryRun: boolean;
   /** Required to commit: the shortfall the dry run showed. */
   expectedShortfallMinor?: number;

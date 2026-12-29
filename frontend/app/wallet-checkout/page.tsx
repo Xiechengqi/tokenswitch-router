@@ -52,7 +52,7 @@ function CheckoutRedirect() {
           setBinanceOrder(true);
           return;
         }
-        if (order.orderMode === "direct" || (!order.perpay && (order.status === "review_required"
+        if (order.reversedMinor || order.orderMode === "direct" || (!order.perpay && (order.status === "review_required"
           || order.status === "credited" || order.correctionOrderId || order.refundReference))) {
           // A hosted payment in review uses the same read-only status and receipt.
           setDirectOrder(order);

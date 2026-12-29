@@ -28,6 +28,7 @@ import {
 import { closeMarketWalletTopup, type MarketWalletTopup } from "@/lib/market-wallet-api";
 import { DASHBOARD_ACCOUNT_WALLET_PATH } from "@/lib/dashboard-nav";
 import { binancePaymentText, binanceReviewReason, binanceStatus } from "@/lib/binance-pay-review";
+import { topupReversalText } from "@/lib/topup-reversal";
 import { formatMinorUsd, formatTopupCountdown, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { cn } from "@/lib/utils";
@@ -214,19 +215,22 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
     );
   }
   if (phase === "credited") {
+    const reversal = topupReversalText(order, t);
     return (
       <div className="grid justify-items-center gap-4 py-6 text-center animate-fade-in-up">
-        <span className="relative grid size-16 place-items-center">
-          <span className="absolute inset-0 rounded-full bg-emerald-200/70 motion-safe:animate-ping motion-safe:[animation-iteration-count:2]" aria-hidden />
-          <span className="relative grid size-16 place-items-center rounded-full bg-emerald-100 text-emerald-700">
-            <CheckCircle2 className="size-8" aria-hidden />
+        {reversal ? <p role="status" className="text-lg font-semibold text-slate-900">{reversal}</p> : <>
+          <span className="relative grid size-16 place-items-center">
+            <span className="absolute inset-0 rounded-full bg-emerald-200/70 motion-safe:animate-ping motion-safe:[animation-iteration-count:2]" aria-hidden />
+            <span className="relative grid size-16 place-items-center rounded-full bg-emerald-100 text-emerald-700">
+              <CheckCircle2 className="size-8" aria-hidden />
+            </span>
           </span>
-        </span>
-        <div role="status" className="grid gap-1">
-          <p className="text-lg font-semibold text-slate-900">{t("binancePay.cashier.credited")}</p>
-          <p className="text-sm text-slate-600">{t("binancePay.cashier.creditedBody", { credit })}</p>
-          <p className="text-xs tabular-nums text-slate-500">{amountText}</p>
-        </div>
+          <div role="status" className="grid gap-1">
+            <p className="text-lg font-semibold text-slate-900">{t("binancePay.cashier.credited")}</p>
+            <p className="text-sm text-slate-600">{t("binancePay.cashier.creditedBody", { credit })}</p>
+            <p className="text-xs tabular-nums text-slate-500">{amountText}</p>
+          </div>
+        </>}
         <PaymentDetails order={order} />
         {onDone ? (
           <button type="button" className={cn(WALLET_PRIMARY_BUTTON, "w-full sm:w-auto")} onClick={onDone}>{t("binancePay.cashier.done")}</button>
@@ -375,7 +379,8 @@ function PaymentDetails({ order }: { order: MarketWalletTopup }) {
   if (!related && !order.binancePayments?.length) return null;
   return (
     <div role="status" className="grid w-full min-w-0 gap-2 text-left text-sm">
-      {order.binancePayments?.map((payment, index) => (
+      {order.binancePayments?.map((payment, index) =>
+        order.reversedMinor && payment.state === "credited_received" && order.correctsOrderId ? null : (
         <div key={index} className={cn("grid min-w-0 gap-1 rounded-xl border px-4 py-3 [overflow-wrap:anywhere]",
           payment.state === "review" ? "border-amber-300 bg-amber-50 text-amber-900" : "border-slate-300 bg-slate-50 text-slate-800")}>
           {payment.state === "review" ? <p className="font-semibold">{t(binanceReviewReason(payment.reason))}</p> : null}

@@ -3,7 +3,7 @@
 //! Both actions accept a dry run that previews the outcome without writing,
 //! and the committed call must match what the Owner reviewed. A manual credit
 //! re-authenticates the gateway order and is optimistic on the order's
-//! `updated_at`. A reversal acts on a recorded gateway refund case and must
+//! `updated_at`. A reversal requires a recorded or owner-confirmed refund and must
 //! repeat the previewed shortfall, because the buyer's balance can change
 //! between preview and commit. They are Router-owner only.
 
@@ -38,6 +38,7 @@ pub(super) fn valid_reference(value: &str) -> bool {
 struct OrderSnapshot {
     user_id: String,
     channel_id: String,
+    gateway_kind: String,
     revision: i64,
     status: String,
     updated_at: String,
@@ -48,7 +49,8 @@ struct OrderSnapshot {
 fn snapshot_tx(conn: &Connection, order_id: &str) -> Result<OrderSnapshot, AppError> {
     conn.query_row(
         "SELECT user_id, channel_id, channel_revision, status, updated_at, amount_minor,
-                gateway_order_id
+                gateway_order_id, (SELECT gateway_kind FROM market_payment_channels
+                    WHERE id=market_topup_orders.channel_id)
          FROM market_topup_orders WHERE id = ?1",
         params![order_id],
         |row| {
@@ -60,6 +62,7 @@ fn snapshot_tx(conn: &Connection, order_id: &str) -> Result<OrderSnapshot, AppEr
                 updated_at: row.get(4)?,
                 amount_minor: row.get(5)?,
                 gateway_order_id: row.get(6)?,
+                gateway_kind: row.get(7)?,
             })
         },
     )
@@ -595,6 +598,29 @@ pub(super) struct ReverseRequest {
     pub(super) expected_shortfall_minor: Option<i64>,
 }
 
+// PerPay constructs ReverseRequest internally after its own refund review.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ExternalRefundRequest {
+    #[serde(default)]
+    refund_confirmed: bool,
+    expected_wallet_version: Option<i64>,
+    expected_reversed_minor: Option<i64>,
+    #[serde(flatten)]
+    reversal: ReverseRequest,
+}
+
+impl ReverseRequest {
+    pub(super) fn with_confirmation(&self, refund_confirmed: bool) -> ExternalRefundRequest {
+        ExternalRefundRequest {
+            reversal: self.clone(),
+            refund_confirmed,
+            expected_wallet_version: None,
+            expected_reversed_minor: None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReverseView {
@@ -604,18 +630,24 @@ pub(super) struct ReverseView {
     fee_minor: i64,
     from_wallet_minor: i64,
     shortfall_minor: i64,
+    wallet_version: i64,
+    reversed_minor: i64,
+    remaining_minor: i64,
+    refund_recorded: bool,
     reversed: bool,
 }
 
-fn apply_reversal_tx(
+pub(super) fn apply_reversal_tx(
     conn: &Connection,
     order_id: &str,
     actor: &str,
-    input: &ReverseRequest,
+    request: &ExternalRefundRequest,
     time: &str,
 ) -> Result<ReverseView, AppError> {
-    super::perpay::reject_order(conn, order_id)?;
-    reverse_tx(conn, order_id, actor, input, time, false)
+    let (id, _) = super::credited_order_tx(conn, order_id)?
+        .ok_or_else(|| AppError::Conflict("only a credited top-up can be reversed".into()))?;
+    super::perpay::reject_order(conn, &id)?;
+    reverse_tx(conn, &id, actor, request, time)
 }
 
 pub(super) fn perpay_reversal_tx(
@@ -628,55 +660,112 @@ pub(super) fn perpay_reversal_tx(
     if !super::perpay::is_order(conn, order_id)? {
         return Err(AppError::Conflict("PerPay order required".into()));
     }
-    reverse_tx(conn, order_id, actor, input, time, true)
+    reverse_tx(conn, order_id, actor, &input.with_confirmation(true), time)
+}
+
+/// One outside refund settles one order. The callers' BEGIN IMMEDIATE makes
+/// this check and `record_action_tx` one step. Chain hashes are compared
+/// without case, on every channel.
+fn check_refund_reference_tx(
+    conn: &Connection,
+    reference: &str,
+    own_order: Option<&str>,
+) -> Result<(), AppError> {
+    let used: Option<String> = conn
+        .query_row(
+            "SELECT order_id FROM market_topup_owner_actions
+             WHERE action='reverse_external_refund' AND evidence_reference=?1 COLLATE NOCASE
+               AND (?2 IS NULL OR order_id=?2)
+             UNION ALL SELECT id FROM market_topup_orders
+             WHERE ?2 IS NULL AND refund_reference=?1 COLLATE NOCASE
+             UNION ALL SELECT order_id FROM market_binance_pay_transfers
+             WHERE ?2 IS NULL AND outcome='refunded' AND outcome_reference=?1 COLLATE NOCASE
+             LIMIT 1",
+            params![reference, own_order],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error("check refund reference"))?;
+    if let Some(id) = used {
+        return Err(AppError::coded_conflict(
+            "topup_refund_reused",
+            format!("This refund reference was already used on order {id}."),
+            serde_json::json!({"orderId":id}),
+        ));
+    }
+    if own_order.is_some() {
+        return Ok(());
+    }
+    let incoming: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_binance_pay_transfers
+                 WHERE binance_order_id=?1 OR transaction_id=?1)
+               OR EXISTS(SELECT 1 FROM market_topup_receipts WHERE tx_id=?1 COLLATE NOCASE)",
+            params![reference],
+            |r| r.get(0),
+        )
+        .map_err(db_error("check incoming payment reference"))?;
+    if incoming {
+        return Err(AppError::coded_conflict(
+            "topup_refund_incoming",
+            "This is a payment reference. Enter the refund reference.",
+            serde_json::json!({}),
+        ));
+    }
+    Ok(())
 }
 
 fn reverse_tx(
     conn: &Connection,
     order_id: &str,
     actor: &str,
-    input: &ReverseRequest,
+    request: &ExternalRefundRequest,
     time: &str,
-    perpay: bool,
 ) -> Result<ReverseView, AppError> {
+    let input = &request.reversal;
     let snapshot = snapshot_tx(conn, order_id)?;
     if snapshot.status != "credited" {
         return Err(AppError::Conflict(
             "only a credited top-up can be reversed".into(),
         ));
     }
-    if input.amount_minor <= 0 || input.amount_minor > snapshot.amount_minor {
+    if input.amount_minor <= 0 {
         return Err(AppError::BadRequest(
             "reversal must be positive and at most the credited amount".into(),
         ));
     }
-    let reused: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM market_topup_owner_actions WHERE order_id = ?1 AND action = 'reverse_external_refund' AND evidence_reference = ?2)",
-        params![order_id, input.evidence_reference], |row| row.get(0)).map_err(db_error("check reversal reference"))?;
-    if reused {
-        return Err(AppError::Conflict(
-            "this external refund was already reversed".into(),
-        ));
-    }
-    let refund_recorded: bool = conn
+    let refund_case: Option<String> = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases
+            "SELECT id FROM market_finance_reconciliation_cases
              WHERE object_kind = 'topup' AND object_id = ?1
-               AND code = 'external_refund_recorded' AND status = 'open')",
+               AND code = 'external_refund_recorded' AND status = 'open'",
             params![order_id],
             |row| row.get(0),
         )
+        .optional()
         .map_err(db_error("check recorded gateway refund"))?;
-    // The PerPay decision already checked a matching refund reference or
-    // a verified withdrawal. A correction does not fabricate a refund record.
-    if !refund_recorded && !perpay {
-        return Err(AppError::Conflict(
-            "no DujiaoPay refund has been recorded for this top-up".into(),
+    if refund_case.is_none() && !request.refund_confirmed {
+        return Err(AppError::coded_conflict(
+            "topup_refund_unconfirmed",
+            "Confirm that the buyer has been refunded.",
+            serde_json::json!({}),
         ));
     }
-    let available_minor = crate::market_wallet::wallet_snapshot_tx(conn, &snapshot.user_id)?
-        .available_units
-        .max(0)
-        / crate::market_common::MONEY_UNITS_PER_MINOR;
+    // PerPay reserves references in its own two-step review.
+    let own_order = (snapshot.gateway_kind == "perpay").then_some(order_id);
+    check_refund_reference_tx(conn, &input.evidence_reference, own_order)?;
+    let reversed_minor = crate::market_wallet::topup_reversed_minor_tx(conn, order_id)?;
+    let remaining_minor = snapshot.amount_minor - reversed_minor;
+    if input.amount_minor > remaining_minor {
+        return Err(AppError::coded_conflict(
+            "topup_refund_exceeds_remaining",
+            "The amount exceeds the remaining payment.",
+            serde_json::json!({"remainingMinor":remaining_minor}),
+        ));
+    }
+    let wallet = crate::market_wallet::wallet_snapshot_tx(conn, &snapshot.user_id)?;
+    let available_minor =
+        wallet.available_units.max(0) / crate::market_common::MONEY_UNITS_PER_MINOR;
     let (principal_minor, fee_minor) =
         crate::market_wallet::topup_reversal_terms_tx(conn, order_id, input.amount_minor)?;
     let from_wallet_minor = principal_minor.min(available_minor);
@@ -687,10 +776,27 @@ fn reverse_tx(
         fee_minor,
         from_wallet_minor,
         shortfall_minor: principal_minor - from_wallet_minor,
+        wallet_version: wallet.version,
+        reversed_minor,
+        remaining_minor,
+        refund_recorded: refund_case.is_some(),
         reversed: false,
     };
     if input.dry_run {
         return Ok(view);
+    }
+    if request
+        .expected_wallet_version
+        .is_some_and(|v| v != wallet.version)
+        || request
+            .expected_reversed_minor
+            .is_some_and(|v| v != reversed_minor)
+    {
+        return Err(AppError::coded_conflict(
+            "MARKET_TOPUP_PREVIEW_CHANGED",
+            "Payment changed. Preview again.",
+            serde_json::json!({}),
+        ));
     }
     if input.expected_shortfall_minor != Some(view.shortfall_minor) {
         return Err(AppError::Conflict(
@@ -725,16 +831,32 @@ fn reverse_tx(
         &journal.id,
         time,
     )?;
-    resolve_order_cases_tx(conn, order_id, actor, &input.reason_code, time)?;
+    // A manual reversal must not dismiss another dispute on the same order.
+    if snapshot.gateway_kind == "perpay" {
+        resolve_order_cases_tx(conn, order_id, actor, &input.reason_code, time)?;
+    } else if let Some(case) = refund_case {
+        crate::market_reconcile::resolve_case_tx(conn, &case, actor, &input.reason_code, time)?;
+    }
     audit_tx(
         conn,
         actor,
-        "topup_external_refund_reversed",
+        if view.refund_recorded || snapshot.gateway_kind == "perpay" {
+            "topup_external_refund_reversed"
+        } else {
+            "topup_owner_refund_reversed"
+        },
         "topup",
         order_id,
         Some(&input.reason_code),
         time,
     )?;
+    view.reversed_minor += input.amount_minor;
+    view.remaining_minor -= input.amount_minor;
+    let remaining_credit = if view.remaining_minor == 0 {
+        0
+    } else {
+        crate::market_wallet::topup_reversal_terms_tx(conn, order_id, view.remaining_minor)?.0
+    };
     crate::market_notifications::enqueue_user_notification_tx(
         conn,
         "buyer",
@@ -745,7 +867,10 @@ fn reverse_tx(
         &format!("topup_reversed:{order_id}:{}", input.evidence_reference),
         serde_json::json!({
             "orderId": order_id,
-            "amountMinor": input.amount_minor,
+            "channel": snapshot.gateway_kind,
+            "reference": input.evidence_reference,
+            "fromWalletMinor": view.from_wallet_minor,
+            "remainingCreditMinor": remaining_credit,
             "status": "reversed",
         }),
         time,
@@ -757,20 +882,27 @@ pub(super) async fn reverse_external_refund(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(order_id): Path<String>,
-    Json(input): Json<ReverseRequest>,
+    Json(request): Json<ExternalRefundRequest>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = crate::market_finance_auth::write_owner_session(&state, &headers).await?;
+    let input = &request.reversal;
     if !valid_reason_code(&input.reason_code) || !valid_reference(&input.evidence_reference) {
         return Err(AppError::BadRequest(
             "reason code and evidence reference are required".into(),
         ));
+    }
+    // Two open previews of one refund must not both post.
+    if !input.dry_run
+        && (request.expected_wallet_version.is_none() || request.expected_reversed_minor.is_none())
+    {
+        return Err(AppError::BadRequest("preview the reversal first".into()));
     }
     let conn = state.store.conn.lock().await;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin top-up reversal"))?;
     crate::market_finance_auth::require_live_session_tx(&tx, &session, &now())?;
-    let view = apply_reversal_tx(&tx, &order_id, &session.user_id, &input, &now())?;
+    let view = apply_reversal_tx(&tx, &order_id, &session.user_id, &request, &now())?;
     tx.commit().map_err(db_error("commit top-up reversal"))?;
     Ok((no_store(), Json(view)))
 }
@@ -979,21 +1111,37 @@ mod tests {
                 dry_run: true,
                 expected_shortfall_minor: None,
             };
-            let preview =
-                apply_reversal_tx(&conn, "order", "owner", &request, "2026-10-04T00:00:00Z")
-                    .unwrap();
+            let preview = apply_reversal_tx(
+                &conn,
+                "order",
+                "owner",
+                &request.with_confirmation(false),
+                "2026-10-04T00:00:00Z",
+            )
+            .unwrap();
             let commit = ReverseRequest {
                 dry_run: false,
                 expected_shortfall_minor: Some(preview.shortfall_minor),
                 ..request
             };
-            fee_total +=
-                apply_reversal_tx(&conn, "order", "owner", &commit, "2026-10-04T00:00:00Z")
-                    .unwrap()
-                    .fee_minor;
+            fee_total += apply_reversal_tx(
+                &conn,
+                "order",
+                "owner",
+                &commit.with_confirmation(false),
+                "2026-10-04T00:00:00Z",
+            )
+            .unwrap()
+            .fee_minor;
             assert!(
-                apply_reversal_tx(&conn, "order", "owner", &commit, "2026-10-04T00:00:00Z")
-                    .is_err()
+                apply_reversal_tx(
+                    &conn,
+                    "order",
+                    "owner",
+                    &commit.with_confirmation(false),
+                    "2026-10-04T00:00:00Z"
+                )
+                .is_err()
             );
         }
         assert_eq!(fee_total, 25);
@@ -1006,6 +1154,140 @@ mod tests {
         assert_eq!(conn.query_row("SELECT SUM(signed_units) FROM market_journal_postings WHERE account_kind = 'platform_fee_revenue'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert!(crate::market_wallet::topup_reversal_terms_tx(&conn, "order", 1).is_err());
         crate::market_wallet::reconcile_wallet_tx(&conn, "buyer").unwrap();
+    }
+
+    #[test]
+    fn external_refund_needs_confirmation_and_two_parts_restore_the_fee() {
+        let c = memory();
+        seed_terms(&c, "review_required", 475, 25);
+        apply_manual_credit_tx(
+            &c,
+            "order",
+            "owner",
+            &credit_request(false),
+            &loaded(),
+            &claimed_gateway(),
+            &now(),
+        )
+        .unwrap();
+        let mut request: ExternalRefundRequest = serde_json::from_value(serde_json::json!({
+            "amountMinor": 110, "evidenceReference": "refund-001", "reasonCode": "refunded", "dryRun": true
+        })).unwrap();
+        let apply = |r: &ExternalRefundRequest| apply_reversal_tx(&c, "order", "owner", r, &now());
+        assert_eq!(
+            apply(&request).err().unwrap().code(),
+            Some("topup_refund_unconfirmed")
+        );
+        request.refund_confirmed = true;
+        let preview = apply(&request).unwrap();
+        assert_eq!(
+            (
+                preview.reversed_minor,
+                preview.remaining_minor,
+                preview.refund_recorded
+            ),
+            (0, 500, false)
+        );
+        assert_eq!((preview.from_wallet_minor, preview.fee_minor), (104, 6));
+        request.reversal.dry_run = false;
+        request.reversal.expected_shortfall_minor = Some(0);
+        request.expected_wallet_version = Some(preview.wallet_version + 1);
+        assert_eq!(
+            apply(&request).err().unwrap().code(),
+            Some("MARKET_TOPUP_PREVIEW_CHANGED")
+        );
+        request.expected_wallet_version = Some(preview.wallet_version);
+        apply(&request).unwrap();
+        assert!(apply(&request).is_err());
+        let order = super::super::read_topup(&c, "order", "buyer").unwrap();
+        assert_eq!(
+            (order.reversed_minor, order.reversed_credit_minor),
+            (110, 104)
+        );
+        request.reversal.amount_minor = 390;
+        request.reversal.evidence_reference = "refund-002".into();
+        request.expected_wallet_version = None;
+        request.expected_reversed_minor = Some(110);
+        let second = apply(&request).unwrap();
+        assert_eq!(preview.fee_minor + second.fee_minor, 25);
+        assert_eq!(
+            crate::market_wallet::wallet_snapshot_tx(&c, "buyer")
+                .unwrap()
+                .posted_units,
+            0
+        );
+        request.reversal.amount_minor = 1;
+        request.reversal.evidence_reference = "refund-003".into();
+        assert!(apply(&request).is_err());
+        assert_eq!(
+            crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn concurrent_partial_refund_submissions_post_once() {
+        let dir = crate::test_support::TestDirectory::new().unwrap();
+        let path = dir.path().join("refund.sqlite");
+        let c = crate::test_support::database_at(&path).unwrap();
+        seed(&c, "review_required");
+        apply_manual_credit_tx(
+            &c,
+            "order",
+            "owner",
+            &credit_request(false),
+            &loaded(),
+            &claimed_gateway(),
+            &now(),
+        )
+        .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let request = ReverseRequest {
+            amount_minor: 100,
+            evidence_reference: "refund-race".into(),
+            reason_code: "refunded".into(),
+            dry_run: false,
+            expected_shortfall_minor: Some(0),
+        };
+        std::thread::scope(|scope| {
+            let submit = || {
+                let db = Connection::open(&path).unwrap();
+                db.pragma_update(None, "busy_timeout", 5000_i64).unwrap();
+                barrier.wait();
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                let result = apply_reversal_tx(
+                    &tx,
+                    "order",
+                    "owner",
+                    &request.with_confirmation(true),
+                    &now(),
+                );
+                if result.is_ok() {
+                    tx.commit().unwrap();
+                }
+                result.is_ok()
+            };
+            let a = scope.spawn(submit);
+            let b = scope.spawn(submit);
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
+        assert_eq!(
+            super::super::read_topup(&c, "order", "buyer")
+                .unwrap()
+                .reversed_credit_minor,
+            100
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM market_notification_outbox WHERE event_kind='topup_reversed'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1050,7 +1332,14 @@ mod tests {
         };
         // No recorded gateway refund: refused.
         assert!(
-            apply_reversal_tx(&conn, "order", "owner", &request, "2026-10-04T00:00:00Z").is_err()
+            apply_reversal_tx(
+                &conn,
+                "order",
+                "owner",
+                &request.with_confirmation(false),
+                "2026-10-04T00:00:00Z"
+            )
+            .is_err()
         );
         conn.execute(
             "INSERT INTO market_finance_reconciliation_cases
@@ -1077,12 +1366,36 @@ mod tests {
             ..request.clone()
         };
         assert!(matches!(
-            apply_reversal_tx(&conn, "order", "owner", &stale, "2026-10-04T00:00:00Z"),
+            apply_reversal_tx(
+                &conn,
+                "order",
+                "owner",
+                &stale.with_confirmation(false),
+                "2026-10-04T00:00:00Z"
+            ),
             Err(AppError::Conflict(_))
         ));
-        let view =
-            apply_reversal_tx(&conn, "order", "owner", &request, "2026-10-04T00:00:00Z").unwrap();
+        let view = apply_reversal_tx(
+            &conn,
+            "order",
+            "owner",
+            &request.with_confirmation(false),
+            "2026-10-04T00:00:00Z",
+        )
+        .unwrap();
         assert_eq!((view.from_wallet_minor, view.shortfall_minor), (200, 300));
+        let order = super::super::read_topup(&conn, "order", "buyer").unwrap();
+        assert_eq!(
+            (order.reversed_minor, order.reversed_credit_minor),
+            (500, 200)
+        );
+        let payload: String = conn.query_row("SELECT payload_json FROM market_notification_outbox WHERE event_kind='topup_reversed' AND mandatory=1", [], |r| r.get(0)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["fromWalletMinor"], 200);
+        assert_eq!(payload["remainingCreditMinor"], 0);
+        assert_eq!(payload["reference"], "djp-refund-1");
+        assert!(payload.get("shortfallMinor").is_none());
+        assert_eq!(conn.query_row("SELECT SUM(signed_units) FROM market_journal_postings WHERE account_kind='owner_loss'", [], |r| r.get::<_, i64>(0)).unwrap(), 300 * crate::market_common::MONEY_UNITS_PER_MINOR);
         let wallet = crate::market_wallet::wallet_snapshot_tx(&conn, "buyer").unwrap();
         assert_eq!(wallet.available_units, 0);
         crate::market_wallet::reconcile_wallet_tx(&conn, "buyer").unwrap();
@@ -1095,7 +1408,14 @@ mod tests {
             .unwrap();
         assert_eq!(open, 0);
         assert!(
-            apply_reversal_tx(&conn, "order", "owner", &request, "2026-10-04T00:00:00Z").is_err()
+            apply_reversal_tx(
+                &conn,
+                "order",
+                "owner",
+                &request.with_confirmation(false),
+                "2026-10-04T00:00:00Z"
+            )
+            .is_err()
         );
     }
 }

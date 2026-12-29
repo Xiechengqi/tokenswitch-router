@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { notificationBadge, todoHref } from "./market-todos";
+import { financeDeskHref, financeDeskLocation } from "./finance-navigation";
+
+test("a possible refund opens only its top-up on the finance desk", () => {
+  const url = new URL(financeDeskHref("cases", "credited-1"), "https://router.test");
+  assert.deepEqual(financeDeskLocation(url.searchParams), { view: "cases", orderId: "credited-1" });
+  url.searchParams.set("topup", "../other");
+  assert.equal(financeDeskLocation(url.searchParams).orderId, null);
+});
 
 test("the badge counts work even after marking everything read", () => {
   assert.equal(notificationBadge(3, 108), "3");
