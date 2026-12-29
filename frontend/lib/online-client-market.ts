@@ -276,6 +276,11 @@ export function clientLeaseTerm(lease: ClientLeaseTermFields & { state: string; 
     : { labelKey: "clientMarket.term.noEnd", params: {} };
 }
 
+/** Rent comes back only when the seller takes the Client before the paid month ends. */
+export function clientReclaimBannerKey(reclaimAt: number, paidThrough?: number | null) {
+  return paidThrough && reclaimAt < paidThrough ? "clientMarket.mine.reclaimBanner" as const : "clientMarket.mine.reclaimAtEndBanner" as const;
+}
+
 /** `clientLeaseTerm` as text, with the caller's own date and duration formats. */
 export function clientLeaseTermText(
   term: ClientLeaseTerm | null,

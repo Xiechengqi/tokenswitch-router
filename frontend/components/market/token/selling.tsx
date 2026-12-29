@@ -16,6 +16,7 @@ import {
   offerPrice,
   offersOf,
   offerText,
+  officialOffers,
   recentOffers,
   supplyGroups,
   supplyState,
@@ -71,6 +72,7 @@ import {
   money,
   money2,
   muted,
+  OfficialPriceLine,
   requestText,
   providerName,
   sum,
@@ -930,6 +932,7 @@ export function Selling({
   // What this seller can sell, at the price of the supplier behind it.
   const sold = all.flat().filter((s) => s.reason !== "model_mismatch" && (s.authorized || s.available));
   const changes = all.flatMap(([s]) => recentOffers(s));
+  const official = new Map(all.flatMap(([s]) => Object.entries(officialOffers(s) ?? {})));
   const priced = catalog.models.filter(
     (m) => m.price && sold.some((s) => s.model === m.model && s.providerType === m.supplier),
   );
@@ -1204,6 +1207,7 @@ export function Selling({
                     {offerPrice(w, m.coefficientPpm, catalog.commissionBps,
                       changes.find((v) => v.model === m.model && v.supplier === m.supplier && v.toPpm === m.coefficientPpm))}
                   </p>
+                  <OfficialPriceLine change={official.get(m.model)} />
                   <Tariff price={m.price} ppm={m.coefficientPpm} netBps={10000 - catalog.commissionBps} />
                 </div>
               ))}

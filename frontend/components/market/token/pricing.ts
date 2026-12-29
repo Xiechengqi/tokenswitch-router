@@ -3,6 +3,35 @@ import type { KeyScope, Model, Price, Rates, Words } from "./common";
 
 type Offers = { models: Pick<Model, "model" | "supplier" | "coefficientPpm" | "price">[] };
 
+export type OfficialChange = { from: Record<string, string>; to: Record<string, string>; atMs: number };
+
+export const shortDay = (w: Words, ms: number) =>
+  new Date(ms).toLocaleDateString(w("zh-CN", "en-US"), { month: "short", day: "numeric", timeZone: "UTC" });
+
+export function officialPriceText(w: Words, change?: OfficialChange | null, now = Date.now()) {
+  if (!change || change.atMs > now || now - change.atMs >= 7 * 86_400_000) return;
+  const labels: Record<string, string> = {
+    read: w("缓存读取", "cache read"),
+    "5m": w("缓存写入 5 分钟", "5m cache write"),
+    "1h": w("缓存写入 1 小时", "1h cache write"),
+  };
+  const prices = (values: Record<string, string>) => Object.entries(values).map(([key, value]) => {
+    const [tier, field] = key.split("/");
+    return [tier === "long" && w("长上下文", "long context"), labels[field], value].filter(Boolean).join(" ");
+  }).join(w("、", ", "));
+  const day = shortDay(w, change.atMs);
+  const from = prices(change.from);
+  const to = prices(change.to);
+  return w(`官方价 ${day} 从 ${from} 变成 ${to}`, `List price changed from ${from} to ${to} on ${day}`);
+}
+
+export function priceError(w: Words, error: Error & { code?: string; details?: Record<string, unknown> }) {
+  const model = error.details?.model;
+  return error.code === "market_price_unavailable" && typeof model === "string"
+    ? w(`${model} 缺少官方价。请先补价或关闭这个模型。`, `${model} has no list price. Add a price or disable the model.`)
+    : error.message;
+}
+
 type Unit = "折" | "%";
 /** null means empty (inherit or uncapped), undefined means invalid. */
 export type DiscountDraft = { ppm: number | null | undefined; text?: string; unit?: Unit };

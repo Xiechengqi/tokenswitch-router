@@ -3,11 +3,36 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import type { Price, Rates } from "./common";
 import {
-  allowsOffer, discountText, editDiscount, estimate100M, listPriceText, priceBadge, rate, scopeTags, sellerPrice,
+  allowsOffer, discountText, editDiscount, estimate100M, listPriceText, officialPriceText, priceBadge, priceError, rate, scopeTags, sellerPrice,
 } from "./pricing";
 
 const zh = (value: string) => value;
 const en = (_: string, value: string) => value;
+
+test("the price drawer and model settings display the recorded prices for seven UTC days", () => {
+  const atMs = Date.UTC(2026, 11, 1, 23, 59);
+  const change = { atMs, from: { base: "$4 / $20" }, to: { base: "$5 / $30" } };
+  assert.equal(officialPriceText(zh, change, atMs), "官方价 12月1日 从 $4 / $20 变成 $5 / $30");
+  assert.equal(officialPriceText(en, change, atMs + 1), "List price changed from $4 / $20 to $5 / $30 on Dec 1");
+  for (const w of [zh, en]) {
+    assert.equal(officialPriceText(w, null, atMs), undefined);
+    assert.equal(officialPriceText(w, change, atMs - 1), undefined);
+    assert.equal(officialPriceText(w, change, atMs + 7 * 86400000), undefined);
+    const cache = { atMs, from: { "long/read": "$3" }, to: { "long/read": "$1.50" } };
+    assert.ok(officialPriceText(w, cache, atMs)?.includes(w("长上下文 缓存读取 $3", "long context cache read $3")));
+  }
+  for (const file of ["model-drawer", "settings"]) {
+    const source = readFileSync(new URL(`./${file}.tsx`, import.meta.url), "utf8");
+    assert.match(source, /<OfficialPriceLine change=\{.*officialChange\}/);
+  }
+});
+
+test("settings identifies the unpriced model and preserves other errors", () => {
+  const error = Object.assign(new Error("No price"), { code: "market_price_unavailable", details: { model: "astra" } });
+  assert.equal(priceError(zh, error), "astra 缺少官方价。请先补价或关闭这个模型。");
+  assert.equal(priceError(en, error), "astra has no list price. Add a price or disable the model.");
+  assert.equal(priceError(zh, new Error("refresh")), "refresh");
+});
 
 test("both input units preserve every digit of a saved price", () => {
   for (const unit of ["折", "%"] as const) {

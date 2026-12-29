@@ -179,6 +179,7 @@ export default {
  "clientMarket.mine.orderOpening": "Rental submitted. The workspace is opening.",
  "clientMarket.mine.ordered": "Rental submitted.",
  "clientMarket.mine.provisioning": "The seller's Client is switching to your workspace. This usually takes a minute.",
+ "clientMarket.mine.reclaimAtEndBanner": "The seller will reclaim this Client on {date} and won’t renew it. You can use it until then. Your data will be deleted, so back it up first.",
  "clientMarket.mine.reclaimBanner": "The seller will reclaim this Client on {date}. Unused rent is returned to your balance.",
  "clientMarket.mine.reclaimNote": "Seller's note: {note}",
  "clientMarket.mine.reclaimReason": "Reason: {reason}.",

@@ -28,6 +28,17 @@ pub(super) struct Product {
 }
 
 impl Product {
+    pub fn same_terms(&self, old: &Self) -> bool {
+        self.model == old.model
+            && self.price_key == old.price_key
+            && self.sources == old.sources
+            && self.enabled == old.enabled
+            && self.effective == old.effective
+            && self
+                .sources
+                .keys()
+                .all(|id| self.coefficient(id) == old.coefficient(id))
+    }
     /// What a buyer pays through this supplier, in millionths of list price.
     pub fn coefficient(&self, supplier: &str) -> Option<i64> {
         self.sources
@@ -101,6 +112,21 @@ pub(super) fn terms(
         p.revision,
         &crate::market_commission::terms_at_tx(c, &time(now)?)?,
     )
+}
+
+/// Keep the public purchasing error generic. In settings, identify the row to fix.
+pub(super) fn require_price(c: &Connection, store: &AppStore, p: &Product, ts: i64) -> Result<()> {
+    match terms(c, store, p, ts) {
+        Err(AppError::Coded {
+            code: "market_price_unavailable",
+            ..
+        }) => Err(AppError::coded_bad_request(
+            "market_price_unavailable",
+            format!("No complete list price for {}", p.model),
+            json!({"model":p.model}),
+        )),
+        other => other.map(|_| ()),
+    }
 }
 
 pub(super) fn date(s: &str) -> Option<i64> {
