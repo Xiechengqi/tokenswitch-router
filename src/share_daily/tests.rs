@@ -2434,29 +2434,59 @@ fn manual_claim_only_informs_an_active_seller_on_a_new_filing() {
         c.execute("INSERT INTO share_daily_claims(id,subscription_id,buyer_user_id,day,reason,opened_ms,resolved_ms,resolution)
             VALUES('rejected-'||?1,?2,'ann',?3-?1,'old',?4-2,?4-1,'reject')", params![i,sub,day,ts]).unwrap();
     }
-    let open = |day| atomic(&c, |c| claims::open(c, &buyer("ann"), &sub, day, "slow", "", ts)).unwrap();
+    let open = |day| {
+        atomic(&c, |c| {
+            claims::open(c, &buyer("ann"), &sub, day, "slow", "", ts)
+        })
+        .unwrap()
+    };
     let id = open(day);
     // A pre-upgrade claim has no snapshot or seller notification yet.
-    c.execute("UPDATE share_daily_settlements SET payout='disputed' WHERE day=?1", params![day+1]).unwrap();
-    c.execute("INSERT INTO share_daily_claims(id,subscription_id,buyer_user_id,day,reason,opened_ms)
-        VALUES('old',?1,'ann',?2,'old body',?3)", params![sub,day+1,ts]).unwrap();
-    c.execute("INSERT INTO market_claim_feedback(market,claim_id,seller,deadline_ms)
-        VALUES('share','old','seller',?1)", params![ts+3*DAY_MS]).unwrap();
+    c.execute(
+        "UPDATE share_daily_settlements SET payout='disputed' WHERE day=?1",
+        params![day + 1],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO share_daily_claims(id,subscription_id,buyer_user_id,day,reason,opened_ms)
+        VALUES('old',?1,'ann',?2,'old body',?3)",
+        params![sub, day + 1, ts],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO market_claim_feedback(market,claim_id,seller,deadline_ms)
+        VALUES('share','old','seller',?1)",
+        params![ts + 3 * DAY_MS],
+    )
+    .unwrap();
     for key in [&*id, "old"] {
         atomic(&c, |c| Share.tick(c, key, ts + 1)).unwrap();
         atomic(&c, |c| Share.tick(c, key, ts + 2 * DAY_MS)).unwrap();
     }
     assert!(crate::market_todos::find(&c, "seller", false, ts + 2, "share_claim").is_null());
-    assert_eq!(total(&c, "SELECT count(*) FROM market_claim_feedback WHERE response='manual' AND notified=0"), 2);
-    let payload: String = c.query_row("SELECT payload_json FROM market_notification_outbox
-        WHERE recipient_user_id='seller' AND dedupe_key=?1", params![format!("share_daily_claim:{id}:manual")], |r| r.get(0)).unwrap();
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM market_claim_feedback WHERE response='manual' AND notified=0"
+        ),
+        2
+    );
+    let payload: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox
+        WHERE recipient_user_id='seller' AND dedupe_key=?1",
+            params![format!("share_daily_claim:{id}:manual")],
+            |r| r.get(0),
+        )
+        .unwrap();
     let notice: Value = serde_json::from_str(&payload).unwrap();
     let holds = checked_holds(&c, "seller");
     let hold = holds.iter().find(|h| h["claimId"] == id).unwrap();
     assert_eq!(notice["stage"], "manual");
     assert_eq!(notice["amountUnits"], hold["heldUnits"]);
     assert!(notice.get("deadlineMs").is_none());
-    c.execute("UPDATE users SET status='disabled' WHERE id='seller'", []).unwrap();
+    c.execute("UPDATE users SET status='disabled' WHERE id='seller'", [])
+        .unwrap();
     open(day + 2);
     assert_eq!(note_count(&c, "seller", "share_daily_claim"), 1);
 }

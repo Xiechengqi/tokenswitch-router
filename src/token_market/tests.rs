@@ -4483,9 +4483,19 @@ fn token_timeout_on_two_connections_posts_once_and_a_withdrawal_keeps_the_due_da
         c.query_row("SELECT count(*) FROM market_notification_outbox WHERE event_kind=?1 AND recipient_user_id=?2",params![kind,user],|r|r.get::<_,i64>(0)).unwrap()
     };
     assert_eq!(count("token_claim", "s"), 2);
-    assert_eq!(crate::market_provider_finance::checked_holds(&c, "s")[0]["claimId"], id);
-    assert_eq!(c.query_row("SELECT notified FROM market_claim_feedback WHERE claim_id=?1",
-        params![id], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    assert_eq!(
+        crate::market_provider_finance::checked_holds(&c, "s")[0]["claimId"],
+        id
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT notified FROM market_claim_feedback WHERE claim_id=?1",
+            params![id],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
     let before = wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units;
     assert!(
         concurrent_writes::<2, _>(&c, |w, _| Token.tick(w, &id, due))
@@ -4566,11 +4576,19 @@ fn three_owner_dismissals_and_an_unavailable_seller_skip_automatic_refunds() {
     assert_eq!(Token.selling(&c, "s").unwrap()["items"], json!([]));
     assert!(crate::market_todos::find(&c, "s", false, T + 4300, "token_claim").is_null());
     let (_, paid, fee) = billed(&c, &manual);
-    let notices: i64 = c.query_row("SELECT count(*) FROM market_notification_outbox
+    let notices: i64 = c
+        .query_row(
+            "SELECT count(*) FROM market_notification_outbox
         WHERE recipient_user_id='s' AND dedupe_key=?1 AND payload_json->>'stage'='manual'
         AND payload_json->>'amountUnits'=?2 AND payload_json->>'day'=?3",
-        params![format!("token_claim:{manual}:manual"), (paid-fee).to_string(), T/86400000],
-        |r| r.get(0)).unwrap();
+            params![
+                format!("token_claim:{manual}:manual"),
+                (paid - fee).to_string(),
+                T / 86400000
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(notices, 1);
     assert!(
         atomic(&c, |c| Token.respond(

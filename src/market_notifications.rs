@@ -1549,8 +1549,14 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
         return Some(LocalizedCopy {
             title_zh: "买家提出申诉".into(),
             title_en: "Buyer filed a claim".into(),
-            zh: format!("买家对 {} 提出申诉，由站长处理，你不用操作。{amount} 先冻结。", subject("%-m月%-d日")),
-            en: format!("A buyer filed a claim for {}. The site admin will decide. No action needed. {amount} is on hold.", subject("%b %-d")),
+            zh: format!(
+                "买家对 {} 提出申诉，由站长处理，你不用操作。{amount} 先冻结。",
+                subject("%-m月%-d日")
+            ),
+            en: format!(
+                "A buyer filed a claim for {}. The site admin will decide. No action needed. {amount} is on hold.",
+                subject("%b %-d")
+            ),
         });
     }
     let amount = dollars(p);

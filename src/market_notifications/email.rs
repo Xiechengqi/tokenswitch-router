@@ -285,8 +285,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
-    let seller_claim = matches!(item.event_kind.as_str(), "share_daily_claim" | "token_claim")
-        && field(&item.payload, "role") == Some("provider");
+    let seller_claim = matches!(
+        item.event_kind.as_str(),
+        "share_daily_claim" | "token_claim"
+    ) && field(&item.payload, "role") == Some("provider");
     if seller_claim && item.payload["stage"] == "manual" {
         url.set_path("/account/provider-settings/");
         url.query_pairs_mut().append_pair("tab", "income");

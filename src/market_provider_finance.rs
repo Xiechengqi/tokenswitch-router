@@ -614,8 +614,14 @@ async fn list_holds(
 #[cfg(test)]
 pub(crate) fn checked_holds(conn: &Connection, seller: &str) -> Vec<serde_json::Value> {
     let holds = holds_tx(conn, seller).unwrap();
-    let total = holds.iter().map(|h| h["heldUnits"].as_str().unwrap().parse::<i64>().unwrap()).sum::<i64>();
-    assert_eq!(total, finance_tx(conn, seller).unwrap().summary.restricted_units);
+    let total = holds
+        .iter()
+        .map(|h| h["heldUnits"].as_str().unwrap().parse::<i64>().unwrap())
+        .sum::<i64>();
+    assert_eq!(
+        total,
+        finance_tx(conn, seller).unwrap().summary.restricted_units
+    );
     holds
 }
 
@@ -955,7 +961,9 @@ mod tests {
 
     #[test]
     fn seller_holds_cover_each_frozen_income_once_and_exclude_private_details() {
-        use crate::market_finance::{active_earning_holds_tx, hold_contract_earnings_tx, record_metered_delivery_tx};
+        use crate::market_finance::{
+            active_earning_holds_tx, hold_contract_earnings_tx, record_metered_delivery_tx,
+        };
         let c = crate::test_support::database().unwrap();
         let day = 20_001;
         for id in ["waiting", "manual", "declined", "orphan"] {
@@ -980,13 +988,21 @@ mod tests {
                 VALUES('token','order','seller','model',5678,'{\"secret\":1}');").unwrap();
         let at = "2024-10-01T00:00:00Z";
         let end = "2024-10-01T00:00:01Z";
-        record_metered_delivery_tx(&c, "share", "old", "slice", "buyer", "seller", at, end, 86_400, at).unwrap();
+        record_metered_delivery_tx(
+            &c, "share", "old", "slice", "buyer", "seller", at, end, 86_400, at,
+        )
+        .unwrap();
         hold_contract_earnings_tx(&c, "old", "service_missing", at).unwrap();
         hold_contract_earnings_tx(&c, "old", "manual", end).unwrap();
 
         let holds = checked_holds(&c, "seller");
         assert_eq!(holds.len(), 7);
-        let by_ref = |id: &str| holds.iter().find(|h| h["reasonRef"] == id && h["reasonKind"] != "other").unwrap();
+        let by_ref = |id: &str| {
+            holds
+                .iter()
+                .find(|h| h["reasonRef"] == id && h["reasonKind"] != "other")
+                .unwrap()
+        };
         for id in ["waiting", "manual", "declined"] {
             let h = by_ref(id);
             assert_eq!(h["reasonKind"], "claim");
@@ -1011,7 +1027,11 @@ mod tests {
         assert_eq!(by_ref("a")["reasonKind"], "review");
         assert_eq!(by_ref("a")["lots"], 2);
         assert_eq!(by_ref("a")["heldUnits"], "180000");
-        assert!(holds.iter().any(|h| h["reasonKind"] == "other" && h["heldUnits"] == "360000"));
+        assert!(
+            holds
+                .iter()
+                .any(|h| h["reasonKind"] == "other" && h["heldUnits"] == "360000")
+        );
         assert_eq!(by_ref("old")["reasonKind"], "service_missing");
         assert_eq!(by_ref("old")["heldUnits"], "86400");
         for scope in [None, Some("seller")] {
@@ -1021,17 +1041,37 @@ mod tests {
             assert!(admin.iter().all(|h| h.held_units == 86_400));
         }
         // A disputed payment without a hold record is still a buyer dispute.
-        c.execute_batch("SAVEPOINT dispute;
+        c.execute_batch(
+            "SAVEPOINT dispute;
             UPDATE market_provider_earning_holds SET released_at='2024-10-02T00:00:00Z';
-            UPDATE market_provider_earning_lots SET held_units=0,disputed=1;").unwrap();
-        let dispute = checked_holds(&c, "seller").into_iter().find(|h| h["reasonRef"] == "income").unwrap();
+            UPDATE market_provider_earning_lots SET held_units=0,disputed=1;",
+        )
+        .unwrap();
+        let dispute = checked_holds(&c, "seller")
+            .into_iter()
+            .find(|h| h["reasonRef"] == "income")
+            .unwrap();
         assert_eq!(dispute["reasonKind"], "dispute");
         assert_eq!(dispute["heldUnits"], "86400");
-        c.execute_batch("ROLLBACK TO dispute; RELEASE dispute;").unwrap();
+        c.execute_batch("ROLLBACK TO dispute; RELEASE dispute;")
+            .unwrap();
         assert!(checked_holds(&c, "another-seller").is_empty());
         let wire = json!(holds).to_string();
-        for field in ["buyer", "buyer@example.test", "private-body", "private-reply", "private-actor",
-            "internal-note", "internal-cause", "secret", "risk", "reason\"", "actor", "note\"", "email"] {
+        for field in [
+            "buyer",
+            "buyer@example.test",
+            "private-body",
+            "private-reply",
+            "private-actor",
+            "internal-note",
+            "internal-cause",
+            "secret",
+            "risk",
+            "reason\"",
+            "actor",
+            "note\"",
+            "email",
+        ] {
             assert!(!wire.contains(field), "seller response contains {field}");
         }
 
@@ -1040,7 +1080,11 @@ mod tests {
             UPDATE token_market_claims SET resolution='dismissed',resolved_ms=3 WHERE order_id='order';").unwrap();
         let holds = checked_holds(&c, "seller");
         assert!(!holds.iter().any(|h| h["claimId"] == "order"));
-        assert!(holds.iter().any(|h| h["reasonKind"] == "review" && h["lots"] == 3));
+        assert!(
+            holds
+                .iter()
+                .any(|h| h["reasonKind"] == "review" && h["lots"] == 3)
+        );
     }
 
     #[test]
@@ -1084,7 +1128,10 @@ mod tests {
         assert_eq!(partial.restricted_units, 90_000);
         assert_eq!(partial.pending_units, 90_000);
         assert_eq!(partial.unlock_at, day.unlock_at);
-        assert_eq!(partial.restricted_units + partial.pending_units + day.credited_units, partial.net_units);
+        assert_eq!(
+            partial.restricted_units + partial.pending_units + day.credited_units,
+            partial.net_units
+        );
         assert_eq!(day.token_units, direct.0 - direct.1);
         assert_eq!(
             (

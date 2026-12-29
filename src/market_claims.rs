@@ -164,13 +164,17 @@ impl Market {
         // request for a refund still quotes what the buyer paid.
         data["amountUnits"] = if stage == "manual" {
             let sql = match self {
-                Share => "SELECT sum(d.fee_units-d.refund_units-d.commission_units)
+                Share => {
+                    "SELECT sum(d.fee_units-d.refund_units-d.commission_units)
                     FROM share_daily_claims k JOIN share_daily_settlements d
                     ON d.subscription_id=k.subscription_id AND d.day=k.day
-                    WHERE k.id=?1 AND d.payout='disputed'",
+                    WHERE k.id=?1 AND d.payout='disputed'"
+                }
                 Token => "SELECT paid_units-fee_units FROM token_market_orders WHERE id=?1",
             };
-            c.query_row(sql, params![id], |r| r.get::<_, i64>(0))?.to_string().into()
+            c.query_row(sql, params![id], |r| r.get::<_, i64>(0))?
+                .to_string()
+                .into()
         } else {
             c.query_row(
                 "SELECT json_extract(facts_json,'$.amountUnits') FROM market_claim_feedback WHERE market=?1 AND claim_id=?2",
