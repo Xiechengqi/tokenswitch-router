@@ -448,3 +448,19 @@ test("finance hold notices use the localized state and open the wallet", () => {
     assert.equal(notificationHref(entry), "/account/wallet/");
   }
 });
+
+test("Binance payment outcomes use bilingual wallet receipts and the local order link", () => {
+  for (const [eventKind, titleZh, title] of [
+    ["topup_credited_received", "充值已更正", "Top-up corrected"],
+    ["topup_refunded", "付款已在币安退回", "Payment returned on Binance"],
+    ["topup_duplicate_payment", "重复付款核对中", "Extra payment under review"],
+  ]) {
+    const payload = { titleZh, title, summaryEn: "Payment details", summaryZh: "付款详情", url: "https://evil.invalid" };
+    const entry = { ...item, eventKind, objectId: "correction/1", payload };
+    assert.equal(messages["zh-CN"][notificationTypeKey(eventKind)], titleZh);
+    assert.equal(messages.en[notificationKindKey(eventKind)], title);
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title, summary: payload.summaryEn });
+    assert.equal(notificationHref(entry), "/wallet-checkout/?topup=correction%2F1");
+  }
+});

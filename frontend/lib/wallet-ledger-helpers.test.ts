@@ -90,7 +90,7 @@ test("each bill has buyer-facing English and Chinese names, a filter and a desti
     ["service_dispute", "all", null],
     ["earning_conversion", "all", income],
     ["earning_conversion", "client", income],
-    ["topup", "topup", null],
+    ["topup", "topup", "/wallet-checkout/?topup=sub%2F1"],
     ["topup_reversal", "topup", null],
     ["external_refund", "all", null],
     ["transfer_in", "transfer", null],

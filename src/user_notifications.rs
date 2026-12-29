@@ -215,6 +215,9 @@ fn feed_tx(
             || matches!(
                 item.event_kind.as_str(),
                 "finance_hold"
+                    | "topup_credited_received"
+                    | "topup_refunded"
+                    | "topup_duplicate_payment"
                     | "market_sold"
                     | "seller_income_week"
                     | "market_maintenance"

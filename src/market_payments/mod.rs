@@ -3717,6 +3717,12 @@ struct TopupView {
     paid_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     perpay: Option<perpay::BuyerOrder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrects_order_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    correction_order_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    binance_payments: Vec<binance_pay::BuyerPayment>,
     /// Four-state buyer projection with at most one action; see `buyer_view`.
     buyer_view: buyer_view::BuyerTopupView,
     /// True when create returned an existing payable order instead of a new one.
@@ -3782,7 +3788,9 @@ const TOPUP_VIEW_SQL: &str = "SELECT id, channel_id, amount_minor, status,
         platform_fee_minor, platform_fee_rate_bps, wallet_policy_version,
         (SELECT q.cny_fen FROM market_perpay_quotes q WHERE q.quote_id=market_topup_orders.quote_id),
         gateway_expires_at, (SELECT p.received_fen FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),
-        (SELECT p.review_reason FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id)
+        (SELECT p.review_reason FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),
+        corrects_order_id, (SELECT c.id FROM market_topup_orders c
+            WHERE c.corrects_order_id = market_topup_orders.id AND c.user_id = market_topup_orders.user_id)
      FROM market_topup_orders";
 
 fn topup_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<TopupView> {
@@ -3819,6 +3827,9 @@ fn topup_view_fields(
         platform_fee_minor: row.get(20)?,
         platform_fee_rate_bps: row.get(21)?,
         policy_version: row.get(22)?,
+        corrects_order_id: row.get(27)?,
+        correction_order_id: row.get(28)?,
+        binance_payments: Vec::new(),
         perpay: match row.get::<_, Option<i64>>(23)? {
             Some(cny_amount_fen) => Some(perpay::BuyerOrder {
                 cny_amount_fen,
@@ -3859,18 +3870,21 @@ fn topup_view_fields(
 }
 
 fn read_topup(conn: &Connection, order_id: &str, user_id: &str) -> Result<TopupView, AppError> {
-    conn.query_row(
-        &format!("{TOPUP_VIEW_SQL} WHERE id = ?1 AND user_id = ?2"),
-        params![order_id, user_id],
-        topup_view_row,
-    )
-    .map_err(|error| {
-        if matches!(error, crate::db::Error::QueryReturnedNoRows) {
-            AppError::NotFound("top-up order not found".into())
-        } else {
-            AppError::Internal(format!("read top-up order failed: {error}"))
-        }
-    })
+    let mut view = conn
+        .query_row(
+            &format!("{TOPUP_VIEW_SQL} WHERE id = ?1 AND user_id = ?2"),
+            params![order_id, user_id],
+            topup_view_row,
+        )
+        .map_err(|error| {
+            if matches!(error, crate::db::Error::QueryReturnedNoRows) {
+                AppError::NotFound("top-up order not found".into())
+            } else {
+                AppError::Internal(format!("read top-up order failed: {error}"))
+            }
+        })?;
+    binance_pay::buyer_payments_tx(conn, &mut view)?;
+    Ok(view)
 }
 
 /// Bind a create result. A stopped or cancel-requested order still records
@@ -4842,6 +4856,9 @@ fn topups_tx(
         .map_err(db_error("read top-up history"))?;
     let has_more = items.len() > 50;
     items.truncate(50);
+    for view in &mut items {
+        binance_pay::buyer_payments_tx(conn, view)?;
+    }
     let next_cursor = has_more.then(|| items.last().unwrap().id.clone());
     Ok(Page { items, next_cursor })
 }
@@ -8114,7 +8131,7 @@ fn report_finance_audit_tx(conn: &Connection, findings: usize, time: &str) -> Re
             "findings": findings, "openCases": summary.open_cases,
             "heldAccounts": summary.held_accounts, "siteWide": summary.site_wide,
             "recovered": recovered,
-            "summary": format!("{} open mismatches, {} accounts on hold", summary.open_cases, summary.held_accounts),
+            "summary": format!("Open mismatches: {} · accounts on hold: {}", summary.open_cases, summary.held_accounts),
         }),
         time,
     )
@@ -11799,7 +11816,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
             serde_json::json!({
                 "findings":1,"openCases":2,"heldAccounts":1,"siteWide":false,"recovered":1,
-                "summary":"2 open mismatches, 1 accounts on hold"
+                "summary":"Open mismatches: 2 · accounts on hold: 1"
             })
         );
         assert_eq!(

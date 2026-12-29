@@ -24,6 +24,8 @@ use std::sync::LazyLock;
 use super::*;
 
 mod client;
+mod resolution;
+use resolution::{credit_option, resolve_order_tx};
 
 use self::client::{
     ApiError, Client as BinanceClient, Credentials as BinanceCredentials, PAGE_LIMIT,
@@ -645,7 +647,8 @@ pub(super) fn reject_channel_tx(conn: &Connection, channel_id: &str) -> Result<(
 
 pub(super) fn is_binance_order_tx(conn: &Connection, order_id: &str) -> Result<bool, AppError> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM market_binance_pay_orders WHERE order_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM market_binance_pay_orders WHERE order_id = ?1)
+          OR EXISTS(SELECT 1 FROM market_topup_orders WHERE id = ?1 AND corrects_order_id IS NOT NULL)",
         params![order_id],
         |row| row.get(0),
     )
@@ -735,6 +738,78 @@ fn available_currencies_tx(
 // ---------------------------------------------------------------------------
 // Buyer views
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BuyerPayment {
+    state: String,
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refund_reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credit_minor: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fee_minor: Option<i64>,
+}
+
+/// The fallback match can be a guess. Only an exact claim on this account
+/// or a settled payment may disclose what arrived. Never expose the payer.
+pub(super) fn buyer_payments_tx(conn: &Connection, order: &mut TopupView) -> Result<(), AppError> {
+    if !order
+        .payment_token_id
+        .as_deref()
+        .is_some_and(|v| v.starts_with("binance-"))
+    {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(t.outcome, t.status), t.review_reason, t.amount_text, t.currency,
+            t.transaction_time_ms, t.outcome_reference,
+            t.status = 'matched' OR t.outcome IS NOT NULL OR b.claimed_transfer_id IS t.binance_order_id,
+            o.credit_amount_minor, o.platform_fee_minor
+         FROM market_binance_pay_transfers t
+         JOIN market_topup_orders o ON o.id = t.order_id
+         JOIN market_binance_pay_orders b ON b.order_id = COALESCE(o.corrects_order_id, o.id)
+             AND b.account_id = t.account_id
+         WHERE t.order_id IN (?1, ?2) AND (t.status IN ('review', 'matched') OR t.outcome IS NOT NULL)
+         ORDER BY t.transaction_time_ms, t.binance_order_id",
+    ).map_err(db_error("prepare buyer Binance Pay receipts"))?;
+    order.binance_payments = stmt
+        .query_map(params![order.id, order.correction_order_id], |r| {
+            let state: String = r.get(0)?;
+            let visible: bool = r.get(6)?;
+            let corrected = state == "credited_received";
+            Ok(BuyerPayment {
+                received: if visible {
+                    Some(format!(
+                        "{} {}",
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?
+                    ))
+                } else {
+                    None
+                },
+                received_at: if visible {
+                    ms_to_rfc3339(r.get(4)?)
+                } else {
+                    None
+                },
+                refund_reference: if state == "refunded" { r.get(5)? } else { None },
+                credit_minor: if corrected { r.get(7)? } else { None },
+                fee_minor: if corrected { r.get(8)? } else { None },
+                state,
+                reason: r.get(1)?,
+            })
+        })
+        .map_err(db_error("query buyer Binance Pay receipts"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error("read buyer Binance Pay receipts"))?;
+    Ok(())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CashierDetails {
@@ -774,7 +849,7 @@ fn cashier_view_tx(
              FROM market_binance_pay_orders b
              JOIN market_binance_pay_accounts a ON a.id = b.account_id
              WHERE b.order_id = ?1",
-            params![order_id],
+            params![order.corrects_order_id.as_deref().unwrap_or(order_id)],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -814,12 +889,28 @@ fn cashier_view_tx(
     } else {
         "none"
     };
+    let (currency, amount_minor, amount, claimed) = if order.corrects_order_id.is_some() {
+        let currency = order
+            .payment_token_id
+            .as_deref()
+            .and_then(|v| v.strip_prefix("binance-"))
+            .ok_or_else(|| AppError::Internal("missing Binance Pay correction token".into()))?;
+        let gross = order.amount_minor;
+        (
+            currency.to_ascii_uppercase(),
+            gross,
+            format!("{}.{:02}", gross / 100, gross % 100),
+            None,
+        )
+    } else {
+        (currency, amount_minor, whole_amount(amount_minor), claimed)
+    };
     // The receiver is shown only while the buyer may still pay.
     let payable = order.buyer_view.can_pay;
     Ok(CashierView {
         binance: CashierDetails {
             currency,
-            amount: whole_amount(amount_minor),
+            amount,
             amount_minor,
             receiver_uid: payable.then_some(receiver_uid),
             receive_link: receive_link.filter(|_| payable),
@@ -1142,8 +1233,8 @@ async fn create_order(
     tx.execute(
         "INSERT INTO market_binance_pay_orders (
             order_id, account_id, currency, amount_minor, receiver_uid, pay_until,
-            grace_until, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            grace_until, created_at, cost_rate_bps, fixed_cost_minor
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             account_id,
@@ -1152,7 +1243,9 @@ async fn create_order(
             receiver_uid,
             pay_until,
             grace_until,
-            time
+            time,
+            channel.cost_rate_bps,
+            channel.fixed_cost_minor
         ],
     )
     .map_err(db_error("insert Binance Pay order"))?;
@@ -1236,20 +1329,38 @@ async fn claim_order(
     let time_at = Utc::now();
     let time = time_at.to_rfc3339();
     crate::market_finance_auth::require_live_session_tx(&tx, &session, &time)?;
-    let (account_id, status, created_at, claimed): (String, String, String, Option<String>) = tx
+    claim_transfer_tx(&tx, &order_id, &session.user_id, &transfer_id, time_at)?;
+    let view = cashier_view_tx(&tx, &order_id, &session.user_id)?;
+    tx.commit().map_err(db_error("commit Binance Pay claim"))?;
+    wake();
+    Ok((no_store(), Json(view)))
+}
+
+fn claim_transfer_tx(
+    tx: &Connection,
+    order_id: &str,
+    user_id: &str,
+    transfer_id: &str,
+    time_at: chrono::DateTime<Utc>,
+) -> Result<(), AppError> {
+    let time = time_at.to_rfc3339();
+    let (account_id, settled, created_at, claimed): (String, bool, String, Option<String>) = tx
         .query_row(
-            "SELECT b.account_id, o.status, o.created_at, b.claimed_transfer_id
+            "SELECT b.account_id, o.status = 'credited'
+                OR EXISTS(SELECT 1 FROM market_topup_orders c WHERE c.corrects_order_id = o.id)
+                OR EXISTS(SELECT 1 FROM market_binance_pay_transfers t WHERE t.order_id = o.id AND t.outcome = 'refunded'),
+                o.created_at, b.claimed_transfer_id
              FROM market_binance_pay_orders b
              JOIN market_topup_orders o ON o.id = b.order_id
              WHERE b.order_id = ?1 AND o.user_id = ?2",
-            params![order_id, session.user_id],
+            params![order_id, user_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(db_error("read Binance Pay order for claim"))?
         .ok_or_else(|| AppError::NotFound("Binance Pay order not found".into()))?;
-    if status == "credited" {
-        return Err(AppError::Conflict("top-up is already credited".into()));
+    if settled {
+        return Err(AppError::Conflict("top-up is already settled".into()));
     }
     if parse_time(&created_at)
         .is_none_or(|created| time_at - created > chrono::Duration::hours(CLAIM_MAX_AGE_HOURS))
@@ -1271,7 +1382,7 @@ async fn claim_order(
                     "SELECT EXISTS(SELECT 1 FROM market_binance_pay_orders
                      WHERE account_id = ?1 AND claimed_transfer_id = ?2 AND order_id != ?3)
                      OR EXISTS(SELECT 1 FROM market_binance_pay_transfers
-                     WHERE account_id = ?1 AND binance_order_id = ?2 AND status = 'matched')",
+                     WHERE account_id = ?1 AND binance_order_id = ?2 AND (status = 'matched' OR outcome IS NOT NULL))",
                     params![account_id, transfer_id, order_id],
                     |row| row.get(0),
                 )
@@ -1290,11 +1401,11 @@ async fn claim_order(
             )
             .map_err(db_error("record Binance Pay claim"))?;
             audit_tx(
-                &tx,
-                &session.user_id,
+                tx,
+                user_id,
                 "topup_binance_claimed",
                 "topup",
-                &order_id,
+                order_id,
                 None,
                 &time,
             )?;
@@ -1311,12 +1422,9 @@ async fn claim_order(
         .optional()
         .map_err(db_error("read claimed Binance Pay transfer"))?;
     if seen.as_deref() == Some("unmatched") {
-        evaluate_in_savepoint_tx(&tx, &account_id, &transfer_id)?;
+        evaluate_in_savepoint_tx(tx, &account_id, transfer_id)?;
     }
-    let view = cashier_view_tx(&tx, &order_id, &session.user_id)?;
-    tx.commit().map_err(db_error("commit Binance Pay claim"))?;
-    wake();
-    Ok((no_store(), Json(view)))
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,6 +1441,7 @@ struct TransferRow {
     payer_fingerprint: Option<String>,
     status: String,
     review_reason: Option<String>,
+    order_id: Option<String>,
 }
 
 fn read_transfer_tx(
@@ -1342,7 +1451,7 @@ fn read_transfer_tx(
 ) -> Result<TransferRow, AppError> {
     conn.query_row(
         "SELECT account_id, binance_order_id, order_type, currency, amount_text, amount_minor,
-                transaction_time_ms, payer_fingerprint, status, review_reason
+                transaction_time_ms, payer_fingerprint, status, review_reason, order_id
          FROM market_binance_pay_transfers WHERE account_id = ?1 AND binance_order_id = ?2",
         params![account_id, key],
         |row| {
@@ -1357,6 +1466,7 @@ fn read_transfer_tx(
                 payer_fingerprint: row.get(7)?,
                 status: row.get(8)?,
                 review_reason: row.get(9)?,
+                order_id: row.get(10)?,
             })
         },
     )
@@ -1402,6 +1512,17 @@ struct OrderFacts {
     currency: String,
     matched_transfer_id: Option<String>,
     receiver_uid: String,
+    account_id: String,
+    updated_at: String,
+    fee_bps: i64,
+    corrected: bool,
+    refunded: bool,
+}
+
+impl OrderFacts {
+    fn settled(&self) -> bool {
+        self.status == "credited" || self.corrected || self.refunded
+    }
 }
 
 fn order_facts_tx(conn: &Connection, order_id: &str) -> Result<OrderFacts, AppError> {
@@ -1409,7 +1530,10 @@ fn order_facts_tx(conn: &Connection, order_id: &str) -> Result<OrderFacts, AppEr
         .query_row(
             "SELECT o.id, o.user_id, o.channel_id, o.status, o.amount_minor,
                     o.merchant_fingerprint, o.created_at, b.grace_until, b.currency,
-                    b.matched_transfer_id, b.receiver_uid
+                    b.matched_transfer_id, b.receiver_uid, b.account_id, o.updated_at,
+                    o.platform_fee_rate_bps,
+                    EXISTS(SELECT 1 FROM market_topup_orders c WHERE c.corrects_order_id = o.id),
+                    EXISTS(SELECT 1 FROM market_binance_pay_transfers t WHERE t.order_id = o.id AND t.outcome = 'refunded')
              FROM market_topup_orders o
              JOIN market_binance_pay_orders b ON b.order_id = o.id
              WHERE o.id = ?1",
@@ -1427,6 +1551,11 @@ fn order_facts_tx(conn: &Connection, order_id: &str) -> Result<OrderFacts, AppEr
                     row.get::<_, String>(8)?,
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, bool>(14)?,
+                    row.get::<_, bool>(15)?,
                 ))
             },
         )
@@ -1449,6 +1578,11 @@ fn order_facts_tx(conn: &Connection, order_id: &str) -> Result<OrderFacts, AppEr
         currency: row.8,
         matched_transfer_id: row.9,
         receiver_uid: row.10,
+        account_id: row.11,
+        updated_at: row.12,
+        fee_bps: row.13,
+        corrected: row.14,
+        refunded: row.15,
     })
 }
 
@@ -1603,6 +1737,33 @@ fn review_order_tx(
     )
 }
 
+fn duplicate_tx(
+    conn: &Connection,
+    order: &OrderFacts,
+    transfer: &TransferRow,
+    time: &str,
+) -> Result<(), AppError> {
+    set_transfer_tx(
+        conn,
+        transfer,
+        "review",
+        Some(&order.order_id),
+        Some("binance_duplicate_payment"),
+        time,
+    )?;
+    resolution::notify_duplicate_tx(conn, order, transfer, time)?;
+    signal_transfer_tx(
+        conn,
+        "gateway_orphan_paid_order",
+        transfer,
+        format!(
+            "Binance Pay transfer {} ({} {}) needs review as an extra payment",
+            transfer.key, transfer.amount_text, transfer.currency
+        ),
+        time,
+    )
+}
+
 /// Decide what one recorded transfer means. Runs for a newly seen transfer,
 /// for an unmatched transfer a buyer then claims, and again for a transfer
 /// held by a risk limit.
@@ -1630,30 +1791,13 @@ fn evaluate_transfer_tx(conn: &Connection, account_id: &str, key: &str) -> Resul
         }
         return Ok(());
     };
-    if order.status == "credited"
+    if order.settled()
         || order
             .matched_transfer_id
             .as_deref()
             .is_some_and(|matched| matched != transfer.key)
     {
-        set_transfer_tx(
-            conn,
-            &transfer,
-            "review",
-            Some(&order.order_id),
-            Some("binance_duplicate_payment"),
-            &time,
-        )?;
-        return signal_transfer_tx(
-            conn,
-            "gateway_orphan_paid_order",
-            &transfer,
-            format!(
-                "Binance Pay transfer {} ({} {}) paid an already credited top-up; refund it off-platform or ignore it",
-                transfer.key, transfer.amount_text, transfer.currency
-            ),
-            &time,
-        );
+        return duplicate_tx(conn, &order, &transfer, &time);
     }
     let payer_conflict = match transfer.payer_fingerprint.as_deref() {
         Some(fingerprint) => conn
@@ -1758,27 +1902,53 @@ fn credit_transfer_tx(
         )?;
         return Ok(());
     }
+    post_credit_tx(conn, order, transfer, &order.order_id, false, time)?;
+    notify_topup_tx(conn, &order.order_id, "topup_credited", time)
+}
+
+fn post_credit_tx(
+    conn: &Connection,
+    order: &OrderFacts,
+    transfer: &TransferRow,
+    target_id: &str,
+    manual: bool,
+    time: &str,
+) -> Result<String, AppError> {
+    let receipt = receipt_fingerprint(order, transfer);
     conn.execute(
         "INSERT INTO market_topup_receipts (
             order_id, chain, token_id, tx_id, settled_amount, confirmations,
             receipt_fingerprint, observed_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
         params![
-            order.order_id,
+            target_id,
             CHAIN,
-            token_for(&order.currency)?,
+            token_for(&transfer.currency)?,
             transfer.key,
             transfer.amount_text,
             receipt,
             time
         ],
     )
-    .map_err(db_error("record Binance Pay receipt"))?;
-    let journal = credit_verified_topup_tx(
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            AppError::Conflict("this transfer was already credited".into())
+        } else {
+            db_error("record Binance Pay receipt")(e)
+        }
+    })?;
+    let credit = if manual {
+        crate::market_wallet::credit_manual_topup_tx
+    } else {
+        credit_verified_topup_tx
+    };
+    let journal = credit(
         conn,
         &order.user_id,
-        &order.order_id,
-        order.amount_minor,
+        target_id,
+        transfer
+            .amount_minor
+            .ok_or_else(|| AppError::Conflict("invalid transfer amount".into()))?,
         &receipt,
         time,
     )?;
@@ -1795,16 +1965,15 @@ fn credit_transfer_tx(
                  paid_at = ?4, updated_at = ?5, next_reconcile_at = NULL,
                  reconcile_hint_pending = 0
              WHERE id = ?1 AND status != 'credited'",
-            params![order.order_id, transfer.key, journal.id, paid_at, time],
+            params![target_id, transfer.key, journal.id, paid_at, time],
         )
         .map_err(db_error("mark Binance Pay top-up credited"))?;
     if changed != 1 {
         return Err(AppError::Conflict("top-up changed while crediting".into()));
     }
-    settle_matched_tx(conn, order, transfer, time)?;
-    finish_buyer_recheck_tx(conn, &order.order_id, Some("credited"))?;
-    notify_topup_tx(conn, &order.order_id, "topup_credited", time)?;
-    Ok(())
+    settle_matched_tx(conn, order, transfer, target_id, time)?;
+    finish_buyer_recheck_tx(conn, target_id, Some("credited"))?;
+    Ok(journal.id)
 }
 
 /// Bookkeeping shared by automatic and Owner credits: link the transfer,
@@ -1814,14 +1983,24 @@ fn settle_matched_tx(
     conn: &Connection,
     order: &OrderFacts,
     transfer: &TransferRow,
+    target_id: &str,
     time: &str,
 ) -> Result<(), AppError> {
-    conn.execute(
-        "UPDATE market_binance_pay_orders SET matched_transfer_id = ?2 WHERE order_id = ?1",
-        params![order.order_id, transfer.key],
-    )
-    .map_err(db_error("link Binance Pay transfer"))?;
-    set_transfer_tx(conn, transfer, "matched", Some(&order.order_id), None, time)?;
+    if target_id == order.order_id {
+        conn.execute(
+            "UPDATE market_binance_pay_orders SET matched_transfer_id = ?2 WHERE order_id = ?1",
+            params![target_id, transfer.key],
+        )
+        .map_err(db_error("link Binance Pay transfer"))?;
+        set_transfer_tx(conn, transfer, "matched", Some(target_id), None, time)?;
+    } else {
+        conn.execute(
+            "UPDATE market_binance_pay_transfers SET status = 'matched', order_id = ?3,
+                outcome = 'credited_received', outcome_reference = ?3, outcome_at = ?4, updated_at = ?4
+             WHERE account_id = ?1 AND binance_order_id = ?2",
+            params![transfer.account_id, transfer.key, target_id, time],
+        ).map_err(db_error("settle corrected Binance Pay transfer"))?;
+    }
     if let Some(fingerprint) = transfer.payer_fingerprint.as_deref() {
         conn.execute(
             "INSERT INTO market_binance_pay_payers
@@ -1829,7 +2008,7 @@ fn settle_matched_tx(
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(payer_fingerprint) DO UPDATE SET last_seen_at = excluded.last_seen_at
              WHERE market_binance_pay_payers.user_id = excluded.user_id",
-            params![fingerprint, order.user_id, order.order_id, time],
+            params![fingerprint, order.user_id, target_id, time],
         )
         .map_err(db_error("record Binance Pay payer"))?;
     }
@@ -1997,7 +2176,9 @@ fn expire_orders_tx(conn: &Connection, time_at: chrono::DateTime<Utc>) -> Result
                  FROM market_binance_pay_orders b
                  JOIN market_topup_orders o ON o.id = b.order_id
                  JOIN market_binance_pay_accounts a ON a.id = b.account_id
-                 WHERE o.status IN ('pending', 'verifying') AND b.grace_until <= ?1",
+                 WHERE o.status IN ('pending', 'verifying') AND b.grace_until <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM market_binance_pay_transfers t
+                                   WHERE t.order_id = o.id AND t.status != 'ignored')",
             )
             .map_err(db_error("prepare Binance Pay expiry"))?;
         statement
@@ -2507,6 +2688,10 @@ struct TransferView {
     review_reason: Option<String>,
     order_id: Option<String>,
     first_seen_at: String,
+    #[serde(skip)]
+    amount_minor: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credit: Option<resolution::CreditOption>,
 }
 
 #[derive(Serialize)]
@@ -2538,7 +2723,7 @@ struct OwnerSummary {
 
 const TRANSFER_VIEW_SQL: &str = "SELECT t.account_id, a.label, t.binance_order_id, t.order_type,
         t.currency, t.amount_text, t.transaction_time_ms, t.status, t.review_reason, t.order_id,
-        t.first_seen_at
+        t.first_seen_at, t.amount_minor
      FROM market_binance_pay_transfers t
      JOIN market_binance_pay_accounts a ON a.id = t.account_id";
 
@@ -2555,6 +2740,8 @@ fn transfer_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<TransferView
         review_reason: row.get(8)?,
         order_id: row.get(9)?,
         first_seen_at: row.get(10)?,
+        amount_minor: row.get(11)?,
+        credit: None,
     })
 }
 
@@ -2598,11 +2785,11 @@ fn owner_summary_tx(conn: &Connection) -> Result<OwnerSummary, AppError> {
                         (SELECT COUNT(*) FROM market_binance_pay_slots s
                          WHERE s.account_id = a.id AND s.hold_until > ?1),
                         (SELECT COUNT(*) FROM market_binance_pay_orders b
-                         JOIN market_topup_orders o ON o.id = b.order_id
+                         JOIN market_topup_orders o ON COALESCE(o.corrects_order_id, o.id) = b.order_id
                          WHERE b.account_id = a.id AND o.status = 'credited'
                            AND o.updated_at >= ?2),
                         (SELECT COALESCE(SUM(o.amount_minor), 0) FROM market_binance_pay_orders b
-                         JOIN market_topup_orders o ON o.id = b.order_id
+                         JOIN market_topup_orders o ON COALESCE(o.corrects_order_id, o.id) = b.order_id
                          WHERE b.account_id = a.id AND o.status = 'credited'
                            AND o.updated_at >= ?2)
                  FROM market_binance_pay_accounts a
@@ -2692,6 +2879,17 @@ fn owner_summary_tx(conn: &Connection) -> Result<OwnerSummary, AppError> {
             .map_err(db_error("query Binance Pay review transfers"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error("read Binance Pay review transfers"))?;
+        let order = order_facts_tx(conn, &review.order_id)?;
+        for transfer in &mut review.transfers {
+            if matches!(transfer.status.as_str(), "unmatched" | "review") {
+                transfer.credit = Some(credit_option(
+                    &order,
+                    &transfer.currency,
+                    &transfer.amount,
+                    transfer.amount_minor,
+                ));
+            }
+        }
     }
     let since_ms = (time_at - chrono::Duration::days(30)).timestamp_millis();
     let unmatched = {
@@ -3298,6 +3496,7 @@ async fn archive_account(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolveRequest {
     action: String,
+    outcome_reference: Option<String>,
     #[serde(default)]
     transfer_id: Option<String>,
     expected_updated_at: String,
@@ -3328,176 +3527,7 @@ async fn resolve_order(
         .map_err(db_error("begin Binance Pay resolution"))?;
     let time = now();
     crate::market_finance_auth::require_live_session_tx(&tx, &session, &time)?;
-    let order = order_facts_tx(&tx, &order_id)?;
-    let (updated_at, account_id): (String, String) = tx
-        .query_row(
-            "SELECT o.updated_at, b.account_id FROM market_topup_orders o
-             JOIN market_binance_pay_orders b ON b.order_id = o.id WHERE o.id = ?1",
-            params![order_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(db_error("read Binance Pay order revision"))?;
-    if updated_at != input.expected_updated_at {
-        return Err(AppError::Conflict(
-            "top-up changed; reload before resolving".into(),
-        ));
-    }
-    if order.status == "credited" {
-        return Err(AppError::Conflict("top-up is already credited".into()));
-    }
-    match input.action.as_str() {
-        "credit" => {
-            let reason = reason_or(input.reason_code.as_deref(), "owner_verified_payment")?;
-            let key = input
-                .transfer_id
-                .as_deref()
-                .and_then(binance_id)
-                .ok_or_else(|| AppError::BadRequest("choose the transfer to credit".into()))?;
-            let transfer = read_transfer_tx(&tx, &account_id, &key)?;
-            let linked: Option<String> = tx
-                .query_row(
-                    "SELECT order_id FROM market_binance_pay_transfers
-                     WHERE account_id = ?1 AND binance_order_id = ?2",
-                    params![account_id, key],
-                    |row| row.get(0),
-                )
-                .map_err(db_error("read Binance Pay transfer link"))?;
-            if !matches!(transfer.status.as_str(), "unmatched" | "review")
-                || linked.as_deref().is_some_and(|linked| linked != order_id)
-            {
-                return Err(AppError::Conflict(
-                    "this transfer belongs to another top-up or was already settled".into(),
-                ));
-            }
-            let receipt = receipt_fingerprint(&order, &transfer);
-            tx.execute(
-                "INSERT INTO market_topup_receipts (
-                    order_id, chain, token_id, tx_id, settled_amount, confirmations,
-                    receipt_fingerprint, observed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
-                params![
-                    order_id,
-                    CHAIN,
-                    token_for(&order.currency)?,
-                    key,
-                    transfer.amount_text,
-                    receipt,
-                    time
-                ],
-            )
-            .map_err(|error| {
-                if error.to_string().contains("UNIQUE") {
-                    AppError::Conflict("this transfer was already credited".into())
-                } else {
-                    AppError::Internal(format!("record Binance Pay receipt failed: {error}"))
-                }
-            })?;
-            let journal = crate::market_wallet::credit_manual_topup_tx(
-                &tx,
-                &order.user_id,
-                &order_id,
-                order.amount_minor,
-                &receipt,
-                &time,
-            )?;
-            if !journal.inserted {
-                return Err(AppError::Internal(
-                    "manual top-up journal already exists".into(),
-                ));
-            }
-            let paid_at = ms_to_rfc3339(transfer.time_ms).unwrap_or_else(|| time.clone());
-            let changed = tx
-                .execute(
-                    "UPDATE market_topup_orders
-                     SET status = 'credited', gateway_order_id = ?2, credited_journal_id = ?3,
-                         paid_at = ?4, updated_at = ?5, next_reconcile_at = NULL,
-                         reconcile_hint_pending = 0
-                     WHERE id = ?1 AND updated_at = ?6 AND status != 'credited'",
-                    params![order_id, key, journal.id, paid_at, time, updated_at],
-                )
-                .map_err(db_error("mark Binance Pay top-up credited"))?;
-            if changed != 1 {
-                return Err(AppError::Conflict(
-                    "top-up changed during manual credit".into(),
-                ));
-            }
-            owner_actions::resolve_order_cases_tx(
-                &tx,
-                &order_id,
-                &session.user_id,
-                &reason,
-                &time,
-            )?;
-            owner_actions::record_action_tx(
-                &tx,
-                &order_id,
-                "credit_manual_claim",
-                &session.user_id,
-                order.amount_minor,
-                0,
-                &format!("binance:{key}"),
-                &reason,
-                &journal.id,
-                &time,
-            )?;
-            audit_tx(
-                &tx,
-                &session.user_id,
-                "topup_binance_manual_credited",
-                "topup",
-                &order_id,
-                Some(&reason),
-                &time,
-            )?;
-            settle_matched_tx(&tx, &order, &transfer, &time)?;
-            finish_buyer_recheck_tx(&tx, &order_id, Some("credited"))?;
-            notify_topup_tx(&tx, &order_id, "topup_credited", &time)?;
-        }
-        "dismiss" => {
-            let reason = reason_or(input.reason_code.as_deref(), "owner_dismissed")?;
-            owner_actions::resolve_order_cases_tx(
-                &tx,
-                &order_id,
-                &session.user_id,
-                &reason,
-                &time,
-            )?;
-            let changed = tx
-                .execute(
-                    "UPDATE market_topup_orders
-                     SET status = 'expired', updated_at = ?2, next_reconcile_at = NULL
-                     WHERE id = ?1 AND updated_at = ?3 AND status != 'credited'",
-                    params![order_id, time, updated_at],
-                )
-                .map_err(db_error("dismiss Binance Pay top-up"))?;
-            if changed != 1 {
-                return Err(AppError::Conflict("top-up changed; reload".into()));
-            }
-            tx.execute(
-                "UPDATE market_binance_pay_transfers
-                 SET status = 'ignored', updated_at = ?2
-                 WHERE order_id = ?1 AND status IN ('unmatched', 'review')",
-                params![order_id, time],
-            )
-            .map_err(db_error("ignore Binance Pay transfers"))?;
-            audit_tx(
-                &tx,
-                &session.user_id,
-                "topup_binance_dismissed",
-                "topup",
-                &order_id,
-                Some(&reason),
-                &time,
-            )?;
-            finish_buyer_recheck_tx(&tx, &order_id, Some("expired"))?;
-            notify_topup_tx(&tx, &order_id, "topup_closed_unpaid", &time)?;
-        }
-        _ => {
-            return Err(AppError::BadRequest(
-                "action must be credit or dismiss".into(),
-            ));
-        }
-    }
+    resolve_order_tx(&tx, &order_id, &session.user_id, &input, &time)?;
     tx.commit()
         .map_err(db_error("commit Binance Pay resolution"))?;
     Ok((no_store(), Json(owner_summary_tx(&conn)?)))
@@ -3512,8 +3542,7 @@ struct IgnoreTransferRequest {
     reason_code: Option<String>,
 }
 
-/// Mark a transfer handled outside the Router (refunded, a personal
-/// transfer, a duplicate already returned).
+/// Only orphans can be ignored. Linked payments require an explicit outcome.
 async fn ignore_transfer(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -3533,7 +3562,8 @@ async fn ignore_transfer(
         .execute(
             "UPDATE market_binance_pay_transfers
              SET status = 'ignored', review_reason = COALESCE(review_reason, ?3), updated_at = ?4
-             WHERE account_id = ?1 AND binance_order_id = ?2 AND status IN ('unmatched', 'review')",
+             WHERE account_id = ?1 AND binance_order_id = ?2 AND status IN ('unmatched', 'review')
+               AND order_id IS NULL AND outcome IS NULL",
             params![input.account_id, key, reason, time],
         )
         .map_err(db_error("ignore Binance Pay transfer"))?;
@@ -3601,6 +3631,9 @@ pub(super) fn router() -> Router<ServerState> {
             post(ignore_transfer),
         )
 }
+
+#[cfg(test)]
+mod resolution_tests;
 
 #[cfg(test)]
 mod tests {

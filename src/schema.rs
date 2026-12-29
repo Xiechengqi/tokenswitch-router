@@ -678,6 +678,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0220_voucher_reopened_orders.sql"),
     ),
     (221, include_str!("../schema/0221_share_daily_access.sql")),
+    (234, include_str!("../schema/0234_binance_pay_outcomes.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -7693,6 +7694,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    fn migration_234_preserves_existing_binance_payment_without_guessing_an_outcome() {
+        let c = memory_connection();
+        c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        install_schema_through(&c, 221);
+        c.execute_batch("INSERT INTO market_payment_channels(id,gateway_kind,display_name,current_revision,created_at,updated_at)
+            VALUES('a','binance_pay','A',1,'t','t');
+            INSERT INTO market_payment_channel_revisions(channel_id,revision,merchant_id,merchant_fingerprint,api_key_id,
+                api_secret_ciphertext,api_secret_nonce,webhook_secret_ciphertext,webhook_secret_nonce,key_version,created_at)
+            VALUES('a',1,'m','fp','key','c','n','c','n',1,'t');
+            INSERT INTO market_topup_orders(id,user_id,channel_id,channel_revision,merchant_fingerprint,merchant_order_id,
+                idempotency_key,request_fingerprint,amount_minor,status,created_at,updated_at)
+            VALUES('o','buyer','a',1,'fp','merchant','idem','f',100,'expired','t','t');
+            INSERT INTO market_binance_pay_accounts(id,channel_id,label,binance_uid,key_version,
+                api_key_ciphertext,api_key_nonce,api_secret_ciphertext,api_secret_nonce,proxy_ciphertext,proxy_nonce,
+                api_key_hint,proxy_hint,verified_at,created_at,updated_at)
+            VALUES('a','a','test','123',1,'c','n','c','n','c','n','h','h','t','t','t');
+            INSERT INTO market_binance_pay_orders(order_id,account_id,currency,amount_minor,receiver_uid,pay_until,grace_until,created_at)
+            VALUES('o','a','USDT',100,'123','t','t','t');
+            INSERT INTO market_binance_pay_transfers(account_id,binance_order_id,order_type,currency,amount_text,
+                transaction_time_ms,status,order_id,first_seen_at,updated_at)
+            VALUES('a','12345678','C2C','USDT','2',1,'ignored','o','t','t');").unwrap();
+        apply(&c).unwrap();
+        assert!(
+            c.query_row(
+                "SELECT t.outcome IS NULL AND t.status='ignored' AND o.corrects_order_id IS NULL
+                AND b.cost_rate_bps IS NULL AND t.amount_text='2'
+            FROM market_topup_orders o JOIN market_binance_pay_orders b ON b.order_id=o.id
+            JOIN market_binance_pay_transfers t ON t.order_id=o.id",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
     }
 
     #[test]
