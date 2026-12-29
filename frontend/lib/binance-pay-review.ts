@@ -49,8 +49,8 @@ export function binanceStatus(order: Pick<MarketWalletTopup, "status" | "correct
   if (order.correctsOrderId) return "walletPage.correction";
   if (order.status === "credited") {
     if (order.binancePayments?.some(p => p.state === "review")) return "binancePay.cashier.duplicate";
-    if (order.correctionOrderId) return "walletPage.extraCredited";
-    if (order.binancePayments?.some(p => p.state === "refunded")) return "walletPage.extraRefunded";
+    // The extra payment is on the correction. This order was credited normally.
+    return order.binancePayments?.some(p => p.state === "refunded") ? "walletPage.extraRefunded" : null;
   }
   if (order.correctionOrderId) return "walletPage.corrected";
   if (order.binancePayments?.some(p => p.state === "refunded")) return "walletPage.refunded";

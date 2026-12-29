@@ -490,7 +490,7 @@ fn entry(
     let subject = match source_kind.as_str() {
         "topup" => Subject {
             target_id: conn.query_row(
-                "SELECT id FROM market_topup_orders WHERE id = ?1 AND user_id = ?2 AND gateway_chain = 'binance_pay'",
+                "SELECT id FROM market_topup_orders WHERE id = ?1 AND user_id = ?2 AND (gateway_chain = 'binance_pay' OR corrects_order_id IS NOT NULL)",
                 params![row.get::<_, String>(2)?, user], |r| r.get(0),
             ).optional()?,
             ..Subject::default()

@@ -35,6 +35,7 @@ import {
   modelHealthTone,
   providerActualModelNames,
   recentSharePerformance,
+  shareOutputThroughput,
   resolveShareAppRuntime,
   shareDisplayTitle,
   shareExpiryProgress,
@@ -452,7 +453,7 @@ export const ShareCard = React.memo(function ShareCard({
             </div>
             <div className="min-w-0">
               <span className="block text-muted-foreground">
-                {t("dashboard.totalThroughput")}
+                {t("dashboard.ttftTps")}
               </span>
               <strong
                 className="block truncate tabular-nums font-medium text-foreground"
@@ -464,6 +465,17 @@ export const ShareCard = React.memo(function ShareCard({
                 {formatTtftTps(performance)}
               </strong>
             </div>
+          </div>
+          <div
+            className="flex min-w-0 items-baseline justify-between gap-2"
+            title={t("dashboard.shareThroughputHint")}
+          >
+            <span className="min-w-0 truncate text-muted-foreground">
+              {t("dashboard.shareThroughput")}
+            </span>
+            <strong className="shrink-0 tabular-nums font-medium text-foreground">
+              {shareOutputThroughput(share, apps.length === 1 ? app : null)}
+            </strong>
           </div>
         </div>
         {rentalFooter ?? <ClientShareMarketEntryButton shareId={share.shareId} />}

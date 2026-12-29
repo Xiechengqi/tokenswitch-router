@@ -63,6 +63,7 @@ pub(crate) fn financial_write(method: &Method, path: &str) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && (path.starts_with("/v1/market-wallet/")
             || path.starts_with("/v1/admin/market-")
+            || path.starts_with("/v1/admin/binance-pay/")
             || (path.starts_with("/v1/admin/token-market/")
                 && path != "/v1/admin/token-market/preview")
             || path.starts_with("/v1/token-market/me/keys")
@@ -223,7 +224,19 @@ pub(crate) fn risk_tx(
             Risk::Immediate
         });
     }
-    if path.starts_with("/v1/admin/market-") || path.starts_with("/v1/admin/token-market/") {
+    // These previews return before any write. The device signature still
+    // applies, and the request that moves money asks for the password.
+    if path
+        .strip_prefix("/v1/admin/market-finance/topups/")
+        .is_some_and(|rest| rest.ends_with("/manual-credit") || rest.ends_with("/reverse"))
+        && body_object(body)?.get("dryRun") == Some(&Value::Bool(true))
+    {
+        return Ok(Risk::None);
+    }
+    if path.starts_with("/v1/admin/market-")
+        || path.starts_with("/v1/admin/binance-pay/")
+        || path.starts_with("/v1/admin/token-market/")
+    {
         return Ok(Risk::Immediate);
     }
     let large = crate::market_wallet::units_from_minor(LARGE_AMOUNT_MINOR)?;
@@ -1051,6 +1064,54 @@ mod tests {
             &Method::POST,
             "/v1/admin/market-payment-channels/c/webhook-secret"
         ));
+    }
+
+    #[test]
+    fn only_the_two_read_only_topup_previews_skip_the_password() {
+        let conn = crate::test_support::database().unwrap();
+        let actor = crate::market_finance_auth::test_session(&conn, "owner");
+        let risk = |action: &str, body: &[u8]| {
+            let path = format!("/v1/admin/market-finance/topups/o/{action}");
+            assert!(financial_write(&Method::POST, &path));
+            risk_tx(&conn, &actor, &path, body).unwrap()
+        };
+        for action in ["manual-credit", "reverse"] {
+            assert_eq!(risk(action, br#"{"dryRun":true}"#), Risk::None);
+            for body in [
+                &br#"{"dryRun":false}"#[..],
+                br#"{"dryRun":"true"}"#,
+                br#"{"dryRun":1}"#,
+                br#"{"dryRun":true,"dryRun":false}"#,
+                b"{}",
+            ] {
+                assert_eq!(risk(action, body), Risk::Immediate);
+            }
+        }
+        // A recovery preview records what the gateway answered.
+        for action in ["recover", "cancel"] {
+            assert_eq!(risk(action, br#"{"dryRun":true}"#), Risk::Immediate);
+        }
+    }
+
+    #[test]
+    fn binance_owner_writes_need_a_signature_and_the_password() {
+        let conn = crate::test_support::database().unwrap();
+        let actor = crate::market_finance_auth::test_session(&conn, "owner");
+        for path in [
+            "/v1/admin/binance-pay/accounts",
+            "/v1/admin/binance-pay/accounts/a/credentials",
+            "/v1/admin/binance-pay/accounts/a/status",
+            "/v1/admin/binance-pay/orders/o/resolve",
+            "/v1/admin/binance-pay/transfers/ignore",
+        ] {
+            assert!(financial_write(&Method::POST, path), "{path}");
+            assert!(!financial_write(&Method::GET, path), "{path}");
+            assert_eq!(
+                risk_tx(&conn, &actor, path, b"{}").unwrap(),
+                Risk::Immediate,
+                "{path}"
+            );
+        }
     }
 
     #[test]

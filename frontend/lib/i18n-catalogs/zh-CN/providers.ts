@@ -75,7 +75,7 @@ export default {
  "providers.method.notes": "不影响排名的内容",
  "providers.method.officialNote": "“官方”只标识运营方身份。",
  "providers.method.open": "排名规则",
- "providers.method.performanceNote": "TTFT 和 TPS 仅在详情中展示，不影响评分。",
+ "providers.method.performanceNote": "TTFT 和 TPS 仅在详情中展示，不影响评分。TPS 是单个请求的输出 Token ÷ 总耗时。",
  "providers.method.published": "数据发布时间",
  "providers.method.refresh": "排名每 {minutes} 分钟重新计算一次。",
  "providers.method.summary": "满分 100 分。样本少时，系统会保守估算成功率。",

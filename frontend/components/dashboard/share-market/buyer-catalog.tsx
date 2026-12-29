@@ -547,7 +547,7 @@ export function ShareMarketBuyerCatalog({
                             value={listingSuccessRate(detail, locale) + " · " + (detail.performance.outcomeCount ?? 0)}
                           />
                           <MarketShareCardMetric label="TTFT" value={detail.performance.averageTtftMs == null ? "-" : `${(detail.performance.averageTtftMs / 1_000).toFixed(2)}s`} />
-                          <MarketShareCardMetric label="TPS" value={detail.performance.averageTps == null ? "-" : detail.performance.averageTps.toFixed(1)} />
+                          <MarketShareCardMetric label="TPS" title={t("shareMarket.catalog.performanceSamples", { ttft: detail.performance.ttftSampleCount, tps: detail.performance.tpsSampleCount })} value={detail.performance.averageTps == null ? "-" : detail.performance.averageTps.toFixed(1)} />
                         </dl>
                         <ShareAvailabilityMetric share={detail} inline />
                         <ShareModelHealthHeatmap shareId={detail.shareId} />

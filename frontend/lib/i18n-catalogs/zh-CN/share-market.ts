@@ -301,7 +301,7 @@ export default {
  "shareMarket.catalog.ownerRented": "正在租用",
  "shareMarket.catalog.ownerSearch": "搜索车主邮箱",
  "shareMarket.catalog.page": "第 {page} / {pages} 页",
- "shareMarket.catalog.performanceSamples": "TTFT：{ttft} 个样本 · TPS：{tps} 个样本",
+ "shareMarket.catalog.performanceSamples": "单个请求的中位数。TPS = 输出 Token ÷ 总耗时，含等待首字的时间。样本：TTFT {ttft} 个，TPS {tps} 个",
  "shareMarket.catalog.postpaid": "付费",
  "shareMarket.catalog.previousPage": "上一页",
  "shareMarket.catalog.providerUnknown": "暂无供应商详情",

@@ -40,7 +40,7 @@ test("inferred transfers ask for the ID, claimed transfers show the amount and p
   assert.match(binancePaymentText({ ...review, reason: "binance_duplicate_payment" }, en), /don’t pay again/);
 });
 
-test("corrections and refunds show the actual result, keeping the original duplicate credit", () => {
+test("corrections and refunds show the actual result, keeping the original credited label", () => {
   const corrected = { state: "credited_received", reason: null, received: "5 USDT", creditMinor: 490, feeMinor: 10 } as const;
   const refund = { state: "refunded", reason: null, received: "50 USDC", refundReference: "R-1" } as const;
   for (const locale of ["zh-CN", "en"] as const) {
@@ -53,6 +53,6 @@ test("corrections and refunds show the actual result, keeping the original dupli
   assert.equal(zh(binanceStatus({ status: "expired", binancePayments: [refund] })!), "已退回");
   assert.equal(zh(binanceStatus({ status: "credited", correctsOrderId: "o" })!), "更正单已入账");
   assert.equal(zh(binanceStatus({ status: "credited", binancePayments: [refund] })!), "重复付款已退回");
-  assert.equal(zh(binanceStatus({ status: "credited", correctionOrderId: "c" })!), "重复付款已入账");
+  assert.equal(binanceStatus({ status: "credited", correctionOrderId: "c" }), null);
   assert.equal(binanceStatus({ status: "expired" }), null);
 });

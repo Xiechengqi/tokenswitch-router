@@ -538,3 +538,16 @@ test("Binance payment outcomes use bilingual wallet receipts and the local order
     assert.equal(notificationHref(entry), "/wallet-checkout/?topup=correction%2F1");
   }
 });
+
+test("DujiaoPay outcomes use the channel receipt in the bell and open the local order", () => {
+  for (const [eventKind, titleZh, title] of [
+    ["topup_credited_received", "充值已入账", "Top-up credited"],
+    ["topup_refunded", "付款已退回", "Payment returned"],
+  ]) {
+    const payload = { channel: "dujiaopay", titleZh, title, summaryEn: "DujiaoPay payment", summaryZh: "DujiaoPay 付款" };
+    const entry = { ...item, eventKind, objectId: "payment/1", payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title, summary: payload.summaryEn });
+    assert.equal(notificationHref(entry), "/wallet-checkout/?topup=payment%2F1");
+  }
+});

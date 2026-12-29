@@ -72,6 +72,17 @@ pub(crate) fn settlement_review_tx(
     minor: i64,
     time: &str,
 ) -> Result<Option<&'static str>, AppError> {
+    assess_settlement_tx(conn, order, channel, minor, time, true)
+}
+
+pub(crate) fn assess_settlement_tx(
+    conn: &Connection,
+    order: &str,
+    channel: &str,
+    minor: i64,
+    time: &str,
+    trip_circuit: bool,
+) -> Result<Option<&'static str>, AppError> {
     let p = policy_tx(conn)?;
     if p.topup_circuit_open {
         return Ok(Some("topup_circuit_open"));
@@ -92,6 +103,9 @@ pub(crate) fn settlement_review_tx(
     .any(|(used, max)| used.checked_add(minor).is_none_or(|v| v > max));
     if !exceeded {
         return Ok(None);
+    }
+    if !trip_circuit {
+        return Ok(Some("topup_velocity_exceeded"));
     }
     conn.execute("UPDATE market_financial_risk_policy SET topup_circuit_open=1,version=version+1,updated_at=?1 WHERE id=1",params![time]).map_err(db_error("trip top-up velocity circuit"))?;
     conn.execute("INSERT OR IGNORE INTO market_financial_risk_events(id,kind,subject_id,object_id,details_json,created_at) VALUES(?1,'topup_circuit_trip','global',?2,?3,?4)",params![Uuid::new_v4().to_string(),order,json!({"channel":channel,"dayMinor":day,"hourMinor":hour,"incomingMinor":minor,"policyVersion":p.version}).to_string(),time]).map_err(db_error("audit top-up circuit trip"))?;

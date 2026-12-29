@@ -39,7 +39,7 @@ fn guest_seller_and_buyer_see_only_their_own_scope() {
     assert_eq!(
         item["speed"],
         json!({"model":"actual","firstMsP50":1000.0,
-        "tokensPerSecP50":50.0,"successMilli":900,"samples":30,"slow":false})
+        "tokensPerSecP50":25.0,"successMilli":900,"samples":30,"slow":false})
     );
     assert!(item.get("failures").is_none());
     for secret in [
@@ -80,7 +80,7 @@ fn most_used_actual_model_and_independent_thresholds() {
     let (c, id) = market();
     logs(&c, SHARE, 21);
     c.execute_batch(
-        "UPDATE share_request_logs SET latency_ms=1001 WHERE input_tokens=1;
+        "UPDATE share_request_logs SET usage_state='missing' WHERE input_tokens=1;
          UPDATE share_request_logs SET actual_model='other',first_token_ms=100,output_tokens=900 WHERE input_tokens BETWEEN 11 AND 19;
          UPDATE share_request_logs SET status_code=502 WHERE input_tokens>=20;"
     ).unwrap();
@@ -93,11 +93,11 @@ fn most_used_actual_model_and_independent_thresholds() {
     let five = at(5);
     assert_eq!(five["speed"]["firstMsP50"], 1000.0);
     assert!(five["speed"]["tokensPerSecP50"].is_null());
-    assert_eq!(at(6)["speed"]["tokensPerSecP50"], 50.0);
+    assert_eq!(at(6)["speed"]["tokensPerSecP50"], 25.0);
     let nineteen = at(19);
     assert_eq!(nineteen["speed"]["model"], "actual");
     assert_eq!(nineteen["speed"]["firstMsP50"], 1000.0);
-    assert_eq!(nineteen["speed"]["tokensPerSecP50"], 50.0);
+    assert_eq!(nineteen["speed"]["tokensPerSecP50"], 25.0);
     assert!(nineteen["speed"]["successMilli"].is_null());
     let twenty = at(20);
     assert_eq!(twenty["speed"]["successMilli"], 950);
