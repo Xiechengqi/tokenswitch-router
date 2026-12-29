@@ -7,6 +7,8 @@ import {
   sameLoginContext,
 } from "./password-auth";
 import { passwordMessagesEn, passwordMessagesZh } from "./password-messages";
+import enCore from "./i18n-catalogs/en/core";
+import zhCore from "./i18n-catalogs/zh-CN/core";
 
 test("credential replies survive token rotation but cannot overwrite another login or explicit logout", () => {
   const started = {
@@ -96,6 +98,14 @@ test("password policy accepts 6–128 Unicode characters without arbitrary compo
   ]) {
     assert.equal(validLoginPassword(value), false);
   }
+});
+
+test("the password dialog explains notifications and transfers without a waiting period", () => {
+  const key = "auth.password.emailNotice";
+  const en = "We'll notify you that the password changed (the password is not included). Your password also confirms transfers.";
+  const zh = "修改后会发送通知（不含密码）。登录密码也用于确认转账。";
+  assert.deepEqual([passwordMessagesEn[key], enCore[key]], [en, en]);
+  assert.deepEqual([passwordMessagesZh[key], zhCore[key]], [zh, zh]);
 });
 
 test("password copy and structured errors have complete English and Chinese resources", () => {

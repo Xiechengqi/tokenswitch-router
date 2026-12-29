@@ -661,6 +661,23 @@ impl AlertStore {
         .map_err(|error| AppError::Internal(format!("silence expiry task failed: {error}")))?
     }
 
+    pub(crate) async fn open_email_failure(&self) -> Result<Option<serde_json::Value>, AppError> {
+        let store = self.clone();
+        spawn_blocking(move || {
+            let mut conn = store.open()?;
+            let tx = conn.transaction().map_err(|error| {
+                AppError::Internal(format!("begin open email alert read failed: {error}"))
+            })?;
+            let open = load_active_incident_by_fingerprint_tx(
+                &tx,
+                "platform_email_failing:router:router",
+            )?;
+            Ok(open.map(|incident| incident.details))
+        })
+        .await
+        .map_err(|error| AppError::Internal(format!("read open email alert failed: {error}")))?
+    }
+
     pub async fn incident(&self, id: String) -> Result<Option<AlertIncident>, AppError> {
         let store = self.clone();
         spawn_blocking(move || {

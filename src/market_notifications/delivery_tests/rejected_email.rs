@@ -165,6 +165,124 @@ async fn held_back_mail_is_paced_and_new_mail_is_not() {
     assert_eq!(send_due(4_801), 20);
     assert_eq!(send_due(8_402), 10);
     assert_eq!(send_due(12_003), 0);
+
+    // The daily backlog budget is full. A refused password email can still retry.
+    let mut password = task(&c);
+    password.event_kind = "login_password_changed".into();
+    password.payload =
+        json!({"notificationTime": AT, "notificationEventKey":"login_password_changed:one"});
+    let purpose = purpose(&password).unwrap();
+    assert!(!safety::is_service(purpose));
+    let attempt = |seconds| {
+        prepare_tx(
+            &c,
+            &password,
+            "email",
+            purpose,
+            envelope(),
+            true,
+            &at(seconds),
+        )
+        .unwrap()
+    };
+    let first = sending(attempt(12_003));
+    let denied = rejection(401, "invalid_api_key").await;
+    assert!(finish_attempt_tx(&c, &first, &denied, &at(12_003)).unwrap());
+    assert!(c.query_row(
+        "SELECT status='queued' AND attempts=0 AND next_attempt_at=?2 FROM market_notification_deliveries WHERE id=?1",
+        params![first.id, at(12_603)], |r| r.get::<_, bool>(0),
+    ).unwrap());
+    assert!(matches!(attempt(12_602), Prepared::Deferred(t) if t.to_rfc3339()==at(12_603)));
+    let retry = sending(attempt(12_603));
+    assert!(finish_attempt_tx(&c, &retry, &Ok("accepted".into()), &at(12_603)).unwrap());
+    assert!(matches!(attempt(12_604), Prepared::Done(s) if s=="sent"));
+}
+
+#[test]
+fn password_changes_supersede_pending_channels_and_use_english_security_notices() {
+    let c = crate::test_support::database().unwrap();
+    c.execute(
+        "INSERT INTO users(id,email_normalized,status,created_at,last_login_at,email_verified_at)
+        VALUES('user','buyer@example.test','active',?1,?1,?1)",
+        params![AT],
+    )
+    .unwrap();
+    let change = |version, source: &str| {
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        crate::store::password_auth::replace_tx(
+            &tx,
+            "buyer@example.test",
+            "unused-hash",
+            version,
+            source,
+            "unused-actor",
+            source,
+            at(version).parse().unwrap(),
+        )
+        .unwrap();
+        let notice = claim_tx(&tx, "worker", &at(version)).unwrap().remove(0);
+        tx.commit().unwrap();
+        assert!(kind(&notice.event_kind).unwrap().mandatory);
+        assert!(notice_current_tx(&c, &notice, &at(version)).unwrap());
+        let (subject, html, text) = render_email(&notice, "https://router.example");
+        assert_eq!(subject, "Your TokenSwitch login password changed");
+        assert_eq!(render(&notice, "https://router.example").1, text);
+        for body in [&html, &text] {
+            assert!(!has_both(body));
+            for expected in [
+                source,
+                &at(version),
+                "All previous login sessions were revoked",
+                "sign in with an email code",
+                "reset your password",
+                "https://router.example/account/security/",
+            ] {
+                assert!(body.contains(expected));
+            }
+            assert!(!body.contains("unused-"));
+        }
+        notice
+    };
+    let old = change(0, "web");
+    let purpose = purpose(&old).unwrap();
+    let pending = |i: &Claimed, seconds, ready| {
+        prepare_tx(&c, i, "email", purpose, envelope(), ready, &at(seconds)).unwrap()
+    };
+    assert!(matches!(pending(&old, 0, false), Prepared::Deferred(t) if t.to_rfc3339()==at(600)));
+    prepare_tx(
+        &c,
+        &old,
+        "telegram",
+        purpose,
+        json!({"target":"42"}),
+        false,
+        AT,
+    )
+    .unwrap();
+    let current = change(1, "local_cli");
+    assert_ne!(semantic_key(&old, purpose), semantic_key(&current, purpose));
+    assert_eq!(
+        delivery::skip_obsolete_tx(&c, &old, &at(600), true).unwrap(),
+        Some("superseded")
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT COUNT(*) FROM market_notification_deliveries
+        WHERE event_id=?1 AND status='suppressed' AND attempts=0",
+            params![old.id],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        delivery::skip_obsolete_tx(&c, &current, &at(601), true).unwrap(),
+        None
+    );
+    assert!(matches!(pending(&current, 1, false), Prepared::Deferred(_)));
+    assert!(matches!(pending(&current, 601, true), Prepared::Send(_)));
 }
 
 #[tokio::test]

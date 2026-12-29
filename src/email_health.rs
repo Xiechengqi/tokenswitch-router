@@ -108,6 +108,29 @@ impl PlatformEmail {
         });
     }
 
+    /// Continue the streak of an alert that a restart left open. `firing` stays
+    /// false: a restart is no evidence, so the next result decides.
+    pub(crate) fn resume(&self, details: &serde_json::Value) {
+        let since = details["since"]
+            .as_i64()
+            .and_then(|at| DateTime::from_timestamp(at, 0));
+        let (Some(since), Some(count), Ok(reason)) = (
+            since,
+            details["count"].as_u64(),
+            Reason::deserialize(&details["reason"]),
+        ) else {
+            return;
+        };
+        if let Ok(mut health) = self.health.lock()
+            && health.failing_since.is_none()
+            && health.last_accepted_at.is_none()
+        {
+            health.failing_since = Some(since);
+            health.consecutive_failures = count;
+            health.reason = Some(reason);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> EmailHealth {
         self.health.lock().map(|health| *health).unwrap_or_default()
     }

@@ -373,6 +373,7 @@ export default {
  "notificationCenter.kind.client_workspace_management": "租用的 Client 有新的维护记录",
  "notificationCenter.kind.client_workspace_ready": "租户工作区已开通",
  "notificationCenter.kind.email_unreachable": "你可能收不到邮件通知了",
+ "notificationCenter.kind.login_password_changed": "登录密码已修改",
  "notificationCenter.kind.market_access_approved": "租用申请已批准",
  "notificationCenter.kind.market_access_rejected": "租用申请已拒绝",
  "notificationCenter.kind.market_access_requested": "新的租用申请",
