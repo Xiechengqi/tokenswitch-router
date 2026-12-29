@@ -4618,6 +4618,7 @@ export type MessageKey =
   | "notificationCenter.bellCounts"
   | "notificationCenter.bellUnread"
   | "notificationCenter.category.client"
+  | "notificationCenter.category.security"
   | "notificationCenter.category.service"
   | "notificationCenter.category.system"
   | "notificationCenter.category.wallet"

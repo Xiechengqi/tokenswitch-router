@@ -18,6 +18,8 @@ use crate::notification_channels::NotificationChannelId;
 use crate::store::AppStore;
 use crate::telegram::TelegramParseMode;
 
+pub(crate) mod email_retry;
+
 const DELIVERY_INTERVAL_SECS: u64 = 5;
 const PRESENCE_RECONCILE_INTERVAL_SECS: u64 = 20;
 const CLAIM_LEASE_SECS: i64 = 90;
@@ -320,8 +322,8 @@ impl NotificationAggregateStats {
     }
 }
 
-/// A fully frozen delivery request. Retried deliveries must reuse every field
-/// and the idempotency key byte-for-byte.
+/// A frozen delivery request. Only a definitively refused email with no
+/// earlier uncertain attempt may refresh its sender and idempotency key.
 ///
 /// `channel` decides how the frozen fields are read: `Email` uses the RFC
 /// envelope (`from`/`reply_to`/`subject`/`html`), `Telegram` uses
@@ -431,6 +433,7 @@ pub trait ClientNotificationStore: Clone + Send + Sync + 'static {
         worker_id: &str,
         now: DateTime<Utc>,
         lease_secs: i64,
+        template: &NotificationTemplateContext,
     ) -> Result<ClientNotificationClaim, AppError>;
 
     /// Returns false after atomically cancelling a batch whose offline episode,
@@ -465,6 +468,14 @@ pub trait ClientNotificationStore: Clone + Send + Sync + 'static {
         worker_id: &str,
         error: &str,
         next_attempt_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+
+    async fn mark_email_platform_rejected(
+        &self,
+        batch_id: &str,
+        worker_id: &str,
+        error: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
 
@@ -594,8 +605,15 @@ impl ClientNotificationStore for AppStore {
         worker_id: &str,
         now: DateTime<Utc>,
         lease_secs: i64,
+        template: &NotificationTemplateContext,
     ) -> Result<ClientNotificationClaim, AppError> {
-        AppStore::claim_client_notification_batch(self, worker_id, now, lease_secs).await
+        self.claim_client_notification_batch_with_template(
+            worker_id,
+            now,
+            lease_secs,
+            Some(template),
+        )
+        .await
     }
 
     async fn validate_client_notification_batch(
@@ -650,6 +668,26 @@ impl ClientNotificationStore for AppStore {
             worker_id,
             error,
             next_attempt_at,
+            now,
+        )
+        .await
+    }
+
+    async fn mark_email_platform_rejected(
+        &self,
+        batch_id: &str,
+        worker_id: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        self.finish_client_notification_batch(
+            batch_id,
+            worker_id,
+            "retry",
+            Some("platform_rejected"),
+            None,
+            Some(error),
+            None,
             now,
         )
         .await
@@ -1342,7 +1380,7 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
     for _ in 0..MAX_BATCHES_PER_CYCLE {
         let claim_now = Utc::now();
         let batch = match store
-            .claim_client_notification_batch(worker_id, claim_now, CLAIM_LEASE_SECS)
+            .claim_client_notification_batch(worker_id, claim_now, CLAIM_LEASE_SECS, template)
             .await?
         {
             ClientNotificationClaim::Batch(batch) => batch,
@@ -1598,6 +1636,11 @@ async fn record_delivery_failure<S: ClientNotificationStore>(
     // operator inspecting an individual delivery still sees the stable code
     // and remediation hint instead of only a reqwest timeout string.
     let error = sanitize_delivery_error(&delivery_failure_display_message(&failure));
+    if batch.channel.is_email() && failure.platform_rejected {
+        return store
+            .mark_email_platform_rejected(&batch.id, worker_id, &error, Utc::now())
+            .await;
+    }
     if failure.retryable && batch.attempts < MAX_DELIVERY_ATTEMPTS {
         let next_attempt_at = failure.retry_at.unwrap_or_else(|| {
             Utc::now() + chrono::Duration::seconds(retry_delay_secs(batch.attempts, &batch.id))
@@ -2729,6 +2772,8 @@ pub(crate) mod tests {
     use chrono::TimeZone;
     use tokio::sync::Mutex;
 
+    mod recovery;
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct CapturedRequest {
         idempotency_key: String,
@@ -2740,6 +2785,7 @@ pub(crate) mod tests {
         status: StatusCode,
         body: String,
         retry_after: Option<String>,
+        delay: Duration,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
     }
 
@@ -2777,6 +2823,7 @@ pub(crate) mod tests {
             _worker_id: &str,
             _now: DateTime<Utc>,
             _lease_secs: i64,
+            _template: &NotificationTemplateContext,
         ) -> Result<ClientNotificationClaim, AppError> {
             Ok(self
                 .claims
@@ -2822,6 +2869,17 @@ pub(crate) mod tests {
             _worker_id: &str,
             error: &str,
             _next_attempt_at: DateTime<Utc>,
+            _now: DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            self.retry_errors.lock().await.push(error.to_string());
+            Ok(())
+        }
+
+        async fn mark_email_platform_rejected(
+            &self,
+            _batch_id: &str,
+            _worker_id: &str,
+            error: &str,
             _now: DateTime<Utc>,
         ) -> Result<(), AppError> {
             self.retry_errors.lock().await.push(error.to_string());
@@ -2878,6 +2936,9 @@ pub(crate) mod tests {
                 .to_string(),
             body: body.to_vec(),
         });
+        if !state.delay.is_zero() {
+            tokio::time::sleep(state.delay).await;
+        }
         let mut response = (state.status, state.body).into_response();
         response
             .headers_mut()
@@ -2899,11 +2960,25 @@ pub(crate) mod tests {
         Arc<Mutex<Vec<CapturedRequest>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        start_mock_resend_with_delay(status, body, retry_after, Duration::ZERO).await
+    }
+
+    async fn start_mock_resend_with_delay(
+        status: StatusCode,
+        body: &str,
+        retry_after: Option<&str>,
+        delay: Duration,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<CapturedRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let state = MockResendState {
             status,
             body: body.to_string(),
             retry_after: retry_after.map(str::to_string),
+            delay,
             requests: requests.clone(),
         };
         let app = Router::new()

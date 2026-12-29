@@ -5260,12 +5260,26 @@ impl AppStore {
         Ok(stats)
     }
 
+    #[cfg(test)]
     pub async fn claim_client_notification_batch(
         &self,
         worker_id: &str,
         now: DateTime<Utc>,
         lease_secs: i64,
     ) -> Result<ClientNotificationClaim, AppError> {
+        self.claim_client_notification_batch_with_template(worker_id, now, lease_secs, None)
+            .await
+    }
+
+    pub(crate) async fn claim_client_notification_batch_with_template(
+        &self,
+        worker_id: &str,
+        now: DateTime<Utc>,
+        lease_secs: i64,
+        template: Option<&NotificationTemplateContext>,
+    ) -> Result<ClientNotificationClaim, AppError> {
+        use crate::notifications::email_retry::EmailQueue::Client;
+
         if worker_id.trim().is_empty() {
             return Err(AppError::BadRequest(
                 "notification worker_id is required".into(),
@@ -5278,16 +5292,19 @@ impl AppStore {
                 AppError::Internal(format!("begin notification batch claim failed: {error}"))
             })?;
         let timestamp = now.to_rfc3339();
+        Client.expire_tx(&tx, now)?;
         let candidate = tx
             .query_row(
-                "SELECT id, recipient, notification_lane, channel FROM notification_deliveries
+                "SELECT id, recipient, notification_lane, channel,
+                        channel = 'email' AND not_before > created_at AS backlog
+                 FROM notification_deliveries
                  WHERE not_before <= ?1
                    AND (
                        (status IN ('pending', 'retry')
                         AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))
                        OR (status = 'claimed' AND claim_expires_at <= ?1)
                    )
-                 ORDER BY notification_lane, recipient_priority,
+                 ORDER BY backlog, notification_lane, recipient_priority,
                           COALESCE(next_attempt_at, not_before), created_at, id
                  LIMIT 1",
                 params![timestamp],
@@ -5297,6 +5314,7 @@ impl AppStore {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 },
             )
@@ -5304,7 +5322,7 @@ impl AppStore {
             .map_err(|error| {
                 AppError::Internal(format!("select notification batch claim failed: {error}"))
             })?;
-        let Some((batch_id, recipient, lane_value, channel_value)) = candidate else {
+        let Some((batch_id, recipient, lane_value, channel_value, backlog)) = candidate else {
             tx.commit().map_err(|error| {
                 AppError::Internal(format!("commit empty notification claim failed: {error}"))
             })?;
@@ -5312,6 +5330,13 @@ impl AppStore {
         };
         let lane = NotificationLane::from_db(&lane_value)?;
         let channel = NotificationChannelId::parse(&channel_value)?;
+        if backlog
+            && (!template.is_some_and(|t| t.delivery_configured)
+                || Client.backlog_is_full_tx(&tx, &batch_id, now)?)
+        {
+            tx.commit()?;
+            return Ok(ClientNotificationClaim::Empty);
+        }
         tx.execute(
             "UPDATE notification_delivery_attempts
              SET status = CASE WHEN status = 'started' THEN 'failed' ELSE 'cancelled' END,
@@ -5374,14 +5399,26 @@ impl AppStore {
             }
         };
         let sent_cutoff = (now - Duration::hours(1)).to_rfc3339();
+        // Catch-up sends must fit the configured limits, but must not spend
+        // slots for fresh mail arriving later. The first refusal sets the
+        // lower bound, so earlier ordinary attempts still count as before.
         let global_reserved = tx
             .query_row(
-                "SELECT COUNT(*) FROM notification_delivery_attempts
+                "SELECT COUNT(*) FROM notification_delivery_attempts a
                  WHERE notification_lane = ?3
                    AND channel = ?4
                    AND ((status IN ('started', 'sent', 'retry', 'failed') AND started_at >= ?1)
-                        OR (status = 'reserved' AND reservation_expires_at > ?2))",
-                params![sent_cutoff, timestamp, lane.as_str(), channel.as_str()],
+                        OR (status = 'reserved' AND reservation_expires_at > ?2))
+                   AND (?5 OR NOT EXISTS (
+                       SELECT 1 FROM notification_deliveries d WHERE d.id = a.delivery_id
+                         AND d.not_before > d.created_at AND a.reserved_at >= d.not_before))",
+                params![
+                    sent_cutoff,
+                    timestamp,
+                    lane.as_str(),
+                    channel.as_str(),
+                    backlog || !channel.is_email()
+                ],
                 |row| row.get::<_, i64>(0),
             )
             .map_err(|error| {
@@ -5390,15 +5427,16 @@ impl AppStore {
         if global_reserved >= global_limit {
             tx.execute(
                 "UPDATE notification_deliveries
-                 SET status = 'retry', failure_kind = 'rate_limit',
-                     error_message = 'notification hourly send cap reached',
+                 SET status = 'retry',
+                     failure_kind = CASE WHEN ?4 THEN failure_kind ELSE 'rate_limit' END,
+                     error_message = CASE WHEN ?4 THEN error_message ELSE 'notification hourly send cap reached' END,
                      next_attempt_at = ?2, claim_owner = NULL, claim_expires_at = NULL,
                      updated_at = ?1
                  WHERE id = ?3",
                 params![
                     timestamp,
                     (now + Duration::minutes(1)).to_rfc3339(),
-                    batch_id
+                    batch_id, backlog
                 ],
             )
             .map_err(|error| {
@@ -5413,18 +5451,22 @@ impl AppStore {
         }
         let recipient_reserved = tx
             .query_row(
-                "SELECT COUNT(*) FROM notification_delivery_attempts
+                "SELECT COUNT(*) FROM notification_delivery_attempts a
                  WHERE LOWER(recipient) = LOWER(?3)
                    AND notification_lane = ?4
                    AND channel = ?5
                    AND ((status IN ('started', 'sent', 'retry', 'failed') AND started_at >= ?1)
-                        OR (status = 'reserved' AND reservation_expires_at > ?2))",
+                        OR (status = 'reserved' AND reservation_expires_at > ?2))
+                   AND (?6 OR NOT EXISTS (
+                       SELECT 1 FROM notification_deliveries d WHERE d.id = a.delivery_id
+                         AND d.not_before > d.created_at AND a.reserved_at >= d.not_before))",
                 params![
                     sent_cutoff,
                     timestamp,
                     recipient,
                     lane.as_str(),
-                    channel.as_str()
+                    channel.as_str(),
+                    backlog || !channel.is_email()
                 ],
                 |row| row.get::<_, i64>(0),
             )
@@ -5436,15 +5478,16 @@ impl AppStore {
         if recipient_reserved >= recipient_limit {
             tx.execute(
                 "UPDATE notification_deliveries
-                 SET status = 'retry', failure_kind = 'rate_limit',
-                     error_message = 'notification recipient hourly send cap reached',
+                 SET status = 'retry',
+                     failure_kind = CASE WHEN ?4 THEN failure_kind ELSE 'rate_limit' END,
+                     error_message = CASE WHEN ?4 THEN error_message ELSE 'notification recipient hourly send cap reached' END,
                      next_attempt_at = ?2, claim_owner = NULL, claim_expires_at = NULL,
                      updated_at = ?1
                  WHERE id = ?3",
                 params![
                     timestamp,
                     (now + Duration::minutes(1)).to_rfc3339(),
-                    batch_id
+                    batch_id, backlog
                 ],
             )
             .map_err(|error| {
@@ -5456,6 +5499,9 @@ impl AppStore {
                 AppError::Internal(format!("commit capped notification claim failed: {error}"))
             })?;
             return Ok(ClientNotificationClaim::SuppressedByRateLimit);
+        }
+        if backlog && let Some(template) = template {
+            Client.refresh_tx(&tx, &batch_id, template)?;
         }
         let claim_expires_at = (now + Duration::seconds(lease_secs.max(1))).to_rfc3339();
         let changed = tx
@@ -6171,7 +6217,7 @@ impl AppStore {
         Ok(())
     }
 
-    async fn finish_client_notification_batch(
+    pub(crate) async fn finish_client_notification_batch(
         &self,
         batch_id: &str,
         worker_id: &str,
@@ -6194,6 +6240,13 @@ impl AppStore {
             .map_err(|error| {
                 AppError::Internal(format!("begin notification batch finish failed: {error}"))
             })?;
+        let rejected = failure_kind == Some("platform_rejected");
+        let (status, next_attempt_at) = if rejected {
+            crate::notifications::email_retry::EmailQueue::Client
+                .reject_tx(&tx, batch_id, worker_id, now)?
+        } else {
+            (status, next_attempt_at)
+        };
         let changed = tx
             .execute(
                 "UPDATE notification_deliveries
@@ -6224,6 +6277,7 @@ impl AppStore {
             ));
         }
         let attempt_status = match status {
+            _ if rejected => "cancelled",
             "sent" => "sent",
             "retry" => "retry",
             "dead_letter" => "failed",
@@ -21850,6 +21904,8 @@ fn sync_client_notification_runtime_tx(
                             delivery_kind, incident_key, idempotency_key
                      FROM notification_deliveries
                      WHERE channel = 'email' AND status = 'blocked_config'
+                       AND attempts = 0 AND not_before <= created_at
+                       AND provider_message_id IS NULL AND sent_at IS NULL
                        AND (from_address = '' OR blocked_reason_code = 'email_sender_missing')",
                 )
                 .map_err(|error| {
@@ -66284,7 +66340,11 @@ pub(crate) mod tests {
         assert_eq!(new_owner_delivery.recipient, "next-owner@example.com");
         assert!(matches!(
             store
-                .requeue_client_chat_delivery(&old_owner_delivery.id, Utc::now())
+                .requeue_client_chat_delivery(
+                    &old_owner_delivery.id,
+                    &notification_template(),
+                    Utc::now()
+                )
                 .await,
             Err(AppError::Conflict(_))
         ));
@@ -66369,7 +66429,7 @@ pub(crate) mod tests {
             .expect("delete message");
         assert!(matches!(
             store
-                .requeue_client_chat_delivery(&original.id, Utc::now())
+                .requeue_client_chat_delivery(&original.id, &notification_template(), Utc::now())
                 .await,
             Err(AppError::Conflict(_))
         ));

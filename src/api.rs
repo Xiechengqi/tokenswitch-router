@@ -9928,7 +9928,11 @@ async fn admin_requeue_client_chat_delivery(
     require_admin_session(&state, &headers).await?;
     state
         .store
-        .requeue_client_chat_delivery(&delivery_id, chrono::Utc::now())
+        .requeue_client_chat_delivery(
+            &delivery_id,
+            &NotificationTemplateContext::from_config(&state.config),
+            chrono::Utc::now(),
+        )
         .await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }

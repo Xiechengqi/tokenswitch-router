@@ -353,6 +353,7 @@ export default {
  "notificationCenter.bellCounts": "Notifications, {total} to do, {unread} unread",
  "notificationCenter.bellUnread": "Notifications, {count} unread",
  "notificationCenter.category.client": "Client status",
+ "notificationCenter.category.security": "Account security",
  "notificationCenter.category.service": "Rental services",
  "notificationCenter.category.system": "Owner alerts",
  "notificationCenter.category.wallet": "Wallet & trading",
