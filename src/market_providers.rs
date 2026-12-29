@@ -85,6 +85,8 @@ pub struct MarketProviderInventoryView {
 pub struct MarketProviderQualityView {
     pub share_probe_successes: i64,
     pub share_probe_total: i64,
+    pub share_service_seconds: i64,
+    pub share_down_seconds: i64,
     pub host_online_samples: i64,
     pub host_observed_samples: i64,
     pub fulfillment_successes: i64,
@@ -172,6 +174,10 @@ struct StoredMetrics {
     share_probe_successes: i64,
     #[serde(default)]
     share_probe_total: i64,
+    #[serde(default)]
+    share_service_seconds: i64,
+    #[serde(default)]
+    share_down_seconds: i64,
     #[serde(default)]
     host_online_samples: i64,
     #[serde(default)]
@@ -386,6 +392,8 @@ fn internal_provider_views(
                 quality: MarketProviderQualityView {
                     share_probe_successes: metrics.share_probe_successes,
                     share_probe_total: metrics.share_probe_total,
+                    share_service_seconds: metrics.share_service_seconds,
+                    share_down_seconds: metrics.share_down_seconds,
                     host_online_samples: metrics.host_online_samples,
                     host_observed_samples: metrics.host_observed_samples,
                     fulfillment_successes: metrics.fulfillment_successes,
@@ -785,7 +793,7 @@ pub(crate) fn live_supply(
         let seats = share_supply(conn, &id)?;
         let clients = client_supply(conn, &id)?;
         let daily = match seller.filter(|_| has_daily == Some(true)) {
-            Some(seller) => supply::for_seller(conn, &seller, ts)?,
+            Some(seller) => supply::for_seller(conn, &seller, ts, only.is_some())?,
             None => Vec::new(),
         };
         if only.is_none()
@@ -860,6 +868,7 @@ struct MyMarketProviderView {
     /// The Provider's row in the latest generation; absent until it has live
     /// supply to rank.
     standing: Option<MarketProviderView>,
+    downtime: Vec<rank::ShareDowntime>,
     generation: Option<MarketProviderRankGenerationView>,
     display_name_min_chars: usize,
     display_name_max_chars: usize,
@@ -973,7 +982,8 @@ fn my_market_provider_view(
     official_email: Option<&str>,
 ) -> Result<MyMarketProviderView, AppError> {
     let profile = my_profile(conn, user_id, official_email)?;
-    let generation = match latest_generation_view(conn, Utc::now()) {
+    let now = Utc::now();
+    let generation = match latest_generation_view(conn, now) {
         Ok(generation) => Some(generation),
         Err(AppError::Coded {
             code: "provider_rank_not_ready",
@@ -990,9 +1000,18 @@ fn my_market_provider_view(
         }
         _ => None,
     };
+    let downtime = if standing
+        .as_ref()
+        .is_some_and(|s| s.quality.share_down_seconds > 0)
+    {
+        rank::seller_downtime(conn, user_id, now)?
+    } else {
+        Vec::new()
+    };
     Ok(MyMarketProviderView {
         profile,
         standing,
+        downtime,
         generation,
         display_name_min_chars: DISPLAY_NAME_MIN_CHARS,
         display_name_max_chars: DISPLAY_NAME_MAX_CHARS,
@@ -1135,6 +1154,8 @@ mod tests {
                 quality: MarketProviderQualityView {
                     share_probe_successes: 1,
                     share_probe_total: 1,
+                    share_service_seconds: 0,
+                    share_down_seconds: 0,
                     host_online_samples: 0,
                     host_observed_samples: 0,
                     fulfillment_successes: 1,
@@ -1164,6 +1185,9 @@ mod tests {
                         let key = key.to_ascii_lowercase();
                         assert!(!key.contains("email"), "public key leaks email: {key}");
                         assert!(!key.contains("userid"), "public key leaks user id: {key}");
+                        assert!(!key.contains("reason"), "public key leaks reason: {key}");
+                        assert!(!key.contains("buyer") || key == "independentbuyercount");
+                        assert_ne!(key, "downtime");
                         assert!(!key.contains("funding"), "public key leaks funding: {key}");
                         assert!(!key.contains("balance"), "public key leaks balance: {key}");
                         assert!(!key.contains("credit"), "public key leaks credit: {key}");
@@ -1227,6 +1251,10 @@ mod tests {
         let saved: StoredMetrics =
             serde_json::from_str(r#"{"activeShareCount":2,"availableShareSeats":1,"hostTotal":3}"#)
                 .unwrap();
+        assert_eq!(
+            (saved.share_service_seconds, saved.share_down_seconds),
+            (0, 0)
+        );
         let mut inventory = saved.inventory;
         inventory.update_market_flags();
         assert_eq!(inventory.daily_share_count, 0);
@@ -1254,14 +1282,23 @@ mod tests {
             VALUES('offer','internal-share','device','private-user','owner@example.org','claude','anthropic',100,5,200,'active',1,1);
             INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
             VALUES('private-operation','token-secret','device','owner@example.org','private-user','market','pool','[]',0,1);").unwrap();
-        let detail = || {
-            live_supply(&c, Some("mp_public"), 1000)
+        let detail = |ts| {
+            live_supply(&c, Some("mp_public"), ts)
                 .unwrap()
                 .remove("mp_public")
                 .unwrap()
                 .detail(provider("mp_public", "ranked").public)
         };
-        let response = detail();
+        let new = detail(1000);
+        assert_eq!(new.daily_supply[0].uptime_milli, None);
+        assert!(new.daily_supply[0].steady);
+        c.execute(
+            "INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason)
+            VALUES('internal-share',1,1800001,'private-reason')",
+            [],
+        )
+        .unwrap();
+        let response = detail(10_000_001);
         let json = serde_json::to_string(&response).unwrap();
         for private in [
             "@",
@@ -1271,6 +1308,9 @@ mod tests {
             "internal-share",
             "token-secret",
             "private-operation",
+            "private-reason",
+            "reason",
+            "downtime",
             "income",
         ] {
             assert!(!json.contains(private), "{private}");
@@ -1281,16 +1321,122 @@ mod tests {
             public_share_name("offer", "")
         );
         assert_eq!(response.daily_supply[0].min_daily_usd, 15);
+        assert_eq!(response.daily_supply[0].uptime_milli, Some(820));
+        assert!(!response.daily_supply[0].steady);
         assert!(!response.daily_supply[0].available);
         assert_eq!(response.provider.inventory.token_share_count, 1);
         assert_eq!(response.provider.inventory.active_share_count, 0);
         assert!(response.provider.inventory.has_share_market);
         c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
             .unwrap();
-        let response = detail();
+        let response = detail(10_000_001);
         assert!(response.daily_supply.is_empty());
         assert!(!response.provider.inventory.has_share_market);
         assert!(response.provider.inventory.has_token_market);
+    }
+
+    #[test]
+    fn downtime_is_private_grouped_by_share_and_limited_to_the_sellers_worst_three() {
+        use rank::tests::{daily_listing, insert_profile, settled_days};
+        let c = database();
+        let now = Utc::now();
+        let today = now.timestamp() / 86_400;
+        c.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
+            .unwrap();
+        for (id, seller) in [
+            ("mp_a", "private-a"),
+            ("mp_b", "private-b"),
+            ("mp_c", "private-c"),
+        ] {
+            insert_profile(&c, id, Some(seller));
+        }
+        for (seller, share, service, down) in [
+            ("private-a", "alpha", 86_400, 900),
+            ("private-a", "beta", 86_400, 1_000),
+            ("private-a", "gamma", 86_400, 500),
+            ("private-a", "delta", 86_400, 700),
+            ("private-b", "other", 86_400, 60_000),
+            ("private-c", "short", 2_411, 2_000),
+        ] {
+            daily_listing(&c, seller, share);
+            settled_days(
+                &c,
+                share,
+                &format!("hidden-buyer-{share}"),
+                "paid",
+                today,
+                1,
+                (service, down),
+            );
+        }
+        c.execute("UPDATE shares SET subdomain=share_id", [])
+            .unwrap();
+        settled_days(&c, "alpha", "second-buyer", "paid", today, 1, (86_400, 900));
+        settled_days(
+            &c,
+            "gamma",
+            "trial-buyer",
+            "trial",
+            today,
+            1,
+            (86_400, 86_400),
+        );
+        assert_eq!(rank::generate_conn(&c, now).unwrap(), 3);
+
+        let mine = |user| my_market_provider_view(&c, user, None).unwrap();
+        let a = mine("private-a");
+        assert_eq!(
+            serde_json::to_value(&a.downtime).unwrap(),
+            serde_json::json!([
+                {"shareName":"alpha","serviceSeconds":172800,"downSeconds":1800},
+                {"shareName":"beta","serviceSeconds":86400,"downSeconds":1000},
+                {"shareName":"delta","serviceSeconds":86400,"downSeconds":700}
+            ])
+        );
+        let b = mine("private-b");
+        assert_eq!(
+            serde_json::to_value(&b.downtime).unwrap(),
+            serde_json::json!([
+                {"shareName":"other","serviceSeconds":86400,"downSeconds":60000}
+            ])
+        );
+        assert!(mine("hidden-buyer-alpha").downtime.is_empty());
+        let short = mine("private-c");
+        assert!(short.downtime.is_empty());
+        let quality = short.standing.unwrap().quality;
+        assert_eq!(
+            (quality.share_service_seconds, quality.share_down_seconds),
+            (0, 0)
+        );
+
+        let generation = a.generation.unwrap();
+        let providers = published_providers(&c, &generation.id, None).unwrap();
+        let list = MarketProviderListView {
+            generation,
+            providers: &providers,
+        };
+        let detail = live_supply(&c, Some("mp_a"), now.timestamp_millis())
+            .unwrap()
+            .remove("mp_a")
+            .unwrap()
+            .detail(a.standing.unwrap());
+        let detail = serde_json::to_value(detail).unwrap();
+        assert_eq!(detail["quality"]["shareServiceSeconds"], 5 * 86_400);
+        assert_eq!(detail["quality"]["shareDownSeconds"], 4_000);
+        for public in [serde_json::to_string(&list).unwrap(), detail.to_string()] {
+            for secret in [
+                "@",
+                "private-",
+                "userId",
+                "hidden-buyer",
+                "second-buyer",
+                "buyerId",
+                "reason",
+                "downtime",
+            ] {
+                assert!(!public.contains(secret), "{secret}");
+            }
+        }
     }
 
     #[test]
@@ -1686,9 +1832,10 @@ mod tests {
                       ('mp_new', 'new@example.com', 'Newcomer', 'unclaimed', 'active', 'now', 'now');",
         )
         .expect("seed ranked Providers");
-        generation("older-v1", "provider-rank-v1", now - Duration::days(3));
-        entry("older-v1", "mp_riser", Some(1));
-        entry("older-v1", "mp_faller", Some(2));
+        assert_eq!(rank::ALGORITHM_VERSION, "provider-rank-v4");
+        generation("older-v3", "provider-rank-v3", now - Duration::days(3));
+        entry("older-v3", "mp_riser", Some(1));
+        entry("older-v3", "mp_faller", Some(2));
         generation(
             "yesterday",
             rank::ALGORITHM_VERSION,

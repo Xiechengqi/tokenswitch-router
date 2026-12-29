@@ -15,9 +15,16 @@ pub struct DailySupply {
     pub rate_milli: i64,
     pub whole: bool,
     pub available: bool,
+    pub uptime_milli: Option<i64>,
+    pub steady: bool,
 }
 
-pub(crate) fn for_seller(c: &Connection, seller: &str, ts: i64) -> Result<Vec<DailySupply>> {
+pub(crate) fn for_seller(
+    c: &Connection,
+    seller: &str,
+    ts: i64,
+    detail: bool,
+) -> Result<Vec<DailySupply>> {
     let policy = policy(c)?;
     if !policy.sales_enabled {
         return Ok(Vec::new());
@@ -48,6 +55,12 @@ pub(crate) fn for_seller(c: &Connection, seller: &str, ts: i64) -> Result<Vec<Da
                 }
                 Err(error) => return Err(error),
             };
+            // Only detail shows the shop's live week. Rank refresh needs inventory alone.
+            let uptime_milli = if detail {
+                outage::uptime(c, &o.share, o.created, ts)?
+            } else {
+                None
+            };
             Ok(DailySupply {
                 share_name: public_share_name(&o.id, name.as_deref().unwrap_or_default()),
                 provider_identity: share.map(|s| s.identity),
@@ -57,6 +70,8 @@ pub(crate) fn for_seller(c: &Connection, seller: &str, ts: i64) -> Result<Vec<Da
                 rate_milli: o.rate,
                 whole: o.whole,
                 available,
+                uptime_milli,
+                steady: uptime_milli.is_none_or(|value| value >= views::STEADY),
                 id: o.id,
             })
         })

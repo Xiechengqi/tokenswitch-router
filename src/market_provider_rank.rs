@@ -8,11 +8,11 @@ use crate::db::{Connection, Transaction, TransactionBehavior, params};
 use crate::error::AppError;
 use crate::store::AppStore;
 
-/// Only compare positions from generations that use the same markets.
-pub(crate) const ALGORITHM_VERSION: &str = "provider-rank-v3";
+/// Only compare positions from generations scored the same way.
+pub(crate) const ALGORITHM_VERSION: &str = "provider-rank-v4";
 pub(crate) const REFRESH_INTERVAL_SECS: u64 = 15 * 60;
 pub(crate) const SELECTION_WINDOW_DAYS: i64 = 90;
-pub(crate) const SHARE_QUALITY_WINDOW_DAYS: i64 = 90;
+pub(crate) const SHARE_QUALITY_WINDOW_DAYS: i64 = SELECTION_WINDOW_DAYS;
 pub(crate) const HOST_QUALITY_WINDOW_DAYS: i64 = 30;
 pub(crate) const FULFILLMENT_WINDOW_DAYS: i64 = 90;
 pub(crate) const PERFORMANCE_WINDOW_DAYS: i64 = 30;
@@ -121,11 +121,13 @@ struct Candidate {
     metrics_json: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderMetrics {
     share_probe_successes: i64,
     share_probe_total: i64,
+    share_service_seconds: i64,
+    share_down_seconds: i64,
     host_online_samples: i64,
     host_observed_samples: i64,
     fulfillment_successes: i64,
@@ -160,20 +162,23 @@ pub(crate) fn wilson_lower_bound(successes: i64, total: i64) -> f64 {
     ((centre - margin) / denominator).clamp(0.0, 1.0)
 }
 
-fn blended_quality(
-    probe_success: i64,
-    probe_total: i64,
-    online_samples: i64,
-    observed_samples: i64,
-) -> f64 {
-    match (probe_total > 0, observed_samples > 0) {
-        (true, true) => {
-            0.7 * wilson_lower_bound(probe_success, probe_total)
-                + 0.3 * wilson_lower_bound(online_samples, observed_samples)
-        }
-        (true, false) => wilson_lower_bound(probe_success, probe_total),
-        (false, true) => wilson_lower_bound(online_samples, observed_samples),
-        (false, false) => 0.0,
+fn blended_quality(m: &ProviderMetrics) -> f64 {
+    let uptime = (m.share_service_seconds > 0)
+        .then(|| 1.0 - m.share_down_seconds as f64 / m.share_service_seconds as f64);
+    let share = if m.share_probe_total > 0 {
+        Some(
+            wilson_lower_bound(m.share_probe_successes, m.share_probe_total)
+                * uptime.unwrap_or(1.0),
+        )
+    } else {
+        uptime
+    };
+    let client = (m.host_observed_samples > 0)
+        .then(|| wilson_lower_bound(m.host_online_samples, m.host_observed_samples));
+    match (share, client) {
+        (Some(s), Some(c)) => 0.7 * s + 0.3 * c,
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => 0.0,
     }
 }
 
@@ -262,17 +267,72 @@ fn validate_share_windows_tx(tx: &Transaction<'_>) -> Result<(), AppError> {
     Ok(())
 }
 
+// The same paid settlement rows feed buyer counts, uptime and the seller's breakdown.
+// Bind the inclusive UTC day range at ?2 and ?3. Only buyer counts require delivery.
+macro_rules! with_paid_daily {
+    ($query:literal) => {
+        concat!("WITH paid_daily AS (
+            SELECT s.provider_user_id AS seller,s.buyer_user_id AS buyer,s.share_id,s.offer_id,s.installation_id,
+                   d.day,d.service_seconds,d.down_seconds
+            FROM share_daily_subscriptions s
+            CROSS JOIN share_daily_settlements d ON d.subscription_id=s.id
+            WHERE s.kind='paid' AND s.buyer_user_id!=s.provider_user_id
+              AND d.service_seconds>0 AND d.day BETWEEN ?2 AND ?3
+        ) ", $query)
+    };
+}
+
+fn paid_days(now: DateTime<Utc>) -> (i64, i64) {
+    let today = now.timestamp().div_euclid(86_400);
+    (today - SHARE_QUALITY_WINDOW_DAYS + 1, today)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShareDowntime {
+    share_name: String,
+    service_seconds: i64,
+    down_seconds: i64,
+}
+
+pub(crate) fn seller_downtime(
+    conn: &Connection,
+    seller: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<ShareDowntime>, AppError> {
+    let (first, today) = paid_days(now);
+    let mut stmt = conn.prepare(with_paid_daily!(
+        "SELECT MIN(d.offer_id),COALESCE(MAX(s.subdomain),''),SUM(d.service_seconds),SUM(d.down_seconds) AS down
+         FROM paid_daily d LEFT JOIN shares s ON s.share_id=d.share_id AND s.installation_id=d.installation_id
+         WHERE d.seller=?1 GROUP BY d.share_id HAVING down>0
+         ORDER BY down DESC,d.share_id LIMIT 3"
+    ))?;
+    let rows = stmt.query_map(params![seller, first, today], |r| {
+        Ok(ShareDowntime {
+            share_name: crate::market_providers::public_share_name(
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+            ),
+            service_seconds: r.get(2)?,
+            down_seconds: r.get(3)?,
+        })
+    })?;
+    rows.collect::<crate::db::Result<_>>()
+        .map_err(map_db("read seller downtime"))
+}
+
 fn refresh_effective_selections_tx(
     tx: &Transaction<'_>,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
     let cutoff = now - Duration::days(SELECTION_WINDOW_DAYS);
+    let (first, today) = paid_days(now);
     tx.execute("DELETE FROM market_provider_effective_selections", [])
         .map_err(map_db("clear Market Provider effective choices"))?;
     // source_mask is constrained to 1..3. All three ways to buy a Share
     // share bit 1. Client is bit 2. A buyer gets only their highest weight.
     tx.execute(
-        "WITH choices(profile, buyer, first_at, last_at, source, weight) AS (
+        with_paid_daily!(", choices(profile, buyer, first_at, last_at, source, weight) AS (
             SELECT w.market_provider_id, s.renter_user_id, s.activated_at, s.activated_at, 1,
                    CASE WHEN s.daily_rate_minor IS NULL AND s.cycle_price_minor IS NULL
                         THEN 250 ELSE 1000 END
@@ -298,15 +358,12 @@ fn refresh_effective_selections_tx(
               AND lower(trim(r.tenant_email)) NOT IN (p.canonical_email,lower(trim(a.provider_email)))
               AND (r.cutoff_at IS NULL OR r.cutoff_at-r.activated_at>=86400)
             UNION ALL
-            SELECT p.id, s.buyer_user_id,
+            SELECT p.id, d.buyer,
                    strftime('%Y-%m-%dT00:00:00Z',MIN(d.day)*86400,'unixepoch'),
                    strftime('%Y-%m-%dT00:00:00Z',MAX(d.day)*86400,'unixepoch'), 1, 1000
-            FROM share_daily_subscriptions s
-            JOIN market_provider_profiles p ON p.user_id=s.provider_user_id
-            JOIN share_daily_settlements d ON d.subscription_id=s.id
-            WHERE s.kind='paid' AND s.buyer_user_id!=s.provider_user_id
-              AND d.service_seconds>d.down_seconds AND d.day BETWEEN ?2 AND ?3
-            GROUP BY p.id,s.buyer_user_id
+            FROM paid_daily d JOIN market_provider_profiles p ON p.user_id=d.seller
+            WHERE d.service_seconds>d.down_seconds
+            GROUP BY p.id,d.buyer
             UNION ALL
             SELECT p.id, o.buyer,
                    strftime('%Y-%m-%dT%H:%M:%SZ',MIN(o.started_ms)/1000,'unixepoch'),
@@ -323,8 +380,8 @@ fn refresh_effective_selections_tx(
             source_mask,weight_millis,refreshed_at
         )
         SELECT profile,buyer,MIN(first_at),MAX(last_at),MIN(source) | MAX(source),MAX(weight),?6
-        FROM choices GROUP BY profile,buyer",
-        params![cutoff.to_rfc3339(),cutoff.timestamp()/86400+1,now.timestamp()/86400,
+        FROM choices GROUP BY profile,buyer"),
+        params![cutoff.to_rfc3339(),first,today,
             cutoff.timestamp_millis(),now.timestamp_millis(),now.to_rfc3339()],
     ).map_err(map_db("refresh Market Provider effective choices"))?;
     Ok(())
@@ -332,8 +389,8 @@ fn refresh_effective_selections_tx(
 
 // Resolve ownership once per generation. CROSS JOIN keeps each indexed range
 // lookup on the inside, even before SQLite has statistics for a new database.
-const HISTORY_SQL: &str = "
-WITH windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
+const HISTORY_SQL: &str = with_paid_daily!(",
+windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     SELECT w.market_provider_id,l.share_id,l.installation_id,unixepoch(w.starts_at),unixepoch(w.ends_at)
     FROM market_provider_share_windows w JOIN share_market_listings l ON l.id=w.listing_id
     UNION ALL
@@ -359,8 +416,11 @@ WITH windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
         SELECT profile,slot_start AS at,healthy AS share_ok,NULL AS host_ok FROM probes
         UNION ALL
         SELECT p.id,h.checked_at,NULL,h.healthy FROM market_provider_profiles p
-        CROSS JOIN online_client_probes h ON h.seller_id=p.user_id AND h.checked_at>=unixepoch(?2)
+        CROSS JOIN online_client_probes h ON h.seller_id=p.user_id AND h.checked_at>=unixepoch(?6)
     ) GROUP BY profile
+), paid_time AS (
+    SELECT seller,SUM(service_seconds) AS service,SUM(down_seconds) AS down
+    FROM paid_daily GROUP BY seller HAVING SUM(service_seconds)>=86400
 ), requests AS (
     SELECT DISTINCT w.profile,l.request_id,l.first_token_ms,
            CASE WHEN lower(l.usage_state)='observed' AND l.output_tokens>0
@@ -368,7 +428,7 @@ WITH windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     FROM windows w
     CROSS JOIN share_request_logs l INDEXED BY idx_share_request_logs_share_id
       ON l.share_id=w.share_id AND l.installation_id=w.installation_id
-     AND l.created_at>=MAX(?3,w.starts) AND l.created_at<COALESCE(w.ends,9223372036854775807)
+     AND l.created_at>=MAX(?7,w.starts) AND l.created_at<COALESCE(w.ends,9223372036854775807)
     WHERE l.status_code BETWEEN 200 AND 299 AND l.is_health_check=0
       AND l.is_streaming!=0 AND lower(l.stream_status)='completed'
       AND l.first_token_ms>0 AND l.latency_ms>l.first_token_ms
@@ -407,22 +467,27 @@ WITH windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
 )
 SELECT p.id,COALESCE(q.successes,0),COALESCE(q.probes,0),COALESCE(q.online,0),
        COALESCE(q.observed,0),COALESCE(q.days,0),COALESCE(c.buyers,0),COALESCE(c.weight,0),
-       COALESCE(f.fulfilled,0),COALESCE(f.total,0),s.ttft,s.tps,COALESCE(s.samples,0)
+       COALESCE(f.fulfilled,0),COALESCE(f.total,0),s.ttft,s.tps,COALESCE(s.samples,0),
+       COALESCE(t.service,0),COALESCE(t.down,0)
 FROM market_provider_profiles p
 LEFT JOIN quality q ON q.profile=p.id LEFT JOIN speed s ON s.profile=p.id
+LEFT JOIN paid_time t ON t.seller=p.user_id
 LEFT JOIN choices c ON c.profile=p.id LEFT JOIN fulfillment f ON f.profile=p.id
-WHERE p.status IN ('active','paused')";
+WHERE p.status IN ('active','paused')");
 
 fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
     let fulfillment = now - Duration::days(FULFILLMENT_WINDOW_DAYS);
+    let (first, today) = paid_days(now);
     params![
         (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).timestamp(),
+        first,
+        today,
+        fulfillment.to_rfc3339(),
+        fulfillment.timestamp_millis(),
         (now - Duration::days(HOST_QUALITY_WINDOW_DAYS))
             .format("%Y-%m-%d")
             .to_string(),
         (now - Duration::days(PERFORMANCE_WINDOW_DAYS)).timestamp(),
-        fulfillment.to_rfc3339(),
-        fulfillment.timestamp_millis(),
     ]
 }
 
@@ -440,6 +505,8 @@ fn candidates_tx(
         let metrics = ProviderMetrics {
             share_probe_successes: r.get(1)?,
             share_probe_total: r.get(2)?,
+            share_service_seconds: r.get(13)?,
+            share_down_seconds: r.get(14)?,
             host_online_samples: r.get(3)?,
             host_observed_samples: r.get(4)?,
             effective_choice_weight_millis: r.get(7)?,
@@ -465,12 +532,7 @@ fn candidates_tx(
         };
         metrics.inventory = live.inventory;
         let inventory = &metrics.inventory;
-        let service_quality = blended_quality(
-            metrics.share_probe_successes,
-            metrics.share_probe_total,
-            metrics.host_online_samples,
-            metrics.host_observed_samples,
-        );
+        let service_quality = blended_quality(&metrics);
         let effective_choice = choice_score(metrics.effective_choice_weight_millis);
         let fulfillment =
             wilson_lower_bound(metrics.fulfillment_successes, metrics.fulfillment_total);
@@ -658,7 +720,7 @@ impl AppStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn database() -> Connection {
@@ -678,7 +740,7 @@ mod tests {
             .expect("test profile"))
     }
 
-    fn insert_profile(conn: &Connection, profile_id: &str, user_id: Option<&str>) {
+    pub(crate) fn insert_profile(conn: &Connection, profile_id: &str, user_id: Option<&str>) {
         if let Some(user_id) = user_id {
             conn.execute(
                 "INSERT INTO users (id, email_normalized, status, created_at, last_login_at)
@@ -736,12 +798,40 @@ mod tests {
         .expect("insert active Share binding");
     }
 
-    fn daily_listing(c: &Connection, seller: &str, share: &str) {
+    pub(crate) fn daily_listing(c: &Connection, seller: &str, share: &str) {
         insert_backing_share(c, share, share);
         c.execute("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,
             provider_email,app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
             VALUES(?1,?1,?1,?2,'owner@example.com','claude','anthropic',100,5,200,'active',1000,1000)",
             params![share,seller]).unwrap();
+    }
+
+    // One subscription and lot per test buyer, with the same times each day.
+    pub(crate) fn settled_days(
+        c: &Connection,
+        share: &str,
+        buyer: &str,
+        kind: &str,
+        first: i64,
+        days: i64,
+        (service, down): (i64, i64),
+    ) {
+        let ts = first * 86_400_000;
+        c.execute("INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,
+            buyer_user_id,buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
+            SELECT ?1,?2,id,share_id,installation_id,?1,?1||'@example.com',provider_user_id,?1,'ended',?3,?3
+            FROM share_daily_offers WHERE id=?4",params![buyer,kind,ts,share]).unwrap();
+        c.execute("INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,
+            daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,
+            debit_journal_id,status,applied_ms,created_ms,updated_ms)
+            SELECT id,id,id,provider_user_id,1,'base',15,1,?2,?3,15*8640*?3,0,1,id,id,'closed',?4,?4,?4
+            FROM share_daily_subscriptions WHERE id=?1",params![buyer,first,days,ts]).unwrap();
+        c.execute("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?3)
+            INSERT INTO share_daily_settlements(lot_id,day,subscription_id,fee_units,service_seconds,
+                down_seconds,quota_usd,usage_source,refund_units,commission_units,payout,unlock_ms,settled_ms)
+            SELECT ?1,?2+i,?1,100,?4,?5,15,'none',CASE WHEN ?4=?5 THEN 100 ELSE 0 END,0,
+                CASE WHEN ?4=?5 THEN 'none' ELSE 'pending' END,?6,?6 FROM n",
+            params![buyer,first,days,service,down,ts]).unwrap();
     }
 
     fn token_listing(c: &Connection, seller: &str, share: &str) {
@@ -1026,18 +1116,7 @@ mod tests {
             ("trial", "trial", 0),
             ("outage", "paid", 60),
         ] {
-            c.execute("INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,
-                buyer_user_id,buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
-                VALUES(?1,?2,'daily','daily','daily',?1,?1||'@example.com','seller',?1,'ended',?3,?3)",
-                params![buyer,kind,ts]).unwrap();
-            c.execute("INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,
-                daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,
-                debit_journal_id,status,applied_ms,created_ms,updated_ms)
-                VALUES(?1,?1,?1,'seller',1,'base',15,1,?2/86400000,1,15*8640,0,1,?1,?1,'closed',?2,?2,?2)",
-                params![buyer,ts]).unwrap();
-            c.execute("INSERT INTO share_daily_settlements(lot_id,day,subscription_id,fee_units,service_seconds,
-                down_seconds,quota_usd,usage_source,refund_units,commission_units,payout,unlock_ms,settled_ms)
-                VALUES(?1,?2/86400000,?1,100,60,?3,15,'none',0,0,'pending',?2,?2)",params![buyer,ts,down]).unwrap();
+            settled_days(&c, "daily", buyer, kind, ts / 86_400_000, 1, (60, down));
         }
         for (reason, kind) in [
             ("client_refused", "base"),
@@ -1101,16 +1180,112 @@ mod tests {
     }
 
     #[test]
+    fn quality_uses_each_available_signal_and_keeps_the_client_weight() {
+        let mut m = ProviderMetrics::default();
+        assert_eq!(blended_quality(&m), 0.0);
+        m.host_online_samples = 80;
+        m.host_observed_samples = 100;
+        let client = wilson_lower_bound(80, 100);
+        assert_eq!(blended_quality(&m), client);
+        m.share_service_seconds = 86_400;
+        m.share_down_seconds = 21_600;
+        assert_eq!(blended_quality(&m), 0.7 * 0.75 + 0.3 * client);
+        m.host_observed_samples = 0;
+        assert_eq!(blended_quality(&m), 0.75);
+        m.share_probe_successes = 95;
+        m.share_probe_total = 100;
+        let probes = wilson_lower_bound(95, 100);
+        assert_eq!(blended_quality(&m), probes * 0.75);
+        m.host_observed_samples = 100;
+        let interrupted = blended_quality(&m);
+        assert_eq!(interrupted, 0.7 * (probes * 0.75) + 0.3 * client);
+        m.share_down_seconds = 0;
+        assert!(blended_quality(&m) > interrupted);
+        m.share_service_seconds = 0;
+        assert_eq!(blended_quality(&m), 0.7 * probes + 0.3 * client);
+    }
+
+    #[test]
+    fn unobserved_outage_counts_after_one_paid_day_without_adding_observations() {
+        let c = database();
+        let now = Utc::now();
+        let today = now.timestamp() / 86_400;
+        insert_profile(&c, "mp_seller", Some("seller"));
+        daily_listing(&c, "seller", "daily");
+        c.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
+            .unwrap();
+        let slot = now.timestamp() / 1800 * 1800;
+        observe_shares(&c, slot, 3, 86400);
+        c.execute(
+            "UPDATE share_model_health_slots SET observation_id=NULL,outcome='unobserved',
+            status='offline',reason_code='control_route_unavailable' WHERE slot_start=?1",
+            params![slot],
+        )
+        .unwrap();
+        for (buyer, kind, day, service) in [
+            ("trial", "trial", today, 86_400),
+            ("seller", "paid", today, 86_400),
+            ("tomorrow", "paid", today + 1, 86_400),
+            ("refund", "paid", today, 0),
+            ("old", "paid", today - 91, 86_400),
+            ("outside", "paid", today - 90, 86_400),
+        ] {
+            settled_days(&c, "daily", buyer, kind, day, 1, (service, service));
+        }
+        settled_days(
+            &c,
+            "daily",
+            "first",
+            "paid",
+            today - 89,
+            1,
+            (86_399, 43_199),
+        );
+        let read = || candidate_tx(&c.transaction().unwrap(), "mp_seller", now).unwrap();
+        let before = read();
+        let probes = wilson_lower_bound(2, 2);
+        assert_eq!(before.signals.service_quality, probes);
+        let metrics: serde_json::Value = serde_json::from_str(&before.metrics_json).unwrap();
+        assert_eq!(metrics["shareServiceSeconds"], 0);
+        assert_eq!(metrics["shareDownSeconds"], 0);
+
+        // A fully refunded outage still affects quality, even with no probe result.
+        settled_days(&c, "daily", "last", "paid", today, 1, (1, 1));
+        let after = read();
+        assert_eq!(after.share_probe_count, 2);
+        assert_eq!(after.signals.observation_days, 2);
+        assert_eq!(after.signals.service_quality, probes * 0.5);
+        let metrics: serde_json::Value = serde_json::from_str(&after.metrics_json).unwrap();
+        assert_eq!(metrics["shareServiceSeconds"], 86_400);
+        assert_eq!(metrics["shareDownSeconds"], 43_200);
+    }
+
+    #[test]
     fn refresh_200_sellers_and_100k_probes_uses_share_indexes() {
         let c = database();
         let now = Utc::now();
         let tx = c.transaction().unwrap();
         tx.execute("UPDATE token_market_settings SET enabled=1", [])
             .unwrap();
+        let (first, _) = paid_days(now);
         for i in 0..200 {
             let user = format!("seller-{i}");
+            let share = format!("share-{i}");
             insert_profile(&tx, &format!("mp_{i}"), Some(&user));
-            token_listing(&tx, &user, &format!("share-{i}"));
+            token_listing(&tx, &user, &share);
+            daily_listing(&tx, &user, &share);
+            for period in 0..3 {
+                let buyer = format!("buyer-{i}-{period}");
+                settled_days(
+                    &tx,
+                    &share,
+                    &buyer,
+                    "paid",
+                    first + 30 * period,
+                    30,
+                    (86_400, 60),
+                );
+            }
         }
         observe_shares(&tx, now.timestamp() / 1800 * 1800, 500, 1800);
         tx.commit().unwrap();
@@ -1127,16 +1302,17 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(generate_conn(&c, now).unwrap(), 200);
         let elapsed = start.elapsed();
-        eprintln!("200 sellers, 100000 probes: {elapsed:?}");
+        eprintln!("200 sellers, 100000 probes, 18000 settlements: {elapsed:?}");
         assert!(elapsed <= std::time::Duration::from_secs(2), "{elapsed:?}");
         assert_eq!(
             c.query_row(
-                "SELECT SUM(share_probe_count) FROM market_provider_rank_entries",
+                "SELECT SUM(share_probe_count),SUM(json_extract(metrics_json,'$.shareServiceSeconds'))
+                 FROM market_provider_rank_entries",
                 [],
-                |r| r.get::<_, i64>(0)
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             )
             .unwrap(),
-            100_000
+            (100_000, 18_000 * 86_400)
         );
     }
 
