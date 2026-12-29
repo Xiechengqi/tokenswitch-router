@@ -128,13 +128,14 @@ export function localizedNotice(item: UserNotification, locale: string) {
 export function clientLeaseActions({ eventKind, payload }: UserNotification): { label: MessageKey; href: string }[] | null {
   if (typeof payload.leaseId !== "string" || !payload.leaseId) return null;
   const href = clientMarketTenantHref(`lease:${payload.leaseId}`);
+  const shop = { label: "workspace.move.shop", href: "/client-market/?view=catalog&scope=all" } as const;
   if (eventKind === "client_lease_expiring") {
     const backup = { label: "clientMarket.expiry.backup", href: href + "&leaseAction=backup" } as const;
-    if (payload.term !== "monthly" && payload.term !== "trial") return [backup];
+    if (payload.term !== "monthly" && payload.term !== "trial") return [backup, shop];
     return [{
       label: payload.term === "trial" ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew",
       href: href + "&leaseAction=renew",
-    }, backup];
+    }, backup, shop];
   }
   const manage = { label: "clientRentals.manage", href } as const;
   if (eventKind === "client_lease_changed" || eventKind === "client_lease_restored") {
@@ -145,7 +146,7 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
     if (eventKind === "client_lease_restored") return [manage];
   }
   if (eventKind === "client_lease_exit_free" || eventKind === "client_lease_changed") {
-    return [{ label: "online.end", href: href + "&leaseAction=end" }];
+    return [{ label: "online.end", href: href + "&leaseAction=end" }, shop];
   }
   if (eventKind === "client_lease_down" || eventKind === "client_lease_back" || eventKind === "renewal_upcoming_shortfall") return [manage];
   if (eventKind === "client_termination_settled" && payload.role === "buyer") {

@@ -1297,9 +1297,19 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             })
             .or_else(|| plan.map(|(_, _, link)| ("看这份包月 / View plan", link)))
     });
+    let shop = url.as_deref().and_then(|link| client::shop(item, link));
+    let shop_html = shop
+        .as_ref()
+        .map(|u| {
+            format!(
+                r#"<p><a href="{}">选购 Client / Browse Clients</a></p>"#,
+                escape_html(u)
+            )
+        })
+        .unwrap_or_default();
     let extra_html = extra.as_ref().map(|(label,u)| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">{label}</a>", escape_html(u))).unwrap_or_default();
     let body = format!(
-        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;overflow-wrap:anywhere\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
+        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;overflow-wrap:anywhere\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}{shop_html}",
         escape_html(&intro).replace("\n\n", "<br><br>")
     );
     let outgoing = item.event_kind == "wallet_transfer_sent";
@@ -1314,8 +1324,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         .map(|(k, v)| format!("{k}: {v}"))
         .collect::<Vec<_>>()
         .join("\n");
+    let shop = shop
+        .map(|u| format!("\n\n选购 Client / Browse Clients\n{u}"))
+        .unwrap_or_default();
     let text = format!(
-        "TokenSwitch\n\n{title}\n\n{}\n\n{intro}\n\n{facts}\n\n{cta}: {}{}\n\n{footer}",
+        "TokenSwitch\n\n{title}\n\n{}\n\n{intro}\n\n{facts}\n\n{cta}: {}{}{shop}\n\n{footer}",
         amount.unwrap_or_default(),
         url.as_deref().unwrap_or("Sign in to your Router account"),
         extra

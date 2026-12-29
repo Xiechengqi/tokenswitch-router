@@ -679,6 +679,21 @@ Router 的 Clients 卡片和抽屉向所有查看者展示完整 owner 邮箱和
 
 原买家可在撤权前向主域 `POST /v1/client-market/online/leases/:leaseId/backup`。Router 经租户窗口授权向当前 Client 请求导出，在返回前复核租约，仅以 `application/zip` 附件返回工作区备份。下载使用 `private, no-store`。备份成功与提交退租是两个独立操作。
 
+**租户工作区搬家**。先发布 Router，再发布 Client。新版 Client 在 `/_ctl/market/status` 增加 `workspaceMoveV1: true`、`moveAccounts`、`moveProviders`、`moveShares`。未声明能力时禁止搬家。Router 核对当前运行的租约、买家和窗口状态。目标为空才允许写入。
+
+- 买家通过主域 `GET /v1/client-market/online/moves` 查看自己的工作区能力和进度。加 `?progress=true` 只取进度。向 `POST /v1/client-market/online/leases/:id/move` 提交 `{"oldLeaseId":"…"}`，路径中的编号是目标租约。开始后返回搬家编号 `id`。确认启用前可以调用 `POST /v1/client-market/online/moves/:id/cancel`。
+- 新版工作区备份在原文件之前放入一个 Stored 格式的 `workspace.json`。浏览器校验文件名、长度和 CRC，向 `POST /v1/client-market/online/leases/:id/import` 只发送这一项的原始 JSON。版本为 1，内含 `leaseId`、`accounts`、`activeCodex`、`providers`、`shares`。Router 核对原租约已释放、两份租约同属买家，Client 再校验格式和引用。旧版备份无法导入。
+
+以下三个 POST 仅由 Router 通过当前租户窗口发起。每次重试都要重验租约和买家，查询参数为 `moveId` 和窗口所属的 `leaseId`。相同编号重放不会重复创建资源。Router 只在内存中转交最多 8 MiB 的工作区数据，数据库仅保留任务元数据、状态、时间、回执映射和固定错误码。日志、报错和通知不得带入请求或回包内容。
+
+| 窗口路径 | 处理及回执 |
+| --- | --- |
+| `/web-api/market/move/hold` | 旧 Client 单独持久化停用标记，拒绝新调用及使用账号的后台任务，等待在途任务最多 60 秒。没有在途回答的 WebSocket 连接会立即关闭。成功后返回与备份相同的 JSON。 |
+| `/web-api/market/move/import` | 新 Client 原子写入空工作区并保持停用。回执含新旧 Share 编号、地址前缀、重新授权标志和需登录的账号序号。空请求体可查询同号回执。Router 持久化回执后以空请求体和 `activate=true` 确认启用。 |
+| `/web-api/market/move/release` | 旧 Client 恢复接单，新 Client 仅清除同号、尚未启用且内容未变的写入。记录取消编号以拒绝迟到的请求。 |
+
+旧机停用失败、数据超限或新机明确拒绝时，Router 负责恢复旧机。新机无回应时先查询同号回执，不自动恢复旧机。确认未收到数据时重新请求旧机，备份导入则由买家重新上传。买家取消时 Router 先请求旧机恢复，再持续请求新机清理。启用后旧机保持停用。只有新租约在搬完前结束，并且新工作区已删除，或撤权且授权到期超过 1 小时，Router 才恢复旧机，因为那时登录凭据只剩旧机一份。Router 重启后继续未完成的步骤，等新 Share 绑定后在同一事务内更新买家的路由、限定 Key 和完成状态。启用满 10 分钟仍未绑定的 Share 在结果中标记 `pending`，它的旧路由和 Key 不变，其余照常完成。旧租约没有绑定过的 Share 也只搬不改指向。租约撤权后由原租约清理流程接管其工作区。
+
 Client 在 installation 心跳中声明 `marketLeaseV1: true`。Router 通过绑定 installation 的 HMAC 通道发送以下 POST 请求。
 
 | 路径 | 输入和结果 |

@@ -5624,6 +5624,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let path = parts.uri.path().to_string();
+    let move_window = parts
+        .extensions
+        .get::<crate::online_client_market::moves::Window>();
+    if path.starts_with("/web-api/market/move/") && move_window.is_none() {
+        return simple_response(StatusCode::NOT_FOUND, "not-found");
+    }
     // The `/_ctl/*` namespace is reserved for the server→client control-plane
     // RPC, which the server reaches by connecting directly to the tunnel
     // backend (bypassing this handler). Inbound public traffic must never be
@@ -5974,22 +5980,36 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 }
             }
         }
-        client_web_session = match state
-            .store
-            .client_window_principal(
-                &state.config,
-                &parts.headers,
-                alias
-                    .as_ref()
-                    .map(|a| a.0.as_str())
-                    .or(route.installation_id())
-                    .unwrap_or_default(),
-                &route.subdomain,
-            )
-            .await
-        {
-            Ok(principal) => principal,
-            Err(error) => return error.into_response(),
+        client_web_session = if let Some(window) = move_window {
+            match window
+                .principal(
+                    &state,
+                    alias.as_ref().map(|a| a.0.as_str()),
+                    &route.subdomain,
+                )
+                .await
+            {
+                Ok(email) => Some((email, false)),
+                Err(error) => return error.into_response(),
+            }
+        } else {
+            match state
+                .store
+                .client_window_principal(
+                    &state.config,
+                    &parts.headers,
+                    alias
+                        .as_ref()
+                        .map(|a| a.0.as_str())
+                        .or(route.installation_id())
+                        .unwrap_or_default(),
+                    &route.subdomain,
+                )
+                .await
+            {
+                Ok(principal) => principal,
+                Err(error) => return error.into_response(),
+            }
         };
         if alias.is_some() {
             if is_client_web_terminal_request(&path, parts.uri.query()) {

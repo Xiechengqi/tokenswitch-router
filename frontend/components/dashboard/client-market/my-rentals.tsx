@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
 import { CLIENT_MARKET_POLL_MS, leaseChangeText } from "./host-utils";
 import { LeaseActions } from "./lease-actions";
+import { MoveHint, useMoveCard, useWorkspaceMoves } from "./workspace-move";
 import { LeaseExpiry } from "./lease-expiry";
 import { ClientEgressLine } from "./online-shop";
 import { ClientAiReachStatus } from "./client-ai-reach";
@@ -79,7 +80,9 @@ export function useWorkspaceConnect(rows: OnlineLease[]) {
 function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installationId, onLoaded }: RentalsProps) {
   const { t } = useLocaleText();
   const [error, setError] = React.useState(false);
-  const [leases, setLeases] = React.useState<OnlineLease[] | null>(null);
+  const [all, setLeases] = React.useState<OnlineLease[] | null>(null);
+  const leases = all?.filter(l => !installationId || l.installationId === installationId);
+  const moves = useWorkspaceMoves(all ?? []);
   const { openConsole } = useClientConsole();
   const { clients, shares, connect, dialog } = useWorkspaceConnect(leases ?? []);
   const settingUp = leases?.some(lease => lease.setup && !lease.setup.called);
@@ -97,7 +100,7 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
             (lease) => lease.releasedAt == null && (!installationId || lease.installationId === installationId),
           );
           setError(false);
-          setLeases(next);
+          setLeases(value.leases.filter(l => l.releasedAt == null));
           onLoadedRef.current?.(next.length);
         })
         .catch(() => { if (!control.signal.aborted) { setError(true); onLoadedRef.current?.(null); } });
@@ -132,6 +135,7 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
           <RentalCard
             key={lease.leaseId}
             lease={lease}
+            moves={moves}
             openConsole={openConsole}
             disconnected={offline(lease, clients)}
             shares={shares}
@@ -151,13 +155,14 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
 }
 
 function RentalCard({
-  onEnter, board, lease, openConsole, disconnected, shares, connect,
+  onEnter, board, lease, moves, openConsole, disconnected, shares, connect,
   highlighted,
   onChanged,
   onAfterTrial,
   onTerminationOpen,
 }: {
   lease: OnlineLease;
+  moves: ReturnType<typeof useWorkspaceMoves>;
   onEnter?: () => void;
   board?: { attention?: ClientRentalSummary["attention"]; manage: () => void };
   openConsole: ReturnType<typeof useClientConsole>["openConsole"];
@@ -170,7 +175,8 @@ function RentalCard({
   onTerminationOpen: (id: string) => void;
 }) {
   const { locale, t } = useLocaleText();
-  const step = workspaceStep(lease, disconnected);
+  const move = useMoveCard(lease, moves);
+  const step = move.blocked ? undefined : workspaceStep(lease, disconnected);
   const called = lease.setup?.called;
   const previous = React.useRef(called);
   React.useEffect(() => {
@@ -179,7 +185,7 @@ function RentalCard({
   }, [called, t]);
   const items = (lease.shareIds ?? []).flatMap(id => shares.find(s => s.shareId === id && canConnectShare(s)) ?? []);
   const name = clientDisplayName({ title: lease.title, label: lease.alias });
-  const ready = canEnter(lease);
+  const ready = !move.blocked && canEnter(lease);
   const active = lease.state === "active";
   const starting = lease.state === "starting";
   // Anything else (ending, cleaning) is on its way out.
@@ -195,6 +201,7 @@ function RentalCard({
     : outage ? t(trial ? "clientMarket.outage.trial" : outage.continuousSeconds >= 3600 ? "clientMarket.outage.down" : "clientMarket.outage.recent", {
       duration: outageDuration(outage.continuousSeconds, locale),
     })
+    : move.moved ? t("clientMarket.mine.status.active")
     : disconnected && active ? t("workspace.offline")
     : active && !ready ? t("lease.unavailable")
     : reclaimAt
@@ -250,8 +257,9 @@ function RentalCard({
           {lease.cyclePriceMinor > 0 ? <span className="text-[11px] font-normal text-muted-foreground">{t("online.perMonth")}</span> : null}
         </strong>
       </header>
+      {move.panel}
       {step && <WorkspaceSetup step={step} share={items[0]} connect={connect}
-        add={() => { onEnter?.(); openConsole(workspaceWindow(lease, true)); }} />}
+        add={move.actions(() => { onEnter?.(); openConsole(workspaceWindow(lease, true)); })} />}
       <MaintenanceLine plan={lease.maintenance} />
 
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
@@ -273,7 +281,8 @@ function RentalCard({
           })}
         </p>
       )}
-      <LeaseExpiry lease={lease} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
+      {!move.blocked && (change || outage?.exitFree || reclaimAt) && <MoveHint />}
+      <LeaseExpiry lease={lease} moved={move.blocked} hint={!change && !outage?.exitFree && !reclaimAt} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
       <ClientAiReachStatus reach={lease.aiReach} />
 
       {reclaimAt || lease.reclaimed ? (
@@ -339,6 +348,7 @@ function RentalCard({
         ) : <LeaseActions
           id={lease.leaseId}
           active={active}
+          moved={move.moved}
           interrupted={!!outage}
           canEnd={active || starting}
           showConsole={false}
@@ -387,7 +397,7 @@ function EgressIp({ lease }: { lease: OnlineLease }) {
 }
 
 function WorkspaceSetup({ step, share, connect, add }: {
-  step: NonNullable<ReturnType<typeof workspaceStep>>; share?: ShareView; connect: Connect; add: () => void;
+  step: NonNullable<ReturnType<typeof workspaceStep>>; share?: ShareView; connect: Connect; add: React.ReactNode;
 }) {
   const { t } = useLocaleText();
   const current = step === "test" ? 2 : step === "connect" ? 1 : 0;
@@ -401,11 +411,11 @@ function WorkspaceSetup({ step, share, connect, add }: {
         <span className="min-w-0 flex-1 basis-28">{label}</span>
         {index === current && (step === "pending" ? (
           <span role="status" className="flex items-center gap-1 font-normal"><Loader2 aria-hidden className="size-3.5 motion-safe:animate-spin" />{t("workspace.generating")}</span>
-        ) : (
+        ) : step === "add" ? add : (
           <Button size="sm" className="h-9 max-w-full" variant={step === "test" ? "outline" : "primary"}
-            isDisabled={step !== "add" && (!share || shareOperationalSummary(share).state === "disabled")}
-            onPress={() => step === "add" ? add() : share && connect(share, step === "test")}>
-            {t(step === "add" ? "workspace.add" : step === "connect" ? "dashboard.connect" : "dashboard.connectDialog.goTest")}
+            isDisabled={!share || shareOperationalSummary(share).state === "disabled"}
+            onPress={() => share && connect(share, step === "test")}>
+            {t(step === "connect" ? "dashboard.connect" : "dashboard.connectDialog.goTest")}
           </Button>
         ))}
       </li>
@@ -454,6 +464,7 @@ export function RentedWorkspaces({ model, clients, shares, connect, market }: {
   const { openConsole } = useClientConsole();
   const [trial, setTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const { pending, rows, retry, cancel, highlight } = model;
+  const moves = useWorkspaceMoves(rows);
   const id = pending || highlight;
   const found = rows.find(l => l.leaseId === id);
   React.useEffect(() => {
@@ -490,7 +501,7 @@ export function RentedWorkspaces({ model, clients, shares, connect, market }: {
         {row.attention !== "none" && <p className="text-amber-800">{t(`rentalAudit.attention.${row.attention}`)}</p>}
         <Button variant="outline" className="h-9" onPress={() => drawer.open(row.id)}>{t("clientRentals.manage")}</Button>
       </article>)}
-      {rows.map(lease => <RentalCard key={lease.leaseId} lease={lease} highlighted={id === lease.leaseId}
+      {rows.map(lease => <RentalCard key={lease.leaseId} lease={lease} moves={moves} highlighted={id === lease.leaseId}
         board={{ attention: byLease.get(lease.leaseId)?.attention, manage: () => manage(lease.leaseId) }} onEnter={cancel}
         openConsole={openConsole} disconnected={offline(lease, clients)} shares={shares} connect={connect}
         onChanged={retry} onAfterTrial={setTrial} onTerminationOpen={key => location.assign(clientTerminationHref(key))} />)}

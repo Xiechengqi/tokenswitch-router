@@ -678,6 +678,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0220_voucher_reopened_orders.sql"),
     ),
     (221, include_str!("../schema/0221_share_daily_access.sql")),
+    (224, include_str!("../schema/0224_online_client_moves.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1819,7 +1820,8 @@ mod tests {
     // Migration 199 keeps the stock alerts buyers wait for across the markets.
     // Migration 208 adds call-only key requests, daily use and older key aliases.
     // Migration 211 adds the shared seller response window.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 434;
+    // Migration 224 adds the tenant move receipts.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 435;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

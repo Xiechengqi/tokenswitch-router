@@ -24,6 +24,7 @@ pub(crate) mod ai_reach;
 pub(crate) mod changes;
 pub(crate) mod expiry;
 pub(crate) mod lifecycle;
+pub(crate) mod moves;
 pub(crate) mod outage;
 mod reconcile;
 #[cfg(test)]
@@ -58,6 +59,7 @@ async fn actor(s: &ServerState, h: &HeaderMap) -> Result<AuthSession, AppError> 
 }
 pub fn router() -> Router<ServerState> {
     Router::new()
+        .merge(moves::routes())
         .route(
             "/v1/client-market/online/listings",
             get(listings).layer(axum::middleware::from_fn(

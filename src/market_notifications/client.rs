@@ -67,7 +67,9 @@ fn change_copy(p: &Value, label: &str, back: bool) -> Option<LocalizedCopy> {
         ("租客现在可以免费退租", "Your renter can now leave for free")
     } else {
         zh += "你可以免费退租，剩余租金会退回。";
+        zh += MOVE_ZH;
         en += "You can end the rental for free and get the unused rent back.";
+        en += MOVE_EN;
         ("你现在可以免费退租", "You can now end your rental for free")
     };
     Some(LocalizedCopy {
@@ -90,7 +92,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     }
     let entry = kind(event)?;
     let (mut title_zh, mut title_en) = (entry.subject_zh, entry.subject_en);
-    let (zh, en) = match event {
+    let (mut zh, mut en) = match event {
         "client_lease_down" => {
             let at = DateTime::from_timestamp(p["startedAt"].as_i64()?, 0)?
                 .format("%m-%d %H:%M UTC")
@@ -258,6 +260,14 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         }
         _ => return None,
     };
+    if matches!(event, "client_lease_exit_free" | "client_lease_expiring") {
+        zh += MOVE_ZH;
+        en += MOVE_EN;
+    }
+    if event == "client_termination_settled" && p["role"] == "buyer" {
+        zh += "有备份可以在新 Client 导入。";
+        en += " If you have a backup, you can import it on a new Client.";
+    }
     Some(LocalizedCopy {
         title_zh: title_zh.into(),
         title_en: title_en.into(),
@@ -296,4 +306,22 @@ pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)
         )),
         _ => None,
     }
+}
+
+const MOVE_ZH: &str = "可以先租一台新的，把账号搬过去。";
+const MOVE_EN: &str = " You can rent a new Client first and move your accounts there.";
+
+pub(super) fn shop(item: &Claimed, link: &str) -> Option<String> {
+    if item.payload["role"] == "provider"
+        || !matches!(
+            item.event_kind.as_str(),
+            changes::CHANGED | "client_lease_exit_free" | "client_lease_expiring"
+        )
+    {
+        return None;
+    }
+    Some(format!(
+        "{}?view=catalog&scope=all",
+        link.split_once('?')?.0
+    ))
 }

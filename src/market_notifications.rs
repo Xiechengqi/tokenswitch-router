@@ -1709,9 +1709,12 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
             let extra = client::extra(item, &link)
                 .map(|(text, url)| format!("\n{text}\n{url}"))
                 .unwrap_or_default();
+            let shop = client::shop(item, &link)
+                .map(|u| format!("\n选购 Client / Browse Clients\n{u}"))
+                .unwrap_or_default();
             return (
                 title.clone(),
-                format!("{title}\n{body}\n\n{action}\n{link}{extra}"),
+                format!("{title}\n{body}\n\n{action}\n{link}{extra}{shop}"),
             );
         }
         let amount = email::amount(&item.payload)
