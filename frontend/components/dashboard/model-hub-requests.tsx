@@ -7,7 +7,7 @@ import { motion, MotionConfig } from "motion/react";
 import { ArrowRight, ChevronDown, CircleDot, Loader2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS } from "@/lib/model-routing";
-import { TRAFFIC_WINDOW_MS, protocolTrafficSummary, trafficAgentInfo, trafficAgentRouted, trafficEnded } from "@/lib/model-routing-traffic";
+import { TRAFFIC_WINDOW_MS, is2xx, protocolTrafficSummary, trafficAgentInfo, trafficAgentRouted, trafficEnded } from "@/lib/model-routing-traffic";
 import { fixedAnswerModel, requestHadFailure, requestTool, shareDisplayName } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import type { ModelRoutingTrafficStatus } from "@/lib/use-model-routing-traffic";
@@ -22,7 +22,6 @@ const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible
 const chip = (on: boolean) => cn("inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors duration-200 pointer-coarse:h-11", focusRing,
   on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900");
 
-const is2xx = (status?: number) => !!status && status >= 200 && status < 300;
 const seconds = (ms?: number) => ((ms || 0) / 1000).toFixed(1);
 
 /** Ticks only while something on screen is still in progress. */
@@ -37,15 +36,17 @@ function useNow(active: boolean) {
   return now;
 }
 
-type HopState = "ok" | "bad" | "live" | "skip";
+type HopState = "ok" | "bad" | "left" | "live" | "skip";
 function hopState(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean): HopState {
   if (attempt.outcome !== "response") return "skip";
+  if (last && event.answerEnd) return event.answerEnd === "client_left" ? "left" : "bad";
   if (!is2xx(attempt.statusCode) || last && event.phase === "interrupted") return "bad";
   return last && !trafficEnded(event) ? "live" : "ok";
 }
 const HOP_TONES: Record<HopState, string> = {
   ok: "border-emerald-200 bg-emerald-50 text-emerald-800",
   bad: "border-rose-200 bg-rose-50 text-rose-700",
+  left: "border-slate-300 bg-slate-50 text-slate-600",
   live: "border-sky-300 bg-sky-50 text-sky-800",
   skip: "border-dashed border-slate-300 bg-white text-slate-500",
 };
@@ -53,13 +54,14 @@ const HOP_TONES: Record<HopState, string> = {
 function Hop({ name, state, status }: { name: string; state: HopState; status?: number }) {
   return <span className={cn("inline-flex h-[1.375rem] min-w-0 max-w-full items-center gap-1.5 rounded-md border px-1.5 font-mono text-[11px]", HOP_TONES[state])}>
     <span className="min-w-0 truncate">{name}</span>
-    {state === "ok" || state === "bad" ? <span className="shrink-0 tabular-nums">{status ?? "—"}</span> : null}
+    {state === "ok" || state === "bad" || state === "left" ? <span className="shrink-0 tabular-nums">{status ?? "—"}</span> : null}
   </span>;
 }
 
 function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean, t: T) {
   const state = hopState(event, attempt, last);
   if (state === "skip") return t(`gateway.why.skip.${attempt.outcome as Exclude<ModelRouteAttempt["outcome"], "response">}`);
+  if (last && event.answerEnd) return t(`gateway.why.answer.${event.answerEnd}`);
   if (state === "live") return t("gateway.why.answering");
   if (state === "ok") return t("gateway.why.answered");
   if (is2xx(attempt.statusCode)) return t("gateway.why.interrupted");
@@ -98,7 +100,7 @@ function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t
             const last = index === event.attempts.length - 1;
             return <li key={`${attempt.targetShareId}:${index}`} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <Hop name={shareDisplayName(byId.get(attempt.targetShareId), attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
-              <span className="text-xs text-slate-500">{attemptNote(event, attempt, last, t)}</span>
+              <span className={cn("text-xs", last && event.answerEnd && event.answerEnd !== "client_left" ? "text-rose-700" : "text-slate-500")}>{attemptNote(event, attempt, last, t)}</span>
             </li>;
           })}
         </ol>
@@ -223,6 +225,9 @@ export function ModelHubRequests({ events, shares, status, captureUntil = null, 
                       {index ? <><ArrowRight className="size-3 shrink-0 text-slate-400" aria-hidden /><span className="sr-only">{t("modelHub.traffic.then")}</span></> : null}
                       <Hop name={name(attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
                     </React.Fragment>)}
+                  {!on && event.answerEnd ? <span className={cn("min-w-0 text-xs", event.answerEnd === "client_left" ? "text-slate-500" : "text-rose-700")}>
+                    {t(`gateway.why.answer.${event.answerEnd}`)}
+                  </span> : null}
                 </span>
                 <span className="flex items-center justify-self-end"><RequestTime event={event} now={now} t={t} /></span>
                 <ChevronDown aria-hidden className={cn("size-4 text-slate-400 transition-transform duration-200", on && "rotate-180")} />

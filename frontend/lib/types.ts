@@ -806,12 +806,12 @@ export type ModelRouteStrategy = "priority" | "balanced";
 /** A target the failover breaker is holding back on this Router process. */
 export type ModelRouteCooldown = {
   appType?: ModelRoutingApp;
-  reason?: "rate_limited" | "unauthorized" | "offline" | "failure";
+  reason?: "rate_limited" | "unauthorized" | "offline" | "failure" | "unfinished";
   window?: "5h" | "7d" | "both";
   openedAtMs?: number;
   routeId: string;
   targetShareId: string;
-  /** Seconds until it is tried again; 0 while it waits for a probe. */
+  /** Seconds left. Only breakers can wait for a probe at 0. */
   remainingSecs: number;
   /** `account`: the Share account is limited or signed out, for every rule.
    * `route`: only this rule failed on it. */
@@ -958,6 +958,7 @@ export type ModelRouteTrafficEvent = {
   sequence: string; appType: ModelRoutingApp; requestedModel: string;
   routeId?: string; revision?: number; matchedWildcard: boolean; startedAt: string;
   phase: ModelRouteTrafficPhase; statusCode?: number; errorCode?: string;
+  answerEnd?: "upstream_error" | "timeout" | "connection_lost" | "ended_early" | "client_left";
   targetShareId?: string; position?: number; continuedSearch: boolean;
   attempts: ModelRouteAttempt[]; headersMs?: number; durationMs?: number;
   /** Agent-aware Routers always send the fields below; older ones omit them

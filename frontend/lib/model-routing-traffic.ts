@@ -55,7 +55,11 @@ export function applyTrafficSnapshot(state: ModelRouteTrafficState, snapshot: Mo
   return { instanceId: snapshot.instanceId, cursor: snapshot.cursor, events: pruneTraffic([...merged.values()], nowMs) };
 }
 
-const is2xx = (status?: number) => !!status && status >= 200 && status < 300;
+export const is2xx = (status?: number) => !!status && status >= 200 && status < 300;
+
+export function answerFailed(event: ModelRouteTrafficEvent) {
+  return !!event.answerEnd && event.answerEnd !== "client_left";
+}
 
 export type ProtocolTrafficSummary = { total: number; ended: number; succeeded: number; continued: number; inflight: number };
 
@@ -67,8 +71,9 @@ export function protocolTrafficSummary(events: ModelRouteTrafficEvent[], app?: M
     summary.total += 1;
     if (event.continuedSearch) summary.continued += 1;
     if (!trafficEnded(event)) { summary.inflight += 1; continue; }
+    if (event.answerEnd === "client_left") continue;
     summary.ended += 1;
-    if (event.phase === "complete" && is2xx(event.statusCode)) summary.succeeded += 1;
+    if (event.phase === "complete" && is2xx(event.statusCode) && !event.answerEnd) summary.succeeded += 1;
   }
   return summary;
 }
@@ -98,7 +103,7 @@ export function routeShareTraffic(events: ModelRouteTrafficEvent[], routeId: str
     for (const attempt of forwarded) {
       const stats = entry(attempt.targetShareId);
       stats.forwarded += 1;
-      if (!is2xx(attempt.statusCode)) stats.failed += 1;
+      if (!is2xx(attempt.statusCode) || attempt.targetShareId === event.targetShareId && answerFailed(event)) stats.failed += 1;
       if (bucket >= 0) stats.buckets[bucket] += 1;
     }
     const landed = event.targetShareId;

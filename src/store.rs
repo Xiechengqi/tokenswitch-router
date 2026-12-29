@@ -8634,6 +8634,9 @@ impl AppStore {
         );
         self.route_affinity
             .retain_configuration(&old_route_ids, &current_breaker_keys);
+        self.model_route_runtime
+            .answers
+            .retain_configuration(&old_route_ids, &current_breaker_keys);
         self.model_route_runtime.remove_routes(&old_route_ids);
 
         load_user_model_routing_response(
@@ -9735,6 +9738,7 @@ impl AppStore {
                 &self.route_breakers,
                 &user.id,
                 &list_user_model_routes(&conn, &user.id)?,
+                None,
             )
             .into_iter()
             .filter(|entry| entry.target_share_id == share_id)
@@ -14478,7 +14482,7 @@ impl AppStore {
             && self.route_breakers.has_cooldowns_for(user_id, None)
         {
             let routes = list_user_model_routes(&*self.conn.lock().await, user_id)?;
-            for item in model_route_cooldowns(&self.route_breakers, user_id, &routes) {
+            for item in model_route_cooldowns(&self.route_breakers, user_id, &routes, None) {
                 gateway_cooldowns
                     .entry(item.target_share_id.clone())
                     .or_default()
@@ -32865,18 +32869,26 @@ struct ModelRoutingAgentContext {
     capture_until: Option<DateTime<Utc>>,
 }
 
-/// Every target of the user's rules that a breaker scope is holding back.
-/// The longest active wait wins. An account cooldown wins ties.
+/// Only the rules view includes unfinished answers. A breaker always takes
+/// precedence, including when it is waiting for a probe.
 fn model_route_cooldowns(
     breakers: &crate::route_breaker::RouteBreakerRegistry,
     user_id: &str,
     routes: &[UserModelRouteView],
+    answers: Option<&crate::route_answers::RouteAnswers>,
 ) -> Vec<crate::models::ModelRouteCooldown> {
     let mut cooldowns = Vec::new();
     for route in routes {
         let account = crate::route_breaker::target_scope(user_id, &route.app_type);
-        for target in std::iter::once(&route.target_share_id).chain(&route.candidates) {
-            let Some(info) = breakers.scoped_cooldown(&route.id, &account, target) else {
+        let targets = std::iter::once(&route.target_share_id).chain(&route.candidates);
+        let deferred = answers
+            .map(|a| a.deferred(&route.id, targets.clone().map(String::as_str)))
+            .unwrap_or_default();
+        for target in targets {
+            let Some(info) = breakers
+                .scoped_cooldown(&route.id, &account, target)
+                .or_else(|| deferred.get(target.as_str()).copied())
+            else {
                 continue;
             };
             cooldowns.push(crate::models::ModelRouteCooldown {
@@ -32922,7 +32934,8 @@ fn load_user_model_routing_response(
     let enabled = !all_routes.is_empty();
     // Recent results cover every layer: each rule has its own route_id.
     let route_ids: HashSet<String> = all_routes.iter().map(|route| route.id.clone()).collect();
-    let route_cooldowns = model_route_cooldowns(breakers, user_id, &all_routes);
+    let route_cooldowns =
+        model_route_cooldowns(breakers, user_id, &all_routes, Some(&runtime.answers));
     let (routes, agent_layers) = split_model_routing_layers(all_routes);
     let now_ms = Utc::now().timestamp_millis();
     let mut eligible_shares = Vec::new();

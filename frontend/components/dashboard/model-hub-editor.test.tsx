@@ -51,6 +51,15 @@ for (const locale of ["en", "zh-CN"] as const) {
     for (const button of html.matchAll(/<button\b[\s\S]*?<\/button>/g)) assert.doesNotMatch(button[0].slice(7), /<button\b/);
   });
 
+  test(`${locale}: a deferred Share explains why another one goes first`, () => {
+    const targets = routeTargetViews({ ...profile, routeCooldowns: [
+      { routeId: "r", targetShareId: "a", remainingSecs: 299, scope: "route", reason: "unfinished" },
+    ] }, rule);
+    const html = editor(rule, { targets });
+    assert.ok(html.includes(t("gateway.reason.unfinished", { when: t("modelHub.cooldown.minutes", { n: 5 }) })));
+    assert.ok(html.includes(t("gateway.queue.current")) && !html.includes(t("modelHub.cooldown.probe")));
+  });
+
   test(`${locale}: inherited rules show live state without any way to edit`, () => {
     const html = editor(rule, { readOnly: true });
     assert.ok(html.includes("a-share"));

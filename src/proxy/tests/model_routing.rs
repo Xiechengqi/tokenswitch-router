@@ -2,6 +2,7 @@ use super::*;
 use crate::models::UserModelRouteInput;
 
 mod agent_layers;
+mod answers;
 mod codex_catalog;
 mod daily_queue;
 mod request_body;
@@ -69,13 +70,14 @@ impl QueueFixture {
         statuses: [StatusCode; 6],
         primary_headers: HeaderMap,
     ) -> Self {
-        Self::with_secondary_response(online, statuses, primary_headers, None).await
+        Self::with_responses(online, statuses, primary_headers, "", None).await
     }
 
-    async fn with_secondary_response(
+    async fn with_responses(
         online: [bool; 6],
         statuses: [StatusCode; 6],
         primary_headers: HeaderMap,
+        primary_response: &'static str,
         secondary_response: Option<&'static str>,
     ) -> Self {
         let config = proxy_test_config("model-route-queue");
@@ -197,7 +199,7 @@ impl QueueFixture {
                         let status =
                             StatusCode::from_u16(primary_status.load(AtomicOrdering::SeqCst))
                                 .unwrap();
-                        (status, primary_headers).into_response()
+                        (status, primary_headers, Body::from(primary_response)).into_response()
                     } else if let Some(body) = secondary_response {
                         (status, [("content-type", "application/json")], body).into_response()
                     } else {
@@ -1250,10 +1252,11 @@ async fn model_route_deleted_primary_test_and_app_disabled_with_offline_backups(
 async fn metrics_track_same_model_retry_across_shares_without_counting_model_substitution() {
     let mut statuses = [StatusCode::OK; 6];
     statuses[0] = StatusCode::INTERNAL_SERVER_ERROR;
-    let mut fixture = QueueFixture::with_secondary_response(
+    let mut fixture = QueueFixture::with_responses(
         [true; 6],
         statuses,
         HeaderMap::new(),
+        "",
         Some(r#"{"model":"fixture-model","output":"ok"}"#),
     )
     .await;

@@ -1,3 +1,4 @@
+use crate::route_answers::RouteAnswer;
 use crate::token_market::usage_check;
 pub(crate) mod client_connection;
 mod overflow;
@@ -1166,6 +1167,7 @@ impl ShareErrorSnapshotContext {
 
 #[derive(Debug, Default)]
 struct ProxyResponseLifecycle {
+    answer: Option<Arc<RouteAnswer>>,
     comparison: Option<usage_check::ShareCount>,
     policy: Option<crate::request_moderation::feedback::Observer>,
     _web: Option<WebPermit>,
@@ -1208,11 +1210,19 @@ impl ProxyResponseLifecycle {
 }
 
 fn record_proxy_terminal(lifecycle: &mut Option<ProxyResponseLifecycle>, terminal: &'static str) {
-    if let Some(guard) = lifecycle
-        .as_mut()
-        .and_then(|p| p._share_llm_metrics.as_mut())
-    {
-        guard.terminal = Some(terminal);
+    let Some(lifecycle) = lifecycle.as_mut() else {
+        return;
+    };
+    if let Some(answer) = &lifecycle.answer {
+        answer.record(terminal);
+    }
+    if let Some(guard) = &mut lifecycle._share_llm_metrics {
+        // Keep the existing metrics and outage vocabulary.
+        guard.terminal = Some(match terminal {
+            "hard_lifetime" => "timeout",
+            "missing_terminal" | "output_limit" => "incomplete",
+            _ => terminal,
+        });
     }
 }
 
@@ -3457,6 +3467,7 @@ struct DispatchProgress {
 
 #[derive(Clone)]
 struct ModelRouteDispatch {
+    answer: Arc<RouteAnswer>,
     group: String,
     number: u32,
     retry: bool,
@@ -3467,6 +3478,11 @@ struct ModelRouteDispatch {
     header_timeout: Option<Duration>,
 }
 impl ModelRouteDispatch {
+    fn answer(self, status: StatusCode) -> Option<Arc<RouteAnswer>> {
+        (status.is_success() && self.progress.started.load(Ordering::Relaxed))
+            .then_some(self.answer)
+    }
+
     fn start(&self, metrics: &MetricsRegistry, cancellation: &CancellationToken) {
         if !cancellation.is_cancelled()
             && !self.progress.started.swap(true, Ordering::Relaxed)
@@ -3813,6 +3829,12 @@ async fn execute_resolved_model_route(
             queue.truncate(1);
         }
     }
+    state.store.model_route_runtime.answers.defer(
+        &resolution.route_id,
+        &mut queue,
+        &mut sticky,
+        |i| candidates[i].0.as_str(),
+    );
     let maintenance = crate::share_daily::maintenance::snapshot();
     let dispatch_ms = Utc::now().timestamp_millis();
     let deferred_for_maintenance = maintenance.defer(
@@ -3987,6 +4009,7 @@ async fn execute_resolved_model_route(
         let mut attempt_parts = parts.clone();
         let dispatched = Arc::new(DispatchProgress::default());
         attempt_parts.extensions.insert(ModelRouteDispatch {
+            answer: RouteAnswer::new(&state.store, &attempt_resolution),
             group: group.clone(),
             number: forwarded + 1,
             retry: previous_forward,
@@ -7120,12 +7143,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 state.config.proxy_stream.max_request_lifetime_secs,
             ));
     }
-    if let Some(dispatch) = model_route_dispatch {
+    if let Some(dispatch) = &model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
         if dispatch.progress.started.load(Ordering::Relaxed)
             && let Some(guard) = share_llm_metrics_guard.as_mut()
         {
-            guard.attempt = Some((dispatch.group, dispatch.number));
+            guard.attempt = Some((dispatch.group.clone(), dispatch.number));
         }
     }
     if let Some(d) = market {
@@ -7515,6 +7538,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     let is_event_stream = is_event_stream_response(&response_headers);
     let response_length = upstream.content_length();
+    // Token counts are not answers, and an encoded stream hides its last event.
+    let answer = model_route_dispatch
+        .filter(|_| {
+            !is_token_count_path(&path)
+                && !(is_event_stream && response_headers.contains_key(header::CONTENT_ENCODING))
+        })
+        .and_then(|d| d.answer(status));
     let signal = route
         .is_share()
         .then(|| {
@@ -7567,6 +7597,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         response_timeouts,
         state.metrics.clone(),
         ProxyResponseLifecycle {
+            answer: answer.clone(),
             comparison: comparison.filter(|_| {
                 status.is_success() && !response_headers.contains_key(header::CONTENT_ENCODING)
             }),
@@ -7620,6 +7651,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     *response.status_mut() = status;
     response.headers_mut().clear();
     copy_upstream_response_headers(&response_headers, response.headers_mut());
+    if let Some(answer) = answer {
+        response.extensions_mut().insert(answer);
+    }
     if let Some(signal) = signal {
         response.extensions_mut().insert(signal);
     }
@@ -8197,7 +8231,7 @@ async fn handle_image_generation_stream_submit(
 
     let request_started = Instant::now();
     let header_timeout = model_route_header_timeout(state, model_route_dispatch.as_ref());
-    if let Some(dispatch) = model_route_dispatch {
+    if let Some(dispatch) = &model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
     }
     let upstream = match send_proxy_upstream_request(
@@ -8432,6 +8466,7 @@ async fn handle_image_generation_stream_submit(
         };
     }
 
+    let answer = model_route_dispatch.and_then(|d| d.answer(status));
     let stream = image_response_body_stream(
         upstream.bytes_stream(),
         output_format,
@@ -8440,6 +8475,7 @@ async fn handle_image_generation_stream_submit(
         state.metrics.clone(),
         ProxyResponseTimeouts::from(&state.config.proxy_stream),
         ProxyResponseLifecycle {
+            answer: answer.clone(),
             _route: Some(route_inflight_guard),
             share: Some(share_permit),
             _free_share_ip: free_share_ip_permit,
@@ -8453,6 +8489,9 @@ async fn handle_image_generation_stream_submit(
         status.as_u16(),
     );
     let mut response = Response::new(Body::from_stream(stream));
+    if let Some(answer) = answer {
+        response.extensions_mut().insert(answer);
+    }
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -8508,9 +8547,10 @@ where
         loop {
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => break,
-                _ = sender.closed() => break,
+                _ = cancellation.cancelled() => { record_proxy_terminal(&mut lifecycle, "interrupted"); break; },
+                _ = sender.closed() => { record_proxy_terminal(&mut lifecycle, "client_cancelled"); break; },
                 _ = tokio::time::sleep_until(hard_deadline) => {
+                    record_proxy_terminal(&mut lifecycle, "hard_lifetime");
                     let owns_share_release =
                         finish_proxy_response_lifecycle(&mut lifecycle);
                     if owns_share_release {
@@ -8537,6 +8577,7 @@ where
                     break;
                 }
                 _ = tokio::time::sleep_until(progress_deadline) => {
+                    record_proxy_terminal(&mut lifecycle, "timeout");
                     let owns_share_release =
                         finish_proxy_response_lifecycle(&mut lifecycle);
                     let message = if meaningful_progress_seen {
@@ -8583,6 +8624,7 @@ where
                             let observation = match parser.feed(&bytes, &output_format) {
                                 Ok(observation) => observation,
                                 Err(ImageStreamParseError::EventTooLarge) => {
+                                    record_proxy_terminal(&mut lifecycle, "protocol_error");
                                     stream_metrics.record_proxy_stream_parser_overflow();
                                     let message = format!(
                                         "image stream protocol event exceeded the {} byte limit",
@@ -8614,6 +8656,7 @@ where
                                 }
                             }
                             if let Some(terminal) = observation.terminal {
+                                record_proxy_terminal(&mut lifecycle, terminal.event.answer);
                                 stream_metrics.record_proxy_stream_semantic_terminal();
                                 drop(lifecycle.take());
                                 let chunk_end = terminal.chunk_end.min(bytes.len());
@@ -8731,6 +8774,7 @@ where
                             }
                         }
                         Some(Err(error)) => {
+                            record_proxy_terminal(&mut lifecycle, "transport_error");
                             stream_metrics.record_proxy_stream_upstream_error();
                             drop(lifecycle.take());
                             let message = format!("read upstream stream failed: {error}");
@@ -8755,6 +8799,7 @@ where
                             break;
                         }
                         None => {
+                            record_proxy_terminal(&mut lifecycle, "incomplete");
                             drop(lifecycle.take());
                             record_image_stream_failure(
                                 &log_store,
@@ -9046,6 +9091,7 @@ fn image_result_access_token() -> String {
 
 #[derive(Debug)]
 struct ImageStreamTerminalEvent {
+    answer: &'static str,
     status: &'static str,
     error_message: Option<String>,
     result_mime_type: Option<String>,
@@ -9223,8 +9269,17 @@ fn parse_image_stream_sse_block(
                 | "error"
         )
     );
+    let failure = || {
+        let v = value.as_ref().unwrap_or(&Value::Null);
+        let policy = crate::request_moderation::feedback::Signal::event(v, Some(event_name));
+        match crate::proxy_stream::terminal_status(Some(event_name), v, policy.is_some()) {
+            "completed" => "upstream_error",
+            other => other,
+        }
+    };
     if is_failed {
         return Some(ImageStreamTerminalEvent {
+            answer: failure(),
             status: "failed",
             error_message: Some(
                 value
@@ -9238,9 +9293,10 @@ fn parse_image_stream_sse_block(
             image_bytes: None,
         });
     }
-    let value = value?;
-    if let Some(error) = extract_image_stream_error(&value) {
+    let value = value.as_ref()?;
+    if let Some(error) = extract_image_stream_error(value) {
         return Some(ImageStreamTerminalEvent {
+            answer: failure(),
             status: "failed",
             error_message: Some(error),
             result_mime_type: None,
@@ -9272,6 +9328,7 @@ fn parse_image_stream_sse_block(
                 let (mime, ext) = image_mime_and_ext(&image_bytes, output_format);
                 let result_size = image_bytes.len() as u64;
                 Some(ImageStreamTerminalEvent {
+                    answer: "completed",
                     status: "succeeded",
                     error_message: None,
                     result_mime_type: Some(mime.into()),
@@ -9281,6 +9338,7 @@ fn parse_image_stream_sse_block(
                 })
             }
             Err(err) => Some(ImageStreamTerminalEvent {
+                answer: "protocol_error",
                 status: "failed",
                 error_message: Some(format!("decode upstream image failed: {err}")),
                 result_mime_type: None,
@@ -9291,6 +9349,7 @@ fn parse_image_stream_sse_block(
         };
     }
     Some(ImageStreamTerminalEvent {
+        answer: "protocol_error",
         status: "failed",
         error_message: Some(format!("{event_name} did not contain b64_json image data")),
         result_mime_type: None,
@@ -9601,6 +9660,14 @@ fn infer_share_request_app_with_headers(path: &str, headers: &HeaderMap) -> Opti
 
 fn is_llm_inference_request(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::POST && infer_share_request_app(path).is_some()
+}
+
+fn is_token_count_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    path.ends_with(":countTokens")
+        || path
+            .split('/')
+            .any(|part| matches!(part, "count_tokens" | "input_tokens"))
 }
 
 fn is_text_metric_request(method: &axum::http::Method, path: &str) -> bool {
@@ -10695,7 +10762,7 @@ where
                     break;
                 }
                 _ = tokio::time::sleep_until(hard_deadline) => {
-                    record_proxy_terminal(&mut lifecycle, "timeout");
+                    record_proxy_terminal(&mut lifecycle, "hard_lifetime");
                     let owns_share_release =
                         finish_proxy_response_lifecycle(&mut lifecycle);
                     if owns_share_release {
@@ -10775,7 +10842,15 @@ where
                                     observer.observe(observation.policy);
                                 }
                                 if let Some(terminal) = observation.terminal_status {
-                                    record_proxy_terminal(&mut lifecycle, terminal);
+                                    // An explicit response.incomplete is a normal model stop.
+                                    record_proxy_terminal(
+                                        &mut lifecycle,
+                                        if terminal == "incomplete" {
+                                            "output_limit"
+                                        } else {
+                                            terminal
+                                        },
+                                    );
                                 }
                                 observation.meaningful_progress
                             }
@@ -10842,14 +10917,18 @@ where
                         .await
                     {
                         let terminal = match error {
-                            ProxyChunkSendError::HardLifetime => "timeout",
+                            ProxyChunkSendError::HardLifetime => "hard_lifetime",
                             ProxyChunkSendError::DownstreamStalled
                             | ProxyChunkSendError::ReceiverClosed => "client_cancelled",
                             ProxyChunkSendError::Cancelled => "interrupted",
                         };
                         if let Some(guard) = &mut final_guard {
                             if guard.terminal == Some("completed") {
-                                guard.terminal = Some(terminal);
+                                guard.terminal = Some(if terminal == "hard_lifetime" {
+                                    "timeout"
+                                } else {
+                                    terminal
+                                });
                             }
                         } else {
                             record_proxy_terminal(&mut lifecycle, terminal);
@@ -10930,7 +11009,15 @@ where
                     }
                     record_proxy_terminal(
                         &mut lifecycle,
-                        if detector.is_some() {
+                        if matches!(
+                            protocol,
+                            Some(
+                                ProxyStreamProtocol::OpenAiResponses
+                                    | ProxyStreamProtocol::AnthropicMessages
+                            )
+                        ) {
+                            "missing_terminal"
+                        } else if detector.is_some() {
                             "incomplete"
                         } else if is_event_stream {
                             "interrupted"

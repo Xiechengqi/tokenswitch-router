@@ -110,3 +110,25 @@ test("requests are filed under a tool only when exactly one matched", () => {
   assert.equal(requestHadFailure(event({ phase: "interrupted" })), true);
   assert.equal(requestHadFailure(event({ phase: "streaming", statusCode: 200, attempts: [tried(200)] })), false);
 });
+
+test("failure filters and the warning dot use answerEnd before the transport phase", () => {
+  for (const phase of ["complete", "interrupted"] as const) {
+    for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early"] as const) {
+      assert.equal(requestHadFailure(event({ phase, answerEnd })), true);
+    }
+    assert.equal(requestHadFailure(event({ phase, answerEnd: "client_left" })), false);
+    assert.equal(requestHadFailure(event({ phase })), phase === "interrupted");
+  }
+});
+
+test("unfinished answers change only this rule's first choice and never remove its last available Share", () => {
+  const draft = { routes: [rule("r", "*", "a", ["b"])], agentLayers: [] };
+  const data = (online: boolean, remainingSecs = 300) => profile([share("a"), share("b", { isOnline: online })], {
+    routeCooldowns: [{ routeId: "r", targetShareId: "a", scope: "route", reason: "unfinished", remainingSecs }],
+  });
+  const current = (online: boolean, seconds?: number) => protocolOutlet(data(online, seconds), draft, "default", "codex").current?.shareId;
+  assert.equal(current(true), "b");
+  assert.equal(current(false), "a");
+  assert.equal(current(true, 0), "a");
+  assert.equal(targetCooldown(data(true), "codex", "other", "a"), undefined);
+});

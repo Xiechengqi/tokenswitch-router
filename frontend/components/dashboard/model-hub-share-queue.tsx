@@ -29,7 +29,11 @@ const LOW_QUOTA = 20;
 
 /** Why a target is passed over, as a clause: "account limited, retry in 9 min". */
 export function targetReason(target: RouteTargetView, t: T) {
-  if (target.cooldown) return t(target.cooldown.scope === "account" ? "gateway.reason.account" : "gateway.reason.route", { when: cooldownText(target.cooldown, t) });
+  if (target.cooldown) {
+    const key = target.cooldown.reason === "unfinished" ? "gateway.reason.unfinished"
+      : target.cooldown.scope === "account" ? "gateway.reason.account" : "gateway.reason.route";
+    return t(key, { when: cooldownText(target.cooldown, t) });
+  }
   return t(target.state === "offline" ? "gateway.reason.offline" : "gateway.reason.unavailable");
 }
 
@@ -78,7 +82,7 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
   const tooltip = [name, view?.primaryLine, view?.identityLine, view?.modelsLine, [view?.healthLabel, view?.panelTitle].filter(Boolean).join(" — ")]
     .filter(line => line && line !== "-").join("\n");
   const unhealthy = state === "ready" && view?.healthState === "unavailable";
-  const status = state !== "ready" ? state === "cooling" ? cooldownText(target.cooldown!, t) : targetReason(target, t)
+  const status = state !== "ready" ? target.cooldown && target.cooldown.reason !== "unfinished" ? cooldownText(target.cooldown, t) : targetReason(target, t)
     : answering ? t("gateway.queue.answering") : unhealthy ? t("gateway.queue.unhealthy")
       : current ? t("gateway.queue.current") : t("gateway.queue.ready");
   return (

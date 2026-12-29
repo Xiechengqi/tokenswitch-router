@@ -124,3 +124,30 @@ test("only detections that picked the layer count as routed", () => {
   assert.equal(trafficAgentRouted(trafficAgentInfo(conflict)), false);
   assert.equal(trafficAgentRouted(trafficAgentInfo(event(6))), false);
 });
+
+test("two unfinished 200s and a success give 33%, even when another caller left", () => {
+  const events = [
+    event(1, { answerEnd: "upstream_error" }),
+    event(2, { phase: "interrupted", answerEnd: "connection_lost" }),
+    event(3),
+    event(4, { phase: "interrupted", answerEnd: "client_left" }),
+  ];
+  const stats = protocolTrafficSummary(events);
+  assert.deepEqual(stats, { total: 4, ended: 3, succeeded: 1, continued: 0, inflight: 0 });
+  assert.equal(Math.round(100 * stats.succeeded / stats.ended), 33);
+  const share = routeShareTraffic(events, "r", now).get("a")!;
+  assert.deepEqual([share.forwarded, share.failed], [4, 2]);
+});
+
+test("only the answering Share gets the body failure, earlier attempts keep their HTTP result", () => {
+  for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early", "client_left", undefined] as const) {
+    const row = event(1, { answerEnd, targetShareId: "b", attempts: [
+      { targetShareId: "a", position: 0, outcome: "response", statusCode: 429, durationMs: 10 },
+      { targetShareId: "b", position: 1, outcome: "response", statusCode: 200, durationMs: 30 },
+    ] });
+    const stats = routeShareTraffic([row], "r", now);
+    assert.equal(stats.get("a")!.failed, 1);
+    assert.equal(stats.get("b")!.failed, answerEnd && answerEnd !== "client_left" ? 1 : 0);
+    assert.equal(protocolTrafficSummary([row]).succeeded, answerEnd ? 0 : 1);
+  }
+});

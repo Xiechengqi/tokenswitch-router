@@ -427,6 +427,12 @@ async fn websocket_stale_parent_or_replaced_route_cannot_move_a_delta() {
     let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
     complete(&mut ws).await;
+    // An opaque parent cannot move even if other answers just demoted this Share.
+    f.state
+        .store
+        .model_route_runtime
+        .answers
+        .defer_for_test(&f.route_id, "queue-0");
     for parent in ["unrelated", "resp_ok", "resp_ok"] {
         if parent == "resp_ok" && f.counts()[0] == 2 {
             let route = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
