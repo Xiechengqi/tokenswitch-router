@@ -54,6 +54,7 @@ import {
   type Order,
   type SchedulingStats,
 } from "./common";
+import { reportedOutputRow } from "./bill";
 import { BillTable } from "./bill-table";
 import { apiNames } from "./endpoints";
 import { ModelTotals, OrderTable } from "./order-table";
@@ -659,6 +660,7 @@ export function Details({
             w("用量来源", "Evidence"),
             o.evidence.source === "client" ? w("Client 回执", "Client receipt") : (labels[o.evidence.source] ?? "—"),
           ],
+          ...reportedOutputRow(w, o),
           [w("核验截止", "Cutoff"), date(o.evidence.cutoffMs)],
         ]
       : []),

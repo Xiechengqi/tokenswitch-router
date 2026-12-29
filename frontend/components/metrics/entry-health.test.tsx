@@ -1,0 +1,52 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
+import type { RouterEntry } from "@/lib/types";
+import { formatDateTime } from "@/lib/utils";
+import { OffsiteAlertNotice, PublicEntries } from "./entry-health";
+
+for (const locale of ["zh-CN", "en"] as const) {
+  const zh = locale === "zh-CN";
+  const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+  const time = 1_767_225_600;
+  const rows = (changes: Partial<RouterEntry>) => {
+    const entries = (["web", "api", "share"] as const).map((id) => ({
+      id, address: `${id}.example.com:8443`, checkedAt: time, lastSuccessAt: time, ...changes,
+    }));
+    return renderToStaticMarkup(<PublicEntries entries={entries} locale={locale} t={t} />);
+  };
+
+  test(`Router shows all three addresses, four states and local check times in ${locale}`, () => {
+    assert.equal(renderToStaticMarkup(<PublicEntries locale={locale} t={t} />), "");
+    const unchecked = rows({ checkedAt: null });
+    assert.match(unchecked, zh ? /从外面访问.*主站.*API.*Share/ : /Public access.*Main site.*API.*Share/);
+    assert.doesNotMatch(unchecked, /<time/);
+    for (const [html, status] of [
+      [unchecked, zh ? "还没检查" : "Not checked yet"],
+      [rows({}), zh ? "正常" : "Healthy"],
+      [rows({ reason: "http", httpStatus: 502 }), zh ? "打不开 · 代理返回 HTTP 502" : "Unreachable · Proxy returned HTTP 502"],
+      [rows({ reason: "connect", lastSuccessAt: null }), zh ? "从没检查成功过。这台服务器可能访问不了自己的域名" : "No check has succeeded yet. This server may be unable to reach its own domain."],
+    ]) {
+      assert.equal(html.split(status).length - 1, 3);
+      if (html !== unchecked) assert.equal(html.split(formatDateTime(time * 1000, locale)).length - 1, 3);
+    }
+    for (const reason of ["dns", "tls", "connect", "timeout", "http", "wrong_server", "router_busy"] as const) {
+      const html = rows({ reason });
+      assert.ok(html.includes(t(`metrics.entry.reason.${reason}`)));
+      assert.doesNotMatch(html, /metrics\.entry|wrong_server|router_busy/);
+    }
+  });
+
+  test(`off-site warning links to each channel only when both are off in ${locale}`, () => {
+    const render = (telegram: boolean, bark: boolean) => renderToStaticMarkup(
+      <OffsiteAlertNotice channels={[{ channel: "telegram", enabled: telegram }, { channel: "bark", enabled: bark }]} t={t} />,
+    );
+    assert.equal(renderToStaticMarkup(<OffsiteAlertNotice t={t} />), "");
+    const html = render(false, false);
+    assert.match(html, zh ? /站外告警没开。网站打不开时，你收不到提醒。/ : /Off-site alerts are off.*site goes down/);
+    for (const channel of ["telegram", "bark"]) assert.ok(html.includes(`href="/settings/?section=${channel}"`));
+    assert.equal(render(true, false), "");
+    assert.equal(render(false, true), "");
+  });
+}

@@ -589,9 +589,10 @@ pub(crate) fn hand_back(c: &Connection, id: &str, ts: i64) -> Result<()> {
 }
 
 pub(crate) fn snapshot(c: &Connection, id: &str) -> Result<Value> {
-    let (mut facts,usage)=c.query_row("SELECT o.status,o.reason,o.paid_units,o.usage_json,o.completed_ms-o.started_ms,
+    let (mut facts,usage)=c.query_row("SELECT o.status,o.reason,o.paid_units,coalesce(t.decision_json->>'usage',o.usage_json),o.completed_ms-o.started_ms,
         a.output_ms-o.started_ms,coalesce(first.decision_json->>'waitedMs',0),x.input_count,x.output_count
         FROM token_market_orders o LEFT JOIN token_market_attempts a ON a.id=o.attempt_id
+        LEFT JOIN token_market_contracts t ON t.order_id=o.id AND t.version=2 AND o.status='success'
         LEFT JOIN token_market_attempts first ON first.order_id=o.id AND first.position=1
         LEFT JOIN usage_observations x ON x.market='token' AND x.request_id=o.id WHERE o.id=?1",params![id],|r|{
             let wait=r.get::<_,i64>(6)?;

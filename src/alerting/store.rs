@@ -427,6 +427,12 @@ impl AlertStore {
                     continue;
                 }
                 let mut details = serde_json::json!({ "reason": "condition_cleared" });
+                if let Some(recovered) = conditions.entry_recovered_at.get(&incident.fingerprint)
+                    && let Some(since) =
+                        incident.trigger.as_ref().unwrap_or(&incident.details)["since"].as_i64()
+                {
+                    details["outageSecs"] = recovered.saturating_sub(since).max(0).into();
+                }
                 // The recovery notice names the task that is running again.
                 if incident.kind == "router_task_stopped" {
                     details["name"] = incident.details["name"].clone();
@@ -1873,8 +1879,8 @@ fn open_ranked_tx(
 }
 
 fn recovery_secs(kind: &str) -> i64 {
-    // One confirmed acceptance is sufficient, even if there is no more traffic.
-    if kind == "platform_email_failing" {
+    // The producer already confirmed recovery with a delivery or two checks.
+    if matches!(kind, "platform_email_failing" | crate::entry_health::KIND) {
         return 0;
     }
     match crate::notification_kinds::flap_suppress_secs_for(kind) {
@@ -2100,6 +2106,10 @@ fn observe_condition_tx(
         return create_incident_tx(tx, &condition, None, now, policy).map(Some);
     };
 
+    // A restart can reset the in-memory streak during the same outage.
+    if condition.kind == crate::entry_health::KIND {
+        condition.details["since"] = incident.details["since"].clone();
+    }
     if condition_severity == "warning"
         && critical_pressure(&incident)
         && !downgrade_ready(tx, &incident, now, max_gap)?
@@ -2549,7 +2559,7 @@ fn supersede_stale_deliveries_tx(
     Ok(())
 }
 
-/// The page to act on while a market alert is open, else the alert itself.
+/// The page to act on for a public entry or an open market alert, else the alert itself.
 /// The text and the Bark tap target both use it.
 fn alert_path(
     incident: &str,
@@ -2559,6 +2569,9 @@ fn alert_path(
     id: Option<&str>,
     facts: &serde_json::Value,
 ) -> String {
+    if kind == crate::entry_health::KIND {
+        return "/metrics/?tab=router".into();
+    }
     crate::notification_kinds::market_alert_path(kind, transition, entity, id, facts)
         .unwrap_or_else(|| format!("/metrics/?tab=alerts&incident={incident}"))
 }

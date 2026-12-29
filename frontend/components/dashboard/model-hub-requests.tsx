@@ -7,8 +7,8 @@ import { motion, MotionConfig } from "motion/react";
 import { ArrowRight, ChevronDown, CircleDot, Loader2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS } from "@/lib/model-routing";
-import { TRAFFIC_WINDOW_MS, is2xx, protocolTrafficSummary, trafficAgentInfo, trafficAgentRouted, trafficEnded } from "@/lib/model-routing-traffic";
-import { attemptReason, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestHadFailure, requestTool, shareDisplayName } from "@/lib/model-routing-view";
+import { TRAFFIC_WINDOW_MS, is2xx, protocolTrafficSummary, trafficAgentInfo, trafficAgentRouted, trafficEnded, wasForwarded } from "@/lib/model-routing-traffic";
+import { attemptReason, attemptSeconds, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestHadFailure, requestTool, shareDisplayName } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import type { ModelRoutingTrafficStatus } from "@/lib/use-model-routing-traffic";
 import { cn } from "@/lib/utils";
@@ -38,6 +38,7 @@ function useNow(active: boolean) {
 
 type HopState = "ok" | "bad" | "quota" | "left" | "live" | "skip";
 function hopState(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean): HopState {
+  if (attempt.outcome === "waiting") return "live";
   if (attempt.outcome !== "response") return "skip";
   if (attempt.reason === "quota") return "quota";
   if (last && event.answerEnd) return event.answerEnd === "client_left" ? "left" : "bad";
@@ -56,11 +57,14 @@ const HOP_TONES: Record<HopState, string> = {
 function Hop({ name, state, status }: { name: string; state: HopState; status?: number }) {
   return <span className={cn("inline-flex h-[1.375rem] min-w-0 max-w-full items-center gap-1.5 rounded-md border px-1.5 font-mono text-[11px]", HOP_TONES[state])}>
     <span className="min-w-0 truncate">{name}</span>
-    {state !== "live" && (state !== "skip" || status !== undefined) ? <span className="shrink-0 tabular-nums">{status ?? "—"}</span> : null}
+    {state !== "live" && status !== undefined ? <span className="shrink-0 tabular-nums">{status}</span> : null}
   </span>;
 }
 
 function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean, share: UserModelRoutingShare | undefined, t: T) {
+  if (last && event.answerEnd === "client_left" && attempt.outcome === "response" && attempt.statusCode === undefined) {
+    return t("gateway.why.leftWaiting", { n: attemptSeconds(attempt) });
+  }
   if (last && event.answerEnd) return t(`gateway.why.answer.${event.answerEnd}`) || t("gateway.why.failed");
   const reason = attemptReason(attempt, last, share, t);
   if (reason) return reason;
@@ -166,7 +170,7 @@ export function ModelHubRequests({ events, shares, status, captureUntil = null, 
   const visible = rows.slice(0, limit);
   const summary = protocolTrafficSummary(rows);
   // Shares passed over without being asked do not count as a switch.
-  const switched = rows.filter(event => event.attempts.filter(attempt => attempt.outcome === "response").length > 1).length;
+  const switched = rows.filter(event => event.attempts.filter(wasForwarded).length > 1).length;
   const now = useNow(visible.some(event => !trafficEnded(event)));
   const byId = new Map(shares.map(share => [share.shareId, share]));
 
@@ -252,9 +256,9 @@ function RequestPath({ event, open, byId, t }: {
 
   // A busy Share can supply the final 429 even when later candidates were skipped.
   const { attempts, statusCode } = event;
-  const tried = attempts.filter(a => a.outcome === "response");
+  const tried = attempts.filter(wasForwarded);
   const final = attempts.find(a => a.targetShareId === event.targetShareId) ?? tried.at(-1) ?? attempts.at(-1);
-  const hops = tried.length ? attempts.filter(a => a.outcome === "response" || a === final) : attempts;
+  const hops = tried.length ? attempts.filter(a => wasForwarded(a) || a === final) : attempts;
   const failed = trafficEnded(event) && (event.phase === "interrupted" || !is2xx(statusCode));
   const showNote = (!open || !attempts.length) && (event.answerEnd || failed);
   return <>

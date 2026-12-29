@@ -57,6 +57,8 @@ export function applyTrafficSnapshot(state: ModelRouteTrafficState, snapshot: Mo
 
 export const is2xx = (status?: number) => !!status && status >= 200 && status < 300;
 
+export const wasForwarded = ({ outcome }: ModelRouteAttempt) => outcome === "response" || outcome === "waiting";
+
 export function answerFailed(event: ModelRouteTrafficEvent) {
   return !!event.answerEnd && event.answerEnd !== "client_left";
 }
@@ -88,7 +90,7 @@ export function protocolTrafficSummary(events: ModelRouteTrafficEvent[], app?: M
 }
 
 export type ShareRouteTraffic = {
-  /** Attempts that actually reached this Share and got a response. */
+  /** Includes requests still waiting for headers and tools that stopped waiting. */
   forwarded: number;
   failed: number;
   /** Requests that ended on this Share after an earlier forwarded attempt. */
@@ -108,7 +110,7 @@ export function routeShareTraffic(events: ModelRouteTrafficEvent[], routeId: str
     if (event.routeId !== routeId) continue;
     const age = Math.floor((nowMs - startedMs(event)) / 60_000);
     const bucket = TRAFFIC_BUCKETS - 1 - Math.max(0, age);
-    const forwarded = event.attempts.filter(attempt => attempt.outcome === "response");
+    const forwarded = event.attempts.filter(wasForwarded);
     for (const attempt of forwarded) {
       const stats = entry(attempt.targetShareId);
       stats.forwarded += 1;

@@ -119,10 +119,11 @@ fn page(c: &Connection, cursor: (i64, i64), end: i64) -> Result<Vec<Row>> {
     let mut stmt=c.prepare("SELECT x.observed_ms,x.rowid,x.market,x.seller,coalesce(o.supplier,x.share_id),
         lower(coalesce(nullif(trim(receipt.actual_model),''),nullif(x.actual,''),o.model,nullif(trim(l.actual_model),''),trim(l.model),'')),
         x.request_id,coalesce(o.model,''),x.buyer,x.input_count,x.thinking_off,x.output_count,
-        o.usage_json,l.input_tokens,l.cache_read_tokens,l.cache_creation_tokens,l.output_tokens
+        coalesce(t.decision_json->>'usage',o.usage_json),l.input_tokens,l.cache_read_tokens,l.cache_creation_tokens,l.output_tokens
         FROM usage_observations x INDEXED BY usage_observations_time
         LEFT JOIN token_market_orders o ON x.market='token' AND o.id=x.request_id
           AND o.status='success' AND o.buyer=x.buyer AND o.seller=x.seller
+        LEFT JOIN token_market_contracts t ON t.order_id=o.id AND t.version=2
         LEFT JOIN share_request_logs receipt ON receipt.request_id=o.attempt_id
           AND receipt.share_id=x.share_id AND receipt.installation_id=x.installation AND receipt.request_model=o.model
         LEFT JOIN users b ON x.market='share' AND b.id=x.buyer

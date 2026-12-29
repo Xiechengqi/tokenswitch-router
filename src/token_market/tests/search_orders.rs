@@ -167,6 +167,58 @@ fn counts_share_token_rounding_fee_and_settlement_bounds() {
 }
 
 #[test]
+fn searched_orders_cap_output_but_still_reject_impossible_usage_without_a_block() {
+    let c = memory(1000);
+    let mut t = terms(&c);
+    t.price
+        .resources
+        .insert("tool.web_search".into(), RATE.to_string());
+    let bounds = request_bounds(Some(16));
+    let cap = search::input_cap(bounds.input_cap, 1);
+    for (input, output, success) in [
+        (cap + 1, 900, false),
+        (0, request::MAX_OUTPUT + 1, false),
+        (cap, 900, true),
+    ] {
+        let a = start_bounded(&c, "web", &t, &[offer("p", "s")], T, bounds).unwrap();
+        c.execute(
+            "UPDATE token_market_orders SET search_state=3,search_count=1 WHERE id=?1",
+            params![a.order],
+        )
+        .unwrap();
+        let usage = ValueTokens {
+            fresh_input: input,
+            output,
+            ..Default::default()
+        };
+        atomic(&c, |c| {
+            settle_tx(c, &a.order, Outcome::Complete(usage), T + 1)
+        })
+        .unwrap();
+        if success {
+            let due = t
+                .with_search(
+                    &ValueTokens {
+                        output: 81,
+                        ..usage
+                    },
+                    0,
+                    1,
+                )
+                .unwrap()
+                .0;
+            assert_eq!(reason(&c, &a.order).0, "success");
+            assert_eq!(billed(&c, &a.order).1, due);
+        } else {
+            assert_eq!(reason(&c, &a.order).1, "usage_out_of_range");
+            assert_eq!(billed(&c, &a.order), (0, 0, 0));
+        }
+        assert!(verified_tx(&c, &a.order).unwrap());
+        assert_no_rejection(&c);
+    }
+}
+
+#[test]
 fn a_stop_includes_observed_searches_and_a_failed_order_does_not() {
     for stop in [false, true] {
         let c = memory(1000);

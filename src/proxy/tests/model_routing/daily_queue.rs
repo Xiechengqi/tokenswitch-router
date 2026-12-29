@@ -98,6 +98,18 @@ async fn a_final_502_keeps_the_daily_queue_timeout_and_retry_after() {
 }
 
 #[tokio::test]
+async fn leaving_the_queue_neither_publishes_a_waiting_share_nor_defers_it() {
+    let (f, _running) = occupied(false).await;
+    let call = queued(&f, f.stream_in("ours")).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    drop(call);
+    tokio::time::resume();
+    assert!(f.quota_attempts().await.is_empty());
+    assert_eq!(f.counts(), vec![0; 6]);
+    assert_eq!(f.stops(), 0);
+}
+
+#[tokio::test]
 async fn cancelling_or_timing_out_never_sends_or_buys_a_request() {
     let (f, _running) = occupied(false).await;
     drop(queued(&f, direct_attempt(&f, &f.token)).await);

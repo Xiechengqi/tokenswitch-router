@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::future::BoxFuture;
 
 const A: &str = "queue-0";
 const B: &str = "queue-1";
@@ -44,6 +45,23 @@ impl QueueFixture {
             ConnectInfo("127.0.0.1:12345".parse().unwrap()),
             request,
         )
+    }
+
+    pub(super) fn stream_in(&self, session: &str) -> BoxFuture<'static, Response> {
+        self.post_json(
+            "/v1/responses",
+            Some(session),
+            Body::from(r#"{"model":"fixture-model","input":"test","stream":true}"#),
+        )
+    }
+
+    /// Conversations that remember a stop.
+    pub(super) fn stops(&self) -> usize {
+        self.state
+            .store
+            .model_route_runtime
+            .answers
+            .remembered_stops()
     }
 
     fn silence(&self, i: usize) {
@@ -100,6 +118,216 @@ impl QueueFixture {
         .await;
         tokio::time::resume();
         call.await
+    }
+}
+
+// Real time also passes while a test runs, so none of the waits below ends
+// close to the 30 and 60 second limits. The unit tests cover those exactly.
+#[tokio::test]
+async fn stopping_moves_only_that_conversation_and_counts_a_batch_once() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let hold = f.primary_headers_gate.write().await;
+    let short = f.at_primary(f.stream_in("ours")).await;
+    long_answers::advance(5).await;
+    drop(short);
+    assert_eq!(f.stops(), 0);
+    let mut batch = Vec::new();
+    for _ in 0..5 {
+        batch.push(f.at_primary(f.stream_in("ours")).await);
+    }
+    long_answers::advance(35).await;
+    drop(batch);
+    let again = f.at_primary(f.stream_in("ours")).await;
+    long_answers::advance(35).await;
+    drop(again);
+    assert_eq!(f.stream_in("ours").await.status(), 200);
+    assert_eq!(f.counts(), [7, 1, 0, 0, 0, 0]);
+
+    // However often it is stopped, the Share stays first for everyone else.
+    for id in ["second", "third", "fourth"] {
+        let call = f.at_primary(f.stream_in(id)).await;
+        long_answers::advance(70).await;
+        drop(call);
+    }
+    let theirs = f.at_primary(f.stream_in("theirs")).await;
+    let nameless = f.at_primary(f.stream_call(0, None)).await;
+    assert!(f.quota_profile().await.route_cooldowns.is_empty());
+    for scope in [&f.route_id, &f.target_scope().await] {
+        assert!(!f.state.store.route_breakers.needs_record(
+            scope,
+            A,
+            crate::route_breaker::BreakerOutcome::Success
+        ));
+    }
+    drop(hold);
+    assert_eq!(theirs.await.status(), 200);
+    assert_eq!(nameless.await.status(), 200);
+    // The backup that answered keeps the conversation.
+    assert_eq!(f.stream_in("ours").await.status(), 200);
+    assert_eq!(f.counts(), [12, 2, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn waiting_and_client_left_keep_the_forwarded_path_and_only_the_last_wait() {
+    for target in [0, 1] {
+        let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+        let hold = if target == 0 {
+            f.primary_headers_gate.write().await
+        } else {
+            f.primary_status.store(504, AtomicOrdering::SeqCst);
+            f.backup_headers_gate.write().await
+        };
+        let call = f.at_target(target, f.stream_in("ours")).await;
+        let store = &f.state.store;
+        let snapshot = store
+            .get_user_model_routing_traffic(OWNER, None, None)
+            .await
+            .unwrap();
+        let live = &snapshot.events[0];
+        assert_eq!(
+            live.phase,
+            crate::model_route_traffic::ModelRouteTrafficPhase::Routing
+        );
+        assert_eq!(live.attempts.len(), target + 1);
+        let waiting = &live.attempts[target];
+        assert_eq!(waiting.target_share_id, [A, B][target]);
+        assert_eq!((waiting.outcome, waiting.status_code), ("waiting", None));
+        long_answers::advance(70).await;
+        drop(call);
+        let update = store
+            .get_user_model_routing_traffic(
+                OWNER,
+                Some(&snapshot.cursor),
+                Some(&snapshot.instance_id),
+            )
+            .await
+            .unwrap();
+        let done = &update.events[0];
+        assert_eq!(done.sequence, live.sequence);
+        assert_eq!(
+            done.answer_end,
+            Some(crate::route_answers::AnswerEnd::ClientLeft)
+        );
+        assert_eq!(
+            done.phase,
+            crate::model_route_traffic::ModelRouteTrafficPhase::Interrupted
+        );
+        assert!(done.status_code.is_none() && done.headers_ms.is_none());
+        assert_eq!(done.attempts.len(), target + 1);
+        let last = &done.attempts[target];
+        assert_eq!(last.target_share_id, waiting.target_share_id);
+        assert_eq!((last.outcome, last.reason), ("response", None));
+        assert!(
+            serde_json::to_value(last)
+                .unwrap()
+                .get("statusCode")
+                .is_none()
+        );
+        assert!(last.duration_ms >= 70_000);
+        if target == 1 {
+            for event in [live, done] {
+                assert_eq!(event.attempts[0].target_share_id, A);
+                assert_eq!(event.attempts[0].status_code, Some(504));
+            }
+        }
+        drop(hold);
+        // The next request skips just the Share that was stopped.
+        assert_eq!(f.stream_in("ours").await.status(), 200);
+        let expected = [[1, 1, 0], [2, 1, 1]][target];
+        assert_eq!(f.counts()[..3], expected);
+    }
+}
+
+#[tokio::test]
+async fn one_share_still_sends_and_a_saved_rule_ignores_an_old_stop() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let hold = f.primary_headers_gate.write().await;
+    let old = f.at_primary(f.stream_in("ours")).await;
+    f.save_rules(1, vec![quota::rule("*", false)]).await;
+    long_answers::advance(70).await;
+    drop(old);
+    assert_eq!(f.stops(), 0);
+    let current = f.at_primary(f.stream_in("ours")).await;
+    long_answers::advance(70).await;
+    drop(current);
+    assert_eq!(f.stops(), 1);
+    drop(hold);
+    assert_eq!(f.stream_in("ours").await.status(), 200);
+    assert_eq!(f.counts(), [3, 0, 0, 0, 0, 0]);
+    assert_eq!(f.stops(), 0);
+}
+
+#[tokio::test]
+async fn a_router_cancellation_or_a_drop_after_headers_is_not_a_stop() {
+    for cancel in [false, true] {
+        let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+        let hold = f.primary_headers_gate.write().await;
+        let call = f.at_primary(f.stream_in("ours")).await;
+        long_answers::advance(70).await;
+        if cancel {
+            assert_eq!(
+                f.state
+                    .proxy
+                    .force_release_share_requests(None, Some(A), "test")
+                    .len(),
+                1
+            );
+        }
+        drop(hold);
+        let response = call.await;
+        assert_eq!(response.status(), 200);
+        drop(response);
+        assert_eq!(f.stops(), 0);
+        assert_eq!(
+            f.quota_attempts().await[0].status_code,
+            Some(if cancel { 503 } else { 200 })
+        );
+    }
+}
+
+#[tokio::test]
+async fn excluded_requests_still_show_the_share_when_stopped() {
+    for (app, path, bytes) in [
+        ("codex", "/v1/responses", 0),
+        ("codex", "/v1/responses", MIB),
+        ("claude", "/v1/messages/count_tokens", 1),
+        (
+            "gemini",
+            "/v1beta/models/fixture-model:streamGenerateContent",
+            1,
+        ),
+    ] {
+        let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+        if app != "codex" {
+            long_answers::protocols(&f).await;
+            let rule = UserModelRouteInput {
+                app_type: app.into(),
+                ..quota::rule("*", false)
+            };
+            let profile = f
+                .state
+                .store
+                .replace_user_model_routing(&f.config, OWNER, 1, vec![rule], &HashSet::new())
+                .await
+                .unwrap();
+            f.route_id = profile.routes[0].id.clone();
+        }
+        let mut body = format!(
+            r#"{{"model":"fixture-model","input":"test","stream":{}}}"#,
+            bytes != 0
+        );
+        body.extend(std::iter::repeat_n(' ', bytes.saturating_sub(body.len())));
+        let _hold = f.primary_headers_gate.write().await;
+        let call = f
+            .at_primary(f.post_json(path, Some("ours"), Body::from(body)))
+            .await;
+        assert_eq!(f.quota_attempts().await[0].outcome, "waiting");
+        long_answers::advance(70).await;
+        drop(call);
+        assert_eq!(f.stops(), 0, "{path}");
+        let attempt = &f.quota_attempts().await[0];
+        assert_eq!(attempt.target_share_id, A);
+        assert_eq!((attempt.outcome, attempt.status_code), ("response", None));
     }
 }
 
@@ -429,9 +657,14 @@ async fn maintenance_still_goes_behind_a_silent_alternative() {
     answers.no_response_for_test(&f.route_id, ids[1]);
     let mut queue = VecDeque::from([1, 0]);
     let mut sticky = Some(1);
-    answers.defer(&f.route_id, &mut queue, &mut sticky, &HashSet::new(), |i| {
-        ids[i]
-    });
+    answers.defer(
+        &f.route_id,
+        None,
+        &mut queue,
+        &mut sticky,
+        &HashSet::new(),
+        |i| ids[i],
+    );
     assert_eq!(queue, [0, 1]);
     plan.defer(&mut queue, &mut sticky, |i| ids[i], 1);
     assert_eq!(queue, [1, 0]);

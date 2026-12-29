@@ -1,4 +1,4 @@
-import type { Order, Price, Rates } from "./common";
+import type { Order, Price, Rates, Words } from "./common";
 import { searchRate } from "./search";
 import { rate, tariff, type Field } from "./pricing";
 
@@ -16,6 +16,20 @@ export type Bill = {
 const FIELDS: Field[] = ["freshInput", "cacheRead", "cacheWrite5m", "cacheWrite1h", "cacheWriteUnknown", "output"];
 const UNITS = 8_640_000n;
 export const microsOf = (units: string | bigint): Micros => (BigInt(units) * 1_000_000n) / UNITS;
+
+export function reportedOutputRow(w: Words, o: Pick<Order, "status" | "evidence" | "usage">): [string, string][] {
+  // A stopped order bills what was sent before the stop, not a limit.
+  const reported = o.status === "success" ? o.evidence?.usage?.output : null;
+  const billed = o.usage?.output;
+  if (reported == null || billed == null || reported <= billed) return [];
+  const locale = w("zh-CN", "en-US");
+  const count = reported.toLocaleString(locale);
+  const limit = billed.toLocaleString(locale);
+  return [[
+    w("上报输出", "Reported output"),
+    w(`${count}，超过本单上限，按 ${limit} 计费`, `${count}, over the order limit. Billed as ${limit}`),
+  ]];
+}
 
 function ratesOf(price: Price, tier: string, input: number): [Rates | undefined, boolean] {
   const limit = price.longContextThreshold;

@@ -431,7 +431,12 @@ pub(super) fn contradiction(c: &Connection, id: &str) -> Result<bool> {
 
 /// Rebuild the billable observation from the admitted facts. A valid
 /// journal alone does not prove that we charged for the right tokens.
-pub(super) fn verify_usage(c: &Connection, id: &str, usage: &ValueTokens) -> Result<bool> {
+pub(super) fn verify_usage(
+    c: &Connection,
+    id: &str,
+    bounds: &billing::Bounds,
+    usage: &ValueTokens,
+) -> Result<bool> {
     let row = c
         .query_row(
             "SELECT t.decision_json,t.delivered_ms,t.wait_ms,o.reason,a.usage_revision
@@ -464,8 +469,8 @@ pub(super) fn verify_usage(c: &Connection, id: &str, usage: &ValueTokens) -> Res
     let d = decide(c, id, cutoff)?;
     Ok(d.ready()
         && !d.source.is_empty()
-        && d.tokens.as_ref() == Some(usage)
-        && stored["usage"] == json!(usage)
+        && stored["usage"] == json!(d.tokens)
+        && d.tokens.and_then(|t| bounds.billable(t)).as_ref() == Some(usage)
         && stored["source"] == d.source
         && stored["revision"] == json!(d.revision)
         && d.revision == revision

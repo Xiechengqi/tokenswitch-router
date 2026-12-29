@@ -167,6 +167,16 @@ test("requests are filed under a tool only when exactly one matched", () => {
   assert.equal(requestHadFailure(event({ phase: "streaming", statusCode: 200, attempts: [tried(200)] })), false);
 });
 
+test("the failure filter keeps an earlier 504 but ignores a wait or a stop on its own", () => {
+  for (const stopped of [false, true]) {
+    const row = event({ phase: stopped ? "interrupted" : "routing", answerEnd: stopped ? "client_left" : undefined,
+      statusCode: undefined, attempts: [{ targetShareId: "b", position: 1, outcome: stopped ? "response" : "waiting", durationMs: stopped ? 32000 : 0 }] });
+    assert.equal(requestHadFailure(row), false);
+    row.attempts.unshift({ targetShareId: "a", position: 0, outcome: "response", statusCode: 504, durationMs: 120000 });
+    assert.equal(requestHadFailure(row), true);
+  }
+});
+
 test("failure filters and the warning dot use answerEnd before the transport phase", () => {
   for (const phase of ["complete", "interrupted"] as const) {
     for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early", "rejected", "too_long"] as const) {

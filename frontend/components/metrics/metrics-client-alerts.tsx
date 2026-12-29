@@ -39,6 +39,7 @@ import { formatDateTime } from "@/lib/utils";
 import { KpiGrid, MetricKpiCard } from "./metrics-cards";
 import { type ChartState, ResourceTrendChart } from "./metrics-charts";
 import { IncidentSummary } from "./incident-summary";
+import { OffsiteAlertNotice } from "./entry-health";
 import { SimpleTable } from "./simple-table";
 
 export function ClientsTab({
@@ -166,6 +167,7 @@ export function AlertsTab({
 
   return (
     <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-3 sm:gap-5">
+      <OffsiteAlertNotice channels={overview?.channels} t={t} />
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {success ? <Alert status="success" className="!text-slate-900">{success}</Alert> : null}
       {focusedId && overview ? <Card className="rounded-xl">
