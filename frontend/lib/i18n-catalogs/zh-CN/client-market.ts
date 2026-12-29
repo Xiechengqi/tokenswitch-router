@@ -606,6 +606,7 @@ export default {
  "workspace.move.copy": "账号的登录凭据会复制到 {new} 所在的机器。",
  "workspace.move.copyAddress": "复制新地址",
  "workspace.move.count": "{accounts} 个账号，{shares} 个 Share。供应商、模型设置和顺序一起搬。",
+ "workspace.move.same": "Share 地址没有变，工具不用改。",
  "workspace.move.direct": "直接使用 Share 地址的工具要换成新地址。",
  "workspace.move.empty": "旧 Client 没有可搬的账号或供应商。",
  "workspace.move.end": "退租旧 Client",
