@@ -8373,6 +8373,7 @@ export type MessageKey =
   | "workspace.move.restoring"
   | "workspace.move.retrying"
   | "workspace.move.routes"
+  | "workspace.move.same"
   | "workspace.move.shop"
   | "workspace.move.skip"
   | "workspace.move.start"
