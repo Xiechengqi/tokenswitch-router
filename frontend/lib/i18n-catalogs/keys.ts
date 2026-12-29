@@ -2987,6 +2987,7 @@ export type MessageKey =
   | "gateway.queue.search"
   | "gateway.queue.selected"
   | "gateway.queue.toTop"
+  | "gateway.queue.unfinished"
   | "gateway.queue.unhealthy"
   | "gateway.reason.account"
   | "gateway.reason.offline"
