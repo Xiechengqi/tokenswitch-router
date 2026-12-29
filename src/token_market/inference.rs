@@ -152,7 +152,14 @@ fn inference_error(config: &crate::config::Config, path: &str, error: AppError) 
     })
 }
 
-pub(crate) async fn handle(state: ServerState, req: Request) -> Response {
+pub(crate) fn handle(
+    state: ServerState,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(handle_unboxed(state, req))
+}
+
+pub(crate) async fn handle_unboxed(state: ServerState, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let peer = parts
         .extensions
@@ -1970,7 +1977,7 @@ fn relay(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::token_market::tests as fixtures;
 
@@ -1979,7 +1986,7 @@ mod tests {
         proxy_test_state(&proxy_test_config("market-key"), Arc::default())
     }
 
-    async fn issue(state: &ServerState) -> (String, String) {
+    pub(crate) async fn issue(state: &ServerState) -> (String, String) {
         let c = state.store.conn.lock().await;
         auth::test_session(&c, "buyer");
         let rules = serde_json::from_value(json!({"label":"test","limitPeriod":"day"})).unwrap();

@@ -635,7 +635,17 @@ async fn leave(
 ) -> Result<Json<Value>> {
     change(&s, &h, &id, edit, false).await
 }
-async fn change(
+fn change<'a>(
+    state: &'a ServerState,
+    h: &'a HeaderMap,
+    id: &'a str,
+    edit: Edit,
+    active: bool,
+) -> futures_util::future::BoxFuture<'a, Result<Json<Value>>> {
+    Box::pin(change_unboxed(state, h, id, edit, active))
+}
+
+async fn change_unboxed(
     state: &ServerState,
     h: &HeaderMap,
     id: &str,

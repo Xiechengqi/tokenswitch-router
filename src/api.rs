@@ -2700,7 +2700,15 @@ async fn share_api_auth_me(
     ))
 }
 
-async fn share_api_share(
+fn share_api_share(
+    state: State<ServerState>,
+    headers: HeaderMap,
+    query: Query<ShareApiAuthQuery>,
+) -> futures_util::future::BoxFuture<'static, Result<impl IntoResponse, AppError>> {
+    Box::pin(share_api_share_unboxed(state, headers, query))
+}
+
+async fn share_api_share_unboxed(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(query): Query<ShareApiAuthQuery>,
@@ -8907,7 +8915,24 @@ pub(crate) async fn update_share_settings_with_email(
     update_share_with_schedule(state, share_id, current_user_email, input, None).await
 }
 
-pub(crate) async fn update_share_with_schedule(
+pub(crate) fn update_share_with_schedule<'a>(
+    state: &'a ServerState,
+    share_id: &'a str,
+    current_user_email: &'a str,
+    input: ShareSettingsUpdateRequest,
+    schedule: Option<crate::token_market::listing::Intent<'a>>,
+) -> futures_util::future::BoxFuture<'a, Result<crate::models::ShareSettingsUpdateResponse, AppError>>
+{
+    Box::pin(update_share_with_schedule_unboxed(
+        state,
+        share_id,
+        current_user_email,
+        input,
+        schedule,
+    ))
+}
+
+pub(crate) async fn update_share_with_schedule_unboxed(
     state: &ServerState,
     share_id: &str,
     current_user_email: &str,
