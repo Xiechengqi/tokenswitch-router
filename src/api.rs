@@ -4690,29 +4690,41 @@ pub(crate) async fn resolve_my_model_routing(
             Some(crate::store::ModelRoutePrimaryUnavailable::Missing) => "missing",
             Some(crate::store::ModelRoutePrimaryUnavailable::AppUnavailable) => "app_unavailable",
             Some(crate::store::ModelRoutePrimaryUnavailable::Unauthorized) => "unauthorized",
-            None if state
-                .store
-                .route_breakers
-                .scoped_cooldown(&resolution.route_id, &account, &target_share_id)
-                .is_some_and(|c| c.rejecting) =>
-            {
-                "circuit_open"
+            None => {
+                let cooldowns = state.store.route_breakers.scoped_cooldowns(
+                    &resolution.route_id,
+                    &account,
+                    &target_share_id,
+                );
+                let rejecting = cooldowns.wait.is_some_and(|c| c.rejecting);
+                if rejecting && cooldowns.last_resort.is_none() {
+                    "circuit_open"
+                } else if !state
+                    .proxy
+                    .route_by_share_id(&target_share_id)
+                    .await
+                    .is_some_and(|route| route.subdomain() == subdomain)
+                {
+                    "offline"
+                } else if rejecting {
+                    "last_resort"
+                } else {
+                    "eligible"
+                }
             }
-            None if !state
-                .proxy
-                .route_by_share_id(&target_share_id)
-                .await
-                .is_some_and(|route| route.subdomain() == subdomain) =>
-            {
-                "offline"
-            }
-            None => "eligible",
         };
         response.candidates.push(UserModelRoutingResolveCandidate {
             target_share_id,
             position,
             status,
         });
+    }
+    if response.candidates.iter().any(|c| c.status == "eligible") {
+        for candidate in &mut response.candidates {
+            if candidate.status == "last_resort" {
+                candidate.status = "circuit_open";
+            }
+        }
     }
     // The real request fails closed here: report the error it would return.
     let no_reachable_backup = resolution
