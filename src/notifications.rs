@@ -1103,6 +1103,7 @@ impl NotificationTransport for BarkNotificationTransport<'_> {
             }),
             Err(failure) => Err(TransportSendFailure::Delivery(DeliveryFailure {
                 retryable: failure.retryable,
+                platform_rejected: false,
                 retry_at: failure
                     .retry_at
                     .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
@@ -1572,6 +1573,7 @@ pub(crate) fn telegram_delivery_failure(
 ) -> DeliveryFailure {
     DeliveryFailure {
         retryable: failure.retryable,
+        platform_rejected: false,
         retry_at: failure
             .retry_at
             .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
@@ -1687,6 +1689,7 @@ pub(crate) struct FrozenEmailEnvelope<'a> {
 #[derive(Debug)]
 pub(crate) struct DeliveryFailure {
     pub retryable: bool,
+    pub platform_rejected: bool,
     pub retry_at: Option<DateTime<Utc>>,
     pub message: String,
     pub failure_code: Option<String>,
@@ -1745,6 +1748,7 @@ pub(crate) async fn send_resend_frozen_email_to(
         })
         .map_err(|error| DeliveryFailure {
             retryable: error.is_timeout() || error.is_connect() || error.is_request(),
+            platform_rejected: false,
             retry_at: None,
             message: format!("Resend request failed: {error}"),
             failure_code: None,
@@ -1766,6 +1770,7 @@ pub(crate) async fn send_resend_frozen_email_to(
             // A successful response may already represent an accepted email. The
             // fixed idempotency key makes this retry safe.
             retryable: true,
+            platform_rejected: false,
             retry_at: None,
             message: format!("read Resend response failed after HTTP {status}: {error}"),
             failure_code: None,
@@ -1778,6 +1783,7 @@ pub(crate) async fn send_resend_frozen_email_to(
             unreachable();
             DeliveryFailure {
                 retryable: true,
+                platform_rejected: false,
                 retry_at: None,
                 message: format!("parse successful Resend response failed: {error}"),
                 failure_code: None,
@@ -1792,6 +1798,7 @@ pub(crate) async fn send_resend_frozen_email_to(
             .map(str::to_string)
             .ok_or_else(|| DeliveryFailure {
                 retryable: true,
+                platform_rejected: false,
                 retry_at: None,
                 message: "successful Resend response omitted message id".to_string(),
                 failure_code: None,
@@ -1814,10 +1821,12 @@ pub(crate) async fn send_resend_frozen_email_to(
                 .and_then(|name| name.as_str())
                 .map(str::to_string)
         });
-    platform_email.record(Outcome::rejected(
-        status.as_u16(),
-        error_name.as_deref().unwrap_or_default(),
-    ));
+    let outcome = Outcome::rejected(status.as_u16(), error_name.as_deref().unwrap_or_default());
+    let platform_rejected = matches!(
+        outcome,
+        Outcome::Failed(Reason::Credentials | Reason::Domain | Reason::Quota)
+    );
+    platform_email.record(outcome);
     let error_name = error_name.map(|name| sanitize_delivery_error(&name));
     let retryable = status.as_u16() == 408
         || status.as_u16() == 425
@@ -1837,6 +1846,7 @@ pub(crate) async fn send_resend_frozen_email_to(
     );
     Err(DeliveryFailure {
         retryable,
+        platform_rejected,
         retry_at,
         message: sanitize_delivery_error(&message),
         failure_code: None,
@@ -2720,7 +2730,7 @@ pub(crate) mod tests {
     use tokio::sync::Mutex;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    struct CapturedRequest {
+    pub(crate) struct CapturedRequest {
         idempotency_key: String,
         body: Vec<u8>,
     }
@@ -2880,7 +2890,7 @@ pub(crate) mod tests {
         response
     }
 
-    async fn start_mock_resend(
+    pub(crate) async fn start_mock_resend(
         status: StatusCode,
         body: &str,
         retry_after: Option<&str>,
@@ -3381,6 +3391,7 @@ pub(crate) mod tests {
             "cycle-worker",
             DeliveryFailure {
                 retryable: true,
+                platform_rejected: false,
                 retry_at: None,
                 message: "recipient ops@example.com; sender noreply@example.com".into(),
                 failure_code: None,
@@ -3399,6 +3410,7 @@ pub(crate) mod tests {
             "cycle-worker",
             DeliveryFailure {
                 retryable: true,
+                platform_rejected: false,
                 retry_at: None,
                 message: "contact audit@vendor.test about owner@example.com".into(),
                 failure_code: None,
