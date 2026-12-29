@@ -236,6 +236,11 @@ struct IncomeDayItem {
     commission_units: i64,
     #[serde(serialize_with = "serialize_units")]
     net_units: i64,
+    #[serde(serialize_with = "serialize_units")]
+    restricted_units: i64,
+    #[serde(serialize_with = "serialize_units")]
+    pending_units: i64,
+    unlock_at: Option<String>,
     state: &'static str,
 }
 
@@ -326,6 +331,9 @@ fn days_tx(
                 refunded_units: refunded,
                 commission_units: r.get(7)?,
                 net_units: r.get(8)?,
+                restricted_units: restricted,
+                pending_units: pending,
+                unlock_at: r.get(12)?,
                 label: r.get(13)?,
                 state: if restricted > 0 {
                     "restricted"
@@ -337,20 +345,12 @@ fn days_tx(
                     "credited"
                 },
             };
-            Ok((
-                r.get::<_, String>(0)?,
-                item,
-                r.get::<_, i64>(9)?,
-                pending,
-                restricted,
-                r.get::<_, Option<String>>(12)?,
-            ))
+            Ok((r.get::<_, String>(0)?, item, r.get::<_, i64>(9)?))
         })
         .map_err(db_error("query income days"))?;
     let mut days: Vec<IncomeDay> = Vec::new();
     for row in rows {
-        let (date, item, credited, pending, restricted, unlock) =
-            row.map_err(db_error("read income days"))?;
+        let (date, item, credited) = row.map_err(db_error("read income days"))?;
         if days.last().is_none_or(|day| day.day != date) {
             days.push(IncomeDay {
                 day: date,
@@ -366,10 +366,10 @@ fn days_tx(
             _ => {}
         }
         day.credited_units += credited;
-        day.pending_units += pending;
-        day.restricted_units += restricted;
-        if unlock.is_some() && (day.unlock_at.is_none() || unlock < day.unlock_at) {
-            day.unlock_at = unlock;
+        day.pending_units += item.pending_units;
+        day.restricted_units += item.restricted_units;
+        if item.unlock_at.is_some() && (day.unlock_at.is_none() || item.unlock_at < day.unlock_at) {
+            day.unlock_at.clone_from(&item.unlock_at);
         }
         day.items.push(item);
     }
@@ -523,19 +523,100 @@ async fn list_days(
     ))
 }
 
+// Count each income lot once, even if the admin console lists several causes.
+// Likewise, token_market_daily counts a disputed order once regardless of how
+// many restrictions it has. Only read the partial index of frozen orders.
+fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, AppError> {
+    let mut stmt = conn.prepare(
+        "WITH legacy AS (
+            SELECT coalesce(h.reason_kind,CASE WHEN v.disputed!=0 THEN 'dispute' ELSE 'other' END) AS kind,coalesce(h.reason_ref,'income') AS ref,
+                   coalesce(h.created_at,v.created_at) AS created,
+                   CASE WHEN v.disputed!=0 THEN v.net_amount_units-v.reversed_units-v.paid_units-v.converted_units
+                        ELSE v.held_units END AS amount
+            FROM market_provider_income_view v
+            LEFT JOIN market_provider_earning_holds h ON v.income_kind='service' AND h.id=(
+                SELECT id FROM market_provider_earning_holds
+                WHERE lot_id=v.id AND released_at IS NULL ORDER BY created_at,id LIMIT 1)
+            WHERE v.provider_user_id=?1 AND (v.disputed!=0 OR v.held_units>0)
+        ), frozen AS (
+            SELECT 'share' AS market,k.id AS claim_id,s.share_id,NULL AS model,d.day,
+                   coalesce(k.opened_ms,d.settled_ms) AS created_ms,
+                   d.fee_units-d.refund_units-d.commission_units AS amount
+            FROM share_daily_settlements d JOIN share_daily_lots l ON l.id=d.lot_id
+            LEFT JOIN share_daily_subscriptions s ON s.id=d.subscription_id AND s.provider_user_id=?1
+            LEFT JOIN share_daily_claims k ON k.subscription_id=s.id AND k.day=d.day AND k.resolved_ms IS NULL
+            WHERE l.provider_user_id=?1 AND d.payout='disputed'
+            UNION ALL
+            SELECT 'token',k.order_id,o.share_id,o.model,o.started_ms/86400000,
+                   coalesce(k.created_ms,(SELECT min(created_ms) FROM token_market_restrictions
+                       WHERE order_id=o.id AND released_ms IS NULL),o.settled_ms),
+                   o.paid_units-o.fee_units
+            FROM token_market_orders o INDEXED BY token_market_review_frozen
+            LEFT JOIN token_market_claims k ON k.order_id=o.id AND k.resolved_ms IS NULL
+            WHERE o.payout='disputed' AND o.seller=?1
+        ), feedback AS MATERIALIZED (
+            SELECT market,claim_id,response,deadline_ms,problem
+            FROM market_claim_feedback INDEXED BY market_claim_review
+            WHERE market IN ('share','token') AND response IN ('waiting','manual','declined')
+              AND closed_ms IS NULL AND seller=?1
+        )
+        SELECT kind,ref,count(*),sum(amount),min(created),NULL,NULL,NULL,NULL,NULL,NULL
+        FROM legacy GROUP BY kind,ref HAVING sum(amount)>0
+        UNION ALL
+        SELECT CASE WHEN x.claim_id IS NOT NULL THEN 'claim' WHEN x.market='token' THEN 'review' ELSE 'other' END,
+               coalesce(x.claim_id,x.share_id,''),count(*),sum(x.amount),
+               strftime('%Y-%m-%dT%H:%M:%fZ',min(x.created_ms)/1000.0,'unixepoch'),
+               x.market,CASE WHEN x.market='token' AND x.claim_id IS NOT NULL THEN x.model
+                             ELSE coalesce(nullif(s.subdomain,''),'Share') END,
+               x.day,coalesce(f.problem,'other'),f.response='waiting',f.deadline_ms
+        FROM frozen x LEFT JOIN feedback f USING(market,claim_id)
+        LEFT JOIN shares s ON s.share_id=x.share_id
+        GROUP BY x.market,x.claim_id,x.share_id ORDER BY 5,1,2",
+    )?;
+    stmt.query_map(params![user], |r| {
+        let kind: String = r.get(0)?;
+        let reference: String = r.get(1)?;
+        let mut hold = json!({
+            "reasonKind":kind, "reasonRef":reference, "providerUserId":user,
+            "lots":r.get::<_,i64>(2)?, "heldUnits":r.get::<_,i64>(3)?.to_string(),
+            "createdAt":r.get::<_,String>(4)?,
+        });
+        if kind == "claim" || kind == "review" {
+            hold["label"] = r.get::<_, String>(6)?.into();
+        }
+        if kind == "claim" {
+            hold["market"] = r.get::<_, String>(5)?.into();
+            hold["claimId"] = reference.into();
+            hold["day"] = r.get::<_, i64>(7)?.into();
+            hold["problem"] = r.get::<_, String>(8)?.into();
+            if r.get::<_, Option<bool>>(9)? == Some(true) {
+                hold["stage"] = json!("seller");
+                hold["deadlineMs"] = r.get::<_, i64>(10)?.into();
+            } else {
+                hold["stage"] = json!("owner");
+            }
+        }
+        Ok(hold)
+    })?
+    .collect::<Result<_, _>>()
+    .map_err(db_error("read seller holds"))
+}
+
 async fn list_holds(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let user = session(&state, &headers).await?;
     let conn = state.store.conn.lock().await;
-    Ok((
-        no_store(),
-        Json(crate::market_finance::active_earning_holds_tx(
-            &conn,
-            Some(&user.user_id),
-        )?),
-    ))
+    Ok((no_store(), Json(holds_tx(&conn, &user.user_id)?)))
+}
+
+#[cfg(test)]
+pub(crate) fn checked_holds(conn: &Connection, seller: &str) -> Vec<serde_json::Value> {
+    let holds = holds_tx(conn, seller).unwrap();
+    let total = holds.iter().map(|h| h["heldUnits"].as_str().unwrap().parse::<i64>().unwrap()).sum::<i64>();
+    assert_eq!(total, finance_tx(conn, seller).unwrap().summary.restricted_units);
+    holds
 }
 
 #[cfg(test)]
@@ -873,6 +954,96 @@ mod tests {
     }
 
     #[test]
+    fn seller_holds_cover_each_frozen_income_once_and_exclude_private_details() {
+        use crate::market_finance::{active_earning_holds_tx, hold_contract_earnings_tx, record_metered_delivery_tx};
+        let c = crate::test_support::database().unwrap();
+        let day = 20_001;
+        for id in ["waiting", "manual", "declined", "orphan"] {
+            seed_daily(&c, "seller", "a", id, day, "disputed", 32_000);
+            if id != "orphan" {
+                c.execute("INSERT INTO share_daily_claims(id,subscription_id,buyer_user_id,day,reason,opened_ms,note)
+                    VALUES(?1,'sub-'||?1,'buyer',?2,'private-body',1,'internal-note')", params![id,day]).unwrap();
+                c.execute("INSERT INTO market_claim_feedback(market,claim_id,seller,problem,deadline_ms,response,reply,note)
+                    VALUES('share',?1,'seller','slow',1234,?1,'private-reply','internal-note')", params![id]).unwrap();
+            }
+        }
+        for id in ["order", "check1", "check2"] {
+            seed_token(&c, "seller", id, "a", day, "disputed");
+            c.execute("INSERT INTO token_market_restrictions(id,order_id,kind,actor,reason,created_ms,review_ms)
+                VALUES(?1,?1,'risk','private-actor','internal-cause',1,2)", params![id]).unwrap();
+        }
+        c.execute_batch("INSERT INTO token_market_claims(order_id,buyer,reason,created_ms)
+                VALUES('order','buyer','private-body',1);
+            INSERT INTO token_market_restrictions(id,order_id,kind,actor,reason,created_ms,review_ms)
+                VALUES('also','order','claim','private-actor','internal-cause',1,2);
+            INSERT INTO market_claim_feedback(market,claim_id,seller,problem,deadline_ms,facts_json)
+                VALUES('token','order','seller','model',5678,'{\"secret\":1}');").unwrap();
+        let at = "2024-10-01T00:00:00Z";
+        let end = "2024-10-01T00:00:01Z";
+        record_metered_delivery_tx(&c, "share", "old", "slice", "buyer", "seller", at, end, 86_400, at).unwrap();
+        hold_contract_earnings_tx(&c, "old", "service_missing", at).unwrap();
+        hold_contract_earnings_tx(&c, "old", "manual", end).unwrap();
+
+        let holds = checked_holds(&c, "seller");
+        assert_eq!(holds.len(), 7);
+        let by_ref = |id: &str| holds.iter().find(|h| h["reasonRef"] == id && h["reasonKind"] != "other").unwrap();
+        for id in ["waiting", "manual", "declined"] {
+            let h = by_ref(id);
+            assert_eq!(h["reasonKind"], "claim");
+            assert_eq!(h["claimId"], id);
+            assert_eq!(h["market"], "share");
+            assert_eq!(h["day"], day);
+            assert_eq!(h["problem"], "slow");
+            assert_eq!(h["heldUnits"], "360000");
+            if id == "waiting" {
+                assert_eq!(h["stage"], "seller");
+                assert_eq!(h["deadlineMs"], 1234);
+            } else {
+                assert_eq!(h["stage"], "owner");
+                assert!(h.get("deadlineMs").is_none());
+            }
+        }
+        let token = by_ref("order");
+        assert_eq!(token["market"], "token");
+        assert_eq!(token["stage"], "seller");
+        assert_eq!(token["label"], "model");
+        assert_eq!(token["heldUnits"], "90000");
+        assert_eq!(by_ref("a")["reasonKind"], "review");
+        assert_eq!(by_ref("a")["lots"], 2);
+        assert_eq!(by_ref("a")["heldUnits"], "180000");
+        assert!(holds.iter().any(|h| h["reasonKind"] == "other" && h["heldUnits"] == "360000"));
+        assert_eq!(by_ref("old")["reasonKind"], "service_missing");
+        assert_eq!(by_ref("old")["heldUnits"], "86400");
+        for scope in [None, Some("seller")] {
+            let admin = active_earning_holds_tx(&c, scope).unwrap();
+            assert_eq!(admin.len(), 2);
+            assert_eq!(admin[1].reason_kind, "manual");
+            assert!(admin.iter().all(|h| h.held_units == 86_400));
+        }
+        // A disputed payment without a hold record is still a buyer dispute.
+        c.execute_batch("SAVEPOINT dispute;
+            UPDATE market_provider_earning_holds SET released_at='2024-10-02T00:00:00Z';
+            UPDATE market_provider_earning_lots SET held_units=0,disputed=1;").unwrap();
+        let dispute = checked_holds(&c, "seller").into_iter().find(|h| h["reasonRef"] == "income").unwrap();
+        assert_eq!(dispute["reasonKind"], "dispute");
+        assert_eq!(dispute["heldUnits"], "86400");
+        c.execute_batch("ROLLBACK TO dispute; RELEASE dispute;").unwrap();
+        assert!(checked_holds(&c, "another-seller").is_empty());
+        let wire = json!(holds).to_string();
+        for field in ["buyer", "buyer@example.test", "private-body", "private-reply", "private-actor",
+            "internal-note", "internal-cause", "secret", "risk", "reason\"", "actor", "note\"", "email"] {
+            assert!(!wire.contains(field), "seller response contains {field}");
+        }
+
+        // Dismissing a claim can leave an independent restriction on the same order.
+        c.execute_batch("UPDATE token_market_restrictions SET released_ms=3 WHERE kind='claim';
+            UPDATE token_market_claims SET resolution='dismissed',resolved_ms=3 WHERE order_id='order';").unwrap();
+        let holds = checked_holds(&c, "seller");
+        assert!(!holds.iter().any(|h| h["claimId"] == "order"));
+        assert!(holds.iter().any(|h| h["reasonKind"] == "review" && h["lots"] == 3));
+    }
+
+    #[test]
     fn seller_token_days_match_orders_and_share_the_next_credit_day() {
         let c = crate::test_support::database().unwrap();
         for payout in ["pending", "credited", "disputed", "refunded"] {
@@ -908,6 +1079,12 @@ mod tests {
         assert_eq!(day.items.len(), 2);
         assert_eq!(day.items[0].source_id.as_deref(), Some("a"));
         assert_eq!(day.items[0].count, 4);
+        let partial = &day.items[0];
+        assert_eq!(partial.state, "restricted");
+        assert_eq!(partial.restricted_units, 90_000);
+        assert_eq!(partial.pending_units, 90_000);
+        assert_eq!(partial.unlock_at, day.unlock_at);
+        assert_eq!(partial.restricted_units + partial.pending_units + day.credited_units, partial.net_units);
         assert_eq!(day.token_units, direct.0 - direct.1);
         assert_eq!(
             (

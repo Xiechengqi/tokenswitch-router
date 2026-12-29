@@ -1,5 +1,6 @@
 import { authBearerHeaders, authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
+import type { Problem } from "@/components/market/claims";
 
 export type MarketFinanceReadiness = {
   topupAvailability: "disabled" | "paused" | "circuit_open" | "approval_required" | "no_channel" | "owner_only" | "public";
@@ -300,6 +301,9 @@ export type MarketProviderIncomeDayItem = {
   refundedUnits: string;
   commissionUnits: string;
   netUnits: string;
+  restrictedUnits: string;
+  pendingUnits: string;
+  unlockAt: string | null;
   state: "pending" | "restricted" | "refunded" | "credited";
 };
 
@@ -507,8 +511,18 @@ export type MarketEarningHold = {
   createdAt: string;
 };
 
+export type MarketProviderHold = MarketEarningHold & {
+  label?: string;
+  market?: "share" | "token";
+  claimId?: string;
+  day?: number;
+  stage?: "seller" | "owner";
+  deadlineMs?: number;
+  problem?: Problem;
+};
+
 export async function getMarketProviderHolds() {
-  return parseJson<MarketEarningHold[]>(
+  return parseJson<MarketProviderHold[]>(
     await authFetch("/v1/market-provider-finance/holds", { cache: "no-store" }),
   );
 }

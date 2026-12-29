@@ -1528,10 +1528,31 @@ pub(crate) struct LocalizedCopy {
 
 /// Name what the claim is about and the sum at stake, never the free text.
 fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
-    let amount = dollars(p);
     let day = p["day"]
         .as_i64()
         .and_then(|d| DateTime::from_timestamp(d.checked_mul(86_400)?, 0));
+    if p["stage"] == "manual" {
+        use crate::market_common::MONEY_UNITS_PER_MINOR as CENT;
+        let name = p["model"].as_str().unwrap_or_else(|| daily_share(p));
+        let subject = |fmt: &str| match day {
+            Some(at) => format!("{name} {}", at.format(fmt)),
+            None => name.to_owned(),
+        };
+        let units = p["amountUnits"].as_str()?.parse::<i64>().ok()?;
+        let cents = units.saturating_add(CENT / 2) / CENT;
+        let amount = if units > 0 && units < CENT {
+            "<$0.01".to_owned()
+        } else {
+            format!("${}.{:02}", cents / 100, cents % 100)
+        };
+        return Some(LocalizedCopy {
+            title_zh: "买家提出申诉".into(),
+            title_en: "Buyer filed a claim".into(),
+            zh: format!("买家对 {} 提出申诉，由站长处理，你不用操作。{amount} 先冻结。", subject("%-m月%-d日")),
+            en: format!("A buyer filed a claim for {}. The site admin will decide. No action needed. {amount} is on hold.", subject("%b %-d")),
+        });
+    }
+    let amount = dollars(p);
     let what = |zh: bool| match (p["model"].as_str(), day) {
         (Some(model), _) if zh => format!("{model} 订单"),
         (Some(model), _) => format!("{model} order"),

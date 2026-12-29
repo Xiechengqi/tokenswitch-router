@@ -128,12 +128,27 @@ impl Market {
         let (buyer, seller) = self.parties(c, id)?;
         c.execute("INSERT INTO market_claim_feedback(market,claim_id,seller,problem,facts_json,deadline_ms)
             VALUES(?1,?2,?3,?4,?5,?6)",params![self.name(),id,seller,problem,facts.to_string(),ts+3*DAY])?;
-        self.start(c, id, &buyer, &seller, ts)
+        self.start(c, id, &buyer, &seller, ts, true)
     }
 
-    fn start(self, c: &Connection, id: &str, buyer: &str, seller: &str, ts: i64) -> Result<()> {
-        if !active(c, seller)? || manual(c, buyer, ts)? {
+    fn start(
+        self,
+        c: &Connection,
+        id: &str,
+        buyer: &str,
+        seller: &str,
+        ts: i64,
+        fresh: bool,
+    ) -> Result<()> {
+        if !active(c, seller)? {
             return self.escalate(c, id, "manual", "", ts);
+        }
+        if manual(c, buyer, ts)? {
+            self.escalate(c, id, "manual", "", ts)?;
+            if fresh {
+                self.notice(c, id, seller, "manual", ts)?;
+            }
+            return Ok(());
         }
         self.notice(c, id, seller, "opened", ts)
     }
@@ -145,11 +160,24 @@ impl Market {
             "provider"
         };
         let mut data = json!({"claimId":id,"stage":stage,"role":role});
-        data["amountUnits"] = c.query_row(
-            "SELECT json_extract(facts_json,'$.amountUnits') FROM market_claim_feedback WHERE market=?1 AND claim_id=?2",
-            params![self.name(), id],
-            |r| r.get::<_, Option<String>>(0),
-        )?.into();
+        // Only the informational notice quotes the seller's net hold. A
+        // request for a refund still quotes what the buyer paid.
+        data["amountUnits"] = if stage == "manual" {
+            let sql = match self {
+                Share => "SELECT sum(d.fee_units-d.refund_units-d.commission_units)
+                    FROM share_daily_claims k JOIN share_daily_settlements d
+                    ON d.subscription_id=k.subscription_id AND d.day=k.day
+                    WHERE k.id=?1 AND d.payout='disputed'",
+                Token => "SELECT paid_units-fee_units FROM token_market_orders WHERE id=?1",
+            };
+            c.query_row(sql, params![id], |r| r.get::<_, i64>(0))?.to_string().into()
+        } else {
+            c.query_row(
+                "SELECT json_extract(facts_json,'$.amountUnits') FROM market_claim_feedback WHERE market=?1 AND claim_id=?2",
+                params![self.name(), id],
+                |r| r.get::<_, Option<String>>(0),
+            )?.into()
+        };
         let (kind, object, subject) = match self {
             Share => {
                 let (sub,name,day):(String,Option<String>,i64)=c.query_row("SELECT k.subscription_id,h.subdomain,k.day FROM share_daily_claims k
@@ -161,13 +189,15 @@ impl Market {
             }
             Token => {
                 data["orderId"] = json!(id);
-                data["model"] = c
-                    .query_row(
-                        "SELECT model FROM token_market_orders WHERE id=?1",
-                        params![id],
-                        |r| r.get::<_, String>(0),
-                    )?
-                    .into();
+                let (model, day): (String, i64) = c.query_row(
+                    "SELECT model,started_ms/86400000 FROM token_market_orders WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                data["model"] = model.into();
+                if stage == "manual" {
+                    data["day"] = day.into();
+                }
                 ("token_claim", "token_order", id.to_owned())
             }
         };
@@ -182,7 +212,7 @@ impl Market {
             data,
             &time(ts)?,
         )?;
-        if role == "provider" {
+        if matches!(stage, "opened" | "reminder") {
             c.execute(
                 "UPDATE market_claim_feedback SET notified=?3 WHERE market=?1 AND claim_id=?2",
                 params![self.name(), id, if stage == "reminder" { 2 } else { 1 }],
@@ -319,7 +349,7 @@ impl Market {
             }
             let (buyer, _) = self.parties(c, id)?;
             if due > ts + DAY {
-                return self.start(c, id, &buyer, &seller, ts);
+                return self.start(c, id, &buyer, &seller, ts, false);
             }
             if manual(c, &buyer, ts)? {
                 return self.escalate(c, id, "manual", "", ts);

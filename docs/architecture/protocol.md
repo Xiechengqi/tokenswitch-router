@@ -783,7 +783,15 @@ Share 与 Client Host 付费报价冻结商品条款及资金需求。提交只�
 
 月租取消仅关闭续费并保留当期服务，试用、按秒和暂停服务走立即清理。续费通过 GET/PUT /v1/market-wallet/contracts/:id/renewal 管理，校验 buyer 与 expectedPolicy。试用 Share 也返回买家私有 walletContract，公开投影清除钱包合同与争议信息。改价只影响新报价，不改写既有合同。
 
-Host 历史从月租扣款与按秒 posting batch 计算 chargesMinor、refundedMinor 与 netChargesMinor，履约分账不重复计入消费。未履约款只回平台余额，不提供现金退款。Provider 成熟收益自动入余额，无提现或手动转入 API。
+Host 历史从月租扣款与按秒 posting batch 计算 chargesMinor、refundedMinor 与 netChargesMinor，履约分账不重复计入消费。未履约款只回平台余额，不提供现金退款。卖家收入满 7 天自动入余额，冻结部分等解冻后到账，无提现或手动转入 API。
+
+卖家收入接口仅供登录用户读取本人数据。金额为整数字符串，1 美元等于 8,640,000 单位。
+
+- 同一结算状态下，`GET /v1/market-provider-finance/holds` 各项 `heldUnits` 之和等于 `GET /v1/market-provider-finance/me` 的 `summary.restrictedUnits`。明细保留 `reasonKind`、`reasonRef`、`providerUserId`、`lots`、`heldUnits`、`createdAt`。同一笔旧收入有多个有效冻结原因时，只计入最早的一条。站长的查询仍列出所有原因。
+- `reasonKind=claim` 每条未结申诉一项，返回 `market`（`share` 或 `token`）、`claimId`、`label`、`day`、`problem` 和 `stage`。日期为从 1970-01-01 起的 UTC 日序号，对应每日额度的服务日或 Token 下单日。金额扣除已退部分和服务费。仅 `stage=seller` 返回 `deadlineMs`。卖家拒绝或直接交站长时为 `stage=owner`。
+- 无未结申诉的冻结 Token 订单按 Share 合并为 `review`，`label` 显示 Share 子域名，`lots` 为订单数。多种限制只计一次。每日额度冻结找不到申诉时归入 `other`。响应不含买家邮箱、买家编号、申诉正文、内部备注、核对分类或操作人。
+- `GET /v1/market-provider-finance/days` 的每个来源项也返回 `restrictedUnits`、`pendingUnits` 和 `unlockAt`（待到账部分最早到账时间，无则为 `null`）。`state=restricted` 仍表示存在冻结部分。用冻结额和 `netUnits` 判断是否整笔冻结。Token 收入按 UTC 结算日汇总。
+- 直接交站长的新申诉向账号正常的卖家发送一次 `share_daily_claim` 或 `token_claim` 通知，`stage=manual`，链接到 `/account/provider-settings/?tab=income`。通知只说明冻结净额和处理人，不设回应期限，不计卖家待办，不补发历史通知。
 
 GET /v1/market/config 返回 currency、usdCnyRateMicros、fxRateSource、fxRateSourceTimestamp、fxRateFetchedAt 和 fxRateFresh，设置 no-store。汇率每 15 分钟更新，记账始终为 USD。
 

@@ -452,6 +452,13 @@ test("claim notices link to the exact seller row or buyer order", () => {
     assert.equal(localizedNotice(entry, "zh-CN")?.summary, "请回应");
     assert.equal(localizedNotice(entry, "en")?.summary, "Reply");
     assert.equal(notificationHref(entry), `/${market}-market/?view=selling&claim=case%2F1`);
+    assert.equal(notificationHref({ ...entry, payload: { ...entry.payload, stage: "opened" } }),
+      `/${market}-market/?view=selling&claim=case%2F1`);
+    const manual = { ...entry, payload: { role: "provider", stage: "manual", claimId: "case/1",
+      summaryZh: "由站长处理，你不用操作。", summaryEn: "The site admin will decide. No action needed." } };
+    assert.equal(notificationHref(manual), "/account/provider-settings/?tab=income");
+    assert.equal(localizedNotice(manual, "zh-CN")?.summary, manual.payload.summaryZh);
+    assert.equal(localizedNotice(manual, "en")?.summary, manual.payload.summaryEn);
     assert.equal(notificationHref({ ...entry, payload: { role: "buyer", stage: "declined" } }),
       market === "share" ? "/share-market/?view=mine&daily=id%2F1" : "/token-market/?view=usage&order=id%2F1");
   }

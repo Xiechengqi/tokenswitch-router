@@ -6,11 +6,11 @@ import { Button } from "@heroui/react";
 import { ChevronDown, ShieldAlert } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { AccountSectionError } from "@/components/dashboard/account-section";
+import { useNow } from "@/components/market/daily/common";
 import { WalletBadge } from "@/components/market/wallet-primitives";
-import { messages, type MessageKey } from "@/lib/i18n";
 import {
   getMarketProviderFinance, getMarketProviderHolds, getMarketProviderIncomeDays,
-  type MarketEarningHold, type MarketProviderFinance, type MarketProviderIncomeDay,
+  type MarketProviderHold, type MarketProviderFinance, type MarketProviderIncomeDay,
 } from "@/lib/market-wallet-api";
 import { formatWalletUnits, roundWalletUnits } from "@/lib/market-wallet-money";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -18,18 +18,61 @@ import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import { shareMarketHref } from "@/lib/dashboard-nav";
 import { incomeText, mergeIncomeDays } from "@/lib/earning-settlement";
 
-function holdReasonKey(kind: string): MessageKey {
-  const key = `marketProviderFinance.holdReason.${kind}`;
-  return (key in messages.en ? key : "marketProviderFinance.holdReason.other") as MessageKey;
-}
-
 function money2(raw: string) { return roundWalletUnits(raw, 2); }
+
+function IncomeHolds({ finance }: { finance: MarketProviderFinance }) {
+  const { locale, t } = useLocaleText();
+  const now = useNow();
+  // null = failed. `of` is the summary this list was read for.
+  const [loaded, setLoaded] = React.useState<{ of: MarketProviderFinance; holds: MarketProviderHold[] | null }>();
+  const [retry, setRetry] = React.useState(0);
+  // Refresh with each successful summary poll. Retrying this list leaves the
+  // summary, expanded days and pagination intact.
+  React.useEffect(() => {
+    let active = true;
+    getMarketProviderHolds().then(
+      holds => { if (active) setLoaded({ of: finance, holds }); },
+      () => { if (active) setLoaded({ of: finance, holds: null }); },
+    );
+    return () => { active = false; };
+  }, [finance, retry]);
+
+  const holds = loaded?.holds;
+  const total = BigInt(finance.summary.restrictedUnits);
+  if (!holds?.length && total === 0n) return null;
+  // A settlement can land between the two reads. Never show a mismatched list.
+  const matched = holds?.reduce((sum, h) => sum + BigInt(h.heldUnits), 0n) === total;
+  const rows = matched && holds ? incomeText(locale, t).holds(holds, now) : [];
+  const action = rows.some(row => row.href);
+  return <aside id="income-holds" tabIndex={-1} aria-labelledby="income-holds-title"
+    className={`grid min-w-0 scroll-mt-24 gap-2 rounded-lg border p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring sm:p-4 ${action ? "border-amber-300 bg-amber-50 text-amber-950" : "border-slate-300 bg-slate-50 text-slate-800"}`}>
+    <h4 id="income-holds-title" className={`flex items-center gap-2 text-xs font-semibold uppercase tracking-wide ${action ? "text-amber-700" : "text-slate-500"}`}>
+      <ShieldAlert className="size-4" aria-hidden="true" />{t("marketProviderFinance.holdsTitle")}
+    </h4>
+    <p className="text-xs leading-5">{t("marketProviderFinance.holdsHelp")}</p>
+    {!rows.length && holds !== null && loaded?.of !== finance ? <p role="status" className="text-sm">{t("common.loading")}</p>
+      : !rows.length ? <AccountSectionError message={t("marketProviderFinance.holdsFailed")} onRetry={() => { setLoaded(undefined); setRetry(n => n + 1); }}
+        className="[&_button]:h-9 [&_button]:outline-offset-[-2px]" />
+      : <ul className="grid min-w-0 divide-y divide-current/15">
+        {rows.map(row => <li key={`${row.reasonKind}:${row.reasonRef}`}
+          className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 py-2 text-sm last:pb-0">
+          <div className="min-w-0 flex-1 basis-64 [overflow-wrap:anywhere]">
+            <p className="font-medium">{row.title}</p>
+            {row.detail && <p className="mt-0.5 text-xs leading-5">{row.detail}</p>}
+          </div>
+          <span className="font-semibold tabular-nums" title={formatWalletUnits(row.heldUnits, "$", locale)}>{money2(row.heldUnits)}</span>
+          {row.href && <Link href={row.href} className="ml-auto inline-flex h-9 items-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 shadow-sm hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+            {t("marketProviderFinance.respond")}
+          </Link>}
+        </li>)}
+      </ul>}
+  </aside>;
+}
 
 export function ProviderFinancePanel() {
   const { session, loading: authLoading } = useAuth();
   const { locale, t } = useLocaleText();
   const [finance, setFinance] = React.useState<MarketProviderFinance | null>(null);
-  const [holds, setHolds] = React.useState<MarketEarningHold[]>([]);
   const [days, setDays] = React.useState<MarketProviderIncomeDay[]>([]);
   const [exhausted, setExhausted] = React.useState(false);
   const [loadedActor, setLoadedActor] = React.useState<string>();
@@ -42,21 +85,23 @@ export function ProviderFinancePanel() {
 
   React.useEffect(() => {
     let active = true;
-    setFinance(null); setHolds([]); setDays([]); setExhausted(false);
+    setFinance(null); setDays([]); setExhausted(false);
     setLoadedActor(undefined); setBusy(false); setError("");
     const refresh = async () => {
       if (!actor || !active || document.visibilityState !== "visible" || inFlight.current) return;
       const seq = ++generation.current;
       inFlight.current = true;
       try {
-        const [nextFinance, firstDays, nextHolds] = await Promise.all([
-          getMarketProviderFinance(), getMarketProviderIncomeDays(), getMarketProviderHolds(),
+        const [nextFinance, firstDays] = await Promise.allSettled([
+          getMarketProviderFinance(), getMarketProviderIncomeDays(),
         ]);
         if (!active || seq !== generation.current) return;
-        setFinance(nextFinance); setHolds(nextHolds);
-        setDays(previous => mergeIncomeDays(previous, firstDays));
-        if (firstDays.length < 30) setExhausted(true);
+        if (nextFinance.status === "rejected") throw nextFinance.reason;
+        setFinance(nextFinance.value);
         setLoadedActor(actor); setError("");
+        if (firstDays.status === "rejected") throw firstDays.reason;
+        setDays(previous => mergeIncomeDays(previous, firstDays.value));
+        if (firstDays.value.length < 30) setExhausted(true);
       } catch (cause) {
         if (active && seq === generation.current) setError(cause instanceof Error ? cause.message : String(cause));
       } finally { if (active && seq === generation.current) inFlight.current = false; }
@@ -119,42 +164,35 @@ export function ProviderFinancePanel() {
       <p className="text-sm leading-6 text-slate-600" title={finance.next ? exact(finance.next.amountUnits) : undefined}>
         {income.next(finance.next)}
       </p>
-      {holds.length ? <aside className="grid gap-3 rounded-lg bg-amber-50 p-4 text-amber-950" aria-label={t("marketProviderFinance.holdsTitle")}>
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-amber-950"><ShieldAlert className="size-4" aria-hidden="true" />{t("marketProviderFinance.holdsTitle")}</h3>
-        <p className="text-xs text-amber-900">{t("marketProviderFinance.holdsHelp")}</p>
-        <ul className="grid gap-2">{holds.map(hold => <li key={`${hold.reasonKind}:${hold.reasonRef}`} className="flex flex-wrap items-center justify-between gap-2 text-sm">
-          <span>{t(holdReasonKey(hold.reasonKind))} · {t("marketProviderFinance.holdLots", { count: hold.lots })}</span>
-          <span className="tabular-nums">{exact(hold.heldUnits)}</span>
-        </li>)}</ul>
-      </aside> : null}
+      <IncomeHolds key={actor} finance={finance} />
       <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="provider-income-days-title">
         <h4 id="provider-income-days-title" className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("marketProviderFinance.daysTitle")}</h4>
         <div className="grid min-w-0 gap-2">
           {days.map(day => {
             const row = income.day(day);
             return <details key={day.day} className="group min-w-0 rounded-lg border border-slate-300">
-              <summary className="grid min-w-0 cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-x-2 gap-y-1 rounded-lg px-2 py-2.5 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring sm:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto] sm:gap-x-3 sm:px-3 [&::-webkit-details-marker]:hidden">
+              <summary className="grid min-w-0 cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1 rounded-lg px-2 py-2.5 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring md:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto] md:gap-x-3 md:px-3 [&::-webkit-details-marker]:hidden">
                 <time dateTime={day.day} className="truncate text-xs font-medium sm:text-sm">{row.date}</time>
-                <span className="col-span-full row-start-2 truncate text-xs text-slate-600 tabular-nums sm:col-span-1 sm:col-start-2 sm:row-start-1" title={row.parts}>{row.parts}</span>
-                <span className="col-start-3 row-start-1 text-right text-sm font-semibold">{money(day.netUnits)}</span>
-                <WalletBadge className="col-start-2 row-start-1 justify-self-end px-1.5 sm:col-start-4" tone={row.tone}>{row.text}</WalletBadge>
+                <span className="col-span-full row-start-2 truncate text-xs text-slate-600 tabular-nums md:col-span-1 md:col-start-2 md:row-start-1" title={row.parts}>{row.parts}</span>
+                <span className="col-start-2 row-start-1 text-right text-sm font-semibold md:col-start-3">{money(day.netUnits)}</span>
+                <WalletBadge className="col-span-full row-start-3 justify-self-start whitespace-normal px-1.5 [overflow-wrap:anywhere] md:col-span-1 md:col-start-4 md:row-start-1" tone={row.tone}>{row.text}</WalletBadge>
                 <ChevronDown aria-hidden="true" className="size-4 text-slate-500 group-open:rotate-180" />
               </summary>
               <ul className="grid min-w-0 gap-3 border-t border-border bg-slate-50 p-3">
-                {day.items.map(item => (
-                  <li key={`${item.kind}:${item.market}:${item.sourceId}`} className="grid min-w-0 gap-1 text-sm">
+                {day.items.map(item => {
+                  const status = income.state(item);
+                  return <li key={`${item.kind}:${item.market}:${item.sourceId}`} className="grid min-w-0 gap-1 text-sm">
                     <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                       <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{item.label || item.sourceId || t("marketProviderFinance.unknownSource")}</span>
                       <span className="text-xs text-slate-600">{income.source(item)}{item.count > 1 && ` × ${item.count}`}</span>
-                      <WalletBadge className="ml-auto" tone={item.state === "restricted" ? "warning" : item.state === "credited" ? "success" : "neutral"}>
-                        {t(`earningSettlement.${item.state}`)}
-                      </WalletBadge>
+                      <WalletBadge className="ml-auto min-w-0 whitespace-normal [overflow-wrap:anywhere]" tone={status.tone}>{status.text}</WalletBadge>
+                      {BigInt(item.restrictedUnits) > 0n && <a href="#income-holds" className={linkClass}>{t("marketProviderFinance.viewReason")}</a>}
                     </div>
                     <p className="text-xs leading-5 text-slate-600 tabular-nums [overflow-wrap:anywhere]" title={income.formula(item, exact)}>
                       {income.formula(item, money2)}
                     </p>
-                  </li>
-                ))}
+                  </li>;
+                })}
               </ul>
             </details>;
           })}

@@ -339,10 +339,14 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
-    if matches!(
-        item.event_kind.as_str(),
-        "share_daily_claim" | "token_claim"
-    ) && field(&item.payload, "role") == Some("provider")
+    let seller_claim = matches!(item.event_kind.as_str(), "share_daily_claim" | "token_claim")
+        && field(&item.payload, "role") == Some("provider");
+    if seller_claim && item.payload["stage"] == "manual" {
+        url.set_path("/account/provider-settings/");
+        url.query_pairs_mut().append_pair("tab", "income");
+        return Some(url.to_string());
+    }
+    if seller_claim
         && matches!(field(&item.payload, "stage"), Some("opened" | "reminder"))
         && let Some(id) = field(&item.payload, "claimId")
     {
@@ -1232,7 +1236,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         item.event_kind.as_str(),
         "token_claim" | "share_daily_claim"
     ) {
-        "View claim"
+        if p["stage"] == "manual" {
+            "查看收入 / View earnings"
+        } else {
+            "View claim"
+        }
     } else if item.event_kind == "secret_exposed" {
         "Review keys"
     } else if item.event_kind.starts_with("token_price_") {
