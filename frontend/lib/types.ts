@@ -1044,7 +1044,7 @@ export type UserNotificationHistoryItem = {
   title: string;
   body: string;
   targetLabel: string;
-  status: "sent" | "pending" | "failed" | "suppressed" | string;
+  status: "sent" | "pending" | "failed" | "unconfirmed" | "suppressed";
   attempts: number;
   createdAt: string;
   sentAt?: string | null;

@@ -3,7 +3,7 @@
 import * as React from "react";
 import { Button, Input } from "@heroui/react";
 import { useSearchParams } from "next/navigation";
-import { AlertTriangle, Bell, ExternalLink, Loader2, Mail, RefreshCw, Send, Smartphone, Unlink } from "lucide-react";
+import { AlertTriangle, Bell, ChevronDown, ExternalLink, Loader2, Mail, RefreshCw, Send, Smartphone, Unlink } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ChoiceCard } from "@/components/common/choice-card";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
@@ -24,6 +24,7 @@ import {
   updateMyNotificationSettings,
 } from "@/lib/api";
 import { NOTIFICATION_SETTINGS_TABS, notificationSettingsTab, type NotificationSettingsTab } from "@/lib/dashboard-nav";
+import { historyReasonKey, historyStatusKeys } from "@/lib/notification-history";
 import type { NotificationChannelSettings, NotificationSettings, TelegramBindLink, UserNotificationHistoryItem } from "@/lib/types";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { cn, formatDateTime } from "@/lib/utils";
@@ -710,61 +711,59 @@ function AccountNotificationHistory({ accountKey }: { accountKey: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountKey, channel, status]);
 
+  const channels = CHANNEL_OPTIONS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
   return (
-    <section className="grid gap-3">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <section className="grid min-w-0 gap-3">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1">
-          <h3 className="text-sm font-semibold text-foreground">{t("account.notifications.historyTitle")}</h3>
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("account.notifications.historyTitle")}</h3>
           <InfoHint>{t("account.notifications.historyHint")}</InfoHint>
         </div>
-        <Button size="sm" variant="outline" isDisabled={loading} onClick={() => void load(false)}>
+        <Button size="sm" variant="outline" className="h-9" isDisabled={loading} onClick={() => void load(false)}>
           {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
           {t("common.reload")}
         </Button>
       </div>
-      <div className="grid gap-2 sm:grid-cols-2">
-        <CompactSelect value={channel} onChange={setChannel} ariaLabel={t("account.notifications.historyChannel")} triggerClassName="h-10 min-h-10 text-sm" options={[
+      <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+        <CompactSelect value={channel} onChange={setChannel} ariaLabel={t("account.notifications.historyChannel")} triggerClassName="h-9 border-input" options={[
           { value: "all", label: t("account.notifications.historyAllChannels") },
-          { value: "email", label: "Email" }, { value: "telegram", label: "Telegram" }, { value: "bark", label: "Bark" },
+          ...channels,
         ]} />
-        <CompactSelect value={status} onChange={setStatus} ariaLabel={t("account.notifications.historyStatus")} triggerClassName="h-10 min-h-10 text-sm" options={[
+        <CompactSelect value={status} onChange={setStatus} ariaLabel={t("account.notifications.historyStatus")} triggerClassName="h-9 border-input" options={[
           { value: "all", label: t("account.notifications.historyAllStatuses") },
-          { value: "sent", label: t("account.notifications.historySent") },
-          { value: "pending", label: t("account.notifications.historyPending") },
-          { value: "failed", label: t("account.notifications.historyFailed") },
-          { value: "suppressed", label: t("account.notifications.historySuppressed") },
+          ...Object.entries(historyStatusKeys).map(([value, key]) => ({ value, label: t(key) })),
         ]} />
       </div>
       {error ? <AccountSectionError message={error} onRetry={() => void load(false)} /> : null}
-      <div className="divide-y rounded-md border">
-        {items.map((item) => (
-          <details key={item.id} className="group px-3 py-3">
-            <summary className="cursor-pointer list-none">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="font-medium text-foreground">{item.title || item.eventKind}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{item.channel.toUpperCase()} · {item.targetLabel} · {formatDateTime(item.createdAt, locale)}</div>
-                </div>
-                <span className={cn("rounded-full px-2 py-1 text-xs font-medium", historyStatusClass(item.status))}>{historyStatusLabel(item.status, t)}</span>
+      <div className="min-w-0 divide-y rounded-md border border-slate-300 [overflow-wrap:anywhere]">
+        {items.map((item) => {
+          const reason = historyReasonKey(item);
+          const channelLabel = channels.find(({ value }) => value === item.channel)?.label ?? item.channel;
+          return (
+            <details key={item.id} className="group min-w-0">
+              <summary className="flex cursor-pointer list-none items-start gap-2 rounded-md p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">{item.title || item.eventKind}</span>
+                  <span className="mt-1 block text-xs text-muted-foreground">{channelLabel} · {item.targetLabel} · {formatDateTime(item.createdAt, locale)}</span>
+                </span>
+                <span className={cn("shrink-0 rounded-full px-2 py-1 text-xs font-medium", historyStatusClass(item.status))}>
+                  {t(historyStatusKeys[item.status] ?? historyStatusKeys.pending)}
+                </span>
+                <ChevronDown aria-hidden className="mt-1 h-4 w-4 shrink-0 text-slate-500 group-open:rotate-180" />
+              </summary>
+              <div className="mx-3 grid min-w-0 gap-2 border-t py-3 text-sm">
+                {reason ? <p className={cn("text-xs", item.status === "failed" ? "text-red-700" : item.status === "unconfirmed" ? "text-amber-700" : "text-slate-600")}>{t(reason)}</p> : null}
+                <pre className="min-w-0 whitespace-pre-wrap font-sans text-muted-foreground">{item.body || t("account.notifications.historyNoBody")}</pre>
+                <div className="text-xs text-muted-foreground">{t("account.notifications.historyAttempts", { count: item.attempts })}{item.sentAt ? ` · ${t("account.notifications.historySentAt", { time: formatDateTime(item.sentAt, locale) })}` : ""}</div>
               </div>
-            </summary>
-            <div className="mt-3 grid gap-2 border-t pt-3 text-sm">
-              <pre className="whitespace-pre-wrap break-words font-sans text-muted-foreground">{item.body || t("account.notifications.historyNoBody")}</pre>
-              <div className="text-xs text-muted-foreground">{t("account.notifications.historyAttempts", { count: item.attempts })}{item.sentAt ? ` · ${t("account.notifications.historySentAt", { time: formatDateTime(item.sentAt, locale) })}` : ""}</div>
-              {item.failureCode ? <div className="text-xs text-red-700">{t("account.notifications.historyFailure", { code: item.failureCode })}</div> : null}
-            </div>
-          </details>
-        ))}
+            </details>
+          );
+        })}
         {!loading && items.length === 0 ? <div className="px-3 py-10 text-center text-sm text-muted-foreground">{t("account.notifications.historyEmpty")}</div> : null}
       </div>
-      {cursor ? <Button variant="outline" isDisabled={loading} onClick={() => void load(true)}>{loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("account.notifications.historyLoadMore")}</Button> : null}
+      {cursor ? <Button variant="outline" className="h-9" isDisabled={loading} onClick={() => void load(true)}>{loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("account.notifications.historyLoadMore")}</Button> : null}
     </section>
   );
-}
-
-function historyStatusLabel(status: string, t: ReturnType<typeof useLocaleText>["t"]) {
-  const key = status === "sent" ? "historySent" : status === "failed" ? "historyFailed" : status === "suppressed" ? "historySuppressed" : "historyPending";
-  return t(`account.notifications.${key}`);
 }
 
 function historyStatusClass(status: string) {

@@ -77,6 +77,22 @@ Worker 即将投递时才领取一条事件，避免先领一大批再串行耗�
 
 未配置渠道标为 blocked_config，不冒充邮件已发送，不阻止资金事务或后续正常操作；配置好邮件后不批量补发历史通知。历史 sent 事件迁移后不重新外发。站内记录是可靠可查的业务事实，外发邮件不作为付款凭证。
 
+### 用户发送记录
+
+「通知设置 → 发送记录」通过 `/v1/me/notifications/history` 合并最近 30 天的两套投递记录。Client 状态和注册通知来自 `notification_deliveries`，沿用原有留存规则。钱包、租用和交易通知来自 `market_notification_deliveries`，按当前账号的 `recipient_user_id` 和投递创建时间查询。只在站内显示或已关闭、没有产生投递记录的通知可在右上角的铃铛查看。
+
+每次渠道投递占一行。同一通知发往邮箱和 Telegram 时显示两行，分别记录结果。市场记录的 ID 加上 `market:` 前缀，邮件显示主题，Telegram 显示正文首行。收件目标打码，只显示纯文本和对应原因，不返回原始错误或完整信封。
+
+| 显示状态 | Client 和注册通知 | 钱包、租用和交易通知 |
+| --- | --- | --- |
+| 已发送 `sent` | `sent` | `sent` 且没有下列退信或拒发回执。延迟和投诉仍列为已发送 |
+| 处理中 `pending` | `pending`、`claimed`、`retry`、`sending` | `claimed`，或投递为 `queued` 且所属通知仍为 `queued` 或 `claimed` |
+| 失败 `failed` | `dead_letter`、`blocked_config` | `failed`、`blocked_config`，或 `sent` 但邮件回执 `provider_status` 为 `bounced`（退信）、`failed` 或 `suppressed`（拒发） |
+| 未确认 `unconfirmed` | 无 | `uncertain`，或投递为 `queued`、所属通知已结束且有 `first_attempt_at`。可能已送到，不再重发 |
+| 未发送 `suppressed` | `cancelled`、`cancelled_*`、`suppressed_*`、`superseded` | `suppressed`，或投递为 `queued`、所属通知已结束且没有 `first_attempt_at`。原因包括合并到汇总、接收地址变更和通知过期 |
+
+查询先算出显示状态，再按渠道和状态筛选，按创建时间和 ID 倒序翻页。只有已发送记录返回发送时间，只有处理中记录返回下次尝试时间。查询不会更改投递状态或触发发送。
+
 ## 5. 回归与部署
 
 执行资金转账、卡密、通知、资金对账及全量 schema 升级／重复启动回归；核对旧挑战与遗留转账证据保留、新会话证据不可变、事务失败回滚、并发不能重复花费、双边回执不重复。
