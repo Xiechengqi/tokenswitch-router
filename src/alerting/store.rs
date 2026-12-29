@@ -1,4 +1,5 @@
 mod llm;
+pub(crate) mod owner_alerts;
 #[cfg(test)]
 mod settled_tests;
 use std::collections::{HashMap, HashSet};

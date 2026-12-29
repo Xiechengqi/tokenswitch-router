@@ -1,4 +1,5 @@
 import { parseRequestMetering } from "./share-request-metering";
+import type { OwnerAlertEmail } from "./alerting";
 import { parseGrantCapabilityPreview, type GrantCapabilityInput } from "./share-grant-capabilities";
 import { parseCapabilityPreview } from "@/lib/share-capabilities";
 import { authFetch, readAuthState, type AuthState } from "@/lib/auth";
@@ -1371,6 +1372,12 @@ export async function getAlertingOverview(limit = 100, incident?: string | null)
 export async function getAlertingChannels() {
   return parseJson<AlertChannelState[]>(
     await authFetch("/v1/admin/alerting/channels", { cache: "no-store" }),
+  );
+}
+
+export async function getOwnerAlertEmail() {
+  return parseJson<OwnerAlertEmail>(
+    await authFetch("/v1/admin/alerting/email", { cache: "no-store" }),
   );
 }
 

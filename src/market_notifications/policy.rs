@@ -22,6 +22,9 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if item.event_kind == "owner_alert" {
+        return Ok(!owner_alert::current_tx(conn, item, time)?.is_empty());
+    }
     if matches!(
         item.event_kind.as_str(),
         "token_claim" | "share_daily_claim"
