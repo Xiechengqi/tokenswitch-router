@@ -733,6 +733,11 @@ impl MetricsRegistry {
     }
 
     #[cfg(test)]
+    pub(crate) fn queued_proxy_metrics(&self) -> usize {
+        self.writer.status().proxy_queue
+    }
+
+    #[cfg(test)]
     pub(crate) fn model_route_failover_total_for_tests(&self) -> u64 {
         self.model_route_failover_total.load(Ordering::Relaxed)
     }

@@ -71,12 +71,12 @@ async fn each_share_records_one_result_even_when_a_disconnected_request_fails_ov
         if share == "service-first" {
             guard.status = 503;
             guard.terminal = Some("transport_error");
-            overflow::observe_offline(Some(&mut guard), &parts, share, email);
+            overflow::observe_offline(&state, Some(&mut guard), &parts, share, email);
         } else {
             guard.response_headers(StatusCode::OK, &HeaderMap::new());
         }
     }
-    overflow::observe_offline(None, &parts, "service-missing", email);
+    overflow::observe_offline(&state, None, &parts, "service-missing", email);
     let observe = |status, terminal, code| {
         outage::observe("service-limits", Some(email), status, terminal, code, true)
     };

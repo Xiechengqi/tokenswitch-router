@@ -617,19 +617,21 @@ async fn execute(
                 .proxy_stream
                 .max_request_lifetime_secs
                 .clamp(30, 1800) as i64);
-    let mut allowed = scope;
+    let mut allowed = scope.clone();
     let mut search_enabled = request.search.is_some() && b.session.is_none();
     let mut ceiling = None;
     let mut budget = wait_budget(deadline);
     let mut waited_ms = 0;
     let mut ticket: Option<queue::Ticket<'_>> = None;
     let tag = std::cell::OnceCell::<String>::new();
+    let mut waited_for_restart = false;
     let admitted = loop {
+        let mut returning = Vec::new();
         let trace = Trace::default();
         // An unknown model name is the caller's own text. Keep none of it.
         let known = std::cell::Cell::new(false);
         let result = {
-            let snapshot = supply::Snapshot::new(state).await;
+            let mut snapshot = supply::Snapshot::new(state).await;
             let queued = std::time::Instant::now();
             let c = state.store.conn.lock().await;
             let locked = std::time::Instant::now();
@@ -737,6 +739,9 @@ async fn execute(
                 // supplier. Allocation verifies it before this transaction commits.
                 let items =
                     crate::store::matching_shares(c, None, Some(&state.store.market_email))?;
+                if !waited_for_restart && ticket.is_none() && b.overflow.is_none() {
+                    snapshot.returning = Some((state.recovery.clone(), state.restart_age_ms()));
+                }
                 let mut projection = supply::evaluate(
                     c,
                     &state.store,
@@ -758,13 +763,18 @@ async fn execute(
                         search_enabled = false;
                     }
                 }
-                search::prepare(
+                let search_result = search::prepare(
                     &mut projection.offers,
                     request.search.as_ref(),
                     search_enabled,
                     &model,
                     zh,
-                )?;
+                );
+                if search_result.is_ok() || search_enabled {
+                    returning = projection
+                        .waiting(state, request.search.as_ref().is_some_and(|s| s.required));
+                }
+                search_result?;
                 candidates = projection.offers.len();
                 *trace.borrow_mut() = projection.excluded;
                 if projection.offers.is_empty() {
@@ -854,6 +864,19 @@ async fn execute(
             );
             result
         };
+        if !returning.is_empty() {
+            // The transaction has rolled back before any order or hold was
+            // created. A fresh iteration rechecks the Key, quote and capacity.
+            waited_for_restart = true;
+            budget = 0;
+            if state.wait_for_shares(returning).await {
+                allowed = scope.clone();
+                ceiling = None;
+                search_enabled = request.search.is_some() && b.session.is_none();
+                continue;
+            }
+            return Ok(crate::proxy::restarting(&api.path(&model, request.stream)));
+        }
         if let Some(slot) = &ticket {
             let since = tokio::time::Instant::now();
             if slot.wait().await {

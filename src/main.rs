@@ -187,6 +187,7 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
+    let start_instant = Instant::now();
     if try_handle_cli().await? {
         return Ok(());
     }
@@ -380,6 +381,13 @@ async fn run() -> Result<()> {
     ));
     let proxy = Arc::new(ProxyRegistry::default());
     proxy.configure_request_body_budget(&config.proxy_stream);
+    let started_ms =
+        chrono::Utc::now().timestamp_millis() - start_instant.elapsed().as_millis() as i64;
+    let recovery = crate::share_daily::Recovery::load(&*store.conn.lock().await, started_ms)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not restore pre-restart Share availability");
+            Default::default()
+        });
     let state = ServerState {
         federation,
         config: config.clone(),
@@ -413,7 +421,8 @@ async fn run() -> Result<()> {
         share_edit_events: broadcast::channel(512).0,
         env_path: env_path.clone(),
         settings_runtime,
-        start_instant: Instant::now(),
+        start_instant,
+        recovery: Arc::new(recovery),
         scheduling_overrides: OverrideStore::new(),
         metrics: metrics.clone(),
         clock_health: clock_health.clone(),
@@ -426,7 +435,7 @@ async fn run() -> Result<()> {
         chrono::Utc::now().timestamp_millis(),
     )?;
     crate::token_market::worker::start(state.clone());
-    crate::share_daily::worker::start(state.clone());
+    crate::share_daily::worker::start(state.clone(), started_ms);
     crate::market_alerts::worker::start(state.clone());
     let startup_reconnect_grace =
         crate::notifications::route_reconnect_grace(&config.client_notifications);

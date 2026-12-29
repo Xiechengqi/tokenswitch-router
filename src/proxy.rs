@@ -5,9 +5,12 @@ pub(crate) mod model_list;
 use model_list::ModelList;
 pub(crate) mod long_answer;
 mod overflow;
+mod recovery;
 mod refusals;
 pub(crate) mod responses_trace;
 mod responses_ws;
+pub(crate) use overflow::restarting;
+pub(crate) use responses_ws::requested as responses_upgrade;
 pub(crate) mod share_queue;
 use crate::share_daily::concurrency::Grant as DailyGrant;
 
@@ -2094,7 +2097,11 @@ impl ProxyRegistry {
         }
     }
 
-    async fn wait_for_active_subdomain_request(&self, subdomain: &str) -> RouteLookup {
+    async fn wait_for_active_subdomain_request(
+        &self,
+        subdomain: &str,
+        timeout: Duration,
+    ) -> RouteLookup {
         let (mut revision, _waiter) = {
             let routes = self.routes.read().await;
             let Some(slot) = routes.get(subdomain) else {
@@ -2109,7 +2116,7 @@ impl ProxyRegistry {
             (slot.transition.revision.subscribe(), waiter)
         };
 
-        let deadline = tokio::time::Instant::now() + ROUTE_RECONNECT_WAIT_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             {
                 let routes = self.routes.read().await;
@@ -2555,6 +2562,24 @@ async fn gateway_proxy_handler_inner(
     else {
         return simple_response(StatusCode::BAD_REQUEST, "unsupported-share-api-path");
     };
+
+    // A signed gateway names a single Share. Its nonce has been consumed,
+    // so recheck the live credential and scope without replaying the signature.
+    if is_llm_inference_request(&method, &forwarded_path)
+        && let Some(label) = state.recovering(&share_id)
+        && state.proxy.route_by_share_id(&share_id).await.is_none()
+        && let Err(response) = recovery::signed_gateway(
+            &state,
+            &gateway,
+            &request_app,
+            &share_id,
+            label,
+            &forwarded_path,
+        )
+        .await
+    {
+        return response;
+    }
 
     let active_subdomains = state.proxy.active_subdomains().await.into_iter().collect();
     let inflight_by_share = state.proxy.inflight_by_share().await;
@@ -3283,7 +3308,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         );
         return blocked;
     }
-    let resolution = match state
+    let mut resolution = match state
         .store
         .resolve_agent_model_route(
             &principal.user_id,
@@ -3352,14 +3377,14 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
             traffic_start(Some(&resolution)),
         )
     });
-    let mut execution = execute_resolved_model_route(
+    let mut execution = recovery::gateway(
         &state,
         peer,
         parts,
         body_bytes,
-        &resolution,
-        &app_type,
-        &requested_model,
+        &mut resolution,
+        (&app_type, &requested_model),
+        routing_agent,
     )
     .await;
     execution.response = Box::pin(refusals::finish(&state, peer, execution.response)).await;
@@ -3865,6 +3890,8 @@ async fn execute_resolved_model_route(
     let mut runtime_unavailable = false;
     let mut continued_search = false;
     let group = Uuid::new_v4().simple().to_string();
+    let mut returning = Vec::new();
+    let mut sent_to_client = false;
     let mut forwarded = 0u32;
     let mut previous_forward = false;
     loop {
@@ -3946,6 +3973,18 @@ async fn execute_resolved_model_route(
             .route_by_share_id(target_share_id)
             .await
             .is_some_and(|route| route.subdomain() == *subdomain);
+        if !active
+            && state.recovering(target_share_id) == Some(subdomain.as_str())
+            && parts.extensions.get::<UnifiedIdentity>().is_some()
+            && !dashboard_test(peer, &parts.headers)
+        {
+            // No probe permit and no offline breaker outcome for this gap.
+            runtime_unavailable = true;
+            attempt.outcome = "offline";
+            trace.push(attempt);
+            returning.push((target_share_id.clone(), subdomain.clone()));
+            continue;
+        }
         let breakers = &state.store.route_breakers;
         let acquire = || {
             breakers.acquire_scoped(
@@ -4054,6 +4093,8 @@ async fn execute_resolved_model_route(
             &attempt_resolution,
         )
         .await;
+        // Some pre-upstream refusals skip the normal forwarded counter.
+        sent_to_client |= dispatched.started.get().is_some();
         let waited = dispatched.wait.get().copied().unwrap_or_default();
         let duration_ms = started.elapsed().saturating_sub(waited).as_millis() as u64;
         if let Some(start) = failover_started.as_mut() {
@@ -4156,7 +4197,9 @@ async fn execute_resolved_model_route(
         if attempt.reason.is_none() {
             attempt.reason = model_route_attempt_reason(code, tools, request_rejected);
         }
-        let has_next = !queue.is_empty() || !last_resorts.is_empty();
+        let has_next = !queue.is_empty()
+            || !last_resorts.is_empty()
+            || (!sent_to_client && !returning.is_empty());
         let queued = response.extensions().get::<share_queue::Busy>().is_some();
         let full = queued || model_route_concurrency_conflict(&response, attempt.reason);
         // Moving on from a full Share is not a failure, so it must not feed
@@ -4332,6 +4375,30 @@ async fn execute_resolved_model_route(
             position: Some(*priority),
             continued_search,
         };
+    }
+    if !sent_to_client && !returning.is_empty() && !long_answer::committed(&parts) {
+        // A local refusal can still own an unconsumed response body.
+        let full = busy.take().is_some();
+        drop((last_response.take(), local_response.take(), pending.take()));
+        let back = parts.extensions.get::<recovery::Waited>().is_none()
+            && state.wait_for_shares(returning).await;
+        // Still gone: fall through to the buyer's pay-as-you-go. A Share that
+        // is only full never leads to a purchase.
+        if back || full {
+            let mut response = restarting(parts.uri.path());
+            if back {
+                response
+                    .extensions_mut()
+                    .insert(recovery::Resume(parts, body_bytes));
+            }
+            return ResolvedModelRouteExecution {
+                response,
+                attempts: trace,
+                target_share_id: None,
+                position: None,
+                continued_search,
+            };
+        }
     }
     let mut last_response = if last_pass {
         last_response.or(local_response)
@@ -5844,20 +5911,21 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         .map(|(_, _, physical)| format!("{physical}.{}", state.config.tunnel_domain))
         .unwrap_or_else(|| host.clone());
     let route_subdomain = subdomain_for_host(&lookup_host, &state.config.tunnel_domain);
-    let eligible = request_source == "user"
-        && is_llm_inference_request(&method, &path)
+    let socket = parts.extensions.get::<responses_ws::Probe>().is_some()
+        || parts.extensions.get::<responses_ws::Turn>().is_some();
+    let share_request = request_source == "user"
+        && (is_llm_inference_request(&method, &path) || socket)
         && parts
             .extensions
             .get::<crate::token_market::Dispatch>()
             .is_none()
-        && parts.extensions.get::<responses_ws::Turn>().is_none()
-        && parts.extensions.get::<responses_ws::Probe>().is_none()
         && (model_route_dispatch.is_none() || parts.extensions.get::<UnifiedIdentity>().is_some())
         && !crate::api::extract_router_api_token(&parts.headers)
             .is_some_and(|t| t.starts_with(diagnostic::PREFIX))
         && !hostname_label
             .as_deref()
             .is_some_and(crate::online_client_market::rental_label);
+    let eligible = share_request && !socket;
     let mut lookup = state
         .proxy
         .route_for_host_request(&lookup_host, &state.config.tunnel_domain)
@@ -5873,25 +5941,29 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     if !matches!(lookup, RouteLookup::Active(..))
         && let Some(subdomain) = route_subdomain.as_deref()
     {
-        if eligible && is_allowed_direct_share_request(method.as_str(), &path) {
+        if share_request && is_allowed_direct_share_request(method.as_str(), &path) {
             offline = overflow::binding(&state, subdomain).await;
         }
-        if matches!(lookup, RouteLookup::Reconnecting) && !offline.as_ref().is_some_and(|s| s.open)
+        lookup = match recovery::lookup(
+            &state,
+            &parts,
+            &user_ip,
+            &error_capture,
+            (&lookup_host, subdomain),
+            (lookup, offline.as_ref()),
+            socket,
+        )
+        .await
         {
-            lookup = state
-                .proxy
-                .wait_for_active_subdomain_request(subdomain)
-                .await;
-        } else if offline.is_some() {
-            // A replacement may have registered while we read the outage.
-            lookup = state
-                .proxy
-                .route_for_host_request(&lookup_host, &state.config.tunnel_domain)
-                .await;
-        }
+            Ok(found) => found,
+            Err(response) => return response,
+        };
     }
     let (mut route, route_inflight_guard) = match (lookup, offline) {
         (RouteLookup::Active(route, guard), _) => (route, guard),
+        (_, Some(_)) if socket => {
+            return overflow::offline(&path, false, "", None, StatusCode::SERVICE_UNAVAILABLE);
+        }
         (_, Some(binding)) => {
             return Box::pin(overflow::no_route(&state, &parts, body, &user_ip, binding)).await;
         }
@@ -7543,7 +7615,13 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                     api_user_email.as_deref(),
                 )
             {
-                overflow::observe_offline(share_llm_metrics_guard.as_mut(), &parts, share, email);
+                overflow::observe_offline(
+                    &state,
+                    share_llm_metrics_guard.as_mut(),
+                    &parts,
+                    share,
+                    email,
+                );
                 // The ingress context retains the original wire bytes. Only
                 // this send error, before headers, may replay them.
                 let response = Box::pin(overflow::disconnected(
@@ -12077,6 +12155,7 @@ pub(crate) mod tests {
             env_path: std::env::temp_dir().join("tokenswitch-router-proxy-test.env"),
             settings_runtime: crate::admin::settings::SettingsRuntimeSnapshot::for_tests(),
             start_instant: Instant::now(),
+            recovery: Default::default(),
             scheduling_overrides: crate::scheduling_signals::OverrideStore::new(),
             clock_health: crate::clock_health::ClockHealthService::new(config.clock_health.clone())
                 .unwrap(),
@@ -14840,7 +14919,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         let waiting_registry = registry.clone();
         let waiter = tokio::spawn(async move {
             waiting_registry
-                .wait_for_active_subdomain_request("known")
+                .wait_for_active_subdomain_request("known", ROUTE_RECONNECT_WAIT_TIMEOUT)
                 .await
         });
 
@@ -14875,7 +14954,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         let waiting_registry = registry.clone();
         let waiter = tokio::spawn(async move {
             waiting_registry
-                .wait_for_active_subdomain_request("known")
+                .wait_for_active_subdomain_request("known", ROUTE_RECONNECT_WAIT_TIMEOUT)
                 .await
         });
 

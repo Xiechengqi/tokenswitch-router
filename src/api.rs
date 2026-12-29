@@ -4911,6 +4911,14 @@ async fn ui_or_proxy_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
+    // A Responses Upgrade is an API call even while the Share has no
+    // active backend. Ordinary browser GETs keep their document fallback.
+    if crate::proxy::responses_upgrade(&req)
+        && crate::proxy::subdomain_for_host(&request_host(&req), &state.config.tunnel_domain)
+            .is_some()
+    {
+        return proxy_handler(State(state), ConnectInfo(peer), req).await;
+    }
     if let Some(redirect) = ui_seo::host_redirect(&state, &req) {
         return redirect;
     }

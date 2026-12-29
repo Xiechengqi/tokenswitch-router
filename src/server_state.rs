@@ -78,6 +78,7 @@ pub struct ServerState {
     pub settings_runtime: SettingsRuntimeSnapshot,
     /// When the process started; powers the uptime value on /v1/admin/version.
     pub start_instant: Instant,
+    pub(crate) recovery: Arc<crate::share_daily::Recovery>,
     /// Per-owner penalty multipliers seeded by market 429/rate-limit feedback.
     /// Decays via TTL; never persisted.
     pub scheduling_overrides: Arc<OverrideStore>,
