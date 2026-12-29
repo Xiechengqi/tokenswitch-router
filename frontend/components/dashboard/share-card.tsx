@@ -456,7 +456,7 @@ export const ShareCard = React.memo(function ShareCard({
                 {t("dashboard.ttftTps")}
               </span>
               <strong
-                className="block truncate tabular-nums font-medium text-foreground"
+                className="block tabular-nums font-medium text-foreground"
                 title={t("dashboard.ttftTpsHint", {
                   ttftSamples: performance.ttftSampleCount,
                   tpsSamples: performance.tpsSampleCount,
@@ -470,7 +470,7 @@ export const ShareCard = React.memo(function ShareCard({
             className="flex min-w-0 items-baseline justify-between gap-2"
             title={t("dashboard.shareThroughputHint")}
           >
-            <span className="min-w-0 truncate text-muted-foreground">
+            <span className="min-w-0 text-muted-foreground">
               {t("dashboard.shareThroughput")}
             </span>
             <strong className="shrink-0 tabular-nums font-medium text-foreground">
