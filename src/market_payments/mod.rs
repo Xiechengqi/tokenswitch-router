@@ -9415,6 +9415,11 @@ mod tests {
             record_gateway_terms_tx(&c, "order-1", &gateway).unwrap();
             let at = Utc::now();
             hold_paid_review_tx(&c, "order-1", detail, &at.to_rfc3339()).unwrap();
+            c.execute(
+                "UPDATE market_topup_orders SET created_at=?1",
+                params![at.to_rfc3339()],
+            )
+            .unwrap();
             let view = read_topup(&c, "order-1", "buyer").unwrap();
             assert_eq!(view.review_reason.as_deref(), Some(detail));
             assert!(!view.buyer_view.can_pay);
