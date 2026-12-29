@@ -548,6 +548,7 @@ mod tests {
                 Some(false),
             ),
             (400, None, None, None),
+            (400, None, Some("invalid_encrypted_content"), None),
             (413, None, None, None),
             (499, Some("client_cancelled"), None, None),
             (502, None, None, Some(false)),

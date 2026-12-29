@@ -641,6 +641,13 @@ mod tests {
         let mut h = HeaderMap::new();
         let name = "x-tokenswitch-error-code";
         assert!(!refused(StatusCode::FORBIDDEN, &h));
+        let mut history = Response::new(Body::empty());
+        *history.status_mut() = StatusCode::BAD_REQUEST;
+        history
+            .headers_mut()
+            .insert(name, HeaderValue::from_static("invalid_encrypted_content"));
+        assert!(!refused(history.status(), history.headers()));
+        assert!(!account_candidate(&history));
         h.insert(name, HeaderValue::from_static("value_quota_busy"));
         assert!(!refused(StatusCode::FORBIDDEN, &h));
         h.insert(name, HeaderValue::from_static(CODE));
