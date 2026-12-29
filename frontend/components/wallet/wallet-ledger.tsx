@@ -17,7 +17,9 @@ import type { MarketTopupBuyerState, MarketWalletTopup, MarketWalletTransaction 
 import { formatCnyFen, formatMinorUsd, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { topupResult } from "@/lib/topup-report";
 import { chainReviewText } from "@/lib/dujiaopay-review";
+import { perpayStatus } from "@/lib/perpay-review";
 import { binanceStatus } from "@/lib/binance-pay-review";
+import { topupReversalText } from "@/lib/topup-reversal";
 import { cn } from "@/lib/utils";
 
 export type { LedgerFilter } from "@/lib/wallet-ledger";
@@ -36,9 +38,10 @@ function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransactio
   const amount = ledgerAmount(entry.deltaUnits, locale);
   const href = ledgerHref(entry);
   const email = entry.counterpartyEmail;
-  const status = order && binanceStatus(order);
+  const reversal = order && topupReversalText(order, t);
+  const status = order && !reversal && binanceStatus(order);
   const subtitle = [
-    status && t(status),
+    reversal ?? (status && t(status)),
     entry.title,
     dailyUsd != null && t("walletPage.dailyUsd", { amount: dailyUsd }),
     requests != null && t(requests === 1 ? "walletPage.request" : "walletPage.requests", { count: requests }),
@@ -243,31 +246,39 @@ export function WalletLedger({
             {filter === "topup"
               ? topups.slice(first, needed).map((order) => {
                 const state = topupState(order);
-                const status = order.refundReference ? "walletPage.refunded" : binanceStatus(order);
-                const review = chainReviewText(order, t) ?? (!status && topupResult(order) && state !== "credited"
-                  ? t(order.perpay?.review || order.status === "review_required" ? "marketWallet.status.review_required"
-                    : order.status === "expired" ? "marketWallet.status.expired" : "marketWallet.status.cancelled") : null);
+                const reversal = topupReversalText(order, t);
+                const status = reversal ? null : order.refundReference ? "walletPage.refunded" : binanceStatus(order);
+                const review = reversal ? null : perpayStatus(order, t) ?? chainReviewText(order, t)
+                  ?? (!status && topupResult(order) && state !== "credited"
+                    ? t(order.status === "review_required" ? "marketWallet.status.review_required"
+                      : order.status === "expired" ? "marketWallet.status.expired" : "marketWallet.status.cancelled") : null);
                 const related = order.correctsOrderId ?? order.correctionOrderId;
-                const closed = state === "closed" && !!status;
+                const closed = state === "closed" && (!!status || !!order.perpay);
                 const fee = !closed && order.platformFeeMinor > 0 ? t("walletPage.feeIncluded", { fee: formatMinorUsd(order.platformFeeMinor), total: formatMinorUsd(order.amountMinor) }) : null;
                 return (
                   <li key={order.id} className={ROW}>
                     <div className="grid min-w-0 flex-1 gap-0.5">
                       <p className="flex flex-wrap items-center gap-x-2 text-sm font-semibold tabular-nums">
-                        {formatMinorUsd(closed ? order.amountMinor : order.creditAmountMinor ?? order.amountMinor)}
-                        {related && <a className="text-xs text-accent hover:underline focus-visible:outline-offset-[-2px]" href={walletTopupCheckoutHref(related)}>
+                        {reversal ? (
+                          <a className="inline-flex h-9 min-w-0 items-center gap-1 text-xs text-accent hover:underline focus-visible:outline-offset-[-2px]" href={walletTopupCheckoutHref(order.id)}>
+                            {reversal}<ArrowUpRight className="size-4 shrink-0" aria-hidden />
+                          </a>
+                        ) : formatMinorUsd(closed ? order.amountMinor : order.creditAmountMinor ?? order.amountMinor)}
+                        {!reversal && order.perpay && !order.perpay.review && !order.correctsOrderId ? <span className="ml-2 text-xs text-muted-foreground">{t("perpay.due", { amount: formatCnyFen(order.perpay.cnyAmountFen) })}</span> : null}
+                      </p>
+                      <div className="flex min-w-0 gap-2 text-xs text-muted-foreground">
+                        <p className="truncate">{order.perpay?.receivedFen != null && !order.perpay.review ? t("perpay.received", { amount: formatCnyFen(order.perpay.receivedFen) }) + " · " : ""}{date(order.createdAt)}{fee ? ` · ${fee}` : ""}</p>
+                        {related && <a className="shrink-0 text-xs text-accent hover:underline focus-visible:outline-offset-[-2px]" href={walletTopupCheckoutHref(related)}>
                           {t(order.correctsOrderId ? "walletPage.viewOriginal" : "walletPage.viewCorrection")}
                         </a>}
-                        {order.perpay ? <span className="ml-2 text-xs text-muted-foreground">{t("perpay.due", { amount: formatCnyFen(order.perpay.cnyAmountFen) })}</span> : null}
-                      </p>
-                      <p className="truncate text-xs text-muted-foreground">{order.perpay?.receivedFen != null ? t("perpay.received", { amount: formatCnyFen(order.perpay.receivedFen) }) + " · " : ""}{date(order.createdAt)}{fee ? ` · ${fee}` : ""}</p>
+                      </div>
                     </div>
                     {state === "awaiting_payment" && order.buyerView?.canPay !== false ? (
-                      <a href={walletTopupCheckoutHref(order.id)} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-11 items-center gap-1 text-sm font-semibold text-accent hover:underline focus-visible:outline-2 focus-visible:outline-ring">
+                      <a href={walletTopupCheckoutHref(order.id)} target="_blank" rel="noopener noreferrer" className="inline-flex h-9 items-center gap-1 text-sm font-semibold text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
                         {t("walletPage.continuePay")}<ArrowUpRight className="size-4" aria-hidden />
                       </a>
                     ) : null}
-                    {review || status ? (
+                    {reversal && !order.perpay?.review ? null : review || status ? (
                       <a className="inline-flex min-h-9 max-w-[55%] items-center text-right text-xs font-medium text-accent hover:underline focus-visible:outline-offset-[-2px]"
                         href={walletTopupCheckoutHref(order.id)}>
                         <span className="line-clamp-3 min-w-0 break-words">{review ?? (status && t(status))}</span><ArrowUpRight className="size-4 shrink-0" aria-hidden />

@@ -1,5 +1,5 @@
-//! Seller-facing changes only. Settings snapshots, never order or catalog
-//! prices, are the record of what was on sale immediately before a save.
+//! Discounts come from settings snapshots, list prices from Router observations.
+//! One cursor and one seller notification cover both kinds of change.
 use super::*;
 use crate::{market_commission, market_notifications, models::ShareDescriptor as Share};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +62,7 @@ struct Edit {
 pub(super) struct History {
     live: Book,
     edits: BTreeMap<Key, Vec<Edit>>,
+    official: official_prices::Changes,
 }
 
 #[derive(Serialize)]
@@ -80,6 +81,7 @@ struct Impact {
     share: String,
     label: String,
     changes: Vec<Change>,
+    official: official_prices::Changes,
     still_selling: bool,
 }
 
@@ -140,7 +142,13 @@ impl History {
     }
 
     pub(super) fn recent(c: &Connection, ts: i64) -> Result<Self> {
-        Ok(Self::read(c, 0, ts - WEEK)?.1)
+        let mut history = Self::read(c, 0, ts - WEEK)?.1;
+        let products = supply::products(c)?;
+        history.official = official_prices::read(c, &products, ts, None)?.1;
+        if !history.official.is_empty() {
+            history.live = book(&products);
+        }
+        Ok(history)
     }
 
     fn select(
@@ -192,7 +200,7 @@ impl History {
         let Some(applied) = listing.applied.filter(|_| listing.current) else {
             return Ok(None);
         };
-        if self.edits.is_empty()
+        if (self.edits.is_empty() && self.official.is_empty())
             || admission::issue(s, market, ts).is_some()
             || authority::state(
                 c,
@@ -216,7 +224,24 @@ impl History {
             })
         };
         let changes = self.select(applied, net, covers);
-        if changes.is_empty() {
+        let mut official = official_prices::Changes::new();
+        if !self.official.is_empty()
+            && (!net
+                || schedule::read(c, install, s, market, ts)?
+                    .reason(ts)
+                    .is_none())
+        {
+            for (k, q) in &self.live {
+                if let Some(v) = self.official.get(&k.1)
+                    && v.at_ms > applied
+                    && (!net || v.lower)
+                    && covers(k, q)
+                {
+                    official.insert(k.1.clone(), v.clone());
+                }
+            }
+        }
+        if changes.is_empty() && official.is_empty() {
             return Ok(None);
         }
         let still_selling = self.live.iter().any(|(k, q)| covers(k, q));
@@ -225,6 +250,7 @@ impl History {
             share: s.share_id.clone(),
             label: listing_notices::share_label(&s.share_name, &s.subdomain),
             changes,
+            official,
             still_selling,
         }))
     }
@@ -242,7 +268,12 @@ impl History {
         if source.listing.seller == seller
             && let Some(v) = self.impact(c, market, item, source, ts, false)?
         {
-            summary["offerChanges"] = json!(v.changes);
+            if !v.changes.is_empty() {
+                summary["offerChanges"] = json!(v.changes);
+            }
+            if !v.official.is_empty() {
+                summary["officialChanges"] = json!(v.official);
+            }
         }
         Ok(())
     }
@@ -255,7 +286,7 @@ impl History {
         ts: i64,
     ) -> Result<Vec<Impact>> {
         let mut impacts = Vec::new();
-        if self.edits.is_empty() {
+        if self.edits.is_empty() && self.official.is_empty() {
             return Ok(impacts);
         }
         for item @ (install, s) in items {
@@ -317,7 +348,14 @@ pub(super) fn preview(
 
 fn payload(impacts: &[Impact]) -> Value {
     let mut groups = BTreeMap::new();
+    let mut official = BTreeMap::new();
     for i in impacts {
+        for (model, price) in &i.official {
+            let (_, shares) = official
+                .entry(model)
+                .or_insert_with(|| (price, BTreeSet::new()));
+            shares.insert(&i.label);
+        }
         for v in &i.changes {
             // Same source and net transition, even across different Shares.
             // Keep individual model names for a partial stop.
@@ -342,12 +380,20 @@ fn payload(impacts: &[Impact]) -> Value {
         .take(5)
         .map(|(v, models, shares)| {
             let mut item = json!(v);
+            if models.iter().any(|m| official.contains_key(m)) {
+                item["officialChanged"] = json!(true);
+            }
             item["modelCount"] = json!(models.len());
             item["shares"] = json!(shares);
             item
         })
         .collect();
-    json!({"items":items,"more":more})
+    let prices = official.into_iter().map(|(model, (price, shares))| {
+        let discount_changed = impacts.iter().flat_map(|i| &i.changes)
+            .any(|v| &v.model == model && v.to_ppm.is_some());
+        json!({"model":model,"official":price,"shares":shares,"discountChanged":discount_changed})
+    }).collect::<Vec<_>>();
+    json!({"items":items,"more":more,"prices":prices})
 }
 
 fn enqueue(c: &Connection, impacts: Vec<Impact>, seq: i64, ts: i64) -> Result<()> {
@@ -372,59 +418,91 @@ fn enqueue(c: &Connection, impacts: Vec<Impact>, seq: i64, ts: i64) -> Result<()
     Ok(())
 }
 
-// The persisted value is the *settings* sequence, not the sequence of the
-// marker. Until the batch settles it stays on the real pre-change snapshot.
+// Keep both sequences on the pre-change records until the batch settles.
+// The worker only installs the returned wake-up time after the transaction commits.
 pub(super) fn scan_tx(
     c: &Connection,
     market: &str,
     booted: i64,
     ts: i64,
+    catalog: &crate::model_price_catalog::PricingCatalog,
+    previous: Option<&official_prices::Watch>,
     shares: impl FnOnce() -> Result<Vec<(String, Share)>>,
-) -> Result<()> {
-    let mark = |seq| {
+) -> Result<official_prices::Watch> {
+    let (revision, enabled) = c.query_row(
+        "SELECT revision,enabled FROM token_market_settings WHERE id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
+    )?;
+    if let Some(watch) = previous.filter(|w| w.current(catalog, revision, ts)) {
+        return Ok(watch.clone());
+    }
+    let products = supply::products(c)?;
+    let mut watch = official_prices::record(c, &products, catalog, revision, ts)?;
+    let mark = |seq, price| {
         audit(
             c,
             "router",
             "offer_notice_cursor",
             "offer-changes",
-            json!({"through":seq}),
+            json!({"through":seq,"official":price}),
             ts,
         )
     };
-    let prior:Option<i64> = c.query_row("SELECT json_extract(details_json,'$.through') FROM token_market_audit
-        INDEXED BY token_market_audit_subject WHERE subject='offer-changes' AND action='offer_notice_cursor'
-        ORDER BY seq DESC LIMIT 1",[],|r| r.get(0)).optional()?;
-    let cursor = match prior {
-        Some(seq) => seq,
+    let prior:Option<(i64,i64)> = c.query_row("SELECT json_extract(details_json,'$.through'),coalesce(json_extract(details_json,'$.official'),0)
+        FROM token_market_audit INDEXED BY token_market_audit_subject WHERE subject='offer-changes' AND action='offer_notice_cursor'
+        ORDER BY seq DESC LIMIT 1",[],|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (cursor, official) = match prior {
+        Some(pair) => pair,
         None => {
             let seq = c.query_row("SELECT seq FROM token_market_audit INDEXED BY token_market_audit_subject
                 WHERE subject='market' AND action='settings' AND created_ms<?1 ORDER BY seq DESC LIMIT 1",
                 params![booted], |r|r.get::<_,i64>(0)).optional()?.unwrap_or(0);
-            mark(seq)?;
-            seq
+            (seq, 0)
         }
     };
-    if !c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM token_market_audit INDEXED BY token_market_audit_subject
-        WHERE subject='market' AND seq>?1 AND action='settings')",
-        params![cursor],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Ok(());
+    let (price_seq, mut prices) = official_prices::read(c, &products, ts, Some(official))?;
+    let (seq, mut history) = History::read(c, cursor, 0)?;
+    if seq == cursor && price_seq == official {
+        if prior.is_none() {
+            mark(cursor, official)?;
+        }
+        return Ok(watch);
     }
-    let (seq, history) = History::read(c, cursor, 0)?;
-    if history
+    let latest = history
         .edits
         .values()
-        .any(|v| v.last().is_some_and(|e| e.at > ts - DELAY))
-    {
-        return Ok(());
+        .filter_map(|edits| edits.last().map(|v| v.at))
+        .chain(prices.values().map(|v| v.at_ms))
+        .max();
+    if let Some(due) = latest.map(|at| at + DELAY).filter(|&due| due > ts) {
+        if prior.is_none() {
+            mark(cursor, official)?;
+        }
+        watch.wake = watch.wake.min(due);
+        return Ok(watch);
     }
-    if !history.edits.is_empty() {
-        enqueue(c, history.affected(c, market, &shares()?, ts)?, seq, ts)?;
+    if !prices.is_empty() {
+        prices.retain(|model, _| products.iter().any(|p| p.enabled && p.model == *model));
+        price_notices::official_tx(c, &prices, price_seq, ts)?;
+        if enabled {
+            prices.retain(|_, v| v.lower);
+            history.official = prices;
+            if history.live.is_empty() {
+                history.live = book(&products);
+            }
+        }
     }
-    mark(seq)?;
-    Ok(())
+    if !history.edits.is_empty() || !history.official.is_empty() {
+        enqueue(
+            c,
+            history.affected(c, market, &shares()?, ts)?,
+            seq.max(price_seq),
+            ts,
+        )?;
+    }
+    mark(seq, price_seq)?;
+    Ok(watch)
 }
 
 fn supplier_name(id: &str, zh: bool) -> &str {
@@ -477,6 +555,15 @@ fn line(item: &Value, zh: bool) -> Option<String> {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join(if zh { "、" } else { ", " });
+    if let Some(value) = item.get("official") {
+        let change: official_prices::Change = serde_json::from_value(value.clone()).ok()?;
+        let text = change.line(model, zh, true, item["discountChanged"] == true)?;
+        return Some(if zh {
+            format!("{text}涉及 {shares}。")
+        } else {
+            format!("{text} Affected Shares include {shares}.")
+        });
+    }
     let Some(to) = item["toPpm"].as_i64() else {
         return Some(if zh {
             format!("站长停售了 {model}，{shares} 不再接这个模型的订单，其他模型照常。")
@@ -498,6 +585,20 @@ fn line(item: &Value, zh: bool) -> Option<String> {
     let at = DateTime::from_timestamp_millis(item["atMs"].as_i64()?)?;
     let amount = format!("${:.2}", to as f64 / from as f64);
     let (old, new) = (proceeds(from, fee, zh), proceeds(to, fee, zh));
+    // A rate ratio alone no longer estimates a dollar payout when the list price moved too.
+    if item["officialChanged"] == true {
+        return Some(if zh {
+            format!(
+                "{what}到手从 {old}变成 {new}，{}（UTC）起生效。涉及 {shares}。",
+                at.format("%-m月%-d日 %H:%M")
+            )
+        } else {
+            format!(
+                "Your rate for {what} fell from {old} to {new} on {}. Affected Shares include {shares}.",
+                at.format("%b %-d at %H:%M UTC")
+            )
+        });
+    }
     Some(if zh {
         let when = at.format("%-m月%-d日 %H:%M");
         format!(
@@ -520,7 +621,10 @@ pub(crate) fn text(p: &Value) -> (String, String) {
             .take(5)
             .filter_map(|item| line(item, zh))
             .collect();
-        if let Some(n) = p["more"].as_u64().filter(|&n| n > 0) {
+        let prices = p["prices"].as_array().map_or(&[][..], Vec::as_slice);
+        lines.extend(prices.iter().take(5).filter_map(|v| line(v, zh)));
+        let more = p["more"].as_u64().unwrap_or(0) + prices.len().saturating_sub(5) as u64;
+        if let Some(n) = Some(more).filter(|&n| n > 0) {
             lines.push(if zh {
                 format!("另有 {n} 项。")
             } else {

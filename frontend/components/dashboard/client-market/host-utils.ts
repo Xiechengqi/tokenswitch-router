@@ -326,6 +326,8 @@ export function endReasonKey(reason: string | null | undefined): MessageKey {
       return "clientTermination.platformIssue";
     case "client_outage":
       return "clientMarket.endReason.client_outage";
+    case "client_price_increase":
+    case "client_price_unconfirmed":
     case "client_country_changed":
     case "client_ai_blocked":
       return `clientMarket.endReason.${reason}`;

@@ -5,15 +5,17 @@ import Image from "next/image";
 import { dismissTopupPayment } from "@/lib/market-wallet-api";
 import { PaymentReportDetails } from "./topup-payment-report";
 import { useSearchParams } from "next/navigation";
-import { Button } from "@heroui/react";
+import { Alert, Button, Modal } from "@heroui/react";
+import { OWNER_DIALOG_CLASS, OwnerField } from "@/components/settings/market-finance-shared";
+import { perpayChoice, type PerpayChoice } from "@/lib/perpay-review";
 import { ChevronRight, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketChannelSettingsDialog } from "@/components/settings/market-channel-settings-dialog";
 import { ApiError } from "@/lib/api";
 import { formatCnyFen, formatMinorUsd, parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
 import {
-  perpayDecide, perpayEvent, perpayMode, perpaySave, perpaySummary,
-  type PerpayConfig, type PerpayDecision, type PerpayMode, type PerpayOrder, type PerpayPreview, type PerpaySummary,
+  perpayCompare, perpayDecide, perpayEvent, perpayMode, perpaySave, perpaySummary,
+  type PerpayComparison, type PerpayConfig, type PerpayDecision, type PerpayMode, type PerpayOrder, type PerpayPreview, type PerpaySummary,
 } from "@/lib/perpay-api";
 
 const field = "h-9 w-full min-w-0 rounded-lg border border-input bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -57,12 +59,17 @@ const reviewReasons: Record<string, Parameters<ReturnType<typeof useLocaleText>[
   perpay_disputed: "perpay.owner.disputed",
   perpay_price_mismatch: "perpay.owner.priceMismatch",
   perpay_external_refund: "perpay.owner.recordedHelp",
+  perpay_refund_or_amount_conflict: "perpay.owner.block.terms",
   perpay_reassigned: "perpay.owner.changeHelp",
+  topup_perpay_unexpected_order: "perpay.owner.late",
 };
 
-function Review({ order, busy, execute }: { order: PerpayOrder; busy: boolean; execute: Execute }) {
+function Review({ order, busy, execute, error }: { order: PerpayOrder; busy: boolean; execute: Execute; error: string }) {
   const { t, locale } = useLocaleText();
   const [preview, setPreview] = React.useState<{ decision: PerpayDecision; value: PerpayPreview } | null>(null);
+  const [comparison, setComparison] = React.useState<PerpayComparison | null>(null);
+  const [choice, setChoice] = React.useState<PerpayChoice>("credit_received");
+  const returning = comparison && choice === "refund";
   const [prior, setPrior] = React.useState("");
   const [unassigned, setUnassigned] = React.useState(false);
   const [event, setEvent] = React.useState("");
@@ -70,10 +77,10 @@ function Review({ order, busy, execute }: { order: PerpayOrder; busy: boolean; e
   const base = { expectedVersion: order.version, expectedReceivedFen: order.receivedFen };
   const current = order.version > 0 && order.notifiedVersion <= order.version;
   const reasonKey = order.review && reviewReasons[order.review];
-  const credited = order.status === "credited";
+  const credited = order.status === "credited" || !!order.correctionOrderId;
   const remaining = order.payMinor - order.reversedMinor;
-  const canCredit = order.status === "review_required" && order.payment === "CONFIRMED"
-    && (order.review === "perpay_manual" || order.review === "perpay_disputed" || order.review?.startsWith("topup_"));
+  const canReview = !credited && order.status === "review_required" && order.review
+    && (order.payment === "CONFIRMED" || order.payment === "DISPUTED") && (order.receivedFen ?? 0) > 0;
   const canResolve = order.review && !order.refundRef && (credited || order.payment === "DISPUTED" || (order.payment === "UNPAID" && order.checkout !== "OPEN" && !order.notifiedVersion));
   const isRefund = action === "refund" || action === "reverse";
   const money = (value: number | null) => value == null ? "—" : formatCnyFen(value);
@@ -81,7 +88,9 @@ function Review({ order, busy, execute }: { order: PerpayOrder; busy: boolean; e
     total: formatMinorUsd(order.payMinor), fee: formatMinorUsd(order.payMinor - order.creditMinor),
     credit: formatMinorUsd(order.creditMinor), reversed: formatMinorUsd(order.reversedMinor),
   });
-  const show = (next: PerpayDecision["action"]) => {
+  const show = (next: PerpayDecision["action"], payment: PerpayComparison | null = null) => {
+    setComparison(payment);
+    if (payment) setChoice(perpayChoice(payment).decision);
     setAction(next);
     setPreview(null);
     setPrior("");
@@ -90,26 +99,28 @@ function Review({ order, busy, execute }: { order: PerpayOrder; busy: boolean; e
   const submit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (busy) return;
-    if (preview) {
-      void execute(async () => {
-        const result = await perpayDecide(order.id, { ...preview.decision, expectedShortfallMinor: preview.value.shortfallMinor }, false);
-        show("check");
-        return t(result.blocked ? "perpay.owner.blocked" : "perpay.owner.done");
-      });
-      return;
-    }
     const form = new FormData(e.currentTarget);
-    const decision: PerpayDecision = {
-      ...base, action, reason: String(form.get("reason")), evidence: String(form.get("evidence")),
-      ...(action === "credit" ? { relatedOrderId: prior.trim() || undefined, unassignedConfirmed: unassigned } : {}),
+    const decision: PerpayDecision = preview?.decision ?? {
+      ...base, action: returning ? "refund" : action, reason: String(form.get("reason")), evidence: String(form.get("evidence")),
+      ...(comparison && !returning ? { creditReceived: choice === "credit_received", relatedOrderId: prior.trim() || undefined, unassignedConfirmed: unassigned } : {}),
       ...(isRefund ? { amountMinor: parseNonNegativeUsdMinor(String(form.get("amount"))) ?? 0 } : {}),
     };
+    const dryRun = !comparison && !preview;
     void execute(async () => {
-      const value = await perpayDecide(order.id, decision, true);
-      setPreview({ decision, value });
-      return "";
-    }, false);
+      const value = await perpayDecide(order.id, { ...decision, expectedShortfallMinor: preview?.value.shortfallMinor }, dryRun);
+      if (dryRun) {
+        setPreview({ decision, value });
+        return "";
+      }
+      show("check");
+      return t(value.blocked ? "perpay.owner.blocked" : "perpay.owner.done");
+    }, !dryRun);
   };
+  const heading = action === "credit" ? "perpay.owner.credit" : action === "reverse" ? "perpay.owner.reverse"
+    : action === "refund" ? "perpay.owner.record" : "perpay.owner.resolve";
+  const credit = comparison && choice === "credit_received" ? comparison.creditMinor : order.creditMinor;
+  const fee = comparison && choice === "credit_received" ? comparison.feeMinor : order.payMinor - order.creditMinor;
+  const reason = comparison && perpayChoice(comparison).reason;
   return <div className="grid min-w-0 gap-2 border-t border-border p-3 text-sm">
     <PaymentReportDetails report={order.paymentReport} alipay busy={busy} onDismiss={() => void execute(async () => {
       await dismissTopupPayment(order.id, order.paymentReport!.count);
@@ -123,6 +134,8 @@ function Review({ order, busy, execute }: { order: PerpayOrder; busy: boolean; e
       <p>{terms}</p>
       <p>{t("perpay.owner.available", { balance: formatMinorUsd(order.availableMinor), version: order.notifiedVersion, count: order.failures })}</p>
       {order.lastActor ? <p>{t("perpay.owner.operator", { actor: order.lastActor, reason: order.lastReason ?? "—" })}</p> : null}
+      {order.correctionOrderId && <p>{t("perpay.owner.correction", { id: order.correctionOrderId })}</p>}
+      {order.refundRef && !order.refundMinor && <p>{t("perpay.returned", { reference: order.refundRef })}</p>}
       {order.refundMinor ? <p className={warning}>{t("perpay.owner.registered", { amount: formatMinorUsd(order.refundMinor) })} · {order.refundRef}</p> : null}
       <p>{t("perpay.owner.money", {
         quoted: money(order.cnyFen), due: money(order.payableFen), received: money(order.receivedFen),
@@ -143,36 +156,82 @@ function Review({ order, busy, execute }: { order: PerpayOrder; busy: boolean; e
         setEvent([info.eventId, info.eventType, info.orderId, "v" + info.version].join(" · "));
         return "";
       }, false)}>{t("perpay.owner.event")}</Button> : null}
-      {current && canCredit ? <Button size="sm" className={button} variant="outline" isDisabled={busy} onPress={() => show("credit")}>{t("perpay.owner.credit")}</Button> : null}
+      {current && canReview ? <Button size="sm" className={button} variant="outline" isDisabled={busy} onPress={() => void execute(async () => {
+        show("credit", await perpayCompare(order));
+        return "";
+      }, false)}>{t("perpay.owner.credit")}</Button> : null}
       {current && canResolve ? <Button size="sm" className={button} variant="outline" isDisabled={busy} onPress={() => show("resolve")}>{t("perpay.owner.resolve")}</Button> : null}
       {current && credited && remaining > 0 && !order.refundRef ? <Button size="sm" className={button} variant="outline" isDisabled={busy} onPress={() => show("refund")}>{t("perpay.owner.record")}</Button> : null}
       {current && credited && remaining > 0 && (order.refundRef || order.payment === "DISPUTED") ? <Button size="sm" className={button} variant="outline" isDisabled={busy} onPress={() => show("reverse")}>{t("perpay.owner.reverse")}</Button> : null}
     </div>
-    {action !== "check" ? <form className="grid min-w-0 gap-3 rounded-lg border border-border bg-slate-50 p-3" key={action} onSubmit={submit}>
-      <strong>{t(action === "credit" ? "perpay.owner.credit" : action === "reverse" ? "perpay.owner.reverse" : action === "refund" ? "perpay.owner.record" : "perpay.owner.resolve")}</strong>
-      <fieldset disabled={busy || !!preview} className={grid}>
-        <label className="grid gap-1">{t("perpay.owner.evidence")}<input name="evidence" defaultValue={order.refundRef ?? ""} readOnly={!!order.refundRef} required minLength={8} maxLength={128} pattern="[A-Za-z0-9_.:\-]{8,128}" autoComplete="off" className={field} /></label>
-        <label className="grid gap-1">{t("perpay.owner.reason")}<input name="reason" required minLength={3} maxLength={64} pattern="[A-Za-z0-9_\-]{3,64}" className={field} /></label>
-        {isRefund ? <>
-          <label className="grid gap-1">{t("perpay.owner.refund")}<input className={field} name="amount" type="number" step="0.01" min="0.01" max={remaining / 100} readOnly={!!order.refundRef} defaultValue={((order.refundMinor ?? remaining) / 100).toFixed(2)} required /></label>
-          <p className={warning}>{t(action === "refund" ? "perpay.owner.recordRule" : "perpay.owner.refundRule")}</p>
-        </> : null}
-        {action === "credit" ? <>
-          <p className={warning + " sm:col-span-2"}>{t("perpay.owner.reviewRule")}</p>
-          <label className="grid gap-1">{t("perpay.owner.prior")}<input className={field} value={prior} disabled={unassigned} required={!unassigned} maxLength={64} onChange={(e) => setPrior(e.target.value)} /></label>
-          <label className="flex items-center gap-2"><input type="checkbox" disabled={!!prior} checked={unassigned} onChange={(e) => setUnassigned(e.target.checked)} />{t("perpay.owner.free")}</label>
-        </> : null}
-      </fieldset>
-      <p className={hint}>{t("perpay.owner.code")}</p>
-      {preview ? <p role="status" className={warning}>{action === "reverse" ? t("perpay.owner.debit", {
-        principal: formatMinorUsd(preview.value.principalMinor!), fee: formatMinorUsd(preview.value.feeMinor!),
-        wallet: formatMinorUsd(preview.value.fromWalletMinor!), shortfall: formatMinorUsd(preview.value.shortfallMinor!),
-      }) : action === "refund" ? t("perpay.owner.recordPreview", { amount: formatMinorUsd(preview.decision.amountMinor!) }) : action === "credit" ? terms : t("perpay.owner.resolve")}</p> : null}
-      <div className={row}>
-        <Button type="submit" size="sm" className="h-9" variant="primary" isDisabled={busy}>{t(preview ? "perpay.owner.confirm" : "perpay.owner.preview")}</Button>
-        <Button size="sm" className={button} variant="outline" type="button" isDisabled={busy} onPress={() => show("check")}>{t("perpay.owner.cancel")}</Button>
-      </div>
-    </form> : null}
+    {action !== "check" && <Modal.Backdrop isOpen onOpenChange={open => { if (!open && !busy) show("check"); }}>
+      <Modal.Container placement="center">
+        <Modal.Dialog className={OWNER_DIALOG_CLASS}>
+          <Modal.CloseTrigger />
+          <Modal.Header><Modal.Heading>{t(heading)}</Modal.Heading></Modal.Header>
+          <form onSubmit={submit}>
+            <Modal.Body className="grid max-h-[65vh] gap-3 overflow-y-auto text-sm">
+              <p className="text-base font-semibold tabular-nums">{t("perpay.owner.compare", {
+                due: money(comparison?.dueFen ?? order.payableFen), received: money(comparison?.receivedFen ?? order.receivedFen),
+              })}</p>
+              {comparison && !returning && <div className="grid gap-1 rounded-lg border border-slate-300 bg-slate-50 p-3">
+                <span className="font-medium tabular-nums">{t("walletPolicy.ownerCreditSplit", { credit: formatMinorUsd(credit), fee: formatMinorUsd(fee) })}</span>
+                {choice === "credit_received" && <p className={hint}>{t("settings.marketFinance.topupRecovery.correctionNote")}</p>}
+                {comparison.receivedFen > comparison.dueFen && <p className={hint}>{t("perpay.owner.over")}</p>}
+              </div>}
+              <p className={hint + " break-all"}>{order.userId} · {order.merchantNo}</p>
+              {comparison && <>
+                <fieldset className="grid gap-2" disabled={busy}>
+                  {(["credit_received", "credit", "refund"] as const).map(option =>
+                    (option === "credit" && comparison.orderBlock === "short") || (option === "credit_received" && !comparison.orderBlock) ? null : (
+                      <label key={option} className="flex min-h-9 items-center gap-2 rounded-lg border border-input px-3 has-[:checked]:bg-slate-50 has-[:disabled]:text-slate-500">
+                        <input type="radio" name="payment-decision" className="size-4" value={option} checked={choice === option}
+                          disabled={option === "credit" ? !!comparison.orderBlock : option === "credit_received" && !!comparison.receivedBlock}
+                          onChange={() => setChoice(option)} />
+                        {t(`settings.marketFinance.topupRecovery.${option}`)}
+                      </label>
+                    ))}
+                </fieldset>
+                {reason && <Alert status="warning">{t(reason)}</Alert>}
+                {comparison.orderBlock && comparison.orderBlock !== "short" && comparison.orderBlock !== comparison.receivedBlock &&
+                  <Alert status="warning">{t(`perpay.owner.block.${comparison.orderBlock}`)}</Alert>}
+                {returning ? <Alert status="warning">{t("perpay.owner.returnNote")}</Alert>
+                  : <p className={warning}>{t("perpay.owner.reviewRule")}</p>}
+              </>}
+              <fieldset disabled={busy || !!preview} className={grid}>
+                <OwnerField key={returning ? "return" : "payment"} label={t(returning ? "perpay.owner.returnReference" : "perpay.owner.evidence")}
+                  name="evidence" defaultValue={order.refundRef ?? ""} readOnly={!!order.refundRef} required
+                  minLength={8} maxLength={128} pattern="[A-Za-z0-9_.:\-]{8,128}" inputClassName="h-9" />
+                <OwnerField label={t("perpay.owner.reason")} name="reason" required minLength={3} maxLength={64} pattern="[A-Za-z0-9_\-]{3,64}" inputClassName="h-9" />
+                {isRefund && <>
+                  <OwnerField label={t("perpay.owner.refund")} inputClassName="h-9" name="amount" type="number" step="0.01" min="0.01"
+                    max={remaining / 100} readOnly={!!order.refundRef} defaultValue={((order.refundMinor ?? remaining) / 100).toFixed(2)} required />
+                  <p className={warning}>{t(action === "refund" ? "perpay.owner.recordRule" : "perpay.owner.refundRule")}</p>
+                </>}
+                {comparison && !returning && <>
+                  <OwnerField label={t("perpay.owner.prior")} inputClassName="h-9" value={prior} disabled={unassigned} required={!unassigned}
+                    maxLength={64} pattern=".*\S.*" onChange={e => setPrior(e.target.value)} />
+                  <label className="flex min-h-9 items-center gap-2"><input type="checkbox" disabled={!!prior} checked={unassigned}
+                    onChange={e => setUnassigned(e.target.checked)} />{t("perpay.owner.free")}</label>
+                </>}
+              </fieldset>
+              <p className={hint}>{t("perpay.owner.code")}</p>
+              {preview && <Alert status="warning">{action === "reverse" ? t("perpay.owner.debit", {
+                principal: formatMinorUsd(preview.value.principalMinor!), fee: formatMinorUsd(preview.value.feeMinor!),
+                wallet: formatMinorUsd(preview.value.fromWalletMinor!), shortfall: formatMinorUsd(preview.value.shortfallMinor!),
+              }) : action === "refund" ? t("perpay.owner.recordPreview", { amount: formatMinorUsd(preview.decision.amountMinor!) }) : t("perpay.owner.resolve")}</Alert>}
+              {error && <Alert status="danger">{error}</Alert>}
+            </Modal.Body>
+            <Modal.Footer>
+              <Button className="h-11" variant="outline" type="button" isDisabled={busy} onPress={() => show("check")}>{t("perpay.owner.cancel")}</Button>
+              <Button className="h-11" variant="primary" type="submit" isDisabled={busy}>
+                {comparison ? t(`settings.marketFinance.topupRecovery.${choice}`) : t(preview ? "perpay.owner.confirm" : "perpay.owner.preview")}
+              </Button>
+            </Modal.Footer>
+          </form>
+        </Modal.Dialog>
+      </Modal.Container>
+    </Modal.Backdrop>}
   </div>;
 }
 
@@ -355,7 +414,7 @@ function OwnerPanel() {
             {order.paymentReport && !order.paymentReport.result ? <span className="ml-2 text-xs font-medium text-amber-800">{t("marketCheckout.report.reported")}</span> : null}
             {order.review ? <span className="ml-2 text-xs font-medium text-amber-800">{t("perpay.review")}</span> : null}
           </summary>
-          <Review key={[order.version, order.notifiedVersion, order.status, order.review, order.reversedMinor, order.refundRef].join("-")} order={order} busy={busy} execute={execute} />
+          <Review key={[order.version, order.notifiedVersion, order.status, order.review, order.reversedMinor, order.refundRef].join("-")} order={order} busy={busy} execute={execute} error={error} />
         </details>)}
         {data.orders.length === 40 ? <Button size="sm" variant="outline" className={button + " justify-self-start"} isDisabled={busy}
           onPress={() => filter(current.current.order, data.orders.at(-1)?.cursor)}>{t("perpay.owner.older")}</Button> : null}

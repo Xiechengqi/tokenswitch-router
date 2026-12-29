@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  loginErrorKey,
+  loginErrorText,
   passwordErrorKey,
   shouldPromptForPassword,
   validLoginPassword,
@@ -9,6 +11,29 @@ import {
 import { passwordMessagesEn, passwordMessagesZh } from "./password-messages";
 import enCore from "./i18n-catalogs/en/core";
 import zhCore from "./i18n-catalogs/zh-CN/core";
+import { interpolate } from "./i18n";
+
+test("email code failures have matching English and Chinese instructions", () => {
+  for (const [code, en, zh] of [
+    ["email_code_unavailable", "We couldn't send the code. Try again later, or use your password if you've set one.", "验证码没有发出，请稍后再试。设置过密码的，可以用密码登录。"],
+    ["email_code_cooldown", "Wait 23s before requesting another code.", "请等23秒再发送。"],
+    ["email_code_rate_limited", "Too many codes requested. Try again later.", "发送次数太多，请稍后再试。"],
+    ["email_code_invalid", "That code isn't right. Check it and try again.", "验证码不对，请检查后重输。"],
+    ["email_code_expired", "This code has expired. Request a new one.", "验证码已过期，请重新发送。"],
+    ["email_code_attempts", "Too many wrong attempts. Request a new code.", "输错次数太多，请重新发送验证码。"],
+  ]) {
+    const key = loginErrorKey(code);
+    assert.ok(key);
+    assert.equal(interpolate(enCore[key], { seconds: 23 }), en);
+    assert.equal(interpolate(zhCore[key], { seconds: 23 }), zh);
+    assert.equal(loginErrorText({ code, details: { retryAfterSeconds: 23 } },
+      (item, values) => interpolate(zhCore[item as keyof typeof zhCore], values)), zh);
+  }
+  for (const code of [undefined, "OTHER", "constructor", "__proto__"])
+    assert.equal(loginErrorKey(code), undefined);
+  // Without the number of seconds the server's own message is clearer.
+  assert.equal(loginErrorText({ code: "email_code_cooldown" }, (key) => key), undefined);
+});
 
 test("credential replies survive token rotation but cannot overwrite another login or explicit logout", () => {
   const started = {

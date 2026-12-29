@@ -123,15 +123,17 @@ export function localizedNotice(item: UserNotification, locale: string) {
     return { title: copy[notificationKindKey(eventKind)], summary };
   }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
+  if (eventKind === "topup_reversed" && !payload.titleZh) return null;
   // A renewal asked for before the custom source check ran out names its deadline.
-  if (category !== "system" && typeof payload.validUntilMs !== "number" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
-    "client_lease_changed", "client_lease_restored",
+  if (category !== "system" && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
+    && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
+    "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
     "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
     "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
-    "topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment",
+    "topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed",
     "finance_hold", "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
@@ -146,8 +148,11 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
   if (typeof payload.leaseId !== "string" || !payload.leaseId) return null;
   const href = clientMarketTenantHref(`lease:${payload.leaseId}`);
   const shop = { label: "workspace.move.shop", href: "/client-market/?view=catalog&scope=all" } as const;
-  if (eventKind === "client_lease_expiring") {
+  if (eventKind === "client_lease_expiring" || eventKind === "client_price_increase") {
     const backup = { label: "clientMarket.expiry.backup", href: href + "&leaseAction=backup" } as const;
+    if (payload.term === "price" || eventKind === "client_price_increase") return [
+      { label: "clientMarket.price.review", href: href + "&leaseAction=renew" }, backup, shop,
+    ];
     if (payload.term !== "monthly" && payload.term !== "trial") return [backup, shop];
     return [{
       label: payload.term === "trial" ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew",
@@ -155,7 +160,8 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
     }, backup, shop];
   }
   const manage = { label: "clientRentals.manage", href } as const;
-  if (eventKind === "client_lease_changed" || eventKind === "client_lease_restored") {
+  if (eventKind === "client_price_changed") return [manage];
+  if (eventKind === "client_price_decision" || eventKind === "client_lease_changed" || eventKind === "client_lease_restored") {
     if (payload.role === "provider") return [{
       label: "notificationCenter.viewListings",
       href: clientMarketMineHref(typeof payload.listingId === "string" ? payload.listingId : undefined),
@@ -192,9 +198,12 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
-  if (["topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment"].includes(item.eventKind)) {
+  if (["topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)
+    || (item.eventKind === "topup_closed_unpaid" && item.payload.channel === "perpay")) {
     return walletTopupCheckoutHref(item.objectId);
   }
+  if (item.eventKind === "operator_alert_firing" && item.payload.kind === "market_binance_possible_refund"
+    && typeof item.payload.orderId === "string") return financeDeskHref("cases", item.payload.orderId);
   if (item.eventKind === "market_maintenance" && Array.isArray(item.payload.items)) {
     const product = item.payload.items[0];
     if (typeof product?.id === "string") {
@@ -274,6 +283,7 @@ export function notificationHref(item: UserNotification): string {
   }
   if (item.eventKind === "token_offer_changed" || item.eventKind === "token_source_expiring") return "/token-market/?view=selling";
   if (item.objectKind === "token_price") {
+    if (item.payload.official) return "/token-market/";
     const sub = item.payload.subscriptionId;
     return typeof sub === "string" && sub
       ? `${shareDailyHref("mine", sub)}&adjust=overflow`

@@ -22,7 +22,7 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 // unread counts and mark-all. The client cannot choose an audience or recipient.
 const VISIBLE: &str = "WITH visible AS (
     SELECT 'market:' || id AS id,
-        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring','client_lease_changed',
+        CASE WHEN event_kind IN ('client_price_increase','client_price_changed','client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
@@ -231,8 +231,10 @@ fn feed_tx(
                 "finance_hold"
                     | "topup_review_required"
                     | "topup_payment_not_found"
+                    | "topup_closed_unpaid"
                     | "topup_credited_received"
                     | "topup_refunded"
+                    | "topup_reversed"
                     | "topup_duplicate_payment"
                     | "market_sold"
                     | "seller_income_week"
@@ -366,10 +368,13 @@ async fn todos(
     let owner = crate::api::is_finance_owner(&state.config, &actor.email);
     let c = state.store.conn.lock().await;
     let tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let catalog = owner.then(|| state.store.pricing_catalog());
     let page = crate::market_todos::of(
         &tx,
         &actor.user_id,
-        owner.then_some(state.store.market_email.as_str()),
+        catalog
+            .as_deref()
+            .map(|v| (state.store.market_email.as_str(), v)),
         chrono::Utc::now().timestamp_millis(),
     )?;
     tx.commit()?;
@@ -590,6 +595,9 @@ pub(crate) async fn store_owner_alerts(
             let facts = alert.details.get("trigger").unwrap_or(&alert.details);
             payload["orderId"] = facts["orderId"].clone();
             payload["gatewayKind"] = facts["gatewayKind"].clone();
+        }
+        if alert.kind == "market_binance_possible_refund" {
+            payload["orderId"] = alert.details["orderId"].clone();
         }
         let payload = payload.to_string();
         // One row per incident: a resolve updates the firing row instead of

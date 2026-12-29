@@ -16,6 +16,7 @@ export type Schedule = {
   allowWebSearch?: boolean;
   confirmed?: boolean;
   offerChanges?: OfferChange[];
+  officialChanges?: Record<string, import("./pricing").OfficialChange>;
   dailyListed?: boolean;
   demand?: {
     days: number;

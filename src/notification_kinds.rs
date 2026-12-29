@@ -182,6 +182,16 @@ pub(crate) const TOPUP_REFUNDED: NoticeKind = record(
     None,
     None,
 );
+pub(crate) const TOPUP_REVERSED: NoticeKind = record(
+    "topup_reversed",
+    NO_FLAP,
+    "Top-up reversed",
+    "充值已冲正",
+    "{channel} refund {reference}. Wallet deduction {debit}. This top-up has {remaining} left.",
+    "{channel}退款编号 {reference}。已从钱包扣回 {debit}，这笔充值还剩 {remaining}。",
+    None,
+    None,
+);
 pub(crate) const TOPUP_DUPLICATE: NoticeKind = record(
     "topup_duplicate_payment",
     NO_FLAP,
@@ -201,6 +211,7 @@ pub const KINDS: &[NoticeKind] = &[
     TOPUP_NOT_FOUND,
     TOPUP_RECEIVED,
     TOPUP_REFUNDED,
+    TOPUP_REVERSED,
     TOPUP_DUPLICATE,
     action(
         "market_topup_risk_circuit",
@@ -626,6 +637,16 @@ pub const KINDS: &[NoticeKind] = &[
         Some("在财务工作台为该订单补账或退款。"),
     ),
     attention(
+        "market_binance_possible_refund",
+        NO_FLAP,
+        "Possible Binance Pay refund",
+        "可能退了一笔币安充值",
+        "Check the outgoing payment before reversing top-up {orderId}.",
+        "请核对后冲正。充值单 {orderId}。",
+        None,
+        None,
+    ),
+    attention(
         "market_gateway_external_refund",
         NO_FLAP,
         "Merchant recorded a gateway refund",
@@ -1046,6 +1067,7 @@ mod tests {
             "gateway_identity_conflict",
             "gateway_orphan_paid_order",
             "gateway_external_refund",
+            "binance_possible_refund",
             "duplicate_external_reference",
             "channel_promoted_live",
             "refund_requested",

@@ -382,7 +382,7 @@ function VerifyDialog({
   const ready =
     !!source &&
     fits(apis, models[0] ?? "") &&
-    models.every((m) => candidates.includes(m) && config.priceKeys.includes(listPrice(m))) &&
+    models.every((m) => candidates.includes(m) && (priced(m) || config.priceKeys.includes(listPrice(m)))) &&
     !badDiscount &&
     !!explanation.trim() &&
     expiresMs > Date.now() &&

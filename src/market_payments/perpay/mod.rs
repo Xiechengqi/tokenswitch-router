@@ -53,8 +53,17 @@ pub(super) fn reject_channel(c: &Connection, id: &str) -> Result<(), AppError> {
     }
     Ok(())
 }
+pub(super) fn is_order_or_correction(c: &Connection, id: &str) -> Result<bool, AppError> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_topup_orders t JOIN market_perpay_orders p
+         ON p.order_id=COALESCE(t.corrects_order_id,t.id) WHERE t.id=?1)",
+        params![id],
+        |r| r.get(0),
+    )
+    .map_err(db_error("check PerPay credit"))
+}
 pub(super) fn reject_order(c: &Connection, id: &str) -> Result<(), AppError> {
-    if is_order(c, id)? {
+    if is_order_or_correction(c, id)? {
         return Err(conflict());
     }
     Ok(())

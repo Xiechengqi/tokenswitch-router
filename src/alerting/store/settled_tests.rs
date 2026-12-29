@@ -103,6 +103,7 @@ fn close_modes_cover_market_producers_and_default_to_manual() {
         ("market_topup_reconcile_failing", "perpay_event"),
         ("market_finance_critical_case", "finance_case"),
         ("market_duplicate_external_reference", "topup"),
+        ("market_binance_possible_refund", "binance_pay_refund"),
         ("market_refund_requested", "refund"),
         ("market_earning_hold_legacy", "provider"),
         ("market_future_kind", "topup"),

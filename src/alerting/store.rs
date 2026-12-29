@@ -2432,6 +2432,15 @@ fn compose_delivery_notice(
         && let Some(path) = report_path(&incident.details)
     {
         format!("{}{path}", policy.dashboard_url.trim_end_matches('/'))
+    } else if incident.kind == "market_binance_possible_refund"
+        && let Some(id) = transition.details["orderId"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        format!(
+            "{}/operations/?section=finance&view=cases&topup={id}",
+            policy.dashboard_url.trim_end_matches('/')
+        )
     } else {
         format!(
             "{}/metrics/?tab=alerts&incident={}",

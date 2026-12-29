@@ -284,7 +284,7 @@ function RentalCard({
         </p>
       )}
       {!move.blocked && (change || outage?.exitFree || reclaimAt) && <MoveHint />}
-      <LeaseExpiry lease={lease} moved={move.blocked} hint={!change && !outage?.exitFree && !reclaimAt} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
+      <LeaseExpiry key={lease.priceChange?.version} lease={lease} moved={move.blocked} hint={!change && !outage?.exitFree && !reclaimAt} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
       <ClientAiReachStatus reach={lease.aiReach} />
 
       {reclaimAt || lease.reclaimed ? (

@@ -158,7 +158,8 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
           {row.status === "activation_failed" && <p role="status">{t("lease.activationFailed")}</p>}
           {moved && <p className="break-all text-sm font-medium">{t("workspace.move.old", { new: moved.new })}</p>}
           {!moved && !moving && (change || outage?.exitFree || rental?.reclaimEffectiveAt) && <MoveHint />}
-          {rental && <LeaseExpiry drawer lease={rental} moved={!!moved || moving} hint={!change && !outage?.exitFree && !rental.reclaimEffectiveAt} onChanged={changed}
+          {rental && <LeaseExpiry key={rental.priceChange?.version} drawer
+            lease={{ ...rental, paidThrough: row.periodEnd ? Date.parse(row.periodEnd) / 1000 : null }} moved={!!moved || moving} hint={!change && !outage?.exitFree && !rental.reclaimEffectiveAt} onChanged={changed}
             continueTrial={rental.afterTrial === "end" ? changeTrial : undefined} />}
           {rental?.reclaimEffectiveAt ? (
             <div role="status" className="flex gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950">
@@ -257,7 +258,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
           ) : null}
           {rental && row.group === "current" ? (
             <DetailRows>
-              {row.cyclePriceMinor != null && row.contractId && !rental.reclaimEffectiveAt && !(trialChoice && rental.afterTrial === "end") ? (
+              {row.cyclePriceMinor != null && row.contractId && !rental.reclaimEffectiveAt && !rental.priceChange && !(trialChoice && rental.afterTrial === "end") ? (
                 <MarketWalletRenewalCard
                   contractId={row.contractId}
                   refreshKey={JSON.stringify([

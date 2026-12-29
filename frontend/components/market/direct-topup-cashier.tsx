@@ -12,7 +12,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { Button, Modal } from "@heroui/react";
-import { AlertTriangle, ArrowLeft, CheckCircle2, Clock3, Loader2, Lock, XCircle } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CheckCircle2, Clock3, Loader2, Lock, Undo2, XCircle } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { QrCodeSvg } from "@/components/market/qr-code-svg";
@@ -35,6 +35,8 @@ import { formatMinorUsd, formatTopupCountdown, walletTopupCheckoutHref } from "@
 import { TopupPaymentReport } from "@/components/market/topup-payment-report";
 import { reportState } from "@/lib/topup-report";
 import { chainReviewText } from "@/lib/dujiaopay-review";
+import { topupReversalText } from "@/lib/topup-reversal";
+import { perpayStatus } from "@/lib/perpay-review";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { cn } from "@/lib/utils";
 
@@ -257,7 +259,7 @@ function notPayableText(t: Translate, view: CheckoutView) {
 /** Loading line, or why the order cannot be paid right now. */
 function NotPayableNotice({ view }: { view: CheckoutView }) {
   const { t } = useLocaleText();
-  const review = chainReviewText(view.order, t);
+  const review = perpayStatus(view.order, t) ?? chainReviewText(view.order, t);
   if (review) return <p role="status" className="break-words text-sm text-slate-700">{review}</p>;
   if (view.pollState === "checking" && !view.instructions) {
     return (
@@ -346,6 +348,7 @@ function ConfirmationProgress({ instructions }: { instructions: MarketTopupPayme
 }
 
 function closedText(t: Translate, order: MarketWalletTopup) {
+  if (order.perpay) return perpayStatus(order, t);
   if (order.refundReference) return chainReviewText(order, t);
   if (order.correctionOrderId) return t("walletPage.corrected");
   if (order.correctsOrderId) return t("marketWallet.chainCredited", {
@@ -360,19 +363,21 @@ function ClosedState({ view, action, className }: { view: CheckoutView; action: 
   const { t } = useLocaleText();
   const { order } = view;
   const credited = order.status === "credited";
+  const reversal = topupReversalText(order, t);
   const related = order.correctsOrderId ?? order.correctionOrderId;
   return (
     <section className={cn(
       "relative grid gap-4 rounded-2xl border p-6 sm:p-8",
-      credited ? "border-emerald-200 bg-emerald-50/60" : "border-border bg-card",
+      credited && !reversal ? "border-emerald-200 bg-emerald-50/60" : "border-border bg-card",
       className,
     )}>
       <p className="flex items-start gap-3 text-base">
-        {credited
+        {reversal ? <Undo2 className="mt-0.5 size-5 shrink-0 text-slate-600" aria-hidden="true" /> : credited
           ? <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-emerald-700" aria-hidden="true" />
           : <XCircle className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />}
-        <span role="status" className="min-w-0 break-words">{closedText(t, order)}</span>
+        <span role="status" className="min-w-0 break-words">{reversal ?? closedText(t, order)}</span>
       </p>
+      {reversal && order.perpay?.review ? <p className="break-words text-sm text-slate-700">{perpayStatus(order, t)}</p> : null}
       {related ? <Link href={walletTopupCheckoutHref(related)} className="inline-flex h-9 items-center justify-self-start text-sm text-accent hover:underline focus-visible:outline-offset-[-2px]">
         {t(order.correctsOrderId ? "walletPage.viewOriginal" : "walletPage.viewCorrection")}
       </Link> : null}
@@ -468,7 +473,7 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
       <header className="relative grid gap-3">
         <WalletSectionLabel pulse={!closed && payable}>{t("marketCheckout.label")}</WalletSectionLabel>
         <h1 id="direct-checkout-title" ref={headingRef} tabIndex={-1} className="font-display text-3xl leading-tight tracking-[-0.02em] outline-none sm:text-[2.75rem]">
-          {order.status === "credited"
+          {order.reversedMinor ? t("walletPage.entry.topup_reversal") : order.status === "credited"
             ? t("marketCheckout.creditedTitle")
             : closed
               ? t("marketCheckout.closedTitle")

@@ -7,6 +7,7 @@ export type ClientTerminationPreview = {
   previewId: string;
   outage?: import("./online-client-market").ClientLeaseOutage | null;
   outageWaiver?: boolean;
+  priceWaiver?: boolean;
   changeWaiver?: ClientLeaseChange | null;
   expiresAt: string;
   policyVersion: number;

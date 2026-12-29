@@ -26,12 +26,12 @@ pub(super) fn read(row: &crate::db::Row<'_>, start: usize) -> crate::db::Result<
 }
 
 pub(super) fn owner_view(row: &crate::db::Row<'_>) -> crate::db::Result<Option<Report>> {
-    let mut report = read(row, 15)?;
+    let mut report = read(row, 18)?;
     if let Some(r) = &mut report
         && r.chain.is_none()
     {
         r.chain = row
-            .get::<_, Option<String>>(20)?
+            .get::<_, Option<String>>(23)?
             .as_deref()
             .and_then(token_rail)
             .map(|rail| rail.chain.to_owned());
@@ -48,6 +48,8 @@ pub(super) fn eligible(order: &TopupView, unsettled: bool) -> bool {
         && order.corrects_order_id.is_none()
         && order.correction_order_id.is_none()
         && order.refund_reference.is_none()
+        // The gateway already sees this payment. It only needs confirmations.
+        && order.review_reason.as_deref() != Some("paid_confirmations_low")
         && order.payment_report.as_ref().is_none_or(|r| r.count < 3)
         && chrono::DateTime::parse_from_rfc3339(&order.created_at)
             .is_ok_and(|created| created >= Utc::now() - chrono::Duration::days(30))
@@ -130,6 +132,10 @@ pub(super) fn submit_tx(
             ));
         }
     }
+    let bare = reference
+        .strip_prefix("0x")
+        .or_else(|| reference.strip_prefix("0X"))
+        .unwrap_or(reference);
     // Never reserve a public hash on submission. Only a posted receipt counts.
     // PerPay Native v1 has no stable Alipay transaction ID to compare.
     if !alipay
@@ -137,8 +143,9 @@ pub(super) fn submit_tx(
             "SELECT EXISTS(SELECT 1 FROM market_topup_receipts r
         JOIN market_topup_orders o ON o.id=r.order_id
         WHERE o.status='credited' AND o.id<>?1 AND
-          CASE WHEN r.chain='solana' THEN r.tx_id=?2 ELSE lower(r.tx_id)=lower(?2) END)",
-            params![id, reference],
+          CASE WHEN r.chain='solana' THEN r.tx_id=?2
+            ELSE lower(r.tx_id) IN (lower(?2),lower(?3),'0x'||lower(?3)) END)",
+            params![id, reference, bare],
             |r| r.get::<_, bool>(0),
         )
         .map_err(db_error("check credited transfer"))?

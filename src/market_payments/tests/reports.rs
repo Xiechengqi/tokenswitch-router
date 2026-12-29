@@ -113,10 +113,13 @@ fn a_report_only_wakes_lookup_and_real_confirmation_credits_once() {
         ),
         1
     );
-    let err = submit_tx(&c, "3", "buyer", &HASH.to_uppercase()).unwrap_err();
-    assert!(
-        matches!(err,AppError::Coded{code:"TOPUP_PAYMENT_ALREADY_CREDITED",details,..} if details==serde_json::json!({}))
-    );
+    // The same transfer in capitals or without 0x is still the same transfer.
+    for same in [HASH.to_uppercase(), HASH[2..].to_owned()] {
+        let err = submit_tx(&c, "3", "buyer", &same).unwrap_err();
+        assert!(
+            matches!(err,AppError::Coded{code:"TOPUP_PAYMENT_ALREADY_CREDITED",details,..} if details==serde_json::json!({}))
+        );
+    }
     assert!(submit_tx(&c, "1", "buyer", HASH).is_err());
 }
 

@@ -379,6 +379,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Client 租约变化，可免费退租",
     },
     NotificationKind {
+        kind: "client_price_increase",
+        mandatory: true,
+        subject_en: "Your Client rent is going up",
+        subject_zh: "你租的 Client 要涨价了",
+    },
+    NotificationKind {
+        kind: "client_price_changed",
+        mandatory: false,
+        subject_en: "Your Client rent has changed",
+        subject_zh: "你租的 Client 租金有调整",
+    },
+    NotificationKind {
         kind: "client_lease_expiring",
         mandatory: true,
         subject_en: "Your Client rental is ending",
@@ -461,12 +473,7 @@ pub(crate) const KINDS: &[NotificationKind] = &[
     },
     receipt(crate::notification_kinds::TOPUP_REVIEW),
     receipt(crate::notification_kinds::TOPUP_NOT_FOUND),
-    NotificationKind {
-        kind: "topup_reversed",
-        mandatory: true,
-        subject_en: "Top-up reversed",
-        subject_zh: "充值已冲正",
-    },
+    receipt(crate::notification_kinds::TOPUP_REVERSED),
     NotificationKind {
         kind: "wallet_low_runway",
         mandatory: false,
@@ -734,13 +741,20 @@ pub(crate) fn owner_signal_tx(
         .map(|value| value.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
     let fingerprint = format!("market:{kind}:{entity_kind}:{entity_id}");
+    // Overlapping Pay history pages describe the same one-off event, even
+    // when the owner already dismissed its incident.
+    let source_event_id = if kind == "binance_possible_refund" {
+        fingerprint.clone()
+    } else {
+        Uuid::new_v4().to_string()
+    };
     let message = match details.get("summary").and_then(Value::as_str) {
         Some(summary) => summary.to_string(),
         None => format!("{} ({entity_kind} {entity_id})", signal.title),
     };
     crate::store::enqueue_operator_alert_signal_tx(
         conn,
-        &Uuid::new_v4().to_string(),
+        &source_event_id,
         &fingerprint,
         if resolved { "resolved" } else { "firing" },
         &format!("market_{kind}"),
@@ -1690,13 +1704,44 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
         "topup_review_required" | "topup_payment_not_found" => topup::copy(event, p),
-        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment" => {
+        "topup_closed_unpaid" if p["channel"] == "perpay" => Some(LocalizedCopy {
+            title_zh: "支付宝充值已关闭".into(),
+            title_en: "Alipay top-up closed".into(),
+            zh: "支付宝付款已核对。这笔充值未入账，余额不变。".into(),
+            en: "We checked the Alipay payment. No wallet credit was added. Your balance is unchanged.".into(),
+        }),
+        "topup_credited_received"
+        | "topup_refunded"
+        | "topup_duplicate_payment"
+        | "topup_reversed" => {
             use crate::notification_kinds::{describe, fill};
             let copy = &describe(event)?.copy;
             let money = |k: &str| {
                 let cents = p[k].as_i64().unwrap_or_default();
                 format!("${}.{:02}", cents / 100, cents % 100)
             };
+            if event == "topup_reversed" {
+                // Old receipts carry only gross amountMinor. Never present it as a debit.
+                let (channel_zh, channel_en) = match p["channel"].as_str()? {
+                    "binance_pay" => ("币安", "Binance Pay"),
+                    "dujiaopay" => ("DujiaoPay ", "DujiaoPay"),
+                    "perpay" => ("支付宝", "Alipay"),
+                    _ => return None,
+                };
+                let reference = email::field(p, "reference")?;
+                p["fromWalletMinor"].as_i64()?;
+                p["remainingCreditMinor"].as_i64()?;
+                let facts = |channel: &str| {
+                    json!({"channel":channel, "reference":reference,
+                        "debit":money("fromWalletMinor"),"remaining":money("remainingCreditMinor")})
+                };
+                return Some(LocalizedCopy {
+                    title_zh: copy.title_zh.into(),
+                    title_en: copy.title_en.into(),
+                    zh: fill(copy.summary_zh, &facts(channel_zh)),
+                    en: fill(copy.summary_en, &facts(channel_en)),
+                });
+            }
             let text = |k: &str| {
                 p[k].as_str()
                     .and_then(email::clean_text)
@@ -1704,6 +1749,24 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             };
             let facts = json!({"credit":money("creditMinor"), "fee":money("feeMinor"),
                 "ordered":text("ordered"), "received":text("received"), "reference":text("reference")});
+            if p["channel"] == "perpay" {
+                let mut facts = facts;
+                // The sign is added here: stored payload text is limited to ASCII.
+                if let Some(fen) = p["receivedFen"].as_i64() {
+                    facts["received"] = json!(format!("¥{}.{:02}", fen / 100, fen % 100));
+                }
+                let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
+                    ("支付宝付款已退回", "Alipay payment returned",
+                     "支付宝付款已退回，未入账。退款编号为 {reference}。",
+                     "Your Alipay payment was returned. No wallet credit was added. Refund reference {reference}.")
+                } else {
+                    ("支付宝充值已更正", "Alipay top-up corrected",
+                     "支付宝实收 {received}。扣除维护费 {fee}，已入账 {credit}。",
+                     "We received {received} via Alipay and credited {credit} after a {fee} maintenance fee.")
+                };
+                return Some(LocalizedCopy { title_zh: title_zh.into(), title_en: title_en.into(),
+                    zh: fill(zh, &facts), en: fill(en, &facts) });
+            }
             if p["channel"] == "dujiaopay" {
                 let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
                     (
@@ -1851,6 +1914,9 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         | "client_lease_restored"
         | "client_lease_exit_free"
         | "client_lease_expiring"
+        | "client_price_increase"
+        | "client_price_changed"
+        | "client_price_decision"
         | "client_termination_settled"
         | "renewal_upcoming_shortfall" => client::copy(event, p),
         _ => renewal::copy(event, p).or_else(|| updates::copy(event, p)),

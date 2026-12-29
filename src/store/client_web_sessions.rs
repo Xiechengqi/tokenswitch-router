@@ -123,7 +123,9 @@ pub(crate) enum InstallationLease {
 /// (r), listing (l), and matching public host (p).
 pub(crate) const WORKSPACE_ACCESS: &str = "r.state='active' AND r.cutoff_at IS NULL
     AND r.released_at IS NULL AND r.grant_until>unixepoch() AND p.lifecycle='active'
-    AND (r.management_version<2 OR l.exclusive_management)";
+    AND (r.management_version<2 OR l.exclusive_management)
+    AND NOT EXISTS(SELECT 1 FROM market_platform_contracts k WHERE k.product_kind='client_host'
+        AND k.product_ref=r.id AND k.status='suspended')";
 
 impl AppStore {
     /// The Client's open lease, if any. A lease that rents the Client's own

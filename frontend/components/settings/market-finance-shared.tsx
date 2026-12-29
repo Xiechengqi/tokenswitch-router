@@ -13,6 +13,15 @@ type Translate = (key: MessageKey, values?: Record<string, string | number>) => 
 
 /** Localized message for an Owner action failure. */
 export function ownerErrorText(t: Translate, cause: unknown) {
+  if (cause instanceof ApiError) {
+    if (cause.status === 429 && /password/i.test(cause.message)) return t("auth.password.rateLimited");
+    switch (cause.code) {
+      case "topup_refund_unconfirmed": return t("settings.marketFinance.topupRecovery.unconfirmed");
+      case "topup_refund_incoming": return t("settings.marketFinance.topupRecovery.incoming");
+      case "topup_refund_exceeds_remaining": return t("settings.marketFinance.topupRecovery.exceedsRemaining");
+      case "topup_refund_reused": return t("settings.marketFinance.topupRecovery.reused", { order: String(cause.details?.orderId ?? "—") });
+    }
+  }
   // A coded 403 (password missing, device signature…) has its own cause; only
   // the bare role check means this account is not the Router owner.
   const walletKey = cause instanceof ApiError && cause.code ? `walletError.${cause.code}` : "";

@@ -53,7 +53,8 @@ function CheckoutRedirect() {
           setBinanceOrder(true);
           return;
         }
-        if (order.orderMode === "direct" || topupResult(order)) {
+        if (order.orderMode === "direct" || topupResult(order) || (order.perpay && order.buyerView?.state === "closed")) {
+          // A hosted payment with a result uses the same read-only status and receipt.
           setDirectOrder(order);
           return;
         }

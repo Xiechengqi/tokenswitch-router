@@ -12,7 +12,7 @@ export type PerpayOrder = {
   journalId: string | null; error: string | null; rateMicros: number; reversedMinor: number; eventId: string | null;
   relatedOrderId: string | null; failures: number; userId: string; availableMinor: number;
   refundRef: string | null; refundMinor: number | null; checkout: string | null; refund: string | null; notifiedVersion: number;
-  lastActor: string | null; lastReason: string | null;
+  lastActor: string | null; lastReason: string | null; correctionOrderId: string | null;
 };
 export type PerpaySummary = {
   channel: MarketPaymentChannel | null; config?: PerpayConfig; routerOrigin: string; notifyUrl?: string;
@@ -25,9 +25,15 @@ export type PerpaySummary = {
 };
 export type PerpayDecision = {
   action: "check" | "credit" | "refund" | "reverse" | "resolve"; expectedVersion: number; expectedReceivedFen: number | null;
+  creditReceived?: boolean;
   evidence?: string; reason?: string; relatedOrderId?: string; unassignedConfirmed?: boolean; amountMinor?: number; expectedShortfallMinor?: number;
 };
 export type PerpayPreview = { principalMinor?: number; feeMinor?: number; shortfallMinor?: number; fromWalletMinor?: number; blocked?: boolean };
+type CreditBlock = "terms" | "amount" | "manual" | "risk" | "frozen";
+export type PerpayComparison = {
+  dueFen: number; receivedFen: number; creditMinor: number; feeMinor: number;
+  receivedBlock: CreditBlock | null; orderBlock: CreditBlock | "short" | null;
+};
 export type PerpayMode = MarketPaymentChannelRollout | "pause" | "resume";
 
 async function request<T>(path: string, body?: unknown, method = "PUT") {
@@ -51,6 +57,11 @@ export function perpayMode(mode: PerpayMode, expectedVersion: number) {
 }
 export function perpayDecide(order: string, decision: PerpayDecision, dryRun: boolean) {
   return request<PerpayPreview>("/orders/" + encodeURIComponent(order), { ...decision, dryRun }, "POST");
+}
+export function perpayCompare(order: PerpayOrder) {
+  return request<PerpayComparison>("/orders/" + encodeURIComponent(order.id), {
+    action: "credit", expectedVersion: order.version, expectedReceivedFen: order.receivedFen, dryRun: true,
+  }, "POST");
 }
 export function perpayEvent(id: string) {
   return request<{ eventId: string; orderId: string; eventType: string; version: number }>("/events/" + encodeURIComponent(id));
