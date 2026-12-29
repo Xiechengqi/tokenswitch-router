@@ -108,8 +108,8 @@ fn later_workers_finish_pending_starts_once_from_the_original_watch() {
         .unwrap();
     }
     c.execute(
-        "INSERT INTO share_daily_outages VALUES('down',?1,?2,'share_offline')",
-        params![seen - 21_000, AT + 1_000],
+        "INSERT INTO share_daily_outages VALUES('down',?1,NULL,'share_offline')",
+        params![seen - 21_000],
     )
     .unwrap();
     let mut first = Tracker::new(AT);
