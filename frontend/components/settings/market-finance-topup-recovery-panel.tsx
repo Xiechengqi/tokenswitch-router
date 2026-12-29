@@ -1,5 +1,6 @@
 "use client";
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import Link from "next/link";
 import { CreditInfo } from "./market-finance-receipts";
@@ -256,7 +257,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
         </Button>
       </div>
       {loading ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t("common.loading")}</p> : null}
-      {error ? <Alert status="danger" role="alert">{error}</Alert> : null}
+      {error ? <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert> : null}
       {notice ? <Alert status="success" role="status">{notice}</Alert> : null}
       {!loading && !topups.length ? <p className="text-sm text-muted-foreground">{t("settings.marketFinance.topupRecovery.empty")}</p> : null}
       {topups.length ? <ul className="grid gap-2">

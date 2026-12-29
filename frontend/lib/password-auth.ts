@@ -53,6 +53,7 @@ export const passwordErrorKeys = {
   password_policy: "auth.password.policy",
   password_busy: "auth.password.busy",
   password_rate_limited: "auth.password.rateLimited",
+  PASSWORD_RATE_LIMITED: "auth.password.rateLimited",
   password_session_changed: "auth.password.sessionChanged",
 } as const;
 

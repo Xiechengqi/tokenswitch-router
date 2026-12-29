@@ -137,10 +137,13 @@ pub(crate) async fn browser_code(
     .unwrap();
 }
 
+/// Attempts that still count as guesses; settled ones do not.
 pub(crate) fn attempts(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COUNT(*) FROM auth_password_attempts", [], |r| {
-        r.get(0)
-    })
+    conn.query_row(
+        "SELECT COUNT(*) FROM auth_password_attempts WHERE id NOT LIKE 'ok:%'",
+        [],
+        |r| r.get(0),
+    )
     .unwrap()
 }
 
@@ -271,7 +274,7 @@ async fn setup_login_change_cli_reset_and_refresh_revocation() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("password_proof_required"));
-    assert_eq!(attempts(&*store.conn.lock().await), 2);
+    assert_eq!(attempts(&*store.conn.lock().await), 0);
     let changed = store
         .update_password(
             &config,
@@ -286,6 +289,7 @@ async fn setup_login_change_cli_reset_and_refresh_revocation() {
         .unwrap();
     assert!(changed.password.as_ref().unwrap().proof_required);
     assert_eq!(changed.password.as_ref().unwrap().version, 2);
+    assert_eq!(attempts(&*store.conn.lock().await), 0);
     for token in [&setup.access_token, &password_login.access_token] {
         assert!(
             store
@@ -479,6 +483,180 @@ async fn cli_cannot_create_verify_or_enable_accounts_and_stale_versions_fail() {
     );
     tx.commit().unwrap();
     assert_eq!(status(&conn, &session.email).unwrap().version, 1);
+}
+
+// Keep the real verifier and use a low-cost Argon2 credential for the loops.
+pub(crate) fn seed_password(conn: &Connection, user: &str) {
+    let hash = Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        ArgonParams::new(64, 1, 1, None).unwrap(),
+    )
+    .hash_password(b"first6", &SaltString::generate(&mut OsRng))
+    .unwrap()
+    .to_string();
+    conn.execute(
+        "INSERT INTO user_password_credentials VALUES(?1,?2,?3)",
+        params![user, hash, Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn successful_logins_release_only_their_own_slots() {
+    let _hash = HASH_TEST_LOCK.lock().await;
+    let (store, config, key) = fixture();
+    let actor = seed(&store, &key).await;
+    seed_password(&*store.conn.lock().await, &actor.user_id);
+    let login = |password: &str| {
+        store.password_login(&config, request(&key, &actor.email, password), metadata())
+    };
+    for _ in 0..9 {
+        assert_eq!(
+            login("wrong0").await.unwrap_err().code(),
+            Some("password_invalid")
+        );
+    }
+    let ids = |conn: &Connection| {
+        conn.query_row(
+            "SELECT group_concat(id) FROM (SELECT id FROM auth_password_attempts WHERE id NOT LIKE 'ok:%' ORDER BY id)",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let failed = ids(&*store.conn.lock().await);
+    for _ in 0..30 {
+        login("first6").await.unwrap();
+    }
+    assert_eq!(ids(&*store.conn.lock().await), failed);
+    assert_eq!(
+        login("wrong0").await.unwrap_err().code(),
+        Some("password_invalid")
+    );
+    for password in ["wrong0", "first6"] {
+        assert_eq!(
+            login(password).await.unwrap_err().code(),
+            Some("PASSWORD_RATE_LIMITED")
+        );
+    }
+    let conn = store.conn.lock().await;
+    assert_eq!(attempts(&conn), 10);
+    conn.execute(
+        "UPDATE auth_password_attempts SET created_at=?1 WHERE id=?2",
+        params![
+            (Utc::now() - Duration::minutes(15)).to_rfc3339(),
+            failed.split(',').next().unwrap()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    login("first6").await.unwrap();
+    assert_eq!(attempts(&*store.conn.lock().await), 9);
+}
+
+#[tokio::test]
+async fn concurrent_bad_logins_cannot_pass_ten_reservations() {
+    let _hash = HASH_TEST_LOCK.lock().await;
+    let (store, config, key) = fixture();
+    let actor = seed(&store, &key).await;
+    seed_password(&*store.conn.lock().await, &actor.user_id);
+    let results =
+        futures_util::future::join_all((0..20).map(|_| {
+            store.password_login(&config, request(&key, &actor.email, "wrong0"), metadata())
+        }))
+        .await;
+    let mut verified = 0;
+    let mut limited = 0;
+    for result in results {
+        match result.unwrap_err().code() {
+            Some("password_invalid") => verified += 1,
+            Some("PASSWORD_RATE_LIMITED") => limited += 1,
+            Some("password_busy") => (), // The worker pool can fill after reservation.
+            _ => panic!("unexpected login error"),
+        }
+    }
+    assert!((1..=10).contains(&verified));
+    assert_eq!(limited, 10);
+    assert_eq!(attempts(&*store.conn.lock().await), 10);
+}
+
+#[tokio::test]
+async fn retry_after_tracks_the_last_full_budget_to_reopen() {
+    use axum::response::IntoResponse;
+    let conn = crate::test_support::database().unwrap();
+    let start = Utc::now();
+    let reserve = |time| reserve_attempt(&conn, "a@example.test", "ip", "device", time);
+    for _ in 0..10 {
+        reserve(start).unwrap();
+    }
+    for (ms, expected) in [(0, 900), (120_001, 780), (899_999, 1)] {
+        let error = reserve(start + Duration::milliseconds(ms)).unwrap_err();
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], expected.to_string());
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "PASSWORD_RATE_LIMITED");
+        assert_eq!(body["details"], json!({"retryAfterSeconds":expected}));
+    }
+    reserve(start + Duration::seconds(900)).unwrap();
+    // A separate device fills later than the pair. Both must have a free slot.
+    for i in 0..20 {
+        reserve_attempt(
+            &conn,
+            &format!("user-{i}"),
+            "other",
+            "shared",
+            start + Duration::seconds(910),
+        )
+        .unwrap();
+    }
+    for _ in 1..10 {
+        reserve(start + Duration::seconds(920)).unwrap();
+    }
+    let response = reserve_attempt(
+        &conn,
+        "a@example.test",
+        "ip",
+        "shared",
+        start + Duration::seconds(930),
+    )
+    .unwrap_err()
+    .into_response();
+    assert_eq!(response.headers()["retry-after"], "880");
+}
+
+/// A known password must not keep the hashing workers busy without end, and
+/// the correct entries must not eat into anybody's guesses.
+#[test]
+fn settled_attempts_leave_guesses_alone_but_stay_bounded() {
+    let conn = crate::test_support::database().unwrap();
+    let now = Utc::now();
+    let settle = |email: &str, source: &str| {
+        reserve_attempt(&conn, email, source, "device", now)
+            .and_then(|id| release_attempt_tx(&conn, &id))
+    };
+    for _ in 0..200 {
+        settle("a@example.test", "ip").unwrap();
+    }
+    assert_eq!(attempts(&conn), 0);
+    let error = settle("a@example.test", "elsewhere").unwrap_err();
+    assert_eq!(error.code(), Some("PASSWORD_RATE_LIMITED"));
+    for _ in 0..10 {
+        reserve_attempt(&conn, "b@example.test", "ip", "device", now).unwrap();
+    }
+    assert!(reserve_attempt(&conn, "b@example.test", "ip", "device", now).is_err());
+    for _ in 0..190 {
+        settle("c@example.test", "ip").unwrap();
+    }
+    assert!(settle("d@example.test", "ip").is_err());
+    settle("d@example.test", "elsewhere").unwrap();
+    let later = now + Duration::minutes(15);
+    reserve_attempt(&conn, "a@example.test", "ip", "device", later).unwrap();
+    assert_eq!(attempts(&conn), 1);
 }
 
 #[test]
@@ -1442,7 +1620,7 @@ async fn recent_email_login_covers_setup_and_change_but_never_ignores_supplied_p
         .unwrap_err();
     assert_eq!(error.code(), Some("password_proof_required"));
     let conn = store.conn.lock().await;
-    assert_eq!(attempts(&conn), 4);
+    assert_eq!(attempts(&conn), 2);
     assert_eq!(status(&conn, &session.email).unwrap().version, 2);
     assert!(
         get_session_by_access_hash(&conn, &session.access_token_hash)
@@ -1502,13 +1680,7 @@ async fn wrong_current_password_costs_one_attempt_and_the_eleventh_is_limited() 
         .update_password(&config, &session, wrong(), "ip")
         .await
         .unwrap_err();
-    assert!(matches!(
-        error,
-        AppError::RateLimited {
-            retry_after_secs: 900,
-            ..
-        }
-    ));
+    assert_eq!(error.code(), Some("PASSWORD_RATE_LIMITED"));
     let conn = store.conn.lock().await;
     assert_eq!(attempts(&conn), 10);
     assert_eq!(status(&conn, &session.email).unwrap().version, 0);

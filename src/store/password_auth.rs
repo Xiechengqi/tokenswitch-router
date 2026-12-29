@@ -292,56 +292,81 @@ pub(crate) fn status(conn: &Connection, email: &str) -> Result<PasswordStatus, A
     })
 }
 
+/// Counts one password check before it runs. The caller settles it with
+/// `release_attempt_tx` once the password proved right; every other outcome,
+/// a crash included, stays counted against the guessing budgets.
+///
+/// Settled rows stay for the window under an `ok:` id. They no longer use up
+/// guesses, yet they cap how often one account or address can occupy the two
+/// hashing workers with a password it knows.
 pub(crate) fn reserve_attempt(
     conn: &Connection,
     email: &str,
     source: &str,
     device: &str,
     now: DateTime<Utc>,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     let email = hash_token(email);
     let source = hash_token(source);
-    let cutoff = (now - Duration::minutes(15)).to_rfc3339();
-    let (pair, account, ip, device_count, total): (i64, i64, i64, i64, i64) = conn
+    let window = Duration::minutes(15);
+    let cutoff = (now - window).to_rfc3339();
+    // Each full budget frees a slot when its oldest attempt expires. If
+    // several are full, the last of those expiries determines Retry-After.
+    let oldest: Option<String> = conn
         .query_row(
-            "SELECT
-             (SELECT COUNT(*) FROM auth_password_attempts WHERE email_hash=?1 AND source_hash=?2 AND created_at>=?4),
-             (SELECT COUNT(*) FROM auth_password_attempts WHERE email_hash=?1 AND created_at>=?4),
-             (SELECT COUNT(*) FROM auth_password_attempts WHERE source_hash=?2 AND created_at>=?4),
-             (SELECT COUNT(*) FROM auth_password_attempts WHERE device_id=?3 AND created_at>=?4),
-             (SELECT COUNT(*) FROM auth_password_attempts WHERE created_at>=?4)",
+            "SELECT MAX(oldest) FROM (
+            SELECT MIN(created_at) AS oldest FROM auth_password_attempts
+                WHERE email_hash=?1 AND source_hash=?2 AND created_at>?4 AND id NOT LIKE 'ok:%' HAVING COUNT(*)>=10
+            UNION ALL SELECT MIN(created_at) FROM auth_password_attempts
+                WHERE email_hash=?1 AND created_at>?4 AND id NOT LIKE 'ok:%' HAVING COUNT(*)>=100
+            UNION ALL SELECT MIN(created_at) FROM auth_password_attempts
+                WHERE source_hash=?2 AND created_at>?4 AND id NOT LIKE 'ok:%' HAVING COUNT(*)>=60
+            UNION ALL SELECT MIN(created_at) FROM auth_password_attempts
+                WHERE device_id=?3 AND created_at>?4 AND id NOT LIKE 'ok:%' HAVING COUNT(*)>=20
+            UNION ALL SELECT MIN(created_at) FROM auth_password_attempts
+                WHERE created_at>?4 AND id NOT LIKE 'ok:%' HAVING COUNT(*)>=2000
+            UNION ALL SELECT MIN(created_at) FROM auth_password_attempts
+                WHERE email_hash=?1 AND created_at>?4 HAVING COUNT(*)>=200
+            UNION ALL SELECT MIN(created_at) FROM auth_password_attempts
+                WHERE source_hash=?2 AND created_at>?4 HAVING COUNT(*)>=400
+        )",
             params![email, source, device, cutoff],
-            |r| {
-                Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
-                ))
-            },
+            |r| r.get(0),
         )
         .map_err(|e| AppError::Internal(format!("read password attempt limits failed: {e}")))?;
-    // Email OTP remains usable even if a distributed attack exhausts password limits.
-    // The global budget also bounds this persistent table during a flood.
-    if pair >= 10 || account >= 100 || ip >= 60 || device_count >= 20 || total >= 2000 {
-        return Err(AppError::RateLimited {
+    if let Some(oldest) = oldest {
+        let start = DateTime::parse_from_rfc3339(&oldest)
+            .map_err(|_| AppError::Internal("invalid password attempt time".into()))?;
+        let retry_after_secs = (window.num_seconds()
+            - now.signed_duration_since(start).num_seconds())
+        .clamp(1, window.num_seconds());
+        return Err(AppError::Coded {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "PASSWORD_RATE_LIMITED",
             message: "Too many password attempts. Try again later or use an email code.".into(),
-            retry_after_secs: 900,
+            details: serde_json::json!({"retryAfterSeconds": retry_after_secs}),
         });
     }
     conn.execute(
-        "DELETE FROM auth_password_attempts WHERE created_at<?1",
+        "DELETE FROM auth_password_attempts WHERE created_at<=?1",
         params![cutoff],
     )
     .map_err(|e| AppError::Internal(format!("prune password attempts failed: {e}")))?;
+    let id = Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO auth_password_attempts VALUES(?1,?2,?3,?4,?5)",
-        params![
-            Uuid::new_v4().to_string(),
-            email,
-            source,
-            device,
-            now.to_rfc3339()
-        ],
+        params![id, email, source, device, now.to_rfc3339()],
     )
     .map_err(|e| AppError::Internal(format!("record password attempt failed: {e}")))?;
+    Ok(id)
+}
+
+/// Only the transaction recording a successful authentication may release its slot.
+pub(crate) fn release_attempt_tx(conn: &Connection, id: &str) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE auth_password_attempts SET id='ok:'||id WHERE id=?1",
+        params![id],
+    )?;
     Ok(())
 }
 
@@ -488,7 +513,7 @@ impl AppStore {
             return Err(invalid_password());
         }
         let now = Utc::now();
-        let (user, hash) = {
+        let (user, hash, attempt) = {
             let conn = self.conn.lock().await;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -517,7 +542,7 @@ impl AppStore {
                 &input.nonce,
                 now,
             )?;
-            reserve_attempt(
+            let attempt = reserve_attempt(
                 &tx,
                 &email,
                 metadata.ip.as_deref().unwrap_or("unknown"),
@@ -534,7 +559,7 @@ impl AppStore {
                 .map_err(|e| AppError::Internal(format!("read password credential failed: {e}")))?;
             tx.commit()
                 .map_err(|e| AppError::Internal(format!("reserve password login failed: {e}")))?;
-            (user, hash)
+            (user, hash, attempt)
         };
         let valid = check_password(password, hash).await?;
         let Some(user) = user.filter(|u| u.has_password) else {
@@ -573,6 +598,7 @@ impl AppStore {
             params![email, now.to_rfc3339()],
         )
         .map_err(|e| AppError::Internal(format!("update password login time failed: {e}")))?;
+        release_attempt_tx(&tx, &attempt)?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit password login failed: {e}")))?;
         Ok(response)
@@ -608,7 +634,7 @@ impl AppStore {
                     .filter(|s| s.access_expires_at > now && s.refresh_expires_at > now),
             )
         };
-        let (current, stored_hash) = {
+        let (current, stored_hash, attempt) = {
             let conn = self.conn.lock().await;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let current =
@@ -620,7 +646,7 @@ impl AppStore {
             if no_proof && state.proof_required {
                 return Err(missing_proof());
             }
-            reserve_attempt(
+            let attempt = reserve_attempt(
                 &tx,
                 &current.email,
                 source_ip,
@@ -638,7 +664,7 @@ impl AppStore {
                 None
             };
             tx.commit()?;
-            (current, stored_hash)
+            (current, stored_hash, attempt)
         };
         // Both Argon2 jobs run without the database lock.
         if let Some(password) = current_password {
@@ -690,6 +716,7 @@ impl AppStore {
             )?;
             inherit_login(tx, &session.session_id, &replacement.session_id)?;
             response.password = Some(session_state(tx, &replacement.session_id)?);
+            release_attempt_tx(tx, &attempt)?;
             Ok(response)
         };
         if let Some((code, device)) = email_code.zip(auth_device_id) {

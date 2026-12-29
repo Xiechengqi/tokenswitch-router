@@ -11,6 +11,7 @@
  *     finance owner and dispute handlers.
  * `?order=` opens one order and `?cardOrder=` narrows the cards to one order.
  * Old links (`orders`, `cards`, `redeem`, `audit`) map onto these in voucherMarketView. */
+import { MoneyError } from "@/components/wallet/money-error";
 import { FinanceHoldNotice } from "@/components/market/market-wallet-balance-provider";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { SellerSteps } from "@/components/market/seller-steps";
@@ -45,6 +46,7 @@ import {
   heading,
   useVText,
   useVoucherActions,
+  useVoucherErrorText,
   useVoucherPulse,
   type Actions,
 } from "./voucher-controls";
@@ -397,6 +399,7 @@ function SignedInMarket({
   const t = useVText();
   const { t: translate } = useLocaleText();
   const work = useVoucherActions(actor);
+  const errorText = useVoucherErrorText();
   const [access, setAccess] = React.useState<VoucherAccess | null>(null);
   const [accessError, setAccessError] = React.useState("");
   const [visitedSelling, setVisitedSelling] = React.useState(
@@ -440,13 +443,13 @@ function SignedInMarket({
         setAccessError("");
       })
       .catch((e) => {
-        if (live) setAccessError(e instanceof Error ? e.message : String(e));
+        if (live) setAccessError(errorText(e));
       });
     return () => {
       live = false;
     };
     // A pulse picks up a wallet pause or resume while Selling is open.
-  }, [work.revision, policyNonce]);
+  }, [work.revision, policyNonce, errorText]);
 
   // Tabs stay mounted while hidden (a selection, a filter or loaded pages
   // survive a tab switch); a pulse of 0 stops a hidden view's polling, and
@@ -564,7 +567,7 @@ function SignedInMarket({
               />
             ) : accessError ? (
               <p role="alert" className={errorLine}>
-                {accessError}
+                <MoneyError>{accessError}</MoneyError>
               </p>
             ) : (
               <p

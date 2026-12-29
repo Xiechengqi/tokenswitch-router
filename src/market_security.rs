@@ -693,7 +693,7 @@ async fn confirm(
     let ip = crate::client_meta::extract_client_metadata(&headers, peer)
         .ip
         .unwrap_or_else(|| peer.ip().to_string());
-    let hash = {
+    let (hash, attempt) = {
         let conn = state.store.conn.lock().await;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -714,7 +714,7 @@ async fn confirm(
                 "confirmation expired; retry the operation",
             ));
         }
-        crate::store::password_auth::reserve_attempt(
+        let attempt = crate::store::password_auth::reserve_attempt(
             &tx,
             &actor.email,
             &ip,
@@ -731,7 +731,7 @@ async fn confirm(
             .map_err(db_error("read password credential"))?;
         tx.commit()
             .map_err(db_error("commit confirmation attempt"))?;
-        hash
+        (hash, attempt)
     };
     let Some(hash) = hash else {
         return Err(denied(
@@ -774,6 +774,7 @@ async fn confirm(
         json!({"method":"password","proofId":actor.financial_proof_id}),
         &time,
     )?;
+    crate::store::password_auth::release_attempt_tx(&tx, &attempt)?;
     tx.commit()
         .map_err(db_error("commit financial confirmation"))?;
     Ok((no_store(), Json(json!({"stepupId":input.challenge_id}))))
@@ -802,6 +803,112 @@ mod tests {
     }
     fn completed(conn: &Connection, a: &AuthSession, id: &str, risk: &str) {
         conn.execute("INSERT INTO market_password_confirmations(id,user_id,session_id,binding,risk,expires_at,completed_at,created_at) VALUES(?1,?2,?3,'binding',?4,'2100-01-01','2020-01-01','2020-01-01')",params![id,a.user_id,a.session_id,risk]).unwrap();
+    }
+
+    async fn confirmation_fixture() -> ServerState {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let state = proxy_test_state(&proxy_test_config("password-confirm"), Default::default());
+        let conn = state.store.conn.lock().await;
+        let actor = crate::market_finance_auth::test_session(&conn, "owner");
+        conn.execute(
+            "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+            params![crate::store::hash_token("test-owner"), actor.session_id],
+        )
+        .unwrap();
+        crate::store::password_auth::tests::seed_password(&conn, &actor.user_id);
+        drop(conn);
+        state
+    }
+
+    async fn try_confirm(state: &ServerState, password: &str) -> Result<(), AppError> {
+        let id = Uuid::new_v4().to_string();
+        state.store.conn.lock().await.execute(
+            "INSERT INTO market_password_confirmations(id,user_id,session_id,binding,risk,expires_at,created_at)
+             VALUES(?1,'owner','session-owner','binding','immediate','2100-01-01','2020-01-01')",
+            params![id],
+        ).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-owner".parse().unwrap());
+        confirm(
+            State(state.clone()),
+            ConnectInfo("192.0.2.1:1234".parse().unwrap()),
+            headers,
+            Json(ConfirmInput {
+                challenge_id: id,
+                password: Zeroizing::new(password.into()),
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn thirty_successful_confirmations_keep_only_the_failed_attempt() {
+        let _hash = crate::store::password_auth::HASH_TEST_LOCK.lock().await;
+        let state = confirmation_fixture().await;
+        assert_eq!(
+            try_confirm(&state, "wrong0").await.unwrap_err().code(),
+            Some("FINANCIAL_PASSWORD_INVALID")
+        );
+        for _ in 0..30 {
+            try_confirm(&state, "first6").await.unwrap();
+        }
+        let conn = state.store.conn.lock().await;
+        assert_eq!(crate::store::password_auth::tests::attempts(&conn), 1);
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM market_password_confirmations WHERE completed_at IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            30
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_confirmation_finish_keeps_the_reservation() {
+        let _hash = crate::store::password_auth::HASH_TEST_LOCK.lock().await;
+        // Change state between the initial check and the final transaction,
+        // without relying on thread scheduling or the duration of Argon2.
+        for (trigger, expected) in [
+            (
+                "AFTER INSERT ON auth_password_attempts BEGIN UPDATE market_password_confirmations SET expires_at='2020-01-02'; END",
+                "FINANCIAL_CHALLENGE_EXPIRED",
+            ),
+            (
+                "AFTER INSERT ON auth_password_attempts BEGIN UPDATE user_sessions SET revoked_at='2020-01-02'; END",
+                "revoked",
+            ),
+            (
+                "AFTER INSERT ON auth_password_attempts BEGIN UPDATE users SET auth_version=auth_version+1 WHERE id='owner'; END",
+                "changed",
+            ),
+            (
+                "BEFORE UPDATE ON auth_password_attempts BEGIN SELECT RAISE(ABORT,'write failed'); END",
+                "rollback",
+            ),
+        ] {
+            let state = confirmation_fixture().await;
+            state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute_batch(&format!("CREATE TEMP TRIGGER interrupt {trigger};"))
+                .unwrap();
+            let error = try_confirm(&state, "first6").await.unwrap_err();
+            match expected {
+                "revoked" | "changed" => assert!(matches!(error, AppError::Unauthorized(_))),
+                "rollback" => assert!(matches!(error, AppError::Internal(_))),
+                _ => assert_eq!(error.code(), Some(expected)),
+            }
+            let conn = state.store.conn.lock().await;
+            assert_eq!(crate::store::password_auth::tests::attempts(&conn), 1);
+            assert_eq!(conn.query_row(
+                "SELECT COUNT(*) FROM market_password_confirmations WHERE completed_at IS NOT NULL",
+                [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        }
     }
 
     #[test]

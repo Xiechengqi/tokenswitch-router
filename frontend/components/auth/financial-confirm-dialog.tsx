@@ -11,7 +11,7 @@ import { PasswordField } from "./password-field";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { WALLET_PRIMARY_BUTTON } from "@/components/market/wallet-primitives";
 import { registerFinancialConfirmHost, type FinancialPasswordRequest } from "@/lib/financial-confirm";
-import type { MessageKey } from "@/lib/i18n";
+import { moneyErrorText } from "@/lib/money-errors";
 
 type Pending = FinancialPasswordRequest & { resolve: (password: string | null) => void };
 
@@ -45,7 +45,7 @@ export function FinancialConfirmDialog({ onPasswordRequired }: { onPasswordRequi
     current?.resolve(value);
   };
 
-  const errorKey = pending?.error ? (`walletError.${pending.error}` as MessageKey) : null;
+  const error = pending?.error && moneyErrorText({ code: pending.error }, t);
   return (
     <Modal.Backdrop isOpen={!!pending} onOpenChange={(open) => { if (!open) finish(null); }}>
       <Modal.Container placement="center">
@@ -75,7 +75,7 @@ export function FinancialConfirmDialog({ onPasswordRequired }: { onPasswordRequi
                 autoComplete="current-password"
                 autoFocus
               />
-              {errorKey ? <p role="alert" className="text-sm text-destructive">{t(errorKey)}</p> : null}
+              {error ? <p role="alert" className="min-w-0 break-words text-sm text-destructive">{error}</p> : null}
               <p className="text-xs text-slate-500">{t("financialConfirm.forgot")}</p>
             </Modal.Body>
             <Modal.Footer className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">

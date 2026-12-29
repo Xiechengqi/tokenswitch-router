@@ -1,16 +1,14 @@
 "use client";
+import { MoneyError, useMoneyErrorText } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Check, Copy, Loader2, Minus, Plus } from "lucide-react";
 import { Button, toast } from "@heroui/react";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
-import { ApiError } from "@/lib/api";
-import { walletErrorText } from "@/lib/wallet-errors";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   faceLabel,
   money,
   voucherPrice,
-  voucherReopenReason,
   voucherRead,
   voucherWrite,
   type VoucherPage,
@@ -44,7 +42,7 @@ export const heading =
 export const emptyState =
   "rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500";
 export const errorLine =
-  "border-l-2 border-rose-400 bg-rose-50 px-3 py-2 text-sm text-rose-700";
+  "min-w-0 break-words border-l-2 border-rose-400 bg-rose-50 px-3 py-2 text-sm text-rose-700";
 /** A count beside a section heading; hidden at 0. */
 export function Count({
   value,
@@ -65,76 +63,6 @@ export function useVText() {
     (en: string, zh: string) => (locale === "zh-CN" ? zh : en),
     [locale],
   );
-}
-const errorZh: Record<string, string> = {
-  "Voucher record unavailable": "记录不可用。请核对卡密、归属及当前状态。",
-  "Wallet transfers are paused": "钱包已暂停转出，请稍后重试。",
-  "Outstanding voucher inventory limit exceeded":
-    "发行后的未兑面额将超过上限。",
-  "Insufficient available funds after service commitments":
-    "扣除到期服务款后，可用余额不足。",
-  "Shared wallet outflow limit exceeded": "超过钱包的单笔或当日共享转出额度。",
-  "Inventory or terms changed; refresh and review":
-    "库存或条款已变更，请刷新核对。",
-  "Listing terms changed": "卖家已更新挂售条款，请刷新核对。",
-  "Order changed; review the current state": "订单已更新，请重新核对状态。",
-  "Order changed; review the evidence":
-    "订单已有新记录，请刷新后重新核对证据。",
-  "Set up how buyers pay you before listing": "请先完成收款设置，再挂售。",
-  "Choose USD or CNY": "请选择美元或人民币。",
-  "The exchange rate is unavailable; try again later":
-    "人民币汇率暂时无法更新，请稍后再试。",
-  "The price moved with the exchange rate; review the new price":
-    "售价已随汇率变动，请核对新售价。",
-  "Select between 1 and 100 distinct cards": "请选择 1 到 100 张卡片。",
-  "Only unused cards show their code":
-    "只有未使用的卡片可以查看卡密，请刷新后核对。",
-  "Viewing these codes would exceed today's wallet outflow limit":
-    "查看这些卡密将超过钱包当日转出额度。",
-  "This voucher was already redeemed": "该卡密已被兑换。",
-  "This voucher is frozen for review": "该卡密已冻结，等待审核。",
-  "Too many incorrect voucher codes; try again in an hour":
-    "卡密输错次数过多，请一小时后再试。",
-  "Selling is suspended": "你的出售资格已暂停。",
-};
-/** Coded refusals that carry figures worth showing. */
-function codedErrorText(
-  e: ApiError,
-  t: (en: string, zh: string) => string,
-): string | undefined {
-  if (e.code === "VOUCHER_REOPEN_BLOCKED") return voucherReopenReason(e.details?.reason, t);
-  if (e.code === "VOUCHER_REOPEN_STOCK") {
-    const n = e.details?.missingCards, face = e.details?.faceMinor;
-    if (typeof n === "number" && typeof face === "number") return t(
-      `List ${n} more ${faceLabel(face)} ${n === 1 ? "voucher" : "vouchers"} before delivering.`,
-      `先再挂 ${n} 张 ${faceLabel(face)} 的卡，再来交卡。`,
-    );
-  }
-  if (e.code === "VOUCHER_REVEAL_LIMIT") {
-    const left = e.details?.remainingMinor;
-    return typeof left === "number"
-      ? t(
-          `Viewing these codes would exceed today's wallet outflow limit; ${money(left)} is left today. Choose fewer cards.`,
-          `查看这些卡密将超过钱包当日转出额度（今日还剩 ${money(left)}），请少选几张。`,
-        )
-      : undefined;
-  }
-  if (e.code === "VOUCHER_HANDED_OFF")
-    return t(
-      "A selected card was handed to someone off the platform. Take it back under “Handed off” first; listing it then voids the code they hold.",
-      "所选卡片中有一张已标记为交付第三方。请先在「已交付第三方」中收回；收回后再挂售，第三方手里的卡密会失效。",
-    );
-  if (e.code === "VOUCHER_HANDOFF_UNCONFIRMED")
-    return t(
-      "A selected card has an old export. Find it in your cards and confirm where the code went first.",
-      "所选卡片中有历史导出的卡密。请先在库存中确认卡密去向。",
-    );
-  if (e.code === "VOUCHER_CODE_UNAVAILABLE")
-    return t(
-      "A selected card is no longer unused, so its code cannot be shown. Refresh and review.",
-      "所选卡片中有一张已不是未使用状态，无法显示卡密，请刷新后核对。",
-    );
-  return undefined;
 }
 const orderDone: Record<string, [string, string]> = {
   paid: ["Payment declared", "已声明付款"],
@@ -208,78 +136,8 @@ function successText(
       return t("Saved", "已保存");
   }
 }
-const buyingErrors: Record<string, [string, string]> = {
-  VOUCHER_ORDER_LIMIT: [
-    "The face value or quantity exceeds your available purchase limit.",
-    "所选面额或张数超出当前可用购入额度。",
-  ],
-  VOUCHER_NEW_BUYER_EXPOSURE: [
-    "This seller’s reservation limit for new buyers is full.",
-    "该卖家可为新买家预留的额度已满。",
-  ],
-  VOUCHER_NO_INDEPENDENT_HANDLER: [
-    "No independent handler can resolve a dispute for this order.",
-    "这笔交易暂缺可裁决争议的独立处理人。",
-  ],
-  VOUCHER_BUYER_RESTRICTED: [
-    "New purchases are restricted after a verified false payment.",
-    "因已核实的虚假付款记录，当前账户暂时无法下新单。",
-  ],
-};
-/** Why the account cannot buy: too many unpaid orders pause buying until a
- * stated time; a verified false payment until it is corrected. */
-function buyingErrorText(
-  e: ApiError,
-  t: (en: string, zh: string) => string,
-): string | undefined {
-  const until = e.details?.until;
-  const limit = e.details?.limit;
-  if (
-    e.code === "VOUCHER_BUYER_RESTRICTED" &&
-    e.details?.reason === "unpaid" &&
-    typeof until === "string" &&
-    typeof limit === "number"
-  ) {
-    const at = new Date(until).toLocaleString();
-    return t(
-      `${limit} orders were cancelled or left unpaid within 24 hours. You can buy again after ${at}.`,
-      `24 小时内已有 ${limit} 笔订单取消或超时未付款，${at} 后可再下单。`,
-    );
-  }
-  const text = e.code ? buyingErrors[e.code] : undefined;
-  return text && t(...text);
-}
-/** Maps a failed voucher write to what the user reads, as `run` shows it. */
-export function useVoucherErrorText() {
-  const t = useVText();
-  const { locale, t: translate } = useLocaleText();
-  return (e: unknown) => {
-    const message = e instanceof Error ? e.message : String(e);
-    switch (message) {
-      case "Choose a price multiplier in hundredths":
-        return t("Enter a whole percentage of face value from 1% to 1000%.", "请填写面额的 1%–1000%，只填整数。");
-      case "Choose a price multiplier within the allowed range":
-        return t("Price outside the allowed range. Refresh and check the limits.", "售价超出允许范围，请刷新后核对。");
-      case "The lowest multiplier must not exceed the highest":
-        return t("The minimum price cannot exceed the maximum.", "最低售价不能高于最高售价。");
-    }
-    const coded =
-      e instanceof ApiError && (buyingErrorText(e, t) || codedErrorText(e, t));
-    if (coded) return coded;
-    if (
-      e instanceof ApiError &&
-      e.status === 429 &&
-      !(locale === "zh-CN" && errorZh[message])
-    )
-      return t(
-        "Too many requests. Wait a moment before trying again.",
-        "操作过于频繁，请稍后重试。",
-      );
-    return (
-      (locale === "zh-CN" && errorZh[message]) || walletErrorText(e, translate)
-    );
-  };
-}
+export { useMoneyErrorText as useVoucherErrorText };
+
 export function useVoucherActions(actor: string, admin = false) {
   const lock = React.useRef(false);
   const alive = React.useRef(true);
@@ -298,7 +156,7 @@ export function useVoucherActions(actor: string, admin = false) {
   /** Background refreshes (useVoucherPulse); unlike `revision`, never shows loading. */
   const [pulse, setPulse] = React.useState(0);
   const t = useVText();
-  const errorText = useVoucherErrorText();
+  const errorText = useMoneyErrorText();
   React.useEffect(() => {
     alive.current = true;
     return () => {
@@ -420,7 +278,7 @@ export function useClaimedError(work: Pick<Actions, "claim">) {
 export function Feedback({ work }: { work: Actions }) {
   return work.error && !work.claimed && !work.errorScope ? (
     <p role="alert" className={cn(errorLine, "break-words")}>
-      {work.error}
+      <MoneyError>{work.error}</MoneyError>
     </p>
   ) : null;
 }
@@ -543,6 +401,7 @@ export function useVoucherList<T>(
   /** A "Load more" in flight (the button stays, busy); "" loads the first page. */
   const [loadingMore, setLoadingMore] = React.useState(false);
   const { revision, pulse } = clockOf(clock);
+  const errorText = useMoneyErrorText();
   const generation = React.useRef(0);
   /** The filters last loaded; a write alone refetches without blanking the list. */
   const loaded = React.useRef<unknown>(null);
@@ -581,7 +440,7 @@ export function useVoucherList<T>(
         }
       } catch (e) {
         if (request === generation.current && !silent) {
-          setError(e instanceof Error ? e.message : String(e));
+          setError(errorText(e));
           setFailed(before);
         }
       } finally {
@@ -594,7 +453,7 @@ export function useVoucherList<T>(
         }
       }
     },
-    [view, admin, search, id, role, filters],
+    [view, admin, search, id, role, filters, errorText],
   );
   React.useEffect(() => {
     if (loaded.current !== load) {
@@ -642,7 +501,7 @@ export function PageEnd<T>({
           "flex flex-wrap items-center justify-between gap-2",
         )}
       >
-        <span className="min-w-0 break-words">{list.error}</span>
+        <MoneyError>{list.error}</MoneyError>
         <Button
           size="sm"
           variant="outline"
@@ -747,7 +606,7 @@ export function ScrollEnd<T>({
             "flex flex-wrap items-center justify-between gap-2",
           )}
         >
-          <span className="min-w-0 break-words">{list.error}</span>
+          <MoneyError>{list.error}</MoneyError>
           <Button
             size="sm"
             variant="outline"
@@ -810,6 +669,7 @@ export function useStatus() {
 /** One signed read (not a list), refetched after every write and, silently, on each pulse. */
 export function useVoucherView<T>(view: string, clock: VoucherClock) {
   const { revision, pulse } = clockOf(clock);
+  const errorText = useMoneyErrorText();
   const [data, setData] = React.useState<T | null>(null);
   const [error, setError] = React.useState("");
   const [loading, setLoading] = React.useState(true);
@@ -834,7 +694,7 @@ export function useVoucherView<T>(view: string, clock: VoucherClock) {
         })
         .catch((e) => {
           if (current() && !silent)
-            setError(e instanceof Error ? e.message : String(e));
+            setError(errorText(e));
         })
         .finally(() => {
           if (!current()) return;
@@ -842,7 +702,7 @@ export function useVoucherView<T>(view: string, clock: VoucherClock) {
           if (!silent) setLoading(false);
         });
     },
-    [view],
+    [view, errorText],
   );
   React.useEffect(() => {
     read(false);

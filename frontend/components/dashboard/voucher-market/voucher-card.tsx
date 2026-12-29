@@ -1,4 +1,5 @@
 "use client";
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Check, Copy, Lock, RefreshCw, RotateCw } from "lucide-react";
@@ -435,7 +436,7 @@ export function VoucherCard({
         </div>
       ) : code.kind === "error" ? (
         <div className="flex flex-wrap items-center gap-2">
-          <span className="min-w-0 text-sm text-rose-800">{code.message}</span>
+          <span className="min-w-0 text-sm text-rose-800"><MoneyError>{code.message}</MoneyError></span>
           {onRetryCode ? (
             <button
               type="button"

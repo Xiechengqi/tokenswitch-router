@@ -2,6 +2,7 @@
 
 /* Owner lookup of one user's wallet, Provider balances and recent activity. */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Loader2, Search } from "lucide-react";
@@ -74,7 +75,7 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
         </Button>
       </form>
       <div aria-live="polite" className="grid gap-3">
-        {error ? <Alert status="danger">{error}</Alert> : null}
+        {error ? <Alert status="danger"><MoneyError>{error}</MoneyError></Alert> : null}
         {notice ? <Alert status="success">{notice}</Alert> : null}
         {result ? (
           <div className="grid min-w-0 gap-4 rounded-2xl border border-border bg-card p-4 shadow-sm">

@@ -1,4 +1,5 @@
 "use client";
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import {
@@ -43,6 +44,7 @@ import {
   useStatus,
   useVText,
   useVoucherList,
+  useVoucherErrorText,
   type Actions,
 } from "./voucher-controls";
 import { readOrderRedeemable, redeemVoucherCardsQuietly } from "./voucher-redeem";
@@ -279,7 +281,7 @@ export function VoucherOrders({
   const linkStatus = id && !inList && !order && (
     error ? (
       <div role="alert" className={cn(errorLine, "flex flex-wrap items-center justify-between gap-2")}>
-        <span className="min-w-0 break-words">{error}</span>
+        <MoneyError>{error}</MoneyError>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" className={actionButton} onPress={detail.retry}>
             {t("Retry", "重试")}
@@ -461,6 +463,7 @@ function useOrderDetail(
   work: Pick<Actions, "revision" | "busy" | "claimed">,
 ) {
   const { revision } = work;
+  const errorText = useVoucherErrorText();
   const held = React.useRef(false);
   held.current = work.busy || work.claimed;
   const [nonce, setNonce] = React.useState(0);
@@ -492,7 +495,7 @@ function useOrderDetail(
           order: !denied && current?.id === id && current.admin === admin
             ? current.order
             : null,
-          error: e instanceof Error ? e.message : String(e),
+          error: errorText(e),
         }));
       }
     };
@@ -504,7 +507,7 @@ function useOrderDetail(
       live = false;
       clearInterval(timer);
     };
-  }, [id, admin, revision, nonce]);
+  }, [id, admin, revision, nonce, errorText]);
   return {
     read: read?.id === id && read.admin === admin ? read : null,
     retry: () => setNonce((n) => n + 1),
@@ -547,6 +550,7 @@ function OrderView({
 }) {
   const t = useVText();
   const { t: translate } = useLocaleText();
+  const errorText = useVoucherErrorText();
   const [showHistory, setShowHistory] = React.useState(false);
   const [withdrawVersion, setWithdrawVersion] = React.useState<number | null>(null);
   const hintId = React.useId(), checkId = React.useId();
@@ -624,7 +628,7 @@ function OrderView({
       work.refresh();
       if (work.actor) notifyMarketBalanceChanged(work.actor);
     } catch (cause) {
-      work.setError(cause instanceof Error ? cause.message : String(cause));
+      work.setError(errorText(cause));
     }
   };
   const readError = error ? (
@@ -632,14 +636,7 @@ function OrderView({
       role="alert"
       className={cn(errorLine, "flex flex-wrap items-center justify-between gap-2")}
     >
-      <span className="min-w-0 break-words">
-        {order
-          ? t(
-              `Could not refresh this order: ${error}`,
-              `订单刷新失败：${error}`,
-            )
-          : error}
-      </span>
+      <MoneyError>{order ? t(`Could not refresh this order: ${error}`, `订单刷新失败：${error}`) : error}</MoneyError>
       <Button size="sm" variant="outline" className={actionButton} onPress={onRetry}>
         {t("Retry", "重试")}
       </Button>
@@ -920,7 +917,7 @@ function OrderView({
       )}
       {writeError ? (
         <p role="alert" className={cn(errorLine, "break-words")}>
-          {writeError}
+          <MoneyError>{writeError}</MoneyError>
         </p>
       ) : null}
       {recovery?.operation === "deliver" && (

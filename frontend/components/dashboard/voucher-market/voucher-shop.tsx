@@ -3,6 +3,7 @@
  * States: loading · error · market closed · empty · listings · more pages.
  * Seller payment accounts are never listed. They appear on the order once the
  * buyer has reserved cards. */
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { MarketRefreshButton } from "../market-refresh-button";
 import { BalanceErrandRow, useBalanceErrandState } from "@/components/market/balance-errand-row";
@@ -81,6 +82,7 @@ async function currentListing(listing: Listing): Promise<{
  * stops replacing the longer list.
  */
 function useShopListings(face: number, revision: number, pulse: number) {
+  const errorText = useVoucherErrorText();
   const [market, setMarket] = React.useState<PublicVoucherMarket | null>(null);
   const [error, setError] = React.useState("");
   const [loading, setLoading] = React.useState(true);
@@ -114,7 +116,7 @@ function useShopListings(face: number, revision: number, pulse: number) {
         if (silent) setError("");
       } catch (e) {
         if (request === generation.current && !silent) {
-          setError(e instanceof Error ? e.message : String(e));
+          setError(errorText(e));
           setFailed(before);
         }
       } finally {
@@ -127,7 +129,7 @@ function useShopListings(face: number, revision: number, pulse: number) {
         }
       }
     },
-    [face],
+    [face, errorText],
   );
   React.useEffect(() => {
     // Only a new face filter blanks the cards; a write keeps them until the reload.
@@ -361,7 +363,7 @@ export function VoucherShop({
             "flex flex-wrap items-center justify-between gap-2",
           )}
         >
-          <span className="min-w-0 break-words">{error}</span>
+          <MoneyError>{error}</MoneyError>
           <Button
             size="sm"
             variant="outline"
@@ -515,6 +517,7 @@ function VoucherBuyDialog({
       alive.current = false;
     };
   }, []);
+  const errorText = useVoucherErrorText();
   const readLimit = React.useCallback(async () => {
     setCheckout(null);
     setLimitError("");
@@ -522,9 +525,9 @@ function VoucherBuyDialog({
       const next = await voucherRead<VoucherCheckout>("buyLimit", { id: opened.id });
       if (alive.current) setCheckout(next);
     } catch (e) {
-      if (alive.current) setLimitError(e instanceof Error ? e.message : String(e));
+      if (alive.current) setLimitError(errorText(e));
     }
-  }, [opened.id]);
+  }, [opened.id, errorText]);
   React.useEffect(() => {
     void readLimit();
   }, [readLimit]);
@@ -645,7 +648,7 @@ function VoucherBuyDialog({
                     {!checkout && !gone ? limitError ? (
                       <div className="flex flex-wrap items-center gap-2">
                         <span role="alert" className={errorLine}>
-                          {t("Could not read the purchase limit.", "暂无法读取本单可购额度。")} {limitError}
+                          {t("Could not read the purchase limit. ", "暂无法读取本单可购额度。")}<MoneyError>{limitError}</MoneyError>
                         </span>
                         <Button size="sm" variant="outline" className={actionButton} onPress={() => void readLimit()}>
                           {t("Retry", "重试")}
@@ -782,7 +785,7 @@ function VoucherBuyDialog({
               )}
               {work.error ? (
                 <p role="alert" className={cn(errorLine, "break-words")}>
-                  {work.error}
+                  <MoneyError>{work.error}</MoneyError>
                 </p>
               ) : null}
             </Modal.Body>

@@ -1,5 +1,6 @@
 "use client";
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { unavailableMethodsText } from "@/lib/topup-methods";
@@ -59,7 +60,7 @@ export function OfficialTopupSettings({ source, canEdit, marketOrders = false, o
     <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-semibold">{t("settings.wallet.marketRentals")}</h3>
       <div className="flex items-center gap-2 text-sm">{t(paused ? "settings.marketFinance.statusPaused" : "settings.marketFinance.statusOpen")}{pauseButton}</div></div>
     <p className="text-sm text-muted-foreground">{t("settings.marketFinance.pauseNote")}</p>
-    {error && <Alert status="danger">{error}</Alert>}
+    {error && <Alert status="danger"><MoneyError>{error}</MoneyError></Alert>}
   </section>;
 
   const availability = readiness.topupAvailability ?? "unknown";
@@ -106,6 +107,6 @@ export function OfficialTopupSettings({ source, canEdit, marketOrders = false, o
         </Button>
       </div>
     </details>}
-    {error && <Alert status="danger">{error}</Alert>}
+    {error && <Alert status="danger"><MoneyError>{error}</MoneyError></Alert>}
   </section>;
 }
