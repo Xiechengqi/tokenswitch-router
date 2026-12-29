@@ -334,7 +334,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 - `GET /v1/admin/metrics/snapshot` 的 `unavailable` 给出失效数据源，`projection` 包含待同步量、最早排队时间、连续与累计失败、最后成功检查与写入时间、回填状态及代理队列计数。没有流量时检查时间仍会推进。LLM 投影落后或回填期间，服务告警暂停用不完整数据判定恢复。事件历史从 `alert_transitions` 读取，按 transition ID 区分相同时间的多起事故。
 
 
-**连接模型**:业务读写保留单个 `Arc<Mutex<Connection>>`,外键开启、`busy_timeout = 5000ms`;local 模式额外启用 WAL。同步 facade 在专用 Tokio runtime 执行 libSQL async I/O,从而保持现有 store 的同步 SQL 边界。Turso 周期同步通过独立的 database handle 运行,健康快照通过共享原子状态读取,两者都不获取业务连接 mutex。
+**连接模型**。业务读写共用一个 `Arc<DatabaseLock>`。它封装原有的 `tokio::sync::Mutex<Connection>`，由 Tokio 负责排队和唤醒。外键开启，`busy_timeout = 5000ms`，local 模式额外启用 WAL。同步 facade 在专用 Tokio runtime 执行 libSQL async I/O，保持现有 store 的同步 SQL 边界。Turso 周期同步通过独立的 database handle 运行，健康快照通过共享原子状态读取，两者都不获取业务连接锁。
 
 **Schema 策略**:仅支持全新环境。空库首次启动在 `BEGIN IMMEDIATE` 事务中安装 `schema/0001_baseline.sql`,随后写入版本与 SHA-256 checksum。非空且没有迁移元数据的旧库、未知版本和 checksum 不匹配都会拒绝启动,不执行历史探测、补列或数据迁移。
 
@@ -372,7 +372,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 账户页提供双视角用量（只计 model + token，不算 cost）：
 
-- **Provider**：`owner_email` 下多 installation / share 的被消耗量 → `GET /v1/me/usage/provider`
+- **Provider**：`owner_email` 下多 installation / share 的被消耗量 → `GET /v1/me/usage/provider`。Share 有地址时返回 `subdomain`。调用方的可选字段 `kind` 标识 Token 市场（`tokenMarket`）或卖家本人（`owner`），其他调用方省略该字段。
 - **Consumer**：`user_email` 跨 share 的调用量 → `GET /v1/me/usage/consumer`
 - **用量卡片设置**：`GET/PATCH /v1/me/usage-card`；公开统计默认开启，卡片身份直接使用账号邮箱，公开 URL 使用稳定的用户 UUID
 - **Share 收藏**：`GET /v1/me/share-favorites`、`PUT/DELETE /v1/me/share-favorites/:share_id`；按会话邮箱存在 `user_share_favorites`（迁移 176），每个账户最多 500 个，已删除的 Share 读取时跳过。首页 Share 卡片星标和「收藏」范围页签使用它
@@ -532,10 +532,14 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 - 成功记录按完整地址保存在数据目录的 `router-entry.json`，Share 用通配域名。首次成功写入，同一地址之后最多每天更新一次。先写临时文件再改名。损坏或超过 4 KiB 的记录按空记录处理。从未成功的地址只提示服务器可能访问不了自己的域名。
 - 启用指标后，各入口连续失败 3 次分别触发严重告警 `router_entry_unreachable`。只有新检查能推进计数。重启后没有结果、只有一两次失败或只成功一次时，`unavailable` 保留旧事故。连续成功 2 次直接关闭。恢复通知中的中断时长取 `details.outageSecs`，从首次失败算到连续成功的第一次。通知写明地址、起始时间、原因和排查建议，链接指向 `/metrics/?tab=router`。Telegram 和 Bark 都关闭时，「指标 → 告警」顶部提供两个渠道的设置链接。
 
-「指标 → Router → 主数据库」在公网检查下方显示最近一次取锁等待和最近一小时的最长等待，数据来自快照的 `database.lastWaitMs` 和 `database.hourMaxMs`。内存里每分钟只留一个最大值，最多 60 个。没有数据时隐藏这一行。未响应时显示 `database.since` 对应的本地时间。
+「指标 → Router → 主数据库」在公网检查下方显示最近一次取锁等待和最近一小时的最长等待，数据来自快照的 `database.lastWaitMs` 和 `database.hourMaxMs`。前者是检查任务自己等的，后者取自下面的计时，包括全站每一次等待和中途放弃的等待。没有数据时隐藏这一行。未响应时显示 `database.since` 对应的本地时间。
 
+- 下方的「谁占用了主数据库」默认收起。快照的可选字段 `databaseLock` 给出统计起点、窗口秒数、占用比例、合计占用与等待毫秒数。统计不足一小时显示本地起始时间。展开后按其他请求累计等待时间降序显示前 10 处代码，等待相同再按合计占用降序排列。总数包含榜外位置。无数据时隐藏。
+- `src/database_lock.rs` 用单调时钟计时，按取锁调用处的文件和行号汇总。排队人数每次变化时，按此前人数乘以这段占用时间累计等待。两人各等一秒就计两秒，因此总等待可能超过一小时。取消即退出排队，`try_lock` 不排队。放锁到下一位实际取得锁之间的空档不计入任何位置。
+- 守卫先放锁再记账。每次完成的占用按释放所在分钟归桶，记录次数、合计占用、最长一次及其开始时间和累计等待。内存仅保留最近 60 个分钟桶，重启清零。快照在统计锁内只取各分钟桶的引用，在锁外合并、排序。单次占用满 1 秒写 WARN，包含代码位置、占用和等待毫秒数。同一位置每 60 秒最多一条，下一条带上期间省略的次数。服务器日志默认保留 7 天。
 - `src/database_watch.rs` 每 5 秒排队取一次 `AppStore.conn`，取到就释放，不执行 SQL。一次只排一个等待者。等待期间每 5 秒用单调时钟检查一次，取锁和告警入库并行轮询，关停时一起取消。
 - 同一次仍在进行的等待满 30 秒，检查任务在指标库的 `database` 范围内触发全站唯一的严重告警 `router_database_stuck`，无需等采样。每次长等待只记一次 ERROR，取到锁后记一次 WARN。连续 3 次在 5 秒内取到锁才关闭，中间慢一次重新计数。启动后尚无结论时保留原事故。和公网检查一样，`outageSecs` 从首次异常算到连续成功的第一次，重启不会重置原始起点。
+- 首次触发时，ERROR 和事故的 `details.blocker` 记录持有者的代码位置和已占用秒数。无人持有时记录队首位置和已等待秒数，排除检查任务自己。后续检查及重启保留首次证据。通知在处理建议后附上这条线索，仅接受 `src/…rs:行号` 格式的位置。没有线索或已恢复时省略。日志和告警均不记录 SQL、参数、账号或请求内容。
 - Telegram 和 Bark 的正文给出 UTC 起点和处理办法，链接指向 `/metrics/?tab=router`。先看服务器负载。负载高时等它降下来，负载不高时重启 Router，停止可能需要一两分钟。Router 不会自动重启。检查不改变 `/v1/healthz`。进程停止或运行时所有线程都被占住时无法自行告警。
 
 「指标 → 大模型」的总计、趋势、模型和 Share 排行、没成功的请求、模型替换共用一次只读事务。先用 `idx_llm_service_time` 读取窗口内的完成记录，再用 `idx_llm_request_metrics_ts` 补上窗口内开始、完成时间在窗口外的请求。每个请求只聚合一次。请求数、活跃模型和活跃 Share 按开始时间统计，其余按完成时间统计。成功、失败原因、用量覆盖等分类取自 `llm_analytics`。各组的 p95 直接从原始样本取值。

@@ -116,7 +116,7 @@ fn inline_pdf(doc: &Value) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct ShareCount {
-    pub conn: std::sync::Arc<tokio::sync::Mutex<Connection>>,
+    pub conn: std::sync::Arc<crate::database_lock::DatabaseLock>,
     pub id: String,
     pub share: String,
     pub installation: String,

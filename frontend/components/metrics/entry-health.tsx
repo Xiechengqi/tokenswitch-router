@@ -2,6 +2,8 @@ import type { useLocaleText } from "@/components/i18n/locale-provider";
 import type { AlertChannelState, MetricsSnapshot, RouterEntry } from "@/lib/types";
 import { ownerAlertEmailWorks, type OwnerAlertEmail } from "@/lib/alerting";
 import { formatDateTime, formatNumber } from "@/lib/utils";
+import { formatChartTime, percent } from "./metrics-utils";
+import { SimpleTable } from "./simple-table";
 
 type Text = Pick<ReturnType<typeof useLocaleText>, "locale" | "t">;
 
@@ -44,13 +46,17 @@ export function PublicEntries({ entries, locale, t }: Text & { entries?: RouterE
   );
 }
 
+function databaseDuration(ms: number, locale: Text["locale"], t: Text["t"]) {
+  if (ms < 1) return t("metrics.database.underOneMs");
+  if (ms < 1000) return t("metrics.database.ms", { value: ms });
+  if (ms < 60_000) return t("metrics.database.seconds", { value: formatNumber(Math.round(ms / 100) / 10, locale) });
+  const seconds = Math.round(ms / 1000);
+  return t("metrics.database.minutesSeconds", { minutes: formatNumber(Math.floor(seconds / 60), locale), seconds: seconds % 60 });
+}
+
 export function DatabaseHealth({ database, locale, t }: Text & Pick<MetricsSnapshot, "database">) {
   if (!database) return null;
-  const wait = (ms: number) => {
-    if (ms < 1) return t("metrics.database.underOneMs");
-    if (ms < 1000) return t("metrics.database.ms", { value: ms });
-    return t("metrics.database.seconds", { value: formatNumber(Math.round(ms / 100) / 10, locale) });
-  };
+  const wait = (ms: number) => databaseDuration(ms, locale, t);
   const stuck = "since" in database;
   return (
     <dl className="flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-1 rounded-xl border bg-card px-4 py-3">
@@ -61,6 +67,38 @@ export function DatabaseHealth({ database, locale, t }: Text & Pick<MetricsSnaps
           : t("metrics.database.healthy", { last: wait(database.lastWaitMs), peak: wait(database.hourMaxMs) })}
       </dd>
     </dl>
+  );
+}
+
+export function DatabaseLockDetails({ databaseLock, locale, t }: Text & Pick<MetricsSnapshot, "databaseLock">) {
+  if (!databaseLock?.top.length) return null;
+  const { busyRatio, since, windowSecs, top, waitedMs } = databaseLock;
+  const duration = (ms: number) => databaseDuration(ms, locale, t);
+  const values = { busy: percent(busyRatio * 100), wait: duration(waitedMs) };
+  return (
+    <details className="min-w-0 max-w-full rounded-xl border bg-card">
+      <summary className="cursor-pointer rounded-xl px-4 py-3 text-sm font-medium text-slate-700 tabular-nums [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+        {windowSecs < 3600
+          ? t("metrics.databaseLock.since", { ...values, time: formatChartTime(since, locale) })
+          : t("metrics.databaseLock.hour", values)}
+      </summary>
+      <div className="grid min-w-0 grid-cols-1 gap-2 px-4 pb-3">
+        <p className="text-sm text-slate-600">{t("metrics.databaseLock.note")}</p>
+        <div className="min-w-0 whitespace-nowrap tabular-nums">
+          <SimpleTable
+            empty={t("metrics.table.noData")}
+            headers={[
+              t("metrics.databaseLock.location"), t("metrics.databaseLock.count"), t("metrics.databaseLock.held"),
+              t("metrics.databaseLock.max"), t("metrics.databaseLock.maxAt"), t("metrics.databaseLock.waited"),
+            ]}
+            rows={top.map((row) => [
+              row.location, formatNumber(row.count, locale), duration(row.heldMs),
+              duration(row.maxMs), formatDateTime(row.maxAt * 1000, locale), duration(row.waitedMs),
+            ])}
+          />
+        </div>
+      </div>
+    </details>
   );
 }
 

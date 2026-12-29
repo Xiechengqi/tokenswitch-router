@@ -7,6 +7,7 @@ mod answers;
 mod codex_catalog;
 mod concurrency;
 mod daily_queue;
+mod final_failure;
 mod last_resort;
 mod long_answers;
 mod model_lists;

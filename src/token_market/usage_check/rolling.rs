@@ -279,7 +279,7 @@ fn publish(c: &Connection, k: &Key, v: &Totals, median: Option<f64>, ts: i64) ->
     Ok(())
 }
 
-pub(crate) async fn refresh(conn: &tokio::sync::Mutex<Connection>, ts: i64) -> Result<()> {
+pub(crate) async fn refresh(conn: &crate::database_lock::DatabaseLock, ts: i64) -> Result<()> {
     let mut groups = Groups::new();
     let mut cursor = (ts - 7 * DAY, i64::MAX);
     loop {

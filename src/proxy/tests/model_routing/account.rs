@@ -559,3 +559,128 @@ async fn balance_and_the_shared_key_ceiling_keep_the_account_error() {
 }
 
 mod login;
+
+#[tokio::test]
+async fn a_short_breaker_wait_cannot_hide_the_sellers_five_hour_limit() {
+    let mut quota = HeaderMap::new();
+    quota.insert(
+        "x-tokenswitch-error-code",
+        HeaderValue::from_static(overflow::CODE),
+    );
+    let f = QueueFixture::with_replies(
+        [true; 6],
+        [StatusCode::FORBIDDEN; 6],
+        (HeaderMap::new(), ""),
+        (quota, ""),
+    )
+    .await;
+    enable_outage(&f).await;
+    run(
+        &f,
+        "UPDATE share_daily_subscriptions SET overflow_key_id=NULL",
+    )
+    .await;
+    block(&f, Some(18_000_000)).await;
+    let mut rule = quota::rule("*", true);
+    std::mem::swap(&mut rule.target_share_id, &mut rule.candidates[0]);
+    f.save_rules(1, vec![rule]).await;
+    f.rate_limit(0, 20).await;
+    // First the cooldown is checked after the loop. Once quota is known the
+    // order reverses and the final 403 returns directly.
+    for _ in 0..2 {
+        let r = f.request().await;
+        assert_eq!(r.status(), 403);
+        assert_eq!(r.headers()["x-should-retry"], "false");
+        assert!(!r.headers().contains_key(header::RETRY_AFTER));
+    }
+    assert_eq!(&f.counts()[..2], &[0, 2]);
+    assert_eq!(orders(&f).await, 0);
+}
+
+fn before_purchase(f: &QueueFixture) -> futures_util::future::BoxFuture<'_, (Response, String)> {
+    Box::pin(async move {
+        let path = "/v1/responses";
+        let mut req = Request::post(path)
+            .header("x-api-key", &f.token)
+            .header("content-type", "application/json")
+            .header("idempotency-key", "caller")
+            .body(Body::empty())
+            .unwrap();
+        let context = BodyContext::attach(&mut req, PEER);
+        let identity =
+            authenticate_user_model_request(&f.state, req.headers(), "127.0.0.1", path, false)
+                .await
+                .unwrap();
+        let actor = &identity.actor;
+        let route = f
+            .state
+            .store
+            .resolve_user_model_route(&actor.user_id, &actor.email, "codex", "fixture-model")
+            .await
+            .unwrap()
+            .unwrap();
+        req.extensions_mut().insert(identity);
+        let execution = Box::pin(execute_resolved_model_route(
+            &f.state,
+            PEER,
+            req.into_parts().0,
+            Bytes::from_static(br#"{"model":"fixture-model","input":"fixture"}"#),
+            &route,
+            "codex",
+            "fixture-model",
+        ))
+        .await;
+        (execution.response, context.request_id.clone())
+    })
+}
+
+#[tokio::test]
+async fn a_quota_purchase_keeps_one_ingress_key_even_after_a_retryable_failure() {
+    let f = quota::fixture(StatusCode::BAD_GATEWAY, true).await;
+    f.save_rules(1, vec![quota::rule("*", true)]).await;
+    fund(&f).await;
+    let (r, ingress) = before_purchase(&f).await;
+    assert_eq!(orders(&f).await, 0);
+    assert_eq!(&f.counts()[..2], &[1, 1]);
+    let r = finish(&f, r).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(overflow::finish(&f.state, PEER, r).await.status(), 200);
+    assert_eq!(orders(&f).await, 1);
+    let idem: String = f
+        .state
+        .store
+        .conn
+        .lock()
+        .await
+        .query_row("SELECT idem FROM token_market_orders", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(idem, ingress);
+
+    let f = quota::fixture(StatusCode::BAD_GATEWAY, true).await;
+    f.save_rules(1, vec![quota::rule("*", true)]).await;
+    let r = f.request().await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.headers()["x-tokenswitch-error-code"], overflow::CODE);
+    assert_eq!(orders(&f).await, 0);
+}
+
+#[tokio::test]
+async fn a_final_failure_never_starts_an_offline_purchase() {
+    let f = QueueFixture::new(
+        [false, true, true, true, true, true],
+        [StatusCode::BAD_GATEWAY; 6],
+    )
+    .await;
+    enable_outage(&f).await;
+    fund(&f).await;
+    f.save_rules(1, vec![quota::rule("*", true)]).await;
+    let (r, _) = before_purchase(&f).await;
+    assert_eq!(r.status(), 502);
+    assert!(r.extensions().get::<overflow::Pending>().is_none());
+    assert_eq!(&f.counts()[..2], &[0, 1]);
+    assert_eq!(orders(&f).await, 0);
+    // The same offline Share really can offer a purchase when the queue runs out.
+    f.save_rules(2, vec![quota::rule("*", false)]).await;
+    let (r, _) = before_purchase(&f).await;
+    assert!(r.extensions().get::<overflow::Pending>().is_some());
+}

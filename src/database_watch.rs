@@ -1,6 +1,5 @@
 //! Measure only the wait for the shared application connection. The alert
 //! lives in the metrics database and does not depend on the sample collector.
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +14,7 @@ use crate::alerting::{
     AlertingService,
     models::{AlertCondition, AlertConditions},
 };
+use crate::database_lock::Blocker;
 use crate::store::AppStore;
 
 pub(crate) const SCOPE: &str = "database";
@@ -27,7 +27,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 enum Check {
     #[default]
     Unknown,
-    Stuck(i64),
+    Stuck(i64, Option<Blocker>),
     Fast {
         first: i64,
         count: u8,
@@ -39,7 +39,10 @@ impl Check {
     // but never determines whether a wait crossed either threshold.
     fn observe(self, since: i64, elapsed: Duration, acquired: Option<i64>) -> Self {
         match acquired {
-            None if elapsed >= LIMIT => Self::Stuck(since),
+            None if elapsed >= LIMIT => match self {
+                Self::Stuck(..) => self,
+                _ => Self::Stuck(since, None),
+            },
             Some(at) if elapsed <= PERIOD => match self {
                 Self::Fast { first, count } => Self::Fast {
                     first,
@@ -57,17 +60,30 @@ impl Check {
     fn conditions(self) -> AlertConditions {
         let mut result = AlertConditions::default();
         match self {
-            Self::Stuck(since) => result.firing.push(AlertCondition {
-                fingerprint: FINGERPRINT.into(),
-                scope: SCOPE.into(),
-                kind: KIND.into(),
-                entity_kind: "router".into(),
-                entity_id: Some("router".into()),
-                severity: "critical".into(),
-                title: "Main database not responding".into(),
-                message: "Router has waited at least 30 seconds for the main database".into(),
-                details: serde_json::json!({ "since": since }),
-            }),
+            Self::Stuck(since, blocker) => {
+                let mut details = serde_json::json!({ "since": since });
+                if let Some(Blocker {
+                    site: (file, line),
+                    state,
+                    secs,
+                }) = blocker
+                {
+                    details["blocker"] = serde_json::json!({
+                        "location": format!("{file}:{line}"), "state": state, "secs": secs,
+                    });
+                }
+                result.firing.push(AlertCondition {
+                    fingerprint: FINGERPRINT.into(),
+                    scope: SCOPE.into(),
+                    kind: KIND.into(),
+                    entity_kind: "router".into(),
+                    entity_id: Some("router".into()),
+                    severity: "critical".into(),
+                    title: "Main database not responding".into(),
+                    message: "Router has waited at least 30 seconds for the main database".into(),
+                    details,
+                });
+            }
             Self::Fast { first, count: 3 } => {
                 result.recovered_at.insert(FINGERPRINT.into(), first);
             }
@@ -84,27 +100,6 @@ impl Check {
 pub enum Status {
     Responding { last_wait_ms: u64, hour_max_ms: u64 },
     Stuck { since: i64 },
-}
-
-#[derive(Default)]
-struct Waits(VecDeque<(u64, u64)>);
-
-impl Waits {
-    fn record(&mut self, minute: u64, elapsed: Duration) -> Status {
-        let last_wait_ms = elapsed.as_millis() as u64;
-        while self.0.front().is_some_and(|(m, _)| minute - m >= 60) {
-            self.0.pop_front();
-        }
-        match self.0.back_mut() {
-            Some((m, max)) if *m == minute => *max = (*max).max(last_wait_ms),
-            _ => self.0.push_back((minute, last_wait_ms)),
-        }
-        let hour_max_ms = self.0.iter().map(|&(_, ms)| ms).max().unwrap_or_default();
-        Status::Responding {
-            last_wait_ms,
-            hour_max_ms,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -129,9 +124,7 @@ impl DatabaseWatch {
     }
 
     async fn probe(&self, store: &AppStore, tx: watch::Sender<(Check, i64)>) {
-        let origin = Instant::now();
-        let mut scheduled = origin;
-        let mut waits = Waits::default();
+        let mut scheduled = Instant::now();
         let mut check = Check::Unknown;
         loop {
             let start = Instant::now();
@@ -140,6 +133,8 @@ impl DatabaseWatch {
             self.record_pause(start.duration_since(scheduled), since);
             let mut tick = interval_at(start + PERIOD, PERIOD);
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            // Exclude this exact call site from the queue diagnosis.
+            let probe = (file!(), line!() + 1);
             let lock = store.conn.lock();
             tokio::pin!(lock);
             loop {
@@ -152,18 +147,37 @@ impl DatabaseWatch {
                 };
                 let elapsed = start.elapsed();
                 let now = Utc::now().timestamp();
-                let reported = matches!(check, Check::Stuck(_));
+                let reported = matches!(check, Check::Stuck(..));
                 check = check.observe(since, elapsed, acquired.then_some(now));
                 // The release can win the same poll as an overdue tick.
                 // Record that long wait without firing after it has ended.
                 if !reported && elapsed >= LIMIT {
-                    error!(
-                        wait_secs = elapsed.as_secs(),
-                        "long wait for the main database"
-                    );
+                    if let Check::Stuck(_, ref mut blocker) = check
+                        && let Some(found) = store.conn.blocker(probe)
+                    {
+                        *blocker = Some(found);
+                        let (file, line) = found.site;
+                        error!(
+                            wait_secs = elapsed.as_secs(),
+                            location = %format_args!("{file}:{line}"),
+                            state = found.state,
+                            secs = found.secs,
+                            "long wait for the main database"
+                        );
+                    } else {
+                        error!(
+                            wait_secs = elapsed.as_secs(),
+                            "long wait for the main database"
+                        );
+                    }
                 }
                 if acquired {
-                    let status = waits.record(origin.elapsed().as_secs() / 60, elapsed);
+                    // One probe every 5 seconds misses the peaks in between.
+                    // The lock itself sees every wait.
+                    let status = Status::Responding {
+                        last_wait_ms: elapsed.as_millis() as u64,
+                        hour_max_ms: store.conn.longest_wait().as_millis() as u64,
+                    };
                     self.record_pause(elapsed, now);
                     *self.status.lock().unwrap() = Some(status);
                     if elapsed >= LIMIT {
@@ -172,7 +186,7 @@ impl DatabaseWatch {
                             "main database responded again"
                         );
                     }
-                } else if let Check::Stuck(since) = check
+                } else if let Check::Stuck(since, _) = check
                     && !reported
                 {
                     *self.status.lock().unwrap() = Some(Status::Stuck { since });
@@ -257,34 +271,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hourly_peak_keeps_only_the_last_sixty_minute_maxima() {
-        let mut waits = Waits::default();
-        waits.record(0, Duration::from_secs(2));
-        let status = waits.record(0, Duration::from_millis(2));
-        assert!(matches!(
-            status,
-            Status::Responding {
-                last_wait_ms: 2,
-                hour_max_ms: 2000
-            }
-        ));
-        for minute in 1..60 {
-            waits.record(minute, Duration::from_millis(3));
-        }
-        assert_eq!(waits.0.len(), 60);
-        assert!(matches!(
-            waits.record(60, Duration::ZERO),
-            Status::Responding { hour_max_ms: 3, .. }
-        ));
-        assert_eq!(waits.0.len(), 60);
-        assert!(matches!(
-            waits.record(200, Duration::ZERO),
-            Status::Responding { hour_max_ms: 0, .. }
-        ));
-        assert_eq!(waits.0.len(), 1);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn restart_keeps_the_original_wait_until_confirmed_recovery() {
         let dir = TestDirectory::new().unwrap();
@@ -298,7 +284,12 @@ mod tests {
                 Default::default(),
             )
         };
-        let open = tick(130, Check::Stuck(100)).await.unwrap();
+        let first = Blocker {
+            site: ("src/store.rs", 123),
+            state: "holding",
+            secs: 31,
+        };
+        let open = tick(130, Check::Stuck(100, Some(first))).await.unwrap();
         assert_eq!(open.len(), 1);
         let mut check = Check::Unknown;
         assert!(tick(200, check).await.unwrap().is_empty());
@@ -307,10 +298,14 @@ mod tests {
         assert_eq!(incident.status, "firing");
         assert_eq!(incident.details["evaluation"], "unavailable");
         assert_eq!(incident.link.unwrap().href, "/metrics/?tab=router");
-        assert!(tick(230, Check::Stuck(200)).await.unwrap().is_empty());
+        assert!(tick(230, Check::Stuck(200, None)).await.unwrap().is_empty());
         assert_eq!(
             store.incident(id.clone()).await.unwrap().unwrap().details["since"],
             100
+        );
+        assert_eq!(
+            store.incident(id.clone()).await.unwrap().unwrap().details["blocker"],
+            open[0].details["blocker"]
         );
         for at in [240, 245] {
             check = check.observe(at, Duration::ZERO, Some(at));
@@ -355,6 +350,7 @@ mod tests {
     async fn a_held_connection_cannot_block_either_channel_or_shutdown() {
         let dir = TestDirectory::new().unwrap();
         let state = start(&dir);
+        let location = format!("{}:{}", file!(), line!() + 1);
         let busy = state.store.conn.lock().await;
         let task = watch(&state);
         tokio::task::yield_now().await;
@@ -386,6 +382,13 @@ mod tests {
         ));
         assert_eq!(incident.kind, KIND);
         assert_eq!(incident.severity, "critical");
+        assert_eq!(
+            incident.details["blocker"],
+            serde_json::json!({
+                "location": location, "state": "holding", "secs": 30,
+            })
+        );
+        assert!(incident.copy.action_zh.unwrap().contains(&location));
         let mut channels = Vec::new();
         for _ in 0..2 {
             let claim = store
@@ -413,6 +416,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_handoff_to_an_unpolled_waiter_names_the_queue_head_once() {
+        let dir = TestDirectory::new().unwrap();
+        let state = start(&dir);
+        let busy = state.store.conn.lock().await;
+        let location = format!("{}:{}", file!(), line!() + 1);
+        let mut stalled = Box::pin(state.store.conn.lock());
+        assert!(futures_util::poll!(&mut stalled).is_pending());
+        drop(busy);
+
+        let (tx, rx) = watch::channel((Check::Unknown, 0));
+        let mut probe = std::pin::pin!(state.metrics.database.probe(&state.store, tx));
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        advance(LIMIT).await;
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        let facts = rx.borrow().0.conditions().firing.remove(0).details;
+        assert_eq!(
+            facts["blocker"],
+            serde_json::json!({
+                "location": location, "state": "waiting", "secs": 30,
+            })
+        );
+        let copy = crate::notification_compose::alert_copy(KIND, "", "firing", &facts);
+        assert!(
+            copy.summary_zh
+                .contains(&format!("排在最前面的是 {location}，已等 30 秒。"))
+        );
+        assert!(
+            copy.summary_en
+                .contains(&format!("{location} is first in line"))
+        );
+        advance(PERIOD).await;
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        assert_eq!(rx.borrow().0.conditions().firing[0].details, facts);
+        drop(stalled);
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        assert!(state.store.conn.try_lock().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_next_waiter_progresses_even_when_reconciliation_is_blocked() {
         let dir = TestDirectory::new().unwrap();
         let state = start(&dir);
@@ -435,7 +477,7 @@ mod tests {
             state.metrics.database.snapshot(),
             Some(Status::Responding {
                 last_wait_ms: 30_000,
-                ..
+                hour_max_ms: 30_000,
             })
         ));
         state.metrics.run_health.shutdown.send(true).unwrap();

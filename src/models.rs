@@ -2938,6 +2938,8 @@ pub struct AccountUsageResponse {
 #[serde(rename_all = "camelCase")]
 pub struct UsageCallerRow {
     pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -2950,6 +2952,8 @@ pub struct UsageCallerRow {
 pub struct ProviderShareUsage {
     pub share_id: String,
     pub share_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdomain: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
