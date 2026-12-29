@@ -1,13 +1,16 @@
 import { ApiError } from "@/lib/api";
+import { buildDashboardHref, DASHBOARD_SHARE_MARKET_PATH } from "@/lib/dashboard-nav";
+import { offerParams } from "@/components/market/daily/route";
 import { PROVIDER_CATEGORY_ORDER, providerCategory } from "@/lib/provider-presentation";
 import type {
   MarketProvider,
+  MarketProviderDailySupply,
   MarketProviderDetail,
   MarketProviderRankGeneration,
   ShareProviderCategory,
 } from "@/lib/types";
 
-export const PROVIDER_MARKET_FILTERS = ["all", "share", "client"] as const;
+export const PROVIDER_MARKET_FILTERS = ["all", "share", "token", "client"] as const;
 export type ProviderMarketFilter = (typeof PROVIDER_MARKET_FILTERS)[number];
 
 /** The market filter from `?market=`; anything else shows every market. */
@@ -22,11 +25,31 @@ export function actorBoundValue<T>(
   return snapshot?.actorKey === actorKey ? snapshot.value : null;
 }
 
-/** Whether the Provider has something a buyer can take in the given market. */
-export function hasAvailableSupply(provider: MarketProvider, market: ProviderMarketFilter = "all") {
-  const share = provider.inventory.hasShareMarket && provider.inventory.availableShareSeats > 0;
-  const client = provider.inventory.hasClientMarket && provider.inventory.idleHostTotal > 0;
-  return market === "share" ? share : market === "client" ? client : share || client;
+export function availableShares(inventory: MarketProvider["inventory"]) {
+  return inventory.availableShareSeats + (inventory.dailyAvailableCount ?? 0);
+}
+
+export function hasAvailableSupply({ inventory }: MarketProvider, market: ProviderMarketFilter = "all") {
+  const share = inventory.hasShareMarket && availableShares(inventory) > 0;
+  const token = inventory.hasTokenMarket && inventory.tokenShareCount > 0;
+  const client = inventory.hasClientMarket && inventory.idleHostTotal > 0;
+  return { share, token, client, all: share || token || client }[market];
+}
+
+export function sortedDailySupply(items: MarketProviderDailySupply[]) {
+  return [...items].sort((a, b) => Number(b.available) - Number(a.available) || a.rateMilli - b.rateMilli);
+}
+
+/** Quota left but not `available`: the Share is offline or has all its buyers. */
+export function dailySupplySoldOut(item: MarketProviderDailySupply) {
+  return item.availableDailyUsd < item.minDailyUsd;
+}
+
+export function dailySupplyHref(item: MarketProviderDailySupply) {
+  if (!item.available) return null;
+  const { availableDailyUsd: left, minDailyUsd: min } = item;
+  const amount = left > min && left - min < min ? left : min;
+  return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, offerParams(item, amount));
 }
 
 export function filterMarketProviders(
@@ -47,6 +70,7 @@ export function filterMarketProviders(
       if (!names.some((name) => name.toLocaleLowerCase().includes(query))) return false;
     }
     if (market === "share" && !provider.inventory.hasShareMarket) return false;
+    if (market === "token" && !provider.inventory.hasTokenMarket) return false;
     if (market === "client" && !provider.inventory.hasClientMarket) return false;
     if (filters.availableOnly && !hasAvailableSupply(provider, market)) return false;
     return true;

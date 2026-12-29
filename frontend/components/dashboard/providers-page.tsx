@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { CountryFlag } from "@/components/common/country-flag";
+import { Discount } from "@/components/market/daily/common";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
@@ -39,10 +40,11 @@ import {
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getMarketProvider, getMarketProviders } from "@/lib/api";
 import { rememberedView, rememberView } from "@/lib/cached-resource";
-import { clientMarketHref, shareMarketHref } from "@/lib/dashboard-nav";
+import { clientMarketHref, shareMarketHref, tokenMarketModelHref } from "@/lib/dashboard-nav";
 import { providerCategoryIdentity, providerCategoryLabel } from "@/lib/provider-presentation";
 import type {
   MarketProvider,
+  MarketProviderDailySupply,
   MarketProviderDetail,
   MarketProviderList,
   MarketProviderRankGeneration,
@@ -51,12 +53,16 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { cn, formatRelativeTime } from "@/lib/utils";
 import {
   actorBoundValue,
+  availableShares,
+  dailySupplyHref,
+  dailySupplySoldOut,
   filterMarketProviders,
   formatBasisPointScore,
   isFormallyRanked,
   providerLoadError,
   providerMarketFilter,
   shareSupplyGroups,
+  sortedDailySupply,
   type ProviderLoadError,
   type ProviderMarketFilter,
 } from "@/components/dashboard/providers-page-utils";
@@ -117,16 +123,21 @@ function ScoreComponents({ provider }: { provider: MarketProvider }) {
 
 function SupplySummary({ provider }: { provider: MarketProvider }) {
   const { t } = useLocaleText();
+  const { inventory } = provider;
+  const shares = availableShares(inventory);
   const supply = [
-    provider.inventory.hasShareMarket
-      ? { key: "share", available: provider.inventory.availableShareSeats, label: t("providers.supply.shareAvailable", { count: provider.inventory.availableShareSeats }) }
+    inventory.hasShareMarket
+      ? { key: "share", available: shares, label: t("providers.supply.shareAvailable", { count: shares }) }
       : null,
-    provider.inventory.hasClientMarket
-      ? { key: "client", available: provider.inventory.idleHostTotal, label: t("providers.supply.clientAvailable", { count: provider.inventory.idleHostTotal }) }
+    inventory.hasTokenMarket
+      ? { key: "token", available: inventory.tokenShareCount, label: t("providers.supply.token", { count: inventory.tokenShareCount }) }
+      : null,
+    inventory.hasClientMarket
+      ? { key: "client", available: inventory.idleHostTotal, label: t("providers.supply.clientAvailable", { count: inventory.idleHostTotal }) }
       : null,
   ].filter((item): item is { key: string; available: number; label: string } => !!item);
   return (
-    <span className="flex min-w-0 items-center gap-3 overflow-hidden text-xs text-muted-foreground">
+    <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
       {supply.length ? supply.map((item) => (
         <span key={item.key} className="inline-flex items-center gap-1.5 whitespace-nowrap">
           <span
@@ -163,12 +174,12 @@ function ProviderRankRow({
       type="button"
       aria-haspopup="dialog"
       className={cn(
-        "flex min-h-12 w-full min-w-0 items-center gap-3 px-4 py-2 text-left outline-none transition-colors hover:bg-muted/60 active:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:gap-4 sm:px-5",
+        "flex min-h-12 w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2 text-left outline-none transition-colors hover:bg-muted/60 active:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:gap-x-4 sm:px-5 md:flex-nowrap",
         provider.status === "paused" && "opacity-75",
       )}
       onClick={() => onOpen(provider.id)}
     >
-      <span className="flex w-16 shrink-0 items-center sm:w-20">
+      <span className="flex shrink-0 items-center md:min-w-20">
         <RankMark provider={provider} inline />
       </span>
       <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -179,7 +190,7 @@ function ProviderRankRow({
           <ProviderBadges provider={provider} />
         </span>
       </span>
-      <span className="hidden min-w-0 shrink items-center overflow-hidden lg:flex">
+      <span className="hidden min-w-0 shrink items-center overflow-hidden xl:flex">
         {ranked ? (
           <span className="flex items-center gap-3 whitespace-nowrap text-xs text-muted-foreground">
             <span>
@@ -199,7 +210,7 @@ function ProviderRankRow({
           <RankProgressChips provider={provider} generation={generation} />
         )}
       </span>
-      <span className="hidden min-w-0 shrink md:flex">
+      <span className="order-last min-w-0 basis-full md:order-none md:max-w-[43%] md:basis-auto">
         <SupplySummary provider={provider} />
       </span>
       {ranked ? (
@@ -284,14 +295,14 @@ function DialogShell({
   );
 }
 
-function RentLink({ href }: { href: string }) {
+function RentLink({ href, label }: { href: string; label?: string }) {
   const { t } = useLocaleText();
   return (
     <Link
       href={href}
-      className="inline-flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1 text-xs font-semibold text-primary outline-none hover:underline active:text-primary/70 focus-visible:ring-2 focus-visible:ring-ring"
+      className="inline-flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1 text-xs font-semibold text-primary outline-none hover:underline active:text-primary/70 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
-      {t("providers.detail.rent")}
+      {label ?? t("providers.detail.rent")}
       <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
     </Link>
   );
@@ -301,17 +312,19 @@ function RentLink({ href }: { href: string }) {
 function SupplyBlock({
   title,
   href,
+  linkLabel,
   empty,
   children,
 }: {
   title: string;
   href?: string;
+  linkLabel?: string;
   empty?: string;
   children?: React.ReactNode;
 }) {
   const { t } = useLocaleText();
   return (
-    <section className="grid min-w-0 content-start gap-2 rounded-lg border border-border px-3 py-2.5">
+    <section className="grid min-w-0 content-start gap-2 rounded-lg border border-slate-300 px-3 py-2.5">
       <div className="flex min-h-9 min-w-0 items-center justify-between gap-2">
         <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
           {title}
@@ -322,7 +335,7 @@ function SupplyBlock({
           />
           <span className="sr-only">{t("providers.detail.live")}</span>
         </h3>
-        {href ? <RentLink href={href} /> : null}
+        {href ? <RentLink href={href} label={linkLabel} /> : null}
       </div>
       {empty ? <p className="text-xs text-muted-foreground">{empty}</p> : children}
     </section>
@@ -330,6 +343,34 @@ function SupplyBlock({
 }
 
 const SUPPLY_CHIP = "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-md bg-slate-100 px-2 text-xs";
+
+function DailyShareRow({ item }: { item: MarketProviderDailySupply }) {
+  const { t } = useLocaleText();
+  const href = dailySupplyHref(item);
+  const row = (
+    <>
+      <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
+      <span className="min-w-0 flex-1 truncate font-medium" title={item.shareName}>{item.shareName}</span>
+      {item.whole ? <span>{t("providers.detail.whole")}</span> : <Discount rate={item.rateMilli} />}
+      <span className="shrink-0 tabular-nums">
+        {!href ? t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable") : !item.whole ? t("providers.detail.left", { amount: item.availableDailyUsd }) : null}
+      </span>
+      {href ? <ArrowUpRight className="size-3.5 shrink-0 text-primary" aria-hidden /> : null}
+    </>
+  );
+  const layout = "flex min-h-9 min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-xs";
+  return (
+    <li className="min-w-0 py-0.5">
+      {href ? (
+        <Link href={href} prefetch={false} className={cn(layout, "text-slate-800 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring")}>
+          {row}
+        </Link>
+      ) : (
+        <div className={cn(layout, "text-slate-500")}>{row}</div>
+      )}
+    </li>
+  );
+}
 
 function ProviderDetailDialog({
   providerId,
@@ -379,7 +420,7 @@ function ProviderDetailDialog({
           {provider ? <ProviderBadges provider={provider} /> : null}
         </div>
       </Modal.Header>
-      <Modal.Body className="grid min-h-0 flex-1 content-start gap-3 overflow-y-auto pb-6">
+      <Modal.Body className="grid min-h-0 min-w-0 flex-1 grid-cols-1 content-start gap-3 overflow-y-auto pb-6">
         {loading && !provider ? (
           <div className="flex min-h-32 items-center justify-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -393,7 +434,7 @@ function ProviderDetailDialog({
         ) : null}
         {provider ? (
           <>
-            <section className="grid gap-3 rounded-lg bg-muted/60 px-3 py-3" aria-label={ranked ? t("providers.score") : t("providers.progress.label")}>
+            <section className="grid min-w-0 gap-3 rounded-lg bg-muted/60 px-3 py-3" aria-label={ranked ? t("providers.score") : t("providers.progress.label")}>
               {ranked ? (
                 <div className="grid min-w-0 gap-3 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center sm:gap-5">
                   <div>
@@ -428,7 +469,7 @@ function ProviderDetailDialog({
                     {t("providers.performance.title")}
                     <InfoHint>
                       {performance.sampleCount && generation?.windows
-                        ? `${t("providers.performance.samples", { count: performance.sampleCount, days: generation.windows.performanceDays })} `
+                        ? `${t("providers.performance.samples", { count: performance.sampleCount, days: generation.windows.performanceDays })}${locale === "zh-CN" ? "" : " "}`
                         : ""}
                       {t("providers.performance.displayOnly")}
                     </InfoHint>
@@ -450,29 +491,44 @@ function ProviderDetailDialog({
             </section>
 
             {detail ? (
-              <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-                <SupplyBlock
-                  title={t("providers.detail.shareSupply")}
-                  href={detail.inventory.hasShareMarket ? shareMarketHref({ providerId: detail.id }) : undefined}
-                  empty={shareGroups.length ? undefined : t("providers.detail.noShareSupply")}
-                >
-                  <ul className="flex min-w-0 flex-wrap gap-1.5">
-                    {shareGroups.map((group) => {
-                      const label = t("providers.detail.shareGroup", {
-                        family: providerCategoryLabel(group.category, locale),
-                        count: group.shares,
-                        available: group.availableSeats,
-                      });
-                      return (
-                        <li key={group.category} className={SUPPLY_CHIP} title={label}>
-                          <ShareProviderLogo provider={{ providerIdentity: providerCategoryIdentity(group.category, locale) }} size={16} />
-                          <span className="font-mono font-semibold tabular-nums text-slate-700" aria-hidden="true">{group.shares}</span>
-                          <span className="sr-only">{label}</span>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </SupplyBlock>
+              <div className="grid min-w-0 gap-3">
+                {detail.dailySupply?.length ? (
+                  <SupplyBlock title={t("providers.detail.shareSupply")}>
+                    <ul className="min-w-0 divide-y divide-slate-200">
+                      {sortedDailySupply(detail.dailySupply).map((item) => <DailyShareRow key={item.id} item={item} />)}
+                    </ul>
+                  </SupplyBlock>
+                ) : null}
+                {shareGroups.length ? (
+                  <SupplyBlock
+                    title={t("providers.detail.seats")}
+                    href={shareMarketHref({ providerId: detail.id })}
+                  >
+                    <ul className="flex min-w-0 flex-wrap gap-1.5">
+                      {shareGroups.map((group) => {
+                        const label = t("providers.detail.shareGroup", {
+                          family: providerCategoryLabel(group.category, locale),
+                          count: group.shares,
+                          available: group.availableSeats,
+                        });
+                        return (
+                          <li key={group.category} className={SUPPLY_CHIP} title={label}>
+                            <ShareProviderLogo provider={{ providerIdentity: providerCategoryIdentity(group.category, locale) }} size={16} />
+                            <span className="font-mono font-semibold tabular-nums text-slate-700" aria-hidden="true">{group.shares}</span>
+                            <span className="sr-only">{label}</span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </SupplyBlock>
+                ) : null}
+                {detail.inventory.hasTokenMarket ? (
+                  <SupplyBlock title={t("providers.market.token")} href={tokenMarketModelHref()} linkLabel={t("providers.detail.openToken")}>
+                    <p className="text-xs leading-5 text-slate-600">
+                      {t("providers.detail.tokenSupply", { count: detail.inventory.tokenShareCount })}
+                    </p>
+                  </SupplyBlock>
+                ) : null}
                 <SupplyBlock
                   title={t("providers.detail.clientSupply")}
                   href={detail.inventory.hasClientMarket ? clientMarketHref({ providerId: detail.id }) : undefined}
@@ -529,7 +585,7 @@ function RankingMethodDialog({
           {t("providers.method.title")}
         </Modal.Heading>
       </Modal.Header>
-      <Modal.Body className="grid min-h-0 flex-1 content-start gap-6 overflow-y-auto pb-8">
+      <Modal.Body className="grid min-h-0 min-w-0 flex-1 grid-cols-1 content-start gap-6 overflow-y-auto pb-8">
         {!generation ? (
           <div className="flex min-h-40 items-center justify-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -770,7 +826,7 @@ export function ProvidersPage() {
       <section className="grid min-w-0 gap-3" aria-label={t("providers.title")}>
         {/* One toolbar row: search and market on the left, list facts and page actions on the right. */}
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <label className="flex h-9 w-48 shrink-0 grow items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 text-sm shadow-sm hover:border-slate-300 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-[0.55] sm:grow-0">
+          <label className="flex h-9 w-48 shrink-0 grow items-center gap-1.5 rounded-md border border-input bg-white px-2.5 text-sm shadow-sm hover:border-slate-400 focus-within:outline focus-within:outline-2 focus-within:outline-offset-[-2px] focus-within:outline-primary has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-[0.55] sm:grow-0">
             <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
             <input
               value={query}
@@ -784,7 +840,7 @@ export function ProvidersPage() {
               <button
                 type="button"
                 aria-label={t("common.reset")}
-                className="rounded active:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                className="rounded active:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                 onClick={() => setQuery("")}
               >
                 <X className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
@@ -800,6 +856,7 @@ export function ProvidersPage() {
             items={[
               { id: "all", label: t("providers.market.all") },
               { id: "share", label: t("providers.market.share") },
+              { id: "token", label: t("providers.market.token") },
               { id: "client", label: t("providers.market.client") },
             ]}
           />
