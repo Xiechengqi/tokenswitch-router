@@ -64,7 +64,7 @@ export function answerFailed(event: ModelRouteTrafficEvent) {
 /** A rejected request can fail without counting against the Share that received it. */
 export function shareAttemptFailed(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt) {
   const { outcome, reason, statusCode } = attempt;
-  if (outcome !== "response" || reason === "quota" || reason === "tools" || reason === "rejected" || reason === "own_limit"
+  if (outcome !== "response" || reason === "quota" || reason === "tools" || reason === "rejected" || reason === "no_model" || reason === "own_limit"
     || statusCode === 400 || statusCode === 413 || statusCode === 422) return false;
   return !!statusCode && !is2xx(statusCode)
     || attempt.targetShareId === event.targetShareId && answerFailed(event) && event.answerEnd !== "rejected";

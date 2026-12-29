@@ -212,11 +212,12 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         let mix = terms
             .as_ref()
             .and_then(|terms| estimates.get(&p.model, terms, ts));
-        rows.push(json!({"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+        let search = view.offers.iter().find_map(|o| o.search);
+        rows.push(json!({"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
             "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
-            "protocol":p.api,"api":p.api,"stream":true,"textOnly":true,"tools":"local"}));
+            "protocol":p.api,"api":p.api,"stream":true,"textOnly":true,"tools":if search.is_some() {"web_search"}else{"local"}}));
     }
     data["models"] = json!(rows);
     Ok((data, network.next_transition()))
@@ -540,6 +541,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             &mut summary,
         )?;
         let listing = &source.listing;
+        summary["allowWebSearch"] = json!(listing.current && listing.allow_web_search);
         summary["listedScope"] = json!(
             listing
                 .targets
@@ -608,6 +610,7 @@ struct Edit {
     selected: Vec<listing::Selection>,
     #[serde(default)]
     preserve_scope: bool,
+    allow_web_search: Option<bool>,
     #[serde(default)]
     initialization: Option<crate::models::ShareUserValueUsageInitialization>,
     #[serde(default)]
@@ -644,6 +647,7 @@ async fn change(
         && (edit.policy.is_some()
             || edit.schedule_edit.is_some()
             || edit.preserve_scope
+            || edit.allow_web_search.is_some()
             || edit.conversion.is_some()
             || edit.initialization.is_some()
             || !edit.selected.is_empty())
@@ -671,6 +675,7 @@ async fn change(
         net,
         edit.selected,
         edit.preserve_scope,
+        edit.allow_web_search,
         edit.revision
             .ok_or_else(|| invalid("market revision required"))?,
         edit.schedule_edit,
@@ -1102,7 +1107,7 @@ fn ledger_tx(
         SELECT id FROM users WHERE id=?17 OR (length(?17)>2 AND instr(email_normalized,lower(?17))>0)
         UNION SELECT ?17 WHERE ?17 IS NOT NULL)
       SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
-      'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
+      'searchState',o.search_state,'searchCount',o.search_count,'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
       'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
       'routerEstimate',json(coalesce((SELECT json_object('input',input_count,'output',output_count,'thinkingOff',thinking_off)
           FROM usage_observations WHERE market='token' AND request_id=o.id),

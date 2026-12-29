@@ -3870,6 +3870,7 @@ impl AppStore {
                 "tokenMarketSourceV1".into(),
                 "tokenMarketListingV1".into(),
                 "tokenMarketExecutionV1".into(),
+                crate::token_market::search::CAPABILITY.into(),
                 "shareTerminationV1".into(),
                 "providerIdentityV1".into(),
                 "geminiIngressV1".into(),
@@ -8213,9 +8214,19 @@ impl AppStore {
         hash: &str,
         required_scope: &str,
     ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
+        self.lookup_key_for_request(hash, required_scope, false)
+            .await
+    }
+
+    pub(crate) async fn lookup_key_for_request(
+        &self,
+        hash: &str,
+        required_scope: &str,
+        catalog: bool,
+    ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
         let conn = self.conn.lock().await;
         let now = Utc::now();
-        let actor = match share_keys::lookup(&conn, hash, now.timestamp_millis())? {
+        let actor = match share_keys::lookup(&conn, hash, now.timestamp_millis(), catalog)? {
             Ok(actor) => actor,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -9987,7 +9998,7 @@ impl AppStore {
         user_email: &str,
         share_id: &str,
         app_type: Option<&str>,
-        verified: Option<(&str, &str, &mut bool)>,
+        verified: Option<(&str, &str, &mut bool, bool)>,
         shared: bool,
     ) -> Result<
         KeyLookup<(
@@ -10006,12 +10017,13 @@ impl AppStore {
         // The unified request already resolved and touched this key. Check
         // revocation and unchanged identity/scope under the ACL lock, even
         // after a slow upload or a failover. Never cache authorization.
-        if let Some((hash, user_id, has_daily_limit)) = verified {
-            let current = match share_keys::lookup(&conn, hash, Utc::now().timestamp_millis())? {
-                Ok(current) => current,
-                Err(KeyError::Revoked) => return Ok(Err(KeyError::Invalid)),
-                Err(reason) => return Ok(Err(reason)),
-            };
+        if let Some((hash, user_id, has_daily_limit, catalog)) = verified {
+            let current =
+                match share_keys::lookup(&conn, hash, Utc::now().timestamp_millis(), catalog)? {
+                    Ok(current) => current,
+                    Err(KeyError::Revoked) => return Ok(Err(KeyError::Invalid)),
+                    Err(reason) => return Ok(Err(reason)),
+                };
             if current.user_id != user_id
                 || current.email != email
                 || !current.scopes.iter().any(|s| s == "share:invoke")
@@ -13117,6 +13129,7 @@ impl AppStore {
                 active.revision, active.status
             )));
         }
+        let mut market_web_search = None;
         let mut targets = Vec::new();
         let consent_tx = if market_email.is_some() {
             let intent = schedule
@@ -13152,7 +13165,8 @@ impl AppStore {
             if expires.grant.is_some_and(|t| t <= now.timestamp_millis()) {
                 return Err(AppError::BadRequest("listing expired".into()));
             }
-            targets = crate::token_market::listing::stage(&tx, self, share_id, &id, intent)?;
+            (targets, market_web_search) =
+                crate::token_market::listing::stage(&tx, self, share_id, &id, intent)?;
             if let Some(draft) = intent.hours.clone() {
                 let user = intent.user;
                 let request = crate::token_market::schedule::Update::new(
@@ -13191,6 +13205,7 @@ impl AppStore {
             requires_configured_support: patch.support.as_ref().map(|_| true),
             token_market_email: market_email,
             market_targets: targets,
+            market_web_search,
         });
         let patch_json = serde_json::to_string(&patch).map_err(|e| {
             AppError::Internal(format!("serialize share settings patch failed: {e}"))
@@ -33250,7 +33265,7 @@ fn classify_model_route_target(
     }
 }
 
-fn gemini_binding(
+pub(crate) fn gemini_binding(
     conn: &Connection,
     share_id: &str,
 ) -> Result<Option<crate::gemini_ingress::GeminiIngress>, AppError> {
@@ -49307,7 +49322,8 @@ pub(crate) mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let path = "/v1/models?client_version=0.177.3";
         let headers = HeaderMap::new();
-        let read = || store.cached_models(&config, "menu", "owner@example.com", path, &headers);
+        let list = crate::proxy::model_list::ModelList::parse(path, &headers).unwrap();
+        let read = || store.cached_models(&config, "menu", "owner@example.com", &list, &headers);
         assert!(read().await.is_none());
         store
             .catalogs
@@ -49322,7 +49338,7 @@ pub(crate) mod tests {
         conditional.insert("if-none-match", response.headers()["etag"].clone());
         assert_eq!(
             store
-                .cached_models(&config, "menu", "owner@example.com", path, &conditional)
+                .cached_models(&config, "menu", "owner@example.com", &list, &conditional)
                 .await
                 .unwrap()
                 .status(),
@@ -49340,7 +49356,7 @@ pub(crate) mod tests {
         assert_eq!(owner["apps"][0]["cache"]["refreshes"], 1);
         assert_eq!(
             store
-                .cached_models(&config, "menu", "other@example.com", path, &headers)
+                .cached_models(&config, "menu", "other@example.com", &list, &headers)
                 .await
                 .unwrap()
                 .status(),

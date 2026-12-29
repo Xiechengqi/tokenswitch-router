@@ -874,6 +874,11 @@ pub(super) fn evaluate(
                 return Ok("source_mismatch");
             }
             let offer = Offer {
+                search: if source.listing.allow_web_search && selected {
+                    source.search.price(c, s, p.api, &p.model).ok()
+                } else {
+                    None
+                },
                 window,
                 coefficient_ppm: p.coefficient(supplier).ok_or_else(inactive)?,
                 pool: s.capacity_pool_id.clone(),
@@ -979,7 +984,7 @@ pub(super) fn evaluate(
                 .and_then(|(r, one)| terms(c, store, &one, now).ok().map(|t| (r, t)))
                 .map(|(r, t)| inference::quote(&t, &p.model, r, p.api))
                 .transpose()?;
-            out.rows.push(json!({"periods":s.supported_user_token_periods,"eligible":can_sell && quote.is_some(),"api":p.api,"supplier":route,"selected":selected,"follow":follow,"quote":quote,"coefficientPpm":route.and_then(|r|p.coefficient(r)),"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
+            out.rows.push(json!({"searchReason":source.search.price(c,s,p.api,&p.model).err(),"periods":s.supported_user_token_periods,"eligible":can_sell && quote.is_some(),"api":p.api,"supplier":route,"selected":selected,"follow":follow,"quote":quote,"coefficientPpm":route.and_then(|r|p.coefficient(r)),"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
                 "providerType":route,"verification":source.badge(now),"authorized":opt_in,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),"reason":reason,"available":can_sell,
                 "blockScope":block_scope,"usageRejected":rejected,
                 "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),"syncState":stop.as_ref().map(|s|if s.1=="removed" && opt_in && !syncing {"changed"}else{s.1.as_str()}),

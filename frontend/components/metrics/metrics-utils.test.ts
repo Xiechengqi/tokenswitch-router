@@ -1,10 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { messages } from "@/lib/i18n-all";
 import type { MetricsSnapshot, MetricEvent } from "../../lib/types";
 import {
-  compactTokens, coverageTotal, deltaSeries, fixed, formatNumber, mergeMetricEvents,
+  compactTokens, coverageTotal, deltaSeries, fixed, formatChartTime, formatNumber, formatShareFailures, mergeMetricEvents,
   percent, pipelineState, polylineSegments,
 } from "./metrics-utils";
+
+test("Share failures use eligible completions and distinguish zero from missing data", () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    assert.equal(messages[locale]["metrics.llm.serviceFailures"], locale === "en" ? "Service failures" : "服务失败");
+    assert.match(messages[locale]["metrics.panel.shareFailureCounts"], locale === "en" ? /failed \/ eligible/ : /失败数 \/ 可判定请求数/);
+    assert.equal(formatShareFailures({ failed: 6, succeeded: 11 }, locale), "6 / 17");
+    assert.equal(formatShareFailures({ failed: 0, succeeded: 10 }, locale), "0");
+    assert.equal(formatShareFailures(undefined, locale), "—");
+  }
+});
+
+test("chart ticks and hover times include the local month and day from 24 hours onward", () => {
+  const date = new Date(2026, 11, 29, 8, 15, 7);
+  for (const locale of ["en", "zh-CN"]) {
+    for (const hover of [false, true]) {
+      const time = date.toLocaleTimeString(locale, hover ? undefined : { hour: "2-digit", minute: "2-digit" });
+      const label = (range: string) => formatChartTime(date.getTime() / 1000, locale, range, hover);
+      assert.equal(label("1h"), time);
+      assert.equal(label("24h"), `12/29 ${time}`);
+      assert.equal(label("7d"), `12/29 ${time}`);
+    }
+  }
+});
 
 test("missing usage stays distinct from a measured zero or a small positive rate", () => {
   assert.equal(compactTokens(null), "—");

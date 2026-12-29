@@ -5,6 +5,7 @@ use super::*;
 
 mod bilingual_market;
 mod market_updates;
+mod rejected_email;
 
 fn has_both(text: &str) -> bool {
     text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))

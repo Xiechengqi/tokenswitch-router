@@ -3,7 +3,7 @@ use super::*;
 const OWNER: &str = "owner@example.com";
 const ID: &str = "queue-0";
 
-fn rule(model: &str, backup: bool) -> UserModelRouteInput {
+pub(super) fn rule(model: &str, backup: bool) -> UserModelRouteInput {
     UserModelRouteInput {
         strategy: Default::default(),
         app_type: "codex".into(),

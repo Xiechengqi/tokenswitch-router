@@ -224,6 +224,7 @@ pub(super) fn load_llm_snapshot(
                AND b.attempt_number>a.attempt_number)",[start,end],|r|Ok((r.get(0)?,r.get(1)?))).map_err(metrics_error)?;
     Ok(LlmMetricsSnapshot {
         service: p.service,
+        targets: None,
         usage: p.usage,
         rpm: p.rpm,
         tpm: p.tpm,

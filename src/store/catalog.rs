@@ -18,7 +18,7 @@ const TTL: u64 = 900;
 const ACTIVE: u64 = 1800;
 const MAX_AGE: u64 = 3600;
 const MAX_SLOTS: usize = 96;
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
 const APPS: [&str; 3] = ["codex", "claude", "gemini"];
 
 #[derive(Default)]
@@ -407,20 +407,24 @@ impl AppStore {
         if rows.len() > 4096 {
             return Err(false);
         }
-        let before = rows.len();
         let mut filtered = Vec::new();
-        rows.retain(|row| {
-            model_id(row).is_some_and(|id| {
-                if self.is_requested_model_blocked(&key.id, &key.app, id) {
-                    filtered.push(id.to_owned());
-                    return false;
-                }
-                policy
-                    .as_ref()
-                    .and_then(|p| p.request_filter())
-                    .is_none_or(|f| f.allows(id))
-            })
+        let changed = crate::proxy::model_list::filter_catalog(&mut doc, &key.app, |id| {
+            if self.is_requested_model_blocked(&key.id, &key.app, id) {
+                filtered.push(id.to_owned());
+                return false;
+            }
+            policy
+                .as_ref()
+                .and_then(|p| p.request_filter())
+                .is_none_or(|f| f.allows(id))
         });
+        let rows = doc[if key.version.is_some() {
+            "models"
+        } else {
+            "data"
+        }]
+        .as_array()
+        .ok_or(false)?;
         let no_thinking = rows
             .iter()
             .filter(|row| explicitly_no_thinking(row))
@@ -432,7 +436,7 @@ impl AppStore {
             .filter_map(model_id)
             .map(str::to_owned)
             .collect();
-        if before != rows.len() {
+        if changed {
             bytes = serde_json::to_vec(&doc).map_err(|_| false)?
         }
         let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
@@ -502,10 +506,11 @@ impl AppStore {
         config: &Config,
         id: &str,
         email: &str,
-        path: &str,
+        list: &crate::proxy::model_list::ModelList,
         headers: &HeaderMap,
     ) -> Option<Response> {
-        let (app, version) = variant(path, headers)?;
+        let app = list.app;
+        let version = list.cache_variant()?;
         let key = self.catalog_key(id, app, version).await?;
         let Some(value) = self.catalog_read(config, &key, Read::User).await else {
             // A rejected control read cannot authorize a stale response. Defer
@@ -524,24 +529,17 @@ impl AppStore {
             age_seconds = value.when.elapsed().as_secs(),
             "Share model catalog served"
         );
-        let mut response = if headers
-            .get("if-none-match")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(',')
-                    .any(|s| s.trim().trim_start_matches("W/") == value.etag)
-            }) {
-            StatusCode::NOT_MODIFIED.into_response()
-        } else {
-            ([("content-type", "application/json")], value.body.clone()).into_response()
-        };
-        response
-            .headers_mut()
-            .insert("etag", value.etag.parse().ok()?);
-        response
-            .headers_mut()
-            .insert("cache-control", "private, no-cache".parse().ok()?);
-        Some(response)
+        Some(
+            list.catalog(
+                self,
+                id,
+                headers,
+                value.body.clone(),
+                Some(&value.etag),
+                true,
+            )
+            .await,
+        )
     }
 }
 
@@ -569,54 +567,11 @@ fn explicitly_no_thinking(row: &Value) -> bool {
         })
 }
 
-fn model_id(row: &Value) -> Option<&str> {
+pub(crate) fn model_id(row: &Value) -> Option<&str> {
     row.get("slug")
         .or_else(|| row.get("id"))?
         .as_str()
         .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
-}
-
-// The Client projects downstream modes into two compatibility classes (see
-// codex_models::modern_modes). Unknown variants keep the original proxy path.
-fn variant(path: &str, headers: &HeaderMap) -> Option<(&'static str, Option<&'static str>)> {
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    if path != "/v1/models" || headers.contains_key("anthropic-version") {
-        return None;
-    }
-    let mut app = None;
-    let mut version = None;
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        match key.as_ref() {
-            "app" if app.is_none() => {
-                app = Some(match value.as_ref() {
-                    "codex" => "codex",
-                    "claude" => "claude",
-                    "gemini" => "gemini",
-                    _ => return None,
-                })
-            }
-            "client_version" if version.is_none() => {
-                let mut parts = value.trim_start_matches('v').split('.');
-                let major = parts.next()?.parse::<u32>().ok()?;
-                let minor = parts.next()?.parse::<u32>().ok()?;
-                parts.next()?.parse::<u32>().ok()?;
-                if parts.next().is_some() {
-                    return None;
-                }
-                version = Some(if (major, minor) >= (0, 177) {
-                    "0.177.0"
-                } else {
-                    "0.176.0"
-                });
-            }
-            _ => return None,
-        }
-    }
-    let app = app.unwrap_or("codex");
-    if version.is_some() && app != "codex" {
-        return None;
-    }
-    Some((app, version))
 }
 
 // Browser projections are allowlisted. Raw manifests can contain instructions,
@@ -763,27 +718,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn separates_wire_shapes_and_bypasses_ambiguous_requests() {
-        let h = HeaderMap::new();
-        assert_eq!(variant("/v1/models", &h), Some(("codex", None)));
-        assert_eq!(
-            variant("/v1/models?client_version=0.177.3", &h),
-            Some(("codex", Some("0.177.0")))
-        );
-        assert_eq!(
-            variant("/v1/models?client_version=0.176.9", &h),
-            Some(("codex", Some("0.176.0")))
-        );
-        for path in [
-            "/v1/models?app=codex&app=claude",
-            "/v1/models?expectedProviderId=old",
-            "/v1/models?client_version=bogus",
-            "/v1beta/models",
-        ] {
-            assert!(variant(path, &h).is_none());
-        }
-    }
     #[test]
     fn only_discloses_listed_capabilities() {
         assert!(public_model(&json!({"slug":"hidden","visibility":"hide"})).is_none());

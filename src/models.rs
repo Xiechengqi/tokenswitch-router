@@ -1655,6 +1655,8 @@ pub struct ShareSettingsEditContext {
     pub requires_configured_support: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_market_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_web_search: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub market_targets: Vec<MarketTarget>,
 }
@@ -2418,6 +2420,25 @@ pub(crate) fn is_devin_request_rejection(code: &str) -> bool {
         "tokenswitch_devin_content_policy_blocked"
             | "tokenswitch_devin_tool_configuration_rejected"
     )
+}
+
+/// Shared by the gateway and the Token market. Each decides when it can retry.
+pub(crate) fn is_model_denied_code(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_model"
+            | "model_not_found"
+            | "model_not_supported"
+            | "model_access_denied"
+            | "model_not_in_accessible_catalog"
+    )
+}
+
+pub(crate) fn is_codex_model_denied(status: u16, document: &Value) -> bool {
+    status == 400
+        && document["detail"].as_str().is_some_and(|s| {
+            s.ends_with("model is not supported when using Codex with a ChatGPT account.")
+        })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -193,6 +193,7 @@ pub(super) fn failure(
 ) -> DeliveryFailure {
     DeliveryFailure {
         retryable,
+        platform_rejected: false,
         retry_at,
         message: message.into(),
         failure_code: None,
@@ -201,6 +202,9 @@ pub(super) fn failure(
     }
 }
 
+const BACKLOG_PER_HOUR: i64 = 20;
+const BACKLOG_PER_DAY: i64 = 50;
+
 pub(super) struct Attempt {
     pub id: String,
     pub token: String,
@@ -208,6 +212,8 @@ pub(super) struct Attempt {
     telegram_binding: Option<(String, Option<String>, i64)>,
     pub key: String,
     pub attempts: i64,
+    first_attempt: bool,
+    deadline: DateTime<Utc>,
 }
 pub(super) enum Prepared {
     Done(String),
@@ -257,6 +263,24 @@ pub(super) fn prepare_with_limits_tx(
     tx.commit()
         .map_err(db_error("commit channel notification claim"))?;
     Ok(prepared)
+}
+
+/// Mail held back by an outage goes out slowly once it is over, so that it
+/// leaves quota for sign-in codes and new mail. Refused attempts do not count:
+/// they restore `first_attempt_at` to NULL.
+fn backlog_is_full_tx(conn: &Connection, time: &str) -> Result<bool, AppError> {
+    let (hour, day): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(julianday(first_attempt_at)>julianday(?1,'-1 hour')),0),COUNT(*)
+             FROM market_notification_deliveries
+             WHERE channel='email' AND first_attempt_at>=date(?1,'-1 day')
+               AND julianday(first_attempt_at)>julianday(?1,'-1 day')
+               AND julianday(first_attempt_at)-julianday(created_at)>=9.0/1440",
+            params![time],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_error("read delayed email budget"))?;
+    Ok(hour >= BACKLOG_PER_HOUR || day >= BACKLOG_PER_DAY)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -310,9 +334,9 @@ fn prepare_in_tx(
     conn.execute("INSERT OR IGNORE INTO market_notification_deliveries(id,event_id,recipient_user_id,channel,purpose,semantic_key,status,envelope_json,idempotency_key,next_attempt_at,created_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
         params![id,item.id,item.recipient_user_id,channel,purpose,semantic,if ready {"queued"}else{"blocked_config"},envelope.to_string(),key,time]).map_err(db_error("create channel notification"))?;
-    let (id,status,saved,key,attempts,first,lease,next):(String,String,String,String,i64,Option<String>,Option<String>,String)=conn.query_row(
-        "SELECT id,status,envelope_json,idempotency_key,attempts,first_attempt_at,claim_expires_at,next_attempt_at FROM market_notification_deliveries WHERE recipient_user_id=?1 AND channel=?2 AND semantic_key=?3",
-        params![item.recipient_user_id,channel,semantic],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).map_err(db_error("read channel notification"))?;
+    let (id,status,saved,key,attempts,first,lease,next,created,refused):(String,String,String,String,i64,Option<String>,Option<String>,String,String,bool)=conn.query_row(
+        "SELECT id,status,envelope_json,idempotency_key,attempts,first_attempt_at,claim_expires_at,next_attempt_at,created_at,last_error IS NOT NULL FROM market_notification_deliveries WHERE recipient_user_id=?1 AND channel=?2 AND semantic_key=?3",
+        params![item.recipient_user_id,channel,semantic],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?))).map_err(db_error("read channel notification"))?;
     if matches!(
         status.as_str(),
         "sent" | "suppressed" | "failed" | "uncertain"
@@ -328,6 +352,16 @@ fn prepare_in_tx(
     };
     if status == "claimed" && lease.as_deref().is_some_and(|at| at > time) {
         return Ok(Prepared::Deferred(parse(lease.as_deref().unwrap())?));
+    }
+    let deadline = parse(&created)? + chrono::Duration::hours(24);
+    let overdue = channel == "email" && parse(time)? >= deadline;
+    if overdue && status == "queued" && first.is_none() {
+        conn.execute(
+            "UPDATE market_notification_deliveries SET status='failed' WHERE id=?1",
+            params![id],
+        )
+        .map_err(db_error("expire rejected market email"))?;
+        return Ok(Prepared::Done("failed".into()));
     }
     if status == "queued" && next.as_str() > time {
         return Ok(Prepared::Deferred(parse(&next)?));
@@ -345,7 +379,7 @@ fn prepare_in_tx(
             .map(|(a, b)| a - b);
         let changed_account =
             saved.get("credentialFingerprint") != envelope.get("credentialFingerprint");
-        if age.is_none_or(|age| age >= chrono::Duration::hours(23)) || changed_account {
+        if age.is_none_or(|age| age >= chrono::Duration::hours(23)) || changed_account || overdue {
             conn.execute("UPDATE market_notification_deliveries SET status='uncertain',claim_token=NULL,claim_expires_at=NULL,last_error='delivery acceptance uncertain; automatic resend suppressed' WHERE id=?1",params![id]).map_err(db_error("bound ambiguous notification retry"))?;
             return Ok(Prepared::Done("uncertain".into()));
         }
@@ -370,11 +404,22 @@ fn prepare_in_tx(
         )?;
         return Ok(Prepared::Done(status));
     }
-    if first.is_none() {
-        conn.execute("UPDATE market_notification_deliveries SET envelope_json=?2,status='queued' WHERE id=?1 AND first_attempt_at IS NULL",params![id,envelope.to_string()]).map_err(db_error("freeze notification envelope"))?;
-    } else if saved.get("target") != envelope.get("target") {
+    if (first.is_some() || status == "queued") && saved.get("target") != envelope.get("target") {
         conn.execute("UPDATE market_notification_deliveries SET status='suppressed',last_error='verified recipient changed' WHERE id=?1",params![id]).map_err(db_error("suppress old notification target"))?;
         return Ok(Prepared::Done("suppressed".into()));
+    }
+    // Only a definitive refusal leaves an error on a row that was never attempted.
+    if channel == "email"
+        && status == "queued"
+        && first.is_none()
+        && refused
+        && backlog_is_full_tx(conn, time)?
+    {
+        let later = parse(time)? + chrono::Duration::minutes(10);
+        return Ok(Prepared::Deferred(later.min(deadline)));
+    }
+    if first.is_none() {
+        conn.execute("UPDATE market_notification_deliveries SET envelope_json=?2,status='queued' WHERE id=?1 AND first_attempt_at IS NULL",params![id,envelope.to_string()]).map_err(db_error("freeze notification envelope"))?;
     }
     let token = Uuid::new_v4().to_string();
     let at = DateTime::parse_from_rfc3339(time)
@@ -408,6 +453,8 @@ fn prepare_in_tx(
         envelope: if first.is_some() { saved } else { envelope },
         key,
         attempts: attempts + 1,
+        first_attempt: first.is_none(),
+        deadline,
     }))
 }
 
@@ -423,31 +470,73 @@ pub(super) fn finish_attempt_tx(
             let at = DateTime::parse_from_rfc3339(time)
                 .map_err(|_| AppError::Internal("invalid delivery finish time".into()))?
                 .with_timezone(&Utc);
-            let delay = 60_i64 * 2_i64.pow(a.attempts.clamp(0, 8) as u32);
-            let next = e
-                .retry_at
-                .unwrap_or(at + chrono::Duration::seconds(delay.min(21600)))
-                .max(at + chrono::Duration::seconds(1))
-                .to_rfc3339();
-            (
-                if e.failure_code.as_deref() == Some("telegram_acceptance_uncertain") {
+            let (status, next) = if e.platform_rejected {
+                let earliest = at + chrono::Duration::minutes(10);
+                let next = e.retry_at.unwrap_or(earliest).max(earliest);
+                let status = if at < a.deadline { "queued" } else { "failed" };
+                // A fresh envelope can expire without another provider request.
+                (
+                    status,
+                    if a.first_attempt {
+                        next.min(a.deadline)
+                    } else {
+                        next
+                    },
+                )
+            } else {
+                let delay = 60_i64 * 2_i64.pow(a.attempts.clamp(0, 8) as u32);
+                let next = e
+                    .retry_at
+                    .unwrap_or(at + chrono::Duration::seconds(delay.min(21600)))
+                    .max(at + chrono::Duration::seconds(1));
+                let status = if e.failure_code.as_deref() == Some("telegram_acceptance_uncertain") {
                     "uncertain"
                 } else if e.retryable && a.attempts < MAX_ATTEMPTS {
                     "queued"
                 } else {
                     "failed"
-                },
+                };
+                (status, next)
+            };
+            (
+                status,
                 None,
                 Some(crate::notifications::sanitize_delivery_error(&e.message)),
-                next,
+                next.to_rfc3339(),
             )
         }
     };
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin channel result"))?;
-    let changed=tx.execute("UPDATE market_notification_deliveries SET status=?3,provider_message_id=?4,last_error=?5,next_attempt_at=?6,sent_at=CASE WHEN ?3='sent' THEN ?7 ELSE sent_at END,claim_token=NULL,claim_expires_at=NULL
-        WHERE id=?1 AND claim_token=?2 AND status='claimed'",params![a.id,a.token,status,provider,error,next,time]).map_err(db_error("finish channel notification"))?;
+    let rejected = result.as_ref().is_err_and(|e| e.platform_rejected);
+    let changed = if rejected && a.first_attempt {
+        // 0086 forbids updating first_attempt_at once set. Only the owner of a
+        // definitively rejected first send can restore the unattempted row.
+        // The next envelope may differ, and Resend refuses a used key with a new
+        // body. Nothing was accepted under the old key, so a new one is safe.
+        tx.execute(
+            "INSERT OR REPLACE INTO market_notification_deliveries
+             (id,event_id,recipient_user_id,channel,purpose,semantic_key,status,envelope_json,
+              template_version,idempotency_key,attempts,first_attempt_at,next_attempt_at,created_at,last_error)
+             SELECT id,event_id,recipient_user_id,channel,purpose,semantic_key,?3,envelope_json,
+                    template_version,?6,attempts-1,NULL,?4,created_at,?5
+             FROM market_notification_deliveries
+             WHERE id=?1 AND claim_token=?2 AND status='claimed' AND channel='email'
+               AND attempts=1 AND provider_message_id IS NULL AND sent_at IS NULL",
+            params![
+                a.id,
+                a.token,
+                status,
+                next,
+                error,
+                format!("market-delivery-{}", Uuid::new_v4())
+            ],
+        )
+    } else {
+        tx.execute("UPDATE market_notification_deliveries SET status=?3,provider_message_id=?4,last_error=?5,next_attempt_at=?6,sent_at=CASE WHEN ?3='sent' THEN ?7 ELSE sent_at END,claim_token=NULL,claim_expires_at=NULL,attempts=attempts-?8
+            WHERE id=?1 AND claim_token=?2 AND status='claimed'",params![a.id,a.token,status,provider,error,next,time,rejected])
+    }.map_err(db_error("finish channel notification"))?;
     if changed == 1 && status == "sent" {
         super::tracking::accepted_tx(&tx, &a.id, time)?;
     } else if changed == 1
@@ -810,12 +899,15 @@ pub(super) async fn deliver(
                     retryable = e.retryable,
                     "market channel notification failed"
                 );
-                if e.retryable && a.attempts < MAX_ATTEMPTS {
-                    let next = {
-                        let conn = state.store.conn.lock().await;
-                        conn.query_row("SELECT next_attempt_at FROM market_notification_deliveries WHERE id=?1",params![a.id],|r|r.get::<_,String>(0)).ok()
-                            .and_then(|at|DateTime::parse_from_rfc3339(&at).ok()).map(|at|at.with_timezone(&Utc))
-                    };
+                let next = {
+                    let conn = state.store.conn.lock().await;
+                    conn.query_row("SELECT next_attempt_at FROM market_notification_deliveries WHERE id=?1 AND status='queued'",params![a.id],|r|r.get::<_,String>(0))
+                        .optional().map_err(|e| failure(&e.to_string(), true, None))?
+                };
+                if let Some(next) = next {
+                    let next = DateTime::parse_from_rfc3339(&next)
+                        .ok()
+                        .map(|at| at.with_timezone(&Utc));
                     merge_retry(
                         &mut retry,
                         failure("notification channel retry scheduled", true, next),

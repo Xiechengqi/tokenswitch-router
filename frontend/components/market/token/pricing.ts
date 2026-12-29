@@ -50,7 +50,7 @@ export function sellerPrice(ppm: number, feeBps: number, w: Words, high = ppm): 
   return w("溢价 " + extra, extra + " above list");
 }
 
-function usd(amount: bigint, decimals: number) {
+export function usd(amount: bigint, decimals: number) {
   const digits = amount.toString().padStart(decimals + 1, "0");
   const fraction = digits.slice(-decimals).replace(/0+$/, "");
   return "$" + digits.slice(0, -decimals) + "." + fraction.padEnd(2, "0");

@@ -109,6 +109,9 @@ pub(super) fn tariff(
 
 impl Terms {
     pub fn units(&self, usage: &ValueTokens, carry: i64) -> Result<(i64, i64)> {
+        self.with_search(usage, carry, 0)
+    }
+    pub fn with_search(&self, usage: &ValueTokens, carry: i64, count: u64) -> Result<(i64, i64)> {
         if !(1..=100_000_000).contains(&self.coefficient_ppm)
             || !(0..DENOMINATOR).contains(&i128::from(carry))
         {
@@ -119,6 +122,16 @@ impl Terms {
             .price(&self.tier, usage)
             .map_err(|_| invalid())?
             .usage_picos;
+        let picos = if count == 0 {
+            picos
+        } else {
+            let searches = crate::share_value_pricing::price_resources(
+                &self.price.resources,
+                &[("tool.web_search".into(), count.min(5))].into(),
+            )
+            .map_err(|_| invalid())?;
+            picos.checked_add(searches).ok_or_else(invalid)?
+        };
         let n = picos
             .checked_mul(i128::from(self.coefficient_ppm))
             .and_then(|x| x.checked_mul(27))

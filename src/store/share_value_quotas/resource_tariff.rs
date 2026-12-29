@@ -601,9 +601,12 @@ mod tests {
         let fetch = |resources: bool, at| {
             let operation = ValueOperation::Fetch(FetchPayload {
                 daily_web_search_shares: None,
+                token_market_search_shares: resources.then(|| serde_json::from_value(
+                    serde_json::json!({"shares":{"s":{"messages":{"binding":"b"},"responses":null}}})
+                ).unwrap()),
                 known_revision: None,
                 supported_tariff_policies: if resources {
-                    vec![RESOURCE_TARIFF_POLICY.into()]
+                    vec![RESOURCE_TARIFF_POLICY.into(), crate::token_market::search::CAPABILITY.into()]
                 } else {
                     vec![]
                 },
@@ -637,8 +640,15 @@ mod tests {
             ));
             apply_value_operation(&conn, "installation", operation(5), 101).unwrap();
         }
+        let declared = || {
+            conn.query_row(
+            "SELECT token_market_search_json IS NOT NULL FROM installation_value_capabilities WHERE installation_id='installation'",
+            [], |r| r.get::<_,bool>(0)).unwrap()
+        };
         assert_eq!(fetch(false, 90).schema_version, 2);
+        assert!(declared());
         assert_eq!(fetch(false, 110).revision().unwrap(), revision);
+        assert!(!declared());
         assert!(matches!(
             apply_value_operation(
                 &conn,

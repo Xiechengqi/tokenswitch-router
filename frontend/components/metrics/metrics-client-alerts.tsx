@@ -88,6 +88,7 @@ export function ClientsTab({
       </KpiGrid>
 
       <ResourceTrendChart
+        range={series?.range}
         title={t("metrics.clients.trend")}
         maxMode="auto"
         state={state}

@@ -61,7 +61,7 @@ impl Case {
             )
             .unwrap();
             c.execute(
-                "INSERT INTO installation_value_capabilities VALUES(?1,1,10)",
+                "INSERT INTO installation_value_capabilities(installation_id,resources,updated_at_ms) VALUES(?1,1,10)",
                 params![temp],
             )
             .unwrap();

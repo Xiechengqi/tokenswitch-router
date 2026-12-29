@@ -949,7 +949,7 @@ export type ModelRoutingResolveResponse = {
 
 export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "timeout";
 export type ModelRouteAttempt = {
-  reason?: "quota" | "no_response" | "tools" | "rejected" | "own_limit" | "busy";
+  reason?: "quota" | "no_response" | "tools" | "rejected" | "no_model" | "own_limit" | "busy";
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
     | "model_blocked" | "breaker_open" | "offline" | "response" | "ingress_rejected" | "busy"
     /** The failover time limit ran out before this target was tried. */

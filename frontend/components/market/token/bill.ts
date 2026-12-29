@@ -1,9 +1,10 @@
 import type { Order, Price, Rates } from "./common";
+import { searchRate } from "./search";
 import { rate, tariff, type Field } from "./pricing";
 
 /** Millionths of a dollar, the finest amount the site prints. */
 type Micros = bigint;
-export type BillLine = { field: Field; tokens: number; rate: string; amount: Micros };
+export type BillLine = { field: Field | "webSearch"; tokens: number; rate: string; amount: Micros };
 export type Bill = {
   lines: BillLine[];
   /** The order was charged at the long-context rates. */
@@ -26,9 +27,10 @@ function ratesOf(price: Price, tier: string, input: number): [Rates | undefined,
  * How the amount due came about: tokens times the price when ordered. The lines
  * and the adjustment always add up to the amount due. Null when nothing was metered.
  */
-export function billOf(o: Pick<Order, "usage" | "price" | "dueUnits">): Bill | null {
+export function billOf(o: Pick<Order, "usage" | "price" | "dueUnits" | "searchCount">): Bill | null {
   const used = FIELDS.map((field) => ({ field, tokens: o.usage?.[field] ?? 0 })).filter((x) => x.tokens > 0);
-  if (!used.length) return null;
+  const searches = o.searchCount ?? 0;
+  if (!used.length && !searches) return null;
   const input = used.reduce((n, x) => (x.field === "output" ? n : n + x.tokens), 0);
   const [rates, long] = ratesOf(o.price.price, o.price.tier ?? "standard", input);
   const ppm = o.price.coefficientPpm;
@@ -42,6 +44,16 @@ export function billOf(o: Pick<Order, "usage" | "price" | "dueUnits">): Bill | n
       tokens,
       rate: rate(unit, ppm),
       amount: (BigInt(unit) * BigInt(ppm) * BigInt(tokens)) / 1_000_000_000_000n,
+    });
+  }
+  if (searches) {
+    const unit = o.price.price.resources?.["tool.web_search"];
+    if (!unit) return null;
+    lines.push({
+      field: "webSearch",
+      tokens: searches,
+      rate: searchRate(unit, ppm),
+      amount: (BigInt(unit) * BigInt(ppm) * BigInt(searches)) / 1_000_000_000_000n,
     });
   }
   const rest = microsOf(o.dueUnits) - lines.reduce((n, x) => n + x.amount, 0n);

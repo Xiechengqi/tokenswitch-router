@@ -263,6 +263,7 @@ export default {
  "gateway.why.next": "{reason}, trying the next one",
  "gateway.why.noAccess": "No access to the Share in this rule",
  "gateway.why.noResponse": "No response after {n}s",
+ "gateway.why.no_model": "Doesn't have this model",
  "gateway.why.notRecognized": "Not recognized, so the default rules apply",
  "gateway.why.observed": "Recognized as {agent}, but recognition only observes for now, so the default rules apply",
  "gateway.why.openRule": "Open the rule",
