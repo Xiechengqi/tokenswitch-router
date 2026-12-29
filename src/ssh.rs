@@ -458,6 +458,35 @@ impl SshServer {
     }
 }
 
+fn peer_disconnected(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        let io = match cause.downcast_ref::<RusshError>() {
+            Some(RusshError::IO(io)) => Some(io),
+            _ => cause.downcast_ref::<io::Error>(),
+        };
+        if let Some(io) = io {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+    let text = error.root_cause().to_string().to_ascii_lowercase();
+    ["early eof", "connection reset", "broken pipe"]
+        .iter()
+        .any(|term| text.contains(term))
+}
+
+fn log_client_failure(peer: SocketAddr, phase: &str, error: &anyhow::Error) {
+    if peer_disconnected(error) {
+        info!("ssh client {peer}{phase} failed: {error}");
+    } else {
+        error!("ssh client {peer}{phase} failed: {error}");
+    }
+}
+
 async fn run_client_session(
     config: Arc<server::Config>,
     socket: tokio::net::TcpStream,
@@ -479,7 +508,7 @@ async fn run_client_session(
     let mut session = match setup {
         Ok(session) => session,
         Err(error) => {
-            error!("ssh client {peer} setup failed: {error}");
+            log_client_failure(peer, " setup", &error);
             return;
         }
     };
@@ -510,7 +539,7 @@ async fn run_client_session(
         }
         result = &mut session => {
             if let Err(error) = result {
-                error!("ssh client {peer} failed: {error}");
+                log_client_failure(peer, "", &error);
             }
         }
     }
@@ -1329,6 +1358,29 @@ mod tests {
         is_valid_lease_username, load_or_generate_host_key, open_forward_channel,
         serve_forward_listener, try_acquire_forward_capacity, wait_for_transfer_stall,
     };
+
+    #[test]
+    fn client_disconnects_prefer_typed_io_errors() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+        ] {
+            let error =
+                anyhow::Error::new(russh::Error::IO(Error::new(kind, "opaque"))).context("setup");
+            assert!(super::peer_disconnected(&error));
+        }
+        assert!(!super::peer_disconnected(
+            &Error::new(ErrorKind::PermissionDenied, "early eof").into()
+        ));
+        assert!(super::peer_disconnected(&anyhow::anyhow!(
+            "Connection reset by peer"
+        )));
+        assert!(!super::peer_disconnected(&anyhow::anyhow!(
+            "invalid packet"
+        )));
+    }
 
     #[test]
     fn lease_username_must_be_uuid() {

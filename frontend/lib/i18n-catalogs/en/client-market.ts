@@ -640,6 +640,7 @@ export default {
  "workspace.move.copy": "Your login credentials will be copied to the machine running {new}.",
  "workspace.move.copyAddress": "Copy new address",
  "workspace.move.count": "Accounts to move · {accounts}. Shares · {shares}. Includes providers, model settings and order.",
+ "workspace.move.same": "Share addresses did not change. Your tools need no changes.",
  "workspace.move.direct": "Update tools that use a Share address directly.",
  "workspace.move.empty": "There are no accounts or providers to move.",
  "workspace.move.end": "End old rental",

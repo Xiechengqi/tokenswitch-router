@@ -122,6 +122,10 @@ tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 
 前端资源编译期内嵌,自行构建须先 `(cd frontend && npm ci && npm run build)`。`tokenswitch-router build-info` 输出版本信息而不启动服务。
 
+**Router 日志**保存在 `$TOKENSWITCH_ROUTER_DATA_DIR/router-log/`，默认目录为 `$HOME/.tokenswitch-router/router-log/`。请让服务用户能写入数据目录。使用 systemd、nohup 或直接启动时，站长都能在「运维 → Router 日志」搜索错误编号、实时查看和下载。标准输出仍交给启动程序处理。
+
+`problems.log` 只存警告和错误，最多 3 个文件，每个 10 MB。`router.log` 保存通过 `RUST_LOG` 过滤的全部日志，最多 5 个文件，每个 20 MB。数量包含当前文件，轮转时旧文件依次加 `.1`、`.2` 等后缀，最旧的自动覆盖。两组共占用最多 130 MB。文件里的密钥、代理密码和网址参数值会被遮住，邮箱只留首字母和域名。
+
 <details>
 <summary><strong>环境变量总表</strong>(监听 / 隧道 / 代理超时 / 数据库 / 告警 / 时钟,共 40+ 项,点击展开)</summary>
 

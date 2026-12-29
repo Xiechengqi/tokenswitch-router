@@ -11,6 +11,9 @@
 //! revoked credentials, rate limits — that every route of the same user and
 //! app should learn from at once. A failed half-open probe doubles the next
 //! cooldown, so a rate-limited target is not re-probed every minute.
+//! After the queue runs out, live Shares held back only by route failures or
+//! account sign-in failures can still answer without a probe. Only a 2xx can
+//! clear the observed cooldowns. An explicit account wait still takes effect.
 pub(crate) mod claude;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -44,6 +47,7 @@ struct BreakerState {
     open_streak: u32,
     reason: &'static str,
     opened_at_ms: i64,
+    opening: u64,
     shared_limit: Option<claude::Rejection>,
     last_reset_ms: i64,
 }
@@ -58,6 +62,7 @@ impl BreakerState {
             open_streak: 0,
             reason: "failure",
             opened_at_ms: 0,
+            opening: 0,
             shared_limit: None,
             last_reset_ms: 0,
         }
@@ -113,6 +118,7 @@ struct RegistryInner {
     /// result can be checked against the current configuration in memory.
     routes: HashMap<String, RouteConfiguration>,
     next_probe: u64,
+    next_opening: u64,
     capacity_dropped: u64,
     last_capacity_warning: Option<Instant>,
 }
@@ -177,6 +183,29 @@ pub(crate) struct Cooldown {
     pub opened_at_ms: i64,
     pub window: Option<&'static str>,
     pub rejecting: bool,
+}
+
+impl Cooldown {
+    pub(crate) fn allows_last_resort(&self) -> bool {
+        matches!(
+            (self.scope, self.reason),
+            ("route", "failure") | ("account", "unauthorized")
+        )
+    }
+}
+
+/// A read-only snapshot. The opening number survives a transition to half
+/// open, but changes even if a new wait starts in the same millisecond.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LastResort {
+    route: Option<u64>,
+    account: Option<u64>,
+}
+
+pub(crate) struct ScopedCooldowns {
+    pub wait: Option<Cooldown>,
+    pub rules_view: Option<Cooldown>,
+    pub last_resort: Option<LastResort>,
 }
 
 /// What a result must still match when it is written.
@@ -383,12 +412,63 @@ impl RouteBreakerRegistry {
         if let Some(permit) = &mut guard {
             permit.armed = false;
         }
+        self.record_locked(&mut inner, key, outcome, guard.is_some(), now);
+    }
+
+    /// Last-resort attempts never own a probe. Check the saved rule even for
+    /// account results, then settle only the openings seen at dispatch.
+    pub(crate) fn record_last_resort(
+        &self,
+        route: &str,
+        account: &str,
+        target: &str,
+        seen: LastResort,
+        fence: RecordFence<'_>,
+        outcome: BreakerOutcome,
+    ) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !fence.holds(&inner, route, target) {
+            return;
+        }
+        for (id, opening) in [(route, seen.route), (account, seen.account)] {
+            let key = BreakerKey::new(id, target);
+            let current = inner
+                .states
+                .get(&key)
+                .filter(|s| s.phase != BreakerPhase::Closed)
+                .map(|s| s.opening);
+            if current != opening {
+                continue;
+            }
+            match outcome {
+                BreakerOutcome::Success if opening.is_some() => {
+                    inner.states.remove(&key);
+                }
+                BreakerOutcome::RateLimited {
+                    retry_after: Some(_),
+                    ..
+                } if id == account => {
+                    self.record_locked(&mut inner, key, outcome, false, Instant::now());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_locked(
+        &self,
+        inner: &mut RegistryInner,
+        key: BreakerKey,
+        outcome: BreakerOutcome,
+        probe_failed: bool,
+        now: Instant,
+    ) {
         if matches!(outcome, BreakerOutcome::Success) {
             inner.states.remove(&key);
             return;
         }
         if !inner.states.contains_key(&key) && inner.states.len() >= self.capacity {
-            Self::sweep_inner(&mut inner, now);
+            Self::sweep_inner(inner, now);
             if inner.states.len() >= self.capacity {
                 inner.capacity_dropped = inner.capacity_dropped.saturating_add(1);
                 if inner
@@ -423,7 +503,6 @@ impl RouteBreakerRegistry {
             BreakerOutcome::Offline => (None, false, "offline", None),
             BreakerOutcome::Success | BreakerOutcome::Neutral => unreachable!(),
         };
-        let probe_failed = state.phase == BreakerPhase::HalfOpen;
         if probe_failed || definitive || state.consecutive_failures >= FAILURE_THRESHOLD {
             if probe_failed {
                 state.open_streak = state.open_streak.saturating_add(1);
@@ -431,8 +510,11 @@ impl RouteBreakerRegistry {
             state.phase = BreakerPhase::Open;
             state.reason = reason;
             state.shared_limit = shared;
+            inner.next_opening += 1;
+            state.opening = inner.next_opening;
             state.opened_at_ms = chrono::Utc::now().timestamp_millis();
-            state.open_until = Some(now + cooldown(retry_after, state.open_streak));
+            let backoff = if probe_failed { state.open_streak } else { 0 };
+            state.open_until = Some(now + cooldown(retry_after, backoff));
         }
     }
 
@@ -557,28 +639,53 @@ impl RouteBreakerRegistry {
         account: &str,
         target: &str,
     ) -> Option<Cooldown> {
+        self.scoped_cooldowns(route, account, target).wait
+    }
+
+    pub(crate) fn scoped_cooldowns(
+        &self,
+        route: &str,
+        account: &str,
+        target: &str,
+    ) -> ScopedCooldowns {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        [(route, "route"), (account, "account")]
-            .into_iter()
-            .filter_map(|(id, scope)| {
-                let state = inner.states.get(&BreakerKey::new(id, target))?;
-                if state.phase == BreakerPhase::Closed {
-                    return None;
-                }
-                let remaining = state
-                    .open_until
-                    .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
-                Some(Cooldown {
-                    scope,
-                    remaining_secs: remaining.as_secs_f64().ceil() as u64,
-                    reason: state.reason,
-                    opened_at_ms: state.opened_at_ms,
-                    window: state.shared_limit.map(|s| s.window),
-                    rejecting: !remaining.is_zero() || state.probe.is_some(),
-                })
+        let read = |id: &str, scope, opening: &mut Option<u64>| {
+            let state = inner.states.get(&BreakerKey::new(id, target))?;
+            if state.phase == BreakerPhase::Closed {
+                return None;
+            }
+            *opening = Some(state.opening);
+            let remaining = state
+                .open_until
+                .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
+            Some(Cooldown {
+                scope,
+                remaining_secs: remaining.as_secs_f64().ceil() as u64,
+                reason: state.reason,
+                opened_at_ms: state.opened_at_ms,
+                window: state.shared_limit.map(|s| s.window),
+                rejecting: !remaining.is_zero() || state.probe.is_some(),
             })
-            .max_by_key(|c| (c.rejecting, c.remaining_secs))
+        };
+        let mut seen = LastResort::default();
+        let open = [
+            read(route, "route", &mut seen.route),
+            read(account, "account", &mut seen.account),
+        ]
+        .into_iter()
+        .flatten();
+        let wait = open.clone().max_by_key(|c| (c.rejecting, c.remaining_secs));
+        // The rules page has only one row per target. Never hide a running
+        // rate limit or offline wait behind a longer, retryable failure. Once
+        // such a wait is over it no longer holds the Share back.
+        let blocks = |c: &Cooldown| c.rejecting && !c.allows_last_resort();
+        let rules_view = open.max_by_key(|c| (blocks(c), c.rejecting, c.remaining_secs));
+        ScopedCooldowns {
+            wait,
+            rules_view,
+            last_resort: rules_view.filter(|c| !blocks(c)).map(|_| seen),
+        }
     }
 
     #[cfg(test)]

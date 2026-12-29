@@ -715,7 +715,7 @@ pub struct UserModelRoutingResolveCandidate {
     pub target_share_id: String,
     /// 0 is the primary target.
     pub position: usize,
-    /// eligible, offline, circuit_open, missing, app_unavailable or unauthorized.
+    /// eligible, last_resort, offline, circuit_open, missing, app_unavailable or unauthorized.
     pub status: &'static str,
 }
 

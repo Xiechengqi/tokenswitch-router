@@ -78,6 +78,8 @@ export type ProtocolOutlet = {
   balanced: boolean;
   /** Where a new session starts; the balanced strategy has no single answer. */
   current: RouteTargetView | null;
+  /** First cooling Share to try when none are ready. */
+  lastResort: RouteTargetView | null;
   ready: number;
   allExhausted: boolean;
 };
@@ -97,6 +99,10 @@ export function protocolOutlet(
     inherited: layer !== DEFAULT_MODEL_ROUTING_LAYER && !own?.routes.some(route => route.appType === app),
     balanced: modelRouteStrategy(wildcard) === "balanced",
     current: ready[0] || null,
+    lastResort: ready.length ? null : targets.find(({ state, share, cooldown }) =>
+      state === "cooling" && !share?.myQuota?.exhausted &&
+      ((cooldown?.scope === "route" && cooldown.reason === "failure") ||
+       (cooldown?.scope === "account" && cooldown.reason === "unauthorized"))) ?? null,
     allExhausted: targets.length > 0 && targets.every(target => target.state === "exhausted"),
   };
 }

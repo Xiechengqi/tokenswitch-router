@@ -57,6 +57,7 @@ use crate::proxy_stream::{
     ProxyStreamParseError, ProxyStreamProtocol, proxy_stream_error_frame,
 };
 use crate::recent_traffic::RecentTraffic;
+use crate::router_log::log_path;
 use crate::store::{
     AppStore, IMAGE_GENERATION_REQUEST_LOG_RETAIN_PER_SHARE, NewImageGenerationRequestLog,
     NewShareRequestErrorSnapshot, ShareForTest, UserApiTokenPrincipal, UserModelRouteResolution,
@@ -2686,7 +2687,7 @@ async fn gateway_proxy_handler_inner(
             warn!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 share_id = %share_id,
                 parallel_limit = route.parallel_limit,
                 client_ip = %user_ip,
@@ -2868,7 +2869,7 @@ async fn gateway_proxy_handler_inner(
             recent_traffic_guard.set_status(StatusCode::GATEWAY_TIMEOUT);
             if share_permit.release_registry_lease() {
                 state.metrics.record_proxy_response_header_timeout();
-                warn!(method = %method, host = %host, path = %path_and_query, backend = %backend, share_id = %share_id, "gateway proxy upstream response headers timed out");
+                warn!(method = %method, host = %host, path = %log_path(&path_and_query), backend = %backend, share_id = %share_id, "gateway proxy upstream response headers timed out");
             }
             return simple_response(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -2892,14 +2893,14 @@ async fn gateway_proxy_handler_inner(
             warn!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 backend = %backend,
                 share_id = %share_id,
                 client_ip = %user_ip,
                 client_country = %user_country,
                 client_asn = %user_asn,
                 user_agent = %user_agent,
-                error = %err,
+                error = %logged_request_error(&err),
                 "gateway proxy upstream request failed"
             );
             if is_llm_inference_request(&method, &forwarded_path) {
@@ -2974,7 +2975,7 @@ async fn gateway_proxy_handler_inner(
     info!(
         method = %method,
         host = %host,
-        path = %path_and_query,
+        path = %log_path(&path_and_query),
         gateway_id = %gateway.id,
         share_id = %share_id,
         backend = %backend,
@@ -3522,7 +3523,8 @@ fn upload_failure(status: StatusCode, headers: &HeaderMap) -> bool {
     )
 }
 
-/// Display only. Keep unknown codes (including unrelated Share errors) out of the trace.
+/// Known capacity refusals are neutral in both breakers. Keep unknown codes
+/// (including unrelated Share errors) out of the trace.
 fn model_route_attempt_reason(
     code: Option<&str>,
     tools: bool,
@@ -3710,14 +3712,11 @@ fn model_route_queue_order(
 /// Header commitment, probe pacing and ACL/usage attribution are identical.
 ///
 /// Targets run in queue order (`model_route_queue_order`), each forwarded at
-/// most once. Only one target whose cooldown ended is probed per request; the
-/// others are deferred to the end of the queue. A request pinned to a working
-/// target never probes another one. A probe therefore never keeps a request
-/// from a working target, and a request with nothing else left still tries
-/// them all. Once failover has outlasted one response-header wait, no further
-/// forward starts. The trace stays in execution order with one entry per
-/// target: a retried deferral replaces its earlier `breaker_open` entry at the
-/// end.
+/// most once. After one half-open probe, other probes wait at the tail.
+/// Only after those targets run out, and before any purchase, try live
+/// Shares held back by failures or sign-in errors without claiming a probe.
+/// Both passes share the failover deadline and replace each retried target's
+/// earlier `breaker_open` entry with its actual result at the end.
 async fn execute_resolved_model_route(
     state: &ServerState,
     peer: SocketAddr,
@@ -3809,8 +3808,11 @@ async fn execute_resolved_model_route(
     let mut trace = Vec::with_capacity(candidates.len());
     let mut reasons = HashMap::new();
     let mut deferred = vec![false; candidates.len()];
+    let mut last_resorts = VecDeque::new();
+    let mut last_pass = false;
     let mut probed = false;
     let mut last_response: Option<(Response, String, usize)> = None;
+    let mut local_response = None;
     let mut pending = None;
     let mut busy = None;
     let mut model_blocked = false;
@@ -3819,9 +3821,16 @@ async fn execute_resolved_model_route(
     let group = Uuid::new_v4().simple().to_string();
     let mut forwarded = 0u32;
     let mut previous_forward = false;
-    while let Some(index) = queue.pop_front() {
+    loop {
+        if queue.is_empty() && !last_resorts.is_empty() {
+            last_pass = true;
+            queue = std::mem::take(&mut last_resorts);
+        }
+        let Some(index) = queue.pop_front() else {
+            break;
+        };
         let (target_share_id, subdomain, priority, unavailable) = &candidates[index];
-        let retry = deferred[index];
+        let retry = deferred[index] || last_pass;
         if retry {
             // Share IDs are unique within a route.
             trace.retain(|attempt: &crate::models::ModelRouteAttempt| {
@@ -3877,7 +3886,7 @@ async fn execute_resolved_model_route(
                 Err(error) => {
                     attempt.outcome = "app_unavailable";
                     trace.push(attempt);
-                    last_response =
+                    local_response =
                         Some((error.into_response(), target_share_id.clone(), *priority));
                     continue;
                 }
@@ -3900,29 +3909,42 @@ async fn execute_resolved_model_route(
                 may_probe,
             )
         };
-        let mut permit = acquire();
-        if matches!(permit, ScopedPermit::Rejected)
-            && active
-            && breakers.tunnel_restored(&target_scope, target_share_id)
-        {
-            permit = acquire();
-        }
-        let guard = match permit {
-            ScopedPermit::Rejected => {
-                runtime_unavailable = true;
+        let cooldowns =
+            || breakers.scoped_cooldowns(&resolution.route_id, &target_scope, target_share_id);
+        let (guard, last_resort) = if last_pass {
+            // Another request may have cleared the wait or hit a rate limit
+            // since this Share was skipped. Never take a probe on this pass.
+            let current = cooldowns();
+            if !active || (current.wait.is_some() && current.last_resort.is_none()) {
                 attempt.outcome = "breaker_open";
                 trace.push(attempt);
                 continue;
             }
-            ScopedPermit::ProbeDeferred => {
-                runtime_unavailable = true;
-                attempt.outcome = "breaker_open";
-                deferred[index] = true;
-                trace.push(attempt);
-                queue.push_back(index);
-                continue;
+            // With the wait already cleared, this is an ordinary attempt.
+            (None, current.last_resort)
+        } else {
+            let mut permit = acquire();
+            if matches!(permit, ScopedPermit::Rejected)
+                && active
+                && breakers.tunnel_restored(&target_scope, target_share_id)
+            {
+                permit = acquire();
             }
-            ScopedPermit::Allowed { guard } => guard,
+            match permit {
+                ScopedPermit::Allowed { guard } => (guard, None),
+                ScopedPermit::Rejected | ScopedPermit::ProbeDeferred => {
+                    runtime_unavailable = true;
+                    attempt.outcome = "breaker_open";
+                    trace.push(attempt);
+                    if matches!(permit, ScopedPermit::ProbeDeferred) {
+                        deferred[index] = true;
+                        queue.push_back(index);
+                    } else if active && cooldowns().last_resort.is_some() {
+                        last_resorts.push_back(index);
+                    }
+                    continue;
+                }
+            }
         };
         let probing = guard.is_some();
         if !active {
@@ -4089,6 +4111,7 @@ async fn execute_resolved_model_route(
         if attempt.reason.is_none() {
             attempt.reason = model_route_attempt_reason(code, tools, request_rejected);
         }
+        let has_next = !queue.is_empty() || !last_resorts.is_empty();
         if response.extensions().get::<share_queue::Busy>().is_some() {
             // No seller attempt. A local wait cannot trip a breaker or turn a
             // different candidate's quota/outage refusal into a purchase.
@@ -4096,18 +4119,13 @@ async fn execute_resolved_model_route(
             attempt.outcome = "busy";
             trace.push(attempt);
             busy = Some((response, target_share_id.clone(), *priority));
-            continued_search |= !queue.is_empty();
+            continued_search |= has_next;
             continue;
         }
-        if response.extensions().get::<overflow::Pending>().is_some() {
-            trace.push(attempt);
-            drop(guard);
-            pending.get_or_insert(response);
-            continued_search |= !queue.is_empty();
-            continue;
-        }
+        let purchase = response.extensions().get::<overflow::Pending>().is_some();
+        let capacity = matches!(attempt.reason, Some("busy" | "own_limit"));
         let transport = response.extensions().get::<TunnelFailure>().is_some();
-        let refusal = if did_forward && !transport && attempt.reason.is_none() {
+        let refusal = if did_forward && !purchase && !transport && attempt.reason.is_none() {
             refusals::queue_refusal(&parts, &mut response).await
         } else {
             None
@@ -4125,7 +4143,7 @@ async fn execute_resolved_model_route(
                 && model_route_status_is_failoverable(status)
         };
         let (target_outcome, route_outcome) =
-            if transport || router_timeout || tools || quota || refusal.is_some() {
+            if transport || router_timeout || tools || quota || capacity || refusal.is_some() {
                 (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
             } else {
                 model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
@@ -4147,17 +4165,40 @@ async fn execute_resolved_model_route(
                 _ => BreakerOutcome::Neutral,
             };
         }
-        state
-            .store
-            .record_user_model_route_outcomes(
-                resolution,
-                app_type,
-                target_share_id,
-                guard,
-                target_outcome,
-                route_outcome,
-            )
-            .await;
+        if let Some(seen) = last_resort {
+            // Ordinary 403/408/5xx responses count as account successes.
+            // Here only a real 2xx or an explicit account wait can write.
+            if status.is_success() || matches!(target_outcome, BreakerOutcome::RateLimited { .. }) {
+                breakers.record_last_resort(
+                    &resolution.route_id,
+                    &target_scope,
+                    target_share_id,
+                    seen,
+                    crate::route_breaker::RecordFence::Route {
+                        user_id: &resolution.user_id,
+                        revision: resolution.revision,
+                    },
+                    target_outcome,
+                );
+            }
+        } else if !purchase {
+            state
+                .store
+                .record_user_model_route_outcomes(
+                    resolution,
+                    app_type,
+                    target_share_id,
+                    guard,
+                    target_outcome,
+                    route_outcome,
+                )
+                .await;
+        }
+        if purchase {
+            pending.get_or_insert(response);
+            continued_search |= has_next;
+            continue;
+        }
         if let Some(original) = deferred_for_maintenance
             && did_forward
             && (status.is_success() || status.is_redirection())
@@ -4180,12 +4221,25 @@ async fn execute_resolved_model_route(
                 target_share_id,
             );
         }
-        if failoverable && (!queue.is_empty() || pending.is_some()) {
+        // A retryable failure on the last pass must not replace a real
+        // answer already received, including its status and Retry-After.
+        if last_pass && failoverable && last_response.is_some() {
+            continue;
+        }
+        // The last pass still owes an offline or rate-limited Share its
+        // purchase check, as if the cooling Share had been skipped.
+        if failoverable && (has_next || pending.is_some() || last_pass) {
             if did_forward {
                 failover_started.get_or_insert_with(Instant::now);
             }
-            continued_search = true;
-            last_response = Some((response, target_share_id.clone(), *priority));
+            continued_search |= has_next || pending.is_some();
+            let attempted = Some((response, target_share_id.clone(), *priority));
+            if did_forward && !transport && !router_timeout {
+                last_response = attempted;
+                local_response = None;
+            } else {
+                local_response = attempted;
+            }
             continue;
         }
         refusals::summarize(&mut response, &trace, &reasons);
@@ -4197,9 +4251,12 @@ async fn execute_resolved_model_route(
             continued_search,
         };
     }
-    // An offline target may already be in breaker cooldown. Never bypass
-    // that cooldown to send to the Share. Only consider a purchase once
-    // all other eligible Shares have had their turn.
+    let mut last_response = if last_pass {
+        last_response.or(local_response)
+    } else {
+        local_response.or(last_response)
+    };
+    // Only consider an offline or rate-limited purchase after both passes.
     if busy.is_none()
         && pending.is_none()
         && parts.extensions.get::<UnifiedIdentity>().is_some()
@@ -5272,7 +5329,7 @@ async fn authenticate_share(
         }
         Ok(Err(reason)) => return Err(reject(reason)),
         Err(err) => {
-            warn!(method=%parts.method, path=%path_and_query, share_id, client_ip=user_ip, error=%err, "proxy request rejected: router api token authentication failed");
+            warn!(method=%parts.method, path=%log_path(path_and_query), share_id, client_ip=user_ip, error=%err, "proxy request rejected: router api token authentication failed");
             return Err(simple_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "router-api-token-lookup-failed",
@@ -5369,7 +5426,7 @@ async fn authenticate_share(
         }
         Err(err @ AppError::Unauthorized(_)) => Err(err.into_response()),
         Err(err) => {
-            warn!(method=%parts.method, path=%path_and_query, share_id, user_email=%principal.email, error=%err, "proxy request rejected: share acl lookup failed");
+            warn!(method=%parts.method, path=%log_path(path_and_query), share_id, user_email=%principal.email, error=%err, "proxy request rejected: share acl lookup failed");
             Err(simple_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "share-acl-lookup-failed",
@@ -5601,7 +5658,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         tracing::debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             tunnel_domain = %state.config.tunnel_domain,
             client_ip = %user_ip,
             client_country = %user_country,
@@ -5722,13 +5779,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             return Box::pin(overflow::no_route(&state, &parts, body, &user_ip, binding)).await;
         }
         (RouteLookup::Reconnecting, None) => {
-            warn!(method = %method, host = %host, path = %path_and_query, client_ip = %user_ip,
+            warn!(method = %method, host = %host, path = %log_path(&path_and_query), client_ip = %user_ip,
                 "proxy request deferred: registered tunnel is reconnecting");
             let capture = error_capture.lock().unwrap_or_else(|p| p.into_inner());
             return reconnecting_response(Some(&capture));
         }
         (RouteLookup::Unknown, None) => {
-            warn!(method = %method, host = %host, path = %path_and_query, client_ip = %user_ip,
+            warn!(method = %method, host = %host, path = %log_path(&path_and_query), client_ip = %user_ip,
                 "proxy request rejected: unregistered subdomain");
             let response = simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
             return refusals::unknown(&state.config, &parts, response);
@@ -5788,7 +5845,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             client_ip = %user_ip,
             client_country = %user_country,
             client_asn = %user_asn,
@@ -5963,7 +6020,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             debug!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 client_ip = %user_ip,
                 client_country = %user_country,
                 client_asn = %user_asn,
@@ -6005,7 +6062,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     warn!(
                         method = %method,
                         host = %host,
-                        path = %path_and_query,
+                        path = %log_path(&path_and_query),
                         subdomain = %route.subdomain,
                         error = %err,
                         "proxy request rejected: client tunnel owner lookup failed"
@@ -6039,7 +6096,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                         warn!(
                             method = %method,
                             host = %host,
-                            path = %path_and_query,
+                            path = %log_path(&path_and_query),
                             client_ip = %user_ip,
                             client_country = %user_country,
                             client_asn = %user_asn,
@@ -6060,7 +6117,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 debug!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     subdomain = %route.subdomain,
                     installation_id = route.installation_id().unwrap_or("-"),
                     "proxy client web auth passthrough: tunnel owner metadata missing, forwarding bearer to tokenswitch-client"
@@ -6246,7 +6303,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             backend = %backend,
             client_ip = %user_ip,
             client_country = %user_country,
@@ -6773,7 +6830,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 warn!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     share_id = %share_id,
                     parallel_limit = route.parallel_limit,
                     client_ip = %user_ip,
@@ -6835,7 +6892,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 warn!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     user_ip = %user_ip,
                     parallel_limit = state.config.free_share_ip_parallel_limit,
                     client_country = %user_country,
@@ -7265,7 +7322,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 .is_none_or(ShareConcurrencyPermit::release_registry_lease);
             if owns_share_release {
                 state.metrics.record_proxy_response_header_timeout();
-                warn!(method = %method, host = %host, path = %path_and_query, backend = %backend, share_id = %log_share_id, "proxy upstream response headers timed out");
+                warn!(method = %method, host = %host, path = %log_path(&path_and_query), backend = %backend, share_id = %log_share_id, "proxy upstream response headers timed out");
             }
             if let Some(guard) = &mut share_llm_metrics_guard {
                 guard.status = 504;
@@ -7307,14 +7364,14 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 debug!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     backend = %backend,
                     share_id = %log_share_id,
                     client_ip = %user_ip,
                     client_country = %user_country,
                     client_asn = %user_asn,
                     user_agent = %user_agent,
-                    error = %err,
+                    error = %logged_request_error(&err),
                     "proxy health probe accepted while replacement route registration is pending"
                 );
                 return empty_response(StatusCode::NO_CONTENT);
@@ -7331,14 +7388,14 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             warn!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 backend = %backend,
                 share_id = %log_share_id,
                 client_ip = %user_ip,
                 client_country = %user_country,
                 client_asn = %user_asn,
                 user_agent = %user_agent,
-                error = %err,
+                error = %logged_request_error(&err),
                 "proxy upstream request failed"
             );
             if let Some(guard) = &mut share_llm_metrics_guard {
@@ -7499,7 +7556,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             if !status.is_success() {
                 debug!(
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     backend = %backend,
                     share_id = %log_share_id,
                     status = status.as_u16(),
@@ -7531,7 +7588,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 warn!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     share_id,
                     client_ip = %user_ip,
                     reason_code,
@@ -7703,7 +7760,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             backend = %backend,
             status = %status.as_u16(),
             share_id = %log_share_id,
@@ -7714,21 +7771,30 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             "proxy health probe completed"
         );
     } else {
-        info!(
-            method = %method,
-            host = %host,
-            path = %path_and_query,
-            backend = %backend,
-            status = %status.as_u16(),
-            share_id = %log_share_id,
-            client_ip = %user_ip,
-            client_country = %user_country,
-            client_asn = %user_asn,
-            user_agent = %user_agent,
-            ingress_id = %body_context.request_id,
-            request_id = live_request_id.as_deref(),
-            "proxy request completed"
-        );
+        macro_rules! completed {
+            ($level:ident) => {
+                $level!(
+                    method = %method,
+                    host = %host,
+                    path = %log_path(&path_and_query),
+                    backend = %backend,
+                    status = %status.as_u16(),
+                    share_id = %log_share_id,
+                    client_ip = %user_ip,
+                    client_country = %user_country,
+                    client_asn = %user_asn,
+                    user_agent = %user_agent,
+                    ingress_id = %body_context.request_id,
+                    request_id = live_request_id.as_deref(),
+                    "proxy request completed"
+                );
+            };
+        }
+        if quiet_internal_read(is_internal_share_router_path, &method, status) {
+            completed!(debug);
+        } else {
+            completed!(info);
+        }
     }
     if market.is_some() {
         response
@@ -8350,7 +8416,7 @@ async fn handle_image_generation_stream_submit(
                 share_id = %share_id,
                 client_ip = %user_ip,
                 client_country = %user_country,
-                error = %err,
+                error = %logged_request_error(&err),
                 "image generation stream upstream request failed"
             );
             if let Err(log_err) = record_image_stream_log(
@@ -10275,6 +10341,19 @@ mod credential_boundary_tests {
         copy_upstream_response_headers(&upstream, &mut browser);
         assert!(!browser.contains_key(header::SET_COOKIE));
         assert!(browser.contains_key(header::CONTENT_TYPE));
+    }
+}
+
+fn quiet_internal_read(internal: bool, method: &axum::http::Method, status: StatusCode) -> bool {
+    internal && method == axum::http::Method::GET && status.is_success()
+}
+
+// reqwest also includes the full URL in its Display implementation.
+fn logged_request_error(error: &reqwest::Error) -> String {
+    let message = error.to_string();
+    match error.url().filter(|url| url.query().is_some()) {
+        Some(url) => message.replace(url.as_str(), &log_path(url.as_str())),
+        None => message,
     }
 }
 
@@ -13656,6 +13735,58 @@ pub(crate) mod tests {
             br#"{"stream":false,"prompt":"draw"}"#
         ));
         assert!(!image_generation_request_wants_stream(b"not json"));
+    }
+
+    #[test]
+    fn logging_masks_only_values_and_leaves_the_wire_and_signature_target_intact() {
+        for (raw, masked) in [
+            ("/v1/messages", "/v1/messages"),
+            ("/v1/models?", "/v1/models?"),
+            ("/x?key=&flag&key=a=b", "/x?key=_&flag&key=_"),
+            (
+                "/v1beta/models/x:generateContent?key=secret&alt=sse",
+                "/v1beta/models/x:generateContent?key=_&alt=_",
+            ),
+            ("/m%2Fn?%6bey=a%26b%3Dc&x=1+2", "/m%2Fn?%6bey=_&x=_"),
+        ] {
+            let uri: axum::http::Uri = raw.parse().unwrap();
+            let path = uri.path_and_query().unwrap().as_str();
+            assert_eq!(log_path(path), masked);
+            assert_eq!(path, raw);
+            let builder = reqwest::Client::new().get(format!("http://localhost{path}"));
+            assert_eq!(outbound_request_path_and_query(&builder).unwrap(), raw);
+            assert_eq!(
+                builder.build().unwrap().url().as_str(),
+                format!("http://localhost{raw}")
+            );
+        }
+    }
+
+    #[test]
+    fn only_successful_internal_reads_are_quiet() {
+        use axum::http::Method;
+        let internal = is_internal_share_router_path("/_share-router/request-logs");
+        assert!(quiet_internal_read(
+            internal,
+            &Method::GET,
+            StatusCode::NO_CONTENT
+        ));
+        assert!(!quiet_internal_read(
+            internal,
+            &Method::GET,
+            StatusCode::FOUND
+        ));
+        assert!(!quiet_internal_read(
+            internal,
+            &Method::GET,
+            StatusCode::BAD_GATEWAY
+        ));
+        assert!(!quiet_internal_read(false, &Method::GET, StatusCode::OK));
+        assert!(!quiet_internal_read(
+            internal,
+            &Method::POST,
+            StatusCode::OK
+        ));
     }
 
     #[test]

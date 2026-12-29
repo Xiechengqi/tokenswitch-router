@@ -21,6 +21,10 @@ async fn block(f: &QueueFixture, wait: Option<i64>) {
 }
 
 async fn fixture() -> QueueFixture {
+    fixture_with_backup(StatusCode::OK).await
+}
+
+async fn fixture_with_backup(backup: StatusCode) -> QueueFixture {
     let mut h = HeaderMap::new();
     for (name, val) in [
         ("x-tokenswitch-error-code", "tokenswitch_rate_limited"),
@@ -32,6 +36,7 @@ async fn fixture() -> QueueFixture {
     }
     let mut statuses = [StatusCode::OK; 6];
     statuses[0] = StatusCode::TOO_MANY_REQUESTS;
+    statuses[1] = backup;
     let f = QueueFixture::with_responses([true; 6], statuses, h, RAW, None).await;
     enable_outage(&f).await;
     run(
@@ -130,6 +135,44 @@ async fn one_order_survives_recovery_then_share_wins_again() {
 }
 
 #[tokio::test]
+async fn a_cooling_share_gets_its_turn_before_a_purchase() {
+    let f = fixture().await;
+    fund(&f).await;
+    f.save_rules(1, vec![quota::rule("*", true)]).await;
+    f.open(1);
+    // The first Share has a grant. Its cooling backup still gets to answer.
+    assert_eq!(f.request().await.status(), 200);
+    assert_eq!(f.counts(), [1, 1, 0, 0, 0, 0]);
+    assert_eq!(orders(&f).await, 0);
+    // Even a reported future reset cannot stand in for a fresh refusal
+    // when the subscription itself is reachable in a failure cooldown.
+    f.save_rules(2, vec![quota::rule("*", false)]).await;
+    f.open(0);
+    f.primary_status.store(200, AtomicOrdering::SeqCst);
+    let answer = f.request().await;
+    assert_eq!(answer.status(), 200);
+    assert!(!answer.headers().contains_key("x-tokenswitch-billing"));
+    assert_eq!(f.counts()[0], 2);
+    assert_eq!(orders(&f).await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_last_resort_still_leaves_the_limited_share_its_purchase() {
+    let f = fixture_with_backup(StatusCode::BAD_GATEWAY).await;
+    f.save_rules(1, vec![quota::rule("*", true)]).await;
+    f.rate_limit(0, 60).await;
+    f.open(1);
+    let v = error(f.request().await).await;
+    assert!(v["message"].as_str().unwrap().contains("Token Market"));
+    assert_eq!(f.counts(), [0, 1, 0, 0, 0, 0]);
+    // With no purchase to offer, the real answer reaches the tool.
+    run(&f, "UPDATE share_daily_subscriptions SET status='ended'").await;
+    assert_eq!(f.request().await.status(), 502);
+    assert_eq!(f.counts(), [0, 2, 0, 0, 0, 0]);
+    assert_eq!(orders(&f).await, 0);
+}
+
+#[tokio::test]
 async fn gateway_prefers_a_backup_and_only_known_future_resets_cover_cooldown() {
     let mut f = fixture().await;
     assert_eq!(f.request().await.status(), 200);
@@ -156,7 +199,8 @@ async fn gateway_prefers_a_backup_and_only_known_future_resets_cover_cooldown() 
         .await
         .unwrap();
     f.route_id = profile.routes[0].id.clone();
-    f.open(0);
+    // A seller limit can cover a skipped Share only while dispatch is blocked.
+    f.rate_limit(0, 60).await;
     let v = error(f.request().await).await;
     assert!(v["message"].as_str().unwrap().contains("Token Market"));
     // Before the outage opens, and for a whole rental, explain it but never buy.
