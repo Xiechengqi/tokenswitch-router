@@ -379,6 +379,27 @@ fn daily_outages_explain_both_sides_in_both_channels() {
 }
 
 #[test]
+fn daily_seller_outages_match_the_bell_in_email_and_telegram_with_or_without_buyers() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../frontend/lib/share-daily-outage.test.json"
+    ))
+    .unwrap();
+    for case in cases {
+        let notice = item("share_daily_down", case["payload"].clone());
+        let bell = localized_copy(&notice.event_kind, &notice.payload).unwrap();
+        assert_eq!(json!([bell.title_zh, bell.zh]), case["zh"]);
+        assert_eq!(json!([bell.title_en, bell.en]), case["en"]);
+        let (_, _, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        for text in [mail, telegram] {
+            for field in [&bell.title_zh, &bell.title_en, &bell.zh, &bell.en] {
+                assert!(text.contains(field));
+            }
+        }
+    }
+}
+
+#[test]
 fn offline_messages_use_the_buyers_outage_consent_and_link_to_the_setting() {
     for (limit, zh, en) in [
         (

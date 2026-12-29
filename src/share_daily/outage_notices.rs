@@ -21,11 +21,22 @@ pub(super) fn due(c: &Connection, ts: i64, client: Option<&str>) -> Result<Vec<S
     if rollout.is_none() {
         event(c, "outage-notices", ROUTER, "enabled", json!({}), ts)?;
     }
-    // An outage is recorded with its first failure, a few minutes in the past,
-    // which can be before the last recovery notice. It is only settled by an
-    // event at least WAIT after its start.
+    // Keep paying subscriptions even on closed offers. The other arm uses
+    // the open-offer index and probes subscriptions by Share. Only a pending
+    // recovery or a new interruption after a pending alert needs a backwards
+    // seek. A stable gap must clear an old alert if the offer was ineligible
+    // for recovery, e.g. the last buyer left during an offline interval.
     rows(c,
-        "SELECT DISTINCT CASE WHEN ?4 IS NULL THEN s.installation_id ELSE s.share_id END FROM share_daily_subscriptions s
+        "WITH candidates(installation_id,share_id,listed_ms) AS (
+           SELECT installation_id,share_id,NULL FROM share_daily_subscriptions
+           WHERE kind='paid' AND status IN ('active','renewing') AND (?4 IS NULL OR installation_id=?4)
+           UNION ALL
+           SELECT f.installation_id,f.share_id,f.created_ms FROM share_daily_offers f
+           WHERE f.status!='closed' AND f.status='active' AND (?4 IS NULL OR f.installation_id=?4)
+             AND NOT EXISTS(SELECT 1 FROM share_daily_subscriptions p WHERE p.share_id=f.share_id
+                            AND p.kind='paid' AND p.status IN ('active','renewing'))
+         )
+         SELECT DISTINCT CASE WHEN ?4 IS NULL THEN s.installation_id ELSE s.share_id END FROM candidates s
          LEFT JOIN share_daily_outages o ON o.share_id=s.share_id AND o.ended_ms IS NULL
          LEFT JOIN market_maintenance m ON m.id=(SELECT id FROM market_maintenance
             WHERE installation_id=s.installation_id AND status IN ('open','finished')
@@ -33,12 +44,22 @@ pub(super) fn due(c: &Connection, ts: i64, client: Option<&str>) -> Result<Vec<S
             ORDER BY end_ms DESC LIMIT 1)
          LEFT JOIN share_daily_events e ON e.seq=(SELECT max(seq) FROM share_daily_events
             WHERE subject='outage:'||s.share_id)
-         WHERE (?4 IS NULL OR s.installation_id=?4) AND s.kind='paid' AND s.status IN ('active','renewing') AND (
-           (coalesce(m.end_ms,o.started_ms) BETWEEN ?1 AND ?2 AND o.reason NOT IN (SELECT value FROM json_each(?5))
-            AND coalesce(m.end_ms,o.started_ms)+?3>COALESCE(e.created_ms,-1))
-           OR (o.started_ms IS NULL AND e.kind='share_daily_down' AND
-             (SELECT ended_ms FROM share_daily_outages WHERE share_id=s.share_id AND reason NOT IN (SELECT value FROM json_each(?5))
-              ORDER BY started_ms DESC LIMIT 1)<=?2)) ORDER BY 1",
+         WHERE (coalesce(m.end_ms,o.started_ms) BETWEEN coalesce(s.listed_ms,?1) AND ?2
+            AND o.reason NOT IN (SELECT value FROM json_each(?5))
+            AND (s.listed_ms IS NULL OR (o.started_ms>=s.listed_ms AND o.reason NOT IN ('quota_blocked','share_offline')))
+            AND ((coalesce(m.end_ms,o.started_ms)+?3>coalesce(e.created_ms,-1)
+                  AND ((e.kind IS NOT 'share_daily_down' AND e.detail_json->>'sellerDownMs' IS NULL)
+                       OR m.end_ms>e.created_ms
+                       OR (s.listed_ms IS NOT NULL AND o.started_ms>e.created_ms AND
+                           (SELECT ended_ms FROM share_daily_outages WHERE share_id=s.share_id
+                            AND started_ms<o.started_ms AND reason NOT IN (SELECT value FROM json_each(?5))
+                            ORDER BY started_ms DESC LIMIT 1)<=o.started_ms-?3)))
+              OR (s.listed_ms IS NULL AND e.detail_json->>'noPaidBuyers'=1 AND e.kind!='share_daily_back')))
+           OR (o.started_ms IS NULL AND (e.kind='share_daily_down' OR e.detail_json->>'sellerDownMs' IS NOT NULL) AND
+             (SELECT ended_ms<=?2 AND (s.listed_ms IS NULL OR
+                       (started_ms>=s.listed_ms AND reason NOT IN ('quota_blocked','share_offline')))
+              FROM share_daily_outages WHERE share_id=s.share_id AND reason NOT IN (SELECT value FROM json_each(?5))
+              ORDER BY started_ms DESC LIMIT 1)) ORDER BY 1",
         params![rollout.unwrap_or(ts) - DAY_MS, ts - WAIT, WAIT, client, PLATFORM_JSON.as_str()], |r| r.get(0))
 }
 
@@ -52,7 +73,13 @@ struct Incident {
     down: i64,
 }
 
-fn incident(c: &Connection, share: &str, ts: i64) -> Result<Option<Incident>> {
+fn incident(
+    c: &Connection,
+    share: &str,
+    ts: i64,
+    pending: Option<&Last>,
+    no_paid: bool,
+) -> Result<Option<Incident>> {
     // The DB adapter buffers query_map in full. Seek by (share_id, started_ms)
     // so that a single alert never reads years of unrelated history.
     let previous = |before: i64| {
@@ -76,20 +103,12 @@ fn incident(c: &Connection, share: &str, ts: i64) -> Result<Option<Incident>> {
         params![format!("outage:{share}"), BACK],
         |r| r.get(0),
     )?;
-    // Buyers who were told it is down must hear that it is back. A later
-    // outage that arrives first joins the announced one instead of hiding it.
-    let pending: Option<i64> = c
-        .query_row(
-            "SELECT CASE WHEN kind=?2 THEN detail_json->>'sinceMs' END FROM share_daily_events
-             WHERE subject=?1 ORDER BY seq DESC LIMIT 1",
-            params![format!("outage:{share}"), DOWN],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
+    // Keep a promised recovery across later blips. Only an existing paid
+    // incident can bridge a stable gap when deciding another paid DOWN.
+    let pending = pending.filter(|e| latest.to.is_some() || (!no_paid && !e.no_paid));
     while let Some((span, _)) = previous(run.since)? {
         let end = span.to.unwrap_or(ts);
-        let told = pending.is_some_and(|since| run.since > since);
+        let told = pending.is_some_and(|e| run.since > e.since);
         if !told && (run.since - end >= WAIT || end + WAIT <= announced) {
             break;
         }
@@ -113,6 +132,16 @@ struct Decision {
     subject: String,
     since: i64,
     kind: &'static str,
+    no_paid: bool,
+    seller_down: Option<i64>,
+}
+
+struct Last {
+    kind: String,
+    since: i64,
+    at: i64,
+    no_paid: bool,
+    seller_down: Option<i64>,
 }
 
 pub(super) fn sweep(c: &Connection, client: &str, ts: i64) -> Result<()> {
@@ -121,7 +150,7 @@ pub(super) fn sweep(c: &Connection, client: &str, ts: i64) -> Result<()> {
     for share in due(c, ts, Some(client))? {
         collect(c, client, &share, ts, &mut groups, &mut decisions)?;
     }
-    for ((role, user, kind, reason), parts) in groups {
+    for ((role, user, kind, reason), mut parts) in groups {
         // The seller already gets one alert for the whole Client.
         if kind == DOWN && role == "provider" && reason == "share_offline" {
             continue;
@@ -129,8 +158,9 @@ pub(super) fn sweep(c: &Connection, client: &str, ts: i64) -> Result<()> {
         for part in &parts {
             decisions[part.decision].kind = kind;
         }
-        // Sorted by share_id. The first member uniquely identifies this batch,
-        // and retains the historical key for a single notice.
+        // Preserve the first paid Share (and thus the original batch key)
+        // even if a newly included listing sorts before it.
+        parts.sort_by_key(|part| decisions[part.decision].no_paid);
         let first = &parts[0];
         let since = decisions[first.decision].since;
         let id = &first.id;
@@ -156,14 +186,14 @@ pub(super) fn sweep(c: &Connection, client: &str, ts: i64) -> Result<()> {
         )?;
     }
     for d in decisions {
-        event(
-            c,
-            &d.subject,
-            ROUTER,
-            d.kind,
-            json!({"sinceMs":d.since}),
-            ts,
-        )?;
+        let mut detail = json!({"sinceMs":d.since});
+        if d.no_paid {
+            detail["noPaidBuyers"] = json!(true);
+        }
+        if let Some(at) = d.seller_down {
+            detail["sellerDownMs"] = json!(at);
+        }
+        event(c, &d.subject, ROUTER, d.kind, detail, ts)?;
     }
     Ok(())
 }
@@ -176,49 +206,6 @@ fn collect(
     groups: &mut Groups,
     decisions: &mut Vec<Decision>,
 ) -> Result<()> {
-    let Some(run) = incident(c, share, ts)? else {
-        return Ok(());
-    };
-    let subject = format!("outage:{share}");
-    let last = c.query_row(
-        "SELECT kind,detail_json->>'sinceMs',created_ms FROM share_daily_events WHERE subject=?1 ORDER BY seq DESC LIMIT 1",
-        params![subject], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)),
-    ).optional()?;
-    let same = last
-        .as_ref()
-        .is_some_and(|(_, since, _)| *since == run.since);
-    let mark = |kind| event(c, &subject, ROUTER, kind, json!({"sinceMs": run.since}), ts);
-    let window = maintenance::overlap(c, client, run.latest.from, ts)?;
-    let kind = if let Some(end) = run.latest.to {
-        // A recovery inside the window must not be replayed at the next sweep.
-        if window.is_some_and(|until| until > end) {
-            return mark(SKIP);
-        }
-        if ts - end < WAIT || !last.as_ref().is_some_and(|(kind, _, _)| kind == DOWN) {
-            return Ok(());
-        }
-        // Another incident intervened before a pending recovery was processed.
-        if !same {
-            return mark(SKIP);
-        }
-        BACK
-    } else {
-        let announced =
-            same && window.is_none_or(|until| last.as_ref().is_some_and(|(_, _, at)| *at >= until));
-        if announced || ts - window.unwrap_or(run.latest.from) < WAIT {
-            return Ok(());
-        }
-        let capped = exists(
-            c,
-            "SELECT COUNT(*)>=2 FROM share_daily_events WHERE subject=?1 AND kind=?2 AND created_ms>?3",
-            params![subject, DOWN, ts - DAY_MS],
-        )?;
-        if capped {
-            return mark(SKIP);
-        }
-        DOWN
-    };
-
     let subs = rows(
         c,
         "SELECT id,buyer_user_id,provider_user_id FROM share_daily_subscriptions
@@ -232,9 +219,66 @@ fn collect(
             ))
         },
     )?;
-    let Some((_, _, seller)) = subs.first() else {
+    let no_paid = subs.is_empty();
+    let subject = format!("outage:{share}");
+    let last = c.query_row(
+        "SELECT kind,detail_json->>'sinceMs',created_ms,detail_json->>'noPaidBuyers' IS 1,
+                detail_json->>'sellerDownMs' FROM share_daily_events WHERE subject=?1 ORDER BY seq DESC LIMIT 1",
+        params![subject], |r| Ok(Last {
+            kind: r.get(0)?, since: r.get(1)?, at: r.get(2)?, no_paid: r.get(3)?, seller_down: r.get(4)?,
+        }),
+    ).optional()?;
+    // An opted-out buyer can leave only the seller's earlier DOWN pending.
+    let pending = last
+        .as_ref()
+        .filter(|e| e.kind == DOWN || e.seller_down.is_some());
+    let Some(run) = incident(c, share, ts, pending, no_paid)? else {
         return Ok(());
     };
+    let same = last.as_ref().is_some_and(|e| e.since == run.since);
+    let window = maintenance::overlap(c, client, run.latest.from, ts)?;
+    // due() already checked both clocks in this transaction. Record one
+    // decision even when capped, opted out or continuing a skipped incident.
+    let decision = decisions.len();
+    decisions.push(Decision {
+        subject,
+        since: run.since,
+        kind: SKIP,
+        no_paid,
+        seller_down: None,
+    });
+    let kind = if let Some(end) = run.latest.to {
+        // A recovery inside the window must not be replayed at the next sweep.
+        if window.is_some_and(|until| until > end) || !same || pending.is_none() {
+            return Ok(());
+        }
+        BACK
+    } else {
+        if let Some(e) = &last
+            && same
+            && window.is_none_or(|until| e.at >= until)
+        {
+            if no_paid || !e.no_paid {
+                return Ok(());
+            }
+            // A purchase in a short gap needs its own DOWN. Keep the
+            // seller's original outbox timestamp for the paired recovery.
+            if e.kind == DOWN {
+                decisions[decision].seller_down = Some(e.at);
+            }
+        }
+        let capped = exists(
+            c,
+            "SELECT COUNT(*)>=2 FROM share_daily_events WHERE subject=?1 AND kind=?2 AND created_ms>?3
+             AND (?4 OR detail_json->>'noPaidBuyers' IS NOT 1)",
+            params![decisions[decision].subject, DOWN, ts - DAY_MS, no_paid],
+        )?;
+        if capped {
+            return Ok(());
+        }
+        DOWN
+    };
+
     let label = notice_label(
         c.query_row(
             "SELECT subdomain FROM shares WHERE share_id=?1",
@@ -243,8 +287,7 @@ fn collect(
         )
         .optional()?,
     );
-    let decision = decisions.len();
-    let account = if kind == DOWN {
+    let account = if kind == DOWN && !no_paid {
         limits::account_limit_tx(c, share, ts)?.filter(|limit| limit.interrupted)
     } else {
         None
@@ -258,11 +301,6 @@ fn collect(
     } else {
         None
     };
-    decisions.push(Decision {
-        subject,
-        since: run.since,
-        kind: SKIP,
-    });
     let mut send = |role: &'static str, user: &str, id: &str| -> Result<()> {
         if opted_out_tx(c, user, kind)? {
             return Ok(());
@@ -285,8 +323,12 @@ fn collect(
             p["shareId"] = json!(share);
         }
         if let Some(end) = run.latest.to {
-            // The per-Share DOWN decision and outbox entry have the same
-            // timestamp, even after a brief recovery or a worker restart.
+            let down = pending.unwrap();
+            let at = if role == "provider" {
+                down.seller_down.unwrap_or(down.at)
+            } else {
+                down.at
+            };
             let prior = c
                 .query_row(
                     "SELECT id FROM market_notification_outbox
@@ -295,7 +337,7 @@ fn collect(
                        AND (dedupe_key=?4 OR COALESCE(payload_json->>'subscriptionId',payload_json->>'shareId')=?5
                             OR EXISTS(SELECT 1 FROM json_each(payload_json,'$.items') i
                             WHERE COALESCE(i.value->>'subscriptionId', i.value->>'shareId')=?5))",
-                    params![user, time(last.as_ref().unwrap().2)?, role,
+                    params![user, time(at)?, role,
                         format!("daily-outage:{role}:{id}:{}:{DOWN}", run.since), id],
                     |r| r.get::<_, String>(0),
                 )
@@ -343,7 +385,19 @@ fn collect(
     for (id, buyer, _) in &subs {
         send("buyer", buyer, id)?;
     }
-    send("provider", seller, share)
+    if decisions[decision].seller_down.is_some() {
+        return Ok(());
+    }
+    if let Some((_, _, seller)) = subs.first() {
+        return send("provider", seller, share);
+    }
+    let seller: String = c.query_row(
+        "SELECT provider_user_id FROM share_daily_offers
+         WHERE share_id=?1 AND status!='closed' AND status='active' AND installation_id=?2",
+        params![share, client],
+        |r| r.get(0),
+    )?;
+    send("provider", &seller, share)
 }
 
 pub(crate) fn current_items_tx(
@@ -390,12 +444,20 @@ pub(crate) fn current_tx(c: &Connection, user: &str, kind: &str, p: &Value) -> R
         params![field("downId"),user,field("subscriptionId").or_else(||field("shareId"))])? { return Ok(false); }
     exists(
         c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s
-         JOIN share_daily_outages o ON o.share_id=s.share_id
-         WHERE s.kind='paid' AND s.status IN ('active','renewing')
-         AND ((?1='buyer' AND s.id=?2 AND s.buyer_user_id=?3)
-           OR (?1='provider' AND s.share_id=?4 AND s.provider_user_id=?3))
-         AND o.started_ms=?5 AND o.ended_ms IS ?6 AND o.reason NOT IN (SELECT value FROM json_each(?9))
+        "WITH eligible AS (
+           SELECT share_id,installation_id FROM share_daily_subscriptions
+           WHERE kind='paid' AND status IN ('active','renewing')
+             AND ((?1='buyer' AND id=?2 AND buyer_user_id=?3)
+               OR (?1='provider' AND share_id=?4 AND provider_user_id=?3))
+           UNION ALL
+           SELECT share_id,installation_id FROM share_daily_offers
+           WHERE ?1='provider' AND share_id=?4 AND provider_user_id=?3
+             AND status!='closed' AND status='active' AND created_ms<=?5
+             AND NOT EXISTS(SELECT 1 FROM share_daily_subscriptions WHERE share_id=?4
+                            AND kind='paid' AND status IN ('active','renewing'))
+         )
+         SELECT EXISTS(SELECT 1 FROM eligible s JOIN share_daily_outages o ON o.share_id=s.share_id
+         WHERE o.started_ms=?5 AND o.ended_ms IS ?6 AND o.reason NOT IN (SELECT value FROM json_each(?9))
          AND NOT EXISTS(SELECT 1 FROM market_maintenance m WHERE m.installation_id=s.installation_id
              AND m.status IN ('open','finished') AND m.start_ms<=?7 AND m.end_ms>m.start_ms
              AND (m.end_ms>?7 OR (?6 IS NULL AND m.end_ms>coalesce(?8,?5))))

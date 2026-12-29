@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
+import sellerOutages from "@/lib/share-daily-outage.test.json";
+import { localizedNotice } from "@/lib/user-notifications";
 import { accessMessage, buyerCause, changeText, continuationMessage, explain, limitWarning, listingAdvice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
@@ -193,6 +195,34 @@ test("seven-day uptime excludes platform downtime only when there is a record", 
     assert.ok(show(900).endsWith(suffix));
     assert.ok(show(900, true).endsWith(suffix));
     assert.equal(show(null), w("刚上架，还没有记录。", "Just listed. No records yet."));
+  }
+});
+
+test("unsold listing cards explain the purchase block and the sign-in or API key fix in both languages", () => {
+  const offer = { outage: true, buyers: 1, affectedBuyers: 0, outageReason: "authentication_failed", outageSinceMs: 0 } as Offer;
+  assert.deepEqual(sellingOutage(offer, HOUR, zh, String), {
+    title: "上游拒绝了这个账号 · 已停 1 小时 · 现在没人能买",
+    fix: "登录或密钥可能已失效。在 Client 里重新登录或更换密钥，之后自动恢复。",
+  });
+  const card = sellingOutage(offer, HOUR, en, String)!;
+  assert.equal(card.title, "Upstream sign-in failed · Down for 1 h · No one can buy it right now");
+  assert.match(card.fix, /Sign in again or replace the API key/);
+});
+
+test("seller outage bell copy matches email for zero, multiple and mixed buyers in both languages", () => {
+  const eventKind = "share_daily_down";
+  for (const { payload, zh: cn, en: english } of sellerOutages) {
+    for (const [w, locale, [title, detail]] of [[zh, "zh-CN", cn], [en, "en", english]] as const) {
+      if (!payload.items) {
+        assert.deepEqual(outageMessage(eventKind, payload, w), { title, detail });
+      } else {
+        // The bell reads the Router's localized summary for grouped notices.
+        const notice = { id: "1", category: "service" as const, eventKind, objectKind: "share_daily",
+          objectId: "first", createdAt: "2026-12-29T00:00:00Z", readAt: null,
+          payload: { ...payload, titleZh: cn[0], title: english[0], summaryZh: cn[1], summaryEn: english[1] } };
+        assert.deepEqual(localizedNotice(notice, locale), { title, summary: detail });
+      }
+    }
   }
 });
 

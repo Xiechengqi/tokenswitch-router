@@ -183,8 +183,10 @@ export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) 
   const { label, fix } = sellerCause(o.outageReason, o.outageResetMs, w, at);
   const elapsed = duration(now - o.outageSinceMs, w);
   const count = o.affectedBuyers ?? o.buyers;
+  const impact = count === 0 ? w(outage.listingNoBuyers.zh, outage.listingNoBuyers.en)
+    : w(`影响 ${count} 位买家`, `Buyers affected: ${count}`);
   return {
-    title: w(`${label} · 已停 ${elapsed} · 影响 ${count} 位买家`, `${label} · Down for ${elapsed} · Buyers affected: ${count}`),
+    title: w(`${label} · 已停 ${elapsed} · ${impact}`, `${label} · Down for ${elapsed} · ${impact}`),
     fix,
   };
 }
@@ -226,14 +228,16 @@ export function outageMessage(kind: string, p: Record<string, unknown>, w: Words
     ? (account ? outage.continueAccount : limited ? outage.continueLimit : outage.continue)
     : (offline ? outage.enable : outage.enableLimit);
   const cause = sellerCause(p.reason, p.outageResetMs, w, at);
-  const fill = (i: number) => interpolate(w(template.zh[i], template.en[i]), {
+  const detail = seller && !back && p.affectedBuyers === 0
+    ? w(outage.providerNoBuyers.zh, outage.providerNoBuyers.en) : w(template.zh[1], template.en[1]);
+  const fill = (text: string) => interpolate(text, {
     share: typeof p.share === "string" ? p.share : "Share",
     reason: seller ? cause.label : buyerCause(limited ? "official" : p.reason, w, back ? null : p.outageResetMs, at),
     action: account || offline || limited ? interpolate(w(action.zh, action.en), { limit: Number(p.overflowLimitUsd) }) : cause.fix,
     count: Number(p.affectedBuyers ?? 0),
     duration: duration(Number(p.downMs ?? 0), w),
   });
-  return { title: fill(0), detail: fill(1) };
+  return { title: fill(w(template.zh[0], template.en[0])), detail: fill(detail) };
 }
 
 /** Why the Share cannot be used or sold. The server's word for it is stable. */

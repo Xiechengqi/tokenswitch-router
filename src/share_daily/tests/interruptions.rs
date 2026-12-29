@@ -615,6 +615,7 @@ fn rollout_and_eligibility_do_not_notify_about_old_gaps_trials_or_ended_subscrip
     stop(&c, now + WAIT, "router_gap");
     sweep(&c, now + 2 * WAIT);
     recover(&c, now + 3 * WAIT);
+    assert_eq!(note_count(&c, "seller", DOWN), 0);
     c.execute(
         "UPDATE share_daily_subscriptions SET status='ended' WHERE id=?1",
         params![ann],
@@ -625,10 +626,370 @@ fn rollout_and_eligibility_do_not_notify_about_old_gaps_trials_or_ended_subscrip
     let offer = &views::selling(&c, "seller", now + 5 * WAIT).unwrap()["items"][0];
     assert_eq!(offer["affectedBuyers"], 0);
     assert_eq!(offer["outageReason"], "requests_failing");
-    for who in ["seller", "ann", "bob"] {
+    assert_eq!(note_count(&c, "seller", DOWN), 1);
+    assert_eq!(payload(&c, "seller", DOWN)["affectedBuyers"], 0);
+    assert_eq!(note_count(&c, "seller", BACK), 0);
+    for who in ["ann", "bob"] {
         for kind in [DOWN, BACK] {
             assert_eq!(note_count(&c, who, kind), 0);
         }
+    }
+}
+
+#[test]
+fn an_unsold_offer_gets_one_pair_at_exactly_ten_minutes() {
+    let (c, _) = market();
+    stop(&c, T, "authentication_failed");
+    sweep(&c, T + WAIT - 1);
+    assert_eq!(note_count(&c, "seller", DOWN), 0);
+    for _ in 0..2 {
+        sweep(&c, T + WAIT);
+    }
+    assert_eq!(note_count(&c, "seller", DOWN), 1);
+    let down = payload(&c, "seller", DOWN);
+    assert_eq!(down["affectedBuyers"], 0);
+    assert_eq!(down["shareId"], SHARE);
+    assert!(current_tx(&c, "seller", DOWN, &down).unwrap());
+    assert!(!current_tx(&c, "ann", DOWN, &down).unwrap());
+    assert!(outage_notices::due(&c, T + WAIT, None).unwrap().is_empty());
+    recover(&c, T + 2 * WAIT);
+    assert!(!current_tx(&c, "seller", DOWN, &down).unwrap());
+    sweep(&c, T + 3 * WAIT - 1);
+    assert_eq!(note_count(&c, "seller", BACK), 0);
+    for _ in 0..2 {
+        sweep(&c, T + 3 * WAIT);
+    }
+    assert_eq!(note_count(&c, "seller", BACK), 1);
+    let back = payload(&c, "seller", BACK);
+    assert_eq!(back["downMs"], 2 * WAIT);
+    assert!(!current_tx(&c, "seller", BACK, &back).unwrap());
+    c.execute(
+        "UPDATE market_notification_outbox SET read_at=created_at WHERE event_kind=?1",
+        params![DOWN],
+    )
+    .unwrap();
+    assert!(current_tx(&c, "seller", BACK, &back).unwrap());
+}
+
+#[test]
+fn paused_and_closed_offers_only_notify_with_paying_buyers() {
+    for state in ["paused", "closed"] {
+        let (c, offer) = market();
+        c.execute("UPDATE share_daily_offers SET status=?1", params![state])
+            .unwrap();
+        stop(&c, T, "model_unavailable");
+        assert!(outage_notices::due(&c, T + WAIT, None).unwrap().is_empty());
+        recover(&c, T + 2 * WAIT);
+        c.execute("UPDATE share_daily_offers SET status='active'", [])
+            .unwrap();
+        subscribed(&c, &buyer("ann"), &offer, 30, T + 3 * WAIT);
+        c.execute("UPDATE share_daily_offers SET status=?1", params![state])
+            .unwrap();
+        stop(&c, T + 4 * WAIT, "quota_blocked");
+        sweep(&c, T + 5 * WAIT);
+        for who in ["ann", "seller"] {
+            assert_eq!(note_count(&c, who, DOWN), 1);
+            assert!(current_tx(&c, who, DOWN, &payload(&c, who, DOWN)).unwrap());
+        }
+    }
+}
+
+#[test]
+fn unsold_offline_quota_and_platform_outages_never_enter_the_queue() {
+    let (c, _) = market();
+    let mut at = T;
+    for reason in [outage::OFFLINE, "quota_blocked"]
+        .into_iter()
+        .chain(outage::PLATFORM_REASONS)
+    {
+        stop(&c, at, reason);
+        for client in [None, Some("client-a")] {
+            assert!(
+                outage_notices::due(&c, at + WAIT, client)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        recover(&c, at + 2 * WAIT);
+        at += 3 * WAIT;
+        sweep(&c, at);
+    }
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM share_daily_events WHERE subject LIKE 'outage:%'"
+        ),
+        0
+    );
+    assert_eq!(
+        note_count(&c, "seller", DOWN) + note_count(&c, "seller", BACK),
+        0
+    );
+}
+
+#[test]
+fn an_offline_buyer_exit_neither_writes_a_skip_nor_blocks_a_later_unsold_outage() {
+    let (c, offer) = market();
+    subscribed(&c, &buyer("ann"), &offer, 30, T);
+    stop(&c, T, outage::OFFLINE);
+    sweep(&c, T + WAIT);
+    c.execute("UPDATE share_daily_subscriptions SET status='ended'", [])
+        .unwrap();
+    recover(&c, T + 2 * WAIT);
+    let due = outage_notices::due(&c, T + 3 * WAIT, None).unwrap();
+    assert!(due.is_empty());
+    stop(&c, T + 3 * WAIT, "model_unavailable");
+    sweep(&c, T + 4 * WAIT);
+    assert_eq!(note_count(&c, "seller", DOWN), 1);
+    assert_eq!(payload(&c, "seller", DOWN)["affectedBuyers"], 0);
+    recover(&c, T + 5 * WAIT);
+    sweep(&c, T + 6 * WAIT);
+    stop(&c, T + 6 * WAIT, "runtime_stale");
+    sweep(&c, T + 7 * WAIT);
+    assert_eq!(note_count(&c, "seller", DOWN), 1);
+}
+
+#[test]
+fn unsold_offers_ignore_earlier_and_finished_outages_but_notice_an_ongoing_one_at_rollout() {
+    let (c, _) = market();
+    stop(&c, T - 1, "model_unavailable");
+    assert!(outage_notices::due(&c, T + WAIT, None).unwrap().is_empty());
+    let (c, _) = market();
+    stop(&c, T, "authentication_failed");
+    recover(&c, T + 2 * WAIT);
+    stop(&c, T + 3 * WAIT, "runtime_stale");
+    sweep(&c, T + 2 * DAY_MS);
+    assert_eq!(note_count(&c, "seller", DOWN), 1);
+    assert_eq!(payload(&c, "seller", DOWN)["outageSinceMs"], T + 3 * WAIT);
+    assert_eq!(note_count(&c, "seller", BACK), 0);
+}
+
+#[test]
+fn trial_only_offers_notify_just_the_seller_after_maintenance() {
+    let (c, offer) = market();
+    orders::trial(&c, &buyer("ann"), &offer, T).unwrap();
+    client(&c, true, T);
+    planned(&c, T, T + 2 * WAIT);
+    stop(&c, T, "model_unavailable");
+    for at in [T + WAIT, T + 3 * WAIT - 1] {
+        assert!(outage_notices::due(&c, at, None).unwrap().is_empty());
+    }
+    sweep(&c, T + 3 * WAIT);
+    let p = payload(&c, "seller", DOWN);
+    assert_eq!(p["affectedBuyers"], 0);
+    assert_eq!(p["overdue"], true);
+    recover(&c, T + 4 * WAIT);
+    sweep(&c, T + 5 * WAIT);
+    for kind in [DOWN, BACK] {
+        assert_eq!(note_count(&c, "seller", kind), 1);
+        assert_eq!(note_count(&c, "ann", kind), 0);
+    }
+}
+
+#[test]
+fn unsold_outages_do_not_use_either_paid_notice_in_the_rolling_day() {
+    let (c, offer) = market();
+    for n in 0..5 {
+        let at = T + n * 3 * WAIT;
+        if n == 2 {
+            subscribed(&c, &buyer("ann"), &offer, 30, at);
+        }
+        stop(&c, at, "model_unavailable");
+        sweep(&c, at + WAIT);
+        recover(&c, at + 2 * WAIT);
+        sweep(&c, at + 3 * WAIT);
+        for kind in [DOWN, BACK] {
+            assert_eq!(note_count(&c, "seller", kind), (n + 1).min(4));
+            assert_eq!(note_count(&c, "ann", kind), (n - 1).clamp(0, 2));
+        }
+    }
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM share_daily_events WHERE kind='share_daily_down'
+        AND detail_json->>'noPaidBuyers'=1"
+        ),
+        2
+    );
+}
+
+#[test]
+fn a_purchase_in_a_five_minute_gap_adds_only_the_buyer_and_keeps_both_recoveries() {
+    let (c, offer) = market();
+    stop(&c, T, "authentication_failed");
+    sweep(&c, T + WAIT);
+    recover(&c, T + 2 * WAIT);
+    subscribed(&c, &buyer("ann"), &offer, 30, T + 2 * WAIT + MINUTE_MS);
+    let again = T + 2 * WAIT + 5 * MINUTE_MS;
+    stop(&c, again, "authentication_failed");
+    sweep(&c, again + WAIT - 1);
+    assert_eq!(note_count(&c, "ann", DOWN), 0);
+    for _ in 0..2 {
+        sweep(&c, again + WAIT);
+    }
+    assert_eq!(payload(&c, "ann", DOWN)["outageSinceMs"], again);
+    assert!(
+        outage_notices::due(&c, again + 2 * WAIT, None)
+            .unwrap()
+            .is_empty()
+    );
+    c.execute(
+        "UPDATE market_notification_outbox SET status='sent' WHERE event_kind=?1",
+        params![DOWN],
+    )
+    .unwrap();
+    recover(&c, again + 2 * WAIT);
+    sweep(&c, again + 3 * WAIT);
+    for who in ["seller", "ann"] {
+        assert_eq!(note_count(&c, who, DOWN), 1);
+        assert_eq!(note_count(&c, who, BACK), 1);
+        assert!(current_tx(&c, who, BACK, &payload(&c, who, BACK)).unwrap());
+    }
+}
+
+#[test]
+fn an_opted_out_new_buyer_does_not_cancel_the_unsold_sellers_recovery() {
+    let (c, offer) = market();
+    stop(&c, T, "model_unavailable");
+    sweep(&c, T + WAIT);
+    recover(&c, T + 2 * WAIT);
+    subscribed(&c, &buyer("ann"), &offer, 30, T + 2 * WAIT);
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('ann',?1,0,?2)",
+        params![DOWN, time(T).unwrap()],
+    )
+    .unwrap();
+    stop(&c, T + 2 * WAIT + MINUTE_MS, "model_unavailable");
+    sweep(&c, T + 4 * WAIT);
+    assert!(
+        outage_notices::due(&c, T + 4 * WAIT, None)
+            .unwrap()
+            .is_empty()
+    );
+    recover(&c, T + 5 * WAIT);
+    sweep(&c, T + 6 * WAIT);
+    for kind in [DOWN, BACK] {
+        assert_eq!(note_count(&c, "ann", kind), 0);
+        assert_eq!(note_count(&c, "seller", kind), 1);
+    }
+}
+
+#[test]
+fn the_seller_still_gets_recovery_after_the_last_paid_buyer_leaves() {
+    let (c, offer) = market();
+    subscribed(&c, &buyer("ann"), &offer, 30, T);
+    stop(&c, T, "authentication_failed");
+    sweep(&c, T + WAIT);
+    c.execute("UPDATE share_daily_subscriptions SET status='ended'", [])
+        .unwrap();
+    assert!(!current_tx(&c, "ann", DOWN, &payload(&c, "ann", DOWN)).unwrap());
+    assert!(current_tx(&c, "seller", DOWN, &payload(&c, "seller", DOWN)).unwrap());
+    c.execute(
+        "UPDATE market_notification_outbox SET status='sent' WHERE event_kind=?1",
+        params![DOWN],
+    )
+    .unwrap();
+    recover(&c, T + 2 * WAIT);
+    sweep(&c, T + 3 * WAIT);
+    assert_eq!(note_count(&c, "ann", BACK), 0);
+    assert_eq!(note_count(&c, "seller", BACK), 1);
+    assert!(current_tx(&c, "seller", BACK, &payload(&c, "seller", BACK)).unwrap());
+}
+
+#[test]
+fn queued_unsold_notices_require_the_same_active_seller_and_open_outage() {
+    let (c, _) = market();
+    stop(&c, T, "runtime_stale");
+    sweep(&c, T + WAIT);
+    let p = payload(&c, "seller", DOWN);
+    for state in ["paused", "closed"] {
+        c.execute("UPDATE share_daily_offers SET status=?1", params![state])
+            .unwrap();
+        assert!(!current_tx(&c, "seller", DOWN, &p).unwrap());
+    }
+    c.execute(
+        "UPDATE share_daily_offers SET status='active',provider_user_id='bob'",
+        [],
+    )
+    .unwrap();
+    assert!(!current_tx(&c, "seller", DOWN, &p).unwrap());
+    c.execute(
+        "UPDATE share_daily_offers SET provider_user_id='seller'",
+        [],
+    )
+    .unwrap();
+    assert!(current_tx(&c, "seller", DOWN, &p).unwrap());
+    recover(&c, T + 2 * WAIT);
+    assert!(!current_tx(&c, "seller", DOWN, &p).unwrap());
+}
+
+#[test]
+fn mixed_offers_share_one_seller_notice_and_keep_the_paid_key_and_refund() {
+    let (c, _) = renewals::purchases(2, 0);
+    c.execute(
+        "UPDATE share_daily_subscriptions SET status='ended' WHERE share_id='extra-1'",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO share_daily_outages(share_id,started_ms,reason)
+        SELECT share_id,?1,'authentication_failed' FROM shares",
+        params![T],
+    )
+    .unwrap();
+    sweep(&c, T + WAIT);
+    assert_eq!(note_count(&c, "seller", DOWN), 1);
+    assert_eq!(note_count(&c, "cat", DOWN), 1);
+    assert!(payload(&c, "cat", DOWN)["items"].is_null());
+    let p = payload(&c, "seller", DOWN);
+    let items = p["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["shareId"], SHARE);
+    assert_eq!(items[0]["affectedBuyers"], 1);
+    assert_eq!(items[1]["shareId"], "extra-1");
+    assert_eq!(items[1]["affectedBuyers"], 0);
+    let key: String = c
+        .query_row(
+            "SELECT dedupe_key FROM market_notification_outbox
+        WHERE recipient_user_id='seller' AND event_kind=?1",
+            params![DOWN],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(key, format!("daily-outage:provider:{SHARE}:{T}:{DOWN}"));
+    let copy = crate::market_notifications::localized_copy(DOWN, &p).unwrap();
+    assert!(copy.zh.contains("extra-1（没有买家）") && copy.zh.contains("停服期间按时长退款"));
+    assert!(copy.en.contains("extra-1 (no buyers)") && copy.en.contains("Refunds for downtime"));
+    c.execute(
+        "UPDATE share_daily_offers SET status='paused' WHERE share_id='extra-1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        outage_notices::current_items_tx(&c, "seller", DOWN, items).unwrap(),
+        items[..1]
+    );
+}
+
+#[test]
+fn opting_out_of_down_silences_both_unsold_notices() {
+    let (c, _) = market();
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('seller',?1,0,?2)",
+        params![DOWN, time(T).unwrap()],
+    )
+    .unwrap();
+    stop(&c, T, "authentication_failed");
+    sweep(&c, T + WAIT);
+    assert!(
+        outage_notices::due(&c, T + 2 * WAIT, None)
+            .unwrap()
+            .is_empty()
+    );
+    recover(&c, T + 2 * WAIT);
+    sweep(&c, T + 3 * WAIT);
+    for kind in [DOWN, BACK] {
+        assert_eq!(note_count(&c, "seller", kind), 0);
     }
 }
 
