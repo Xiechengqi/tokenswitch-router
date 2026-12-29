@@ -1,4 +1,5 @@
-use crate::route_answers::RouteAnswer;
+use crate::model_route_traffic::ModelRouteTrafficProgress;
+use crate::route_answers::{LARGE_BODY, RouteAnswer};
 use crate::token_market::usage_check;
 pub(crate) mod client_connection;
 pub(crate) mod model_list;
@@ -2864,6 +2865,7 @@ async fn gateway_proxy_handler_inner(
         builder.body(reqwest::Body::from(body_bytes)),
         Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs),
         Some(share_permit.cancellation_token()),
+        None,
     )
     .await
     {
@@ -3352,6 +3354,9 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
             traffic_start(Some(&resolution)),
         )
     });
+    if let Some(guard) = &traffic {
+        parts.extensions.insert(guard.progress.clone());
+    }
     let mut execution = execute_resolved_model_route(
         &state,
         peer,
@@ -3387,8 +3392,13 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
 
 #[derive(Default)]
 struct DispatchProgress {
-    started: std::sync::OnceLock<Instant>,
+    // Keep the ordering fence and the async header timer on their own clocks.
+    started: std::sync::OnceLock<(Instant, tokio::time::Instant)>,
     wait: std::sync::OnceLock<Duration>,
+    traffic: Option<(
+        Arc<ModelRouteTrafficProgress>,
+        Vec<crate::models::ModelRouteAttempt>,
+    )>,
 }
 
 #[derive(Clone)]
@@ -3398,6 +3408,7 @@ struct ModelRouteDispatch {
     /// A token count can succeed while answers hang, so it neither claims the
     /// trial of a silent Share nor proves that it answers again.
     counts_tokens: bool,
+    track_stop: bool,
     group: String,
     number: u32,
     retry: bool,
@@ -3434,17 +3445,52 @@ impl ModelRouteDispatch {
                 .start(self.has_next.then_some(self.ordered_at), timeout)
                 .ok_or(ReorderBeforeSend)?
         };
-        if self.progress.started.set(sent).is_ok() && self.retry {
-            metrics.record_model_route_failover();
+        let timer = tokio::time::Instant::now();
+        if self.progress.started.set((sent, timer)).is_ok() {
+            if let Some((traffic, attempts)) = &self.progress.traffic {
+                traffic.waiting(attempts, timer);
+            }
+            if self.retry {
+                metrics.record_model_route_failover();
+            }
         }
         Ok(())
     }
 
-    fn headers(&self) {
-        if !self.counts_tokens
-            && let Some(&sent) = self.progress.started.get()
-        {
+    fn send_finished(&self, result: &Result<reqwest::Response, ProxyUpstreamRequestError>) {
+        let Some(&(sent, _)) = self.progress.started.get() else {
+            return;
+        };
+        if result.is_ok() && !self.counts_tokens {
             self.answer.headers(sent);
+        }
+        if let Some((traffic, _)) = &self.progress.traffic {
+            traffic.responded(match result {
+                Ok(response) => response.status().as_u16(),
+                Err(ProxyUpstreamRequestError::ResponseHeaderTimeout) => 504,
+                Err(_) => 503,
+            });
+        }
+    }
+}
+
+// Armed only around the header wait. A Router cancellation can race the
+// caller leaving before the select below has polled the cancellation token.
+struct HeaderWait<'a> {
+    dispatch: Option<&'a ModelRouteDispatch>,
+    cancellation: &'a CancellationToken,
+}
+
+impl Drop for HeaderWait<'_> {
+    fn drop(&mut self) {
+        if let Some(d) = self.dispatch
+            && d.track_stop
+            && !d.counts_tokens
+            && let Some(&(sent, timer)) = d.progress.started.get()
+            && !self.cancellation.is_cancelled()
+            && !std::thread::panicking()
+        {
+            d.answer.stopped(sent, timer.elapsed());
         }
     }
 }
@@ -3838,9 +3884,14 @@ async fn execute_resolved_model_route(
     let maintenance = crate::share_daily::maintenance::snapshot();
     let dispatch_ms = Utc::now().timestamp_millis();
     let order = |queue: &mut VecDeque<usize>, sticky: &mut Option<usize>| {
-        let at = runtime
-            .answers
-            .defer(&resolution.route_id, queue, sticky, &exhausted, share);
+        let at = runtime.answers.defer(
+            &resolution.route_id,
+            session,
+            queue,
+            sticky,
+            &exhausted,
+            share,
+        );
         (at, maintenance.defer(queue, sticky, share, dispatch_ms))
     };
     let (mut ordered_at, mut deferred_for_maintenance) = order(&mut queue, &mut sticky);
@@ -4033,12 +4084,27 @@ async fn execute_resolved_model_route(
             header_timeout = probe_header_timeout(header_timeout, body_bytes.len());
         }
         let mut attempt_parts = parts.clone();
-        let dispatched = Arc::new(DispatchProgress::default());
-        let answer = RouteAnswer::new(&state.store, &attempt_resolution);
+        let traffic = parts
+            .extensions
+            .get::<Arc<ModelRouteTrafficProgress>>()
+            .map(|progress| {
+                let mut attempts = trace.clone();
+                attempts.push(crate::models::ModelRouteAttempt {
+                    outcome: "waiting",
+                    ..attempt.clone()
+                });
+                (progress.clone(), attempts)
+            });
+        let dispatched = Arc::new(DispatchProgress {
+            traffic,
+            ..Default::default()
+        });
+        let answer = RouteAnswer::new(&state.store, &attempt_resolution, session);
         attempt_parts.extensions.insert(ModelRouteDispatch {
             answer: answer.clone(),
             ordered_at,
             counts_tokens: is_token_count_path(parts.uri.path()),
+            track_stop: streaming && app_type != "gemini" && body_bytes.len() < LARGE_BODY,
             group: group.clone(),
             number: forwarded + 1,
             retry: previous_forward,
@@ -4101,7 +4167,7 @@ async fn execute_resolved_model_route(
             drop(guard);
             continue;
         }
-        let sent = dispatched.started.get().copied();
+        let sent = dispatched.started.get().map(|&(sent, _)| sent);
         let did_forward = sent.is_some();
         forwarded += u32::from(did_forward);
         // An offline or locally refused probe cost nothing, so it does not count.
@@ -7419,15 +7485,11 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         share_permit
             .as_ref()
             .map(ShareConcurrencyPermit::cancellation_token),
+        model_route_dispatch.as_ref(),
     )
     .await
     {
-        Ok(response) => {
-            if let Some(dispatch) = &model_route_dispatch {
-                dispatch.headers();
-            }
-            response
-        }
+        Ok(response) => response,
         Err(ProxyUpstreamRequestError::ResponseHeaderTimeout) => {
             if let Some(permit) = &web_permit {
                 permit.failed();
@@ -8206,9 +8268,14 @@ async fn send_proxy_upstream_request(
     request: reqwest::RequestBuilder,
     timeout: Duration,
     cancellation: Option<CancellationToken>,
+    dispatch: Option<&ModelRouteDispatch>,
 ) -> Result<reqwest::Response, ProxyUpstreamRequestError> {
     let cancellation = cancellation.unwrap_or_default();
-    tokio::select! {
+    let mut waiting = HeaderWait {
+        dispatch,
+        cancellation: &cancellation,
+    };
+    let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(ProxyUpstreamRequestError::Cancelled),
         result = tokio::time::timeout(timeout, request.send()) => match result {
@@ -8216,7 +8283,11 @@ async fn send_proxy_upstream_request(
             Ok(Err(error)) => Err(ProxyUpstreamRequestError::Request(error)),
             Err(_) => Err(ProxyUpstreamRequestError::ResponseHeaderTimeout),
         },
+    };
+    if let Some(dispatch) = waiting.dispatch.take() {
+        dispatch.send_finished(&result);
     }
+    result
 }
 
 async fn read_proxy_upstream_body(
@@ -8519,6 +8590,7 @@ async fn handle_image_generation_stream_submit(
         builder.body(outgoing_body(state, exposure, upstream_body)),
         header_timeout,
         Some(share_permit.cancellation_token()),
+        model_route_dispatch.as_ref(),
     );
     let upstream = if model_route_dispatch.is_some() {
         tokio::join!(send, start_log()).0
@@ -8526,12 +8598,7 @@ async fn handle_image_generation_stream_submit(
         send.await
     };
     let upstream = match upstream {
-        Ok(response) => {
-            if let Some(dispatch) = &model_route_dispatch {
-                dispatch.headers();
-            }
-            response
-        }
+        Ok(response) => response,
         Err(ProxyUpstreamRequestError::ResponseHeaderTimeout) => {
             if let Some(guard) = recent_traffic_guard.as_mut() {
                 guard.set_status(StatusCode::GATEWAY_TIMEOUT);
@@ -16245,6 +16312,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             client.get(format!("http://{address}/pending")),
             Duration::from_millis(30),
             None,
+            None,
         )
         .await;
         assert!(matches!(
@@ -16259,6 +16327,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             client.get("http://127.0.0.1:1/cancelled"),
             Duration::from_secs(1),
             Some(cancellation),
+            None,
         )
         .await;
         assert!(matches!(result, Err(ProxyUpstreamRequestError::Cancelled)));

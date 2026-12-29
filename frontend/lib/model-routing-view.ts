@@ -311,7 +311,7 @@ export function httpFailureKey(status?: number): MessageKey {
   }
 }
 
-const SKIP_KEYS: Record<Exclude<ModelRouteAttempt["outcome"], "response">, MessageKey> = {
+const SKIP_KEYS: Record<Exclude<ModelRouteAttempt["outcome"], "response" | "waiting">, MessageKey> = {
   app_unavailable: "gateway.why.skip.app_unavailable",
   breaker_open: "gateway.why.skip.breaker_open",
   budget_exhausted: "gateway.why.skip.budget_exhausted",
@@ -323,6 +323,8 @@ const SKIP_KEYS: Record<Exclude<ModelRouteAttempt["outcome"], "response">, Messa
   unauthorized: "gateway.why.skip.unauthorized",
 };
 
+export const attemptSeconds = (attempt: ModelRouteAttempt) => Math.round(attempt.durationMs / 100) / 10;
+
 /** The request log and saved-rule test share the same explanations. A 2xx
  * alone says nothing about how the answer ended. */
 export function attemptReason(
@@ -330,9 +332,10 @@ export function attemptReason(
   t: (key: MessageKey, params?: MessageValues) => string,
 ) {
   const { reason, outcome, statusCode } = attempt;
+  if (outcome === "waiting") return t("gateway.why.waiting");
   let note: string;
   if (reason === "quota") note = t(share?.myQuota ? "gateway.quota.used" : "gateway.why.quota");
-  else if (reason === "no_response") note = t("gateway.why.noResponse", { n: Math.round(attempt.durationMs / 100) / 10 });
+  else if (reason === "no_response") note = t("gateway.why.noResponse", { n: attemptSeconds(attempt) });
   else if (reason === "tools" || reason === "rejected" || reason === "no_model" || reason === "history" || reason === "own_limit") note = t(`gateway.why.${reason}`);
   else if (reason === "busy") note = t("gateway.why.skip.busy");
   else if (!reason && outcome !== "response" && Object.hasOwn(SKIP_KEYS, outcome)) {

@@ -134,6 +134,35 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(html.includes(`>${t("gateway.why.http.limited")}<`) && !html.includes("b-share"));
   });
 
+  test(`${locale}: waiting and stopping before headers keep the Share and the earlier path`, () => {
+    const waiting = locale === "en" ? "Waiting for it to respond" : "正在等它回应";
+    const left = locale === "en" ? "No response after 32.5s, then your tool disconnected" : "等了 32.5 秒还没回应，你的工具先断开";
+    const first = { targetShareId: "a", position: 0, outcome: "response", statusCode: 504, reason: "no_response", durationMs: 120000 } as const;
+    for (const switched of [false, true]) {
+      const pending: ModelRouteAttempt = { targetShareId: "b", position: 1, outcome: "waiting", durationMs: 0 };
+      const prior = switched ? [first] : [];
+      const row: ModelRouteTrafficEvent = { sequence: "4", appType: "codex", requestedModel: "test", routeId: "r", matchedWildcard: true,
+        startedAt, phase: "routing", continuedSearch: switched, attempts: [...prior, pending] };
+      const compact = render({ events: [row] });
+      assert.match(compact, /bg-sky-50 text-sky-800[^>]*><span[^>]*>b-share</);
+      assert.ok(!compact.includes(waiting));
+      const expanded = render({ events: [row], initialOpen: row.sequence });
+      assert.ok(expanded.includes(`>${waiting}<`) && !expanded.includes("—"));
+      if (switched) {
+        assert.match(compact, /a-share[\s\S]*>504<[\s\S]*b-share/);
+        assert.ok(compact.includes(t("gateway.requests.switched", { count: 1 })));
+      }
+      const stopped: ModelRouteTrafficEvent = { ...row, phase: "interrupted", answerEnd: "client_left", durationMs: 153000,
+        attempts: [...prior, { ...pending, outcome: "response", durationMs: 32500 }] };
+      for (const initialOpen of [null, row.sequence]) {
+        const html = render({ events: [stopped], initialOpen });
+        assert.match(html, /bg-slate-50 text-slate-600[^>]*><span[^>]*>b-share</);
+        assert.ok(html.includes(left) && !html.includes("—") && !html.includes(waiting));
+        if (switched) assert.match(html, /a-share[\s\S]*>504<[\s\S]*b-share/);
+      }
+    }
+  });
+
   test(`${locale}: a 200 keeps its code and explains how the answer ended`, () => {
     const row = { ...events[0], phase: "complete" as const };
     assert.equal(t("gateway.why.answer.rejected"), locale === "en" ? "Refused during the answer" : "回答里报错：请求被拒绝");
