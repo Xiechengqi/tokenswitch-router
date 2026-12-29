@@ -11,20 +11,28 @@ import { ArrowRightLeft, Loader2 } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { SpendWarning } from "@/components/wallet/upcoming-charges";
+import { readAuthState } from "@/lib/auth";
+import { ledgerTime } from "@/lib/wallet-ledger";
 import {
   formatWalletUnits,
   parseNonNegativeUsdMinor,
 } from "@/lib/market-wallet-money";
 import { WALLET_INPUT } from "@/components/market/wallet-primitives";
 import {
+  checkWalletTransfer,
   confirmWalletTransfer,
   getTransferCapacity,
+  pendingTransferQuote,
   quoteWalletTransfer,
   type TransferCapacity,
   type TransferQuote,
+  type TransferResolution,
 } from "@/lib/wallet-policy-api";
 
+type Check = { id: string; mode: "auto" | "manual" | "stalled" };
+
 export function WalletTransferPanel({
+  actor,
   onTransferred,
   walletVersion,
   embedded = false,
@@ -33,6 +41,7 @@ export function WalletTransferPanel({
   initialRecipient = "",
   initialAmount = "",
 }: {
+  actor: string;
   onTransferred: () => Promise<void>;
   walletVersion: number;
   embedded?: boolean;
@@ -42,7 +51,7 @@ export function WalletTransferPanel({
   initialRecipient?: string;
   initialAmount?: string;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const errorText = useMoneyErrorText();
   const [capacity, setCapacity] = React.useState<TransferCapacity | null>(null);
   const [recipient, setRecipient] = React.useState(initialRecipient);
@@ -51,38 +60,85 @@ export function WalletTransferPanel({
   const [quote, setQuote] = React.useState<TransferQuote | null>(null);
   const [busy, setBusy] = React.useState("");
   const [error, setError] = React.useState("");
-  const [success, setSuccess] = React.useState("");
+  const [result, setResult] = React.useState<TransferResolution | null>(null);
+  const [check, setCheck] = React.useState<Check | null>(() => {
+    const id = pendingTransferQuote(actor);
+    return id ? { id, mode: "auto" } : null;
+  });
   const [now, setNow] = React.useState(Date.now());
   const [reload, setReload] = React.useState(0);
   const dialog = React.useRef<HTMLDialogElement>(null);
   const inlineRegion = React.useRef<HTMLElement>(null);
   const reviewForm = React.useRef<HTMLFormElement>(null);
   const inlineWasOpen = React.useRef(false);
-  const successRef = React.useRef<HTMLParagraphElement>(null);
+  const statusRef = React.useRef<HTMLParagraphElement>(null);
+  const lifetime = React.useRef<AbortController | null>(null);
+  // Storage can switch accounts before this panel unmounts. Signing in again to
+  // the same account must not leave it stuck, so only the email counts here.
+  const [email] = React.useState(() => readAuthState().email);
+  const current = React.useCallback(() =>
+    lifetime.current?.signal.aborted === false && email === readAuthState().email, [email]);
   const busyRef = React.useRef(false);
   const keyRef = React.useRef("");
   const amountMinor = parseNonNegativeUsdMinor(amount);
   const amountId = React.useId();
   const available = capacity?.transferableUnits ?? "0";
   React.useEffect(() => {
-    onBusyChange?.(!!busy || !!quote);
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => controller.abort();
+  }, []);
+  React.useEffect(() => {
+    onBusyChange?.(!!busy || !!quote || !!check);
     return () => onBusyChange?.(false);
-  }, [busy, quote, onBusyChange]);
+  }, [busy, quote, check, onBusyChange]);
 
   React.useEffect(() => {
+    if (check) return;
     let active = true;
     getTransferCapacity()
       .then((value) => {
-        if (active) setCapacity(value);
+        if (active && current()) setCapacity(value);
       })
       .catch((cause) => {
-        if (active)
-          setError(errorText(cause));
+        if (active && current()) setError(errorText(cause));
       });
     return () => {
       active = false;
     };
-  }, [walletVersion, reload, errorText]);
+  }, [walletVersion, reload, errorText, check, current]);
+  const finish = React.useCallback((value: TransferResolution) => {
+    pendingTransferQuote(actor, null);
+    setCheck(null);
+    setQuote(null);
+    setResult(value);
+    setError("");
+    if (value.status === "sent") {
+      setAmount("");
+      setAll(false);
+      setCapacity(null);
+      setReload((version) => version + 1);
+    }
+  }, [actor]);
+  React.useEffect(() => {
+    if (result?.status !== "sent") return;
+    let active = true;
+    void onTransferred().catch((cause) => {
+      if (active && current()) setError(errorText(cause));
+    });
+    return () => { active = false; };
+  }, [current, errorText, onTransferred, result]);
+  React.useEffect(() => {
+    if (!check || check.mode === "stalled" || !current()) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void checkWalletTransfer(check.id, signal, check.mode === "manual").then((answer) => {
+      if (signal.aborted || !current()) return;
+      if (answer) finish(answer);
+      else setCheck({ ...check, mode: "stalled" });
+    });
+    return () => controller.abort();
+  }, [check, current, finish]);
   React.useEffect(() => {
     if (inlineConfirmation) {
       if (quote && !inlineWasOpen.current) {
@@ -91,7 +147,7 @@ export function WalletTransferPanel({
         inlineRegion.current?.scrollIntoView({ block: "nearest" });
       } else if (!quote && !busy && inlineWasOpen.current) {
         inlineWasOpen.current = false;
-        reviewForm.current?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus({ preventScroll: true });
+        if (!statusRef.current) reviewForm.current?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus({ preventScroll: true });
       }
       return;
     }
@@ -99,28 +155,27 @@ export function WalletTransferPanel({
       dialog.current.showModal();
     if (!quote && dialog.current?.open) dialog.current.close();
   }, [busy, inlineConfirmation, quote]);
-  // The confirmation that held focus is gone after a send; keep keyboard focus
-  // (and Escape) inside the surrounding drawer or dialog on the result.
+  // The confirmation or retry button that held focus has disappeared.
   React.useEffect(() => {
-    if (success) successRef.current?.focus({ preventScroll: true });
-  }, [success]);
+    statusRef.current?.focus({ preventScroll: true });
+  }, [check, result]);
   React.useEffect(() => {
     if (!quote) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [quote]);
   const run = async (name: string, action: () => Promise<void>) => {
-    if (busyRef.current) return;
+    if (busyRef.current || check || !current()) return;
     busyRef.current = true;
     setBusy(name);
     setError("");
     try {
       await action();
     } catch (cause) {
-      setError(errorText(cause));
+      if (current()) setError(errorText(cause));
     } finally {
       busyRef.current = false;
-      setBusy("");
+      if (current()) setBusy("");
     }
   };
   const close = () => {
@@ -131,13 +186,14 @@ export function WalletTransferPanel({
   };
   const review = (event: React.FormEvent) => {
     event.preventDefault();
-    setSuccess("");
     void run("quote", async () => {
+      setResult(null);
       const value = await quoteWalletTransfer(
         recipient.trim(),
         all ? null : amountMinor,
         all,
       );
+      if (!current()) return;
       keyRef.current = crypto.randomUUID();
       setNow(Date.now());
       setQuote(value);
@@ -146,43 +202,52 @@ export function WalletTransferPanel({
   const confirm = (event: React.FormEvent) => {
     event.preventDefault();
     void run("confirm", async () => {
-      if (!quote) return;
-      const value = await confirmWalletTransfer(
-        quote.id,
-        keyRef.current,
-      );
-      setSuccess(
-        t("walletTransfer.success", {
-          amount: formatWalletUnits(value.amountUnits),
-          email: value.recipientEmail,
-        }),
-      );
-      setQuote(null);
-      setAmount("");
-      setAll(false);
-      // Receipts and view refreshes are not allowed to repeat the money action.
-      await onTransferred().catch(() => {});
-      try {
-        setCapacity(await getTransferCapacity());
-      } catch {
-        setCapacity(null);
-        setError(t("walletTransfer.refreshFailed"));
+      if (!quote || !lifetime.current) return;
+      pendingTransferQuote(actor, quote.id);
+      const answer = await confirmWalletTransfer(quote.id, keyRef.current, lifetime.current.signal);
+      if (!current()) return;
+      if (answer.status === "sent") finish(answer);
+      else if (answer.status === "rejected") {
+        pendingTransferQuote(actor, null);
+        setError(errorText(answer.error));
+      } else {
+        setQuote(null);
+        setError("");
+        setCheck({ id: quote.id, mode: "auto" });
       }
     });
   };
   const expired = !!quote && Date.parse(quote.expiresAt) <= now;
   const enabled = capacity?.enabled && capacity.verified;
+  const recent = quote?.recentSame;
+  const status = check
+    ? check.mode === "stalled" ? errorText({ code: "WALLET_TRANSFER_UNRESOLVED" }) : t("walletTransfer.checking")
+    : result?.status === "sent"
+      ? t("walletTransfer.success", {
+          amount: formatWalletUnits(result.transfer.amountUnits),
+          email: result.transfer.recipientEmail,
+        })
+      : result ? t("walletTransfer.notSent") : "";
   const confirmationContent = quote ? (
     <div className="grid min-w-0 gap-5">
       <h3 id="wallet-transfer-title" className="text-lg font-semibold">
         {t("walletTransfer.review")}
       </h3>
-      <div className="grid gap-2">
+      <div className="grid min-w-0 gap-2">
         <p className="break-all text-base font-medium">{quote.recipientEmail}</p>
         {quote.recipientHint ? <p className="break-all text-sm text-muted-foreground">{t("walletTransfer.recipientHint", { hint: quote.recipientHint })}</p> : null}
         <p className="break-all text-3xl font-semibold tabular-nums">
           {formatWalletUnits(quote.amountUnits)}
         </p>
+        {recent ? (
+          <p className="text-sm leading-6 text-amber-800">
+            {t(recent.count > 1 ? "walletTransfer.recentMany" : "walletTransfer.recentOne", {
+              amount: formatWalletUnits(quote.amountUnits),
+              time: ledgerTime({ createdAt: recent.latestAt, detail: {} }, locale),
+              n: recent.count,
+            })}
+          </p>
+        ) : null}
         <p className={`text-sm leading-6 ${quote.firstRecipient ? "rounded-lg bg-accent/5 px-3 py-2 text-accent" : "text-muted-foreground"}`}>
           {t(quote.firstRecipient ? "walletTransfer.firstRecipient" : "walletTransfer.instant")}
         </p>
@@ -192,7 +257,7 @@ export function WalletTransferPanel({
       <form onSubmit={confirm} className="grid min-w-0 gap-3">
         <Button type="submit" variant="primary" className="min-h-11 whitespace-nowrap" isDisabled={!!busy || expired}>
           {busy === "confirm" ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
-          {t("walletTransfer.confirm", { amount: formatWalletUnits(quote.amountUnits) })}
+          {t(recent ? "walletTransfer.confirmAgain" : "walletTransfer.confirm", { amount: formatWalletUnits(quote.amountUnits) })}
         </Button>
       </form>
       <Button variant="ghost" className="min-h-11 whitespace-nowrap" isDisabled={!!busy} onPress={close}>
@@ -201,7 +266,7 @@ export function WalletTransferPanel({
     </div>
   ) : null;
   return (
-    <section className={embedded ? "@container grid min-w-0 gap-4" : "grid min-w-0 gap-4 rounded-xl border border-border bg-card p-5"}>
+    <section className={embedded ? "@container grid min-w-0 gap-4" : "grid min-w-0 gap-4 rounded-xl border border-slate-300 bg-card p-5"}>
       {embedded ? (
         <p className="flex items-center gap-1 text-xs text-muted-foreground">
           {t("walletTransfer.helpShort")}
@@ -218,17 +283,27 @@ export function WalletTransferPanel({
           </p>
         </div>
       )}
-      {!quote && error ? (
-        <p role="alert" className="break-words text-sm text-destructive">
-          <MoneyError>{error}</MoneyError>
+      {status ? (
+        <p ref={statusRef} tabIndex={-1} role="status" className={`min-w-0 text-sm [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring ${check?.mode === "stalled" ? "text-amber-800" : ""}`}>
+          {status}
         </p>
       ) : null}
-      {success ? (
-        <p ref={successRef} tabIndex={-1} role="status" className="break-words text-sm outline-none">
-          {success}
-        </p>
+      {!quote && !check && error ? (
+        result?.status === "sent" ? (
+          <p role="status" className="text-sm text-amber-800">{t("walletTransfer.refreshFailed")}</p>
+        ) : (
+          <p role="alert" className="break-words text-sm text-destructive">
+            <MoneyError>{error}</MoneyError>
+          </p>
+        )
       ) : null}
-      {!capacity ? (
+      {check ? (
+        check.mode === "stalled" ? (
+          <Button variant="outline" size="sm" className="h-9 justify-self-start" onPress={() => setCheck({ id: check.id, mode: "manual" })}>
+            {t("walletTransfer.checkAgain")}
+          </Button>
+        ) : null
+      ) : !capacity ? (
         error ? (
           <Button
             variant="outline"
@@ -318,7 +393,7 @@ export function WalletTransferPanel({
           </Button>
         </form>
       )}
-      {inlineConfirmation ? (quote ? <section ref={inlineRegion} tabIndex={-1} aria-labelledby="wallet-transfer-title" className="grid min-w-0 gap-4 border-t border-border pt-4 outline-none focus-visible:outline-2 focus-visible:outline-ring">{confirmationContent}</section> : null) : <dialog
+      {inlineConfirmation ? (quote ? <section ref={inlineRegion} tabIndex={-1} aria-labelledby="wallet-transfer-title" className="grid min-w-0 gap-4 border-t border-border pt-4 outline-none focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">{confirmationContent}</section> : null) : <dialog
         ref={dialog}
         onCancel={(event) => {
           event.preventDefault();

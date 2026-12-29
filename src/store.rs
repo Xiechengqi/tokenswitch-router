@@ -9900,6 +9900,7 @@ impl AppStore {
             .remove(share_id)
             .filter(|_| !user_blocked),
             subscription_usage: Vec::new(),
+            affected_buyers: None,
             codex_image_test_model: share.app_providers.codex_image_test_model(&share.bindings),
             grant_capability_policy: share.contract_version
                 >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
@@ -14414,6 +14415,7 @@ impl AppStore {
             client_tunnels,
             market_capable,
             share_counts,
+            affected_buyers,
             mut current_rentals,
             lease_bound_shares,
             lifecycle_owners,
@@ -14503,6 +14505,7 @@ impl AppStore {
                     .map_err(|e| AppError::Internal(e.to_string()))?
                 },
                 crate::share_daily::views::client_counts(&conn, viewer_email)?,
+                crate::share_daily::views::affected_buyers_by_share(&conn)?,
                 {
                     // The tenant's identity is private to the two parties and
                     // Router administrators; everyone else only sees that the
@@ -14783,6 +14786,7 @@ impl AppStore {
                         .filter(|_| !user_blocked)
                         .cloned(),
                     subscription_usage: Vec::new(),
+                    affected_buyers: None,
                     codex_image_test_model: share
                         .app_providers
                         .codex_image_test_model(&share.bindings),
@@ -14872,6 +14876,7 @@ impl AppStore {
                 (view.operational_summary, view.service_readiness) =
                     share_operational_evaluation(&view, active_edit.as_ref(), Utc::now());
                 if view.can_manage || viewer_is_admin {
+                    view.affected_buyers = Some(*affected_buyers.get(&view.share_id).unwrap_or(&0));
                     view.subscription_usage = self.subscription_usage.of_share(
                         &view.share_id,
                         &view.created_at,

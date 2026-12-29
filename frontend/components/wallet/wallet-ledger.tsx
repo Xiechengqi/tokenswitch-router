@@ -33,7 +33,7 @@ const PAGER_BUTTON = "inline-flex size-11 items-center justify-center rounded-xl
 
 type SendBack = (email: string, amountUnits: string) => void;
 
-function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransaction; order?: MarketWalletTopup; onSendBack: SendBack }) {
+function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransaction; order?: MarketWalletTopup; onSendBack?: SendBack }) {
   const { t, locale } = useLocaleText();
   const { requests, dailyUsd } = entry.detail ?? {};
   const amount = ledgerAmount(entry.deltaUnits, locale);
@@ -58,10 +58,11 @@ function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransactio
       {entry.kind === "transfer_in" && email ? (
         <button
           type="button"
-          onClick={() => onSendBack(email, entry.deltaUnits)}
+          disabled={!onSendBack}
+          onClick={() => onSendBack?.(email, entry.deltaUnits)}
           className={cn(
             "inline-flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-semibold",
-            "text-muted-foreground hover:bg-muted hover:text-foreground",
+            "text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50",
             "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           )}
         >
@@ -130,7 +131,7 @@ export function WalletLedger({
   hasMoreTopups: boolean;
   hasMoreTransactions: boolean;
   loadMore: (kind: "topups" | "transactions") => Promise<void>;
-  onSendBack: SendBack;
+  onSendBack?: SendBack;
 }) {
   const { t, locale } = useLocaleText();
   const [filter, setFilter] = React.useState<LedgerFilter>("all");

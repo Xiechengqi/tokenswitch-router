@@ -1,5 +1,7 @@
-import { authFetch } from "@/lib/auth";
-import { parseJson } from "@/lib/api";
+import { AuthError, authFetch, readAuthState } from "@/lib/auth";
+import { ApiError, parseJson } from "@/lib/api";
+import { FinancialConfirmCancelled } from "@/lib/financial-confirm";
+import { sameLoginContext } from "@/lib/password-auth";
 
 export type CommissionTerms = { policyVersion: number; rateBps: number; effectiveAt: string };
 export type CommissionPolicy = { version: number; current: CommissionTerms; scheduled: CommissionTerms | null; increaseNoticeDays: number; canEdit: boolean };
@@ -72,6 +74,7 @@ export function parseTransferCapacity(value: unknown): TransferCapacity {
 export type TransferQuote = {
   recipientHint?: string;
   firstRecipient?: boolean;
+  recentSame: { count: number; latestAt: string } | null;
   id: string;
   senderEmail: string;
   recipientEmail: string;
@@ -155,15 +158,82 @@ export async function quoteWalletTransfer(
 export async function confirmWalletTransfer(
   quoteId: string,
   idempotencyKey: string,
+  signal: AbortSignal,
 ) {
-  return parseJson<WalletTransfer>(
-    await authFetch("/v1/market-wallet/transfers", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Idempotency-Key": idempotencyKey,
-      },
+  try {
+    const value = await parseJson<unknown>(await authFetch("/v1/market-wallet/transfers", {
+      method: "POST", signal,
+      headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
       body: JSON.stringify({ quoteId }),
-    }),
-  );
+    }));
+    return classifyTransferConfirmation({ value });
+  } catch (error) {
+    return classifyTransferConfirmation({ error });
+  }
+}
+
+export type TransferResolution = { status: "sent"; transfer: WalletTransfer } | { status: "notSent" };
+type Confirmation = Extract<TransferResolution, { status: "sent" }> | { status: "unknown" } | { status: "rejected"; error: unknown };
+
+function isTransfer(value: unknown): value is WalletTransfer {
+  const v = value as Partial<WalletTransfer> | null;
+  const text = (s: unknown) => typeof s === "string" && !!s.trim();
+  return !!v && text(v.id) && text(v.senderEmail) && text(v.recipientEmail)
+    && typeof v.amountUnits === "string" && /^[1-9]\d{0,18}$/.test(v.amountUnits)
+    && BigInt(v.amountUnits) <= 9_223_372_036_854_775_807n
+    && typeof v.createdAt === "string" && Number.isFinite(Date.parse(v.createdAt))
+    && ((v.status === "completed" && text(v.journalId))
+      || (v.status === "pending" && v.journalId === null && text(v.releaseAt)));
+}
+
+/** Only an explicit refusal, a cancelled password or a sign-in problem found
+ * before sending proves nothing moved. Anything else must be checked: a sign-in
+ * that changes mid-request also discards the reply of a finished transfer. */
+export function classifyTransferConfirmation(result: { value: unknown } | { error: unknown }): Confirmation {
+  if ("value" in result) {
+    return isTransfer(result.value) ? { status: "sent", transfer: result.value } : { status: "unknown" };
+  }
+  const { error } = result;
+  const refused = error instanceof ApiError ? error.status < 500
+    : error instanceof AuthError ? error.code !== "password_session_changed"
+    : error instanceof FinancialConfirmCancelled;
+  return refused ? { status: "rejected", error } : { status: "unknown" };
+}
+
+/** The tab keeps only an opaque quote ID. Storage may be blocked. */
+export function pendingTransferQuote(actor: string, value?: string | null) {
+  const key = `walletTransfer.${actor}`;
+  try {
+    if (value === undefined) return sessionStorage.getItem(key) || null;
+    if (value === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
+  } catch { /* In-memory recovery still works. */ }
+  return null;
+}
+
+export async function checkWalletTransfer(
+  quoteId: string, signal: AbortSignal, manual: boolean,
+): Promise<TransferResolution | null> {
+  const login = readAuthState();
+  const current = () => !signal.aborted && sameLoginContext(login, readAuthState());
+  for (const delay of manual ? [0] : [0, 2_000, 5_000]) {
+    if (delay) await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, delay);
+      signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    if (!current()) return null;
+    try {
+      const result = await parseJson<TransferResolution>(await authFetch(
+        `/v1/market-wallet/transfer-quotes/${encodeURIComponent(quoteId)}/close`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]) },
+        login,
+      ));
+      if (!current()) return null;
+      if (result?.status === "notSent" || (result?.status === "sent" && isTransfer(result.transfer))) return result;
+    } catch {
+      if (!current()) return null;
+    }
+  }
+  return null;
 }

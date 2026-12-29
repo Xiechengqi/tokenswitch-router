@@ -239,6 +239,14 @@ pub(crate) fn blocking_reason_tx(
         None,
         now,
     )?;
+    if availability.blocking_reason.as_deref() == Some("share_inactive")
+        && let Some(reason) = availability
+            .reasons
+            .iter()
+            .find(|reason| matches!(reason.as_str(), "share_expired" | "share_tokens_exhausted"))
+    {
+        return Ok(Some(reason.clone()));
+    }
     if route != Route::Entry
         && !(availability.blocking_reason.as_deref() == Some("runtime_stale")
             && crate::share_daily::outage::awaiting_refresh(

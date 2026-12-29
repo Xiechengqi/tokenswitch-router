@@ -860,6 +860,24 @@ pub(super) fn candidates(
     Ok(out)
 }
 
+const PAYING_BUYERS: &str = "kind='paid' AND status IN ('active','renewing')";
+
+pub(crate) fn affected_buyers_by_share(
+    c: &Connection,
+) -> Result<std::collections::HashMap<String, i64>> {
+    Ok(rows(
+        c,
+        &format!(
+            "SELECT share_id,COUNT(*) FROM share_daily_subscriptions
+             JOIN shares USING(share_id,installation_id) WHERE {PAYING_BUYERS} GROUP BY share_id"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?
+    .into_iter()
+    .collect())
+}
+
 fn affected_buyers(
     c: &Connection,
     share: &str,
@@ -867,8 +885,10 @@ fn affected_buyers(
     offer: Option<&str>,
 ) -> Result<i64> {
     Ok(c.query_row(
-        "SELECT COUNT(*) FROM share_daily_subscriptions WHERE share_id=?1 AND installation_id=?2
-         AND (?3 IS NULL OR offer_id=?3) AND kind='paid' AND status IN ('active','renewing')",
+        &format!(
+            "SELECT COUNT(*) FROM share_daily_subscriptions WHERE share_id=?1 AND installation_id=?2
+             AND (?3 IS NULL OR offer_id=?3) AND {PAYING_BUYERS}"
+        ),
         params![share, installation, offer],
         |r| r.get(0),
     )?)

@@ -14,10 +14,11 @@ export function isFinancialWrite(input: RequestInfo | URL, init: RequestInit = {
   if (typeof location !== "undefined" && url.origin !== location.origin) return false;
   return !["GET", "HEAD", "OPTIONS"].includes(method) && (url.pathname.startsWith("/v1/market-wallet/") || url.pathname.startsWith("/v1/admin/market-") || url.pathname.startsWith("/v1/admin/binance-pay/") || (url.pathname.startsWith("/v1/admin/token-market/") && url.pathname !== "/v1/admin/token-market/preview") || url.pathname.startsWith("/v1/token-market/me/keys") || url.pathname.startsWith("/v1/market-provider-finance/"));
 }
-export async function signedFinancialFetch(input: RequestInfo | URL, init: RequestInit, token: string, device: FinancialDevice, guard: () => void): Promise<Response> {
+export async function signedFinancialFetch(input: RequestInfo | URL, init: RequestInit, token: string, device: FinancialDevice, guard: () => void, transferStepup = false): Promise<Response> {
   const url = requestUrl(input);
   const request = new Request(input instanceof Request ? input.clone() : url, init);
   const method = request.method;
+  const transfer = transferStepup || (method === "POST" && url.pathname === "/v1/market-wallet/transfers");
   const bytes = await request.clone().arrayBuffer();
   const accessHash = await sha256(encoder.encode(token));
   const bodyHash = await sha256(bytes);
@@ -36,7 +37,10 @@ export async function signedFinancialFetch(input: RequestInfo | URL, init: Reque
     headers.set("x-router-request-signature", bytes64(new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, encoder.encode(canonical)))));
     if (stepup) headers.set("x-router-stepup", stepup); else headers.delete("x-router-stepup");
     guard();
-    return fetch(request.clone(), { ...init, method, headers, body: bytes });
+    // Each trip, including password verification, gets a fresh deadline.
+    // The password prompt itself only shares the caller's cancellation signal.
+    const signal = transfer ? AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]) : init.signal;
+    return fetch(request.clone(), { ...init, method, headers, body: bytes, signal });
   };
   const response = await send();
   if (response.status === 403) {
@@ -57,9 +61,13 @@ export async function signedFinancialFetch(input: RequestInfo | URL, init: Reque
     guard();
     const password = await askFinancialPassword({ risk, error });
     guard();
-    const verified = await signedFinancialFetch("/v1/market-wallet/security/confirm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ challengeId, password }) }, token, device, guard);
+    const verified = await signedFinancialFetch("/v1/market-wallet/security/confirm", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ challengeId, password }), signal: transfer ? request.signal : undefined,
+    }, token, device, guard, transfer);
     if (verified.ok) {
       const result = await verified.json().catch(() => ({}));
+      if (transfer && !result?.stepupId) throw new TypeError("Incomplete transfer confirmation");
       guard();
       return send(String(result.stepupId || challengeId));
     }
