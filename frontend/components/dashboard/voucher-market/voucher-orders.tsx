@@ -1086,7 +1086,7 @@ function OrderView({
               </Modal.Header>
               <Modal.Body className="grid min-h-0 gap-2 overflow-y-auto text-sm text-slate-700">
                 <p>{withdrawal.warning}</p>
-                <p role="status" className="font-medium text-amber-800">{withdrawal.record}</p>
+                <p role="status" className={cn("font-medium", withdrawal.recorded ? "text-amber-800" : "text-slate-700")}>{withdrawal.record}</p>
               </Modal.Body>
               <Modal.Footer className="flex-wrap justify-end gap-2">
                 <Button variant="ghost" className="min-h-11" onPress={() => setWithdrawVersion(null)}>

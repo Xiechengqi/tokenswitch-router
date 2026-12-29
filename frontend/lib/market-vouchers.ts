@@ -690,6 +690,7 @@ export function voucherWithdrawal(
     confirm: t("Withdraw payment report", "撤回付款声明"),
     warning: t("Only withdraw if you never sent the money or the refund is already in your account. This ends the order and returns the vouchers to the seller. It won’t refund your payment.",
       "只有没转账，或钱已经退回到你账上，才撤回。撤回后卡密还给卖家，这一单结束。撤回不会退款。"),
+    recorded: counts || Boolean(order.reopenedFrom),
     record: order.reopenedFrom
       ? t("Only the original unpaid order will count again.", "只重新计算原单的未付款记录，不会多记一次。")
       : counts ? t("This counts as one unpaid order.", "这次会记一次未付款。")

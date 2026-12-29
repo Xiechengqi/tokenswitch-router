@@ -744,8 +744,7 @@ function VoucherBuyDialog({
                       className={cn(actionButton, "justify-self-start")}
                       onPress={() => onOrdered(order.id)}
                     >
-                      {order.label}
-                      {order.id.slice(-8)}
+                      {`${order.label} ${order.id.slice(-8)}`}
                     </Button>
                   ))}
                   {changed ? (

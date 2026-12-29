@@ -289,9 +289,11 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.match(confirmation.trigger, zh ? /没转账，或卖家已退款/ : /didn’t pay.*refund/);
     assert.match(confirmation.confirm, zh ? /撤回付款声明/ : /Withdraw payment report/);
     assert.match(confirmation.warning, zh ? /退回到你账上.*卡密还给卖家.*不会退款/ : /in your account.*returns the vouchers.*won’t refund/);
+    assert.equal(confirmation.recorded, true);
     assert.match(confirmation.record, zh ? /会记一次未付款/ : /counts as one unpaid/);
     for (const when of [grace, Date.parse(checkDueAt)]) {
       assert.match(voucherWithdrawal(paid, when, t)!.record, zh ? /不记未付款/ : /won’t count/);
+      assert.equal(voucherWithdrawal(paid, when, t)!.recorded, false);
     }
     assert.match(voucherWithdrawal({ ...paid, reopenedFrom: "old" }, grace + 1, t)!.record, zh ? /原单/ : /original/);
     for (const state of ["awaiting_payment", "disputed", "delivered", "cancelled"])
