@@ -4,9 +4,11 @@ import * as React from "react";
 import type { DashboardClient } from "@/lib/types";
 import { clientOpsAccess } from "../client-ops";
 import { clientTunnelDisplayUrl } from "../share-dashboard-utils";
+import type { ShareEditDraft } from "./share-edit-draft";
+import { mergePolicyNotices, policyReviewPlan, type PolicyReview } from "./share-policy-review";
 
 export type PolicyClient = { clientId: string; url: string };
-export type PolicyEditor = { dirty: boolean; valid: boolean; save: () => Promise<void> };
+export type PolicyEditor = { dirty: boolean; valid: boolean; save: () => Promise<void>; review?: PolicyReview };
 
 export function policyClientForShare(client?: DashboardClient): PolicyClient | undefined {
   if (!client || !clientOpsAccess(client, false).console) return;
@@ -30,6 +32,11 @@ export function useSharePolicyEditors() {
     else editors.current.delete(bundle);
     if (Boolean(old?.dirty) !== Boolean(editor?.dirty) || old?.valid !== editor?.valid) refresh();
   }, []);
+  const review = (before: ShareEditDraft["enabledApps"], after: ShareEditDraft["enabledApps"]) => {
+    const { closing, reviewers } = policyReviewPlan(editors.current.values(), before, after);
+    if (!reviewers.length) return;
+    return Promise.all(reviewers.map((ask) => ask(closing).catch(() => undefined))).then(mergePolicyNotices);
+  };
   const save = async (onApplied: (bundles: string[]) => void) => {
     const applied: string[] = [];
     // Each Bundle has its own revision. Successful writes are acknowledged individually.
@@ -42,7 +49,7 @@ export function useSharePolicyEditors() {
     }
   };
   const list = Array.from(editors.current.values());
-  return { register, generation, reset, save,
+  return { register, generation, reset, review, save,
     dirty: list.some((editor) => editor.dirty),
     invalid: list.some((editor) => !editor.valid),
   };

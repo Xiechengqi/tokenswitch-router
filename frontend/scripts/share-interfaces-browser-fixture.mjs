@@ -55,12 +55,13 @@ async function checkPolicyScrolling(page, frame) {
     list.addEventListener("scroll", () => { clearTimeout(timer); resolve(); }, { once: true });
   }));
   assert.equal(await scrollTop(), beforeList);
-  // At the end of the candidate list the next wheel gesture belongs to the dialog.
+  // The candidate list keeps the wheel at its end, so the dialog behind it stays in place.
   await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
   await list.getByRole("option").last().hover();
   const atBoundary = await scrollTop();
   await page.mouse.wheel(0, 120);
-  await waitForModalScroll(atBoundary);
+  await page.waitForTimeout(300);
+  assert.equal(await scrollTop(), atBoundary);
   assert.equal(await readPage(), behindDialog);
   await frame.getByRole("textbox", { name: /search/i }).press("Escape");
   await list.waitFor({ state: "hidden" });
@@ -74,10 +75,11 @@ async function checkClientRefresh(context, clientOrigin, clientRoute, preference
     await page.route(clientOrigin + "/**", clientRoute);
     await page.goto(clientOrigin + "/policy-frame?view=providers");
     const edit = page.getByRole("button", { name: "Edit", exact: true });
-    const surfaces = page.locator("#bundle-card-surfaces");
+    const section = (id) => page.locator("#bundle-nav-" + id).click();
     const codex = page.getByRole("button", { name: "Codex API", exact: true });
     await page.getByRole("button", { name: /^WorkBuddy · Supported/ }).waitFor();
     await edit.click();
+    await section("access");
     const summary = page.locator("#bundle-card-clients [data-agent-summary]");
     await summary.getByText("WorkBuddy", { exact: true }).waitFor();
     assert.equal(await summary.getByText("Codex", { exact: true }).count(), 1);
@@ -91,15 +93,12 @@ async function checkClientRefresh(context, clientOrigin, clientRoute, preference
     await page.getByText("Chat Completions", { exact: true }).first().waitFor();
     await page.getByText("Pi Agent", { exact: true }).first().waitFor();
     await clients.click();
-    assert.equal(await surfaces.getAttribute("aria-expanded"), "false");
-    await surfaces.click();
+    await section("models");
     assert.equal(await codex.getAttribute("aria-expanded"), "false");
     await codex.click();
-    await surfaces.click();
     await page.reload();
     await edit.click();
-    assert.equal(await surfaces.getAttribute("aria-expanded"), "false");
-    await surfaces.click();
+    await section("models");
     assert.equal(await codex.getAttribute("aria-expanded"), "true");
     assert.equal(await page.getByRole("button", { name: "Save", exact: true }).isDisabled(), true);
     assert.deepEqual(errors, []);
@@ -123,6 +122,7 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   const preferenceKey = 'provider-disclosures:v1:["owner","supply"]';
   const appNames = ["claude", "codex"];
   const providerWrites = [];
+  let sold = false;
   const surfaces = Object.fromEntries(
     appNames.map((app) => [
       app,
@@ -184,6 +184,11 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
     if (path.endsWith("/get_provider_bundle")) return route.fulfill({ json: bundle });
     if (path.endsWith("/get_provider_bundle_delete_preview"))
       return route.fulfill({ json: { bundleId: bundle.id, shareIds: ["filter-share"] } });
+    if (path.endsWith("/list_shares"))
+      return route.fulfill({ json: sold ? [{ id: "filter-share", app: "codex", bindings: { claude: "claude", codex: "codex" }, marketSale: {
+        affectedBuyers: 1, daily: { status: "paused" }, token: { status: "unlisted" },
+        dailyUrl: "https://router.example/", tokenUrl: "https://router.example/",
+      } }] : [] });
     if (path.endsWith("/auth_list_accounts"))
       return route.fulfill({ json: [{ id: "test-account", provider: "devin_oauth", authIdentityGeneration: 1 }] });
     if (path.endsWith("/fetch_devin_account_models"))
@@ -482,6 +487,46 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await summary.getByText("WorkBuddy", { exact: true }).waitFor();
   assert.doesNotMatch(await summary.innerText(), /Claude Code/);
   await page.getByRole("button", { name: "Close", exact: true }).last().click();
+  // The real Client answers what a pending edit does to paying buyers. Nothing is written before the seller agrees.
+  sold = true;
+  const viewportBeforeSale = page.viewportSize();
+  const notice = page.getByRole("alertdialog");
+  const keepEditing = notice.getByRole("button", { name: "Keep editing", exact: true });
+  const written = () => [providerWrites.length, shareWrites.length];
+  const beforeSale = written();
+  await open();
+  await codexOpen.waitFor();
+  await frame.getByRole("button", { name: "Codex API", exact: true }).click();
+  await frame.getByRole("tab", { name: "Shared (global)", exact: true }).click();
+  await frame.getByRole("radio", { name: /Claude.*swe-2-1-max/ }).check();
+  await frame.getByRole("button", { name: "Use global policy" }).click();
+  await save.click();
+  await notice.getByText("1 paying buyer is using this service", { exact: true }).waitFor();
+  assert.match(await notice.innerText(), /Codex fixed model · Buyer’s choice → swe-2-1-max/);
+  assert.match(await notice.innerText(), /30 minutes in 7 days/);
+  for (const width of [320, 390, 1360]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await notice.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1),
+      "Buyer notice overflow at " + width);
+  }
+  await page.setViewportSize(viewportBeforeSale);
+  await keepEditing.click();
+  await notice.waitFor({ state: "hidden" });
+  await codexOpen.click();
+  await save.click();
+  await notice.getByText(/Turning off the Codex API/).waitFor();
+  assert.doesNotMatch(await notice.innerText(), /fixed model|Metered/);
+  await keepEditing.click();
+  await notice.waitFor({ state: "hidden" });
+  assert.deepEqual(written(), beforeSale);
+  await cancel.click();
+  sold = false;
+  await open();
+  await codexOpen.click();
+  await save.click();
+  await save.waitFor({ state: "hidden" });
+  assert.deepEqual(written(), [beforeSale[0], beforeSale[1] + 1]);
+  console.log("PASS the real Client warns about paying buyers before either application saves");
   await style.evaluate((el) => el.remove());
   console.log(
     "PASS real Client/Router policy scrolling, bilingual merge layout, scope changes, partial save retry and legacy host controls",
