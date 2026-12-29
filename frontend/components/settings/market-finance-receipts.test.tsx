@@ -75,6 +75,9 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.ok(total.indexOf("$19.60") < total.indexOf(costs));
     assert.ok(total.split(costs)[1].includes("$0.10") && total.includes("$0.001"));
     assert.ok(!render({ ...data, costs: [] }).includes(costs));
+    // A single day is its own total, so its costs show once.
+    const cover = t("settings.receipts.cost.cover");
+    assert.equal(render({ ...data, days: [data.days[1]] }).split(cover).length, 2);
   });
   test(`only nonzero case counts link to their list in ${locale}`, () => {
     const render = (open: number, critical: number) => renderToStaticMarkup(

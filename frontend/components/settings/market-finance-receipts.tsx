@@ -137,7 +137,7 @@ function Entries({ period, date, group }: { period: Period; date: string; group:
           <OrderLink id={row.orderId} />
           <time dateTime={row.time}>{new Date(row.time).toLocaleString(locale)}</time>
           <span className="break-all">{row.email ?? "—"}</span>
-          <span>{t(row.manual ? "settings.receipts.manual" : "settings.receipts.auto")}</span>
+          {row.reversedMinor === 0 && <span>{t(row.manual ? "settings.receipts.manual" : "settings.receipts.auto")}</span>}
         </div>
         <p className="break-words tabular-nums">
           {row.reversedMinor > 0 ? t("settings.receipts.reversal", { amount: usd(row.reversedMinor) })
@@ -222,7 +222,7 @@ export function ReceiptSummary({ data, period, owner, t }: { data: Receipts; per
       })}
     </section>}
     {data.days.map((day, index) => data.days.length === 1
-      ? <div key={day.date} className="grid min-w-0 gap-2"><DayTable {...day} period={period} t={t} /><CostRows costs={day.costs} t={t} /></div>
+      ? <DayTable key={day.date} {...day} period={period} t={t} />
       : <details key={day.date} open={index === 0} className="min-w-0 border-b pb-2">
         <summary className="cursor-pointer py-2 text-sm font-semibold tabular-nums">{day.date} · {t("settings.receipts.entries", { n: day.groups.reduce((n, g) => n + g.totals.count, 0) })}</summary>
         <div className="grid min-w-0 gap-2"><DayTable {...day} period={period} t={t} /><CostRows costs={day.costs} t={t} /></div>
