@@ -111,6 +111,7 @@ mod share_model_health;
 mod share_route_probe;
 mod share_value_pricing;
 mod share_value_quotas;
+mod shutdown;
 mod ssh;
 #[cfg(test)]
 mod stack_budget;
@@ -162,9 +163,6 @@ use crate::store::{
 pub use crate::server_state::{ResendUsageCache, ServerGeo, ServerState};
 
 const APP_NAME: &str = "tokenswitch-router";
-const HTTP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-const SSH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
-const BACKGROUND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_HEALTH_PROBE_CONCURRENCY: usize = 16;
 const SHARE_RUNTIME_REFRESH_CONCURRENCY: usize = 16;
 /// Rebuild horizon for the public usage rollup. One day of slack past the
@@ -178,12 +176,14 @@ fn main() -> Result<()> {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or_default()
         .max(4 * 1024 * 1024);
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(stack_size)
         .enable_all()
         .build()
-        .expect("Failed building the Runtime")
-        .block_on(run())
+        .expect("Failed building the Runtime");
+    let result = runtime.block_on(Box::pin(run()));
+    runtime.shutdown_timeout(shutdown::RUNTIME_GRACE);
+    result
 }
 
 async fn run() -> Result<()> {
@@ -681,7 +681,7 @@ async fn run() -> Result<()> {
         },
     );
     // Keep both writers alive through the last HTTP request.
-    let (writers_stop, writers_stopped) = watch::channel(false);
+    let writers_stopped = background_shutdown_tx.subscribe();
     let session_writer = background_task_health.spawn_loop(
         "gateway session writer",
         state
@@ -1130,21 +1130,20 @@ async fn run() -> Result<()> {
                 crate::market_notifications::run_service(market_notifications_state, shutdown).await
             }
         });
-    let (http_shutdown_tx, http_shutdown_rx) = watch::channel(false);
-    let (ssh_shutdown_tx, ssh_shutdown_rx) = watch::channel(false);
+    let ssh_shutdown_rx = background_shutdown_tx.subscribe();
+    let final_metrics = metrics.clone();
     let mut ssh_task = tokio::spawn(async move {
         ssh_server
             .run_with_listener(ssh_listener, ssh_shutdown_rx)
             .await
     });
     let mut http_task = tokio::spawn(async move {
-        http_listener::serve(
+        Box::pin(http_listener::serve(
             http_listener,
             api::router(state),
             http_connection_limit,
             metrics,
-            http_shutdown_rx,
-        )
+        ))
         .await;
         Ok::<_, anyhow::Error>(())
     });
@@ -1171,42 +1170,19 @@ async fn run() -> Result<()> {
         result = &mut ssh_task => ServiceExit::Ssh(result),
         result = &mut http_task => ServiceExit::Http(result),
     };
-    // Mark a requested stop now. Draining can outlast systemd's stop timeout,
-    // and a kill after that is still a planned restart.
-    if matches!(exit, ServiceExit::Signal(_)) {
-        run.stop(&config.data_dir, chrono::Utc::now().timestamp());
-    }
-    proxy::share_queue::STOP.cancel();
-    token_market::shutdown();
-    let _ = background_shutdown_tx.send(true);
-
-    let service_result = match exit {
+    let drain = &background_task_health.drain;
+    drain.begin();
+    let (result, http, ssh) = match exit {
         ServiceExit::Signal(signal) => {
+            run.stop(&config.data_dir, chrono::Utc::now().timestamp());
             info!(signal, "graceful shutdown started");
-            let _ = http_shutdown_tx.send(true);
-            let http_result =
-                stop_service_task("http", &mut http_task, HTTP_SHUTDOWN_DRAIN_TIMEOUT).await;
-            let _ = ssh_shutdown_tx.send(true);
-            let ssh_result = stop_service_task("ssh", &mut ssh_task, SSH_SHUTDOWN_TIMEOUT).await;
-            info!("graceful shutdown completed");
-            combine_service_results(http_result, ssh_result)
+            (Ok(()), Some(http_task), Some(ssh_task))
         }
-        ServiceExit::Http(result) => {
-            let _ = ssh_shutdown_tx.send(true);
-            let http_result = service_task_result("http", result);
-            let ssh_result = stop_service_task("ssh", &mut ssh_task, SSH_SHUTDOWN_TIMEOUT).await;
-            combine_service_results(http_result, ssh_result)
-        }
-        ServiceExit::Ssh(result) => {
-            let _ = http_shutdown_tx.send(true);
-            let ssh_result = service_task_result("ssh", result);
-            let http_result =
-                stop_service_task("http", &mut http_task, HTTP_SHUTDOWN_DRAIN_TIMEOUT).await;
-            combine_service_results(ssh_result, http_result)
-        }
+        ServiceExit::Http(result) => (service_task_result("http", result), None, Some(ssh_task)),
+        ServiceExit::Ssh(result) => (service_task_result("ssh", result), Some(http_task), None),
     };
+    let service_result = combine_service_results(result, drain.stop_http(http).await);
 
-    let _ = writers_stop.send(true);
     let mut background_tasks = vec![
         ("gateway session writer", session_writer),
         ("moderation event writer", moderation_writer),
@@ -1253,17 +1229,19 @@ async fn run() -> Result<()> {
     if let Some(task) = database_sync_task {
         background_tasks.push(("database sync", task));
     }
-    let background_result =
-        stop_background_tasks(background_tasks, BACKGROUND_SHUTDOWN_TIMEOUT).await;
-    {
-        let c = shutdown_database_sync_store.conn.lock().await;
-        let ts = chrono::Utc::now().timestamp_millis();
-        share_daily::concurrency::flush(&c, ts);
-        share_daily::service_counts::flush(&c, ts);
+    if let Some(task) = ssh {
+        background_tasks.push(("ssh", task));
     }
-    if database_sync_enabled && let Err(error) = shutdown_database_sync_store.sync_database() {
-        tracing::warn!(error = %error, "final Turso Embedded Replica sync failed");
-    }
+    let background_result = drain
+        .stop_services(background_shutdown_tx, background_tasks)
+        .await;
+    drain
+        .flush(
+            shutdown_database_sync_store,
+            final_metrics,
+            database_sync_enabled,
+        )
+        .await;
     if let Some(summary) = shutdown_ip_blacklist_stats.flush() {
         tracing::warn!(
             blocked = summary.blocked,
@@ -1274,6 +1252,11 @@ async fn run() -> Result<()> {
             "final IP blacklist summary"
         );
     }
+    let (ai_requests, cut_short) = drain.summary();
+    info!(
+        elapsed_secs = drain.elapsed().as_secs_f64(),
+        ai_requests, cut_short, "graceful shutdown completed"
+    );
     combine_service_results(service_result, background_result)
 }
 
@@ -1300,38 +1283,6 @@ where
     })
 }
 
-async fn stop_background_tasks(
-    tasks: Vec<(&'static str, tokio::task::JoinHandle<Result<()>>)>,
-    timeout: Duration,
-) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    let mut first_error = None;
-    for (service, mut task) in tasks {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            tracing::warn!(service, "background shutdown deadline reached");
-            task.abort();
-            let _ = task.await;
-            continue;
-        }
-        match tokio::time::timeout(remaining, &mut task).await {
-            Ok(result) => {
-                if let Err(error) = service_task_result(service, result)
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
-            }
-            Err(_) => {
-                tracing::warn!(service, "background shutdown deadline reached");
-                task.abort();
-                let _ = task.await;
-            }
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
 fn service_task_result(
     service: &str,
     result: std::result::Result<Result<()>, tokio::task::JoinError>,
@@ -1340,26 +1291,6 @@ fn service_task_result(
         Ok(result) => result.with_context(|| format!("{service} service stopped with an error")),
         Err(error) => {
             Err(anyhow::Error::new(error)).with_context(|| format!("{service} service task failed"))
-        }
-    }
-}
-
-async fn stop_service_task(
-    service: &str,
-    task: &mut tokio::task::JoinHandle<Result<()>>,
-    deadline: Duration,
-) -> Result<()> {
-    match tokio::time::timeout(deadline, &mut *task).await {
-        Ok(result) => service_task_result(service, result),
-        Err(_) => {
-            tracing::warn!(
-                service,
-                timeout_secs = deadline.as_secs(),
-                "service shutdown deadline reached"
-            );
-            task.abort();
-            let _ = task.await;
-            Ok(())
         }
     }
 }

@@ -2533,6 +2533,9 @@ async fn gateway_proxy_handler_inner(
         _ => return simple_response(StatusCode::NOT_FOUND, "missing-share-id"),
     };
     let path_and_query = format!("{forwarded_path}{query}");
+    if is_inference(&method, &forwarded_path) {
+        crate::shutdown::mark_inference();
+    }
     let text_inference = is_text_metric_request(&method, &forwarded_path);
     let admission_request_id = format!("req_gwrouter_{}", Uuid::new_v4().simple());
     let error_capture = ShareErrorCapture {
@@ -3072,6 +3075,9 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
     let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
     let method = parts.method.clone();
     let path = parts.uri.path().to_string();
+    if is_inference(&method, &path) {
+        crate::shutdown::mark_inference();
+    }
 
     if method == axum::http::Method::OPTIONS {
         return unified_api_preflight_response(&parts.headers);
@@ -5662,6 +5668,14 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let path = parts.uri.path().to_string();
+    if is_inference(&method, &path)
+        || parts
+            .extensions
+            .get::<crate::token_market::Dispatch>()
+            .is_some()
+    {
+        crate::shutdown::mark_inference();
+    }
     let move_window = parts
         .extensions
         .get::<crate::online_client_market::moves::Window>();
@@ -8696,7 +8710,7 @@ where
     lifecycle.mark_response_headers_received();
     let cancellation = lifecycle.cancellation_token();
     let hard_deadline = lifecycle.hard_deadline(timeouts.max_lifetime);
-    tokio::spawn(async move {
+    crate::shutdown::spawn(async move {
         let mut upstream_stream = Box::pin(upstream_stream);
         let mut lifecycle = Some(lifecycle);
         let mut parser = ImageStreamSseParser::default();
@@ -9846,6 +9860,13 @@ fn is_llm_inference_request(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::POST && infer_share_request_app(path).is_some()
 }
 
+pub(crate) fn is_inference(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::POST
+        && !is_token_count_path(path)
+        && !model_list::is_path(path)
+        && (is_llm_inference_request(method, path) || infer_user_model_request_app(path).is_some())
+}
+
 fn is_token_count_path(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     path.ends_with(":countTokens")
@@ -10938,7 +10959,7 @@ where
     lifecycle.mark_response_headers_received();
     let cancellation = lifecycle.cancellation_token();
     let hard_deadline = lifecycle.hard_deadline(timeouts.max_lifetime);
-    tokio::spawn(async move {
+    crate::shutdown::spawn(async move {
         let mut lifecycle = lifecycle;
         let mut comparison = lifecycle.comparison.take();
         let mut lifecycle = Some(lifecycle);
