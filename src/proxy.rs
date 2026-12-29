@@ -3743,6 +3743,78 @@ fn retry_after_duration(headers: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(seconds.max(0) as u64))
 }
 
+type RouteReply = (Response, String, usize);
+
+#[derive(Default)]
+struct RouteFailures {
+    real: Option<RouteReply>,
+    local: Option<RouteReply>,
+    retry_soon: bool,
+    // A short wait from the ordinary queue (or the first real answer on
+    // the last pass) beats every subsequent last-resort failure.
+    original_retries: bool,
+}
+
+impl RouteFailures {
+    fn record(&mut self, reply: RouteReply, real: bool, retry_soon: bool, keep_original: bool) {
+        if keep_original && (self.original_retries || !retry_soon) {
+            return;
+        }
+        if !real {
+            self.local = Some(reply);
+            return;
+        }
+        if !keep_original {
+            self.original_retries = retry_soon;
+        }
+        // After a short wait wins, no slower failure can be used. Keep
+        // just one upstream body, even across several last-resort attempts.
+        self.local = None;
+        if retry_soon || !self.retry_soon {
+            self.real = Some(reply);
+            self.retry_soon = retry_soon;
+        }
+    }
+
+    fn preferred(self, last_pass: bool) -> Option<RouteReply> {
+        if last_pass || self.retry_soon {
+            self.real.or(self.local)
+        } else {
+            self.local.or(self.real)
+        }
+    }
+}
+
+fn model_route_cooldown_response(
+    parts: &axum::http::request::Parts,
+    target: &str,
+    cooldown: crate::route_breaker::Cooldown,
+) -> Response {
+    let retry = cooldown.remaining_secs.max(1);
+    let mut response = refusals::target(
+        parts,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "user_model_route_target_unavailable",
+        &format!(
+            "Gateway {} cooldown ({}). Retry in {retry}s.",
+            cooldown.scope, cooldown.reason
+        ),
+        serde_json::json!({
+            "targetShareId": target,
+            "reason": "breaker_open",
+            "scope": cooldown.scope,
+            "cause": cooldown.reason,
+            "window": cooldown.window,
+            "retryAfterSeconds": retry,
+        }),
+        refusals::Cause::Unavailable,
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry));
+    response
+}
+
 /// Whether the client asked for a streamed answer.
 fn model_route_request_streams(path: &str, body: &[u8]) -> bool {
     if path.contains(":streamGenerateContent") {
@@ -3934,8 +4006,8 @@ async fn execute_resolved_model_route(
     let mut last_resorts = VecDeque::new();
     let mut last_pass = false;
     let mut probed = false;
-    let mut last_response: Option<(Response, String, usize)> = None;
-    let mut local_response = None;
+    let mut failures = RouteFailures::default();
+    let mut inactive = Vec::new();
     let mut pending = None;
     let mut busy = None;
     let mut model_blocked = false;
@@ -3947,6 +4019,57 @@ async fn execute_resolved_model_route(
     let mut forwarded = 0u32;
     let mut previous_forward = false;
     let counts_tokens = is_token_count_path(parts.uri.path());
+    let cooldown = |id: &str| {
+        state
+            .store
+            .route_breakers
+            .scoped_cooldown(&resolution.route_id, &target_scope, id)
+    };
+    let select_failure = |original: Option<RouteReply>,
+                          trace: &[crate::models::ModelRouteAttempt],
+                          reasons: &HashMap<String, refusals::Cause>,
+                          inactive: &[&str],
+                          account_state: Option<&crate::db::Connection>| {
+        let original = original.map(|(r, id, position)| (r, Some(id), Some(position)));
+        if socket_turn.is_some_and(|t| t.parent || original.is_some()) {
+            return original;
+        }
+        let wait = trace
+            .iter()
+            .filter(|a| a.outcome == "breaker_open")
+            .filter_map(|a| {
+                let id = a.target_share_id.as_str();
+                let c = cooldown(id)?;
+                if original.is_some() {
+                    let conn = account_state?;
+                    if c.remaining_secs > refusals::RETRY_SOON.as_secs()
+                        || matches!(c.reason, "offline" | "unauthorized")
+                        || inactive.contains(&id)
+                        || reasons.contains_key(id)
+                    {
+                        return None;
+                    }
+                    let share = crate::share_market::daily::share_tx(conn, id).ok()??;
+                    if share.quota_blocked || share.authentication_failed {
+                        return None;
+                    }
+                }
+                Some((id, c))
+            })
+            .min_by_key(|(_, c)| c.remaining_secs);
+        wait.map(|(id, c)| (model_route_cooldown_response(&parts, id, c), None, None))
+            .or(original)
+    };
+    // Direct returns may never have looked up a skipped Share. Read only
+    // reported account state, never a purchase grant.
+    let account_state = async |retry_soon: bool, trace: &[crate::models::ModelRouteAttempt]| {
+        if !retry_soon && socket_turn.is_none() && trace.iter().any(|a| a.outcome == "breaker_open")
+        {
+            Some(state.store.conn.lock().await)
+        } else {
+            None
+        }
+    };
     loop {
         if queue.is_empty() && !last_resorts.is_empty() {
             last_pass = true;
@@ -4012,7 +4135,7 @@ async fn execute_resolved_model_route(
                 Err(error) => {
                     attempt.outcome = "app_unavailable";
                     trace.push(attempt);
-                    local_response =
+                    failures.local =
                         Some((error.into_response(), target_share_id.clone(), *priority));
                     continue;
                 }
@@ -4050,6 +4173,9 @@ async fn execute_resolved_model_route(
         };
         let cooldowns =
             || breakers.scoped_cooldowns(&resolution.route_id, &target_scope, target_share_id);
+        if !active {
+            inactive.push(target_share_id.as_str());
+        }
         let (guard, last_resort) = if last_pass {
             // Another request may have cleared the wait or hit a rate limit
             // since this Share was skipped. Never take a probe on this pass.
@@ -4434,40 +4560,56 @@ async fn execute_resolved_model_route(
                 target_share_id,
             );
         }
-        // A retryable failure on the last pass must not replace a real
-        // answer already received, including its status and Retry-After.
-        if last_pass && failoverable && last_response.is_some() {
-            continue;
-        }
-        // The last pass still owes an offline or rate-limited Share its
-        // purchase check, as if the cooling Share had been skipped.
-        if failoverable && (has_next || busy.is_some() || pending.is_some() || last_pass) {
-            if did_forward {
-                failover_started.get_or_insert_with(Instant::now);
+        let (mut response, target_share_id, position) = if failoverable {
+            let keep_original = last_pass && failures.real.is_some();
+            let real = did_forward && !transport && !router_timeout;
+            let retry_soon = real
+                && socket_turn.is_none()
+                && refusals::retry_soon(&response, retry_after, reasons.get(target_share_id));
+            // The last pass still owes an offline or rate-limited Share its
+            // purchase check, as if the cooling Share had been skipped.
+            let search = has_next || busy.is_some() || pending.is_some() || last_pass;
+            if search && !keep_original {
+                if did_forward {
+                    failover_started.get_or_insert_with(Instant::now);
+                }
+                continued_search |= has_next || pending.is_some();
             }
-            continued_search |= has_next || pending.is_some();
-            let attempted = Some((response, target_share_id.clone(), *priority));
-            if did_forward && !transport && !router_timeout {
-                last_response = attempted;
-                local_response = None;
-            } else {
-                local_response = attempted;
+            failures.record(
+                (response, target_share_id.clone(), *priority),
+                real,
+                retry_soon,
+                keep_original,
+            );
+            if search {
+                continue;
             }
-            continue;
-        }
+            // The final ordinary attempt returns here, before any purchase lookup.
+            let conn = account_state(failures.retry_soon, &trace).await;
+            select_failure(
+                failures.preferred(false),
+                &trace,
+                &reasons,
+                &inactive,
+                conn.as_deref(),
+            )
+            .unwrap()
+        } else {
+            (response, Some(target_share_id.clone()), Some(*priority))
+        };
         refusals::summarize(&mut response, &trace, &reasons);
         return ResolvedModelRouteExecution {
             response,
             attempts: trace,
-            target_share_id: Some(target_share_id.clone()),
-            position: Some(*priority),
+            target_share_id,
+            position,
             continued_search,
         };
     }
     if !sent_to_client && !returning.is_empty() && !long_answer::committed(&parts) {
         // A local refusal can still own an unconsumed response body.
         let full = busy.take().is_some();
-        drop((last_response.take(), local_response.take(), pending.take()));
+        drop((std::mem::take(&mut failures), pending.take()));
         let back = parts.extensions.get::<recovery::Waited>().is_none()
             && state.wait_for_shares(returning).await;
         // Still gone: fall through to the buyer's pay-as-you-go. A Share that
@@ -4488,11 +4630,8 @@ async fn execute_resolved_model_route(
             };
         }
     }
-    let mut last_response = if last_pass {
-        last_response.or(local_response)
-    } else {
-        local_response.or(last_response)
-    };
+    let retry_soon = failures.retry_soon;
+    let mut last_response = failures.preferred(last_pass);
     // Only consider an offline or rate-limited purchase after both passes.
     if busy.is_none()
         && pending.is_none()
@@ -4531,11 +4670,7 @@ async fn execute_resolved_model_route(
                 &ip,
                 binding,
                 if attempt.outcome == "breaker_open" {
-                    state
-                        .store
-                        .route_breakers
-                        .scoped_cooldown(&resolution.route_id, &target_scope, id)
-                        .map(|cooldown| cooldown.reason)
+                    cooldown(id).map(|c| c.reason)
                 } else {
                     None
                 },
@@ -4559,45 +4694,13 @@ async fn execute_resolved_model_route(
         (response, Some(target), Some(position))
     } else if let Some(response) = pending {
         (response, None, None)
-    } else if let Some((response, target, position)) = last_response {
-        (response, Some(target), Some(position))
+    } else if let Some(selected) = {
+        let conn = account_state(retry_soon || last_response.is_none(), &trace).await;
+        select_failure(last_response, &trace, &reasons, &inactive, conn.as_deref())
+    } {
+        selected
     } else if socket_turn.is_some_and(|t| t.parent) {
         (responses_ws::unavailable(), None, None)
-    } else if let Some((target, cooldown)) = trace
-        .iter()
-        .filter(|a| a.outcome == "breaker_open")
-        .filter_map(|a| {
-            state
-                .store
-                .route_breakers
-                .scoped_cooldown(&resolution.route_id, &target_scope, &a.target_share_id)
-                .map(|c| (&a.target_share_id, c))
-        })
-        .min_by_key(|(_, c)| c.remaining_secs)
-    {
-        let retry = cooldown.remaining_secs.max(1);
-        let mut response = refusals::target(
-            &parts,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "user_model_route_target_unavailable",
-            &format!(
-                "Gateway {} cooldown ({}). Retry in {retry}s.",
-                cooldown.scope, cooldown.reason
-            ),
-            serde_json::json!({
-                "targetShareId": target,
-                "reason": "breaker_open",
-                "scope": cooldown.scope,
-                "cause": cooldown.reason,
-                "window": cooldown.window,
-                "retryAfterSeconds": retry,
-            }),
-            refusals::Cause::Unavailable,
-        );
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(retry));
-        (response, None, None)
     } else if !runtime_unavailable && model_blocked {
         (
             requested_model_blocked_response(app_type, requested_model),
