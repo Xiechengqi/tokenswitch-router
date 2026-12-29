@@ -39,6 +39,8 @@ pub(super) fn read(m: &mut Map<String, Value>, r: &mut Reader) -> Result<Head> {
     {
         return Err(unsupported("image or audio output"));
     }
+    // Detect the option independently of the capped list of removed fields.
+    r.web_search = m.get("web_search_options").is_some_and(Value::is_object);
     r.fields(
         m,
         FIELDS,
@@ -72,6 +74,7 @@ pub(super) fn read(m: &mut Map<String, Value>, r: &mut Reader) -> Result<Head> {
     if let Some(v) = m.get_mut("tools") {
         tools(v, r)?
     }
+    r.check_search(m)?;
     if let Some(v) = m.get_mut("tool_choice") {
         let known = match v {
             Value::String(s) => matches!(s.as_str(), "auto" | "none" | "required"),

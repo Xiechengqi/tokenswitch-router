@@ -54,18 +54,33 @@ fn unsupported(what: &str) -> AppError {
     )
 }
 
+fn search_unavailable() -> AppError {
+    AppError::coded_bad_request(
+        "token_market_search_unavailable",
+        "Token Market cannot search the web yet, so this request was not charged. Turn web search off, or use a Share that supports it.",
+        json!({}),
+    )
+}
+
 pub(super) fn explain(mut error: AppError, zh: bool) -> AppError {
-    if let AppError::Coded {
-        code: "token_market_unsupported",
-        message,
-        ..
-    } = &mut error
-    {
-        message.push_str(if zh {
+    match &mut error {
+        AppError::Coded {
+            code: "token_market_search_unavailable",
+            message,
+            ..
+        } if zh => {
+            *message = "Token 市场暂时不能联网搜索，这次没有收费。请关闭联网搜索，或改用支持搜索的 Share。".into();
+        }
+        AppError::Coded {
+            code: "token_market_unsupported",
+            message,
+            ..
+        } => message.push_str(if zh {
             " 仅支持文本、内联图片、内联 PDF 和你自己执行的工具。"
         } else {
             " Send text, inline images, inline PDFs and tools you run yourself."
-        });
+        }),
+        _ => {}
     }
     error
 }
@@ -74,6 +89,7 @@ pub(super) fn explain(mut error: AppError, zh: bool) -> AppError {
 #[derive(Default)]
 struct Reader {
     tools: Vec<String>,
+    web_search: bool,
     fields: BTreeSet<String>,
     images: u64,
     image_bytes: u64,
@@ -90,9 +106,32 @@ struct Head {
 
 impl Reader {
     fn hosted(&mut self, kind: &str) {
+        self.web_search |= kind.starts_with("web_search")
+            || matches!(
+                kind,
+                "googleSearch" | "googleSearchRetrieval" | "enterpriseWebSearch" | "webSearch"
+            );
         if !self.tools.iter().any(|t| t == kind) {
             self.tools.push(kind.into())
         }
+    }
+    /// Check the current tool list before validating the remaining local choices.
+    /// A buyer-defined function can itself be named web_search.
+    fn check_search(&self, m: &Map<String, Value>) -> Result<()> {
+        let choice = m.get("tool_choice").unwrap_or(&Value::Null);
+        let kind = choice.as_str().or_else(|| choice["type"].as_str());
+        if kind == Some("none") {
+            return Ok(());
+        }
+        let selected = kind.is_some_and(|s| s.starts_with("web_search"))
+            || tool_name(choice).is_some_and(|name| {
+                name.starts_with("web_search")
+                    && !local_tools(m).any(|t| tool_name(t) == Some(name))
+            });
+        if selected || (self.web_search && local_tools(m).next().is_none()) {
+            return Err(search_unavailable());
+        }
+        Ok(())
     }
     /// Only names that are safe in a response header are reported.
     fn dropped(&mut self, name: &str) {
@@ -236,6 +275,29 @@ fn session(v: Option<Value>) -> Option<String> {
         .filter(|s| !s.is_empty() && s.len() <= 200)
         .map(str::to_owned)
 }
+fn tool_name(v: &Value) -> Option<&str> {
+    v["name"]
+        .as_str()
+        .or_else(|| v["function"]["name"].as_str())
+}
+/// Responses can also declare tools in input items or group them in namespaces.
+/// An empty namespace cannot answer a call.
+fn local_tools(m: &Map<String, Value>) -> impl Iterator<Item = &Value> {
+    fn array(v: Option<&Value>) -> &[Value] {
+        v.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    }
+    let added = array(m.get("input"))
+        .iter()
+        .filter(|v| v["type"] == "additional_tools")
+        .flat_map(|v| array(v.get("tools")));
+    array(m.get("tools")).iter().chain(added).flat_map(|t| {
+        if t["type"] == "namespace" {
+            array(t.get("tools"))
+        } else {
+            std::slice::from_ref(t)
+        }
+    })
+}
 /// Without any tool left, the options about tools make a request invalid.
 fn without_tools(
     m: &mut Map<String, Value>,
@@ -248,11 +310,7 @@ fn without_tools(
         return Ok(());
     }
     if m.get("tool_choice").is_some_and(forced) {
-        let choice = &m["tool_choice"];
-        let name = choice["name"]
-            .as_str()
-            .or_else(|| choice["function"]["name"].as_str());
-        if let Some(name) = name
+        if let Some(name) = tool_name(&m["tool_choice"])
             .filter(|s| hosted(s))
             .or_else(|| r.tools.first().map(String::as_str))
         {
@@ -312,8 +370,7 @@ fn hosted(kind: &str) -> bool {
         || matches!(kind, "file_search" | "code_interpreter" | "mcp")
 }
 
-/// Returns false for a hosted tool, which is dropped rather than refused:
-/// Codex declares web search by default even when nothing needs it.
+/// Filter hosted tools before deciding whether the request needs web search.
 fn tool(v: &mut Value, nested: bool, r: &mut Reader) -> Result<bool> {
     let kind = v["type"].as_str().unwrap_or_default().to_owned();
     let named = v["name"].as_str().is_some_and(|s| !s.is_empty());
@@ -447,7 +504,10 @@ fn item(v: &mut Value, r: &mut Reader) -> Result<bool> {
         "local_shell_call_output" => keep(object, &["call_id", "output", "status"]),
         "tool_search_call" => keep(object, &["call_id", "arguments", "execution", "status"]),
         "tool_search_output" => {
+            // Sanitize historical results without treating them as a new search.
+            let requested = r.web_search;
             tools(object.get_mut("tools").unwrap_or(&mut json!([])), false, r)?;
+            r.web_search = requested;
             keep(object, &["call_id", "tools", "execution", "status"])
         }
         // Names this request's own tool list, not a stored record.
@@ -560,9 +620,6 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
     check(m, "top_p", Value::is_number)?;
     check(m, "reasoning", Value::is_object)?;
     check(m, "text", Value::is_object)?;
-    if m.get("tool_choice").is_some_and(|v| !choice(v)) {
-        return Err(unsupported("this `tool_choice`"));
-    }
     // Everything else here names hosted results or log probabilities.
     if let Some(mut v) = m.remove("include")
         && list(&mut v, "include", 64)?
@@ -583,7 +640,6 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
     if let Some(v) = m.get_mut("tools") {
         tools(v, false, &mut r)?;
     }
-    without_tools(m, &r, |v| v != "auto" && v != "none")?;
     match m.get_mut("input") {
         Some(Value::String(s)) if !s.trim().is_empty() => {}
         Some(Value::Array(a)) if !a.is_empty() && a.len() <= MAX_ITEMS => {
@@ -598,6 +654,11 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
         }
         _ => return Err(invalid("input must be text or a list of messages")),
     }
+    r.check_search(m)?;
+    if m.get("tool_choice").is_some_and(|v| !choice(v)) {
+        return Err(unsupported("this `tool_choice`"));
+    }
+    without_tools(m, &r, |v| v != "auto" && v != "none")?;
     let stream = streams(m)?;
     let limit = limit(m, &["max_output_tokens"])?;
     m.insert("store".into(), json!(false));
@@ -726,6 +787,32 @@ mod tests {
         assert!((3_200..3_300).contains(&r.bounds.input_estimate));
         assert!(r.bounds.input_cap < 60_000);
         assert_eq!(r.doc["input"][0]["content"][1]["detail"], "high");
+    }
+
+    #[test]
+    fn only_current_usable_tools_count_alongside_web_search() {
+        let mut body = json!({"model":"m","tool_choice":"auto","input":[
+            {"type":"additional_tools","id":"a","role":"developer","tools":[
+                {"type":"namespace","name":"n","tools":[{"type":"web_search_preview"}]}]},
+            {"role":"user","content":"find it"}]});
+        assert_eq!(
+            read(body.clone()).unwrap_err().code(),
+            Some("token_market_search_unavailable")
+        );
+        body["tools"] = json!([{"type":"web_search"},{"type":"image_generation"}]);
+        body["input"][0]["tools"][0]["tools"] = json!([{"type":"function","name":"look"}]);
+        let mixed = read(body).unwrap();
+        assert_eq!(mixed.removed, ["web_search", "image_generation"]);
+        assert_eq!(
+            mixed.doc["input"][0]["tools"][0]["tools"][0]["name"],
+            "look"
+        );
+
+        let history = read(json!({"model":"m","input":[
+            {"type":"tool_search_output","call_id":"a","tools":[{"type":"web_search"}]},
+            {"role":"user","content":"go on"}]}))
+        .unwrap();
+        assert_eq!(history.doc["input"][0]["tools"], json!([]));
     }
 
     #[test]
