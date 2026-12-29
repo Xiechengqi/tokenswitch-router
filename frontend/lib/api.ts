@@ -60,6 +60,7 @@ import type {
   MetricsSeriesResponse,
   LlmTopResponse,
   LlmMetricsSnapshot,
+  LlmRefusalsResponse,
   LlmReliabilityResponse,
   MetricEvent,
   AlertChannelState,
@@ -1333,6 +1334,11 @@ export async function getLlmMetricsFailover(range = "1h", limit = 10, end?: numb
   const params = new URLSearchParams({ range, limit: String(limit) });
   if (end != null) params.set("end", String(end));
   return parseJson<LlmReliabilityResponse>(await authFetch(`/v1/admin/metrics/llm/failover?${params}`, { cache: "no-store" }));
+}
+
+export async function getLlmMetricsRefusals(range: string, end: number) {
+  const params = new URLSearchParams({ range, end: String(end) });
+  return parseJson<LlmRefusalsResponse>(await authFetch(`/v1/admin/metrics/llm/refusals?${params}`, { cache: "no-store" }));
 }
 
 export async function getMetricEvents(limit = 100) {

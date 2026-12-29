@@ -7,9 +7,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::Duration;
 use tokio::task::spawn_blocking;
 
-use super::store::{MetricsStore, metrics_error};
+use super::store::{MetricsStore, metrics_error, parse_duration_to_secs, window_end};
 use crate::error::AppError;
 
 pub const RETENTION_MS: i64 = 7 * 86_400_000;
@@ -82,6 +83,133 @@ pub struct RouteRefusal {
     pub seq: i64,
     #[serde(flatten)]
     pub decision: RouteDecision,
+}
+
+pub(super) const SUPPLY_WINDOW_SECS: i64 = 600;
+/// This runs with every sample, so it must never hold the next one up.
+const SUPPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Serialize)]
+pub struct ModelRefusals {
+    range: String,
+    items: Vec<ModelRefusal>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ModelRefusal {
+    model: String,
+    unavailable: i64,
+    busy: i64,
+    limited: i64,
+    admitted: i64,
+    reason: String,
+    last_at_ms: i64,
+    #[serde(skip)]
+    minutes: i64,
+    #[serde(skip)]
+    last_order: Option<i64>,
+    #[serde(skip)]
+    last_supply: Option<i64>,
+}
+
+fn main_reason(candidates: &str) -> String {
+    let candidates: Value = serde_json::from_str(candidates).unwrap_or_default();
+    let mut counts = std::collections::BTreeMap::new();
+    let candidates = candidates.as_array().map_or(&[][..], Vec::as_slice);
+    for reason in candidates.iter().filter_map(|c| c["reason"].as_str()) {
+        *counts.entry(reason).or_insert(0) += 1;
+    }
+    let unknown = if candidates.is_empty() {
+        "not_listed"
+    } else {
+        "other"
+    };
+    counts
+        .into_iter()
+        .max_by_key(|&(_, n)| n)
+        .map_or(unknown, |(reason, _)| reason)
+        .into()
+}
+
+fn model_refusals(
+    conn: &Connection,
+    start_ms: i64,
+    end_ms: i64,
+    limit: Option<usize>,
+) -> rusqlite::Result<Vec<ModelRefusal>> {
+    conn.prepare(include_str!("refusals.sql"))?
+        .query_map(
+            params![
+                start_ms,
+                end_ms,
+                limit.is_some(),
+                limit.map_or(-1, |n| n.min(10) as i64)
+            ],
+            |r| {
+                let busy = r.get(2)?;
+                let last_supply = r.get::<_, Option<i64>>(7)?;
+                Ok(ModelRefusal {
+                    model: r.get(0)?,
+                    unavailable: r.get::<_, i64>(1)? - busy,
+                    busy,
+                    limited: r.get(3)?,
+                    admitted: r.get(4)?,
+                    minutes: r.get(5)?,
+                    last_order: r.get(6)?,
+                    last_supply,
+                    last_at_ms: r.get(8)?,
+                    reason: if last_supply.is_some() {
+                        main_reason(&r.get::<_, String>(10)?)
+                    } else {
+                        r.get(9)?
+                    },
+                })
+            },
+        )?
+        .collect()
+}
+
+/// The index of refusals answers the usual case, that there were none, however
+/// many orders the window holds.
+fn supply_refused(conn: &Connection, start_ms: i64, end_ms: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM token_route_decisions INDEXED BY idx_token_route_refused
+           WHERE order_id IS NULL AND minute BETWEEN ?1 AND ?2
+             AND reason IN ('model_temporarily_unavailable','market_busy'))",
+        params![start_ms / 60_000, end_ms / 60_000],
+        |r| r.get(0),
+    )
+}
+
+/// All matching models contribute to the totals. Only the five most affected
+/// are named, in the same order as the table.
+pub(super) fn unavailable_details(rows: &[ModelRefusal]) -> Option<Value> {
+    let mut models = Vec::new();
+    let mut count = 0;
+    let mut total = 0;
+    for row in rows {
+        let refused = row.unavailable + row.busy;
+        if refused < 3
+            || row.minutes < 2
+            || refused < row.admitted
+            || row.last_supply <= row.last_order
+        {
+            continue;
+        }
+        count += 1;
+        total += refused;
+        if models.len() < 5 {
+            models.push(serde_json::json!({
+                "model": row.model, "refused": refused, "admitted": row.admitted,
+                "busy": row.busy, "reason": row.reason,
+            }));
+        }
+    }
+    (count > 0).then(|| serde_json::json!({
+        "windowSeconds": SUPPLY_WINDOW_SECS, "refused": total, "modelCount": count, "models": models,
+    }))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -253,6 +381,56 @@ impl MetricsStore {
         .await
     }
 
+    /// Like `routes`, but the query is stopped when it takes too long.
+    async fn timed_routes<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        task: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let (send, handle) = tokio::sync::oneshot::channel();
+        let query = self.routes(move |c| {
+            let _ = send.send(c.get_interrupt_handle());
+            task(c)
+        });
+        tokio::pin!(query);
+        if let Ok(result) = tokio::time::timeout(limit, &mut query).await {
+            return result;
+        }
+        if let Ok(handle) = handle.await {
+            handle.interrupt();
+        }
+        query.await
+    }
+
+    pub(super) async fn supply_window(&self, end: i64) -> Result<Vec<ModelRefusal>, AppError> {
+        let (start, end) = ((end - SUPPLY_WINDOW_SECS) * 1000, end * 1000);
+        self.timed_routes(SUPPLY_TIMEOUT, move |c| {
+            if supply_refused(c, start, end)? {
+                model_refusals(c, start, end, None)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .await
+    }
+
+    pub async fn llm_refusals(
+        &self,
+        range: String,
+        limit: usize,
+        end: Option<i64>,
+    ) -> Result<ModelRefusals, AppError> {
+        let seconds = parse_duration_to_secs(&range)
+            .ok_or_else(|| AppError::BadRequest("invalid metrics range".into()))?;
+        let end = window_end(end)?;
+        let items = self
+            .timed_routes(PAGE_TIMEOUT, move |c| {
+                model_refusals(c, (end - seconds) * 1000, end * 1000, Some(limit))
+            })
+            .await?;
+        Ok(ModelRefusals { range, items })
+    }
+
     /// Every decision made for one order, in turn.
     pub async fn order_routes(&self, order: String) -> Result<Vec<RouteDecision>, AppError> {
         self.routes(move |c| {
@@ -283,11 +461,11 @@ impl MetricsStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn decision(at_ms: i64, order: Option<&str>) -> RouteDecision {
+    pub(crate) fn decision(at_ms: i64, order: Option<&str>) -> RouteDecision {
         RouteDecision {
             at_ms,
             order_id: order.map(Into::into),
@@ -305,6 +483,197 @@ mod tests {
             candidates: json!([{"share":"a","supplier":"codex","state":"excluded","reason":"offline"}]),
             session: Some("s".into()),
         }
+    }
+
+    fn routes(items: &[RouteDecision]) -> Connection {
+        crate::db::initialize_sqlite_runtime().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        insert(&mut conn, items).unwrap();
+        conn
+    }
+
+    fn at(conn: &Connection, end_ms: i64) -> Option<Value> {
+        let rows = model_refusals(conn, end_ms - SUPPLY_WINDOW_SECS * 1000, end_ms, None).unwrap();
+        unavailable_details(&rows)
+    }
+
+    #[test]
+    fn december_supply_windows_match_the_reported_fifteen_second_samples() {
+        // The incident report gives totals and transition times, not individual
+        // request timestamps. Reproduce those windows with minute buckets.
+        let ms = |time: &str| {
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-12-{time}Z"))
+                .unwrap()
+                .timestamp_millis()
+        };
+        let refusal = |time: &str, requests, reason: &str| {
+            let mut d = decision(ms(time), None);
+            d.model = "gpt-6.3-astra".into();
+            d.requests = requests;
+            d.candidates = json!([{"reason":reason}]);
+            d
+        };
+        let mut admitted = decision(ms("26T18:44:20"), Some("accepted"));
+        admitted.model = "gpt-6.3-astra".into();
+        let mut busy = refusal("27T17:22:30", 10, "share_busy");
+        busy.reason = Some("market_busy".into());
+        let conn = routes(&[
+            refusal("26T18:41:50", 20, "suspended"),
+            refusal("26T18:42:50", 15, "suspended"),
+            refusal("26T18:43:30", 20, "suspended"),
+            admitted,
+            refusal("27T00:44:10", 1, "account_unavailable"),
+            refusal("27T00:46:10", 1, "account_unavailable"),
+            refusal("27T00:48:20", 1, "account_unavailable"),
+            refusal("27T00:50:10", 1, "provider_unavailable"),
+            refusal("27T00:52:10", 1, "provider_unavailable"),
+            refusal("27T00:54:09", 1, "provider_unavailable"),
+            refusal("27T00:57:10", 2, "provider_unavailable"),
+            refusal("27T14:53:30", 6, "offline"),
+            busy,
+            refusal("28T07:27:10", 1, "offline"),
+        ]);
+        for (start, stop) in [
+            ("26T18:42:55", "26T18:44:25"),
+            ("27T00:48:25", "27T01:04:10"),
+        ] {
+            let (start, stop) = (ms(start), ms(stop));
+            for t in (start - 15_000..=stop).step_by(15_000) {
+                assert_eq!(at(&conn, t).is_some(), (start..stop).contains(&t), "{t}");
+            }
+        }
+        assert_eq!(at(&conn, ms("26T18:43:55")).unwrap()["refused"], 55);
+        assert_eq!(
+            at(&conn, ms("27T00:57:25")).unwrap()["models"][0]["reason"],
+            "provider_unavailable"
+        );
+        for t in ["27T14:54:00", "27T17:23:00", "28T07:28:00"] {
+            assert!(at(&conn, ms(t)).is_none());
+        }
+    }
+
+    #[test]
+    fn supply_counts_minutes_requests_and_distinct_orders_in_a_half_open_window() {
+        let mut items = vec![decision(0, None), decision(60_000, None)];
+        assert!(at(&routes(&items), 600_000).is_none()); // two minutes, two requests
+        let burst = routes(&[decision(1, None), decision(2, None), decision(3, None)]);
+        assert!(at(&burst, 600_000).is_none());
+        for id in ["a", "b", "c", "c"] {
+            items.push(decision(30_000, Some(id)));
+        }
+        let mut busy = decision(90_000, None);
+        busy.reason = Some("market_busy".into());
+        busy.candidates = json!([{"share":"private","reason":"offline"},
+            {"share":"private2","reason":"account_busy"},{"reason":"account_busy"}]);
+        items.push(busy);
+        let conn = routes(&items);
+        assert_eq!(
+            at(&conn, 600_000).unwrap(),
+            json!({
+                "windowSeconds":600, "refused":3, "modelCount":1,
+                "models":[{"model":"m","refused":3,"admitted":3,"busy":1,"reason":"account_busy"}]
+            })
+        );
+        assert!(at(&conn, 600_001).is_none());
+        items.push(decision(50_000, Some("d")));
+        assert!(at(&routes(&items), 600_000).is_none()); // more orders than refusals
+        items.pop();
+        for t in [90_000, 90_001] {
+            let mut same_order = items.clone();
+            same_order.push(decision(t, Some("a")));
+            assert!(at(&routes(&same_order), 600_000).is_none());
+        }
+    }
+
+    #[test]
+    fn buyer_limits_never_count_as_supply_or_extend_its_window() {
+        let mut items = Vec::new();
+        for (i, code) in [
+            "token_market_balance_low",
+            "token_market_key_limit",
+            "token_market_price_limit",
+            "rate_limited",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut d = decision((i as i64 + 2) * 60_000, None);
+            d.requests = 100;
+            d.reason = Some(code.into());
+            items.push(d);
+        }
+        assert!(at(&routes(&items), 600_000).is_none());
+        items.extend([decision(0, None), decision(1, None), decision(60_000, None)]);
+        let details = at(&routes(&items), 600_000).unwrap();
+        assert_eq!(details["refused"], 3);
+        assert_eq!(details["models"][0]["reason"], "offline");
+        items.push(decision(90_000, Some("ok")));
+        assert!(at(&routes(&items), 600_000).is_none());
+    }
+
+    #[test]
+    fn alert_totals_include_models_beyond_both_display_limits() {
+        let mut items = Vec::new();
+        for n in 1..=12 {
+            for time in [0, 60_000] {
+                let mut d = decision(time, None);
+                d.model = format!("m{n}");
+                d.requests = n + 1;
+                d.candidates = json!([]);
+                items.push(d);
+            }
+        }
+        let conn = routes(&items);
+        let details = at(&conn, 120_000).unwrap();
+        assert_eq!(details["modelCount"], 12);
+        assert_eq!(details["refused"], 180);
+        let models = details["models"].as_array().unwrap();
+        assert_eq!(models.len(), 5);
+        assert_eq!(models[0]["model"], "m12");
+        assert_eq!(models[4]["model"], "m8");
+        assert_eq!(models[0]["reason"], "not_listed");
+        let page = model_refusals(&conn, 0, 120_000, Some(50)).unwrap();
+        assert_eq!(page.len(), 10);
+        assert_eq!(page[9].model, "m3");
+    }
+
+    #[test]
+    fn a_missing_reason_never_hides_a_known_one() {
+        assert_eq!(main_reason("[]"), "not_listed");
+        assert_eq!(main_reason(r#"[{"reason":null},{"reason":null}]"#), "other");
+        assert_eq!(
+            main_reason(r#"[{"reason":null},{"reason":null},{"reason":"offline"}]"#),
+            "offline"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_route_query_is_stopped_and_reported_as_an_error() {
+        let dir = crate::test_support::TestDirectory::new().unwrap();
+        let store = MetricsStore::new(dir.path().join("m.db"), 30);
+        let started = std::time::Instant::now();
+        let endless = store
+            .timed_routes(Duration::from_millis(100), |c| {
+                c.query_row(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT max(i) FROM n",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await;
+        assert!(endless.is_err());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        store
+            .insert_routes(vec![decision(60_000, Some("o")), decision(61_000, None)])
+            .await
+            .unwrap();
+        assert_eq!(store.supply_window(120).await.unwrap().len(), 1);
+        // The buyer's own limits need no closer look.
+        let mut limit = decision(1_800_000, None);
+        limit.reason = Some("rate_limited".into());
+        store.insert_routes(vec![limit]).await.unwrap();
+        assert!(store.supply_window(1900).await.unwrap().is_empty());
     }
 
     #[tokio::test]

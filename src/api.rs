@@ -865,6 +865,10 @@ pub fn router(state: ServerState) -> Router {
             "/v1/admin/metrics/llm/failover",
             get(admin_metrics_llm_failover),
         )
+        .route(
+            "/v1/admin/metrics/llm/refusals",
+            get(admin_metrics_llm_refusals),
+        )
         .route("/v1/admin/metrics/events", get(admin_metrics_events))
         .route("/v1/admin/metrics", delete(admin_metrics_clear))
         .route("/v1/admin/alerting/overview", get(admin_alerting_overview))
@@ -5191,6 +5195,92 @@ mod tests {
     use chrono::Utc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn llm_refusals_are_admin_only_and_use_the_requested_range_and_end() {
+        use crate::metrics::market_routes::tests::decision;
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let dir = crate::test_support::TestDirectory::new().unwrap();
+        let mut config = proxy_test_config("llm-refusals");
+        config.database.path = dir.path().join("main.db");
+        config.metrics.db_path = dir.path().join("metrics.db");
+        config.metrics.enabled = true;
+        config.admin_emails.insert("operator@example.test".into());
+        let state = proxy_test_state(&config, Arc::default());
+        {
+            let conn = state.store.conn.lock().await;
+            for actor in ["operator", "visitor"] {
+                let session = crate::market_finance_auth::test_session(&conn, actor);
+                conn.execute(
+                    "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+                    crate::db::params![crate::store::hash_token(actor), session.session_id],
+                )
+                .unwrap();
+            }
+        }
+        let end = Utc::now().timestamp() / 60 * 60 - 3600;
+        let ms = end * 1000;
+        let mut busy = decision(ms - 900_000, None);
+        busy.reason = Some("market_busy".into());
+        busy.requests = 7;
+        for d in [
+            busy,
+            decision(ms - 901_000, None),
+            decision(ms - 10_000, None),
+            decision(ms, None),
+            decision(ms - 1000, Some("o")),
+            decision(ms - 500, Some("o")),
+        ] {
+            state.metrics.record_route(d);
+        }
+        for code in [
+            "token_market_balance_low",
+            "token_market_key_limit",
+            "token_market_price_limit",
+            "rate_limited",
+        ] {
+            let mut d = decision(ms - 5000, None);
+            d.reason = Some(code.into());
+            d.requests = 100;
+            state.metrics.record_route(d);
+        }
+        state.metrics.flush_routes().await;
+        let get = |actor: &str, range: &str, end: i64| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {actor}").parse().unwrap(),
+            );
+            let query =
+                serde_json::from_value(serde_json::json!({"range":range,"end":end})).unwrap();
+            admin_metrics_llm_refusals(State(state.clone()), headers, Query(query))
+        };
+        assert!(matches!(
+            get("visitor", "15m", end).await,
+            Err(AppError::Forbidden(_))
+        ));
+        let page = get("operator", "15m", end).await.unwrap().0;
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            serde_json::json!({
+                "range":"15m","items":[{"model":"m","unavailable":1,"busy":7,"limited":400,
+                    "admitted":1,"reason":"offline","lastAtMs":ms - 5000}]
+            })
+        );
+        let day = get("operator", "7d", end + 1).await.unwrap().0;
+        assert_eq!(
+            serde_json::to_value(day).unwrap()["items"][0]["unavailable"],
+            3
+        );
+        assert!(matches!(
+            get("operator", "invalid", end).await,
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            get("operator", "1h", 0).await,
+            Err(AppError::BadRequest(_))
+        ));
+    }
 
     #[test]
     fn dashboard_cache_etag_ignores_generated_at_and_map_key_order() {
@@ -10815,6 +10905,25 @@ async fn admin_metrics_llm_failover(
             .metrics
             .store()
             .llm_reliability(range, query.limit.unwrap_or(10).min(50), query.end)
+            .await?,
+    ))
+}
+
+async fn admin_metrics_llm_refusals(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<crate::metrics::models::MetricsRangeQuery>,
+) -> Result<Json<crate::metrics::market_routes::ModelRefusals>, AppError> {
+    require_admin_session(&state, &headers).await?;
+    Ok(Json(
+        state
+            .metrics
+            .store()
+            .llm_refusals(
+                query.range.unwrap_or_else(|| "1h".into()),
+                query.limit.unwrap_or(10),
+                query.end,
+            )
             .await?,
     ))
 }

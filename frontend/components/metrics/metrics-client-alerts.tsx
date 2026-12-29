@@ -38,7 +38,7 @@ import { formatNumber } from "./metrics-utils";
 import { formatDateTime } from "@/lib/utils";
 import { KpiGrid, MetricKpiCard } from "./metrics-cards";
 import { type ChartState, ResourceTrendChart } from "./metrics-charts";
-import { SimpleTable } from "./metrics-tables";
+import { SimpleTable } from "./simple-table";
 
 export function ClientsTab({
   clients,
@@ -107,6 +107,7 @@ export function ClientsTab({
         </Card.Header>
         <Card.Content>
           <SimpleTable
+            empty={t("metrics.table.noData")}
             headers={[
               t("metrics.clients.client"),
               t("metrics.clients.status"),
@@ -258,6 +259,7 @@ export function AlertsTab({
         </Card.Header>
         <Card.Content>
           <SimpleTable
+            empty={t("metrics.table.noData")}
             headers={[
               t("metrics.alerts.channel"),
               t("metrics.alerts.deliveryStatus"),

@@ -2805,6 +2805,19 @@ export type LlmTopResponse = {
   }>;
 };
 
+export type LlmRefusalsResponse = {
+  range: string;
+  items: Array<{
+    model: string;
+    unavailable: number;
+    busy: number;
+    limited: number;
+    admitted: number;
+    reason: string;
+    lastAtMs: number;
+  }>;
+};
+
 export type LlmReliabilityResponse = {
   range: string;
   totalRequests: number;
