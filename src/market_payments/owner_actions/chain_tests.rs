@@ -331,6 +331,9 @@ fn later_gateway_refund_reaches_the_credited_order() {
     for action in ["credit_received", "credit", "refund"] {
         let c = crate::test_support::database().unwrap();
         let mut g = setup(&c, "paid_method_not_allowed");
+        g.chain = Some("ethereum".into());
+        g.token_id = Some("ethereum-usdc".into());
+        g.confirmations = Some(20);
         g.settled_amount = Some("12".into());
         let mut req = decision(&c, &g, action);
         req.refund_reference = (action == "refund").then(|| "R-1".into());
