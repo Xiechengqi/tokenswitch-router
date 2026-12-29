@@ -94,6 +94,7 @@ fn live(c: &Connection, id: &str, ts: i64) -> Result<Option<Live>> {
         daily::blocking_reason_tx(c, id, &share.app, at)?.as_deref(),
         Some(
             "share_offline"
+                | outage::ROUTER_ENTRY
                 | "share_missing"
                 | "share_inactive"
                 | "share_expired"

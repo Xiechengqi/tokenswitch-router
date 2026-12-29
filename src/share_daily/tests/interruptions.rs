@@ -105,8 +105,52 @@ fn paid_buyers_and_one_seller_get_one_pair_across_restarts_and_short_gaps() {
     )
     .unwrap();
     assert!(current_tx(&c, "ann", BACK, &back).unwrap());
+    stop(&c, T + 6 * WAIT + MINUTE_MS, outage::ROUTER_ENTRY);
+    assert!(!current_tx(&c, "ann", BACK, &back).unwrap());
+    recover(&c, T + 6 * WAIT + 2 * MINUTE_MS);
     stop(&c, T + 7 * WAIT, "share_offline");
     assert!(!current_tx(&c, "ann", BACK, &back).unwrap());
+}
+
+#[test]
+fn platform_outages_never_trigger_or_extend_notices_or_overdue_maintenance() {
+    for cause in outage::PLATFORM_REASONS {
+        let (c, offer) = market();
+        let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+        planned(&c, T, T + WAIT);
+        stop(&c, T, cause);
+        assert!(
+            outage_notices::due(&c, T + 2 * WAIT, None)
+                .unwrap()
+                .is_empty()
+        );
+        let detail = views::buyer_detail(&c, "ann", &id, T + 2 * WAIT).unwrap();
+        assert_eq!(detail["outageReason"], "platform");
+        assert!(detail["maintenance"].is_null());
+        outage::judge_for_test(&c, SHARE, Some(outage::ROUTER_ENTRY), None, 0, T + 2 * WAIT);
+        assert_eq!(outage::current(&c, SHARE).unwrap(), Some((T, cause.into())));
+        recover(&c, T + 3 * WAIT);
+        sweep(&c, T + 3 * WAIT + 30_000);
+        for who in ["ann", "seller"] {
+            assert_eq!(note_count(&c, who, DOWN) + note_count(&c, who, BACK), 0);
+        }
+        // A later seller outage gets only its own time. Recheck its cause at delivery.
+        let start = T + 3 * WAIT + MINUTE_MS;
+        stop(&c, start, outage::OFFLINE);
+        sweep(&c, start + WAIT);
+        let down = payload(&c, "ann", DOWN);
+        assert_eq!(down["outageSinceMs"], start);
+        assert!(current_tx(&c, "ann", DOWN, &down).unwrap());
+        c.execute(
+            "UPDATE share_daily_outages SET reason=?1 WHERE ended_ms IS NULL",
+            params![cause],
+        )
+        .unwrap();
+        assert!(!current_tx(&c, "ann", DOWN, &down).unwrap());
+        recover(&c, start + 2 * WAIT);
+        sweep(&c, start + 3 * WAIT);
+        assert_eq!(note_count(&c, "ann", BACK), 0);
+    }
 }
 
 #[test]
@@ -302,7 +346,7 @@ fn an_outage_dated_before_the_last_recovery_notice_is_still_announced() {
     assert_eq!(payload(&c, "ann", BACK)["downMs"], 2 * WAIT);
 }
 
-fn block_account(c: &Connection, until: Option<i64>) {
+pub(super) fn block_account(c: &Connection, until: Option<i64>) {
     let runtime = json!({"codex":{"app":"codex","kind":"official","quotaBlocked":true,
         "quota":{"status":"ok","blockedUntil":until.map(|at|time(at).unwrap())}}});
     c.execute(
@@ -974,7 +1018,7 @@ fn an_already_announced_interruption_gets_a_single_overrun_notice() {
     assert_eq!(note_count(&c, "ann", BACK), 1);
 }
 
-fn report_auth_failure(c: &Connection) {
+pub(super) fn report_auth_failure(c: &Connection) {
     let runtime = json!({"codex":{"app":"codex","kind":"official",
         "health":{"healthy":false,"requests":1,"successes":0,"failures":1,
         "reason":"authentication_failed"}}});

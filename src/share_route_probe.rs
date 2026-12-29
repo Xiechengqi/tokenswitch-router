@@ -1,10 +1,16 @@
 //! Public Share reachability and direct confirmation over the same SSH forward.
 //! A direct success alone cannot certify the public URL. No probe retires a Share.
-use crate::client_web_probe::{http, send_request};
+use crate::client_web_probe::{http, request};
 use crate::config::Config;
 use crate::proxy::{self, ProxyRegistry, RouteEntry};
 use crate::store::{AppStore, RouteHealthStatus, ShareRouteTarget};
 use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, HeaderValue};
+use std::collections::HashMap;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 type Observation = (RouteHealthStatus, &'static str);
@@ -45,7 +51,71 @@ pub(crate) fn display_reason(reason: &str) -> &str {
     }
 }
 
-#[derive(Debug, PartialEq)]
+/// Only the sending Router knows which nonce it is waiting for on this lease.
+#[derive(Debug, Default)]
+pub(crate) struct Pending {
+    probes: Mutex<HashMap<HeaderValue, bool>>,
+    previous_failure: AtomicBool,
+}
+
+struct Probe<'a> {
+    pending: &'a Pending,
+    nonce: HeaderValue,
+}
+
+impl Pending {
+    fn begin(&self, nonce: &HeaderValue) -> Probe<'_> {
+        self.probes.lock().unwrap().insert(nonce.clone(), false);
+        Probe {
+            pending: self,
+            nonce: nonce.clone(),
+        }
+    }
+
+    fn nonce(headers: &HeaderMap) -> Option<&HeaderValue> {
+        let mut values = headers.get_all("x-ctl-nonce").iter();
+        values.next().filter(|_| values.next().is_none())
+    }
+
+    /// Whether this is a check this Router is still waiting for on this lease.
+    pub(crate) fn expects(&self, headers: &HeaderMap) -> bool {
+        Self::nonce(headers).is_some_and(|n| self.probes.lock().unwrap().contains_key(n))
+    }
+
+    pub(crate) fn forward(&self, headers: &HeaderMap) -> bool {
+        Self::nonce(headers).is_some_and(|nonce| {
+            let mut probes = self.probes.lock().unwrap();
+            probes
+                .get_mut(nonce)
+                .is_some_and(|sent| !std::mem::replace(sent, true))
+        })
+    }
+
+    // Both forms of public-only failure need a second observation.
+    fn confirm(&self, result: Observation) -> Observation {
+        let failed = result.0 == RouteHealthStatus::Unknown
+            && (public_path_failure(result.1)
+                || matches!(result.1, "probe_client_timeout" | "probe_client_error"));
+        if self.previous_failure.swap(failed, Ordering::AcqRel) && failed {
+            return (RouteHealthStatus::Unhealthy, result.1);
+        }
+        result
+    }
+}
+
+impl Probe<'_> {
+    fn forwarded(&self) -> bool {
+        self.pending.probes.lock().unwrap()[&self.nonce]
+    }
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        self.pending.probes.lock().unwrap().remove(&self.nonce);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Verdict {
     Success,
     Inconclusive,
@@ -115,16 +185,18 @@ pub(super) async fn observe(
         return None;
     }
     let public_url = config.tunnel_url(&target.subdomain);
-    let result = check(store, proxy, &route, &public_url, &target.installation_id).await;
+    let result = Box::pin(check(
+        store,
+        proxy,
+        &route,
+        &public_url,
+        &target.installation_id,
+    ))
+    .await;
     if !proxy.current_transport(&target.subdomain, &route).await {
         return None;
     }
-    let public_only = public_path_failure(result.1);
-    let previous = route.replace_public_probe_failure(public_only);
-    if public_only && previous {
-        return Some((RouteHealthStatus::Unhealthy, result.1));
-    }
-    Some(result)
+    Some(route.share_probes().confirm(result))
 }
 
 async fn check(
@@ -142,8 +214,11 @@ async fn check(
         Err(result) => return result,
     };
     let revision = route.probe_revision();
-    let public =
-        Verdict::from_result(send_request(client, public_url, installation, &secret, false).await);
+    let Ok(public) = request(client, public_url, installation, &secret, false).build() else {
+        return (RouteHealthStatus::Unknown, "probe_router_error");
+    };
+    let probe = route.share_probes().begin(&public.headers()["x-ctl-nonce"]);
+    let public = Verdict::from_result(client.execute(public).await);
     let failure = match public {
         Verdict::Success if route.probe_revision() != revision => {
             return (RouteHealthStatus::Healthy, "probe_succeeded");
@@ -166,20 +241,25 @@ async fn check(
         return (RouteHealthStatus::Unknown, "route_changed");
     }
     let direct_url = format!("http://{}", route.route_target());
-    let direct =
-        Verdict::from_result(send_request(client, &direct_url, installation, &secret, true).await);
+    let direct = Verdict::from_result(
+        request(client, &direct_url, installation, &secret, true)
+            .send()
+            .await,
+    );
     if route.probe_revision() != revision {
         // A late successful response contradicts any negative tunnel verdict.
         return (RouteHealthStatus::Unknown, "probe_late_response");
     }
-    classify_failure(failure, direct)
+    classify_failure(failure, direct, probe.forwarded())
 }
 
-fn classify_failure(public: Verdict, direct: Verdict) -> Observation {
+fn classify_failure(public: Verdict, direct: Verdict, forwarded: bool) -> Observation {
     match direct {
         Verdict::Success => (
             RouteHealthStatus::Unknown,
             match public {
+                Verdict::Timeout if forwarded => "probe_client_timeout",
+                _ if forwarded => "probe_client_error",
                 Verdict::Timeout => PUBLIC_TIMEOUT,
                 Verdict::Transport => PUBLIC_TRANSPORT,
                 Verdict::Unverified => PUBLIC_UNVERIFIED,
@@ -198,6 +278,65 @@ fn classify_failure(public: Verdict, direct: Verdict) -> Observation {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_pending_signed_probe_on_this_transport_can_be_forwarded_once() {
+        let pending = Pending::default();
+        let request = request(
+            http().unwrap(),
+            "https://example.org",
+            "id",
+            "secret",
+            false,
+        )
+        .build()
+        .unwrap();
+        let headers = request.headers();
+        let probe = pending.begin(&headers["x-ctl-nonce"]);
+        let mut other = headers.clone();
+        other.remove("x-ctl-nonce");
+        assert!(!pending.forward(&other));
+        other.insert("x-ctl-nonce", HeaderValue::from_static("wrong"));
+        assert!(!pending.forward(&other));
+        other.append("x-ctl-nonce", headers["x-ctl-nonce"].clone());
+        assert!(!pending.forward(&other));
+        assert!(!Pending::default().forward(headers));
+        assert!(!probe.forwarded());
+        assert!(pending.expects(headers) && !pending.expects(&other));
+        assert!(pending.forward(headers));
+        assert!(!pending.forward(headers));
+        assert!(probe.forwarded());
+        drop(probe);
+        assert!(!pending.forward(headers));
+        let next = pending.begin(&HeaderValue::from_static("next"));
+        assert!(!pending.forward(headers));
+        assert!(!next.forwarded());
+    }
+
+    #[test]
+    fn a_client_failing_only_public_requests_cannot_blame_the_entry() {
+        use RouteHealthStatus::{Unhealthy, Unknown};
+        for (verdict, public, client) in [
+            (
+                Verdict::from_status(StatusCode::INTERNAL_SERVER_ERROR),
+                PUBLIC_HTTP,
+                "probe_client_error",
+            ),
+            (Verdict::Timeout, PUBLIC_TIMEOUT, "probe_client_timeout"),
+            (Verdict::Transport, PUBLIC_TRANSPORT, "probe_client_error"),
+        ] {
+            for forwarded in [false, true] {
+                let pending = Pending::default();
+                let failure = classify_failure(verdict, Verdict::Success, forwarded);
+                let reason = if forwarded { client } else { public };
+                assert_eq!(pending.confirm(failure), (Unknown, reason));
+                assert_eq!(pending.confirm(failure), (Unhealthy, reason));
+                assert_eq!(public_path_failure(reason), !forwarded);
+                assert_eq!(pending.confirm(BUSY), BUSY);
+                assert_eq!(pending.confirm(failure), (Unknown, reason));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn missing_credentials_and_router_contention_are_inconclusive() {
         let store = AppStore::new_in_memory_for_tests().unwrap();
@@ -215,15 +354,15 @@ mod tests {
         assert_eq!(display_reason("probe_public_untrusted_detail"), "unknown");
         assert_eq!(display_reason("probe_failed"), "probe_failed");
         assert_eq!(
-            classify_failure(Verdict::Timeout, Verdict::Transport),
+            classify_failure(Verdict::Timeout, Verdict::Transport, false),
             (RouteHealthStatus::Unhealthy, "probe_client_unreachable")
         );
         assert_eq!(
-            classify_failure(Verdict::Transport, Verdict::Success),
+            classify_failure(Verdict::Transport, Verdict::Success, false),
             (RouteHealthStatus::Unknown, "probe_public_transport")
         );
         assert_eq!(
-            classify_failure(Verdict::Timeout, Verdict::Inconclusive),
+            classify_failure(Verdict::Timeout, Verdict::Inconclusive, true),
             BUSY
         );
         for code in [204, 400, 409, 413, 422, 429] {

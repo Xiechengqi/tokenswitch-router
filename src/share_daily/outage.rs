@@ -4,6 +4,7 @@
 //! check report, and what the Router itself saw happen to the requests of
 //! paying buyers. The second one needs no admission from the seller.
 use super::*;
+use crate::share_market::daily;
 use std::{
     collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex, RwLock},
@@ -16,6 +17,15 @@ const REQUESTS: &str = "requests_failing";
 pub(super) const OFFLINE: &str = "share_offline";
 pub(crate) const ROUTER_GAP: &str = "router_gap";
 pub(crate) const ROUTER_RESTART: &str = "router_restart";
+pub(crate) const ROUTER_ENTRY: &str = "router_entry";
+pub(crate) const PLATFORM_REASONS: [&str; 3] = [ROUTER_GAP, ROUTER_RESTART, ROUTER_ENTRY];
+
+pub(crate) static PLATFORM_JSON: LazyLock<String> =
+    LazyLock::new(|| json!(PLATFORM_REASONS).to_string());
+
+pub(crate) fn is_platform(reason: &str) -> bool {
+    PLATFORM_REASONS.contains(&reason)
+}
 
 #[derive(Default)]
 struct Watched {
@@ -287,7 +297,7 @@ pub(super) fn current(c: &Connection, share: &str) -> Result<Option<(i64, String
 /// Keep provider and binding diagnostics on the seller's side.
 pub(super) fn buyer_reason(reason: &str) -> &'static str {
     match reason {
-        ROUTER_GAP | ROUTER_RESTART => "platform",
+        _ if is_platform(reason) => "platform",
         OFFLINE => "offline",
         "quota_blocked" | "share_tokens_exhausted" => "quota",
         _ => "account",
@@ -309,6 +319,32 @@ pub(super) fn spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>
     )
 }
 
+// The earlier of the last two confirmed public failures. No evidence remains
+// once the last one is ten minutes old, even if runtime refresh is still late.
+fn entry_since(c: &Connection, share: &str, ts: i64) -> Result<Option<i64>> {
+    let failures = rows(
+        c,
+        "SELECT checked_at,coalesce(reason,'') FROM share_health_checks
+         WHERE share_id=?1 AND checked_at>?2 AND checked_at<=?3 AND status='unhealthy'
+         ORDER BY checked_at DESC,id DESC",
+        params![share, (ts - 10 * MINUTE_MS) / 1000, ts / 1000],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    Ok(failures
+        .into_iter()
+        .filter(|(_, reason)| crate::share_route_probe::public_path_failure(reason))
+        .take(2)
+        .last()
+        .map(|(at, _)| at * 1000))
+}
+
+pub(crate) fn awaiting_refresh(c: &Connection, share: &str, ts: i64) -> Result<bool> {
+    Ok(
+        current(c, share)?.is_some_and(|(_, reason)| reason == ROUTER_ENTRY)
+            && entry_since(c, share, ts)?.is_some(),
+    )
+}
+
 pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
     let app: Option<String> = c
         .query_row(
@@ -319,14 +355,16 @@ pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
         .optional()?;
     let Some(app) = app else { return Ok(()) };
     let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
-    let mut reported = crate::share_market::daily::blocking_reason_tx(c, share, &app, at)?;
+    let mut reported = daily::blocking_reason_tx(c, share, &app, at)?;
     if let Some(reason) = &reported
         && whole::limit_reached(c, share, reason, ts)?
     {
-        reported = None;
+        // A whole rental hitting its own limit does not restore the public URL.
+        reported = (daily::route_tx(c, share, at.timestamp())? == daily::Route::Entry)
+            .then(|| ROUTER_ENTRY.into());
     }
     let model_since = if reported.as_deref() == Some("model_unavailable") {
-        crate::share_market::daily::model_unavailable_since_tx(c, share, &app, at)?
+        daily::model_unavailable_since_tx(c, share, &app, at)?
     } else {
         None
     };
@@ -335,7 +373,7 @@ pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
         params![share],
         |r| r.get(0),
     )?;
-    let served = crate::share_market::daily::last_success_tx(c, share, &app)?;
+    let served = daily::last_success_tx(c, share, &app)?;
     let probe = probe.max(served.map(|at| at * 1000));
     let needed = usize::try_from(policy(c)?.outage_failures).unwrap_or(3);
     let evidence = SEEN
@@ -388,7 +426,7 @@ fn judge(
         |r| r.get(0),
     )?;
     let mut free_from = last_end;
-    if seen > 0 && ts - seen > GAP_MS && running.is_none() {
+    if seen > 0 && ts - seen > GAP_MS && running.is_none() && last_end < ts {
         start(c, share, seen.max(last_end), Some(ts), ROUTER_GAP)?;
         free_from = ts;
     }
@@ -397,6 +435,22 @@ fn judge(
     let still_failing = running
         .as_ref()
         .is_some_and(|(from, reason)| reason == REQUESTS && worked <= *from);
+    let reported = match reported {
+        Some(ROUTER_ENTRY) if still_failing || failing_since.is_some() => None,
+        Some(ROUTER_ENTRY)
+            if running
+                .as_ref()
+                .is_some_and(|(_, was)| was == "runtime_stale") =>
+        {
+            Some("runtime_stale")
+        }
+        Some(ROUTER_ENTRY)
+            if worked > 0 && entry_since(c, share, ts)?.is_some_and(|at| worked > at) =>
+        {
+            None
+        }
+        _ => reported,
+    };
     let reported_since = reported.map(|reason| {
         if reason == "model_unavailable" {
             probe_since.unwrap_or(ts)
@@ -411,18 +465,23 @@ fn judge(
         (None, None) => still_failing.then_some(ts),
     }
     .map(|since| since.max(worked));
+    let reason = reported.unwrap_or(REQUESTS);
     match (since, &running) {
         (Some(from), None) => {
-            let reason = reported.unwrap_or(REQUESTS);
             start(c, share, from.max(free_from), None, reason)?;
         }
-        (None, Some((from, _))) => {
+        (_, Some((from, was)))
+            if *from < ts && (since.is_none() || is_platform(was) != is_platform(reason)) =>
+        {
             c.execute(
-                "UPDATE share_daily_outages SET ended_ms=?3 WHERE share_id=?1 AND started_ms=?2",
+                "UPDATE share_daily_outages SET ended_ms=?3 WHERE share_id=?1 AND started_ms=?2 AND ended_ms IS NULL",
                 params![share, from, ts],
             )?;
+            if since.is_some() {
+                start(c, share, ts, None, reason)?;
+            }
         }
-        // Failing requests can open an outage before its cause is known.
+        // Failing requests can open an outage before the seller's cause is known.
         (Some(_), Some((from, was))) if was == REQUESTS && reported.is_some() => {
             c.execute(
                 "UPDATE share_daily_outages SET reason=?3 WHERE share_id=?1 AND started_ms=?2",
@@ -453,8 +512,8 @@ pub(super) fn seller_spans(c: &Connection, share: &str, since: i64) -> Result<Ve
     rows(
         c,
         "SELECT started_ms,ended_ms FROM share_daily_outages WHERE share_id=?1
-         AND (ended_ms IS NULL OR ended_ms>?2) AND reason NOT IN (?3,?4)",
-        params![share, since, ROUTER_GAP, ROUTER_RESTART],
+         AND (ended_ms IS NULL OR ended_ms>?2) AND reason NOT IN (SELECT value FROM json_each(?3))",
+        params![share, since, PLATFORM_JSON.as_str()],
         |r| {
             Ok(Span {
                 from: r.get(0)?,

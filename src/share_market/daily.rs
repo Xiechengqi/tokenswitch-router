@@ -175,9 +175,51 @@ pub(crate) fn withdraw_tx(
     Ok(retire_unconfirmed_grant_tx(conn, subscription_id, reason, now)?.had_dispatched)
 }
 
-/// A busy Share or Router answers route checks without a verdict. Only the
-/// last real verdict counts, and it stands this long without a newer one.
+/// A busy Share or Router answers route checks without a verdict.
 const ROUTE_VERDICT_SECS: i64 = 5 * 60;
+
+#[derive(PartialEq)]
+pub(crate) enum Route {
+    Online,
+    Entry,
+    Offline,
+}
+
+pub(crate) fn route_tx(conn: &Connection, share: &str, now: i64) -> Result<Route, AppError> {
+    use crate::share_route_probe::public_path_failure;
+    let mut query = conn.prepare(
+        "SELECT status,coalesce(reason,'') FROM share_health_checks
+         WHERE share_id=?1 AND status!='unknown' AND checked_at BETWEEN ?2 AND ?3
+         ORDER BY checked_at DESC,id DESC LIMIT 2",
+    )?;
+    let mut checks = query.query_map(params![share, now - ROUTE_VERDICT_SECS, now], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let Some((status, reason)) = checks.next().transpose()? else {
+        return Ok(Route::Offline);
+    };
+    if status == "healthy" {
+        return Ok(Route::Online);
+    }
+    // A single failed recheck can be noise. A missing tunnel is conclusive.
+    let blip = matches!(
+        reason.as_str(),
+        "probe_client_timeout"
+            | "probe_client_error"
+            | "probe_client_unreachable"
+            | "probe_client_rejected"
+    ) && checks
+        .next()
+        .transpose()?
+        .is_some_and(|(status, reason)| status == "unhealthy" && public_path_failure(&reason));
+    Ok(
+        if status == "unhealthy" && (public_path_failure(&reason) || blip) {
+            Route::Entry
+        } else {
+            Route::Offline
+        },
+    )
+}
 
 /// Why buyers cannot use this Share right now, as far as its Client and the
 /// route checks tell.
@@ -187,27 +229,37 @@ pub(crate) fn blocking_reason_tx(
     app: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<String>, AppError> {
-    let online = conn
-        .query_row(
-            "SELECT status = 'healthy' AND ?2 - checked_at <= ?3 FROM share_health_checks
-             WHERE share_id = ?1 AND status != 'unknown' AND checked_at <= ?2
-             ORDER BY checked_at DESC LIMIT 1",
-            params![share_id, now.timestamp(), ROUTE_VERDICT_SECS],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()
-        .map_err(map_db("read daily Share route health"))?
-        .unwrap_or(false);
-    Ok(evaluate_share_market_service_availability_tx(
+    let route = route_tx(conn, share_id, now.timestamp())?;
+    let availability = evaluate_share_market_service_availability_tx(
         conn,
         share_id,
         app,
-        Some(online),
+        Some(route != Route::Offline),
         None,
         None,
         now,
-    )?
-    .blocking_reason)
+    )?;
+    if route != Route::Entry
+        && !(availability.blocking_reason.as_deref() == Some("runtime_stale")
+            && crate::share_daily::outage::awaiting_refresh(
+                conn,
+                share_id,
+                now.timestamp_millis(),
+            )?)
+    {
+        return Ok(availability.blocking_reason);
+    }
+    // Runtime refresh also uses the public URL. Check every blocking reason,
+    // including quota and credentials which are tested after freshness.
+    let seller = availability.reasons.into_iter().find(|r| {
+        !matches!(
+            r.as_str(),
+            "runtime_stale" | "share_near_expiry" | "model_degraded" | "provider_degraded"
+        )
+    });
+    Ok(Some(seller.unwrap_or_else(|| {
+        crate::share_daily::outage::ROUTER_ENTRY.into()
+    })))
 }
 
 /// The last time anything is known to have been served for this App: a probe,
