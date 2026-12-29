@@ -741,8 +741,8 @@ function OrderView({
           <div>
             {t("Buyer", "买家")} · {order.parties.buyer}
             {history && <dd className="text-xs leading-5 tabular-nums text-slate-600">
-              {t(`90 days: ${history.bought} purchases · 24 hours: ${history.unpaid} unpaid · Prior false payments: ${history.falsePayments}`,
-                `近 90 天成交 ${history.bought} 笔 · 近 24 小时未付款 ${history.unpaid} 次 · 以往虚假付款 ${history.falsePayments} 次`)}
+              {t(`90 days: ${history.bought} purchases · 24 hours: ${history.unpaid} unpaid · Prior false or reversed payments: ${history.falsePayments}`,
+                `近 90 天成交 ${history.bought} 笔 · 近 24 小时未付款 ${history.unpaid} 次 · 以往虚假付款或撤回 ${history.falsePayments} 次`)}
             </dd>}
           </div>
           <div>

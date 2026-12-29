@@ -885,8 +885,8 @@ function buyLimitText(
         );
       }
       return t(
-        "New purchases are restricted after a verified false payment.",
-        "因已核实的虚假付款记录，当前账户暂时无法下新单。",
+        "You can’t place new orders after a confirmed false or reversed payment.",
+        "已核实有虚假付款或付款撤回，当前账户不能下新单。",
       );
     }
     default:
