@@ -394,6 +394,10 @@ pub(super) async fn acquire(
         None,
         StatusCode::TOO_MANY_REQUESTS,
     );
+    // The gateway tries the next Share instead of refusing the buyer.
+    if a.personal && a.dispatch.is_none() {
+        count_own_limit(parts, share, email);
+    }
     Err(busy_response(
         app,
         request_id,
@@ -402,6 +406,18 @@ pub(super) async fn acquire(
         chinese(parts.headers.get(header::ACCEPT_LANGUAGE)),
         Some(&capture),
     ))
+}
+
+/// A refusal made here never reaches the metrics guard that counts the rest.
+fn count_own_limit(parts: &axum::http::request::Parts, share: &str, email: &str) {
+    crate::share_daily::outage::observe(
+        share,
+        Some(email),
+        429,
+        None,
+        Some("tokenswitch_user_concurrency_limit_exceeded"),
+        service_request(parts),
+    );
 }
 
 fn busy_response(
