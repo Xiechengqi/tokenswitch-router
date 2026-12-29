@@ -1,5 +1,5 @@
 import * as format from "../../lib/utils";
-import type { DiskUsage, MetricEvent, MetricsSnapshot, UsageCoverage } from "@/lib/types";
+import type { DiskUsage, LlmServiceWindow, MetricEvent, MetricsSnapshot, UsageCoverage } from "@/lib/types";
 
 export type MetricTone = "default" | "warning" | "critical";
 
@@ -56,6 +56,24 @@ export function compactTokens(value: unknown) {
 
 export function formatNumber(value: unknown) {
   return Number.isFinite(value) ? format.formatNumber(value) : "—";
+}
+
+export function formatShareFailures(service: Pick<LlmServiceWindow, "failed" | "succeeded"> | undefined, locale: string) {
+  if (!service) return "—";
+  const { failed, succeeded } = service;
+  if (!Number.isFinite(failed) || !Number.isFinite(succeeded)) return "—";
+  if (failed === 0) return "0";
+  return `${format.formatNumber(failed, locale)} / ${format.formatNumber(failed + succeeded, locale)}`;
+}
+
+export function chartShowsDate(range = "") {
+  return range.endsWith("d") || (range.endsWith("h") && Number.parseInt(range, 10) >= 24);
+}
+
+export function formatChartTime(timestamp: number, locale: string, range?: string, hover = false) {
+  const date = new Date(timestamp * 1000);
+  const time = date.toLocaleTimeString(locale, hover ? undefined : { hour: "2-digit", minute: "2-digit" });
+  return chartShowsDate(range) ? `${date.getMonth() + 1}/${date.getDate()} ${time}` : time;
 }
 
 export function fixed(value: unknown) {

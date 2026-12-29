@@ -1,4 +1,5 @@
 pub mod collector;
+mod llm_targets;
 pub mod market_accounts;
 pub mod market_routes;
 pub mod market_suspects;
@@ -312,7 +313,7 @@ impl MetricsRegistry {
             };
         // Stalled or incomplete projection must not clear an open service incident.
         let projection = self.writer.status();
-        let llm = if projection.is_current(host.timestamp) && !projection.backfilling {
+        let mut llm = if projection.is_current(host.timestamp) && !projection.backfilling {
             self.store
                 .llm_snapshot(300)
                 .await
@@ -324,6 +325,14 @@ impl MetricsRegistry {
         } else {
             None
         };
+        if let Some(snapshot) = &mut llm {
+            snapshot.targets = self
+                .store
+                .llm_targets(snapshot.window_end)
+                .await
+                .inspect_err(|error| warn!(%error, "LLM target window unavailable"))
+                .ok();
+        }
         let supply = self
             .store
             .supply_window(host.timestamp)
@@ -1600,6 +1609,21 @@ fn build_alert_conditions(
                 }),
             );
         }
+    }
+    if let Some(targets) = &llm.targets {
+        if let Some(details) = &targets.failing {
+            push(
+                "llm_target_failing",
+                "warning",
+                "Repeated model failures on a Share",
+                "A model keeps failing on a Share",
+                details.clone(),
+            );
+        }
+    } else {
+        conditions
+            .unavailable
+            .insert("llm_target_failing:router:router".into());
     }
     if llm.rate_limit_per_minute >= 5.0 {
         push(

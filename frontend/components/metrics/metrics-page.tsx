@@ -492,6 +492,7 @@ function OverviewTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-[2fr_1fr]">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.systemRisk")}
           state={state}
           unit="%"
@@ -559,6 +560,7 @@ function HostTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-[2fr_1fr]">
         <ClockOffsetChart
+          range={series?.range}
           title={t("metrics.chart.clockOffset")}
           state={clockChartState}
           values={clockPts.map((point) => point.offsetMs)}
@@ -568,6 +570,7 @@ function HostTab({
       </div>
       <div className="grid gap-5 xl:grid-cols-[2fr_1fr]">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.hostPerformance")}
           state={state}
           unit="%"
@@ -705,6 +708,7 @@ function RouterTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-2">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.routesVsListeners")}
           maxMode="auto"
           state={state}
@@ -715,6 +719,7 @@ function RouterTab({
           timestamps={series?.router.map((p) => p.timestamp) || []}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.proxyErrorCounters")}
           maxMode="auto"
           state={state}
@@ -729,6 +734,7 @@ function RouterTab({
         />
       </div>
       <ResourceTrendChart
+        range={series?.range}
         title={t("metrics.chart.httpConnections")}
         maxMode="auto"
         state={state}
@@ -868,6 +874,7 @@ function LlmTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-2">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.llm.serviceRate")}
           state={state}
           unit="%"
@@ -877,6 +884,7 @@ function LlmTab({
           timestamps={llmPts.map((p) => p.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.llm.outcomeCounts")}
           maxMode="auto"
           state={state}
@@ -890,6 +898,7 @@ function LlmTab({
           timestamps={llmPts.map((p) => p.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.requestErrorTrend")}
           maxMode="auto"
           state={state}
@@ -901,6 +910,7 @@ function LlmTab({
           timestamps={llmPts.map((p) => p.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.tokenTrend")}
           zeroIsData
           maxMode="auto"
@@ -916,6 +926,7 @@ function LlmTab({
       </div>
       <div className="grid gap-5 xl:grid-cols-2">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.ttftTrend")}
           maxMode="auto"
           state={state}
@@ -927,6 +938,7 @@ function LlmTab({
           timestamps={llmPts.map((point) => point.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.tpsTrend")}
           maxMode="auto"
           state={state}

@@ -41,6 +41,9 @@ pub(super) fn reconcile(
     let critical_ready = critical && sustained(tx, "metrics", CRITICAL, now, 30, max_gap)?;
     let mut facts = serde_json::json!({"ruleVersion":2, "windowSeconds":300, "sampleAt":now,
         "rpm":sample.snapshot.as_ref().map(|s| s.rpm), "service":window, "lastFailureAt":last_failure});
+    if let Some(targets) = sample.snapshot.as_ref().and_then(|s| s.targets.as_ref()) {
+        facts["worst"] = serde_json::json!(targets.worst);
+    }
     if warn_ready || (warning && active.is_some()) {
         let severity =
             if critical_ready || active.as_ref().is_some_and(|i| i.severity == "critical") {

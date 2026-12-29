@@ -4172,6 +4172,7 @@ export type MessageKey =
   | "metrics.panel.noDiskData"
   | "metrics.panel.recentAlerts"
   | "metrics.panel.routerProcess"
+  | "metrics.panel.shareFailureCounts"
   | "metrics.panel.sharePerformance"
   | "metrics.panel.sharePerformanceDesc"
   | "metrics.panel.substitution"

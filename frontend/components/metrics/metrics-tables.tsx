@@ -5,7 +5,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { LlmReliabilityResponse, LlmTopResponse, MetricEvent, MetricsSnapshot } from "@/lib/types";
 import { SimpleTable } from "./simple-table";
 import { MetricEventRow } from "./metric-event-row";
-import { compactTokens, fixed, formatNumber, percent, eventKey } from "./metrics-utils";
+import { compactTokens, fixed, formatNumber, formatShareFailures, percent, eventKey } from "./metrics-utils";
 import { formatDateTime } from "@/lib/utils";
 
 export function CountersTable({ router }: { router?: MetricsSnapshot["router"] }) {
@@ -124,17 +124,20 @@ export function SharePerformanceTable({ data }: { data: LlmTopResponse | null })
     return Number(right.averageTtftMs || 0) - Number(left.averageTtftMs || 0);
   });
   return (
-    <Card className="rounded-xl">
+    <Card className="min-w-0 rounded-xl">
       <Card.Header>
         <Card.Title>{t("metrics.panel.sharePerformance")}</Card.Title>
-        <Card.Description>{t("metrics.panel.sharePerformanceDesc")}</Card.Description>
+        <Card.Description>
+          {t("metrics.panel.shareFailureCounts")}{locale === "en" ? " " : ""}{t("metrics.panel.sharePerformanceDesc")}
+        </Card.Description>
       </Card.Header>
-      <Card.Content>
+      <Card.Content className="min-w-0 whitespace-nowrap tabular-nums">
         <SimpleTable
           empty={t("metrics.table.noData")}
           headers={[
             t("metrics.header.share"),
             t("metrics.header.requests"),
+            t("metrics.llm.serviceFailures"),
             "TTFT",
             "TPS",
             t("metrics.header.samples"),
@@ -143,6 +146,7 @@ export function SharePerformanceTable({ data }: { data: LlmTopResponse | null })
           rows={rows.map((item) => [
             <span key="share" className="font-mono text-xs">{item.key}</span>,
             formatNumber(item.requests),
+            formatShareFailures(item.service, locale),
             item.averageTtftMs != null ? `${fixed(item.averageTtftMs)} ms` : "-",
             item.averageTps != null ? `${fixed(item.averageTps)} tok/s` : "-",
             `${formatNumber(item.ttftSampleCount)} / ${formatNumber(item.tpsSampleCount)}`,
