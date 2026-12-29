@@ -4129,6 +4129,125 @@ fn a_buyer_stays_within_a_few_accounts() {
     assert!(ask(&without(&met), T + 86_400_001, false, false).is_ok());
 }
 
+fn pdf_request() -> request::Request {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let pages = (1..=10)
+        .map(|i| format!("{i} 0 obj <</Type/Page>> endobj\n"))
+        .collect::<String>();
+    let data = STANDARD.encode(format!("%PDF-1.7\n{pages}%%EOF"));
+    request::parse(
+        json!({"model":MODEL,"input":[{"role":"user","content":[
+            {"type":"input_text","text":"read"},
+            {"type":"input_file","file_data":format!("data:application/pdf;base64,{data}")}
+        ]}]})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn pdf_preference_respects_capacity_key_prices_and_previous_attempts() {
+    let c = memory(1000);
+    catalog(&c);
+    let t = terms(&c);
+    let req = pdf_request();
+    let options = Options {
+        prefer_pdf: req.needs_pdf(),
+        ..Default::default()
+    };
+    let mut rules = rules(None, "total");
+    rules.scope = None;
+    rules.max_coefficient_ppm = Some(Some(100_000));
+    let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", rules, T).unwrap();
+    let cheap = offer("cheap", "a");
+    let mut reader = offer("reader", "b");
+    reader.binding.provider_type = "codex".into();
+    reader.coefficient_ppm = 200_000;
+    for (key, busy) in [("web", false), ("web", true), (key.as_str(), false)] {
+        reader.router_active = if busy { reader.share_limit } else { 0 };
+        let offers = [cheap.clone(), reader.clone()];
+        atomic(&c, |c| {
+            let id = begin_tx(
+                c,
+                &Purchase {
+                    api: req.api,
+                    buyer: "b",
+                    key,
+                    idem: &Uuid::new_v4().to_string(),
+                    hash: "hash",
+                    model: MODEL,
+                    terms: &t,
+                    deadline: T + 60_000,
+                    bounds: req.bounds,
+                },
+                T,
+            )?;
+            let first = select_tx(c, &id, &offers, None, T, options, &any)?;
+            if busy || key != "web" {
+                assert_eq!(first.offer.pool, "cheap");
+            } else {
+                assert_eq!(first.offer.pool, "reader");
+                finish_tx(
+                    c,
+                    &first.id,
+                    Effect::Neutral,
+                    "capacity",
+                    Some(429),
+                    0,
+                    T + 1,
+                )?;
+                let next = select_tx(c, &id, &offers, None, T + 1, options, &any)?;
+                assert_eq!(next.offer.pool, "cheap");
+            }
+            settle_tx(c, &id, Outcome::Failed("capacity"), T + 2)
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn pdf_page_usage_settles_and_only_replaced_files_enter_comparisons() {
+    let c = memory(1000);
+    let req = pdf_request();
+    let mut obs = delivery::Observer::default();
+    assert!(obs.document(
+        br#"{"status":"completed","output":[{"type":"message","content":[{"text":"abcd"}]}]}"#
+    ));
+    for (supplier, expected) in [("codex", true), ("codex_oauth", false)] {
+        let mut o = offer(supplier, supplier);
+        o.binding.provider_type = supplier.into();
+        let a = start_bounded(&c, "web", &terms(&c), &[o], T, req.bounds).unwrap();
+        let mut doc = req.for_account(a.foreign_items);
+        let (_, sent) = req.prepare_files(&mut doc, a.offer.binding.supplier());
+        assert_eq!(sent, expected);
+        let input = usage_check::Input::for_order(&doc, sent.then_some(req.bounds.input_estimate));
+        input.record_order(&c, &a, &obs, T).unwrap();
+        let observed: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM usage_observations WHERE market='token' AND request_id=?1)",
+            params![a.order], |r| r.get(0)).unwrap();
+        assert_eq!(observed, !expected);
+        let tokens = ValueTokens {
+            fresh_input: if sent { 10 * 4_568 + 1 } else { 60 },
+            output: 1,
+            ..Default::default()
+        };
+        atomic(&c, |c| {
+            settle_tx(c, &a.order, Outcome::Complete(tokens), T + 1)
+        })
+        .unwrap();
+        assert_eq!(reason(&c, &a.order).0, "success");
+        let ledger =
+            control::inspect_ledger(&c, "b", "buyer", json!({"id":a.order}), T + 2).unwrap();
+        let estimate = &ledger["items"][0]["routerEstimate"];
+        assert_eq!(estimate["output"], 1);
+        if sent {
+            assert_eq!(estimate["input"], req.bounds.input_estimate);
+        } else {
+            assert!(estimate["input"].as_u64().unwrap() < 200);
+        }
+    }
+}
+
 #[test]
 fn usage_comparison_and_advisory_review_leave_each_charge_and_refund_unchanged() {
     let run = |compare: bool, refund: bool| {

@@ -83,7 +83,7 @@ pub(super) fn read(m: &mut Map<String, Value>, r: &mut Reader) -> Result<Head> {
         }
         trim(v, &["name", "disable_parallel_tool_use"])
     }
-    without_tools(m, |v| matches!(v["type"].as_str(), Some("any" | "tool")))?;
+    without_tools(m, r, |v| matches!(v["type"].as_str(), Some("any" | "tool")))?;
     let limit = limit(m, &["max_tokens"])?;
     if limit.is_none() {
         return Err(invalid("`max_tokens` is required"));
@@ -107,7 +107,7 @@ fn session_of(user: &str) -> Option<String> {
     (!id.is_empty() && id.len() <= 200).then_some(id)
 }
 
-fn trim(v: &mut Value, keys: &[&str]) {
+pub(super) fn trim(v: &mut Value, keys: &[&str]) {
     if let Some(o) = v.as_object_mut() {
         keep(o, keys);
         if let Some(c) = o.get_mut("cache_control") {
@@ -153,6 +153,7 @@ fn tools(v: &mut Value, r: &mut Reader) -> Result<()> {
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     System,
+    User,
     Turn,
     Result,
 }
@@ -162,7 +163,12 @@ fn message(v: &mut Value, r: &mut Reader, added: &mut Vec<Value>) -> Result<()> 
     if !matches!(role.as_str(), "user" | "assistant" | "system") || v["content"].is_null() {
         return Err(invalid("a message needs a known role and content"));
     }
-    blocks(&mut v["content"], r, Place::Turn, added)?;
+    let place = if role == "user" {
+        Place::User
+    } else {
+        Place::Turn
+    };
+    blocks(&mut v["content"], r, place, added)?;
     trim(v, &["role", "content"]);
     if role == "system" {
         // Few suppliers take a system turn here. All of them take this.
@@ -182,6 +188,10 @@ fn message(v: &mut Value, r: &mut Reader, added: &mut Vec<Value>) -> Result<()> 
     Ok(())
 }
 
+pub(super) fn document_parts(v: &mut Value, r: &mut Reader) -> Result<()> {
+    blocks(v, r, Place::Result, &mut Vec::new())
+}
+
 /// The content of a message, of a tool result, or of the system prompt.
 fn blocks(v: &mut Value, r: &mut Reader, place: Place, added: &mut Vec<Value>) -> Result<()> {
     if v.is_string() || (place == Place::Result && v.is_null()) {
@@ -196,6 +206,10 @@ fn blocks(v: &mut Value, r: &mut Reader, place: Place, added: &mut Vec<Value>) -
             "text" => return Err(invalid("a text block has no text")),
             _ if place == Place::System => {
                 return Err(unsupported("a system prompt that is not text"));
+            }
+            "document" if matches!(place, Place::User | Place::Result) => {
+                r.document(block, list)?;
+                continue;
             }
             "image" => {
                 let source = &mut block["source"];
@@ -247,6 +261,9 @@ fn blocks(v: &mut Value, r: &mut Reader, place: Place, added: &mut Vec<Value>) -
             _ => return Err(unsupported(&format!("the content type `{kind}`"))),
         }
         list.push(block)
+    }
+    if list.len() > MAX_ITEMS {
+        return Err(invalid("too many content blocks"));
     }
     if list.is_empty() && !empty {
         list.push(json!({"type":"text","text":OMITTED}))

@@ -16,10 +16,15 @@ pub(crate) use rolling::refresh;
 pub(crate) struct Input {
     count: u64,
     off: bool,
+    pdf: bool,
 }
 
 impl Input {
     pub(crate) fn new(doc: &Value) -> Self {
+        Self::for_order(doc, None)
+    }
+
+    pub(super) fn for_order(doc: &Value, pdf_estimate: Option<u64>) -> Self {
         let off = doc["thinking"]["type"] == "disabled"
             || doc["thinking"] == false
             || doc["enable_thinking"] == false
@@ -29,8 +34,9 @@ impl Input {
             || doc["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 0
             || doc["generation_config"]["thinking_config"]["thinking_budget"] == 0;
         Self {
-            count: request::weigh_all(doc, true).div_ceil(4),
+            count: pdf_estimate.unwrap_or_else(|| request::weigh_all(doc, true).div_ceil(4)),
             off,
+            pdf: pdf_estimate.is_some(),
         }
     }
 
@@ -52,6 +58,16 @@ impl Input {
         obs: &delivery::Observer,
         ts: i64,
     ) -> Result<()> {
+        // PDF input is too uncertain for seller comparisons. Keep just the
+        // receipt's counts on this attempt, outside usage_observations.
+        if self.pdf {
+            c.execute(
+                "UPDATE token_market_attempts SET decision_json=json_set(decision_json,
+                 '$.pdfEstimate',json_object('input',?2,'output',?3,'thinkingOff',?4)) WHERE id=?1",
+                params![a.id, self.count, obs.visible(), self.off],
+            )?;
+            return Ok(());
+        }
         // A Router-metered attempt has no independent seller report to compare.
         c.execute(
             "INSERT OR IGNORE INTO usage_observations

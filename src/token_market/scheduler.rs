@@ -214,6 +214,7 @@ fn confirm(
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Options<'a> {
+    pub prefer_pdf: bool,
     pub may_wait: bool,
     pub waited_ms: i64,
     pub class: &'static str,
@@ -555,6 +556,14 @@ pub(super) fn select_tx(
     // Confirm normal suppliers first. A maintained Client remains the fallback
     // when all other offers were ineligible or fail seller confirmation.
     sort_choices(&mut choices, now, pressure, quality, oldest);
+    // Only eligible offers reach here. Keep their relative order for both
+    // groups, so a failed seller confirmation can still fall back normally.
+    if options.prefer_pdf {
+        choices.sort_by_key(|x| {
+            let b = &x.offer.binding;
+            !b.api.reads_pdf(b.supplier())
+        });
+    }
     let mut chosen = None;
     for choice in choices {
         if confirm(choice.offer)? {

@@ -576,13 +576,19 @@ export function ModelDrawer({
                   <DetailDisclosure
                     icon={Wrench}
                     title={w("支持哪些请求", "What requests can do")}
-                    hint={w("文本、图片输入和你自己执行的工具", "Text, image input and tools you run")}
+                    hint={w("文本、图片、PDF 和你自己执行的工具", "Text, images, PDFs and tools you run")}
                   >
                     <ul className={"grid list-disc gap-1 pl-4 " + muted}>
                       <li>
                         {w(
-                          "图片须随请求内联发送（base64），不支持图片链接、文件、音频和视频。",
-                          "Send images inline as base64. Image links, files, audio and video are not supported.",
+                          "图片和 PDF 须随请求内联发送（base64）。不支持链接、文件 ID、音频和视频。",
+                          "Send images and PDFs inline as base64. Links, file IDs, audio and video are not supported.",
+                        )}
+                      </li>
+                      <li>
+                        {w(
+                          "Claude 的 Messages（订阅或 API Key）、OpenAI 的 Responses 和 Chat（仅 API Key）以及 Gemini API 可直接读取 PDF。其他来源会跳过 PDF，并告诉模型它没看到这个文件。",
+                          "Claude Messages (subscription or API key), OpenAI Responses and Chat (API key only), and the Gemini API can read PDFs. Other sources skip the PDF and tell the model it hasn’t seen the file.",
                         )}
                       </li>
                       <li>
