@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { ownerAlertEmailHint } from "./alerting";
 import { deliveryFailureCount, deliveryState, deliveryLabels, emailHealthWarning, providerFailureCount } from "./market-notification-diagnostics";
 
 test("API acceptance is distinct from actual delivery, including legacy records", () => {
@@ -42,5 +43,22 @@ test("only active email failures show localized guidance", () => {
     assert.ok(chinese?.includes(zh) && chinese.includes("测试邮件") && !chinese.includes("。 "));
     assert.ok(english?.includes(en) && english.includes("test email"));
     assert.equal(emailHealthWarning({ ...failing, consecutiveFailures: 0 }, "en"), null);
+  }
+});
+
+test("operator mail guidance never exposes full recipient or rejected addresses", () => {
+  const mail = { enabled: true, configured: true, count: 2, first: "operator@example.test", issues: [] };
+  for (const locale of ["zh-CN", "en"] as const) {
+    for (const [state, address] of [
+      [mail, "o***@example.test"],
+      [{ ...mail, issues: ["failed@example.test", "invalid"] }, "f***@example.test"],
+      [{ ...mail, configured: false }, ""],
+      [{ ...mail, count: 0, first: null }, ""],
+    ] as const) {
+      const { text } = ownerAlertEmailHint(state, locale, false);
+      assert.ok(text.includes(address));
+      assert.doesNotMatch(text, /operator@|failed@|invalid|。 /);
+      if (!address) assert.ok(!text.includes("@"));
+    }
   }
 });

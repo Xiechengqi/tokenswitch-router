@@ -42,6 +42,7 @@ export default {
  "metrics.alerts.notePlaceholder": "Operator note (optional, applied to the next action)",
  "metrics.alerts.occurrences": "{count} observations",
  "metrics.alerts.offsiteDisabled": "Off-site alerts are off. You won’t be notified if the site goes down.",
+ "metrics.alerts.offsiteEmail": "Telegram and Bark are off. Urgent alerts are emailed about 10 minutes later.",
  "metrics.alerts.openAccounts": "Open accounts and holds",
  "metrics.alerts.openAudit": "Open audit",
  "metrics.alerts.openClients": "Open Client metrics",

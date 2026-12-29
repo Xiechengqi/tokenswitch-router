@@ -42,6 +42,7 @@ mod diagnostics;
 mod email;
 mod email_check;
 mod market_copy;
+pub(crate) mod owner_alert;
 mod policy;
 mod renewal;
 mod safety;
@@ -84,6 +85,12 @@ const IN_APP_ONLY: &[&str] = &[
 ];
 
 pub(crate) const KINDS: &[NotificationKind] = &[
+    NotificationKind {
+        kind: "owner_alert",
+        mandatory: true,
+        subject_en: "Operator alerts",
+        subject_zh: "运维告警",
+    },
     NotificationKind {
         kind: "email_check",
         mandatory: true,
@@ -801,7 +808,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
         .map(|id| {
             conn.query_row(
                 "SELECT created_at FROM market_notification_outbox
-                 WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind != 'email_check'",
+                 WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')",
                 params![id, user_id],
                 |row| row.get::<_, String>(0),
             )
@@ -815,7 +822,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT id, audience, event_kind, object_kind, object_id, payload_json, mandatory,
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
-               AND event_kind != 'email_check'
+               AND event_kind NOT IN ('email_check','owner_alert')
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
              ORDER BY created_at DESC, id DESC LIMIT 51",
@@ -853,7 +860,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
         .query_row(
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
-               AND event_kind != 'email_check'
+               AND event_kind NOT IN ('email_check','owner_alert')
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')",
             params![user_id],
             |row| row.get(0),
@@ -890,14 +897,14 @@ async fn mark_read(
     if id == "all" {
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = ?2
-             WHERE recipient_user_id = ?1 AND read_at IS NULL AND event_kind != 'email_check'",
+             WHERE recipient_user_id = ?1 AND read_at IS NULL AND event_kind NOT IN ('email_check','owner_alert')",
             params![session.user_id, time],
         )
         .map_err(db_error("mark notifications read"))?;
     } else {
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?3)
-             WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind != 'email_check'",
+             WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')",
             params![id, session.user_id, time],
         )
         .map_err(db_error("mark notification read"))?;
@@ -920,7 +927,7 @@ fn preferences_tx(conn: &Connection, user_id: &str) -> Result<Vec<PreferenceView
         .filter(|entry| {
             !matches!(
                 entry.kind,
-                "email_check" | "topup_closed_unpaid" | "earnings_converted"
+                "email_check" | "owner_alert" | "topup_closed_unpaid" | "earnings_converted"
             )
         })
         .map(|entry| {
@@ -1017,6 +1024,7 @@ pub fn router() -> Router<ServerState> {
     Router::new()
         .merge(tracking::router())
         .merge(diagnostics::router())
+        .route("/v1/admin/alerting/email", get(owner_alert::status))
         .route("/v1/me/notifications/email-test", post(email_check::send))
         .route("/v1/market-notifications", get(list_feed))
         .route("/v1/market-notifications/:id/read", post(mark_read))
@@ -1105,6 +1113,7 @@ fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, 
     Ok(claimed)
 }
 
+#[derive(PartialEq)]
 struct Recipient {
     email: Option<String>,
     telegram_chat: Option<String>,
@@ -1981,6 +1990,9 @@ fn bilingual(item: &Claimed) -> Option<(String, String)> {
 }
 
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
+    if item.event_kind == "owner_alert" {
+        return owner_alert::telegram(item, dashboard);
+    }
     if item.event_kind == "login_password_changed" {
         let notice = email::password_notice(item, dashboard);
         let text = notice.text(false);

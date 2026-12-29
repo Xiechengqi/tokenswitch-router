@@ -24,6 +24,7 @@ mod trust;
 pub(crate) use audit::{audit_tx, evidence_broken_tx};
 pub use http::router;
 pub(crate) use orders::ESCALATION_MINUTES;
+pub(crate) use trust::dispute_handler_tx;
 
 const FACES: [i64; 5] = [100, 1000, 2000, 5000, 10000];
 const MAX_BATCH: usize = 100;

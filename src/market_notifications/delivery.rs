@@ -16,6 +16,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "topup_closed_unpaid" if item.payload["channel"] == "perpay" => Some("topup_review_closed"),
         event if IN_APP_ONLY.contains(&event) => None,
         "email_check" => Some("email_check"),
+        "owner_alert" => Some("owner_alert"),
         "refund_status" => None,
         "share_pool_reached" | "share_pool_failed" => Some("share_pool_notice"),
         "share_pool_bound" if role == "buyer" => Some("share_pool_notice"),
@@ -409,6 +410,11 @@ fn prepare_in_tx(
         conn.execute("UPDATE market_notification_deliveries SET status='blocked_config',last_error='notification channel is not configured' WHERE id=?1",params![id]).map_err(db_error("record disabled notification channel"))?;
         return Ok(Prepared::Done("blocked_config".into()));
     }
+    if purpose == "owner_alert"
+        && let Some(at) = owner_alert::retry_at_tx(conn, item, channel, time)?
+    {
+        return Ok(Prepared::Deferred(at));
+    }
     if let Some(reason) = super::safety::reason_tx(conn, item, &id, channel, purpose, limits, time)?
     {
         let status = super::safety::suppress_tx(
@@ -750,11 +756,26 @@ pub(super) async fn deliver(
     for (channel, mut envelope, ready, credential) in channels {
         let prepared = {
             let live = policy::supply_live(state, item).await;
+            let owner_alerts = if purpose == "owner_alert" {
+                Some(owner_alert::live(state, item, &recipient, Utc::now().timestamp()).await)
+            } else {
+                None
+            };
             let conn = state.store.conn.lock().await;
             let time = crate::market_wallet::now();
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
             let current = live.and_then(|ok| {
+                if let Some(alerts) = owner_alerts {
+                    return owner_alert::refresh_tx(
+                        &conn,
+                        item,
+                        &recipient,
+                        &alerts?,
+                        &mut content,
+                        &time,
+                    );
+                }
                 if item.event_kind == "token_source_expiring" {
                     return refresh_expiry_tx(&conn, &mut content);
                 }

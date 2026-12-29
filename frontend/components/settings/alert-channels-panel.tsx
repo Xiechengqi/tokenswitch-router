@@ -6,10 +6,11 @@ import Link from "next/link";
 import * as React from "react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { alertChannelLabel } from "@/lib/alerting";
+import { alertChannelLabel, ownerAlertEmailHint, type OwnerAlertEmail } from "@/lib/alerting";
 import {
   ApiError,
   getAlertingChannels,
+  getOwnerAlertEmail,
   getUserNotificationChannels,
   testAlertingChannel,
   testUserNotificationChannel,
@@ -25,7 +26,8 @@ export function AlertChannelsPanel({
   channel?: string;
   refreshToken: number;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
+  const [ownerEmail, setOwnerEmail] = React.useState<OwnerAlertEmail | null>(null);
   const [operatorChannels, setOperatorChannels] = React.useState<AlertChannelState[]>([]);
   const [userChannels, setUserChannels] = React.useState<UserNotificationChannelState[]>([]);
   const [busy, setBusy] = React.useState("");
@@ -36,11 +38,14 @@ export function AlertChannelsPanel({
   const load = React.useCallback(async () => {
     setBusy((current) => current || "load");
     try {
-      const [operator, user] = await Promise.allSettled([
+      const [operator, user, mail] = await Promise.allSettled([
         getAlertingChannels(),
         getUserNotificationChannels(),
+        getOwnerAlertEmail(),
       ]);
       const failures: string[] = [];
+      setOwnerEmail(mail.status === "fulfilled" ? mail.value : null);
+      if (mail.status === "rejected") failures.push(errorMessage(mail.reason));
       if (operator.status === "fulfilled") {
         setOperatorChannels(operator.value);
       } else {
@@ -64,6 +69,8 @@ export function AlertChannelsPanel({
     void load();
   }, [load, refreshToken]);
 
+  const hint = ownerEmail && ownerAlertEmailHint(ownerEmail, locale,
+    operatorChannels.some((item) => item.enabled && item.configured));
   const visibleOperator = channel
     ? operatorChannels.filter((item) => item.channel === channel)
     : operatorChannels;
@@ -82,7 +89,7 @@ export function AlertChannelsPanel({
               : "settings.alertChannels.description")}
           </InfoHint>
         </div>
-        <Button variant="ghost" size="sm" onClick={() => void load()} isDisabled={!!busy}>
+        <Button variant="ghost" size="sm" className="h-9" onClick={() => void load()} isDisabled={!!busy}>
           {busy === "load" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
           {t("common.reload")}
         </Button>
@@ -93,6 +100,7 @@ export function AlertChannelsPanel({
 
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {success ? <Alert status="success" className="!text-slate-900">{success}</Alert> : null}
+      {hint ? <Alert status={hint.warning ? "warning" : "accent"} className="wrap-anywhere text-sm">{hint.text}</Alert> : null}
 
       <div className="grid gap-3">
         {visibleOperator.map((item) => {
@@ -125,6 +133,7 @@ export function AlertChannelsPanel({
               <Button
                 variant="outline"
                 size="sm"
+                className="h-9"
                 onClick={() => void runOperatorTest(item.channel)}
                 isDisabled={!!busy || !item.configured}
               >
@@ -189,6 +198,7 @@ export function AlertChannelsPanel({
               <Button
                 variant="outline"
                 size="sm"
+                className="h-9"
                 onClick={() => void runUserTest(item.channel)}
                 isDisabled={!!busy || !item.testTargetAvailable}
               >

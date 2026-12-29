@@ -4017,6 +4017,7 @@ export type MessageKey =
   | "metrics.alerts.notePlaceholder"
   | "metrics.alerts.occurrences"
   | "metrics.alerts.offsiteDisabled"
+  | "metrics.alerts.offsiteEmail"
   | "metrics.alerts.openAccounts"
   | "metrics.alerts.openAudit"
   | "metrics.alerts.openClients"
