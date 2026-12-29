@@ -560,7 +560,7 @@ async fn secrets_stop_direct_unified_and_socket_turns_before_failover() {
     for (host, ws) in [("queue-0", false), ("api", false), ("api", true)] {
         let mut req = request(&f, host, Body::from(doc.clone()));
         if ws {
-            req.extensions_mut().insert(responses_ws::Turn(None));
+            req.extensions_mut().insert(responses_ws::Turn::first());
         }
         let r = if host == "api" {
             user_model_proxy_handler(State(f.state.clone()), peer(), req).await

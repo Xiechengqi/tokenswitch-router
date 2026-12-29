@@ -28,7 +28,7 @@ export function SetupGuide({
   secret?: string;
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
-  share?: { loading: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
+  share?: { loading: boolean; responsesWebsocket?: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
 }) {
   const w = useWords();
   const { t } = useLocaleText();
@@ -44,7 +44,7 @@ export function SetupGuide({
   const connection = share?.keyFor(tool === "other" ? w("其他工具", "Other clients") : toolNames[tool]);
   const secret = connection?.secret ?? suppliedKey;
   const steps = pasteSteps(tool, {
-    baseUrl, model, key: secret || "", api, share: !!share, sampleModel: share?.sampleModel, powershell,
+    baseUrl, model, key: secret || "", api, share: !!share, responsesWebsocket: share?.responsesWebsocket, sampleModel: share?.sampleModel, powershell,
   }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
   return (
     <div className="grid min-w-0 gap-3">

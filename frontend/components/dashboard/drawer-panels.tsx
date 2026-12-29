@@ -2389,6 +2389,26 @@ export function ShareImageRequestLogs({ shareId }: { shareId: string }) {
   );
 }
 
+function ResponsesTransport({ timing, zh }: { timing: NonNullable<ShareRequestLog["responsesTiming"]>; zh: boolean }) {
+  const mode = timing.transport;
+  const labels = {
+    ws_new: zh ? "新建连接" : "new connection", ws_reused: zh ? "复用连接 · 完整输入" : "reused · full input",
+    ws_delta: zh ? "复用连接 · 增量续接" : "reused · delta",
+    http_bridge: zh ? "上游长连接关闭或不适用" : "upstream WS off or not applicable",
+    http_capacity: zh ? "连接数已达上限，已回退" : "connection limit",
+    http_fallback: zh ? "握手未完成，已回退" : "handshake fallback",
+    http_timeout: zh ? "握手超时，已回退" : "handshake timeout",
+    http_cooldown: zh ? "握手冷却中，已回退" : "handshake cooldown",
+    http_size: zh ? "超出帧限制，已回退" : "frame too large",
+  };
+  const marks = [[zh ? "响应头" : "headers", timing.headersMs], [zh ? "创建" : "created", timing.createdMs],
+    [zh ? "首字或工具参数" : "first text or tool input", timing.contentMs], [zh ? "终态" : "terminal", timing.terminalMs]];
+  return <div className="grid gap-1 text-xs leading-5 text-slate-600">
+    <span>WS → HTTP/SSE → {mode ? (mode.startsWith("ws_") ? "WS" : "HTTP") : "?"} · {mode ? labels[mode] : (zh ? "上游未确认" : "upstream unknown")}</span>
+    <span>{marks.filter(([, ms]) => ms != null).map(([label, ms]) => `${label} ${ms} ms`).join(" · ")}</span>
+  </div>;
+}
+
 export function ShareRequestLogs({
   logs,
   testResults = [],
@@ -2448,6 +2468,7 @@ export function ShareRequestLogs({
                   <span>{log.providerName || log.providerId || "-"}</span>
                   <span>{log.requestedModel || log.requestModel || "-"}</span>
                   <ReportedClient family={log.clientFamily} version={log.clientVersion} agentKey={log.agentKey} />
+                  {log.responsesTiming && <ResponsesTransport timing={log.responsesTiming} zh={locale.startsWith("zh")} />}
                   {log.requestedReasoningEffort ||
                   log.effectiveReasoningEffort ? (
                     <span>

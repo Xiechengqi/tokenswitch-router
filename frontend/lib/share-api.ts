@@ -187,5 +187,8 @@ export async function getSharePageRequestLogs(signal?: AbortSignal) {
     }),
   );
   assertCurrentShareCredentials(started);
+  if (result.responsesTimings) {
+    for (const log of result.logs) log.responsesTiming = result.responsesTimings[log.requestId];
+  }
   return result.logs;
 }

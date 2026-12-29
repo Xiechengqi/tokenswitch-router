@@ -523,6 +523,31 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 
 Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POST 的请求上写入值 `1`，让新版 Client 对每一轮执行供应商的 WebSocket 开关。该标记只用于限制功能，无授权作用。Router 到 Client 每轮仍发送一个签名 HTTP POST 并接收 SSE，是否复用到上游的连接由 Client 决定。需同时升级 Client 才能执行该开关。
 
+#### 连接协商、续接与停止
+
+升级成功时返回实际的 `X-Codex-Websocket-Max-Message-Bytes`，取 Router 请求体配置和 8 MiB 中较小者。合并本地预热后再次检查大小。上游限制由 Client 按实际握手和最终帧另行检查。预热响应的本地 ID 只能用于该连接，不能发送给上游。
+
+当前安装的健康检查成功且只返回一个 `x-tokenswitch-internal-responses-session: v1` 时，才向该物理隧道发送可选的 `responsesSession`。V2 的签名覆盖连接号、路由代次、递增轮号及可选的 `interruptRequest`，沿用原来的身份、目标、时效、请求号和正文摘要。未协商时省略整个字段。外部请求不能用头部授予能力。旧服务器仍可处理完整请求。要升级现有安装，先升级 Client，再升级 Router 并完成隧道协商。
+
+直连和统一入口都在每轮复核授权。使用上轮 ID 的增量只允许原 Share、安装和路由代次。统一入口在新连接的首轮无法确认旧 ID 归属，直接返回 409。直连可以向握手时已确定的 Share 请求校验。其他 ID、模型变更或目标消失时返回 409，调用者应去掉父 ID，发送完整历史。未携带父 ID 的新链可以重新选路。已经派发的 WebSocket 轮次即使首事件之前遇到 502、超时或断线，也不自动转投另一 Share。上游可能已经产生用量，先核对请求记录。
+
+`response.cancel` 可省略 ID，携带时必须匹配活动响应。`response.interrupt` 只接受该响应 ID 和 `mode=discard_partial_items`。Router 通过签名的 `POST /_share-router/responses/interrupt` 在原 Client 上定位同一轮。请求正文只包含 `response_id`，控制操作使用新的请求号，`interruptRequest` 指向生成请求号。控制通道只转发真实确认，生成终态仍从原 SSE 传递。不支持时返回 `interrupt_not_supported`，确认丢失返回 `interrupt_acknowledgement_missing`。不能据此认定上游停止或免费。当前仍为单流，不开放 steer。
+
+#### Codex 配置与验证
+
+直连 Share 的连接弹窗通过 `GET /v1/shares/:share_id/responses-websocket` 检查访问权限和当前绑定。Client 的签名健康查询还需确认 Codex OAuth、两个开关和非零空闲池容量。满足条件时配置及复制内容都在对应供应商段生成 `supports_websockets = true`。统一入口无法确认全部目标时沿用 HTTP 配置。已有 CLI 配置需手动更新，回滚时删除该行并重新启动会话。
+
+Share 请求详情用本机单调时钟分别显示收到响应头、created、首个文本或工具参数、终态的累计耗时。中间一跳为签名 HTTP/SSE。上游模式来自 Client 内部标记，缺失时显示未确认。Router 按 Share 和请求编号关联最近一小时内最多 4096 条记录，重启后清空。计费日志不依赖这些临时数据。仅握手和本地预热不调用模型。真实两轮验证需显式确认费用。
+
+跨仓回归使用本地 Client 的 lib 测试二进制。运行 `cargo test --lib --no-run` 构建 Client 测试后，在 Router 仓库运行以下命令。用刚构建的可执行文件路径设置环境变量。
+
+```sh
+TOKENSWITCH_CLIENT_TEST_BIN=/path/to/target/debug/deps/tokenswitch_client-HASH \
+  cargo test --bin tokenswitch-router -- --ignored responses_paired_loopback --nocapture
+```
+
+该测试在回环地址串联 Router、Client 和模拟上游，直连及统一入口各测两个 URL，每条连接执行 20 轮，含工具回传和本地预热。生产启用前仍需另行核对真实账号的可用性、延迟和费用。
+
 ### 供应商模型策略与 Share 请求准入
 
 Client 在已绑定的供应商上发布 `modelPolicyScope`、`modelPolicySource` 和 `modelPolicy`。同一 Bundle 的全局规则适用于支持该模式的接口，独立规则按 App 生效。模板锁定透传的接口也可以配置名单。Router 的 Share 编辑器按签名绑定的 Bundle ID 分组。每个接口行显示 Owner 的开放选择和供应商的有效策略。全局共用在组内编辑一份策略，独立模式在接口行内编辑。只读及离线视图显示 Client 最近上报的值。每个 Bundle 复用一个 Client 表单，共用同一份供应商草稿、控制台票据和工作区权限。供应商按自身版本保存，再独立提交 Share 设置补丁。
