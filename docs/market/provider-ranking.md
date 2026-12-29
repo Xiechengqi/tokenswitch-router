@@ -41,8 +41,8 @@ Share 检测、观测日和速度共用同一组半开区间，含开始秒，�
 - Share 检测须由 `share_model_health_slots` 关联同一时段的 `share_model_probe_observations`。每位卖家每个观测编号只算一次，即使多个挂售、市场或 Share 命中。
 - 卖家可用率取[按天结算](../../src/share_daily/settle.rs)写入的 `share_daily_settlements`，和买家退款共用一份记录。按订阅的卖家汇总含今天在内的近 90 个 UTC 日，只计 `kind='paid'`、买家与卖家不同、`service_seconds > 0` 的行。全程中断也算。几个买家同时受影响时分别累计。排名和“我的排名”只累计卖家断线秒数。
 - 只有 `down_seconds > 0` 才按 `(share_id, started_ms)` 查平台断线。服务从 UTC 当天零点和批次生效时间 `applied_ms` 中较晚的时刻开始，持续 `service_seconds` 秒。把平台断线与该区间重叠的毫秒数相加，取整秒，从该行 `down_seconds` 中扣除，最低为 0。服务秒数不变。
-- 平台断线包括 Router 停机（`router_gap`）和[确认由重启造成的离线](../share-market/daily-quota.md#平台停机和重启)（`router_restart`）。只有停机前在线的 Client 在上次判断前 20 秒至启动后 3 分钟内开始离线，且在启动后 5 分钟内恢复，才参与判断。受影响的 Client 须占原在线数至少一半，且至少两台、分属至少两个卖家。证据不足时整段算卖家的。
-- 历史 `router_gap` 直接排除。没有启动记录的历史离线不补判。买家按全部中断时间照常退款，结算记录、佣金和提前退出计时不变。
+- [平台断线](../share-market/daily-quota.md#平台停机和重启)包括 Router 停机（`router_gap`）、确认由重启造成的离线（`router_restart`）和网站入口故障（`router_entry`）。公网检测未转交给 Client、同一隧道直连正常且没有卖家故障时，入口中断不扣卖家可用率。责任切换时只扣卖家那一段。
+- 历史 `router_gap` 直接排除。没有启动记录的历史离线不补判。入口故障规则上线前的中断记录和已结算的日期不改。买家按全部中断时间照常退款，佣金和提前退出计时不变。
 - 服务秒数合计满 24 小时，才计算可用率 `1 − SUM(卖家断线秒数) / SUM(service_seconds)`。Share 得分为检测成功率的 95% Wilson 置信下界乘以可用率。卖家断线时即使没有检测结果，也会扣分。只有结算时直接用可用率。没有足够结算时只用检测下界。仅在 Token 市场挂售的 Share 没有按天中断记录，仍只提供检测样本。
 - Client 使用 `online_client_probes` 在线率的 95% Wilson 置信下界。两类得分都有时 Share 占 70%，Client 占 30%。只有一类时用该类。观测日仍取 Share 检测和 Client 探测所在 UTC 日期的并集，结算不增加观测日。
 - TTFT 和 TPS 使用近 30 天成功、完整结束的流式请求，排除健康检查，按请求编号去重。TPS 是单个请求的输出 Token 除以总耗时，还要求实际用量。`sampleCount` 是 TTFT 样本数。两项仅供参考，不影响排名。
@@ -104,7 +104,7 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 - 采样结果只保存在内存中，采样失败保留上一次结果。发布时将数量写入 `metrics_json` 供列表使用，详情按请求时的在售挂售和最近采样统计。读取采样时还没有结果或结果已超过 5 分钟，就省略该字段。旧代次也省略。字段缺省时页面沿用挂售数，已知为 0 时列表显示灰点。Token 筛选始终按是否有挂售判断。
 - 列表和详情的 `quality.shareServiceSeconds`、`quality.shareDownSeconds` 是该代次的付费服务和卖家断线秒数。累计不足 24 小时或旧代次缺少字段时两者都为 0。此时不显示可用率，正式排名行仍显示服务质量。v5 只和 v5 比较名次升降。
 - `dailySupply` 每行提供挂售 `id`、`shareName`、`providerIdentity`、`availableDailyUsd`、`totalDailyUsd`、`minDailyUsd`、`rateMilli`、`whole` 和 `available`。新增的 `uptimeMilli` 是商店[近 7 天可用率](../../src/share_daily/outage.rs)的千分值，平台断线视为可用，观测不足一小时为 `null`。`steady` 沿用商店的 `STEADY`，无数据时为真，为假时显示“常中断”。这两个字段仅用于详情展示和排序。旧车位和 Client 仍分别使用 `shareSupply`、`clientSupply`。Token 只给数量。
-- 个人接口的 `downtime` 仅含登录卖家近 90 天扣除平台停机和重启后仍有断线的 Share，按卖家断线秒数降序取前 3 个。每行只含 `shareName`、`downSeconds` 和 `serviceSeconds`。排名无中断数据时返回空数组。“我的排名”在卖家可用率低于 99.5% 时显示总时长和明细，并链接到 Share 市场的挂售页。
+- 个人接口的 `downtime` 仅含登录卖家近 90 天扣除平台断线后仍有断线的 Share，按卖家断线秒数降序取前 3 个。每行只含 `shareName`、`downSeconds` 和 `serviceSeconds`。排名无中断数据时返回空数组。“我的排名”在卖家可用率低于 99.5% 时显示总时长和明细，并链接到 Share 市场的挂售页。
 - 公开 Share 名取不含邮箱的子域名，缺失或含 `@` 时由挂售编号派生匿名标签。公开响应不含邮箱、用户 ID、买家明细、中断原因、余额、合同金额或收入。
 - 公开接口使用强 ETag 和 `public, max-age=60, stale-while-revalidate=300`。列表缓存按代次、官方配置、档案数量和更新时间失效。个人接口使用 `private, no-store`。
 - 公开名仍为 2–32 个字符，折叠空白，忽略大小写判重。不能包含邮箱、链接、控制字符或冒用官方及系统名称。改名写入身份事件。

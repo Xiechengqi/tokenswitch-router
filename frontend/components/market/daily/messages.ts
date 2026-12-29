@@ -245,6 +245,8 @@ export function shareReason(reason: string | null | undefined, w: Words, reset?:
         : w("账号的官方限额用完，等上游重置", "The account has reached its official limit. Wait for it to reset");
     case "share_offline":
       return w("暂时离线", "Offline right now");
+    case "router_entry":
+      return w("网站入口暂时连不上，请稍后再试", "The site is temporarily unreachable. Please try again later.");
     case "outage":
     case "model_unavailable":
       return w("正在中断，恢复后可买", "Down right now");
@@ -323,12 +325,10 @@ export function limitWarning(
 
 /** What an administrator reads next to a recorded outage. */
 export function outageReason(reason: string, w: Words) {
+  if (reason.startsWith("router_")) return sellerCause(reason, null, w, String).label;
   switch (reason) {
     case "requests_failing":
       return w("买家请求连续失败", "Buyers' requests kept failing");
-    case "router_gap":
-    case "router_restart":
-      return sellerCause(reason, null, w, String).label;
     case "share_offline":
       return w("Client 离线", "The Client was offline");
     case "model_unavailable":

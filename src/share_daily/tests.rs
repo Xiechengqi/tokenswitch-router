@@ -10,6 +10,7 @@ mod connection;
 mod content_changes;
 mod day_usage;
 mod downtime;
+mod entry;
 mod interruptions;
 mod listings;
 mod performance;

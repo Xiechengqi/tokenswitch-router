@@ -8,6 +8,8 @@ use serde_json::json;
 mod lookup;
 use lookup::Facts;
 
+pub(super) const RETRY_SOON: Duration = Duration::from_secs(60);
+
 const MARKET: &str = "/share-market/";
 const MINE: &str = "/share-market/?view=mine";
 const TIMEOUT: &str = "share_response_timeout";
@@ -326,6 +328,33 @@ pub(super) enum Cause {
     Blocked,
     History,
     Http(u16),
+}
+
+pub(super) fn retry_soon(r: &Response, wait: Option<Duration>, cause: Option<&Cause>) -> bool {
+    let status = r.status();
+    model_route_status_is_failoverable(status)
+        && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && !r
+            .headers()
+            .get_all("x-should-retry")
+            .iter()
+            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"false"))
+        && !r
+            .headers()
+            .get_all("x-tokenswitch-upstream-sent")
+            .iter()
+            .any(|v| v == "0")
+        && wait.is_none_or(|duration| duration <= RETRY_SOON)
+        && match cause {
+            Some(Cause::Account(a)) => {
+                a.reason == AccountReason::Limit
+                    && a.reset.is_some_and(|at| {
+                        at - Utc::now().timestamp_millis() <= RETRY_SOON.as_millis() as i64
+                    })
+            }
+            None | Some(Cause::Http(_)) => true,
+            _ => false,
+        }
 }
 
 #[derive(Clone)]
@@ -830,12 +859,13 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
             if let Some(at) = limit.reset {
                 details["resetsAt"] = json!(at);
                 let remaining = at - now;
-                if remaining > 60_000 {
+                let long_wait = remaining > RETRY_SOON.as_millis() as i64;
+                if long_wait {
                     r.headers_mut()
                         .insert("x-should-retry", HeaderValue::from_static("false"));
                 }
                 // A Share in cooldown was not asked, so it gave no advice of its own.
-                if remaining > 60_000 || !r.headers().contains_key(header::RETRY_AFTER) {
+                if long_wait || !r.headers().contains_key(header::RETRY_AFTER) {
                     r.headers_mut().insert(
                         header::RETRY_AFTER,
                         HeaderValue::from((remaining.max(1) + 999) / 1000),

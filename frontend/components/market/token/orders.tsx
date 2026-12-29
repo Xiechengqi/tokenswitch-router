@@ -947,7 +947,7 @@ export function Details({
               v ? (
                 <React.Fragment key={k}>
                   <dt className="text-slate-600">{k}</dt>
-                  <dd className="break-all text-right tabular-nums">{v}</dd>
+                  <dd className="break-words text-right tabular-nums">{v}</dd>
                 </React.Fragment>
               ) : null,
             )}
@@ -1142,7 +1142,7 @@ function SchedulingMetrics({ stats: s }: { stats: SchedulingStats }) {
                 key={JSON.stringify([f.model, f.supplier, f.effect, f.reason])}
                 className="flex flex-wrap justify-between gap-x-2"
               >
-                <span className="break-all">
+                <span className="min-w-0 break-words">
                   {providerName(f.supplier, w)} · {f.model} · {labels[f.reason] ?? f.reason} ·{" "}
                   {labels[f.effect] ?? f.effect}
                 </span>

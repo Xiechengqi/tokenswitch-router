@@ -23,6 +23,8 @@ pub struct MetricsSnapshot {
     pub entries: Option<[crate::entry_health::Entry; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<crate::database_watch::Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_lock: Option<crate::database_lock::Snapshot>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stopped_tasks: Vec<StoppedTaskView>,
     pub clients: Option<ClientMetricsSnapshot>,

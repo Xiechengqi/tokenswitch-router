@@ -50,13 +50,13 @@ fn classify(status: StatusCode) -> Verdict {
     }
 }
 
-pub(crate) async fn send_request(
+pub(crate) fn request(
     client: &Client,
     base: &str,
     installation: &str,
     secret: &str,
     direct: bool,
-) -> Result<reqwest::Response, reqwest::Error> {
+) -> reqwest::RequestBuilder {
     let mut request = client
         .get(format!("{base}{PATH}"))
         .header("X-Share-Router-Probe", "1");
@@ -66,15 +66,7 @@ pub(crate) async fn send_request(
             .timeout(Duration::from_secs(2));
     }
     // Never replay a signed request, including its nonce, on another path.
-    let request = crate::ctl_client::authorize_control_request(
-        request,
-        "GET",
-        PATH,
-        installation,
-        secret,
-        &[],
-    );
-    request.send().await
+    crate::ctl_client::authorize_control_request(request, "GET", PATH, installation, secret, &[])
 }
 
 async fn send(
@@ -84,7 +76,10 @@ async fn send(
     secret: &str,
     direct: Option<&RouteEntry>,
 ) -> Verdict {
-    match send_request(client, base, installation, secret, direct.is_some()).await {
+    match request(client, base, installation, secret, direct.is_some())
+        .send()
+        .await
+    {
         Ok(response) => {
             let verdict = classify(response.status());
             if verdict == Verdict::Success

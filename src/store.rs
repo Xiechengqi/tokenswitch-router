@@ -51,6 +51,7 @@ use crate::abuse::{ShareBanDecision, ShareClientBan, ShareClientBanPage};
 use crate::alerting::models::OperatorAlertSignal;
 use crate::config::{Config, DatabaseMode, tunnel_domain_host};
 use crate::ctl_client::authorize_control_request;
+use crate::database_lock::DatabaseLock;
 use crate::error::AppError;
 use crate::key_errors::{KeyError, KeyLookup};
 use crate::models::{
@@ -1071,7 +1072,7 @@ pub struct AppStore {
     pub(crate) token_market_rejections: Arc<crate::token_market::spend::Rejections>,
     pub(crate) token_market_readiness: Arc<crate::token_market::listing_notices::Readiness>,
     metrics_enabled: bool,
-    pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<DatabaseLock>,
     presence: Arc<presence::Presence>,
     client_web_sessions: Arc<Mutex<client_web_sessions::WindowSessions>>,
     /// Shared by all Store clones: configuration commits fence late outcomes.
@@ -1941,7 +1942,7 @@ impl AppStore {
             token_market_rejections: Arc::default(),
             token_market_readiness: Arc::default(),
             metrics_enabled: config.metrics.enabled,
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(DatabaseLock::new(conn)),
             presence: Arc::default(),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
@@ -2227,7 +2228,7 @@ impl AppStore {
             token_market_rejections: Arc::default(),
             token_market_readiness: Arc::default(),
             metrics_enabled: true,
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(DatabaseLock::new(conn)),
             presence: Arc::default(),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),

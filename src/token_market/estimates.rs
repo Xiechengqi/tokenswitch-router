@@ -165,7 +165,7 @@ fn page(
 }
 
 async fn sample(
-    conn: &tokio::sync::Mutex<Connection>,
+    conn: &crate::database_lock::DatabaseLock,
     model: &str,
     price: &ModelPrice,
     end: i64,

@@ -33,9 +33,75 @@ fn pay(c: &Connection, lot: &Lot, ts: i64) -> Result<()> {
 }
 
 #[test]
+fn rollout_preserves_old_offline_rows_and_every_column_of_settled_days() {
+    let (c, _) = first_day(outage::OFFLINE);
+    let history = || {
+        [
+            "SELECT * FROM share_daily_outages WHERE ended_ms IS NOT NULL AND started_ms<?1",
+            "SELECT * FROM share_daily_settlements WHERE settled_ms<=?1",
+        ]
+        .map(|sql| {
+            let data = rows(&c, sql, params![AT], |r| {
+                (0..r.column_count())
+                    .map(|i| r.get::<_, crate::db::types::Value>(i))
+                    .collect::<crate::db::Result<Vec<_>>>()
+            })
+            .unwrap();
+            assert_eq!(data.len(), 1);
+            data
+        })
+    };
+    let before = history();
+    let now = AT + MINUTE_MS;
+    outage::judge_for_test(&c, SHARE, Some(outage::OFFLINE), None, 0, AT + 1);
+    c.execute(
+        "INSERT INTO share_health_checks(share_id,checked_at,is_healthy,status,reason)
+        VALUES(?1,?2,0,'unhealthy','probe_public_transport')",
+        params![SHARE, now / 1000],
+    )
+    .unwrap();
+    outage::evaluate(&c, SHARE, now).unwrap();
+    assert_eq!(history(), before);
+    assert_eq!(
+        outage::current(&c, SHARE).unwrap(),
+        Some((now, outage::ROUTER_ENTRY.into()))
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT ended_ms FROM share_daily_outages WHERE started_ms=?1 AND reason=?2",
+            params![AT + 1, outage::OFFLINE],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        now
+    );
+}
+
+#[test]
 fn identical_buyer_refunds_only_platform_outages_restore_the_sellers_net() {
-    for reason in [outage::ROUTER_GAP, outage::ROUTER_RESTART, outage::OFFLINE] {
+    for reason in outage::PLATFORM_REASONS
+        .into_iter()
+        .chain([outage::OFFLINE])
+    {
         let (c, l) = first_day(reason);
+        let platform = reason != outage::OFFLINE;
+        assert_eq!(outage::is_platform(reason), platform);
+        assert_eq!(
+            outage::buyer_reason(reason),
+            if platform { "platform" } else { "offline" }
+        );
+        assert_eq!(
+            outage::uptime(&c, SHARE, START, END).unwrap(),
+            Some(if platform { 1000 } else { 750 })
+        );
+        assert_eq!(
+            outage::uptime_days(&c, SHARE, START, END).unwrap()[6],
+            Some(if platform { 1000 } else { 750 })
+        );
+        assert_eq!(
+            outage::seller_spans(&c, SHARE, START).unwrap().is_empty(),
+            platform
+        );
         let back = FEE / 4;
         let seller = if reason == outage::OFFLINE {
             net(&l, back)

@@ -32,6 +32,7 @@ export default {
  "providerStanding.start.host": "Rent out a Client",
  "providerStanding.start.share": "List a Share",
  "providerStanding.start.title": "Start selling",
+ "providerStanding.start.token": "Sell on the Token market",
  "providerStanding.title": "Your ranking",
  "providerStanding.viewListings": "View listings",
  "providerStanding.viewRanking": "View in ranking",

@@ -454,7 +454,10 @@ fn summary(
                 &s.installation,
                 ts,
                 Some(&s.buyer),
-                outage.as_ref().map(|o| o.0)
+                outage
+                    .as_ref()
+                    .filter(|(_, reason)| !outage::is_platform(reason))
+                    .map(|o| o.0)
             )?);
         }
         let mut latest=c.query_row(

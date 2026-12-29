@@ -1096,6 +1096,7 @@ export type UsageDailyBucket = UsageTokenTotals & {
 
 export type UsageCallerRow = UsageTokenTotals & {
   email: string;
+  kind?: "tokenMarket" | "owner";
 };
 
 export type UsageShareRow = UsageTokenTotals & {
@@ -1116,6 +1117,7 @@ export type AccountUsageResponse = UsageTokenTotals & {
 export type ProviderShareUsage = UsageTokenTotals & {
   shareId: string;
   shareName?: string;
+  subdomain?: string;
   models: UsageModelRow[];
   callers?: UsageCallerRow[];
 };
@@ -2732,6 +2734,21 @@ export type MetricsSnapshot = {
   router: RouterMetricsStatus;
   entries?: RouterEntry[];
   database?: { lastWaitMs: number; hourMaxMs: number } | { since: number };
+  databaseLock?: {
+    since: number;
+    windowSecs: number;
+    busyRatio: number;
+    heldMs: number;
+    waitedMs: number;
+    top: {
+      location: string;
+      count: number;
+      heldMs: number;
+      maxMs: number;
+      maxAt: number;
+      waitedMs: number;
+    }[];
+  };
   stoppedTasks?: { nameZh: string; nameEn: string; stoppedAt: number; autoRestart: boolean }[];
   clients: ClientMetricsSnapshot | null;
   llm: LlmMetricsSnapshot | null;

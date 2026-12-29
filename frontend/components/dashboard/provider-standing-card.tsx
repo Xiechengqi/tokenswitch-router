@@ -3,13 +3,13 @@
 /* Hallmark · component: Provider standing · genre: modern-minimal · theme: existing Router system
  * states: loading · error · not a Provider · not listed · collecting · ranked · renaming · saved
  * Where a Provider stands in the public ranking, and the name it is shown
- * under. Someone who is not selling yet gets the two ways to start instead.
+ * under. Someone who is not selling yet gets the three ways to start instead.
  */
 
 import * as React from "react";
 import Link from "next/link";
 import { Button } from "@heroui/react";
-import { ArrowUpRight, Loader2, Pencil, Server, Share2, Trophy } from "lucide-react";
+import { ArrowUpRight, Coins, Loader2, Pencil, Server, Share2, Trophy } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { AccountInlineLoading, AccountSectionError } from "@/components/dashboard/account-section";
 import {
@@ -22,7 +22,7 @@ import { formatBasisPointScore, isFormallyRanked, standingDowntime } from "@/com
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { forcedRefundText } from "@/components/market/daily/model";
 import { ApiError, getMyMarketProvider, updateMyMarketProviderDisplayName } from "@/lib/api";
-import { clientMarketAddHostHref, providerRankingHref, shareMarketHref } from "@/lib/dashboard-nav";
+import { clientMarketAddHostHref, DASHBOARD_TOKEN_MARKET_PATH, providerRankingHref, shareMarketHref } from "@/lib/dashboard-nav";
 import type { MyMarketProvider } from "@/lib/types";
 
 const NAME_ERROR_CODES = [
@@ -72,7 +72,7 @@ export function ProviderStandingCard() {
   const profile = view.profile;
   if (!profile) {
     return (
-      <section className="grid gap-4 rounded-xl border border-border bg-card p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+      <section className="grid gap-4 rounded-xl border border-border bg-card p-5 xl:grid-cols-[minmax(0,1fr)_auto] xl:items-center">
         <div className="grid gap-1">
           <h3 className="text-base font-semibold">{t("providerStanding.start.title")}</h3>
           <p className="max-w-2xl text-sm leading-6 text-muted-foreground">{t("providerStanding.start.body")}</p>
@@ -84,6 +84,13 @@ export function ProviderStandingCard() {
           >
             <Share2 className="h-4 w-4" aria-hidden="true" />
             {t("providerStanding.start.share")}
+          </Link>
+          <Link
+            href={`${DASHBOARD_TOKEN_MARKET_PATH}?view=selling`}
+            className="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-300 px-4 text-sm font-medium text-foreground outline-none transition-colors hover:border-slate-400 hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <Coins className="h-4 w-4" aria-hidden="true" />
+            {t("providerStanding.start.token")}
           </Link>
           <Link
             href={clientMarketAddHostHref()}

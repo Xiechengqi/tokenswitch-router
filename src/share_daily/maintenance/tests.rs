@@ -30,6 +30,25 @@ fn count(c: &Connection, who: &str, action: &str) -> i64 {
 }
 
 #[test]
+fn a_platform_outage_cannot_make_the_owners_plan_overdue() {
+    let (c, ts) = super::super::tests::maintenance_market();
+    let end = ts + HOUR_MS;
+    c.execute("INSERT INTO market_maintenance(id,installation_id,seller,request_key,start_ms,end_ms,reason,status,created_ms,updated_ms)
+        VALUES('plan','client-a','seller','planned-work',?1,?2,'upgrade','open',?1,?1)",params![ts,end]).unwrap();
+    c.execute(
+        "INSERT INTO share_daily_outages VALUES('share-a',?1,NULL,'share_offline')",
+        params![ts],
+    )
+    .unwrap();
+    assert_eq!(api::plan(&c, "client-a", end).unwrap()["overdue"], true);
+    for cause in outage::PLATFORM_REASONS {
+        c.execute("UPDATE share_daily_outages SET reason=?1", params![cause])
+            .unwrap();
+        assert!(api::plan(&c, "client-a", end).unwrap().is_null());
+    }
+}
+
+#[test]
 fn combine_paid_shares_seats_and_leases_respect_preferences_and_limit_edits() {
     let (c, ts) = super::super::tests::maintenance_market();
     let at = time(ts).unwrap();
