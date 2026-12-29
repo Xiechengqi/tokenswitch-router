@@ -416,7 +416,7 @@ function WorkspaceLinks({ lease, items, connect }: {
   const { t } = useLocaleText();
   const [all, setAll] = React.useState(false);
   return <div className="grid min-w-0 gap-2 rounded-lg bg-slate-50 p-2.5 text-xs">
-    <div className="flex min-w-0 items-center gap-1 border-b border-slate-200 pb-2">
+    <div className={cn("flex min-w-0 items-center gap-1", (items.length > 0 || !lease.setup) && "border-b border-slate-200 pb-2")}>
       <a href={workspaceEntry(lease.leaseId)} target="_blank" rel="noopener noreferrer"
         title={t("workspace.newTab")} aria-label={t("workspace.newTab")}
         className={cn("flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded px-1 text-slate-800 hover:underline", focusRing)}>
@@ -433,7 +433,7 @@ function WorkspaceLinks({ lease, items, connect }: {
     </div>
     {items.length ? <>
       {(all ? items : items.slice(0, 2)).map(share => <div key={share.shareId} className="flex min-w-0 items-center gap-2">
-        <span className="min-w-0 flex-1 truncate">{share.shareName || share.subdomain}</span>
+        <span className="min-w-0 flex-1 truncate">{share.subdomain || share.shareName}</span>
         <Button variant="outline" size="sm" isDisabled={shareOperationalSummary(share).state === "disabled"}
           onPress={() => connect(share)}>{t("dashboard.connect")}</Button>
       </div>)}

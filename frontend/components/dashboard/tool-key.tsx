@@ -16,6 +16,7 @@ export function ToolKey({ credentials: c, name, onCopied }: { credentials: Crede
   const [paste, setPaste] = React.useState(false);
   const [unknown, setUnknown] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
+  const created = React.useRef(false);
   const secret = c.secret?.tool === name ? c.secret : undefined;
   if (!c.matchesActor) return null;
   if (c.loading) return <p className={muted}>{t("common.loading")}</p>;
@@ -23,6 +24,7 @@ export function ToolKey({ credentials: c, name, onCopied }: { credentials: Crede
   const generate = () => task.run(async () => {
     const { apiToken } = await createShareKey({ name, shareIds: c.shareId ? [c.shareId] : [], dailyLimitPicos: null, expiresMs: null });
     if (!c.isCurrent()) return;
+    created.current = true;
     c.setSecret({ value: apiToken, tool: name, created: true });
     try {
       await navigator.clipboard.writeText(apiToken);
@@ -31,7 +33,10 @@ export function ToolKey({ credentials: c, name, onCopied }: { credentials: Crede
       onCopied?.();
     } catch { setCopied(false); }
   });
-  if (secret?.created) return <div className="grid min-w-0 gap-1">
+  // The button that had the focus is gone now. Left on the page, it would put
+  // Escape and Tab outside the dialog.
+  if (secret?.created) return <div role="group" aria-label={name + " · API Key"} tabIndex={-1} className="grid min-w-0 gap-1 outline-none"
+    ref={node => { if (node && created.current) { created.current = false; node.focus({ preventScroll: true }); } }}>
     <CopyValue label={name + " · API Key"} value={secret.value} secret="visible" onCopied={onCopied} />
     <p role="status" className={muted}>{!task.busy && sentences(t(copied ? "account.apiKeys.copied" : "account.apiKeys.manual"), t("account.apiKeys.once"))}</p>
   </div>;
