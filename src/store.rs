@@ -33003,10 +33003,13 @@ fn model_route_cooldowns(
             .map(|a| a.deferred(&route.id, targets.clone().map(String::as_str)))
             .unwrap_or_default();
         for target in targets {
-            let Some(info) = breakers
-                .scoped_cooldown(&route.id, &account, target)
-                .or_else(|| deferred.get(target.as_str()).copied())
-            else {
+            let scoped = breakers.scoped_cooldowns(&route.id, &account, target);
+            let cooldown = if answers.is_some() {
+                scoped.rules_view
+            } else {
+                scoped.wait
+            };
+            let Some(info) = cooldown.or_else(|| deferred.get(target.as_str()).copied()) else {
                 continue;
             };
             cooldowns.push(crate::models::ModelRouteCooldown {

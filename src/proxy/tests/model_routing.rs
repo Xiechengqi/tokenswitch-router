@@ -6,6 +6,7 @@ mod agent_layers;
 mod answers;
 mod codex_catalog;
 mod daily_queue;
+mod last_resort;
 mod model_lists;
 mod no_model;
 mod no_response;
@@ -606,19 +607,39 @@ async fn model_route_image_stream_forwards_to_every_target_and_counts_retries() 
 }
 
 #[tokio::test]
-async fn model_route_queue_fails_closed_when_every_target_is_skipped() {
-    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+async fn model_route_queue_tries_cooling_targets_in_order_until_one_answers() {
+    let mut statuses = [StatusCode::BAD_GATEWAY; 6];
+    statuses[3] = StatusCode::OK;
+    let f = QueueFixture::new([true; 6], statuses).await;
     for index in 0..6 {
         f.open(index);
     }
-    let response = f.request().await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["code"], "user_model_route_target_unavailable");
-    assert_eq!(f.counts(), vec![0; 6]);
+    assert_eq!(f.request().await.status(), 200);
+    assert_eq!(f.counts(), [1, 1, 1, 1, 0, 0]);
+    assert_eq!(
+        f.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    assert_eq!(
+        f.quota_attempts()
+            .await
+            .iter()
+            .map(|a| (a.position, a.outcome, a.status_code))
+            .collect::<Vec<_>>(),
+        [
+            (4, "breaker_open", None),
+            (5, "breaker_open", None),
+            (0, "response", Some(502)),
+            (1, "response", Some(502)),
+            (2, "response", Some(502)),
+            (3, "response", Some(200)),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -908,7 +929,7 @@ async fn model_route_queue_model_blocked_and_runtime_skip_have_stable_error_prio
         )
         .await
         .unwrap();
-    f.open(5);
+    f.rate_limit(5, 60).await;
     assert_eq!(f.request().await.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(f.counts(), vec![0; 6]);
 }

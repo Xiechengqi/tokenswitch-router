@@ -88,6 +88,7 @@ mod request_moderation;
 mod route_affinity;
 mod route_answers;
 mod route_breaker;
+mod router_log;
 mod run_health;
 mod scheduling_signals;
 mod schema;
@@ -182,7 +183,7 @@ async fn main() -> Result<()> {
     let env_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
         .from_env_lossy();
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    let log_queue = router_log::init(env_filter);
 
     let config = Config::from_env();
     validate_runtime_config(&config)?;
@@ -197,6 +198,7 @@ async fn main() -> Result<()> {
         );
     }
     let _process_lock = crate::process_lock::ProcessLock::acquire(&config.data_dir)?;
+    let _log_worker = log_queue.start(&config.data_dir);
     let metrics = MetricsRegistry::new(config.metrics.clone());
     let background_task_health = metrics.run_health.clone();
     let run = background_task_health
@@ -240,7 +242,7 @@ async fn main() -> Result<()> {
         data_dir = %config.data_dir.display(),
         db_mode = config.database.mode.as_str(),
         db_path = %config.database.path.display(),
-        turso_url = config.database.turso_url.as_deref().unwrap_or("-"),
+        turso_url = %router_log::log_path(config.database.turso_url.as_deref().unwrap_or("-")),
         db_sync_interval_secs = config.database.sync_interval_secs,
         env_path = %env_path.display(),
         use_localhost = config.use_localhost,

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
-use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Instant;
@@ -35,9 +34,9 @@ use crate::admin::{
     upgrade::{UpgradeLogEntry, UpgradeStatus, UpgradeTaskSnapshot},
     upgrade_download::{UpgradeDownloadOptions, settings as upgrade_settings},
     version::{
-        BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, SERVICE_LOG_PATH, SERVICE_UNIT, ServiceManager,
-        VersionResponse, build_info, detect_service_status, ensure_binary_writable,
-        fetch_latest_release_meta, uptime_secs_from,
+        BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, SERVICE_UNIT, ServiceManager, VersionResponse,
+        build_info, detect_service_status, ensure_binary_writable, fetch_latest_release_meta,
+        uptime_secs_from,
     },
 };
 use crate::client_meta::extract_client_metadata;
@@ -91,6 +90,7 @@ use crate::proxy::{
     with_unified_api_cors,
 };
 use crate::recent_traffic::{RecentRequestEvent, RecentTrafficSnapshot};
+use crate::router_log::{self, Scope as LogScope};
 use crate::scheduling_signals::{
     ShareFeedbackKind, ShareFeedbackRequest, ShareFeedbackResponse, ShareHeadroomEntry,
     ShareHeadroomRequest, ShareHeadroomResponse,
@@ -839,6 +839,7 @@ pub fn router(state: ServerState) -> Router {
             "/v1/admin/upgrade/skip-idle-wait",
             post(admin_upgrade_skip_idle_wait),
         )
+        .route("/v1/admin/logs/router", get(admin_router_log_history))
         .route("/v1/admin/logs/router/tail", get(admin_router_log_tail))
         .route(
             "/v1/admin/logs/router/download",
@@ -4721,29 +4722,41 @@ pub(crate) async fn resolve_my_model_routing(
             Some(crate::store::ModelRoutePrimaryUnavailable::Missing) => "missing",
             Some(crate::store::ModelRoutePrimaryUnavailable::AppUnavailable) => "app_unavailable",
             Some(crate::store::ModelRoutePrimaryUnavailable::Unauthorized) => "unauthorized",
-            None if state
-                .store
-                .route_breakers
-                .scoped_cooldown(&resolution.route_id, &account, &target_share_id)
-                .is_some_and(|c| c.rejecting) =>
-            {
-                "circuit_open"
+            None => {
+                let cooldowns = state.store.route_breakers.scoped_cooldowns(
+                    &resolution.route_id,
+                    &account,
+                    &target_share_id,
+                );
+                let rejecting = cooldowns.wait.is_some_and(|c| c.rejecting);
+                if rejecting && cooldowns.last_resort.is_none() {
+                    "circuit_open"
+                } else if !state
+                    .proxy
+                    .route_by_share_id(&target_share_id)
+                    .await
+                    .is_some_and(|route| route.subdomain() == subdomain)
+                {
+                    "offline"
+                } else if rejecting {
+                    "last_resort"
+                } else {
+                    "eligible"
+                }
             }
-            None if !state
-                .proxy
-                .route_by_share_id(&target_share_id)
-                .await
-                .is_some_and(|route| route.subdomain() == subdomain) =>
-            {
-                "offline"
-            }
-            None => "eligible",
         };
         response.candidates.push(UserModelRoutingResolveCandidate {
             target_share_id,
             position,
             status,
         });
+    }
+    if response.candidates.iter().any(|c| c.status == "eligible") {
+        for candidate in &mut response.candidates {
+            if candidate.status == "last_resort" {
+                candidate.status = "circuit_open";
+            }
+        }
     }
     // The real request fails closed here: report the error it would return.
     let no_reachable_backup = resolution
@@ -5229,6 +5242,7 @@ fn ui_asset_response(asset: &'static ui_assets::UiAsset, req: &Request) -> Optio
 mod tests {
     use super::*;
     use chrono::Utc;
+    use std::io::Read;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5253,6 +5267,55 @@ mod tests {
             }
         }
         (dir, state)
+    }
+
+    #[test]
+    fn router_log_queries_accept_only_known_scopes_and_no_filenames() {
+        for arg in ["scope=unknown", "filename=router.log", "path=../secret"] {
+            let uri = format!("/?{arg}").parse().unwrap();
+            assert!(Query::<RouterLogQuery>::try_from_uri(&uri).is_err());
+            assert!(Query::<RouterLogTailQuery>::try_from_uri(&uri).is_err());
+            assert!(Query::<RouterLogDownloadQuery>::try_from_uri(&uri).is_err());
+        }
+        let query = Query::<RouterLogQuery>::try_from_uri(&"/".parse().unwrap()).unwrap();
+        assert_eq!(query.scope, LogScope::Problems);
+    }
+
+    #[tokio::test]
+    async fn router_logs_require_admin_for_history_event_source_and_download() {
+        let (_dir, state) = llm_metrics_state().await;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer visitor".parse().unwrap());
+        assert!(matches!(
+            admin_router_log_history(
+                State(state.clone()),
+                headers.clone(),
+                Query(RouterLogQuery::default())
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            admin_router_log_tail(
+                State(state.clone()),
+                HeaderMap::new(),
+                Query(RouterLogTailQuery {
+                    scope: LogScope::All,
+                    access_token: Some("visitor".into())
+                })
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            admin_router_log_download(
+                State(state),
+                headers,
+                Query(RouterLogDownloadQuery::default())
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
     }
 
     #[tokio::test]
@@ -10639,12 +10702,48 @@ fn sse_event_from_entry(entry: &UpgradeLogEntry) -> Event {
         .data(serde_json::to_string(entry).unwrap_or_default())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RouterLogQuery {
+    scope: LogScope,
+    q: String,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn read_router_log<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|err| AppError::Internal(format!("router log reader failed: {err}")))?
+}
+
+async fn admin_router_log_history(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<RouterLogQuery>,
+) -> Result<Json<router_log::History>, AppError> {
+    require_admin_session(&state, &headers).await?;
+    let dir = router_log::directory(&state.config.data_dir);
+    read_router_log(move || {
+        router_log::history(
+            &dir,
+            query.scope,
+            &query.q,
+            query.before.as_deref(),
+            query.limit.unwrap_or(200),
+        )
+        .map(Json)
+    })
+    .await
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct RouterLogTailQuery {
-    /// Fallback bearer for EventSource (no header support). Use HTTPS in
-    /// production; tokens are short-lived (auth_session_ttl_secs).
-    #[serde(default)]
+    scope: LogScope,
+    // EventSource cannot set an Authorization header.
     access_token: Option<String>,
 }
 
@@ -10654,146 +10753,65 @@ async fn admin_router_log_tail(
     Query(query): Query<RouterLogTailQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, AppError> {
     require_admin_for_stream(&state, &headers, query.access_token.as_deref()).await?;
+    let mut tail =
+        router_log::Tail::new(router_log::directory(&state.config.data_dir), query.scope);
     let stream = async_stream::stream! {
-        let path = SERVICE_LOG_PATH.to_string();
-        let mut offset = 0u64;
-        let mut partial = String::new();
-        let mut missing_reported;
-
-        match read_last_log_lines(&path, 100) {
-            Ok((lines, next_offset)) => {
-                offset = next_offset;
-                missing_reported = false;
-                yield Ok(router_log_event("ready", serde_json::json!({
-                    "path": path,
-                    "tailLines": lines.len(),
-                })));
-                for line in lines {
-                    yield Ok(router_log_line_event(&line, true));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                missing_reported = true;
-                yield Ok(router_log_event("missing", serde_json::json!({
-                    "path": path,
-                    "message": "log file not found",
-                })));
-            }
-            Err(err) => {
-                missing_reported = true;
-                yield Ok(router_log_event("error", serde_json::json!({
-                    "path": path,
-                    "message": format!("read log failed: {err}"),
-                })));
-            }
-        }
-
         loop {
-            sleep(Duration::from_secs(1)).await;
-            let metadata = match tokio::fs::metadata(&path).await {
-                Ok(metadata) => metadata,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if !missing_reported {
-                        missing_reported = true;
-                        yield Ok(router_log_event("missing", serde_json::json!({
-                            "path": path,
-                            "message": "log file not found",
-                        })));
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    yield Ok(router_log_event("error", serde_json::json!({
-                        "path": path,
-                        "message": format!("stat log failed: {err}"),
-                    })));
-                    continue;
-                }
+            let Ok((next, batch)) = read_router_log(move || {
+                let batch = tail.poll()?;
+                Ok((tail, batch))
+            }).await else {
+                yield Ok(router_log_event("error", serde_json::json!({})));
+                break;
             };
-            missing_reported = false;
-            let len = metadata.len();
-            if len < offset {
-                offset = 0;
-                partial.clear();
-                yield Ok(router_log_event("reset", serde_json::json!({
-                    "path": path,
-                    "message": "log file was truncated; continuing from the beginning",
+            tail = next;
+            if let Some(event) = batch.event {
+                yield Ok(router_log_event(event, serde_json::json!({
+                    "path": query.scope.name(), "tailLines": batch.lines.len()
+                })));
+                if event == "missing" { break; }
+            }
+            for entry in batch.lines {
+                yield Ok(router_log_event("line", serde_json::json!({
+                    "id": entry.id, "line": entry.line, "historical": batch.event.is_some()
                 })));
             }
-            if len == offset {
-                continue;
-            }
-
-            let mut file = match tokio::fs::File::open(&path).await {
-                Ok(file) => file,
-                Err(err) => {
-                    yield Ok(router_log_event("error", serde_json::json!({
-                        "path": path,
-                        "message": format!("open log failed: {err}"),
-                    })));
-                    continue;
-                }
-            };
-            if let Err(err) = tokio::io::AsyncSeekExt::seek(&mut file, SeekFrom::Start(offset)).await {
-                yield Ok(router_log_event("error", serde_json::json!({
-                    "path": path,
-                    "message": format!("seek log failed: {err}"),
-                })));
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if let Err(err) = tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes).await {
-                yield Ok(router_log_event("error", serde_json::json!({
-                    "path": path,
-                    "message": format!("read log failed: {err}"),
-                })));
-                continue;
-            }
-            offset = len;
-            if bytes.is_empty() {
-                continue;
-            }
-            partial.push_str(&String::from_utf8_lossy(&bytes));
-            let ended_with_newline = partial.ends_with('\n') || partial.ends_with('\r');
-            let mut lines = partial
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            if ended_with_newline {
-                partial.clear();
-            } else {
-                partial = lines.pop().unwrap_or_default();
-            }
-            for line in lines {
-                yield Ok(router_log_line_event(&line, false));
+            if !batch.more {
+                sleep(Duration::from_secs(1)).await;
             }
         }
     };
-    Ok(Sse::new(stream).keep_alive(
-        axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)),
-    ))
+    Ok(Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RouterLogDownloadQuery {
+    scope: LogScope,
 }
 
 async fn admin_router_log_download(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    Query(query): Query<RouterLogDownloadQuery>,
 ) -> Result<Response, AppError> {
     require_admin_session(&state, &headers).await?;
-    let bytes = tokio::fs::read(SERVICE_LOG_PATH)
-        .await
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => AppError::NotFound("log file not found".into()),
-            _ => AppError::Internal(format!("read log file failed: {err}")),
-        })?;
-    let mut response = Body::from(bytes).into_response();
+    let dir = router_log::directory(&state.config.data_dir);
+    let body = read_router_log(move || router_log::download(&dir, query.scope)).await?;
+    let mut response = body.into_response();
     let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"tokenswitch-router.log\""),
+        HeaderValue::from_static(match query.scope {
+            LogScope::Problems => "attachment; filename=\"tokenswitch-router-problems.log\"",
+            LogScope::All => "attachment; filename=\"tokenswitch-router.log\"",
+        }),
     );
     Ok(response)
 }
@@ -10818,61 +10836,10 @@ async fn require_admin_for_stream(
     Ok(())
 }
 
-fn read_last_log_lines(path: &str, max_lines: usize) -> std::io::Result<(Vec<String>, u64)> {
-    const CHUNK_SIZE: usize = 8192;
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    if len == 0 || max_lines == 0 {
-        return Ok((Vec::new(), len));
-    }
-
-    let mut pos = len;
-    let mut chunks = Vec::new();
-    let mut newline_count = 0usize;
-    while pos > 0 && newline_count <= max_lines {
-        let read_len = CHUNK_SIZE.min(pos as usize);
-        pos -= read_len as u64;
-        file.seek(SeekFrom::Start(pos))?;
-        let mut chunk = vec![0u8; read_len];
-        file.read_exact(&mut chunk)?;
-        newline_count += chunk.iter().filter(|byte| **byte == b'\n').count();
-        chunks.push(chunk);
-    }
-
-    chunks.reverse();
-    let bytes = chunks.concat();
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines = text.lines().map(str::to_string).collect::<Vec<_>>();
-    if lines.len() > max_lines {
-        lines = lines.split_off(lines.len() - max_lines);
-    }
-    Ok((lines, len))
-}
-
-fn router_log_line_event(line: &str, historical: bool) -> Event {
-    router_log_event(
-        "line",
-        serde_json::json!({
-            "line": clamp_log_line(line),
-            "historical": historical,
-        }),
-    )
-}
-
 fn router_log_event(event: &'static str, payload: serde_json::Value) -> Event {
     Event::default()
         .event(event)
         .data(serde_json::to_string(&payload).unwrap_or_default())
-}
-
-fn clamp_log_line(line: &str) -> String {
-    const MAX_CHARS: usize = 16 * 1024;
-    if line.chars().count() <= MAX_CHARS {
-        return line.to_string();
-    }
-    let mut value = line.chars().take(MAX_CHARS).collect::<String>();
-    value.push_str(" ...[truncated]");
-    value
 }
 
 #[derive(Debug, Deserialize)]
