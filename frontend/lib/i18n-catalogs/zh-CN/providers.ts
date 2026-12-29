@@ -32,6 +32,7 @@ export default {
  "providerStanding.start.host": "出租 Client",
  "providerStanding.start.share": "出租 Share",
  "providerStanding.start.title": "开始出售",
+ "providerStanding.start.token": "去 Token 市场挂售",
  "providerStanding.title": "我的排名",
  "providerStanding.viewListings": "查看挂售",
  "providerStanding.viewRanking": "在排名中查看",

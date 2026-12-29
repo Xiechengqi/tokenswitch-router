@@ -1096,6 +1096,7 @@ export type UsageDailyBucket = UsageTokenTotals & {
 
 export type UsageCallerRow = UsageTokenTotals & {
   email: string;
+  kind?: "tokenMarket" | "owner";
 };
 
 export type UsageShareRow = UsageTokenTotals & {
@@ -1116,6 +1117,7 @@ export type AccountUsageResponse = UsageTokenTotals & {
 export type ProviderShareUsage = UsageTokenTotals & {
   shareId: string;
   shareName?: string;
+  subdomain?: string;
   models: UsageModelRow[];
   callers?: UsageCallerRow[];
 };
