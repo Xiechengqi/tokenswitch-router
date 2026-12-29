@@ -39,7 +39,7 @@ pub(super) fn fingerprint(
         grok(user_agent, headers),
         agy(user_agent, app_type, path_template, headers),
         opencode(user_agent, headers),
-        pi(user_agent, headers),
+        pi(user_agent, app_type, headers),
         freehand(user_agent, app_type, path_template, headers),
     ]
     .into_iter()
@@ -273,13 +273,10 @@ fn next_item_or_end<'a>(items: &mut std::str::Split<'a, char>) -> Option<Option<
     }
 }
 
-/// OpenCode. `clients/opencode@7badd5f1ff81:packages/core/src/app.ts:22`,
-/// `packages/cli/src/version.ts:8-10` (`opencode/<channel>/<version>/<client>`),
-/// `packages/core/src/session/model-request.ts:323-327` (session headers). The
-/// installed 1.19.6 binary sends the same UA and session headers to custom
-/// providers, so the rule uses only those.
-fn opencode(user_agent: &str, headers: &impl HeaderView) -> Option<RuleMatch> {
-    let rest = user_agent.strip_prefix("opencode/")?;
+/// OpenCode 2.x: `opencode/<channel>/<version>/<client>`.
+/// `clients/opencode@294b36055567:packages/core/src/app.ts:23`,
+/// `packages/cli/src/version.ts:8-10`, `packages/core/src/session/model-request.ts:595-600`.
+fn opencode_client(rest: &str) -> Option<&str> {
     let mut segments = rest.splitn(3, '/');
     let channel = segments.next()?;
     let version = segments.next()?;
@@ -294,6 +291,24 @@ fn opencode(user_agent: &str, headers: &impl HeaderView) -> Option<RuleMatch> {
     {
         return None;
     }
+    Some(client)
+}
+
+/// Official releases captured locally on 2026-12-29: 1.4.0, 1.14.34, 1.17.15,
+/// 1.18.30 and 1.19.6 send `opencode/<version>` without a client. Only 2.7.0
+/// sent the channel and client in these captures.
+fn opencode(user_agent: &str, headers: &impl HeaderView) -> Option<RuleMatch> {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$")
+            .unwrap()
+    });
+    let rest = user_agent.strip_prefix("opencode/")?;
+    let first = rest.split(char::is_whitespace).next()?;
+    let client = if VERSION.is_match(first) {
+        None
+    } else {
+        Some(opencode_client(rest)?)
+    };
     let session = headers.has_header("x-opencode-session-id");
     let affinity = headers.has_header("x-session-affinity");
     if !session && !affinity {
@@ -306,14 +321,25 @@ fn opencode(user_agent: &str, headers: &impl HeaderView) -> Option<RuleMatch> {
     if affinity {
         signals.push("x-session-affinity".into());
     }
-    let mut variant = truncate(client, 40);
-    if headers.has_header("x-opencode-parent-session-id") {
-        variant.push_str("+subagent");
-        signals.push("x-opencode-parent-session-id".into());
-    }
+    let variant = if let Some(client) = client {
+        let mut variant = truncate(client, 40);
+        if headers.has_header("x-opencode-parent-session-id") {
+            variant.push_str("+subagent");
+            signals.push("x-opencode-parent-session-id".into());
+        }
+        Some(variant)
+    } else {
+        ["x-opencode-parent-session-id", "x-parent-session-id"]
+            .into_iter()
+            .find(|name| headers.has_header(name))
+            .map(|name| {
+                signals.push(name.into());
+                "subagent".into()
+            })
+    };
     Some(RuleMatch {
         agent: AgentKey::OpenCode,
-        variant: Some(variant),
+        variant,
         signals,
     })
 }
@@ -325,8 +351,22 @@ fn opencode(user_agent: &str, headers: &impl HeaderView) -> Option<RuleMatch> {
 /// corroborate the UA; short and custom identities are not recognised.
 /// Stainless `internal/detect-platform` has no Bun branch: under Bun it reports
 /// `node` (Bun's `process` passes the Node check) or `unknown`, never `bun`.
-fn pi(user_agent: &str, headers: &impl HeaderView) -> Option<RuleMatch> {
+/// Official pi 1.7.0 captured locally on 2026-12-29 uses @google/genai
+/// for Gemini and sends x-goog-api-client without Stainless headers.
+fn pi(user_agent: &str, app_type: Option<&str>, headers: &impl HeaderView) -> Option<RuleMatch> {
     let runtime = pi_user_agent_runtime(user_agent)?;
+    if app_type == Some("gemini") {
+        if !value(headers, "x-goog-api-client")?.starts_with("google-genai-sdk/")
+            || headers.has_header_prefix("x-stainless-")
+        {
+            return None;
+        }
+        return Some(RuleMatch {
+            agent: AgentKey::Pi,
+            variant: Some(runtime.to_string()),
+            signals: vec!["user-agent:pi".into(), "x-goog-api-client".into()],
+        });
+    }
     let sdk_runtime = value(headers, "x-stainless-runtime");
     let runtime_consistent = match runtime {
         "bun" => matches!(sdk_runtime, Some("node" | "unknown")),

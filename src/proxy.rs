@@ -5084,11 +5084,20 @@ fn request_display_agent(
     let path = parts.uri.path();
     crate::agent_detect::display_agent(
         &parts.extensions,
-        infer_user_model_request_app(path).as_deref(),
+        infer_model_api_app(path).as_deref(),
         path,
         &parts.headers,
         state.store.agent_detect.mode() != crate::agent_detect::policy::DetectionMode::Off,
     )
+}
+
+// Direct Share display, CORS and inference accounting also cover these
+// legacy paths. They are not routable through the unified gateway.
+fn infer_model_api_app(path: &str) -> Option<String> {
+    infer_user_model_request_app(path).or_else(|| {
+        let path = path.split('?').next()?.trim_matches('/');
+        matches!(path, "v1/completions" | "v1/embeddings").then(|| "codex".into())
+    })
 }
 
 fn infer_user_model_request_app(path: &str) -> Option<String> {
@@ -5104,11 +5113,7 @@ fn infer_user_model_request_app(path: &str) -> Option<String> {
         // sending a request; leaving it out made the unified host 404 where a
         // direct Share connection succeeds.
         "v1/messages" | "v1/messages/count_tokens" => return Some("claude".to_string()),
-        "v1/responses"
-        | "v1/chat/completions"
-        | "v1/completions"
-        | "v1/images/generations"
-        | "v1/embeddings" => {
+        "v1/responses" | "v1/chat/completions" | "v1/images/generations" => {
             return Some("codex".to_string());
         }
         _ => {}
@@ -5693,8 +5698,7 @@ fn is_browser_share_model_api_path(method: &axum::http::Method, path: &str) -> b
     if matches!(*method, Method::GET | Method::OPTIONS) && model_list::is_path(path) {
         return true;
     }
-    matches!(*method, Method::POST | Method::OPTIONS)
-        && infer_user_model_request_app(path).is_some()
+    matches!(*method, Method::POST | Method::OPTIONS) && infer_model_api_app(path).is_some()
 }
 
 pub(crate) async fn is_direct_share_model_api_request(
@@ -10457,7 +10461,7 @@ pub(crate) fn is_inference(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::POST
         && !is_token_count_path(path)
         && !model_list::is_path(path)
-        && (is_llm_inference_request(method, path) || infer_user_model_request_app(path).is_some())
+        && (is_llm_inference_request(method, path) || infer_model_api_app(path).is_some())
 }
 
 fn is_token_count_path(path: &str) -> bool {
@@ -13764,9 +13768,7 @@ pub(crate) mod tests {
             ("/v1/messages", "claude"),
             ("/v1/messages/count_tokens", "claude"),
             ("/v1/responses", "codex"),
-            ("/v1/embeddings", "codex"),
             ("/v1/chat/completions", "codex"),
-            ("/v1/completions", "codex"),
             ("/v1/images/generations", "codex"),
             (
                 "/v1beta/models/gemini-3-pro:streamGenerateContent",
@@ -13784,8 +13786,8 @@ pub(crate) mod tests {
         for path in [
             "/v1/responses-anything",
             "/v1/messages-batch",
-            // Adjacent to the newly allowed helpers, but not themselves allowed:
-            // no extractable model name, so there is nothing to route on.
+            "/v1/completions",
+            "/v1/embeddings",
             "/v1/messages/count_tokens/extra",
             "/v1/embeddings/batch",
             "/v1/audio/transcriptions",
@@ -13801,6 +13803,16 @@ pub(crate) mod tests {
                 None,
                 "non-inference path must stay isolated: {path}"
             );
+        }
+    }
+
+    #[test]
+    fn unsupported_gateway_paths_keep_share_cors_and_inference_checks() {
+        use axum::http::Method;
+        for path in ["/v1/completions", "/v1/embeddings"] {
+            assert!(is_inference(&Method::POST, path));
+            assert!(is_browser_share_model_api_path(&Method::POST, path));
+            assert!(is_browser_share_model_api_path(&Method::OPTIONS, path));
         }
     }
 

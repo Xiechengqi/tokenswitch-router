@@ -1,0 +1,510 @@
+[
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "没有会话头",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19.6 ai-sdk/provider-utils/4.0.40 runtime/bun/1.4.4"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "只有 x-session-id",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19.6 ai-sdk/provider-utils/4.0.40 runtime/bun/1.4.4"
+      ],
+      [
+        "x-session-id",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/local"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19.6x/extra"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19.6x"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19.6/extra"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19.6-beta.1/extra"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/1.19.6.1"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "myopencode/1.19.6"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "首段不是有效的 OpenCode 版本",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "sdk/1 opencode/1.19.6"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "只有会话头，UA 是普通 SDK",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "OpenAI/JS 7.59.0"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "只有会话头，UA 是普通 SDK",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "OpenAI/JS 7.59.0"
+      ],
+      [
+        "x-opencode-session-id",
+        "session-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 1.19.6（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "UA 开头是别的名字",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "proxy/opencode/1.19.6"
+      ],
+      [
+        "x-session-affinity",
+        "affinity-placeholder"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据OpenCode 2.7.0（GitHub 官方发布包，本机实测，2026-12-29）",
+    "note": "2.x 没有会话头",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "opencode/latest/2.7.0/cli"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "没有 SDK 头",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      [
+        "user-agent",
+        "pi/1.7.0 (linux; bun/1.4.4; x64)"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "普通 Google SDK",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      [
+        "user-agent",
+        "google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ],
+      [
+        "x-goog-api-client",
+        "google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "简短 UA",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      [
+        "user-agent",
+        "pi"
+      ],
+      [
+        "x-goog-api-client",
+        "google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "SDK 前缀不符",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      [
+        "user-agent",
+        "pi/1.7.0 (linux; bun/1.4.4; x64)"
+      ],
+      [
+        "x-goog-api-client",
+        "other/1 google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "带任意 Stainless 头",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      [
+        "user-agent",
+        "pi/1.7.0 (linux; bun/1.4.4; x64)"
+      ],
+      [
+        "x-goog-api-client",
+        "google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ],
+      [
+        "x-stainless-retry-count",
+        "0"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "带完整 Stainless 头",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      [
+        "user-agent",
+        "pi/1.7.0 (linux; bun/1.4.4; x64)"
+      ],
+      [
+        "x-goog-api-client",
+        "google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ],
+      [
+        "x-stainless-lang",
+        "js"
+      ],
+      [
+        "x-stainless-runtime",
+        "node"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "只有 Stainless 头",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent?alt=sse",
+    "headers": [
+      [
+        "user-agent",
+        "pi/1.7.0 (linux; bun/1.4.4; x64)"
+      ],
+      [
+        "x-stainless-lang",
+        "js"
+      ],
+      [
+        "x-stainless-runtime",
+        "node"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "Google SDK 头用于 Messages",
+    "appType": "claude",
+    "path": "/v1/messages",
+    "headers": [
+      [
+        "user-agent",
+        "pi/1.7.0 (linux; bun/1.4.4; x64)"
+      ],
+      [
+        "x-goog-api-client",
+        "google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  },
+  {
+    "source": "反例，依据pi 1.7.0（官方发布包，本机实测，2026-12-29）",
+    "note": "Google SDK 头用于 Responses",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "pi/1.7.0 (linux; bun/1.4.4; x64)"
+      ],
+      [
+        "x-goog-api-client",
+        "google-genai-sdk/3.6.1 gl-node/v26.3.0"
+      ]
+    ],
+    "expected": {
+      "agent": null,
+      "variant": null,
+      "conflict": false
+    }
+  }
+]

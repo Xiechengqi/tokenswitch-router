@@ -1,0 +1,63 @@
+[
+  {
+    "source": "OpenCode 1.18.30（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/anthropic",
+    "appType": "claude",
+    "path": "/v1/messages",
+    "headers": [
+      ["user-agent", "opencode/1.18.30 ai-sdk/provider-utils/4.0.46 runtime/bun/1.3.14"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
+  },
+  {
+    "source": "OpenCode 1.18.30（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      ["user-agent", "opencode/1.18.30 ai-sdk/provider-utils/4.0.40 runtime/bun/1.3.14"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
+  },
+  {
+    "source": "OpenCode 1.18.30（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/google",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent",
+    "headers": [
+      ["user-agent", "opencode/1.18.30 ai-sdk/provider-utils/4.0.27 runtime/bun/1.3.14"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
+  },
+  {
+    "source": "OpenCode 1.18.30（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai-compatible",
+    "appType": "codex",
+    "path": "/v1/chat/completions",
+    "headers": [
+      ["user-agent", "opencode/1.18.30 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": null, "conflict": false}
+  },
+  {
+    "source": "OpenCode 1.18.30（npm 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai-compatible 子会话",
+    "appType": "codex",
+    "path": "/v1/chat/completions",
+    "headers": [
+      ["user-agent", "opencode/1.18.30 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"],
+      ["x-parent-session-id", "parent-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": "subagent", "conflict": false}
+  }
+]

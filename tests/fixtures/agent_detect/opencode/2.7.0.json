@@ -1,0 +1,84 @@
+[
+  {
+    "source": "OpenCode 2.7.0（GitHub 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/anthropic",
+    "appType": "claude",
+    "path": "/v1/messages",
+    "headers": [
+      ["user-agent", "opencode/latest/2.7.0/cli"],
+      ["x-opencode-client", "cli"],
+      ["x-opencode-project", "project-placeholder"],
+      ["x-opencode-session", "affinity-placeholder"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": "cli", "conflict": false}
+  },
+  {
+    "source": "OpenCode 2.7.0（GitHub 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      ["user-agent", "opencode/latest/2.7.0/cli"],
+      ["x-opencode-client", "cli"],
+      ["x-opencode-project", "project-placeholder"],
+      ["x-opencode-session", "affinity-placeholder"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": "cli", "conflict": false}
+  },
+  {
+    "source": "OpenCode 2.7.0（GitHub 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/google",
+    "appType": "gemini",
+    "path": "/v1beta/models/m-test:streamGenerateContent",
+    "headers": [
+      ["user-agent", "opencode/latest/2.7.0/cli"],
+      ["x-opencode-client", "cli"],
+      ["x-opencode-project", "project-placeholder"],
+      ["x-opencode-session", "affinity-placeholder"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": "cli", "conflict": false}
+  },
+  {
+    "source": "OpenCode 2.7.0（GitHub 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai-compatible",
+    "appType": "codex",
+    "path": "/v1/chat/completions",
+    "headers": [
+      ["user-agent", "opencode/latest/2.7.0/cli"],
+      ["x-opencode-client", "cli"],
+      ["x-opencode-project", "project-placeholder"],
+      ["x-opencode-session", "affinity-placeholder"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": "cli", "conflict": false}
+  },
+  {
+    "source": "OpenCode 2.7.0（GitHub 官方发布包，本机实测，2026-12-29）",
+    "note": "@ai-sdk/openai-compatible 子会话",
+    "appType": "codex",
+    "path": "/v1/chat/completions",
+    "headers": [
+      ["user-agent", "opencode/latest/2.7.0/cli"],
+      ["x-opencode-client", "cli"],
+      ["x-opencode-parent-session-id", "parent-placeholder"],
+      ["x-opencode-project", "project-placeholder"],
+      ["x-opencode-session", "affinity-placeholder"],
+      ["x-opencode-session-id", "session-placeholder"],
+      ["x-parent-session-id", "parent-placeholder"],
+      ["x-session-affinity", "affinity-placeholder"],
+      ["x-session-id", "affinity-placeholder"]
+    ],
+    "expected": {"agent": "opencode", "variant": "cli+subagent", "conflict": false}
+  }
+]

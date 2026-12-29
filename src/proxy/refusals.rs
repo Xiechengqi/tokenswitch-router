@@ -1067,7 +1067,24 @@ pub(super) fn no_route(
     };
     let url = format!("{}{}", config.web_origin(), refusal.link("", &facts));
     details["url"] = json!(url);
-    let (en, zh) = refusal.copy(&facts, app, now);
+    let (en, zh) = if count > 0
+        && details["strict"] == true
+        && let Some(agent) = details["agentKey"]
+            .as_str()
+            .and_then(crate::agent_detect::AgentKey::parse)
+    {
+        let name = agent.display_name();
+        (
+            format!(
+                "{name} has its own rules, but they don't cover this model. Add it in the gateway or switch to the default rules."
+            ),
+            format!(
+                "{name} 有单独的规则，但没有包含这个模型。请到统一网关加上，或改为沿用默认规则"
+            ),
+        )
+    } else {
+        refusal.copy(&facts, app, now)
+    };
     AppError::Coded {
         status: StatusCode::NOT_FOUND,
         code: UNCONFIGURED,
