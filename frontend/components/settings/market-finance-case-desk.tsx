@@ -23,11 +23,13 @@ import { codeLabel, OWNER_DIALOG_CLASS, OwnerField, ownerDateText, ownerErrorTex
 
 export const TOPUP_RECOVERY_SECTION_ID = "market-finance-topup-recovery";
 
-export function focusTopupRecovery() {
-  const section = document.getElementById(TOPUP_RECOVERY_SECTION_ID);
+export function focusTopupRecovery(orderId?: string) {
+  const inspect = orderId ? document.getElementById(`topup-inspect-${orderId}`) : null;
+  const section = inspect ?? document.getElementById(TOPUP_RECOVERY_SECTION_ID);
   if (!section) return;
   section.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
   section.focus({ preventScroll: true });
+  inspect?.click();
 }
 
 type Group = MarketFinanceCaseSummary["groups"][number];
@@ -93,7 +95,7 @@ function CaseGroup({ group, busy, openResolve, refreshKey }: {
                 <span className="text-xs text-slate-600">{t("settings.marketFinance.cases.opened", { time: ownerDateText(item.createdAt, locale) })}</span>
               </div>
               <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" isDisabled={busy}
-                onPress={() => item.objectKind === "topup" ? focusTopupRecovery() : openResolve(item)}>
+                onPress={() => item.objectKind === "topup" ? focusTopupRecovery(item.objectId) : openResolve(item)}>
                 {t(item.objectKind === "topup" ? "settings.marketFinance.cases.openRecovery" : "settings.marketFinance.cases.resolve")}
               </Button>
             </li>

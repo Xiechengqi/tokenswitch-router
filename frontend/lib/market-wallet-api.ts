@@ -134,7 +134,12 @@ export type MarketWalletTopup = {
   createdAt: string;
   autoCloseAt: string | null;
   buyerAbandonedAt: string | null;
-  reviewReason: "terminal_payment_marker" | "paid_receipt_invalid" | "paid_terms_review" | null;
+  reviewReason: "terminal_payment_marker" | "paid_receipt_invalid" | "paid_terms_review"
+    | "paid_amount_short" | "paid_method_not_allowed" | "paid_confirmations_low" | "paid_amount_missing" | null;
+  reviewPayable?: string;
+  confirmations?: number;
+  minimumConfirmations?: number;
+  refundReference?: string;
   buyerRecheckRequestedAt: string | null;
   buyerRecheckCompletedAt: string | null;
   buyerRecheckResult: "queued" | "retrying" | "pending" | "verifying" | "review_required" | "credited" | "expired" | "cancelled" | null;
@@ -892,7 +897,29 @@ export async function releaseMarketFinanceEarningHold(input: {
   }));
 }
 
-export type MarketTopupManualCreditResult = {
+export type ChainDecision = "credit_received" | "credit" | "refund";
+
+export type ChainPaymentPreview = {
+  kind: "chain";
+  evidence: string;
+  gatewayStatus: string;
+  payableAmount: string | null;
+  payableTokenId: string | null;
+  settledAmount: string | null;
+  tokenId: string | null;
+  chain: string | null;
+  txHash: string | null;
+  confirmations: number;
+  minimum: number | null;
+  blocked: "source" | "currency" | "amount" | "hash" | "confirmations" | "fee" | "independent" | "risk" | null;
+  creditMinor: number;
+  feeMinor: number;
+  canCreditOrder: boolean;
+};
+
+export type MarketTopupManualCreditResult = ChainPaymentPreview | {
+  kind: "manual";
+  evidence: string;
   orderId: string;
   gatewayStatus: string;
   paidSource: string | null;
@@ -908,6 +935,9 @@ export type MarketTopupManualCreditResult = {
 /** Hash, evidence and reason default on the server to the gateway's recorded transfer. */
 export async function manualCreditMarketFinanceTopup(id: string, input: {
   expectedUpdatedAt: string;
+  expectedEvidence?: string;
+  decision?: ChainDecision;
+  refundReference?: string;
   txHash?: string;
   tokenId?: string;
   evidenceReference?: string;

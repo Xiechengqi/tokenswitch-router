@@ -679,6 +679,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (221, include_str!("../schema/0221_share_daily_access.sql")),
     (223, include_str!("../schema/0223_binance_pay_outcomes.sql")),
+    (225, include_str!("../schema/0225_dujiaopay_outcomes.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

@@ -220,7 +220,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
           <h4 className="text-sm font-semibold">{t("settings.marketFinance.topupRecovery.title")}</h4>
           <InfoHint>{t("settings.marketFinance.topupRecovery.note")}</InfoHint>
         </div>
-        <Button size="sm" variant="ghost" isDisabled={busy || loadingMore} onPress={() => { setError(""); void reload().catch((cause) => setError(cause instanceof Error ? cause.message : String(cause))); }}>
+        <Button size="sm" className="h-9" variant="ghost" isDisabled={busy || loadingMore} onPress={() => { setError(""); void reload().catch((cause) => setError(cause instanceof Error ? cause.message : String(cause))); }}>
           <RefreshCw className="size-4" aria-hidden="true" />{t("common.reload")}
         </Button>
       </div>
@@ -245,19 +245,19 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
           </div>
           {item.gatewayKind === "perpay"
             ? <Link href={perpayOrderHref(item.id)} className="inline-flex h-9 items-center rounded-lg border border-input bg-white px-3 font-medium text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">{t("perpay.owner.title")}</Link>
-            : <Button size="sm" variant="outline" isDisabled={busy} onPress={() => select(item)}>
+            : <Button size="sm" className="h-9" id={`topup-inspect-${item.id}`} variant="outline" isDisabled={busy} onPress={() => select(item)}>
             {t("settings.marketFinance.topupRecovery.inspect")}
           </Button>}
         </li>)}
       </ul> : null}
-      {nextCursor ? <Button size="sm" variant="outline" isDisabled={busy || loadingMore} onPress={() => void loadMore()}>
+      {nextCursor ? <Button size="sm" className="h-9" variant="outline" isDisabled={busy || loadingMore} onPress={() => void loadMore()}>
         {loadingMore ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
         {t("settings.marketFinance.topupRecovery.loadMore")}
       </Button> : null}
       {selected ? <div className="grid gap-3 rounded-md bg-muted/50 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm font-semibold">${(selected.amountMinor / 100).toFixed(2)} · {statusLabel(selected.status)}{selected.buyerAbandonedAt ? ` · ${t("settings.marketFinance.topupRecovery.buyerAbandoned")}` : ""}</p>
-          <Button size="sm" variant="ghost" isDisabled={busy} onPress={() => { observationVersion.current += 1; setSelectedId(null); setPreview(null); setObservationCursor(null); }}>
+          <Button size="sm" className="h-9" variant="ghost" isDisabled={busy} onPress={() => { observationVersion.current += 1; setSelectedId(null); setPreview(null); setObservationCursor(null); }}>
             {t("settings.marketFinance.topupRecovery.close")}
           </Button>
         </div>
@@ -267,13 +267,13 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
           <p className="break-all font-mono">Merchant: {selected.merchantOrderId}</p>
           <p className="break-all font-mono">User: {selected.userId}</p>
         </details>
-        <div className="grid gap-2 rounded-lg border border-border bg-card p-3">
-          <p className="font-mono text-[0.68rem] uppercase tracking-[0.15em] text-accent">{t("settings.marketFinance.topupRecovery.ownerActions")}</p>
+        <div className="grid gap-2 rounded-lg border border-slate-300 bg-card p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("settings.marketFinance.topupRecovery.ownerActions")}</p>
           <div className="flex flex-wrap gap-2">
-            {selected.status !== "credited" ? <Button size="sm" variant="outline" className="min-h-11" isDisabled={busy} onPress={() => { setNotice(""); setOwnerAction("credit"); }}>
+            {selected.status !== "credited" ? <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={() => { setNotice(""); setOwnerAction("credit"); }}>
               {t("settings.marketFinance.topupRecovery.manualCredit")}
             </Button> : null}
-            {selected.status === "credited" ? <Button size="sm" variant="outline" className="min-h-11" isDisabled={busy} onPress={() => { setNotice(""); setOwnerAction("reverse"); }}>
+            {selected.status === "credited" ? <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={() => { setNotice(""); setOwnerAction("reverse"); }}>
               {t("settings.marketFinance.topupRecovery.reverse")}
             </Button> : null}
           </div>
@@ -291,13 +291,13 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
             </p>
           )) : !observationsLoading ? <p>{t("settings.marketFinance.topupRecovery.noObservations")}</p> : null}
           {observationsLoading ? <p>{t("common.loading")}</p> : null}
-          {observationCursor ? <Button size="sm" variant="ghost" isDisabled={observationsLoading || busy} onPress={() => void loadObservations(selected.id, observationCursor)}>
+          {observationCursor ? <Button size="sm" className="h-9" variant="ghost" isDisabled={observationsLoading || busy} onPress={() => void loadObservations(selected.id, observationCursor)}>
             {t("settings.marketFinance.topupRecovery.moreObservations")}
           </Button> : null}
         </div>
         <label className="grid gap-1 text-xs font-medium">
           {t("settings.marketFinance.topupRecovery.gatewayId")}
-          <input className="h-11 min-w-0 rounded-md border border-border bg-background px-3 font-mono text-sm"
+          <input className="h-9 min-w-0 rounded-md border border-input bg-background px-3 font-mono text-sm"
             value={gatewayId} readOnly={!!selected.gatewayOrderId}
             onChange={(event) => { setGatewayId(event.target.value); setPreview(null); }} />
         </label>
@@ -322,7 +322,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
           <p>{t("settings.marketFinance.topupRecovery.manualNote")}</p>
           <label className="grid gap-1 font-medium">
             {t("settings.marketFinance.topupRecovery.manualReference")}
-            <input className="h-11 min-w-0 rounded-md border border-amber-400 bg-background px-3 font-mono text-sm text-foreground"
+            <input className="h-9 min-w-0 rounded-md border border-input bg-background px-3 font-mono text-sm text-foreground"
               value={manualReference} maxLength={128} onChange={(event) => { setManualReference(event.target.value); setManualChecked(false); }} />
           </label>
           <label className="flex items-start gap-2">
@@ -331,14 +331,14 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
           </label>
         </div> : null}
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" isDisabled={busy || !gatewayId.trim()} onPress={() => void run(true)}>
+          <Button size="sm" className="h-9" variant="outline" isDisabled={busy || !gatewayId.trim()} onPress={() => void run(true)}>
             {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
             {t("settings.marketFinance.topupRecovery.verify")}
           </Button>
-          <Button size="sm" isDisabled={busy || !canSubmit} onPress={() => setConfirmOpen(true)}>
+          <Button size="sm" className="h-9" isDisabled={busy || !canSubmit} onPress={() => setConfirmOpen(true)}>
             {t("settings.marketFinance.topupRecovery.recover")}
           </Button>
-          {preview?.canCancel ? <Button size="sm" variant="outline" isDisabled={busy} onPress={() => setCancelConfirmOpen(true)}>
+          {preview?.canCancel ? <Button size="sm" className="h-9" variant="outline" isDisabled={busy} onPress={() => setCancelConfirmOpen(true)}>
             {t("settings.marketFinance.topupRecovery.cancelGateway")}
           </Button> : null}
         </div>
@@ -346,14 +346,15 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
       <Modal.Backdrop isOpen={confirmOpen} onOpenChange={(open) => { if (!busy) setConfirmOpen(open); }}>
         <Modal.Container>
           <Modal.Dialog>
+            <Modal.CloseTrigger />
             <Modal.Header><Modal.Heading>{t("settings.marketFinance.topupRecovery.confirmTitle")}</Modal.Heading></Modal.Header>
             <Modal.Body className="grid gap-2 text-sm">
               <p>{t("settings.marketFinance.topupRecovery.confirmNote", { amount: selected ? `$${(selected.amountMinor / 100).toFixed(2)}` : "" })}</p>
               <p className="break-all font-mono text-xs text-muted-foreground">{selected?.merchantOrderId}</p>
             </Modal.Body>
             <Modal.Footer>
-              <Button variant="outline" isDisabled={busy} onPress={() => setConfirmOpen(false)}>{t("common.cancel")}</Button>
-              <Button isDisabled={busy || !canSubmit} onPress={() => void run(false)}>
+              <Button className="h-11" variant="outline" isDisabled={busy} onPress={() => setConfirmOpen(false)}>{t("common.cancel")}</Button>
+              <Button className="h-11" isDisabled={busy || !canSubmit} onPress={() => void run(false)}>
                 {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
                 {t("settings.marketFinance.topupRecovery.recover")}
               </Button>

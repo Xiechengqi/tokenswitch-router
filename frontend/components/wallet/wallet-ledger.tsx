@@ -15,6 +15,7 @@ import {
 } from "@/lib/wallet-ledger";
 import type { MarketTopupBuyerState, MarketWalletTopup, MarketWalletTransaction } from "@/lib/market-wallet-api";
 import { formatCnyFen, formatMinorUsd, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { chainReviewText } from "@/lib/dujiaopay-review";
 import { binanceStatus } from "@/lib/binance-pay-review";
 import { cn } from "@/lib/utils";
 
@@ -241,7 +242,8 @@ export function WalletLedger({
             {filter === "topup"
               ? topups.slice(first, needed).map((order) => {
                 const state = topupState(order);
-                const status = binanceStatus(order);
+                const status = order.refundReference ? "walletPage.refunded" : binanceStatus(order);
+                const review = chainReviewText(order, t);
                 const related = order.correctsOrderId ?? order.correctionOrderId;
                 const closed = state === "closed" && !!status;
                 const fee = !closed && order.platformFeeMinor > 0 ? t("walletPage.feeIncluded", { fee: formatMinorUsd(order.platformFeeMinor), total: formatMinorUsd(order.amountMinor) }) : null;
@@ -262,10 +264,10 @@ export function WalletLedger({
                         {t("walletPage.continuePay")}<ArrowUpRight className="size-4" aria-hidden />
                       </a>
                     ) : null}
-                    {status && order.binancePayments?.length ? (
+                    {review || status ? (
                       <a className="inline-flex min-h-9 max-w-[55%] items-center text-right text-xs font-medium text-accent hover:underline focus-visible:outline-offset-[-2px]"
                         href={walletTopupCheckoutHref(order.id)}>
-                        {t(status)}<ArrowUpRight className="size-4 shrink-0" aria-hidden />
+                        <span className="line-clamp-3 min-w-0 break-words">{review ?? (status && t(status))}</span><ArrowUpRight className="size-4 shrink-0" aria-hidden />
                       </a>
                     ) : <WalletBadge tone={order.perpay?.review ? "warning" : STATE_TONE[state]}>{order.perpay?.review ? t("perpay.review") : t(`walletPage.topupState.${state}`)}</WalletBadge>}
                   </li>

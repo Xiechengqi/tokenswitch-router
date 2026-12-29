@@ -1615,6 +1615,36 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             };
             let facts = json!({"credit":money("creditMinor"), "fee":money("feeMinor"),
                 "ordered":text("ordered"), "received":text("received"), "reference":text("reference")});
+            if p["channel"] == "dujiaopay" {
+                let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
+                    (
+                        "付款已退回",
+                        "Payment returned",
+                        "这笔 DujiaoPay 付款已退回，未入账。退款编号为 {reference}。",
+                        "Your DujiaoPay payment was returned. No wallet credit was added. Refund reference {reference}.",
+                    )
+                } else if p["received"].is_string() {
+                    (
+                        "充值已更正",
+                        "Top-up corrected",
+                        "DujiaoPay 实收 {received}。扣除维护费 {fee}，已入账 {credit}。",
+                        "DujiaoPay received {received}. We credited {credit} after a {fee} maintenance fee.",
+                    )
+                } else {
+                    (
+                        "充值已入账",
+                        "Top-up credited",
+                        "DujiaoPay 付款已核对。扣除维护费 {fee}，已入账 {credit}。",
+                        "We verified your DujiaoPay payment and credited {credit} after a {fee} maintenance fee.",
+                    )
+                };
+                return Some(LocalizedCopy {
+                    title_zh: title_zh.into(),
+                    title_en: title_en.into(),
+                    zh: fill(zh, &facts),
+                    en: fill(en, &facts),
+                });
+            }
             let (zh, en) = if event == "topup_credited_received" && p["duplicate"] == true {
                 (
                     "多收到的 {received} 已按实收入账 {credit}（扣维护费 {fee}）。",

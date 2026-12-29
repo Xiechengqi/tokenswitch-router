@@ -352,3 +352,4 @@ separate and is not versioned here.
 | 0220 | `0220_voucher_reopened_orders.sql` | Link a reopened voucher order to its original once and protect that link from edits. / 卡密订单最多恢复一次。新订单与原单的关联不可修改。 |
 | 0221 | `0221_share_daily_access.sql` | Let buyers request access to daily quota and pool offers; keep existing requests and the pending scope. / 每日额度和拼团支持申请准入，保留原有申请和待审范围。 |
 | 0223 | `0223_binance_pay_outcomes.sql` | Record what happened to a Binance transfer that does not match its order, link a correction order to the original and keep the gateway cost rate per order. / 记录与订单不符的币安转账如何处理，更正订单关联原单，并按订单保存通道费率。 |
+| 0225 | `0225_dujiaopay_outcomes.sql` | Record returned DujiaoPay payments and the confirmation count, and keep the quoted gateway cost per order. / 记录已退回的 DujiaoPay 付款和确认数，按订单保存报价时的通道费率。 |
