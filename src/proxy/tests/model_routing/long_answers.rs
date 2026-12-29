@@ -46,9 +46,12 @@ async fn commit(
     advance(89).await;
     assert!(futures_util::poll!(&mut call).is_pending());
     advance(2).await;
-    let mut r = tokio::time::timeout(Duration::from_secs(3), call)
-        .await
-        .unwrap();
+    // api.rs adds this outer layer to direct requests as well.
+    let mut r = with_unified_api_cors(
+        tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .unwrap(),
+    );
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()[header::CONTENT_TYPE], "application/json");
     assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store, no-transform");
@@ -90,8 +93,9 @@ async fn protocols(f: &QueueFixture) {
 async fn fast_direct_results_keep_status_headers_and_exact_bytes() {
     for status in [200, 400, 429, 502] {
         let f = fixture(StatusCode::from_u16(status).unwrap(), OK).await;
-        let r = direct(&f, "/v1/responses", "en", false).await;
+        let r = with_unified_api_cors(direct(&f, "/v1/responses", "en", false).await);
         assert_eq!(r.status(), status);
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(r.headers()[header::RETRY_AFTER], "17");
         assert_eq!(r.headers()[header::CONTENT_LENGTH], OK.len().to_string());
         assert!(!r.headers().contains_key("x-accel-buffering"));

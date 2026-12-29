@@ -5142,9 +5142,16 @@ pub(crate) fn with_unified_api_cors(mut response: Response) -> Response {
     response
         .headers_mut()
         .remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    // A kept-open answer must also stay uncompressed on its way out, or a proxy
+    // in front may hold back the blanks that keep it alive.
+    let cache = if response.extensions().get::<long_answer::Open>().is_some() {
+        long_answer::CACHE
+    } else {
+        "no-store"
+    };
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     response.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),

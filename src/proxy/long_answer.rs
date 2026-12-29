@@ -8,6 +8,11 @@ use tokio::time::{Instant, sleep_until};
 
 const START: Duration = Duration::from_secs(90);
 const INTERVAL: Duration = Duration::from_secs(15);
+pub(super) const CACHE: &str = "no-store, no-transform";
+
+/// Marks the early 200, so that later header layers keep [`CACHE`] on it.
+#[derive(Clone, Copy)]
+pub(super) struct Open;
 
 #[derive(Debug, Default)]
 pub(crate) struct Wait {
@@ -242,9 +247,10 @@ async fn keep_open(
         }
     };
     (
+        axum::Extension(Open),
         [
             (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "no-store, no-transform"),
+            (header::CACHE_CONTROL, CACHE),
             (HeaderName::from_static("x-accel-buffering"), "no"),
         ],
         Body::from_stream(body),
