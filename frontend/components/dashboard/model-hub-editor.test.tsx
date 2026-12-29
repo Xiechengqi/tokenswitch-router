@@ -6,10 +6,9 @@ import { formatQuotaTime } from "@/lib/share-value-quota";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
 import { protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
 import type { ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
-import { OutletSentence } from "./model-hub-panel";
+import { OutletSentence, ResolveResult } from "./model-hub-destination";
 import { ModelHubRuleEditor } from "./model-hub-rule-editor";
 import { ModelHubShareOptions } from "./model-hub-share-options";
-import { ResolveResult } from "./model-hub-test-drawer";
 import { ModelHubToolList, toolSummary } from "./model-hub-tool-list";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 

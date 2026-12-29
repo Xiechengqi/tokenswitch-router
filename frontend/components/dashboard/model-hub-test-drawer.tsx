@@ -8,7 +8,6 @@ import { Button, Drawer } from "@heroui/react";
 import { Loader2, Play, Route } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { resolveUserModelRouting, testUserModelRouting } from "@/lib/api";
-import type { MessageKey } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, buildUnifiedModelCurl, isWildcardModel, modelRoutingErrorMessageKey, type ModelRoutingLayer,
 } from "@/lib/model-routing";
@@ -16,6 +15,7 @@ import { ModelRoutingTestSession } from "@/lib/model-routing-test-session";
 import { attemptReason, shareDisplayName } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRoutingApp, ModelRoutingResolveResponse, UserModelRoutingResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { ResolveResult } from "./model-hub-destination";
 import { ModelHubLayerLogo, modelHubLayerName } from "./model-hub-tool-list";
 
 type Translate = ReturnType<typeof useLocaleText>["t"];
@@ -146,42 +146,5 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
         </Drawer.Body>
       </Drawer.Dialog></Drawer.Content>
     </Drawer.Backdrop>
-  );
-}
-
-const CANDIDATE_STATUS_KEYS: Record<ModelRoutingResolveResponse["candidates"][number]["status"], MessageKey> = {
-  eligible: "modelHub.agent.resolve.status.eligible",
-  last_resort: "modelHub.agent.resolve.status.last_resort",
-  offline: "modelHub.agent.resolve.status.offline",
-  circuit_open: "modelHub.agent.resolve.status.circuit_open",
-  missing: "modelHub.agent.resolve.status.missing",
-  app_unavailable: "modelHub.agent.resolve.status.app_unavailable",
-  unauthorized: "modelHub.agent.resolve.status.unauthorized",
-};
-
-/** The saved configuration's answer, with no request sent. */
-export function ResolveResult({ result, protocol, name, t }: { result: ModelRoutingResolveResponse; protocol: string; name: (id: string) => string; t: Translate }) {
-  const layer = modelHubLayerName(result.matchedLayer === "agent" && result.agentKey ? result.agentKey : DEFAULT_MODEL_ROUTING_LAYER, t);
-  const rule = result.matchedWildcard || result.ruleModel === "*" ? t("gateway.rule.others") : result.ruleModel || result.model;
-  const errorKey = result.error ? modelRoutingErrorMessageKey(result.error.code, result.error.details) : null;
-  const first = result.candidates.find(candidate => candidate.status === "eligible")
-    ?? result.candidates.find(candidate => candidate.status === "last_resort");
-  return (
-    <div className="grid min-w-0 gap-2.5 rounded-lg border border-slate-300 p-3.5" role="status">
-      <p className="font-semibold text-slate-900 [overflow-wrap:anywhere]">
-        {!result.matched ? t("modelHub.agent.resolve.unmatched") : first ? t("gateway.test.goes", { name: name(first.targetShareId) }) : t("gateway.tools.noneReady")}</p>
-      {result.matched ? <p className="text-xs text-slate-500 [overflow-wrap:anywhere]">{layer} › {protocol} › {rule}</p> : null}
-      {result.error ? <p className="text-danger">{errorKey ? t(errorKey) : result.error.message || result.error.code}</p> : null}
-      {result.candidates.length ? <ol className="grid gap-1.5" aria-label={t("modelHub.agent.resolve.candidates")}>
-        {result.candidates.map((candidate, index) => <li key={`${candidate.targetShareId}:${index}`} className="flex min-w-0 flex-wrap items-baseline gap-x-2 [overflow-wrap:anywhere]">
-          <span className="w-4 text-xs tabular-nums text-slate-400">{candidate.position + 1}</span>
-          <span className="font-mono text-[13px] text-slate-900">{name(candidate.targetShareId)}</span>
-          <span className={cn("text-xs", candidate.status === "eligible" ? "text-emerald-700" : "text-slate-500")}>
-            {t(CANDIDATE_STATUS_KEYS[candidate.status] || "modelHub.agent.resolve.status.missing")}
-            {candidate === first ? ` · ${t("modelHub.agent.resolve.first")}` : ""}
-          </span>
-        </li>)}
-      </ol> : null}
-    </div>
   );
 }
