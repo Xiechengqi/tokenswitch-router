@@ -139,6 +139,8 @@ pub(super) fn notice_current_tx(
                     OR (?5='handler' AND u.id NOT IN(o.buyer,o.seller) AND (o.state='disputed' OR o.late_state='open')
                         AND EXISTS(SELECT 1 FROM market_voucher_dispute_handlers h WHERE h.user_id=u.id AND h.enabled=1)))
                AND (?6!='reminder' OR (o.state='paid' AND ?5='seller'))
+               AND (?6!='overdue' OR (o.state='paid' AND ?5 IN ('buyer','seller')))
+               AND (?6!='withdrawn' OR (o.state='cancelled' AND ?5='seller' AND o.late_state IS NULL))
                AND (?6!='paymentReminder' OR (o.state='awaiting_payment' AND ?5='buyer'))
                AND (?6!='expired' OR (o.state='expired' AND ?5='buyer' AND o.late_state IS NULL
                     AND julianday(?4)<=julianday(o.deadline,'+1 day')

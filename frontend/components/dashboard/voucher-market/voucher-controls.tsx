@@ -139,6 +139,7 @@ function codedErrorText(
 const orderDone: Record<string, [string, string]> = {
   paid: ["Payment declared", "已声明付款"],
   cancel: ["Order cancelled", "订单已取消"],
+  withdraw: ["Payment report withdrawn", "已撤回付款声明"],
   deliver: ["Cards delivered", "卡密已交付"],
   dispute: ["Dispute opened", "已发起争议"],
   note: ["Evidence added", "已补充说明"],
@@ -787,6 +788,7 @@ const statuses: Record<string, [string, string]> = {
   disputed: ["In dispute", "争议中"],
   delivered: ["Cards delivered", "卡密已交付"],
   cancelled: ["Cancelled", "已取消"],
+  withdrawn: ["Payment report withdrawn", "已撤回付款声明"],
   expired: ["Expired", "已超时"],
   reopened: ["Restored", "已恢复"],
   returned: ["Returned to seller", "已归还卖家"],

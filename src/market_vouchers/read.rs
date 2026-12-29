@@ -178,6 +178,9 @@ fn order_fields(time: &str, owner: &str, admins: &str) -> String {
     format!(
         "'id',o.id,'faceMinor',o.face_minor,'quantity',o.quantity,'priceMinor',o.price_minor,'currency',o.currency,'multiplierBps',o.multiplier_bps,'fxRateMicros',o.fx_rate_micros,'method',o.method,'state',o.state,'deadline',o.deadline,'createdAt',o.created_at,'version',o.version,'lateState',o.late_state,'role',CASE WHEN o.buyer=?1 THEN 'buyer' WHEN o.seller=?1 THEN 'seller' ELSE 'handler' END,\
          'reopenedFrom',o.reopened_from,'reopenedAs',(SELECT r.id FROM market_voucher_orders r WHERE r.reopened_from=o.id AND r.buyer=o.buyer AND r.seller=o.seller),\
+         'checkDueAt',strftime('%Y-%m-%dT%H:%M:%fZ',o.paid_at,'+{CHECK_MINUTES} minutes'),\
+         'escalatesAt',strftime('%Y-%m-%dT%H:%M:%fZ',o.paid_at,'+{ESCALATION_MINUTES} minutes'),\
+         'freeCancelUntil',strftime('%Y-%m-%dT%H:%M:%fZ',o.created_at,'+{free} minutes'),\
          'reference',{REFERENCE},'stage',CASE WHEN o.state='paid' AND {expired} THEN 'seller_overdue' \
 WHEN o.state='awaiting_payment' THEN 'awaiting_payment' WHEN o.state='paid' THEN 'seller_check' WHEN o.state='disputed' THEN 'handler' \
 WHEN o.late_state='open' THEN 'late_review' END,\
@@ -185,12 +188,15 @@ WHEN o.late_state='open' THEN 'late_review' END,\
 'releaseMinutes',CASE WHEN o.buyer=?1 AND o.state='paid' AND NOT ({expired}) THEN (WITH sales AS ({sales}),{RELEASE_MINUTES}) END,\
 'noResolver',json(CASE WHEN o.state='awaiting_payment' AND NOT {resolver} THEN 'true' ELSE 'false' END)",
         expired = check_expired_sql(time),
+        free = trust::FREE_CANCEL_MINUTES,
         overdue = overdue_order_sql(time),
         sales = sales_sql("o.seller", time),
         resolver = trust::resolver_sql("o.buyer", "o.seller", owner, admins)
     )
 }
-const REFERENCE: &str = "'VP'||upper(substr(coalesce(o.reopened_from,o.id),-14))";
+// A withdrawn recovery may have one further, immediately delivered late order.
+const REFERENCE: &str = "'VP'||upper(substr(coalesce(
+    (SELECT p.reopened_from FROM market_voucher_orders p WHERE p.id=o.reopened_from),o.reopened_from,o.id),-14))";
 /// New orders need wallet outflows open; pausing transfers is the voucher
 /// market's emergency stop.
 fn market_open(w: &WalletPolicy) -> bool {
@@ -500,6 +506,66 @@ fn pricing_json(p: &Pricing) -> Value {
     json!({"minMultiplierBps": p.min_bps, "maxMultiplierBps": p.max_bps, "usdCnyRateMicros": p.rate_micros})
 }
 
+fn seller_allowance(
+    c: &Connection,
+    resolvers: &trust::Resolvers<'_>,
+    buyer: &str,
+    seller: &str,
+    ip: Option<&str>,
+    time: &str,
+) -> Result<(i64, trust::Limit), AppError> {
+    match listings::seller_open(c, seller, time) {
+        Ok(_) => orders::purchase_allowance(c, resolvers, buyer, seller, ip, time),
+        Err(AppError::Forbidden(_) | AppError::Conflict(_)) => Ok((0, trust::Limit::Unavailable)),
+        Err(e) if crate::market_reconcile::is_finance_hold(&e) => {
+            Ok((0, trust::Limit::Unavailable))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Show the extra slot only when at least one card from another seller fits
+/// the same checkout checks. Only an exempt order with room needs this lookup.
+fn can_buy_elsewhere(
+    c: &Connection,
+    resolvers: &trust::Resolvers<'_>,
+    buyer: &str,
+    id: &str,
+    ip: Option<&str>,
+    time: &str,
+) -> Result<bool, AppError> {
+    let a = trust::buyer_allowance_tx(c, buyer, time)?;
+    if a.exempt_order.as_deref() != Some(id)
+        || a.available_minor() == 0
+        || !is_verified(c, buyer)?
+        || !unheld(c, buyer)?
+    {
+        return Ok(false);
+    }
+    let mut sellers = c.prepare("SELECT l.seller,min(l.face_minor) FROM market_voucher_listings l
+        WHERE l.active=1 AND l.seller NOT IN (?1,(SELECT seller FROM market_voucher_orders WHERE id=?2))
+          AND (l.currency='USD' OR ?3) AND EXISTS(SELECT 1 FROM market_voucher_cards v
+              WHERE v.listing_id=l.id AND v.state='listed' AND v.frozen=0)
+        GROUP BY l.seller").storage()?;
+    let cny = Pricing::load(c, time)?.rate_micros.is_some();
+    for row in sellers
+        .query_map(params![buyer, id, cny], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .storage()?
+    {
+        let (seller, face) = row.storage()?;
+        let (max, limit) = seller_allowance(c, resolvers, buyer, &seller, ip, time)?;
+        if max >= face {
+            return Ok(true);
+        }
+        if matches!(limit, trust::Limit::Attempts) {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn get(
     c: &Connection,
     a: &AuthSession,
@@ -556,12 +622,7 @@ pub(super) fn get(
             {
                 unavailable
             } else {
-                match listings::seller_open(c, &seller, time) {
-                    Ok(_) => orders::purchase_allowance(c, resolvers, user, &seller, ip, time)?,
-                    Err(AppError::Forbidden(_) | AppError::Conflict(_)) => unavailable,
-                    Err(e) if crate::market_reconcile::is_finance_hold(&e) => unavailable,
-                    Err(e) => return Err(e),
-                }
+                seller_allowance(c,resolvers,user,&seller,ip,time)?
             };
             let mut out = limit.view();
             out["maxMinor"] = json!(max);
@@ -665,6 +726,15 @@ pub(super) fn get(
             let mut value=json_rows(c,&format!("SELECT json_object({},'instructions',CASE WHEN {payment_visible} THEN o.instructions END,'qr',CASE WHEN {payment_visible} THEN o.qr END) FROM market_voucher_orders o WHERE {access} AND o.id=?2",order_fields("?3","?4","?5")),params![user,q.id,time,resolvers.owner,resolvers.admins_json])?.into_iter().next().ok_or_else(missing)?;
             if !admin {
                 orders::reopen_preview(c, &q.id, resolvers, time, &mut value)?;
+                if value["role"]=="buyer" && (value["sellerOverdue"]==true || value["state"]=="disputed") {
+                    value["canBuyElsewhere"]=json!(can_buy_elsewhere(c,resolvers,user,&q.id,ip,time)?);
+                }
+                if value["role"]=="seller" && value["sellerOverdue"]==true {
+                    let others:bool=c.query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.seller=?1 AND o.id<>?2 AND {})",overdue_order_sql("?3")),
+                        params![user,q.id,time],|r|r.get(0)).storage()?;
+                    value["otherOverdue"]=json!(others);
+                }
             }
             value["restricted"] = json!(orders::restriction(c, &q.id)?.is_some());
             if admin {

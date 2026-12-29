@@ -3,32 +3,14 @@
 use super::*;
 
 pub(super) fn pause(c: &Connection, cl: &Client, reason: &str) -> Result<(), AppError> {
-    let n = c
-        .execute(
-            "UPDATE market_payment_channels SET rollout_state='off',updated_at=?3,version=version+1
-        WHERE id=?1 AND current_revision=?2 AND rollout_state!='off'",
-            params![cl.channel, cl.revision, now()],
-        )
-        .map_err(db_error("stop PerPay sales"))?;
-    if n > 0 {
-        audit_tx(
-            c,
-            "system",
-            "perpay_paused",
-            "payment_channel",
-            &cl.channel,
-            Some(reason),
-            &now(),
-        )?;
-        enqueue_owner_signal_tx(
-            c,
-            "topup_reconcile_failing",
-            "payment_channel",
-            &cl.channel,
-            json!({"summary":format!("Alipay paused: {reason}")}),
-            &now(),
-        )?;
-    }
+    channel_health::stop_tx(
+        c,
+        &cl.channel,
+        Some(cl.revision),
+        "perpay_paused",
+        reason,
+        &now(),
+    )?;
     Ok(())
 }
 /// Money arrived for an order that was already closed as unpaid.
@@ -174,6 +156,9 @@ pub(super) fn apply(
         }
     }
     bind(c, o, v)?;
+    if o.gateway.is_none() {
+        channel_health::bound_tx(c, &o.id, &now())?;
+    }
     if lookup {
         observe(c, o, v, &hash)?;
     }

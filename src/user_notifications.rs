@@ -43,6 +43,9 @@ const VISIBLE: &str = "WITH visible AS (
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND o.buyer=?1 AND o.state='awaiting_payment' AND julianday(o.deadline)>julianday('now')))
+        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'overdue'
+            OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
+                AND ?1 IN (o.buyer,o.seller) AND o.state='paid'))
     UNION ALL
     SELECT e.id,
         CASE WHEN e.event_kind = 'share_termination_updated' THEN 'service' ELSE e.category END AS category,

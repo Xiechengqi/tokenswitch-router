@@ -51,6 +51,8 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             ("paymentReminder", "buyer") => Some("voucher_payment_reminder"),
             ("expired", "buyer") => Some("voucher_order_expired"),
             ("paid" | "reopened", "seller") => Some("voucher_payment_reported"),
+            ("overdue", "buyer" | "seller") => Some("voucher_order_overdue"),
+            ("withdrawn", "seller") => Some("voucher_payment_withdrawn"),
             ("reminder", "seller") => Some("voucher_delivery_reminder"),
             ("delivered", _) => Some("voucher_delivery"),
             ("disputed" | "escalated" | "late", _) => Some("voucher_review"),

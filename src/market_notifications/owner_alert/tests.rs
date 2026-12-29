@@ -459,10 +459,10 @@ async fn recipients_are_verified_independent_and_handler_claims_are_not_duplicat
     }
     s.dynamic.write().await.admin_emails = admins.clone();
     let common = fire(&s, ACTION, "urgent", 0).await;
-    let seen = fire(&s, CLAIM, "read", 1).await;
-    let voucher = fire(&s, "market_voucher_dispute", &"a".repeat(48), 2).await;
+    let seen = fire(&s, CLAIM, "read", 0).await;
+    let voucher = fire(&s, "market_voucher_dispute", &"a".repeat(48), 1).await;
     // Opened before "backup" became a handler, so no handler mail exists for it.
-    let earlier = fire(&s, "market_voucher_dispute", &"b".repeat(48), 3).await;
+    let earlier = fire(&s, "market_voucher_dispute", &"b".repeat(48), 2).await;
     mirror(&s, 3).await;
     enqueue_user_notification_tx(
         &*s.store.conn.lock().await,

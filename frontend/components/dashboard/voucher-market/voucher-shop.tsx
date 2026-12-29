@@ -15,6 +15,7 @@ import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/ho
 import {
   buyQuantityLimit,
   checkVoucherReservations,
+  voucherCheckoutOrders,
   faceLabel,
   money,
   voucherPriceLine,
@@ -538,7 +539,9 @@ function VoucherBuyDialog({
     changed === "gone" || changed === "rate" || changed === "unavailable";
   const price = listing.priceMinor;
   const valid = !gone && !checking && price !== null && n >= 1 && n <= max;
-  const limitText = buyLimitText(limit.reason, max, checkout, t);
+  const limitId = React.useId();
+  const orders = voucherCheckoutOrders(checkout, listing.id, max, t);
+  const limitText = buyLimitText(limit.reason, max, checkout, orders.reason, t);
   const rate = listing.currency === "CNY" ? pricing.usdCnyRateMicros : null;
   const close = () => {
     if (!work.busy) onClose();
@@ -655,6 +658,7 @@ function VoucherBuyDialog({
                     ) : null}
                     {limitText && !gone ? (
                       <span
+                        id={limitId}
                         role={max < 1 ? "alert" : undefined}
                         className={cn(
                           "text-xs",
@@ -732,7 +736,7 @@ function VoucherBuyDialog({
                       )}
                     </li>
                   </ol>
-                  {checkout?.openOrders.filter((order) => order.listingId === listing.id).slice(0, 3).map((order) => (
+                  {orders.links.map((order) => (
                     <Button
                       key={order.id}
                       size="sm"
@@ -740,10 +744,7 @@ function VoucherBuyDialog({
                       className={cn(actionButton, "justify-self-start")}
                       onPress={() => onOrdered(order.id)}
                     >
-                      {order.state === "awaiting_payment"
-                        ? t("Open unpaid order", "查看本挂售的待付款订单")
-                        : t("Open existing order", "查看本挂售的进行中订单")}
-                      {order.id.slice(-8)}
+                      {`${order.label} ${order.id.slice(-8)}`}
                     </Button>
                   ))}
                   {changed ? (
@@ -800,6 +801,7 @@ function VoucherBuyDialog({
                   variant="primary"
                   className="min-h-11"
                   isDisabled={(!pending && !valid) || work.busy}
+                  aria-describedby={!pending && max < 1 && limitText ? limitId : undefined}
                 >
                   {pending
                     ? work.busy
@@ -826,6 +828,7 @@ function buyLimitText(
   reason: ReturnType<typeof buyQuantityLimit>["reason"],
   max: number,
   checkout: VoucherCheckout | null,
+  blocked: string,
   t: (en: string, zh: string) => string,
 ) {
   switch (reason) {
@@ -846,10 +849,7 @@ function buyLimitText(
               `Your open orders leave ${money(checkout.maxMinor)} of your purchase limit, less than one of these cards.`,
               `未完成的订单已占用大部分购入额度，仅剩 ${money(checkout.maxMinor)}，不足一张。`,
             )
-          : t(
-              "Your open orders already use your purchase limit. Pay or cancel an order to buy more.",
-              "未完成的订单已占满购入额度。付款完成或取消订单后可再买。",
-            )
+          : blocked
         : t(
             `Your open orders use part of your purchase limit, leaving room for ${max} of these cards.`,
             `未完成的订单已占用部分购入额度，本单最多 ${max} 张。`,

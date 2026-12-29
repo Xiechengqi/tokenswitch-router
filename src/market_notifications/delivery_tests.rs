@@ -1272,6 +1272,51 @@ fn voucher_payment_notices_follow_actual_order_state_before_delivery() {
 }
 
 #[test]
+fn voucher_overdue_checks_both_recipients_before_each_channel() {
+    let c = crate::test_support::database().unwrap();
+    for id in ["user", "seller"] {
+        crate::market_finance_auth::test_session(&c, id);
+    }
+    c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+        VALUES('l','seller',100,'USD',90,'Bank','account',1,1,?1)",params![AT]).unwrap();
+    for state in ["delivered", "cancelled", "disputed"] {
+        c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,paid_at,created_ip)
+            VALUES(?1,'l',1,'seller','user',100,1,90,'USD','Bank','PRIVATE','paid',?2,?2,'2026-10-25T10:00:00Z','ip')",params![state,AT]).unwrap();
+        let buyer = item(
+            "voucher_order_updated",
+            json!({"orderId":state,"action":"overdue","role":"buyer","status":"paid","payMinor":90,"currency":"USD","dueAt":"2026-10-26T10:00:00Z","note":"PRIVATE"}),
+        );
+        let mut seller = buyer.clone();
+        seller.recipient_user_id = "seller".into();
+        seller.payload["role"] = json!("seller");
+        for n in [&buyer, &seller] {
+            assert_eq!(purpose(n), Some("voucher_order_overdue"));
+            assert!(notice_current_tx(&c, n, AT).unwrap());
+            let (_, _, mail) = render_email(n, "https://router.example");
+            let (_, chat) = render(n, "https://router.example");
+            for text in [mail, chat] {
+                assert!(text.contains("2026-10-26 10:00 UTC") && !text.contains("PRIVATE"));
+                assert_eq!(text.contains("$0.90"), n.payload["role"] == "seller");
+            }
+        }
+        c.execute("UPDATE market_voucher_orders SET state=?1,paid_at=CASE WHEN ?1!='cancelled' THEN paid_at END,
+            delivered_at=CASE WHEN ?1='delivered' THEN ?2 END WHERE id=?1",params![state,AT]).unwrap();
+        for n in [&buyer, &seller] {
+            assert!(!notice_current_tx(&c, n, AT).unwrap());
+        }
+        if state == "cancelled" {
+            seller.payload["action"] = json!("withdrawn");
+            seller.payload["status"] = json!("cancelled");
+            assert_eq!(purpose(&seller), Some("voucher_payment_withdrawn"));
+            assert!(notice_current_tx(&c, &seller, AT).unwrap());
+            let (title, body) = render(&seller, "https://router.example");
+            assert!(title.contains("买家撤回了付款声明") && body.contains("refund the buyer"));
+            assert!(!body.contains("PRIVATE"));
+        }
+    }
+}
+
+#[test]
 fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
     for kind in ["topup_closed_unpaid", "earnings_converted", "refund_status"] {
         assert!(purpose(&item(kind, json!({}))).is_none());
@@ -1291,6 +1336,8 @@ fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
         ("expired", "seller"),
         ("paymentReminder", "seller"),
         ("reopened", "buyer"),
+        ("overdue", "handler"),
+        ("withdrawn", "buyer"),
     ] {
         assert!(
             purpose(&item(

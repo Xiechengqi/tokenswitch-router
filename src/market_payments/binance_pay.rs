@@ -542,10 +542,7 @@ fn mark_unreadable_tx(conn: &Connection, account_id: &str, time: &str) -> Result
             "payment_secret_unreadable",
             "binance_pay_account",
             account_id,
-            serde_json::json!({
-                "accountId": account_id,
-                "summary": "Binance Pay account secrets cannot be decrypted; re-enter its API key and proxy",
-            }),
+            channel_health::details(GATEWAY_KIND, "secret_unreadable", time),
             time,
         )?;
     }
@@ -2545,17 +2542,21 @@ async fn fetch_window(job: &PollJob) -> Result<client::FetchedWindow, ApiError> 
     collector.finish()
 }
 
+pub(super) fn auth_failure(code: &str) -> bool {
+    ApiError::fatal_code(code) && !matches!(code, "BINANCE_REGION_RESTRICTED" | "BINANCE_IP_BANNED")
+}
+
 fn record_failure_tx(
     conn: &Connection,
     account_id: &str,
-    label: &str,
+    _label: &str,
     error: &ApiError,
     time: &str,
 ) -> Result<(), AppError> {
     set_backoff(account_id, error);
-    let (failures, health): (i64, String) = conn
+    let (failures, previous): (i64, Option<String>) = conn
         .query_row(
-            "SELECT consecutive_failures, health FROM market_binance_pay_accounts WHERE id = ?1",
+            "SELECT consecutive_failures, CASE WHEN health='failing' THEN last_error_code END FROM market_binance_pay_accounts WHERE id = ?1",
             params![account_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -2574,20 +2575,12 @@ fn record_failure_tx(
         params![account_id, next, failures, error.code, time],
     )
     .map_err(db_error("record Binance Pay failure"))?;
-    if next == "failing" && health != "failing" {
-        enqueue_owner_signal_tx(
+    if next == "failing" {
+        channel_health::account_change_tx(
             conn,
-            "payment_channel_auth_failed",
-            "binance_pay_account",
             account_id,
-            serde_json::json!({
-                "accountId": account_id,
-                "reason": error.code,
-                "summary": format!(
-                    "Binance Pay account {label} cannot read its Pay history ({}); it takes no new orders until fixed",
-                    error.code
-                ),
-            }),
+            previous.as_deref(),
+            Some(error.code),
             time,
         )?;
     }
@@ -2612,10 +2605,10 @@ fn apply_poll_result_tx(
             return Ok(());
         }
     };
-    let (previous_health, cursor): (String, Option<i64>) = conn
+    let (previous_error, cursor): (Option<String>, Option<i64>) = conn
         .query_row(
-            "SELECT health,poll_cursor_ms FROM market_binance_pay_accounts WHERE id = ?1",
-            params![job.account_id],
+            "SELECT CASE WHEN health='failing' AND credential_revision=?2 THEN last_error_code END,poll_cursor_ms FROM market_binance_pay_accounts WHERE id = ?1",
+            params![job.account_id,job.credential_revision],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(db_error("read Binance Pay account health"))?;
@@ -2637,20 +2630,13 @@ fn apply_poll_result_tx(
         ],
     )
     .map_err(db_error("record Binance Pay poll"))?;
-    if previous_health == "failing" {
-        crate::market_notifications::owner_signal_tx(
-            conn,
-            "payment_channel_auth_failed",
-            "binance_pay_account",
-            &job.account_id,
-            serde_json::json!({
-                "accountId": job.account_id,
-                "summary": format!("Binance Pay account {} recovered", job.label),
-            }),
-            &time,
-            true,
-        )?;
-    }
+    channel_health::account_change_tx(
+        conn,
+        &job.account_id,
+        previous_error.as_deref(),
+        None,
+        &time,
+    )?;
     for transaction in &fetched.transactions {
         // Completed signals can be pruned after one day. When catching up
         // after downtime, skip old outgoing rows in the already covered prefix.
@@ -3363,10 +3349,10 @@ async fn verify_account(
     crate::market_finance_auth::require_live_session_tx(&tx, &session, &time)?;
     match &result {
         Ok(()) => {
-            let previous: String = tx
+            let previous: Option<String> = tx
                 .query_row(
-                    "SELECT health FROM market_binance_pay_accounts WHERE id = ?1",
-                    params![account_id],
+                    "SELECT CASE WHEN health='failing' AND credential_revision=?2 THEN last_error_code END FROM market_binance_pay_accounts WHERE id = ?1",
+                    params![account_id,revision],
                     |row| row.get(0),
                 )
                 .map_err(db_error("read Binance Pay account health"))?;
@@ -3378,20 +3364,7 @@ async fn verify_account(
                 params![account_id, time, revision],
             )
             .map_err(db_error("record Binance Pay verification"))?;
-            if previous == "failing" {
-                crate::market_notifications::owner_signal_tx(
-                    &tx,
-                    "payment_channel_auth_failed",
-                    "binance_pay_account",
-                    &account_id,
-                    serde_json::json!({
-                        "accountId": account_id,
-                        "summary": format!("Binance Pay account {label} verified again"),
-                    }),
-                    &time,
-                    true,
-                )?;
-            }
+            channel_health::account_change_tx(&tx, &account_id, previous.as_deref(), None, &time)?;
         }
         Err(error) => record_failure_tx(&tx, &account_id, &label, error, &time)?,
     }
