@@ -122,6 +122,13 @@ pub(super) fn amount(payload: &Value) -> Option<String> {
         .map(|n| minor(n, "USD"))
 }
 
+fn review_receipt(item: &Claimed) -> bool {
+    matches!(
+        item.event_kind.as_str(),
+        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+    ) || (item.event_kind == "topup_closed_unpaid" && item.payload["channel"] == "perpay")
+}
+
 pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(dashboard).ok()?;
     if !matches!(url.scheme(), "http" | "https")
@@ -132,10 +139,7 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
-    if matches!(
-        item.event_kind.as_str(),
-        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
-    ) {
+    if review_receipt(item) {
         url.set_path("/wallet-checkout/");
         url.query_pairs_mut()
             .append_pair("topup", field(&item.payload, "orderId")?);
@@ -575,13 +579,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         _ if client_action.is_some()
             || update_action.is_some()
             || refund
+            || review_receipt(item)
             || matches!(
                 item.event_kind.as_str(),
-                "market_maintenance"
-                    | "finance_hold"
-                    | "topup_credited_received"
-                    | "topup_refunded"
-                    | "topup_duplicate_payment"
+                "market_maintenance" | "finance_hold"
             ) =>
         {
             daily = super::bilingual(item).unwrap_or_default();
@@ -920,10 +921,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         } else {
             "查看订阅 / View subscription"
         }
-    } else if matches!(
-        item.event_kind.as_str(),
-        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
-    ) {
+    } else if review_receipt(item) {
         "查看充值单 / View top-up"
     } else if item.event_kind.starts_with("topup_") {
         "View top-up"

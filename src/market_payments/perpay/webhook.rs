@@ -159,7 +159,12 @@ pub(super) fn record(
             if added == 1 {
                 // Bind only the assertion. An unbound order is looked up by the original merchant number.
                 c.execute("UPDATE market_perpay_orders SET notified_version=MAX(notified_version,?2) WHERE order_id=?1",params![id,e.order_version]).map_err(db_error("advance PerPay notification version"))?;
-                if dispute && e.order_version > o.resolved {
+                if dispute
+                    && e.order_version > o.resolved
+                    && !o.disputed
+                    && !o.refunded
+                    && (o.resolved == 0 || o.credited())
+                {
                     settle::hold(c, &o, "perpay_disputed")?;
                 }
                 wake_tx(c, id)?;

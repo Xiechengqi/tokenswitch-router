@@ -124,7 +124,8 @@ export function localizedNotice(item: UserNotification, locale: string) {
   }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   // A renewal asked for before the custom source check ran out names its deadline.
-  if (category !== "system" && typeof payload.validUntilMs !== "number" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
+  if (category !== "system" && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
+    && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
     "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
@@ -196,7 +197,8 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
-  if (["topup_credited_received", "topup_refunded", "topup_duplicate_payment"].includes(item.eventKind)) {
+  if (["topup_credited_received", "topup_refunded", "topup_duplicate_payment"].includes(item.eventKind)
+    || (item.eventKind === "topup_closed_unpaid" && item.payload.channel === "perpay")) {
     return walletTopupCheckoutHref(item.objectId);
   }
   if (item.eventKind === "market_maintenance" && Array.isArray(item.payload.items)) {
