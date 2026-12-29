@@ -10,6 +10,7 @@ use crate::{
 use orders::Buyer;
 
 const DELIVER_MS: i64 = DAY_MS;
+const REMIND_MS: i64 = 6 * HOUR_MS;
 /// After leaving buyers waiting for nothing a seller cannot start another one.
 const BLOCK_MS: i64 = 7 * DAY_MS;
 const MAX_CLOSE_DAYS: i64 = 7;
@@ -472,8 +473,20 @@ pub(super) fn join(
         json!({"memberId": member, "dailyUsd": daily, "amountUnits": units(amount)}),
         ts,
     )?;
+    if p.status == "reached" {
+        // Only the new member needs the existing deadline.
+        return tell_one(
+            c,
+            &p,
+            "buyer",
+            &buyer.id,
+            "share_pool_reached",
+            json!({"bindByMs": p.bind_by, "amountUnits": units(amount)}),
+            ts,
+        );
+    }
     let all = members(c, &p.id)?;
-    if p.status != "open" || taken(&all) < p.target {
+    if taken(&all) < p.target {
         return Ok(());
     }
     let by = ts + DELIVER_MS;
@@ -677,9 +690,12 @@ pub(super) fn bind(
 pub(super) fn due(c: &Connection, ts: i64) -> Result<Vec<String>> {
     rows(
         c,
-        "SELECT id FROM share_daily_pools WHERE (status='open' AND closes_ms<=?1) OR (status='reached' AND bind_by_ms<=?1)
+        "SELECT id FROM share_daily_pools p WHERE (status='open' AND closes_ms<=?1)
+         OR (status='reached' AND bind_by_ms<?2 AND (bind_by_ms<=?1 OR NOT EXISTS (
+           SELECT 1 FROM market_notification_outbox
+           WHERE dedupe_key='share_pool:'||p.id||':share_pool_reached:provider:'||p.provider_user_id||':reminder')))
          LIMIT 200",
-        params![ts],
+        params![ts, ts + REMIND_MS],
         |r| r.get(0),
     )
 }
@@ -689,6 +705,15 @@ pub(super) fn expire(c: &Connection, id: &str, ts: i64) -> Result<()> {
     match p.status.as_str() {
         "open" if p.closes <= ts => fail(c, &p, "target_missed", ts),
         "reached" if p.bind_by.is_some_and(|by| by <= ts) => fail(c, &p, "not_delivered", ts),
+        "reached" if p.bind_by.is_some_and(|by| by < ts + REMIND_MS) => tell_one(
+            c,
+            &p,
+            "provider",
+            &p.seller,
+            "share_pool_reached",
+            json!({"bindByMs": p.bind_by, "reminder": true}),
+            ts,
+        ),
         _ => Ok(()),
     }
 }
@@ -703,36 +728,47 @@ fn tell(
     detail: Value,
     ts: i64,
 ) -> Result<()> {
-    let name = plan(&p.plan)?.name;
-    let send = |audience: &str, user: &str, amount: Option<i64>| {
-        let mut payload = json!({"plan": name, "poolId": p.id, "role": audience});
-        if let (Some(to), Some(from)) = (payload.as_object_mut(), detail.as_object()) {
-            to.extend(from.clone());
-        }
-        if let Some(amount) = amount {
-            payload["amountUnits"] = json!(units(amount));
-        }
-        crate::market_notifications::enqueue_user_notification_tx(
-            c,
-            audience,
-            user,
-            kind,
-            "share_pool",
-            &p.id,
-            &format!("share_pool:{}:{kind}", p.id),
-            payload,
-            &time(ts)?,
-        )
-    };
     for member in members {
-        send("buyer", &member.buyer.id, Some(member.amount))?;
+        let mut payload = detail.clone();
+        payload["amountUnits"] = json!(units(member.amount));
+        tell_one(c, p, "buyer", &member.buyer.id, kind, payload, ts)?;
     }
     let own_doing = kind == "share_pool_bound"
         || matches!(detail["reason"].as_str(), Some("cancelled" | "gave_up"));
     if own_doing {
         return Ok(());
     }
-    send("provider", &p.seller, None)
+    tell_one(c, p, "provider", &p.seller, kind, detail, ts)
+}
+
+fn tell_one(
+    c: &Connection,
+    p: &Pool,
+    role: &str,
+    user: &str,
+    kind: &str,
+    mut payload: Value,
+    ts: i64,
+) -> Result<()> {
+    payload["plan"] = json!(plan(&p.plan)?.name);
+    payload["poolId"] = json!(p.id);
+    payload["role"] = json!(role);
+    let suffix = if payload["reminder"] == true {
+        ":reminder"
+    } else {
+        ""
+    };
+    crate::market_notifications::enqueue_user_notification_tx(
+        c,
+        role,
+        user,
+        kind,
+        "share_pool",
+        &p.id,
+        &format!("share_pool:{}:{kind}:{role}:{user}{suffix}", p.id),
+        payload,
+        &time(ts)?,
+    )
 }
 
 fn view(

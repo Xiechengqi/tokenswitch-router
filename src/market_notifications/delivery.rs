@@ -8,8 +8,37 @@ fn text_field<'a>(item: &'a Claimed, key: &str) -> &'a str {
     item.payload.get(key).and_then(Value::as_str).unwrap_or("")
 }
 pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
+    let role = text_field(item, "role");
+    let exited = item.payload["reason"] == "exit";
     match item.event_kind.as_str() {
-        "topup_closed_unpaid" | "refund_status" | "earnings_converted" => None,
+        event if IN_APP_ONLY.contains(&event) => None,
+        "refund_status" => None,
+        "share_pool_reached" | "share_pool_failed" => Some("share_pool_notice"),
+        "share_pool_bound" if role == "buyer" => Some("share_pool_notice"),
+        // Changing the next period replaces a pending renewal; the buyer just did that.
+        "share_daily_failed"
+            if role == "buyer" && !exited && item.payload["reason"] != "plan_changed" =>
+        {
+            Some("share_daily_failed")
+        }
+        "share_daily_ended" if role == "provider" || (role == "buyer" && !exited) => {
+            Some("share_daily_ended")
+        }
+        "share_daily_declined" | "share_daily_exit_available" if role == "buyer" => {
+            Some("share_daily_subscription")
+        }
+        "share_daily_self_use" | "share_daily_private_use" if role == "provider" => {
+            Some("share_daily_own_use")
+        }
+        "token_dismissed" | "token_refunded" | "token_matured" => Some("token_claim_result"),
+        "token_restricted" | "token_released" if role == "provider" => Some("token_earnings"),
+        "token_unlist_failed" if role == "provider" => Some("token_unlist_failed"),
+        "share_termination_updated" => {
+            let stage = text_field(item, "stage").split(':').next()?;
+            let actor = text_field(item, "actorRole");
+            (matches!(stage, "settled" | "timeout") || (!actor.is_empty() && actor != role))
+                .then_some("share_termination_updated")
+        }
         "voucher_order_updated" => match (text_field(item, "action"), text_field(item, "role")) {
             ("paid", "seller") => Some("voucher_payment_reported"),
             ("reminder", "seller") => Some("voucher_delivery_reminder"),
@@ -399,6 +428,26 @@ fn merge_retry(current: &mut Option<DeliveryFailure>, next: DeliveryFailure) {
     }
 }
 
+pub(super) fn skip_obsolete_tx(
+    conn: &Connection,
+    item: &Claimed,
+    time: &str,
+    live: bool,
+) -> Result<Option<&'static str>, DeliveryFailure> {
+    let retry = |e: AppError| failure(&e.to_string(), true, None);
+    if live && notice_current_tx(conn, item, time).map_err(retry)? {
+        return Ok(None);
+    }
+    if let Some(lease) = policy::suppress_obsolete_deliveries_tx(conn, item, time).map_err(retry)? {
+        return Err(failure(
+            "obsolete notification awaits an in-flight delivery result",
+            true,
+            Some(lease),
+        ));
+    }
+    Ok(Some("superseded"))
+}
+
 pub(super) async fn deliver(
     state: &ServerState,
     http: &reqwest::Client,
@@ -413,20 +462,8 @@ pub(super) async fn deliver(
             .map_err(|e| failure(&e.to_string(), true, None))?;
         let conn = state.store.conn.lock().await;
         let time = crate::market_wallet::now();
-        if !live
-            || !super::notice_current_tx(&conn, item, &time)
-                .map_err(|e| failure(&e.to_string(), true, None))?
-        {
-            if let Some(lease) = super::policy::suppress_obsolete_deliveries_tx(&conn, item, &time)
-                .map_err(|e| failure(&e.to_string(), true, None))?
-            {
-                return Err(failure(
-                    "obsolete notification awaits an in-flight delivery result",
-                    true,
-                    Some(lease),
-                ));
-            }
-            return Ok("superseded".into());
+        if let Some(status) = skip_obsolete_tx(&conn, item, &time, live)? {
+            return Ok(status.into());
         }
         let recipient =
             recipient_tx(&conn, item).map_err(|e| failure(&e.to_string(), true, None))?;

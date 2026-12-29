@@ -3456,6 +3456,7 @@ export type MessageKey =
   | "marketFinanceOverview.gross"
   | "marketFinanceOverview.maintenance"
   | "marketNotifications.empty"
+  | "marketNotifications.inAppOnly"
   | "marketNotifications.kind.client_ai_unreachable"
   | "marketNotifications.kind.client_lease_back"
   | "marketNotifications.kind.client_lease_changed"

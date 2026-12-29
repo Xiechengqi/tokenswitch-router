@@ -308,6 +308,7 @@ export default {
  "marketCheckout.warningBody": "Use only this network and token. A different amount, token or network is not credited automatically and needs a manual review that may take days.",
  "marketCheckout.warningTitle": "Send exactly {amount} {symbol} on {chain}.",
  "marketNotifications.empty": "No notifications yet.",
+ "marketNotifications.inAppOnly": "In the bell only",
  "marketNotifications.kind.client_ai_unreachable": "AI service unavailable on a rented Client",
  "marketNotifications.kind.client_lease_back": "Rented Client back online",
  "marketNotifications.kind.client_lease_changed": "Client rental changes that allow a free exit",

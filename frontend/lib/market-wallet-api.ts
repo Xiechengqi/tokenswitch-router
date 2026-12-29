@@ -947,6 +947,7 @@ export type MarketNotificationKind = (typeof MARKET_NOTIFICATION_KINDS)[number];
 export type MarketNotificationPreference = {
   eventKind: MarketNotificationKind | string;
   mandatory: boolean;
+  inAppOnly: boolean;
   enabled: boolean;
 };
 
