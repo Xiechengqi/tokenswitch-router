@@ -140,10 +140,12 @@ async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<Speed
             "SELECT a.started_ms,a.seq,a.model,o.supplier,o.api,a.seller,a.share_id,
                     CASE WHEN a.effect='success' AND a.output_ms>=a.started_ms THEN a.output_ms-a.started_ms END,
                     a.finished_ms-a.output_ms,
-                    CASE WHEN json_valid(o.usage_json) THEN CAST(json_extract(o.usage_json,'$.output') AS INTEGER) END,
+                    coalesce(t.decision_json->>'$.usage.output',
+                        CASE WHEN json_valid(o.usage_json) THEN CAST(json_extract(o.usage_json,'$.output') AS INTEGER) END),
                     o.status IS 'success', CASE WHEN o.status='success' THEN a.decision_json->>'coefficientPpm' END
              FROM token_market_attempts a LEFT JOIN token_market_orders o
                ON o.id=a.order_id AND o.attempt_id=a.id AND (o.status='success' OR a.effect='success')
+             LEFT JOIN token_market_contracts t ON t.order_id=o.id AND t.version=2 AND o.status='success'
              WHERE a.started_ms>=?1 AND (a.started_ms,a.seq)<(?2,?3)
              ORDER BY a.started_ms DESC,a.seq DESC LIMIT ?4",
         )?;

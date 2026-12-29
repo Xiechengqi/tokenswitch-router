@@ -43,6 +43,15 @@ impl Bounds {
         .try_fold(0u64, |sum, n| sum.checked_add(n));
         input.is_some_and(|n| n <= self.input_cap) && t.output <= self.output_cap
     }
+
+    /// Only a completed report within the platform limit can be capped.
+    /// A larger order bound still admits its original range unchanged.
+    pub(super) fn billable(&self, mut tokens: ValueTokens) -> Option<ValueTokens> {
+        if tokens.output <= request::MAX_OUTPUT {
+            tokens.output = tokens.output.min(self.output_cap);
+        }
+        self.admit(&tokens).then_some(tokens)
+    }
 }
 
 pub(super) fn bounds_tx(c: &Connection, id: &str) -> Result<Bounds> {
@@ -367,12 +376,15 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
     let bounds = bounds_tx(c, id)?;
     let searches = search::count(c, id)?;
     let outcome = match outcome {
-        Outcome::Complete(tokens) if !bounds.admit(&tokens) => {
-            if searches == 0 {
-                reject_usage_tx(c, id, share.as_deref(), &tokens, &bounds, now)?;
+        Outcome::Complete(tokens) => match bounds.billable(tokens) {
+            Some(usage) => Outcome::Complete(usage),
+            None => {
+                if searches == 0 {
+                    reject_usage_tx(c, id, share.as_deref(), &tokens, &bounds, now)?;
+                }
+                Outcome::Interrupted("usage_out_of_range")
             }
-            Outcome::Interrupted("usage_out_of_range")
-        }
+        },
         other => other,
     };
     let mut usage = None;
@@ -853,7 +865,7 @@ pub(super) fn reprice_tx(c: &Connection, id: &str) -> Result<bool> {
             let Some(tokens) = usage.as_deref().and_then(|s| decode::<ValueTokens>(s).ok()) else {
                 return Ok(false);
             };
-            if evidence::strict(c, id)? && !evidence::verify_usage(c, id, &tokens)? {
+            if evidence::strict(c, id)? && !evidence::verify_usage(c, id, &bounds, &tokens)? {
                 return Ok(false);
             }
             t.with_search(&tokens, before, search::count(c, id)?)
