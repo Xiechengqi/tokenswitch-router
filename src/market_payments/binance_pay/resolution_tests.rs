@@ -105,6 +105,144 @@ fn check(c: &Connection, net: i64, receipts: i64) {
 }
 
 #[test]
+fn refund_confirmation_checks_incoming_ids_and_other_orders_on_the_channel() {
+    let c = fixture();
+    receive(&c, KEY, "10", "USDT", 0);
+    let apply = |id: &str, reference: &str, confirmed| {
+        owner_actions::apply_reversal_tx(
+            &c,
+            id,
+            "owner",
+            &owner_actions::ReverseRequest {
+                amount_minor: 1000,
+                evidence_reference: reference.into(),
+                reason_code: "refunded".into(),
+                dry_run: false,
+                expected_shortfall_minor: Some(0),
+            }
+            .with_confirmation(confirmed),
+            &now(),
+        )
+    };
+    assert_eq!(
+        apply("o", EXTRA, false).err().unwrap().code(),
+        Some("topup_refund_unconfirmed")
+    );
+    assert_eq!(
+        apply("o", KEY, true).err().unwrap().code(),
+        Some("topup_refund_incoming")
+    );
+    apply("o", EXTRA, true).unwrap();
+    check(&c, 0, 1);
+    assert_eq!(
+        count(
+            &c,
+            "SELECT SUM(signed_units) FROM market_journal_postings WHERE account_kind='platform_fee_revenue'"
+        ),
+        0
+    );
+    assert_eq!(
+        read_topup(&c, "o", "buyer").unwrap().reversed_credit_minor,
+        980
+    );
+    order(&c, "other", "buyer");
+    receive(&c, "11111111", "10", "USDT", 0);
+    assert!(
+        matches!(apply("other", EXTRA, true), Err(AppError::Coded { code:"topup_refund_reused", details, .. }) if details["orderId"] == "o")
+    );
+    // A reference already recorded for a returned payment cannot debit a wallet.
+    order(&c, "returned", "buyer");
+    c.execute("UPDATE market_topup_orders SET status='expired',refund_reference='Chain-Refund-7',refunded_at=?1 WHERE id='returned'", params![now()]).unwrap();
+    assert!(
+        matches!(apply("other", "chain-refund-7", true), Err(AppError::Coded { code:"topup_refund_reused", details, .. }) if details["orderId"] == "returned")
+    );
+    check(&c, 980, 2);
+    crate::market_wallet::reserve_wallet_tx(
+        &c,
+        "buyer",
+        "test",
+        "spent",
+        "test",
+        300 * 86400,
+        None,
+        &now(),
+    )
+    .unwrap();
+    let request: owner_actions::ExternalRefundRequest = serde_json::from_value(serde_json::json!({
+        "amountMinor":1000, "evidenceReference":"refund-003", "reasonCode":"refunded",
+        "dryRun":false, "expectedShortfallMinor":300, "refundConfirmed":true
+    }))
+    .unwrap();
+    owner_actions::apply_reversal_tx(&c, "other", "owner", &request, &now()).unwrap();
+    let order = read_topup(&c, "other", "buyer").unwrap();
+    assert_eq!(
+        (order.reversed_minor, order.reversed_credit_minor),
+        (1000, 680)
+    );
+    assert_eq!(
+        count(
+            &c,
+            "SELECT SUM(signed_units) FROM market_journal_postings WHERE account_kind='owner_loss'"
+        ),
+        300 * 86400
+    );
+    check(&c, 300, 2);
+}
+
+#[test]
+fn outgoing_payments_only_signal_once_for_a_recent_matching_payer_and_coin() {
+    let c = fixture();
+    let rt = MarketPaymentsRuntime::for_test();
+    let uid = "1234567890";
+    let at = Utc::now().timestamp_millis();
+    let record = |id: &str, amount: &str, currency: &str, receiver: &str, ms| {
+        let row = serde_json::from_value(serde_json::json!({
+            "transactionId": id, "orderId": id, "transactionTime": ms, "orderType":"C2C",
+            "amount": amount, "currency": currency, "payerInfo":{"binanceId":uid},
+            "receiverInfo":{"binanceId":receiver}
+        }))
+        .unwrap();
+        record_transaction_tx(&c, &rt, "a", &row, &now()).unwrap()
+    };
+    record(KEY, "10", "USDT", "55555555", at);
+    evaluate_transfer_tx(&c, "a", KEY).unwrap();
+    let signals = "SELECT COUNT(*) FROM operator_alert_signal_outbox WHERE kind='market_binance_possible_refund'";
+    for (receiver, currency, when) in [
+        ("", "USDT", at),
+        ("55555555", "USDT", at),
+        (uid, "USDC", at),
+        (uid, "USDT", at + 31 * 86_400_000),
+    ] {
+        assert!(record(EXTRA, "-5", currency, receiver, when).is_none());
+    }
+    assert_eq!(count(&c, signals), 0);
+    for _ in 0..2 {
+        assert!(record(EXTRA, "-5", "USDT", uid, at + 1).is_none());
+    }
+    assert_eq!(count(&c, signals), 1);
+    assert_eq!(
+        count(&c, "SELECT COUNT(*) FROM market_binance_pay_transfers"),
+        1
+    );
+    let details:String = c.query_row("SELECT details_json FROM operator_alert_signal_outbox WHERE kind='market_binance_possible_refund'", [], |r| r.get(0)).unwrap();
+    assert!(!details.contains(uid) && !details.contains(EXTRA));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&details).unwrap()["orderId"],
+        "o"
+    );
+    check(&c, 980, 1);
+    let request: owner_actions::ExternalRefundRequest = serde_json::from_value(serde_json::json!({
+        "amountMinor":1000, "evidenceReference":"refund-002", "reasonCode":"refunded",
+        "dryRun":false,"expectedShortfallMinor":0,"refundConfirmed":true
+    }))
+    .unwrap();
+    owner_actions::apply_reversal_tx(&c, "o", "owner", &request, &now()).unwrap();
+    assert!(record("22222222", "-1", "USDT", uid, at + 2).is_none());
+    assert_eq!(count(&c, signals), 1);
+    check(&c, 0, 1);
+}
+
+#[test]
 fn short_and_excess_use_frozen_fees_and_real_receipts_once() {
     for (amount, gross, net, fee, cost) in [("5", 500, 490, 10, 8), ("52.25", 5225, 5120, 105, 55)]
     {

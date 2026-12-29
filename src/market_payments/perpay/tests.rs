@@ -1201,3 +1201,113 @@ fn reassignment_checks_the_correction_even_after_closing_a_dispute() {
     assert_eq!(balance(&c, &first.user), 0);
     assert_eq!(balance(&c, &next.user), 475 * 86400);
 }
+
+#[test]
+fn received_credit_reverses_only_through_perpay_and_never_above_the_booked_amount() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    // Ordered $10.00, received ¥36.00, so $5.00 gross was booked.
+    paid(&mut v, 3600, "MANUAL");
+    observe(&c, &o, &cl, &v);
+    submit(&c, &o, &v, received(&v)).unwrap();
+    let view = |id: &str| read_topup(&c, id, &o.user).unwrap();
+    let id = view(&o.id).correction_order_id.unwrap();
+
+    // The Owner-entered refund of Binance and DujiaoPay is refused here,
+    // for the original order and for its correction.
+    for target in [&o.id, &id] {
+        for dry_run in [true, false] {
+            let request = owner_actions::ReverseRequest {
+                amount_minor: 100,
+                evidence_reference: "OWNER-REFUND-1".into(),
+                reason_code: "external_refund".into(),
+                dry_run,
+                expected_shortfall_minor: Some(0),
+            }
+            .with_confirmation(true);
+            assert_eq!(
+                owner_actions::apply_reversal_tx(&c, target, "owner", &request, &now())
+                    .err()
+                    .unwrap()
+                    .code(),
+                Some("topup_refund_perpay")
+            );
+        }
+    }
+    assert_eq!(balance(&c, &o.user), 475 * 86400);
+    assert_eq!(notices(&c, "topup_reversed"), 0);
+
+    let refund = |amount: i64, reference: &str| {
+        let mut body = request(&v, "refund");
+        body["evidence"] = json!(reference);
+        body["amountMinor"] = json!(amount);
+        body
+    };
+    let reverse = |amount: i64, reference: &str| {
+        let mut body = refund(amount, reference);
+        body["action"] = json!("reverse");
+        body["expectedShortfallMinor"] = json!(0);
+        body
+    };
+    // The cap is what was booked, not what was ordered.
+    assert!(submit(&c, &o, &v, refund(501, "REFUND.over:1")).is_err());
+    submit(&c, &o, &v, refund(200, "REFUND.part:1")).unwrap();
+    // While the refund waits, the buyer sees a review, not a reversal.
+    let waiting = view(&id);
+    assert!(waiting.perpay.unwrap().review && waiting.reversed_minor == 0);
+    // Another channel cannot use the same refund, in any case.
+    assert_eq!(
+        owner_actions::check_refund_reference_tx(&c, "refund.PART:1", None)
+            .err()
+            .unwrap()
+            .code(),
+        Some("topup_refund_reused")
+    );
+    submit(&c, &o, &v, reverse(200, "REFUND.part:1")).unwrap();
+    let part = view(&id);
+    assert_eq!(
+        (part.reversed_minor, part.reversed_credit_minor),
+        (200, 190)
+    );
+    assert_eq!(part.credit_amount_minor, 475);
+    assert!(!part.perpay.unwrap().review);
+    assert!(submit(&c, &o, &v, refund(301, "REFUND.over:2")).is_err());
+    submit(&c, &o, &v, refund(300, "REFUND.rest:1")).unwrap();
+    submit(&c, &o, &v, reverse(300, "REFUND.rest:1")).unwrap();
+    assert!(submit(&c, &o, &v, refund(1, "REFUND.more:1")).is_err());
+
+    let done = view(&id);
+    assert_eq!(
+        (done.reversed_minor, done.reversed_credit_minor),
+        (500, 475)
+    );
+    assert_eq!(done.corrects_order_id.as_ref(), Some(&o.id));
+    // The original still only points to its correction.
+    let original = view(&o.id);
+    assert_eq!(original.correction_order_id.as_ref(), Some(&id));
+    assert_eq!(original.reversed_minor, 0);
+    assert!(original.refund_reference.is_none());
+    assert_eq!(balance(&c, &o.user), 0);
+    let mut sent = c
+        .prepare(
+            "SELECT payload_json FROM market_notification_outbox
+             WHERE event_kind='topup_reversed' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|p| serde_json::from_str::<Value>(&p.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(sent.len(), 2);
+    let last = sent.pop().unwrap();
+    assert_eq!(last["orderId"], json!(id));
+    assert_eq!(last["channel"], "perpay");
+    assert_eq!(last["fromWalletMinor"], 285);
+    assert_eq!(last["remainingCreditMinor"], 0);
+    assert_eq!(sent[0]["remainingCreditMinor"], 285);
+    assert_eq!(
+        crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
+        0
+    );
+}

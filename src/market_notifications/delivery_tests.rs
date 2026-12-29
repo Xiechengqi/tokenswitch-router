@@ -873,15 +873,24 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
             ))
             && !matches!(
                 event,
-                "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+                "topup_credited_received"
+                    | "topup_refunded"
+                    | "topup_duplicate_payment"
+                    | "topup_reversed"
             );
-        let item = item(
+        let mut item = item(
             event,
             json!({"amountMinor":1234,"feeMinor":66,"payMinor":1300,"orderId":"order",
             "status":"内部原始状态","note":"中文私密备注","description":"SECRET_CONTACT","code":"SECRET_CODE",
             "reason":"中文详情","recipientEmail":"other@example.test","senderEmail":"sender@example.test",
             "notificationTime":"2026-10-25T12:00:00Z","rateBps":1025,"effectiveAt":"2026-11-01T00:00:00Z"}),
         );
+        if event == "topup_reversed" {
+            item.payload["channel"] = json!("dujiaopay");
+            item.payload["reference"] = json!("refund-1");
+            item.payload["fromWalletMinor"] = json!(1234);
+            item.payload["remainingCreditMinor"] = json!(0);
+        }
         let market = market_copy::notice(&item, "https://router.example").is_some();
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
@@ -893,6 +902,7 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                         | "finance_hold"
                         | "topup_credited_received"
                         | "topup_refunded"
+                        | "topup_reversed"
                         | "topup_duplicate_payment"
                         | "share_daily_claim"
                         | "usage_high"
@@ -2457,6 +2467,53 @@ fn dujiaopay_outcomes_are_bilingual_without_binance_wording() {
         for output in [html, text, telegram] {
             assert!(output.contains(zh) && output.contains(en) && output.contains("DujiaoPay"));
             assert!(!output.contains("币安") && !output.contains("Binance"));
+            assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
+        }
+    }
+}
+
+#[test]
+fn possible_binance_refund_is_a_bilingual_owner_hint() {
+    let kind = "market_binance_possible_refund";
+    let copy =
+        crate::notification_compose::alert_copy(kind, "", "firing", &json!({"orderId":"order-a"}));
+    assert!(copy.title_zh.contains("可能") && copy.title_en.contains("Possible"));
+    assert!(copy.summary_zh.contains("order-a") && copy.summary_en.contains("order-a"));
+}
+
+#[test]
+fn reversal_receipts_show_only_the_wallet_debit_and_remaining_credit() {
+    let old = item("topup_reversed", json!({"orderId":"old","amountMinor":500}));
+    assert!(localized_copy(&old.event_kind, &old.payload).is_none());
+    assert!(
+        render_email(&old, "https://router.example")
+            .2
+            .contains("Wallet credit adjusted")
+    );
+    for (channel, zh, en) in [
+        ("dujiaopay", "DujiaoPay 退款编号", "DujiaoPay"),
+        ("perpay", "支付宝退款编号", "Alipay"),
+        ("binance_pay", "币安退款编号", "Binance Pay"),
+    ] {
+        let i = item(
+            "topup_reversed",
+            json!({"channel":channel, "orderId":"order/a",
+            "reference":"refund-12","fromWalletMinor":125,"remainingCreditMinor":340}),
+        );
+        assert!(kind(&i.event_kind).unwrap().mandatory);
+        let copy = localized_copy(&i.event_kind, &i.payload).unwrap();
+        for (text, name) in [(&copy.zh, zh), (&copy.en, en)] {
+            for value in [name, "refund-12", "$1.25", "$3.40"] {
+                assert!(text.contains(value), "{text}");
+            }
+        }
+        let (_, html, text) = render_email(&i, "https://router.example");
+        let (_, telegram) = render(&i, "https://router.example");
+        for output in [html, text, telegram] {
+            assert!(
+                output.contains(&copy.zh) && output.contains(&copy.en),
+                "{output}"
+            );
             assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
         }
     }

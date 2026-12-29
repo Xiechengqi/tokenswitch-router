@@ -6,6 +6,7 @@ export const OWNER_FINANCE_VIEWS: readonly FinanceView[] = ["voucher-sellers", "
 export function financeDeskHref(view: FinanceView, orderId?: string) {
   const query = new URLSearchParams({ section: "finance", view });
   if (view === "vouchers" && orderId) query.set("voucherOrder", orderId);
+  if (view === "cases" && orderId) query.set("topup", orderId);
   return `/operations/?${query}`;
 }
 
@@ -14,7 +15,8 @@ export function financeDeskLocation(params: URLSearchParams): { view: FinanceVie
   if (voucher && /^[a-f0-9]{48}$/.test(voucher)) return { view: "vouchers", orderId: voucher };
   const requested = params.get("view");
   const view = FINANCE_VIEWS.find(item => item === requested) ?? "overview";
-  return { view, orderId: null };
+  const topup = params.get("topup");
+  return { view, orderId: view === "cases" && topup && /^[a-zA-Z0-9_-]{1,128}$/.test(topup) ? topup : null };
 }
 
 export function perpayOrderHref(orderId: string) {

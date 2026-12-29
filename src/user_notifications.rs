@@ -226,6 +226,7 @@ fn feed_tx(
                     | "topup_closed_unpaid"
                     | "topup_credited_received"
                     | "topup_refunded"
+                    | "topup_reversed"
                     | "topup_duplicate_payment"
                     | "market_sold"
                     | "seller_income_week"
@@ -575,14 +576,17 @@ pub(crate) async fn store_owner_alerts(
             &alert.transition,
             &alert.details,
         );
-        let payload = json!({
+        let mut payload = json!({
             "title": copy.title_en, "titleZh":copy.title_zh, "summaryZh":copy.summary_zh, "summaryEn":copy.summary_en,
             "severity":alert.severity, "level": level.as_str(), "kind":alert.kind,
             "state":alert.transition, "reason":alert.details["reason"], "ruleVersion":alert.details["ruleVersion"], "sequence":alert.sequence,
             "durationSecs":alert.details["durationSecs"],
             "clientEventId":alert.related_user_event_id,
-        })
-        .to_string();
+        });
+        if alert.kind == "market_binance_possible_refund" {
+            payload["orderId"] = alert.details["orderId"].clone();
+        }
+        let payload = payload.to_string();
         // One row per incident: a resolve updates the firing row instead of
         // stacking a second entry, and a flap re-fire refreshes the same row.
         let row_id = format!("alert-incident:{}", alert.incident_id);

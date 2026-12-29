@@ -607,6 +607,19 @@ test("DujiaoPay outcomes use the channel receipt in the bell and open the local 
   }
 });
 
+test("reversal receipts open the exact order and keep the fallback for older receipts", () => {
+  const old = { ...item, eventKind: "topup_reversed", objectId: "refund/1", payload: { amountMinor: 500 } };
+  assert.equal(localizedNotice(old, "zh-CN"), null);
+  assert.equal(notificationHref(old), "/wallet-checkout/?topup=refund%2F1");
+  const payload = { titleZh: "充值已冲正", title: "Top-up reversed", summaryZh: "从钱包扣回 $2.00。", summaryEn: "We deducted $2.00." };
+  const entry = { ...old, payload };
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+  const signal = { ...item, category: "system" as const, eventKind: "operator_alert_firing", objectKind: "incident",
+    payload: { kind: "market_binance_possible_refund", orderId: "credited-1" } };
+  assert.equal(notificationHref(signal), "/operations/?section=finance&view=cases&topup=credited-1");
+});
+
 test("Alipay review outcomes use the local order and the bilingual receipt", () => {
   for (const eventKind of ["topup_credited_received", "topup_refunded", "topup_closed_unpaid"]) {
     const payload = { channel: "perpay", titleZh: "支付宝充值", title: "Alipay top-up", summaryEn: "Alipay receipt", summaryZh: "支付宝付款详情" };

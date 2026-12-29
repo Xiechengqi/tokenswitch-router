@@ -457,6 +457,11 @@ pub(crate) fn topup_credit_terms_tx(
     Ok((credit, fee))
 }
 
+pub(crate) fn topup_reversed_minor_tx(conn: &Connection, order_id: &str) -> Result<i64, AppError> {
+    conn.query_row("SELECT COALESCE(SUM(amount_minor), 0) FROM market_topup_owner_actions WHERE order_id = ?1 AND action = 'reverse_external_refund'",
+        params![order_id], |row| row.get(0)).map_err(db_error("sum prior top-up reversals"))
+}
+
 /// A partial external refund reverses its proportional fee, not wallet money
 /// the buyer never received. The current fee configuration is irrelevant.
 pub(crate) fn topup_reversal_terms_tx(
@@ -480,8 +485,7 @@ pub(crate) fn topup_reversal_terms_tx(
             "top-up financial terms not found".into(),
         ));
     };
-    let prior: i64 = conn.query_row("SELECT COALESCE(SUM(amount_minor), 0) FROM market_topup_owner_actions WHERE order_id = ?1 AND action = 'reverse_external_refund'",
-        params![order_id], |row| row.get(0)).map_err(db_error("sum prior top-up reversals"))?;
+    let prior = topup_reversed_minor_tx(conn, order_id)?;
     let cumulative = prior
         .checked_add(refund_minor)
         .ok_or_else(|| AppError::BadRequest("reversal overflow".into()))?;

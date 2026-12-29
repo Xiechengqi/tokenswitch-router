@@ -338,7 +338,44 @@ fn later_gateway_refund_reaches_the_credited_order() {
         let mut req = decision(&c, &g, action);
         req.refund_reference = (action == "refund").then(|| "R-1".into());
         run(&c, &g, &req).unwrap();
-        for (id, kind) in [("refund", "refund.recorded"), ("new", "order.disputed")] {
+        let mut reversal = ReverseRequest {
+            amount_minor: 400,
+            evidence_reference: "direct-refund".into(),
+            reason_code: "gateway_refund".into(),
+            dry_run: false,
+            expected_shortfall_minor: Some(0),
+        };
+        if action != "refund" {
+            let paid = ReverseRequest {
+                evidence_reference: c
+                    .query_row("SELECT upper(tx_id) FROM market_topup_receipts", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap(),
+                ..reversal.clone()
+            };
+            assert_eq!(
+                apply_reversal_tx(&c, "review", "owner", &paid.with_confirmation(true), &now())
+                    .err()
+                    .unwrap()
+                    .code(),
+                Some("topup_refund_incoming")
+            );
+            let view = apply_reversal_tx(
+                &c,
+                "review",
+                "owner",
+                &reversal.with_confirmation(true),
+                &now(),
+            )
+            .unwrap();
+            assert_eq!(view.order_id == "review", action == "credit");
+        }
+        for (id, kind) in [
+            ("refund", "refund.recorded"),
+            ("late", "refund.recorded"),
+            ("new", "order.disputed"),
+        ] {
             let event = payments::WebhookEvent {
                 event_id: id.into(),
                 event_type: kind.into(),
@@ -381,14 +418,49 @@ fn later_gateway_refund_reaches_the_credited_order() {
             continue;
         };
         assert_eq!(case == "review", action == "credit");
-        let reversal = ReverseRequest {
-            amount_minor: 1000,
-            evidence_reference: "gateway-refund".into(),
-            reason_code: "gateway_refund".into(),
-            dry_run: false,
-            expected_shortfall_minor: Some(0),
-        };
-        apply_reversal_tx(&c, &case, "owner", &reversal, &now()).unwrap();
+        let page = payments::admin_topups_tx(&c, None).unwrap();
+        assert!(
+            page.items
+                .iter()
+                .any(|o| o.id == case && o.refund_recorded && o.reversed_minor == 400)
+        );
+        reversal.amount_minor = 600;
+        reversal.evidence_reference = "gateway-refund".into();
+        apply_reversal_tx(
+            &c,
+            &case,
+            "owner",
+            &reversal.with_confirmation(false),
+            &now(),
+        )
+        .unwrap();
+        let signals = "SELECT COUNT(*) FROM operator_alert_signal_outbox WHERE kind='market_gateway_external_refund' AND transition='firing'";
+        let before = count(&c, signals);
+        assert!(
+            !payments::record_gateway_refund_tx(
+                &c,
+                "review",
+                "merchant-fingerprint",
+                "late",
+                &now()
+            )
+            .unwrap()
+        );
+        assert_eq!(count(&c, signals), before);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM market_topup_events WHERE gateway_event_id='late' AND status='processed'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM market_finance_reconciliation_cases WHERE code='external_refund_recorded' AND status='open'"
+            ),
+            0
+        );
         assert_eq!(
             count(&c, "SELECT SUM(posted_units) FROM market_wallet_accounts"),
             0
