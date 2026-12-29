@@ -5,10 +5,13 @@ import { formatDateTime, formatNumber } from "@/lib/utils";
 import { SimpleTable } from "./simple-table";
 
 const reasons = [
-  "account_busy", "account_unavailable", "binding_filtered", "client_busy", "grant_busy",
-  "grant_exhausted", "grant_unavailable", "model_capacity", "model_throttled", "not_listed",
-  "probing", "rate_limited", "share_busy", "supply_unreachable", "suspended_seller",
+  "account_busy", "account_unavailable", "binding_filtered", "client_busy", "conflicting_receipt",
+  "deadline", "grant_busy", "grant_exhausted", "grant_unavailable", "incomplete_response",
+  "invalid_response_body", "invalid_stream", "missing_usage", "model_capacity", "model_throttled",
+  "not_listed", "outcome_unknown", "probing", "rate_limited", "rejected", "share_busy",
+  "stream_error", "supply_unreachable", "suspended_seller",
   "token_market_balance_low", "token_market_key_limit", "token_market_price_limit", "window_exhausted",
+  "upstream_error", "upstream_timeout",
 ] as const;
 
 export function RefusalsTable({ items, locale, t }: Pick<LlmRefusalsResponse, "items"> &

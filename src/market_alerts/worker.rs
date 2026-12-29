@@ -10,7 +10,8 @@ use std::time::Duration;
 const ROUND_SECS: u64 = 60;
 
 pub(crate) fn start(state: ServerState) {
-    tokio::spawn(async move {
+    let health = state.metrics.run_health.clone();
+    health.spawn_loop("Market alert scanner", async move {
         let mut interval = tokio::time::interval(Duration::from_secs(ROUND_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

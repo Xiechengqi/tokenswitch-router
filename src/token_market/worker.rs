@@ -312,9 +312,10 @@ pub(super) fn release(c: &Connection, before: i64) -> Result<()> {
 
 pub(crate) fn start(state: ServerState) {
     let booted = now();
-    estimates::start(state.store.clone());
+    let health = state.metrics.run_health.clone();
+    estimates::start(state.store.clone(), &health);
     let comparisons = state.store.conn.clone();
-    tokio::spawn(async move {
+    health.spawn_loop("Token usage comparison", async move {
         loop {
             if let Err(e) = usage_check::refresh(&comparisons, now()).await {
                 tracing::warn!(error=%e,"usage comparison refresh failed");
@@ -323,9 +324,9 @@ pub(crate) fn start(state: ServerState) {
             tokio::time::sleep(Duration::from_secs(600)).await;
         }
     });
-    speed::start(state.store.clone());
+    speed::start(state.store.clone(), &health);
     let controls = state.clone();
-    tokio::spawn(async move {
+    health.spawn_loop("Token stop sync", async move {
         loop {
             if let Err(e) = authority::cleanup(&controls).await {
                 tracing::warn!(error=%e,"market stop sync deferred")
@@ -334,7 +335,7 @@ pub(crate) fn start(state: ServerState) {
         }
     });
     let metrics = state.clone();
-    tokio::spawn(async move {
+    health.spawn_loop("Token Market maintenance", async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut spend_cursor = None;
@@ -367,7 +368,7 @@ pub(crate) fn start(state: ServerState) {
         }
     });
     let routes = state.metrics.clone();
-    tokio::spawn(async move {
+    health.spawn_loop("Token route writer", async move {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -375,7 +376,7 @@ pub(crate) fn start(state: ServerState) {
             routes.flush_routes().await;
         }
     });
-    tokio::spawn(async move {
+    health.spawn_loop("Token settlement", async move {
         if let Err(e) = recover(&state, booted).await {
             tracing::error!(error=%e,"token market recovery failed");
         }

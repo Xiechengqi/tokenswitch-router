@@ -19,10 +19,33 @@ pub struct MetricsSnapshot {
     pub clock: ClockHealthStatus,
     pub host: Option<HostMetricsStatus>,
     pub router: RouterMetricsStatus,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stopped_tasks: Vec<StoppedTaskView>,
     pub clients: Option<ClientMetricsSnapshot>,
     pub llm: Option<LlmMetricsSnapshot>,
     pub alerts: Vec<MetricEvent>,
     pub incidents: Vec<AlertIncident>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoppedTaskView {
+    name_zh: &'static str,
+    name_en: &'static str,
+    stopped_at: i64,
+    auto_restart: bool,
+}
+
+impl From<crate::run_health::StoppedTask> for StoppedTaskView {
+    fn from(task: crate::run_health::StoppedTask) -> Self {
+        let (name_zh, name_en) = crate::notification_compose::task_names(task.name);
+        Self {
+            name_zh,
+            name_en,
+            stopped_at: task.stopped_at,
+            auto_restart: crate::run_health::auto_restart(task.name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

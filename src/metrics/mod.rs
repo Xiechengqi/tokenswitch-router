@@ -112,6 +112,7 @@ impl AlertRouterBaselineState {
 
 #[derive(Debug)]
 pub struct MetricsRegistry {
+    pub(crate) run_health: Arc<crate::run_health::RunHealth>,
     enabled: bool,
     sample_interval_secs: u64,
     store: MetricsStore,
@@ -178,6 +179,7 @@ impl MetricsRegistry {
     pub fn new(config: MetricsConfig) -> Arc<Self> {
         let sample_interval_secs = config.sample_interval_secs.max(1);
         Arc::new(Self {
+            run_health: Default::default(),
             enabled: config.enabled,
             sample_interval_secs,
             store: MetricsStore::new(config.db_path, config.retention_days),
@@ -347,6 +349,7 @@ impl MetricsRegistry {
                     llm.as_ref().unwrap_or(&empty),
                     supply.as_deref(),
                     client_metrics_error.as_deref(),
+                    &self.run_health.status(),
                 );
                 alerting.reconcile_metrics(
                     conditions,
@@ -471,6 +474,13 @@ impl MetricsRegistry {
             status = MetricsHealth::Unavailable;
         }
         Ok(MetricsSnapshot {
+            stopped_tasks: self
+                .run_health
+                .status()
+                .tasks
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             projection,
             unavailable,
             last_client_sample_at,
@@ -1308,8 +1318,24 @@ fn build_alert_conditions(
     llm: &LlmMetricsSnapshot,
     supply: Option<&[market_routes::ModelRefusal]>,
     client_metrics_error: Option<&str>,
+    run: &crate::run_health::RunStatus,
 ) -> AlertConditions {
     let mut conditions = AlertConditions::default();
+    // One incident per task: a stop that needs a restart must not stay hidden
+    // behind another task's open incident.
+    for task in &run.tasks {
+        conditions.firing.push(AlertCondition {
+            fingerprint: format!("router_task_stopped:task:{}", task.name),
+            scope: "metrics".into(),
+            kind: "router_task_stopped".into(),
+            entity_kind: "task".into(),
+            entity_id: Some(task.name.into()),
+            severity: "critical".into(),
+            title: "Background task stopped".into(),
+            message: "A Router background task stopped unexpectedly".into(),
+            details: serde_json::json!(task),
+        });
+    }
     let mut push =
         |kind: &str, severity: &str, title: &str, message: &str, details: serde_json::Value| {
             conditions.firing.push(AlertCondition {
@@ -1324,6 +1350,15 @@ fn build_alert_conditions(
                 details,
             });
         };
+    if let Some((severity, exit)) = run.unexpected_exit(host.timestamp) {
+        push(
+            "router_unexpected_exit",
+            severity,
+            "Router restarted after an unexpected exit",
+            "Router did not shut down normally",
+            serde_json::json!(exit),
+        );
+    }
     if let Some(fd) = host.process.fd_usage_percent {
         if fd >= 85.0 {
             push(
@@ -1729,6 +1764,7 @@ mod tests {
                 &LlmMetricsSnapshot::default(),
                 Some(&[]),
                 None,
+                &Default::default(),
             )
         };
         for count in [None, Some(0), Some(19)] {
@@ -1816,6 +1852,7 @@ mod tests {
             &LlmMetricsSnapshot::default(),
             Some(&[]),
             None,
+            &Default::default(),
         );
         let kinds = conditions
             .firing

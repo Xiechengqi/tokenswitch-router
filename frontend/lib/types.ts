@@ -2707,6 +2707,7 @@ export type MetricsSnapshot = {
   clock: ClockHealthStatus;
   host: HostMetricsStatus | null;
   router: RouterMetricsStatus;
+  stoppedTasks?: { nameZh: string; nameEn: string; stoppedAt: number; autoRestart: boolean }[];
   clients: ClientMetricsSnapshot | null;
   llm: LlmMetricsSnapshot | null;
   alerts: MetricEvent[];
