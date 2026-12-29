@@ -830,6 +830,7 @@ export default {
  "settings.marketFinance.topupRecovery.gatewayDeadline": "Gateway deadline: {time}",
  "settings.marketFinance.topupRecovery.gatewayId": "DujiaoPay order ID",
  "settings.marketFinance.topupRecovery.gatewayUnpaid": "DujiaoPay hasn’t matched a payment to this order. Match it in the DujiaoPay console, then preview again.",
+ "settings.marketFinance.topupRecovery.notInReview": "Router hasn’t checked this payment yet. It checks automatically within a few minutes. Preview again after that.",
  "settings.marketFinance.topupRecovery.hashDiffers": "DujiaoPay recorded a different hash: {hash}. Check it, then enter this one.",
  "settings.marketFinance.topupRecovery.identifiers": "Order identifiers",
  "settings.marketFinance.topupRecovery.incoming": "This is a payment reference. Enter the refund reference.",

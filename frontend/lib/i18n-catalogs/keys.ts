@@ -6704,6 +6704,7 @@ export type MessageKey =
   | "settings.marketFinance.topupRecovery.gatewayDeadline"
   | "settings.marketFinance.topupRecovery.gatewayId"
   | "settings.marketFinance.topupRecovery.gatewayUnpaid"
+  | "settings.marketFinance.topupRecovery.notInReview"
   | "settings.marketFinance.topupRecovery.hashDiffers"
   | "settings.marketFinance.topupRecovery.identifiers"
   | "settings.marketFinance.topupRecovery.incoming"

@@ -493,6 +493,14 @@ fn refusals_tell_the_owner_what_to_fix_at_the_gateway() {
     assert_eq!(code(&g), Some("topup_hash_differs"));
     g.tx_id = hash;
     assert_eq!(code(&g), None);
+    // A short payment the scheduled check has not picked up yet.
+    c.execute(
+        "UPDATE market_topup_orders SET status='expired' WHERE id='review'",
+        [],
+    )
+    .unwrap();
+    g.settled_amount = Some("5.0099".into());
+    assert_eq!(code(&g), Some("topup_not_in_review"));
     // Previews only: nothing was credited.
     for table in ["market_topup_receipts", "market_topup_owner_actions"] {
         assert_eq!(count(&c, &format!("SELECT COUNT(*) FROM {table}")), 0);

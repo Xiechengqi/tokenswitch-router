@@ -116,6 +116,15 @@ pub(super) fn resolve_tx(
             json!({}),
         ));
     }
+    // DujiaoPay already has the payment, but the next scheduled check has not
+    // moved this closed order to review yet.
+    if matches!(order.status.as_str(), "expired" | "cancelled") {
+        return Err(AppError::coded_conflict(
+            "topup_not_in_review",
+            "Router has not checked this payment yet. Try again in a few minutes.",
+            json!({}),
+        ));
+    }
     if order.status != "review_required" || !reviewable_tx(conn, id)? {
         return Err(AppError::Conflict(
             "this top-up has no reviewable payment".into(),

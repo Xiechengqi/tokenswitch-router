@@ -330,6 +330,8 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
             {t("settings.marketFinance.topupRecovery.moreObservations")}
           </Button> : null}
         </div>
+        {/* A closed order has nothing left to verify and close here. */}
+        {!["expired", "cancelled"].includes(selected.status) && <>
         <label className="grid gap-1 text-xs font-medium">
           {t("settings.marketFinance.topupRecovery.gatewayId")}
           <input className="h-9 min-w-0 rounded-md border border-input bg-background px-3 font-mono text-sm"
@@ -377,6 +379,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
             {t("settings.marketFinance.topupRecovery.cancelGateway")}
           </Button> : null}
         </div>
+        </>}
         </>}
       </div> : null}
       <Modal.Backdrop isOpen={confirmOpen} onOpenChange={(open) => { if (!busy) setConfirmOpen(open); }}>
