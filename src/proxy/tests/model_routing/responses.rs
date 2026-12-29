@@ -428,6 +428,7 @@ async fn websocket_stale_parent_or_replaced_route_cannot_move_a_delta() {
     let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
     complete(&mut ws).await;
     // An opaque parent cannot move even if other answers just demoted this Share.
+    f.exhaust_share(0).await;
     f.state
         .store
         .model_route_runtime

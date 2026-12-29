@@ -478,7 +478,19 @@ pub struct UserModelRouteView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModelRouteQuota {
+    pub limit_usd: i64,
+    pub used_picos: String,
+    pub resets_at_ms: i64,
+    pub exhausted: bool,
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserModelRoutingShareView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub my_quota: Option<ModelRouteQuota>,
     pub allow_web_search: bool,
     pub provider_identity: crate::provider_presentation::PublicProviderIdentity,
     pub share_id: String,
@@ -642,6 +654,8 @@ pub struct ModelRouteAttempt {
     pub target_share_id: String,
     pub position: usize,
     pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
     pub duration_ms: u64,

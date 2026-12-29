@@ -36,9 +36,10 @@ function useNow(active: boolean) {
   return now;
 }
 
-type HopState = "ok" | "bad" | "left" | "live" | "skip";
+type HopState = "ok" | "bad" | "quota" | "left" | "live" | "skip";
 function hopState(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean): HopState {
   if (attempt.outcome !== "response") return "skip";
+  if (attempt.reason === "quota") return "quota";
   if (last && event.answerEnd) return event.answerEnd === "client_left" ? "left" : "bad";
   if (!is2xx(attempt.statusCode) || last && event.phase === "interrupted") return "bad";
   return last && !trafficEnded(event) ? "live" : "ok";
@@ -46,6 +47,7 @@ function hopState(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, las
 const HOP_TONES: Record<HopState, string> = {
   ok: "border-emerald-200 bg-emerald-50 text-emerald-800",
   bad: "border-rose-200 bg-rose-50 text-rose-700",
+  quota: "border-amber-300 bg-amber-50 text-amber-800",
   left: "border-slate-300 bg-slate-50 text-slate-600",
   live: "border-sky-300 bg-sky-50 text-sky-800",
   skip: "border-dashed border-slate-300 bg-white text-slate-500",
@@ -54,12 +56,16 @@ const HOP_TONES: Record<HopState, string> = {
 function Hop({ name, state, status }: { name: string; state: HopState; status?: number }) {
   return <span className={cn("inline-flex h-[1.375rem] min-w-0 max-w-full items-center gap-1.5 rounded-md border px-1.5 font-mono text-[11px]", HOP_TONES[state])}>
     <span className="min-w-0 truncate">{name}</span>
-    {state === "ok" || state === "bad" || state === "left" ? <span className="shrink-0 tabular-nums">{status ?? "—"}</span> : null}
+    {state !== "skip" && state !== "live" ? <span className="shrink-0 tabular-nums">{status ?? "—"}</span> : null}
   </span>;
 }
 
-function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean, t: T) {
+function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean, share: UserModelRoutingShare | undefined, t: T) {
   const state = hopState(event, attempt, last);
+  if (state === "quota") {
+    if (share?.myQuota) return t(last ? "gateway.quota.used" : "gateway.why.dailyQuotaNext");
+    return t(last ? "gateway.why.quota" : "gateway.why.quotaNext");
+  }
   if (state === "skip") return t(`gateway.why.skip.${attempt.outcome as Exclude<ModelRouteAttempt["outcome"], "response">}`);
   if (last && event.answerEnd) return t(`gateway.why.answer.${event.answerEnd}`);
   if (state === "live") return t("gateway.why.answering");
@@ -98,9 +104,11 @@ function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t
         <dd className="min-w-0"><ol className="grid gap-1.5">
           {event.attempts.map((attempt, index) => {
             const last = index === event.attempts.length - 1;
+            const share = byId.get(attempt.targetShareId);
             return <li key={`${attempt.targetShareId}:${index}`} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-              <Hop name={shareDisplayName(byId.get(attempt.targetShareId), attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
-              <span className={cn("text-xs", last && event.answerEnd && event.answerEnd !== "client_left" ? "text-rose-700" : "text-slate-500")}>{attemptNote(event, attempt, last, t)}</span>
+              <Hop name={shareDisplayName(share, attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
+              <span className={cn("text-xs", attempt.reason === "quota" ? "text-amber-800"
+                : last && event.answerEnd && event.answerEnd !== "client_left" ? "text-rose-700" : "text-slate-500")}>{attemptNote(event, attempt, last, share, t)}</span>
             </li>;
           })}
         </ol>

@@ -91,6 +91,20 @@ test("queue counters attribute forwards, failures and landings per Share and min
   assert.equal(stats.get("a")!.buckets[TRAFFIC_BUCKETS - 4], 1, "the three-minute-old request lands three buckets back");
 });
 
+test("quota counts as a try, only the final answer determines the request success rate", () => {
+  const quota = { ...event(1).attempts[0], reason: "quota" as const, statusCode: 403 };
+  const backup = { ...event(1).attempts[0], targetShareId: "b", position: 1 };
+  const switched = event(1, { targetShareId: "b", continuedSearch: true, attempts: [quota, backup] });
+  const exhausted = event(2, { statusCode: 403, attempts: [quota] });
+  const stats = routeShareTraffic([switched, exhausted], "r", now);
+  assert.equal(stats.get("a")?.forwarded, 2);
+  assert.equal(stats.get("a")?.failed, 0);
+  assert.equal(stats.get("b")?.landedAfterFailure, 0);
+  assert.deepEqual(protocolTrafficSummary([switched, exhausted]), { total: 2, ended: 2, succeeded: 1, continued: 1, inflight: 0 });
+  const old = event(3, { statusCode: 403, attempts: [{ ...quota, reason: undefined }] });
+  assert.equal(routeShareTraffic([old], "r", now).get("a")?.failed, 1);
+});
+
 test("Agent fields default to null / false when an older Router omits them", () => {
   assert.deepEqual(trafficAgentInfo(event(1)), {
     agentKey: null, variant: null, conflict: false,

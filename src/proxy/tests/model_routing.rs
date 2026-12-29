@@ -5,6 +5,7 @@ mod agent_layers;
 mod answers;
 mod codex_catalog;
 mod daily_queue;
+mod quota;
 mod request_body;
 mod responses;
 mod share_refusals;
@@ -748,7 +749,6 @@ async fn request_model_filter_403_continues_without_tripping_the_provider_breake
 async fn other_forbidden_responses_still_fail_over_and_open_the_route_breaker() {
     let mut statuses = [StatusCode::OK; 6];
     for (status, code, scope) in [
-        (StatusCode::FORBIDDEN, "value_quota_exhausted", None),
         (
             StatusCode::FORBIDDEN,
             "tokenswitch_forbidden",
@@ -2464,6 +2464,8 @@ async fn offline_waits_once_then_skips_the_wait_and_prefers_a_live_backup() {
     assert_eq!(r.headers()["x-tokenswitch-error-code"], "share_offline");
     assert_eq!(r.status(), 503);
     assert!(r.extensions().get::<overflow::Pending>().is_none());
+    assert!(!f.my_quota().await.unwrap().exhausted);
+    assert!(f.quota_attempts().await.iter().all(|a| a.reason.is_none()));
     f.state.proxy.declare_known_route("queue-0".into()).await;
     tokio::time::pause();
     let start = tokio::time::Instant::now();

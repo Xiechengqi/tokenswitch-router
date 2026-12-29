@@ -78,6 +78,24 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(gone.includes(t("gateway.why.ruleGone")) && !gone.includes(t("gateway.why.openRule")));
   });
 
+  test(`${locale}: quota hops keep 403 in amber, with daily wording only for a known subscription`, () => {
+    const row = events[1];
+    const quota = { ...row.attempts[0], statusCode: 403, reason: "quota" as const };
+    const myQuota = { limitUsd: 20, usedPicos: "0", resetsAtMs: Date.UTC(2030, 0, 2), exhausted: true, subscriptionId: "sub" };
+    for (const daily of [false, true]) for (const last of [false, true]) {
+      const event = { ...row, statusCode: last ? 403 : 200, targetShareId: last ? "a" : "b", attempts: last ? [quota] : [quota, row.attempts[1]] };
+      const html = render({ events: [event], initialOpen: row.sequence,
+        shares: daily ? [{ ...shares[0], myQuota }, shares[1]] : shares }).replaceAll("&#x27;", "'");
+      assert.match(html, /text-amber-800[^>]*>[\s\S]*>403</);
+      assert.ok(html.includes(daily ? t(last ? "gateway.quota.used" : "gateway.why.dailyQuotaNext")
+        : t(last ? "gateway.why.quota" : "gateway.why.quotaNext")));
+      assert.ok(!html.includes(t("gateway.why.failedNext")));
+      assert.ok(html.includes(t("gateway.requests.success", { rate: last ? 0 : 100 })));
+    }
+    const old = render({ events: [{ ...row, attempts: [{ ...quota, reason: undefined }, row.attempts[1]] }], initialOpen: row.sequence });
+    assert.ok(old.includes(t("gateway.why.failedNext")));
+  });
+
   test(`${locale}: observe-only and conflicting detections never claim the tool's own rules`, () => {
     const observed = render({ events: [{ ...events[1], agentKey: "grok", observed: true }], initialOpen: "2" });
     assert.ok(observed.includes(t("gateway.why.observed", { agent: "Grok" })));

@@ -32938,6 +32938,7 @@ fn load_user_model_routing_response(
         model_route_cooldowns(breakers, user_id, &all_routes, Some(&runtime.answers));
     let (routes, agent_layers) = split_model_routing_layers(all_routes);
     let now_ms = Utc::now().timestamp_millis();
+    let mut quotas = crate::share_daily::usage::routing_quotas(conn, user_id, now_ms)?;
     let mut eligible_shares = Vec::new();
     let denied = share_protection::denied_shares(conn, Some(email))?;
     for (_, share) in list_shares(conn)? {
@@ -33018,6 +33019,15 @@ fn load_user_model_routing_response(
             capability.live_model_health_status = applies(&live).then(|| live.clone());
         }
         eligible_shares.push(UserModelRoutingShareView {
+            my_quota: quotas.remove(&share.share_id).map(|mut quota| {
+                quota.exhausted |= runtime.quotas.valid(
+                    user_id,
+                    &share.share_id,
+                    now_ms,
+                    Some((&quota.subscription_id, quota.limit_usd)),
+                );
+                quota
+            }),
             allow_web_search: share
                 .user_grants
                 .get(&email.trim().to_ascii_lowercase())

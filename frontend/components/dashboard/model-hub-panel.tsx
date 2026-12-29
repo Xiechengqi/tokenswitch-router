@@ -299,7 +299,9 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
             return <button key={item} type="button" role="tab" aria-selected={on} className={chip(on)} onClick={() => setSavedProtocol(item)}>
               <ShareAppLogo app={item} size={14} />{protocolLabel(item)}
               {agentKey && !state.inherited ? <span className={cn("text-[11px] font-normal", on ? "text-sky-700" : "text-slate-500")}>{t("gateway.protocol.own")}</span> : null}
-              {bad ? <span className="model-route-dot bg-rose-500"><span className="sr-only">{t("gateway.tools.noneReady")}</span></span> : null}
+              {bad ? <span className={cn("model-route-dot", state.allExhausted ? "bg-amber-500" : "bg-rose-500")}>
+                <span className="sr-only">{t(state.allExhausted ? "gateway.quota.used" : "gateway.tools.noneReady")}</span>
+              </span> : null}
             </button>;
           })}
         </div> : null}
@@ -419,8 +421,8 @@ function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: T }) {
   const { rules, wildcard, targets, current, balanced, ready } = outlet;
   if (!rules.length) return t("gateway.now.noRules");
   if (!wildcard) return t("gateway.now.exactOnly");
-  if (!current) return t("gateway.now.noneReady");
-  if (balanced && targets.length > 1) return t("gateway.now.balanced", { count: ready });
+  if (!current) return t(outlet.allExhausted ? "gateway.quota.used" : "gateway.now.noneReady");
+  if (balanced && ready > 1) return t("gateway.now.balanced", { count: ready });
   const first = targets[0];
   const mark = "\u0000";
   const text = current !== first

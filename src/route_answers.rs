@@ -106,19 +106,25 @@ impl RouteAnswers {
         route: &str,
         order: &mut VecDeque<usize>,
         sticky: &mut Option<usize>,
+        exhausted: &HashSet<&str>,
         share: impl Fn(usize) -> &'a str,
     ) {
         if order.len() < 2 {
             return;
         }
         let deferred = self.deferred(route, order.iter().map(|&i| share(i)));
-        if deferred.is_empty() {
+        if deferred.is_empty() && exhausted.is_empty() {
             return;
         }
         let first = order[0];
-        order
-            .make_contiguous()
-            .sort_by_key(|&i| deferred.contains_key(share(i)));
+        order.make_contiguous().sort_by_key(|&i| {
+            let id = share(i);
+            if exhausted.contains(id) {
+                2
+            } else {
+                u8::from(deferred.contains_key(id))
+            }
+        });
         if order[0] != first {
             *sticky = None;
         }
@@ -231,6 +237,27 @@ impl RouteAnswers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_groups_follow_the_first_pick_and_only_clear_a_displaced_pin() {
+        let answers = RouteAnswers::default();
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        for id in ["a", "c", "d"] {
+            answers.defer_for_test("rule", id);
+        }
+        let mut order = VecDeque::from([3, 0, 1, 2, 4, 5]);
+        let mut sticky = Some(3);
+        let exhausted = HashSet::from(["d", "e"]);
+        answers.defer("rule", &mut order, &mut sticky, &exhausted, |i| ids[i]);
+        assert_eq!(order, [1, 5, 0, 2, 3, 4]);
+        assert_eq!(sticky, None);
+        sticky = Some(1);
+        answers.defer("rule", &mut order, &mut sticky, &HashSet::from(ids), |i| {
+            ids[i]
+        });
+        assert_eq!(order, [1, 5, 0, 2, 3, 4]);
+        assert_eq!(sticky, Some(1));
+    }
 
     #[test]
     fn two_in_window_then_one_after_each_wait_and_idle_expiry() {

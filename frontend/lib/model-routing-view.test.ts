@@ -53,6 +53,31 @@ test("suggested Shares are online, pass the model through and have the most quot
   assert.deepEqual(suggestedRouteTargets(null, "codex"), []);
 });
 
+const daily = { limitUsd: 20, usedPicos: "7700000000000", resetsAtMs: Date.UTC(2030, 0, 2), exhausted: false, subscriptionId: "sub" };
+test("new rules use the tighter of the daily quota and every official window, with empty Shares last", () => {
+  const data = profile([
+    share("empty", { ...left(99), myQuota: { ...daily, exhausted: true } }),
+    share("official", { ...left(25), myQuota: daily }),
+    share("daily", { ...left(90), myQuota: daily }),
+    share("more", left(70)), share("some", left(45)), share("fixed", left(100, "fixed")),
+  ]);
+  assert.deepEqual(suggestedRouteTargets(data, "codex", 6), ["more", "daily", "some", "official", "fixed", "empty"]);
+});
+
+test("my quota takes precedence over unfinished answers, after offline and real cooldowns", () => {
+  const a = share("a", { myQuota: { ...daily, exhausted: true } });
+  const draft = { routes: [rule("r", "*", "a", ["b"])], agentLayers: [] };
+  const outlet = (primary: UserModelRoutingShare, reason?: "failure" | "unfinished") =>
+    protocolOutlet(profile([primary, share("b")], { routeCooldowns: reason ?
+      [{ routeId: "r", targetShareId: "a", remainingSecs: 42, scope: "route", reason }] : [] }), draft, "default", "codex");
+  assert.equal(outlet(a).current?.shareId, "b");
+  assert.equal(outlet(a, "unfinished").targets[0].state, "exhausted");
+  assert.equal(outlet(a, "failure").targets[0].state, "cooling");
+  assert.equal(outlet({ ...a, isOnline: false }).targets[0].state, "offline");
+  const only = protocolOutlet(profile([a]), { routes: [rule("r", "*", "a")], agentLayers: [] }, "default", "codex");
+  assert.deepEqual([only.current, only.ready, only.allExhausted], [null, 0, true]);
+});
+
 test("quota meters are percentages left; credit packages are not windows", () => {
   const meters = quotaMeters({ tiers: [{ name: "five_hour", utilization: 82.4 }, { name: "weekly", utilization: 140 }, { name: "pack", utilization: 10, unit: "credits" }] } as never, "en");
   assert.deepEqual(meters.map(meter => meter.remaining), [18, 0]);
@@ -119,6 +144,15 @@ test("failure filters and the warning dot use answerEnd before the transport pha
     assert.equal(requestHadFailure(event({ phase, answerEnd: "client_left" })), false);
     assert.equal(requestHadFailure(event({ phase })), phase === "interrupted");
   }
+});
+
+test("the failure filter ignores a quota switch but keeps final errors and legacy 403s", () => {
+  const quota = { targetShareId: "a", position: 0, outcome: "response", statusCode: 403, reason: "quota", durationMs: 1 } as const;
+  const ok = { ...quota, targetShareId: "b", position: 1, reason: undefined, statusCode: 200 };
+  assert.equal(requestHadFailure(event({ attempts: [quota, ok] })), false);
+  assert.equal(requestHadFailure(event({ attempts: [quota, ok], answerEnd: "timeout" })), true);
+  assert.equal(requestHadFailure(event({ attempts: [quota, { ...quota, targetShareId: "b" }], statusCode: 403 })), true);
+  assert.equal(requestHadFailure(event({ attempts: [{ ...quota, reason: undefined }, ok] })), true);
 });
 
 test("unfinished answers change only this rule's first choice and never remove its last available Share", () => {

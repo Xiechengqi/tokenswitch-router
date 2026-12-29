@@ -103,11 +103,12 @@ export function routeShareTraffic(events: ModelRouteTrafficEvent[], routeId: str
     for (const attempt of forwarded) {
       const stats = entry(attempt.targetShareId);
       stats.forwarded += 1;
-      if (!is2xx(attempt.statusCode) || attempt.targetShareId === event.targetShareId && answerFailed(event)) stats.failed += 1;
+      if (attempt.reason !== "quota" && (!is2xx(attempt.statusCode) || attempt.targetShareId === event.targetShareId && answerFailed(event))) stats.failed += 1;
       if (bucket >= 0) stats.buckets[bucket] += 1;
     }
     const landed = event.targetShareId;
-    if (landed && forwarded.length > 1 && forwarded[0].targetShareId !== landed) entry(landed).landedAfterFailure += 1;
+    if (landed && forwarded.some(attempt => attempt.targetShareId !== landed && attempt.reason !== "quota")
+      && forwarded.length > 1 && forwarded[0].targetShareId !== landed) entry(landed).landedAfterFailure += 1;
   }
   return byShare;
 }
