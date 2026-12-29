@@ -149,7 +149,8 @@ test("Client deadlines open the exact rental and only offer valid actions", () =
     const notice = { ...item, eventKind, objectKind: "client_lease", payload: { ...payload, term } };
     const renew = term === "monthly" || term === "trial";
     const actions = clientLeaseActions(notice)!;
-    assert.deepEqual(actions.map(a => a.href), (renew ? ["renew", "backup"] : ["backup"]).map(action => href + "&leaseAction=" + action));
+    assert.deepEqual(actions.slice(0, -1).map(a => a.href), (renew ? ["renew", "backup"] : ["backup"]).map(action => href + "&leaseAction=" + action));
+    assert.equal(actions.at(-1)?.href, "/client-market/?view=catalog&scope=all");
     assert.equal(notificationHref(notice), actions[0].href);
     for (const locale of ["en", "zh-CN"] as const) {
       assert.equal(localizedNotice(notice, locale)?.summary, locale === "en" ? payload.summaryEn : payload.summaryZh);

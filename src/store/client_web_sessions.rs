@@ -230,6 +230,22 @@ impl AppStore {
         .ok_or_else(|| AppError::Forbidden("Client login is unavailable".into()))
     }
 
+    // A durable move is delegated by the buyer's authenticated start request.
+    // Reopen only the exact live tenant window, never the installation owner.
+    pub(crate) async fn move_window_target(
+        &self,
+        lease: &str,
+        buyer: &str,
+    ) -> Result<(String, String), AppError> {
+        let target = self.client_window_target(lease).await?;
+        if target.buyer_id.as_deref() != Some(buyer)
+            || target.binding_epoch != format!("lease:{lease}")
+        {
+            return Err(AppError::Forbidden("current tenant required".into()));
+        }
+        Ok((target.subdomain, target.owner))
+    }
+
     async fn validate_window(&self, grant: &WindowGrant) -> Result<AuthSession, AppError> {
         if grant.expires_at <= Utc::now() {
             return Err(AppError::Unauthorized("Client session expired".into()));

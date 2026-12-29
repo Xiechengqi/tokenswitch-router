@@ -2108,6 +2108,10 @@ fn rental_outages_use_one_snapshot_and_a_scoped_action_on_both_channels() {
                 text.contains("leaseAction=end"),
                 kind == "client_lease_exit_free"
             );
+            assert_eq!(
+                text.contains("view=catalog&scope=all"),
+                kind == "client_lease_exit_free"
+            );
             if kind == "client_lease_back" {
                 assert!(text.contains("$0.08") && text.contains("整点结算"));
             }
