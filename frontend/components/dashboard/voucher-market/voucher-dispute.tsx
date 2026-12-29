@@ -36,6 +36,7 @@ export function VoucherDispute({ order, t }: { order: Detail; t: VoucherText }) 
   if (!d) return null;
   const { decision, question, appeal, review } = d;
   const prompt = replyPrompt(order, t);
+  const confirmed = !decision && (order.state === "delivered" || !!order.reopenedAs);
   const roles = { buyer: t("Buyer", "买家"), seller: t("Seller", "卖家"), system: t("System", "系统") };
   const result = decision?.action === "delivered" ? t("Vouchers awarded to the buyer", "裁决：卡密交给买家")
     : decision?.action === "lateClosed" ? t("Late payment review closed", "迟到付款核对已结束")
@@ -52,7 +53,7 @@ export function VoucherDispute({ order, t }: { order: Detail; t: VoucherText }) 
       </div>
       {item
         ? <p className="min-w-0 whitespace-pre-wrap wrap-anywhere">{reason && t("Reason: ", "理由：")}{item.note}</p>
-        : <p className="text-slate-600">{t("No reply yet", "还没有回应")}</p>}
+        : <p className="text-slate-600">{decision || confirmed ? t("No reply", "没有回应") : t("No reply yet", "还没有回应")}</p>}
     </div>
   );
   return (
@@ -65,7 +66,7 @@ export function VoucherDispute({ order, t }: { order: Detail; t: VoucherText }) 
               "平台没有经手这笔钱，如果确实付过款，请拿流水联系卖家退款。")}</p>
           )}
         </div>
-      ) : order.state === "delivered" || order.reopenedAs ? (
+      ) : confirmed ? (
         <strong>{t("The seller confirmed payment and delivered the vouchers.", "卖家已确认收款并交卡。")}</strong>
       ) : null}
       {review && entry(review.action === "upheld" ? t("Decision upheld. Purchases remain restricted", "维持原判，购买限制仍有效")
@@ -84,7 +85,7 @@ export function VoucherDispute({ order, t }: { order: Detail; t: VoucherText }) 
         : t("Handler’s question for both parties", "处理人问双方"), question)}
       <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
         {entry(roles.buyer, d.buyer)}
-        {entry(roles.seller, d.seller)}
+        {(d.seller || !confirmed) && entry(roles.seller, d.seller)}
       </div>
       {prompt && <p className="font-medium tabular-nums text-amber-800">{prompt}</p>}
     </section>

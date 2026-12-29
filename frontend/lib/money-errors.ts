@@ -145,6 +145,7 @@ const known: Record<string, MessageKey> = {
   WALLET_TRANSFER_RECIPIENT_UNAVAILABLE: "walletTransfer.recipientUnavailable",
   WALLET_TRANSFER_PAUSED: "walletTransfer.paused",
   WALLET_TRANSFER_QUOTE_EXPIRED: "walletTransfer.expired",
+  WALLET_TRANSFER_UNRESOLVED: "walletTransfer.error.unresolved",
   password_busy: "auth.password.busy",
   // Raised in the browser, before or after the request itself.
   password_session_changed: "auth.password.sessionChanged",

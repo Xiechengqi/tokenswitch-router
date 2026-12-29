@@ -111,3 +111,50 @@ test("an account without a password is sent to set one", async () => {
     assert.equal(opened, 1);
   } finally { unregister(); globalThis.fetch = original; }
 });
+
+test("transfer deadlines belong to each fetch, never to typing the password or other writes", async (context) => {
+  const deadlines: AbortController[] = [];
+  context.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.equal(ms, 20_000);
+    const clock = new AbortController();
+    deadlines.push(clock);
+    return clock.signal;
+  });
+  const path = "https://router.invalid/v1/market-wallet/";
+  const seen: AbortSignal[] = [];
+  context.mock.method(globalThis, "fetch", async (input: RequestInfo, init: RequestInit) => {
+    const request = new Request(input, init);
+    if (request.url.endsWith("/transfer-quotes")) return Response.json({});
+    request.signal.throwIfAborted();
+    seen.push(request.signal);
+    if (request.url.endsWith("/security/confirm")) return Response.json({ stepupId: "proof" });
+    if (request.headers.get("x-router-stepup") === "proof") return Response.json({ id: "sent" });
+    return Response.json({
+      code: "FINANCIAL_STEPUP_REQUIRED", details: { method: "password", challengeId: "challenge" },
+    }, { status: 428 });
+  });
+  const unregister = registerFinancialConfirmHost({
+    askPassword: async () => {
+      assert.equal(deadlines.length, 1);
+      // More than 20 seconds pass while the dialog is open.
+      deadlines[0].abort(new DOMException("Timed out", "TimeoutError"));
+      assert.equal(seen[0].aborted, true);
+      return "correct";
+    },
+    requirePassword: () => {},
+  });
+  const post = (endpoint: string) => signedFinancialFetch(path + endpoint,
+    { method: "POST", body: "{}" }, "token", device, () => {});
+  try {
+    await post("transfer-quotes");
+    assert.equal(deadlines.length, 0);
+    assert.deepEqual(await (await post("transfers")).json(), { id: "sent" });
+    assert.equal(deadlines.length, 3);
+    assert.equal(seen.length, 3);
+    deadlines[1].abort();
+    assert.equal(seen[1].aborted, true);
+    assert.equal(seen[2].aborted, false);
+    deadlines[2].abort();
+    assert.equal(seen[2].aborted, true);
+  } finally { unregister(); }
+});
