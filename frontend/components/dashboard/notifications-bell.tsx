@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
+import { clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationKindKey, notificationHref, shareTrialAction,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -245,6 +245,7 @@ export function NotificationsBell() {
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const alertCopy = localizedNotice(item, locale);
+            const trial = shareTrialAction(item);
             const channelNotice = isChannelNotice(item);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
@@ -329,8 +330,10 @@ export function NotificationsBell() {
                       <a key={label} href={href} className="inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(label)}</a>
                     ))}
                   </div>
-                ) : hasQuotaFit(item) || item.eventKind === "share_daily_listing_idle" ? (
-                  <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{t(item.eventKind === "share_daily_listing_idle" ? "notificationCenter.viewListings" : "shareMarket.fit.action")}</a>
+                ) : trial || hasQuotaFit(item) || item.eventKind === "share_daily_listing_idle" ? (
+                  <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">
+                    {trial ? alertWords(trial.zh, trial.en) : t(item.eventKind === "share_daily_listing_idle" ? "notificationCenter.viewListings" : "shareMarket.fit.action")}
+                  </a>
                 ) : channelNotice || item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("notificationCenter.view")}</a>
                 ) : null}

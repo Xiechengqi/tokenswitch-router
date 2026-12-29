@@ -177,6 +177,17 @@ export function hasQuotaFit({ eventKind, objectKind, payload }: UserNotification
     !!fit && typeof fit === "object" && "dailyUsd" in fit && typeof fit.dailyUsd === "number" && fit.dailyUsd > 0;
 }
 
+export function shareTrialAction({ eventKind, objectKind, payload }: UserNotification) {
+  if (objectKind !== "share_daily" || eventKind !== "share_daily_ended" || payload.trial !== true) return null;
+  const { offerId, minDailyUsd } = payload;
+  if (typeof offerId !== "string" || !/^[ -~]{1,320}$/.test(offerId) ||
+      typeof minDailyUsd !== "number" || !Number.isSafeInteger(minDailyUsd) || minDailyUsd <= 0) {
+    return { href: "/share-market/", zh: "看看其他 Share", en: "Browse Shares" };
+  }
+  const params = new URLSearchParams({ offer: offerId, dailyUsd: String(minDailyUsd) });
+  return { href: `/share-market/?${params}`, zh: "查看并购买", en: "View and buy" };
+}
+
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
@@ -213,6 +224,8 @@ export function notificationHref(item: UserNotification): string {
     return `/token-market/?view=${view}&order=${encodeURIComponent(item.objectId)}`;
   }
   if (item.objectKind === "share_daily") {
+    const trial = shareTrialAction(item);
+    if (trial) return trial.href;
     if (item.eventKind === "share_daily_listing_idle") return shareMarketHref({ workspace: "selling", shareId: item.objectId });
     if (Array.isArray(item.payload.items)) return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine");
     if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back" || item.eventKind === "share_daily_changed")) {

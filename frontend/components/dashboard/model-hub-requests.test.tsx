@@ -78,6 +78,22 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(gone.includes(t("gateway.why.ruleGone")) && !gone.includes(t("gateway.why.openRule")));
   });
 
+  test(`${locale}: only marked 504s explain the wait, using each attempt's duration`, () => {
+    const row = events[1];
+    const timeout = { ...row.attempts[0], statusCode: 504, durationMs: 120_010, reason: "no_response" as const };
+    const final = { ...timeout, ...row.attempts[1], statusCode: 504, durationMs: 12_500 };
+    const renderAttempts = (attempts: typeof row.attempts) => render({
+      events: [{ ...row, attempts, statusCode: 504 }], initialOpen: row.sequence,
+    });
+    const html = renderAttempts([timeout, final]);
+    assert.match(html, /text-rose-700[^>]*>[\s\S]*>504</);
+    assert.ok(html.includes(locale === "en" ? "No response after 120s, trying the next one" : "等了 120 秒没有回应，换下一个"));
+    assert.ok(html.includes(locale === "en" ? ">No response after 12.5s<" : ">等了 12.5 秒没有回应<"));
+    assert.ok(html.includes(t("gateway.requests.success", { rate: 0 })));
+    const old = renderAttempts([{ ...timeout, reason: undefined }, { ...final, reason: undefined }]);
+    assert.ok(old.includes(t("gateway.why.failedNext")) && old.includes(t("gateway.why.failed")));
+  });
+
   test(`${locale}: quota hops keep 403 in amber, with daily wording only for a known subscription`, () => {
     const row = events[1];
     const quota = { ...row.attempts[0], statusCode: 403, reason: "quota" as const };

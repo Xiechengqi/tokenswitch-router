@@ -1871,9 +1871,12 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
             .or_else(|| daily_action(item))
             .map(|label| format!("{label}\n"))
             .unwrap_or_default();
+        let share = market_copy::update_share(item)
+            .map(|name| format!("名称 / Share: {name}\n\n"))
+            .unwrap_or_default();
         return (
             title.clone(),
-            format!("{title}{amount}\n{body}\n\n{action}{link}{topup}"),
+            format!("{title}{amount}\n{body}\n\n{share}{action}{link}{topup}"),
         );
     }
     let entry = kind(&item.event_kind);

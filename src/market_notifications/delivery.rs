@@ -23,6 +23,9 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         {
             Some("share_daily_failed")
         }
+        "share_daily_ended" if item.payload["trial"] == true => (role == "buyer"
+            && !matches!(text_field(item, "reason"), "trial_failed" | "purchased"))
+        .then_some("share_daily_ended"),
         "share_daily_ended" if role == "provider" || (role == "buyer" && !exited) => {
             Some("share_daily_ended")
         }
