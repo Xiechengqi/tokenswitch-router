@@ -263,6 +263,22 @@ fn waiting_for(c: &Connection, s: &Sub, amount: i64, ts: i64) -> Result<Option<&
     })
 }
 
+/// A resumed renewal also takes the current terms before requesting access.
+/// A buyer who has search keeps it while the seller still offers it, so an
+/// account that cannot search for a moment does not cost a whole period.
+pub(super) fn reset_search(c: &Connection, s: &Sub) -> Result<bool> {
+    let o = offer(c, &s.offer)?;
+    let included = o.allow_web_search && (s.allow_web_search || search::included(c, &o)?);
+    if included == s.allow_web_search {
+        return Ok(false);
+    }
+    c.execute(
+        "UPDATE share_daily_subscriptions SET allow_web_search=?2 WHERE id=?1",
+        params![s.id, included],
+    )?;
+    Ok(true)
+}
+
 /// Access is already there, so the money can be taken at once.
 fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()> {
     let at = time(ts)?;
@@ -304,8 +320,8 @@ fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()>
         ],
     )?;
     start_period(c, s, seq, daily, rate, first, ts)?;
-    if daily != s.current {
-        control::queue(c, s, Purpose::Resize, daily, None, ts)?;
+    if reset_search(c, s)? || daily != s.current {
+        control::queue(c, &sub(c, &s.id)?, Purpose::Resize, daily, None, ts)?;
     }
     event(
         c,

@@ -71,6 +71,10 @@ test("OpenAI-style clients keep /v1 and Google clients use /v1beta", () => {
 });
 
 test("Codex uses the inference path and origin for model discovery", () => {
+  assert.doesNotMatch(agentAccessSnippets("codex", entry, true)[0].code, /web_search/);
+  const withSearch = codexAccessConfig("https://share.example.test/v1", true, true);
+  assert.doesNotMatch(withSearch, /web_search/);
+  assert.match(withSearch, /supports_websockets = true/);
   const direct = codexAccessConfig("https://share.example.test/v1");
   assert.ok(direct.includes('model_catalog_url = "https://share.example.test/v1/models"'));
   assert.doesNotMatch(direct, /<MODEL>|http_headers/);

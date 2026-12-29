@@ -67,6 +67,9 @@ test("Zen Codex settings select the actual Share model and an HTTP Responses pro
   assert.match(command, /model_reasoning_summary="auto"/);
   assert.match(command, /model_verbosity="medium"/);
   assert.match(command, /web_search="disabled"/);
+  for (const verify of [true, false]) {
+    assert.doesNotMatch(zenCodexCliCommand("https://zen.router.example.test", catalog.models[0], verify, true), /web_search/);
+  }
   assert.match(command, /env_key="TOKENSWITCH_API_KEY"/);
   assert.doesNotMatch(command, /synthetic-test-token/);
   await assert.rejects(load(), (e: unknown) => e instanceof ZenCliCatalogError && e.reason === "bindingChanged");

@@ -426,6 +426,40 @@ fn join_error(error: tokio::task::JoinError) -> AppError {
     AppError::Internal(format!("derive owner-price tariff failed: {error}"))
 }
 
+/// Use the price actually activated by the installation, including any overlay.
+pub(crate) fn active_resources(
+    conn: &Connection,
+    installation: &str,
+) -> Result<Option<Arc<PricingSnapshot>>, AppError> {
+    let revision: Option<String> = conn
+        .query_row(
+            "SELECT revision FROM share_value_pricing_activations WHERE installation_id=?1",
+            params![installation],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(revision) = revision else {
+        return Ok(None);
+    };
+    if let Some(snapshot) = cached_tariff(&revision) {
+        return Ok(Some(snapshot));
+    }
+    let json: Option<String> = conn.query_row(
+        "SELECT payload_json FROM share_value_pricing_snapshots WHERE revision=?1 AND payload_json!='{}'",
+        params![revision], |r| r.get(0)).optional().map_err(db_error)?;
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    GlobalBase {
+        kind: RESOURCE,
+        revision,
+        source: TariffSource::Json(json),
+    }
+    .snapshot()
+    .map(Some)
+}
+
 /// The published global tariff of one kind.
 fn global_meta(conn: &Connection, kind: &str) -> Result<Option<(String, i64)>, AppError> {
     conn.query_row(

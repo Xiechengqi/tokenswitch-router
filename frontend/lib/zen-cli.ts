@@ -90,7 +90,7 @@ export function zenClaudeCodeCommand(baseUrl: string, model: ZenCliModel, verify
   ].join(" \\\n  ");
 }
 
-export function zenCodexCliCommand(baseUrl: string, model: ZenCliModel, verify: boolean) {
+export function zenCodexCliCommand(baseUrl: string, model: ZenCliModel, verify: boolean, allowWebSearch = false) {
   const base = new URL("/v1", baseUrl).href;
   const settings = [
     'model_provider="tokenswitch_zen"',
@@ -107,7 +107,7 @@ export function zenCodexCliCommand(baseUrl: string, model: ZenCliModel, verify: 
     "model_reasoning_effort=" + JSON.stringify(model.effort),
     'model_reasoning_summary="auto"',
     'model_verbosity="medium"',
-    'web_search="disabled"',
+    ...(allowWebSearch ? [] : ['web_search="disabled"']),
   ];
   const invocation = verify ? "codex exec --ephemeral --skip-git-repo-check --sandbox read-only" : "codex";
   return [

@@ -1,5 +1,6 @@
 /* Types of `/v1/share-daily` and the arithmetic the pages repeat locally so a
  * price moves with the finger. The server prices every order again. */
+import { resourceRateInput } from "../../../lib/resource-prices";
 import type { Feedback } from "../claims";
 import type { PublicProviderIdentity } from "@/lib/types";
 
@@ -64,6 +65,7 @@ export type Offered = {
 };
 /** One row of the shop. */
 export type Item = Offered & {
+  webSearchPricePicos?: string | null;
   sellerRecord?: SellerRecord;
   allowSevenDays: boolean;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
@@ -94,6 +96,7 @@ export type Item = Offered & {
 export type Catalog = { policy: Policy; items: Item[] };
 export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
 export type Quote = {
+  webSearchPricePicos?: string | null;
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   sellerRecord?: SellerRecord;
   service?: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "fixedModel">;
@@ -143,6 +146,9 @@ type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
 export type ServiceChange = { kind: "provider" | "plan" | "model" | "removed"; before: string; after: string };
 export type Subscription = Offered & {
+  allowWebSearch?: boolean;
+  /** Null while the seller's account cannot search. */
+  webSearchPricePicos?: string | null;
   latestClaim?: Claim | null;
   id: string;
   periodSeq: number;
@@ -175,6 +181,7 @@ export type Subscription = Offered & {
   usedTodayPicos: string | null;
   refundedUnits: string;
   renewal: {
+    allowWebSearch?: boolean;
     rateMilli: number;
     priced: boolean;
     amountUnits: string;
@@ -243,7 +250,7 @@ export type Detail = Subscription & {
   outages: { startedMs: number; endedMs: number | null; reason: string }[];
   claims: Claim[];
 };
-export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean; allowSevenDays?: boolean; whole: boolean };
+export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean; allowSevenDays?: boolean; allowWebSearch?: boolean; whole: boolean };
 export type ListingReason =
   | { kind: "unsteady"; uptimeMilli: number }
   | { kind: "price"; cheapestRateMilli: number; monthlyGainUnits: string; renewalLossUnits: string; renewingBuyers: number; worth: boolean }
@@ -264,6 +271,7 @@ type OfferLoad = {
 };
 export type Offer = Offered &
   Terms & {
+    webSearch?: SearchSupport;
     id: string;
     shareId: string;
     status: "active" | "paused" | "closed";
@@ -290,7 +298,35 @@ export type Offer = Offered &
     commissionBps?: number;
     subscriptions?: SellerSubscription[];
   };
+export type SearchSupport = { pricePicos: string | null; reason: "client_upgrade_required" | "unsupported" | null };
+
+export function searchTerms(price: string | null | undefined, whole: boolean, w: Words) {
+  if (!price) return w("不支持联网搜索。不含生图。", "No web search or image generation.");
+  const usd = "$" + resourceRateInput(price, 1n);
+  return whole
+    ? w(`支持联网搜索，每次按 ${usd} 计入用量。不含生图。`, `Web search counts as ${usd} per search in usage. No image generation.`)
+    : w(`联网搜索：支持，每次从额度扣 ${usd}。不含生图。`, `Web search costs ${usd} per search from your quota. No image generation.`);
+}
+
+/** What a buyer's own card says about search. */
+export function searchStatus(s: { allowWebSearch?: boolean; webSearchPricePicos?: string | null }, w: Words) {
+  if (!s.allowWebSearch) return w("不支持联网搜索", "No web search");
+  if (!s.webSearchPricePicos) return w("联网搜索暂不可用", "Web search is unavailable right now");
+  const usd = "$" + resourceRateInput(s.webSearchPricePicos, 1n);
+  return w(`可联网搜索，每次 ${usd}`, `Web search included, ${usd} each`);
+}
+
+export function searchHint(support: SearchSupport | undefined, whole: boolean, w: Words) {
+  if (!support || support.reason === "client_upgrade_required") return w("请先升级 Client。", "Update your Client first.");
+  if (!support.pricePicos) return w("这类账号暂不支持联网搜索。", "Web search is unavailable for this account.");
+  const usd = "$" + resourceRateInput(support.pricePicos, 1n);
+  return whole
+    ? w(`用你的账号搜索，每次按 ${usd} 计入用量。`, `Searches use your account and count as ${usd} each in usage.`)
+    : w(`用你的账号搜索，每次从买家额度扣 ${usd}。`, `Searches use your account and cost ${usd} each from the buyer’s quota.`);
+}
+
 export type Candidate = Offered & {
+  webSearch?: SearchSupport;
   shareId: string;
   clientListed: boolean;
   offerId: string | null;

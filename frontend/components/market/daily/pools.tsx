@@ -15,7 +15,7 @@ import { Balance, FOOTER, TopUp, usePayment, useQuote } from "./checkout";
 import { Block, card, choice, chosen, daily, Discount, Facts, label, other, Points, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { shareReason } from "./messages";
 import { booked, charge, choices, cost, dayFee, family, HOUR, joined, missingQuota, money, nearest, nextReset, poolDeadline, poolFull, poolMinimum, poolSections, remaining, type Candidate, type Item, type Offered, type Plan, type Policy, type Pool, type Pools } from "./model";
-import { TermsFields, useRate } from "./selling";
+import { SearchField, TermsFields, useRate } from "./selling";
 import { poolShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
@@ -356,6 +356,7 @@ function Join({ pool, wanted, hours, close, done }: { pool: Pool; wanted: number
       </div>
       <Points>
         {[
+          w("联网搜索要等车主上线后才能确定。不含生图。", "Web search depends on the Share the seller delivers. No image generation."),
           w("成团前随时可以退出，钱立即解冻。", "Leave any time before the target is met; your money is free at once."),
           w(`成团后车主有 ${hours} 小时上线。没上线就全额解冻，不收手续费。`, `The seller then has ${hours} hours. Without a Share everything is released, free of charge.`),
           w("平台会核对档位，上线的必须就是这个订阅。", "The platform checks that the Share really runs on this subscription."),
@@ -463,9 +464,11 @@ function Bind({ pool, close, done }: { pool: Pool; close: () => void; done: () =
   const [picked, pick] = React.useState("");
   const share = fitting.find((candidate) => candidate.shareId === picked) ?? fitting.find((candidate) => !candidate.blockedReason && !candidate.currentIssue) ?? fitting[0];
   const issue = share?.blockedReason ?? share?.currentIssue;
+  const [search, setSearch] = React.useState(true);
+  const allowWebSearch = !!share?.webSearch?.pricePicos && search;
   const go = () =>
     task.run(async () => {
-      await daily(`me/pools/${pool.id}/bind`, "POST", { shareId: share!.shareId });
+      await daily(`me/pools/${pool.id}/bind`, "POST", { shareId: share!.shareId, allowWebSearch });
       done();
     });
   return (
@@ -496,7 +499,7 @@ function Bind({ pool, close, done }: { pool: Pool; close: () => void; done: () =
                 candidate === share ? "border-sky-300 bg-sky-50" : "border-input bg-white hover:border-slate-400",
               )}
             >
-              <input type="radio" name="daily-pool-share" className="sr-only" checked={candidate === share} onChange={() => pick(candidate.shareId)} />
+              <input type="radio" name="daily-pool-share" className="sr-only" checked={candidate === share} onChange={() => { pick(candidate.shareId); setSearch(true); }} />
               <Who offered={candidate}>
                 {candidate.shareName}
                 {candidate.blockedReason || candidate.currentIssue ? <span className="text-amber-800"> · {shareReason(candidate.blockedReason ?? candidate.currentIssue, w)}</span> : null}
@@ -510,6 +513,7 @@ function Bind({ pool, close, done }: { pool: Pool; close: () => void; done: () =
           <p className="mt-1 text-xs text-slate-600">{w("在 Client 上登录这个账号，再建一个 Share，它会自动出现在这里。", "Sign in to the account on your Client and create a Share; it appears here by itself.")}</p>
         </Empty>
       ) : null}
+      {share ? <SearchField support={share.webSearch} whole={false} checked={allowWebSearch} change={setSearch} /> : null}
       <Points>
         {[
           w(`买家从 ${clock.at(nextReset(now))} 起使用，那时才扣款。Client 到时要在线。`, `Buyers start, and are charged, at ${clock.at(nextReset(now))}. Keep your Client online then.`),

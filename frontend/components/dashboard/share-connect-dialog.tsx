@@ -77,6 +77,8 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
     return `mailto:${ownerEmail}?subject=${subject}`;
   }, [ownerEmail, share?.subdomain, share?.shareId]);
 
+  const grant = share?.userGrants?.[session?.user?.email?.trim().toLowerCase() ?? ""];
+  const allowWebSearch = grant?.active && grant.manager === "routerShareMarket" && grant.policy.allowedOperations?.includes("tool.web_search");
   const provider = share?.bindings?.codex;
   const id = share?.shareId;
   const probe = open && canConnect && share?.isOnline && provider && share.subdomain
@@ -197,7 +199,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                 <ConnectionFields
                   onCopied={onCopied}
                   shareId={share.shareId} baseUrl={baseUrl} credentials={credentials}
-                  apps={canConnect ? shareApps : []} runtimes={share.appRuntimes} responsesWebsocket={responsesWebsocket}
+                  apps={canConnect ? shareApps : []} runtimes={share.appRuntimes} responsesWebsocket={responsesWebsocket} allowWebSearch={allowWebSearch}
                   requestLogin={requestLogin}
                   hint={shareAppLabel
                     ? t("dashboard.connectDialog.appSharedSingle", { app: shareAppLabel })
@@ -249,7 +251,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                         key={`${JSON.stringify(target)}:${credentials.actor}:${apiTokenPlain.slice(0,14) || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
                         share={share}
                         initialImage={app === "codex" ? target : undefined}
-                        responsesWebsocket={app === "codex" && responsesWebsocket}
+                        responsesWebsocket={app === "codex" && responsesWebsocket} allowWebSearch={allowWebSearch}
                         app={app}
                         apiToken={apiTokenPlain}
                         baseUrl={baseUrl}
@@ -366,6 +368,7 @@ function ShareImageApiGuide({ share, baseUrl, email, secret, onCopied }: { share
 }
 
 type ConnectionProps = {
+  allowWebSearch?: boolean;
   shareId: string;
   apps?: readonly string[];
   models?: string[];
@@ -373,7 +376,7 @@ type ConnectionProps = {
   children?: React.ReactNode;
 };
 
-function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, responsesWebsocket, models, sampleModel, hint, requestLogin, children, onCopied }: ConnectionProps & {
+function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, responsesWebsocket, allowWebSearch, models, sampleModel, hint, requestLogin, children, onCopied }: ConnectionProps & {
   onCopied?: () => void;
   baseUrl: string;
   credentials: ReturnType<typeof useShareConnectionToken>;
@@ -388,7 +391,7 @@ function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, 
   return (
     <div className="grid min-w-0 gap-3">
       <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy} onCopied={onCopied}
-        runtimes={runtimes} responsesWebsocket={responsesWebsocket} models={models} sampleModel={sampleModel} />
+        runtimes={runtimes} responsesWebsocket={responsesWebsocket} allowWebSearch={allowWebSearch} models={models} sampleModel={sampleModel} />
       {children}
       <div className="grid min-w-0 gap-1.5">
         <span className={FIELD_LABEL}>{t("dashboard.connectDialog.baseUrl")}</span>

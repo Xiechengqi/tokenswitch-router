@@ -4,6 +4,7 @@
 //! A refusal never waits in the per-Share queue, because every other buyer of
 //! the Share stands behind it; `heal` queues a fresh operation instead.
 use super::*;
+use crate::share_capabilities::ShareOperation;
 use crate::share_value_pricing::{TARIFF_POLICY, ValueQuota};
 
 /// A refused resize, restore or revocation is tried again after this long.
@@ -49,13 +50,18 @@ fn terms(c: &Connection, s: &Sub, daily: i64) -> Result<ShareUserPolicy> {
     let policy = policy(c)?;
     let share =
         crate::share_market::daily::share_tx(c, &s.share)?.ok_or_else(|| missing("Share"))?;
+    let allowed_operations = if s.allow_web_search && search::negotiated(c, &s.installation)? {
+        Some(vec![ShareOperation::WebSearch])
+    } else {
+        share.adopted.then(Vec::new)
+    };
     if s.whole {
         // No quota at all: the provider's limits and the Share's own ceiling
         // on concurrent requests apply, and any model works.
         return Ok(ShareUserPolicy {
             token_period: ShareTokenPeriod::Lifetime,
             allowed_apps: crate::share_market::daily::daily_apps(),
-            allowed_operations: share.adopted.then(Vec::new),
+            allowed_operations,
             ..ShareUserPolicy::default()
         });
     }
@@ -76,7 +82,8 @@ fn terms(c: &Connection, s: &Sub, daily: i64) -> Result<ShareUserPolicy> {
         }),
         token_period: period,
         allowed_apps: crate::share_market::daily::daily_apps(),
-        allowed_operations: share.adopted.then(Vec::new),
+        allowed_operations,
+        expires_at: s.trial_ends,
         daily_quota: true,
         ..ShareUserPolicy::default()
     })
@@ -95,6 +102,63 @@ pub(super) fn queue(
         Purpose::Revoke => None,
         _ => Some(terms(c, s, daily)?),
     };
+    enqueue(c, s, purpose, lot, grant, ts)
+}
+
+/// Change only the operations on the last applied grant. In particular a
+/// second upsert must never restart a trial or undo a concurrent expansion.
+pub(super) fn refresh_search(c: &Connection, s: &Sub, ts: i64) -> Result<()> {
+    if s.status != "active"
+        || s.trial_ends.is_some_and(|end| end <= ts)
+        || exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM share_daily_operations WHERE subscription_id=?1 AND handled=0)",
+            params![s.id],
+        )?
+    {
+        return Ok(());
+    }
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT policy_json FROM share_control_operations
+        WHERE subscription_id=?1 AND action='upsert' AND status='applied'
+        ORDER BY share_sequence DESC LIMIT 1",
+            params![s.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(()) };
+    let mut grant: ShareUserPolicy =
+        serde_json::from_str(&raw).map_err(|e| AppError::Internal(e.to_string()))?;
+    let enabled = s.allow_web_search && search::negotiated(c, &s.installation)?;
+    if grant
+        .allowed_operations
+        .as_ref()
+        .is_some_and(|ops| ops.contains(&ShareOperation::WebSearch))
+        == enabled
+    {
+        return Ok(());
+    }
+    grant.allowed_operations = Some(if enabled {
+        vec![ShareOperation::WebSearch]
+    } else {
+        vec![]
+    });
+    grant.expires_at = s.trial_ends;
+    if enabled && let Some(quota) = &mut grant.value_quota {
+        quota.tariff_policy_id = crate::share_value_pricing::RESOURCE_TARIFF_POLICY.into();
+    }
+    enqueue(c, s, Purpose::Resize, None, Some(grant), ts).map(drop)
+}
+
+fn enqueue(
+    c: &Connection,
+    s: &Sub,
+    purpose: Purpose,
+    lot: Option<&str>,
+    grant: Option<ShareUserPolicy>,
+    ts: i64,
+) -> Result<String> {
     let operation = crate::share_market::daily::enqueue_tx(
         c,
         &s.share,
@@ -212,7 +276,11 @@ pub(crate) fn finished_tx(c: &Connection, operation: &str, ts: i64) -> Result<()
         }
         (Purpose::Restore | Purpose::Resize, true) => alert(c, &s, purpose, None, ts, true),
         _ => Ok(()),
+    }?;
+    if applied && purpose != Purpose::Revoke && s.allow_web_search {
+        refresh_search(c, &sub(c, &s.id)?, ts)?;
     }
+    Ok(())
 }
 
 fn alert(
@@ -275,7 +343,8 @@ pub(super) fn unhealed(c: &Connection, ts: i64) -> Result<Vec<String>> {
 pub(super) fn heal(c: &Connection, subscription: &str, ts: i64) -> Result<()> {
     let s = sub(c, subscription)?;
     match s.status.as_str() {
-        "active" if !s.trial => queue(c, &s, Purpose::Restore, s.current, None, ts).map(drop),
+        "active" if s.trial => refresh_search(c, &s, ts),
+        "active" => queue(c, &s, Purpose::Restore, s.current, None, ts).map(drop),
         "closing" | "renewing" => queue(c, &s, Purpose::Revoke, 0, None, ts).map(drop),
         _ => Ok(()),
     }

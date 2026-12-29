@@ -11,7 +11,9 @@ export const RESOURCE_UNITS = {
 export type ResourceDimension = keyof typeof RESOURCE_UNITS;
 export const codexDefaultRateKeys = ["imageOutput", "imageReference", "webSearch", "fileSearch"] as const;
 export type CodexDefaults = { enabled: boolean } & Record<typeof codexDefaultRateKeys[number], string>;
+export type ClaudeDefaults = Pick<CodexDefaults, "enabled" | "webSearch">;
 export type ResourcePriceSettings = {
+  claudeDefaults?: ClaudeDefaults;
   codexDefaults?: CodexDefaults;
   models: Record<string, Record<string, string>>;
   exactAliases: Record<string, string>;
@@ -20,6 +22,7 @@ export type ResourcePriceSettings = {
 export type ResourcePriceState = {
   revision: number; settings: ResourcePriceSettings;
   recommendedCodexDefaults?: CodexDefaults;
+  recommendedClaudeDefaults?: ClaudeDefaults;
   pricingRevision?: string | null; effectiveFromMs?: number | null;
 };
 const SCALE = 1000000000000n;

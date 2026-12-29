@@ -2,6 +2,22 @@
 //! explicit declaration that it understands resource tariffs.
 use super::*;
 mod codex;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ClaudeDefaults {
+    pub enabled: bool,
+    pub web_search: String,
+}
+impl Default for ClaudeDefaults {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            web_search: "10000000000".into(),
+        }
+    }
+}
+
 use crate::share_value_pricing::{
     ContextInputBasis, ExecutionModelPrice, RESOURCE_TARIFF_POLICY, validate_resource_rates,
 };
@@ -25,6 +41,8 @@ pub(crate) struct ResourcePriceSettings {
     pub hosted_tool_verifications: Vec<HostedToolVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_defaults: Option<codex::CodexDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_defaults: Option<ClaudeDefaults>,
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -137,6 +155,27 @@ fn overlay(
             }
         }
         codex::publish_defaults(snapshot, settings)?;
+        let claude = settings.claude_defaults.clone().unwrap_or_default();
+        if !matches!(unsigned_decimal(&claude.web_search), Ok(n) if n > 0 && n <= i128::from(i64::MAX))
+        {
+            return Err(AppError::BadRequest(
+                "Claude search requires a positive integer picoUSD price".into(),
+            ));
+        }
+        if claude.enabled {
+            for (name, model) in &mut snapshot.models {
+                // Keep legacy overrides (including zero) and full catalogs intact.
+                if name.starts_with("claude-")
+                    && !model.rates.is_empty()
+                    && model.resources.len() < crate::share_value_pricing::MAX_RESOURCE_DIMENSIONS
+                {
+                    model
+                        .resources
+                        .entry("tool.web_search".into())
+                        .or_insert_with(|| claude.web_search.clone());
+                }
+            }
+        }
     }
     for (alias, target) in &settings.exact_aliases {
         if !snapshot.models.contains_key(target) {
@@ -249,9 +288,12 @@ impl AppStore {
         let conn = self.conn.lock().await;
         let (revision, mut settings) = resource_settings(&conn)?;
         settings.codex_defaults = Some(settings.effective_codex_defaults());
+        settings
+            .claude_defaults
+            .get_or_insert_with(Default::default);
         let tariff = read_resource_settings_meta(&conn)?;
         Ok(
-            serde_json::json!({"revision":revision,"settings":settings,"recommendedCodexDefaults":codex::CodexDefaults::default(),"pricingRevision":tariff.revision,"effectiveFromMs":tariff.effective_from_ms}),
+            serde_json::json!({"revision":revision,"settings":settings,"recommendedCodexDefaults":codex::CodexDefaults::default(),"recommendedClaudeDefaults":ClaudeDefaults::default(),"pricingRevision":tariff.revision,"effectiveFromMs":tariff.effective_from_ms}),
         )
     }
     pub(crate) async fn edit_resource_prices(
@@ -259,7 +301,7 @@ impl AppStore {
         mut input: ResourcePriceEdit,
         actor: &str,
     ) -> Result<Value, AppError> {
-        if input.settings.codex_defaults.is_none() {
+        if input.settings.codex_defaults.is_none() || input.settings.claude_defaults.is_none() {
             // A client predating this setting cannot reset an owner's prices
             // or undo an explicit opt-out. The transaction below still checks CAS.
             let conn = self.conn.lock().await;
@@ -273,7 +315,10 @@ impl AppStore {
             if previous.codex_defaults.is_none() {
                 defaults.enabled &= input.settings.effective_codex_defaults().enabled;
             }
-            input.settings.codex_defaults = Some(defaults);
+            input.settings.codex_defaults.get_or_insert(defaults);
+            if input.settings.claude_defaults.is_none() {
+                input.settings.claude_defaults = previous.claude_defaults;
+            }
         }
         let json = serde_json::to_string(&input.settings).map_err(db_error)?;
         if json.len() > 1024 * 1024 {
@@ -359,6 +404,42 @@ mod tests {
         );
         assert!(!snapshot.canonical_json().unwrap().contains("\"resources\""));
         snapshot
+    }
+
+    #[test]
+    fn claude_search_is_v2_only_and_respects_overrides_and_old_settings() {
+        let mut base = text_fixture();
+        let name = "claude-sonnet-test";
+        base.models
+            .insert(name.into(), base.models["text-model"].clone());
+        let mut settings: ResourcePriceSettings =
+            serde_json::from_value(serde_json::json!({"models":{},"exactAliases":{}})).unwrap();
+        overlay_text_mappings(&mut base, &settings).unwrap();
+        assert!(base.models[name].resources.is_empty());
+        let publish = |settings: &ResourcePriceSettings| {
+            let mut next = base.clone();
+            overlay(&mut next, settings, true).unwrap();
+            assert!(
+                !next.models["text-model"]
+                    .resources
+                    .contains_key("tool.web_search")
+            );
+            next.models[name].resources.get("tool.web_search").cloned()
+        };
+        assert_eq!(publish(&settings).as_deref(), Some("10000000000"));
+        settings.claude_defaults = Some(ClaudeDefaults {
+            enabled: true,
+            web_search: "123".into(),
+        });
+        assert_eq!(publish(&settings).as_deref(), Some("123"));
+        settings.claude_defaults.as_mut().unwrap().enabled = false;
+        assert_eq!(publish(&settings), None);
+        settings.claude_defaults = None;
+        settings.models.insert(
+            name.into(),
+            BTreeMap::from([("tool.web_search".into(), "0".into())]),
+        );
+        assert_eq!(publish(&settings).as_deref(), Some("0"));
     }
 
     #[test]
@@ -519,6 +600,7 @@ mod tests {
         publish(&conn, 1).unwrap();
         let fetch = |resources: bool, at| {
             let operation = ValueOperation::Fetch(FetchPayload {
+                daily_web_search_shares: None,
                 known_revision: None,
                 supported_tariff_policies: if resources {
                     vec![RESOURCE_TARIFF_POLICY.into()]

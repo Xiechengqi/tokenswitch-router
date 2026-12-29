@@ -6496,6 +6496,7 @@ export type MessageKey =
   | "settings.resources.alias"
   | "settings.resources.aliasHint"
   | "settings.resources.aliasTitle"
+  | "settings.resources.claude.title"
   | "settings.resources.codex.confirm"
   | "settings.resources.codex.fileSearch"
   | "settings.resources.codex.hint"

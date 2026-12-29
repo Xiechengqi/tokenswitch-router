@@ -43,6 +43,7 @@ mod refund_notices;
 mod renewal;
 pub(crate) mod renewal_plan;
 mod routes;
+pub(crate) mod search;
 mod settle;
 mod speed;
 mod switch;
@@ -227,10 +228,11 @@ struct Offer {
     /// The Share as a whole; `total` and `min` are then nominal.
     whole: bool,
     allow_seven_days: bool,
+    allow_web_search: bool,
 }
 
 const OFFER: &str = "id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,\
-    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision,whole,created_ms,updated_ms,allow_seven_days AND NOT whole";
+    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision,whole,created_ms,updated_ms,allow_seven_days AND NOT whole,allow_web_search";
 
 fn offer_row(r: &Row<'_>) -> crate::db::Result<Offer> {
     offer_at(r, 0)
@@ -255,6 +257,7 @@ fn offer_at(r: &Row<'_>, offset: usize) -> crate::db::Result<Offer> {
         created: r.get(offset + 14)?,
         updated: r.get(offset + 15)?,
         allow_seven_days: r.get(offset + 16)?,
+        allow_web_search: r.get(offset + 17)?,
     })
 }
 
@@ -319,6 +322,7 @@ struct Sub {
     days: i64,
     next_days: i64,
     pooled: bool,
+    allow_web_search: bool,
 }
 
 const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_id,buyer_email,provider_user_id,\
@@ -326,7 +330,7 @@ const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_
     period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
     exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id,overflow_outage,\
     sold_json,content_state_json,confirmed_changes_json,period_days,next_period_days,\
-    EXISTS(SELECT 1 FROM share_daily_pool_members m WHERE m.subscription_id=share_daily_subscriptions.id)";
+    EXISTS(SELECT 1 FROM share_daily_pool_members m WHERE m.subscription_id=share_daily_subscriptions.id),allow_web_search";
 
 fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
     Ok(Sub {
@@ -364,6 +368,7 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
         days: r.get(31)?,
         next_days: r.get(32)?,
         pooled: r.get(33)?,
+        allow_web_search: r.get(34)?,
     })
 }
 

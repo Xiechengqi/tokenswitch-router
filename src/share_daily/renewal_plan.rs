@@ -233,10 +233,10 @@ fn project(
         |r| {
             Ok((
                 sub_row(r)?,
-                r.get::<_, Option<String>>(34)?,
-                offer_at(r, 35)?,
-                r.get::<_, bool>(52)?,
-                r.get::<_, Option<bool>>(53)?.unwrap_or(false),
+                r.get::<_, Option<String>>(35)?,
+                offer_at(r, 36)?,
+                r.get::<_, bool>(54)?,
+                r.get::<_, Option<bool>>(55)?.unwrap_or(false),
             ))
         },
     )?;

@@ -13320,11 +13320,31 @@ impl AppStore {
             } else {
                 None
             };
-            let policy = policy_json
+            let mut policy = policy_json
                 .as_deref()
                 .map(serde_json::from_str::<ShareUserPolicy>)
                 .transpose()
                 .map_err(|_| AppError::Internal("stored Share grant policy is invalid".into()))?;
+            // A downgrade can race an operation that has not left the queue.
+            if let Some(grant) = policy.as_mut()
+                && grant
+                    .allowed_operations
+                    .as_ref()
+                    .is_some_and(|ops| !ops.is_empty())
+                && daily::owns_tx(&tx, &operation_id)?
+                && !crate::share_daily::search::negotiated(&tx, &installation_id)?
+            {
+                grant.allowed_operations = Some(Vec::new());
+                tx.execute(
+                    "UPDATE share_control_operations SET policy_json=?2 WHERE id=?1",
+                    params![
+                        operation_id,
+                        serde_json::to_string(grant)
+                            .map_err(|e| AppError::Internal(e.to_string()))?
+                    ],
+                )
+                .map_err(map_db("downgrade daily search grant"))?;
+            }
             let action_enum = match action.as_str() {
                 "upsert" => ShareManagedGrantAction::Upsert,
                 "revoke" => ShareManagedGrantAction::Revoke,

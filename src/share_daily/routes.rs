@@ -827,6 +827,7 @@ async fn pool_cancel(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PoolBindInput {
     share_id: String,
+    allow_web_search: Option<bool>,
 }
 
 async fn pool_bind(
@@ -838,7 +839,14 @@ async fn pool_bind(
     let who = session(&state, &headers).await?;
     require_priced(&state, &who, &input.share_id).await?;
     write(&state, |c| {
-        pools::bind(c, &seller(&who), &id, &input.share_id, now())
+        pools::bind(
+            c,
+            &seller(&who),
+            &id,
+            &input.share_id,
+            input.allow_web_search,
+            now(),
+        )
     })
     .await?;
     pool(&state, &who, &id).await

@@ -374,6 +374,9 @@ struct FetchPayload {
     known_revision: Option<String>,
     #[serde(default)]
     supported_tariff_policies: Vec<String>,
+    #[serde(default)]
+    daily_web_search_shares:
+        Option<std::collections::BTreeMap<String, crate::share_daily::search::Runtime>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1168,10 +1171,23 @@ fn apply_value_operation(
                     .supported_tariff_policies
                     .iter()
                     .any(|policy| policy == crate::share_daily::whole::CAPABILITY);
+                let search = fetch.daily_web_search_shares.filter(|_| {
+                    resources
+                        && fetch
+                            .supported_tariff_policies
+                            .iter()
+                            .any(|v| v == crate::share_daily::search::CAPABILITY)
+                });
                 crate::share_daily::usage::supported_tx(
                     tx,
                     installation_id,
                     whole,
+                    search
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(db_error)?
+                        .as_deref(),
                     signed_at_ms,
                 )?;
                 Some(owner_prices::OwnerPriced::read(tx, installation_id)?)

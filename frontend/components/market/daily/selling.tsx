@@ -23,7 +23,7 @@ import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
 import { SpeedLine } from "./speed";
-import { buyerUsage, choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Subscription, type Terms, WHOLE } from "./model";
+import { buyerUsage, choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -120,6 +120,22 @@ export function TermsFields({
         {w(`允许每人免费试用一次（$${policy.trialUsdMicros / 1_000_000}，${policy.trialHours} 小时）`, `One free trial per buyer ($${policy.trialUsdMicros / 1_000_000}, ${policy.trialHours} hours)`)}
       </label>
     </>
+  );
+}
+
+export function SearchField({ support, whole, checked, change }: {
+  support: Candidate["webSearch"]; whole: boolean; checked: boolean; change: (value: boolean) => void;
+}) {
+  const w = useWords();
+  return (
+    <label className="flex items-start gap-2 text-sm">
+      <input type="checkbox" role="switch" className="mt-0.5 size-4 shrink-0" checked={checked}
+        disabled={!support?.pricePicos && !checked} onChange={event => change(event.target.checked)} />
+      <span className="grid gap-1">
+        {w("允许买家联网搜索", "Allow buyers to search the web")}
+        <span className={sub}>{searchHint(support, whole, w)}</span>
+      </span>
+    </label>
   );
 }
 
@@ -251,6 +267,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
   const [chosenShare, choose] = React.useState(() => shares.find((share) => share.shareId === focus)?.shareId ?? sellable[0]?.shareId ?? shares[0].shareId);
   const share = shares.find((candidate) => candidate.shareId === chosenShare) ?? shares[0];
   const [terms, setTerms] = React.useState<Parts>({ allowSevenDays: true, totalDailyUsd: 300, minDailyUsd: Math.max(15, policy.minDailyUsd), trialEnabled: true });
+  const allowWebSearch = !!share.webSearch?.pricePicos && (terms.allowWebSearch ?? true);
   const rate = useRate(50);
   const price = usePrice(null);
   const set = whole ? price.rate : rate.rate;
@@ -273,7 +290,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
   const list = () =>
     task.run(async () => {
       if (set === null) return;
-      await daily("me/offers", "POST", { shareId: share.shareId, terms: { ...(whole ? ENTIRE : { ...terms, whole }), rateMilli: set } });
+      await daily("me/offers", "POST", { shareId: share.shareId, terms: { ...(whole ? ENTIRE : { ...terms, whole }), allowWebSearch, rateMilli: set } });
       done();
     });
   return (
@@ -299,7 +316,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
         </fieldset>
         <div className="grid gap-2">
           <label htmlFor="daily-share" className={label}>{w("用哪个 Share", "Which Share")}</label>
-          <select id="daily-share" className={cn(field, "h-10 w-full pr-8")} value={share.shareId} onChange={(event) => choose(event.target.value)}>
+          <select id="daily-share" className={cn(field, "h-10 w-full pr-8")} value={share.shareId} onChange={(event) => { choose(event.target.value); setTerms({ ...terms, allowWebSearch: undefined }); }}>
             {shares.map((candidate) => (
               <option key={candidate.shareId} value={candidate.shareId}>
                 {planName(candidate)}（{candidate.shareName}）{blocked(candidate) ? w(" · 暂不能卖", " · not sellable") : ""}
@@ -335,6 +352,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
         ) : (
           <TermsFields prefix="daily-new" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={share.capacity} />
         )}
+        <SearchField support={share.webSearch} whole={whole} checked={allowWebSearch} change={value => setTerms({ ...terms, allowWebSearch: value })} />
         {whole ? null : <p className={sub}>{w("上架后任何人都能直接买。额度不够时，系统会自动给买家退款，从你这天的收入里扣。", "Anyone can buy it right away. If the quota runs short, buyers are refunded automatically out of that day's income.")}</p>}
         {task.error ? <Alert status="danger">{task.error}</Alert> : null}
         <div className="flex gap-2">
@@ -508,6 +526,9 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           {!offer.whole && !offer.allowSevenDays && <Tag tone="idle">{t("shareMarket.term.onlyMonth")}</Tag>}
           {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${amount ?? offer.minDailyUsd}/天`, `from $${amount ?? offer.minDailyUsd} a day`)}</>}
           {offer.uptimeMilli === null ? null : ` · ${w("近 7 天可用", "7-day uptime")} ${percent(offer.uptimeMilli)}`}
+          {offer.allowWebSearch
+            ? ` · ${offer.webSearch?.pricePicos ? w("可联网搜索", "Web search") : w("联网搜索暂不可用", "Web search unavailable")}`
+            : offer.webSearch?.pricePicos ? ` · ${w("没开联网搜索", "Web search off")}` : null}
           <SpeedLine speed={offer.speed} showModel failures={offer.failures} />
         </Who>
         {offer.status === "closed" ? null : (
@@ -685,7 +706,7 @@ function SelfUse({ s }: { s: Subscription }) {
 function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: Offer; initial: ListingEdit; detail?: Offer; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
-  const [terms, setTerms] = React.useState<Parts>({ allowSevenDays: offer.allowSevenDays, totalDailyUsd: initial.totalDailyUsd ?? offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
+  const [terms, setTerms] = React.useState<Parts>({ allowWebSearch: offer.allowWebSearch, allowSevenDays: offer.allowSevenDays, totalDailyUsd: initial.totalDailyUsd ?? offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
   const rate = useRate(initial.rateMilli ?? offer.rateMilli);
   const price = usePrice(initial.rateMilli ?? offer.rateMilli);
   const set = offer.whole ? price.rate : rate.rate;
@@ -703,7 +724,7 @@ function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: O
             variant="primary"
             className="min-h-11 px-5"
             isDisabled={task.busy || set === null}
-            onPress={() => void task.run(async () => { await daily("me/offers/" + offer.id, "PATCH", { terms: { ...(offer.whole ? ENTIRE : { ...terms, whole: false }), rateMilli: set }, revision: offer.revision }); done(); })}
+            onPress={() => void task.run(async () => { await daily("me/offers/" + offer.id, "PATCH", { terms: { ...(offer.whole ? ENTIRE : { ...terms, whole: false }), allowWebSearch: terms.allowWebSearch, rateMilli: set }, revision: offer.revision }); done(); })}
           >
             {w("保存", "Save")}
           </Button>
@@ -718,6 +739,8 @@ function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: O
           {impact ? <p className="text-xs leading-5 text-slate-800 tabular-nums">{renewalLossText(impact.count, impact.loss, t)}</p> : null}
         </TermsFields>
       )}
+      <SearchField support={offer.webSearch} whole={offer.whole} checked={!!terms.allowWebSearch} change={value => setTerms({ ...terms, allowWebSearch: value })} />
+      <p className={sub}>{w("开启后已有买家也能用。关闭后已有买家可用到本期结束。", "Turning this on includes current buyers. Turning it off takes effect for them at renewal.")}</p>
       <p className={sub}>
         {offer.whole
           ? w("新价格只影响新订单。现在的租客本期不变，下期按到期前 72 小时的价格续订；涨价要对方确认，不确认就到期结束。", "The new price applies to new orders. The present renter keeps this period and renews at the price that stands 72 hours before it ends; a rise needs their consent.")

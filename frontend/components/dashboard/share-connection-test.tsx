@@ -36,8 +36,9 @@ function runtimeForApp(share: ShareView, app: TestApp) {
   return share.appRuntimes?.[app];
 }
 
-function ZenCliSetup({ app, baseUrl, apiToken, shareId, providerId, isCurrentActor, t }: {
+function ZenCliSetup({ app, allowWebSearch, baseUrl, apiToken, shareId, providerId, isCurrentActor, t }: {
   app: ZenCliApp;
+  allowWebSearch?: boolean;
   baseUrl: string;
   apiToken: string;
   shareId: string;
@@ -114,12 +115,12 @@ function ZenCliSetup({ app, baseUrl, apiToken, shareId, providerId, isCurrentAct
             <p>{t("dashboard.connectDialog.zenCli.hint")}</p>
             <div className="flex items-center justify-between gap-2">
               <span>{t(`${text}.start`)}</span>
-              <InlineCopyButton t={t} value={command(baseUrl, selected, false)} />
+              <InlineCopyButton t={t} value={command(baseUrl, selected, false, allowWebSearch)} />
             </div>
-            <pre className="max-h-44 overflow-auto rounded bg-slate-50 p-2 text-[11px]">{command(baseUrl, selected, false)}</pre>
+            <pre className="max-h-44 overflow-auto rounded bg-slate-50 p-2 text-[11px]">{command(baseUrl, selected, false, allowWebSearch)}</pre>
             <div className="flex items-center justify-between gap-2">
               <span>{t(`${text}.verify`)}</span>
-              <InlineCopyButton t={t} value={command(baseUrl, selected, true)} />
+              <InlineCopyButton t={t} value={command(baseUrl, selected, true, allowWebSearch)} />
             </div>
           </>
         ) : null}
@@ -189,6 +190,7 @@ type TestState = "idle" | "running" | "done" | "error";
 
 export function ShareConnectionTestRow({
   responsesWebsocket,
+  allowWebSearch,
   initialImage,
   share,
   app,
@@ -204,6 +206,7 @@ export function ShareConnectionTestRow({
   share: ShareView;
   initialImage?: ReturnType<typeof resolveImageTest>;
   responsesWebsocket?: boolean;
+  allowWebSearch?: boolean;
   app: TestApp;
   apiToken: string;
   baseUrl: string;
@@ -323,7 +326,7 @@ export function ShareConnectionTestRow({
     : undefined;
   const [imageConfirmation, setImageConfirmation] = React.useState<string>();
   const codexConfig = app === "codex" && runtime?.providerType !== "opencode_zen" && isBound && canExecute && baseUrl
-    ? codexAccessConfig(`${baseUrl}/v1`, responsesWebsocket) : undefined;
+    ? codexAccessConfig(`${baseUrl}/v1`, responsesWebsocket, allowWebSearch) : undefined;
   const localInput = { app, operation, baseUrl, apiToken, probe, authenticated, canExecute, isBound, tokenLoading, tokenError };
   const localUnavailable = manualZen && app === "codex" && !choice
     ? "dashboard.connectDialog.zenTest.choose" : shareLocalTestUnavailable(localInput);
@@ -751,6 +754,7 @@ export function ShareConnectionTestRow({
       ) : null}
       {(app === "claude" || app === "codex") && runtime?.providerType === "opencode_zen" && canExecute && apiToken && baseUrl && share.bindings?.[app] ? (
         <ZenCliSetup
+          allowWebSearch={allowWebSearch}
           key={JSON.stringify([app, baseUrl, share.shareId, share.configRevision, share.bindings[app], accountId, runtime.modelPolicy, runtime.modelProbe?.healthFingerprint])}
           app={app}
           baseUrl={baseUrl}

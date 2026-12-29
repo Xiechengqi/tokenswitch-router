@@ -3914,6 +3914,7 @@ impl AppStore {
                 crate::share_daily::CAPABILITY.into(),
                 // `POST /v1/shares/self-use` for Shares rented as a whole.
                 crate::share_daily::whole::CAPABILITY.into(),
+                crate::share_daily::search::CAPABILITY.into(),
             ],
         };
         if pending_filters {
@@ -33004,6 +33005,16 @@ fn load_user_model_routing_response(
             capability.live_model_health_status = applies(&live).then(|| live.clone());
         }
         eligible_shares.push(UserModelRoutingShareView {
+            allow_web_search: share
+                .user_grants
+                .get(&email.trim().to_ascii_lowercase())
+                .is_some_and(|g| {
+                    g.active
+                        && g.manager == crate::models::ShareGrantManager::RouterShareMarket
+                        && g.policy.allowed_operations.as_ref().is_some_and(|ops| {
+                            ops.contains(&crate::share_capabilities::ShareOperation::WebSearch)
+                        })
+                }),
             provider_identity,
             share_id: share.share_id,
             share_name: share.share_name,

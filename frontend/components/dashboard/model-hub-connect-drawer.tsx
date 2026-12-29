@@ -31,7 +31,7 @@ const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
   httpsOnly: "modelHub.agent.access.note.httpsOnly",
 };
 
-export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, requests, viaSeller, onCopy }: {
+export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, requests, viaSeller, allowWebSearch, onCopy }: {
   open: boolean; onOpenChange: (open: boolean) => void;
   agentKey: AgentKey; app: ModelRoutingProtocol; apiBaseUrl: string;
   /** Fills the model placeholder; empty when no model name is known yet. */
@@ -39,6 +39,7 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
   /** Requests recognised as this tool in the traffic window; null when unknown. */
   requests: number | null;
   viaSeller: boolean;
+  allowWebSearch?: boolean;
   onCopy: (value: string) => void;
 }) {
   const { t } = useLocaleText();
@@ -47,7 +48,7 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
   const [modelId, setModelId] = React.useState("");
   const [picked, setPicked] = React.useState<string | null>(null);
   React.useEffect(() => { setPicked(null); setModelId(""); }, [agentKey, app, credentials.actor]);
-  const snippets = React.useMemo(() => agentAccessSnippets(agentKey, apiBaseUrl), [agentKey, apiBaseUrl]);
+  const snippets = React.useMemo(() => agentAccessSnippets(agentKey, apiBaseUrl, allowWebSearch), [agentKey, apiBaseUrl, allowWebSearch]);
   const snippet = snippets.find(item => item.id === picked) || snippets.find(item => item.protocol === app) || snippets[0];
   const agent = AGENT_DISPLAY_NAMES[agentKey];
   const rawToken = credentials.secret?.tool === agent ? credentials.secret.value : "";

@@ -375,12 +375,33 @@ pub(crate) fn new_scope_tx(
 }
 
 /// A Client that enforces and reports daily quota said so in a signed request.
-pub(crate) fn supported_tx(c: &Connection, installation: &str, whole: bool, ts: i64) -> Result<()> {
+pub(crate) fn supported_tx(
+    c: &Connection,
+    installation: &str,
+    whole: bool,
+    search: Option<&str>,
+    ts: i64,
+) -> Result<()> {
+    let before = search::negotiated(c, installation)?;
     c.execute(
-        "INSERT INTO share_daily_clients(installation_id,seen_ms,whole) VALUES(?1,?2,?3)
-         ON CONFLICT(installation_id) DO UPDATE SET seen_ms=excluded.seen_ms,whole=excluded.whole",
-        params![installation, ts, whole],
+        "INSERT INTO share_daily_clients(installation_id,seen_ms,whole,web_search_json) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(installation_id) DO UPDATE SET seen_ms=excluded.seen_ms,whole=excluded.whole,
+         web_search_json=excluded.web_search_json WHERE excluded.seen_ms>=share_daily_clients.seen_ms",
+        params![installation, ts, whole, search],
     )?;
+    if before != search::negotiated(c, installation)? {
+        let subs = rows(
+            c,
+            &format!(
+                "SELECT {SUB} FROM share_daily_subscriptions WHERE installation_id=?1 AND status='active' AND allow_web_search=1"
+            ),
+            params![installation],
+            sub_row,
+        )?;
+        for s in subs {
+            control::refresh_search(c, &s, ts)?;
+        }
+    }
     Ok(())
 }
 

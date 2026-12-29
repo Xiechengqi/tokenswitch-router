@@ -479,6 +479,7 @@ pub struct UserModelRouteView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserModelRoutingShareView {
+    pub allow_web_search: bool,
     pub provider_identity: crate::provider_presentation::PublicProviderIdentity,
     pub share_id: String,
     pub share_name: String,

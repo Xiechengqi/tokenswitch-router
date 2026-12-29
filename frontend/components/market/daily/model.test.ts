@@ -2,7 +2,27 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+
+test("web search terms show the actual price, exclusions and disabled reason in both languages", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  assert.equal(searchTerms("30000000000", false, zh), "联网搜索：支持，每次从额度扣 $0.03。不含生图。");
+  assert.equal(searchTerms(null, false, zh), "不支持联网搜索。不含生图。");
+  assert.match(searchTerms("12000000000", false, en), /\$0\.012.*No image generation/);
+  assert.match(searchTerms(null, false, en), /No web search/);
+  assert.doesNotMatch(searchTerms("10000000000", true, en), /quota/);
+  const upgrade = { pricePicos: null, reason: "client_upgrade_required" } as const;
+  const unsupported = { pricePicos: null, reason: "unsupported" } as const;
+  assert.match(searchHint(upgrade, false, zh), /升级 Client/);
+  assert.match(searchHint(upgrade, false, en), /Update your Client/);
+  assert.match(searchHint(unsupported, false, zh), /账号/);
+  assert.match(searchHint(unsupported, false, en), /account/);
+  assert.equal(searchHint({ pricePicos: "10000000000", reason: null }, false, zh), "用你的账号搜索，每次从买家额度扣 $0.01。");
+  assert.equal(searchStatus({ allowWebSearch: true, webSearchPricePicos: "10000000000" }, zh), "可联网搜索，每次 $0.01");
+  assert.equal(searchStatus({ allowWebSearch: true, webSearchPricePicos: null }, zh), "联网搜索暂不可用");
+  assert.equal(searchStatus({ allowWebSearch: false, webSearchPricePicos: "10000000000" }, en), "No web search");
+});
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", allowSevenDays: true, shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,

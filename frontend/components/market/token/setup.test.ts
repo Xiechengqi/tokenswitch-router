@@ -78,6 +78,11 @@ test("Share Codex keeps the catalog and provider, with the model above the table
   const [config, shell] = setupSteps("codex", { ...share, model: 'm"1' });
   assert.ok(config.code.startsWith('model = "m\\"1"\nmodel_provider = "tokenswitch"\nweb_search = "disabled"\n'));
   assert.ok(config.code.includes('[model_providers.tokenswitch]'));
+  for (const powershell of [true, false]) {
+    const [enabled] = setupSteps("codex", { ...share, allowWebSearch: true, powershell });
+    assert.doesNotMatch(enabled.code, /web_search/);
+    assert.match(enabled.code, /model_providers.tokenswitch/);
+  }
   assert.ok(config.code.includes('model_catalog_url = "https://token.example.org/v1/models"'));
   assert.ok(config.code.includes('env_key = "TOKENSWITCH_API_KEY"'));
   assert.doesNotMatch(config.code, /http_headers|account-fixture/);

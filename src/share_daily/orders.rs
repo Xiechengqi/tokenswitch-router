@@ -43,6 +43,7 @@ pub(super) struct Quote {
     pub expires_ms: i64,
     pub funding: Value,
     pub service: Value,
+    pub web_search_price_picos: Option<String>,
     pub seller_record: record::Record,
 }
 
@@ -349,6 +350,11 @@ fn save_quote(
     };
     let sold = content_notices::snapshot(c, &share)?;
     let q = Quote {
+        web_search_price_picos: if s.map_or(o.allow_web_search, |s| s.allow_web_search) {
+            search::support(c, &o.share, Some(&share))?.price_picos
+        } else {
+            None
+        },
         maintenance: maintenance::view(c, &o.installation, ts, None, None)?,
         id: id("sdq"),
         kind: if s.is_some() { "expand" } else { "base" },
@@ -376,7 +382,7 @@ fn save_quote(
     c.execute(
         "INSERT INTO share_daily_quotes(id,kind,buyer_user_id,offer_id,offer_revision,subscription_id,
          subscription_revision,daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,
-         expires_ms,created_ms,sold_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+         expires_ms,created_ms,sold_json,web_search_price_picos) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             q.id,
             q.kind,
@@ -394,7 +400,8 @@ fn save_quote(
             terms.policy_version,
             q.expires_ms,
             ts,
-            json!(sold).to_string()
+            json!(sold).to_string(),
+            q.web_search_price_picos
         ],
     )?;
     Ok(q)
@@ -450,13 +457,14 @@ struct SavedQuote {
     version: i64,
     expires: i64,
     sold: Option<String>,
+    web_search_price_picos: Option<String>,
 }
 
 fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<(SavedQuote, Offer)> {
     let q = c
         .query_row(
             "SELECT kind,offer_id,offer_revision,subscription_id,subscription_revision,daily_usd,rate_milli,first_day,
-             days,commission_bps,commission_version,expires_ms,sold_json FROM share_daily_quotes q WHERE id=?1 AND buyer_user_id=?2
+             days,commission_bps,commission_version,expires_ms,sold_json,web_search_price_picos FROM share_daily_quotes q WHERE id=?1 AND buyer_user_id=?2
              AND NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE quote_id=q.id)",
             params![id, buyer],
             |r| {
@@ -474,6 +482,7 @@ fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<(SavedQ
                     version: r.get(10)?,
                     expires: r.get(11)?,
                     sold: r.get(12)?,
+                    web_search_price_picos: r.get(13)?,
                 })
             },
         )
@@ -482,7 +491,8 @@ fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<(SavedQ
     let o = offer(c, &q.offer)?;
     if q.expires <= ts
         || q.offer_revision != o.revision
-        || (q.kind == "base" && !o.accepts_days(q.days))
+        || (q.kind == "base"
+            && (!o.accepts_days(q.days) || q.web_search_price_picos != search::offer_price(c, &o)?))
         || q.sold.is_none()
         || q.sold != content_notices::snapshot_json(c, &o.share)?
     {
@@ -736,8 +746,8 @@ fn insert_sub(
     let new = id(if trial { "sdt" } else { "sds" });
     c.execute(
         "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
-         provider_user_id,entitlement_id,status,created_ms,updated_ms,whole,sold_json,period_days,next_period_days)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?10,?11,?12,?13,?13)",
+         provider_user_id,entitlement_id,status,created_ms,updated_ms,whole,sold_json,period_days,next_period_days,allow_web_search)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?10,?11,?12,?13,?13,?14)",
         params![
             new,
             if trial { "trial" } else { "paid" },
@@ -751,7 +761,8 @@ fn insert_sub(
             ts,
             o.whole,
             sold,
-            days
+            days,
+            search::included(c,o)?
         ],
     )?;
     sub(c, &new)
@@ -769,7 +780,17 @@ pub(super) fn begin(c: &Connection, s: &Sub, lot: &Lot, ts: i64) -> Result<()> {
         "UPDATE share_daily_lots SET status='pending',deadline_ms=?2,updated_ms=?3 WHERE id=?1 AND status IN ('scheduled','pending')",
         params![lot.id, ts + CONFIRM_MS, ts],
     )?;
-    control::queue(c, s, Purpose::Activate, lot.daily, Some(&lot.id), ts)?;
+    if s.status == "renewing" {
+        renewal::reset_search(c, s)?;
+    }
+    control::queue(
+        c,
+        &sub(c, &s.id)?,
+        Purpose::Activate,
+        lot.daily,
+        Some(&lot.id),
+        ts,
+    )?;
     Ok(())
 }
 

@@ -25,7 +25,7 @@ import { Switch } from "./switch";
 import { SpeedLine } from "./speed";
 import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
-import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, searchStatus, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
@@ -170,6 +170,12 @@ function CardHeader({ s, changed, tag, children }: {
           {children}
         </div>
       </header>
+      <p className={sub}>
+        {searchStatus(s, w)}
+        {s.allowWebSearch && s.renewal?.allowWebSearch === false && !s.renewal.declined && s.nextDailyUsd !== 0 && (
+          <span className="text-amber-800">{w("。续订后不含联网搜索。", ". Web search ends at renewal.")}</span>
+        )}
+      </p>
       <MaintenanceLine plan={s.maintenance} />
       {connect && !called && firstUse(s) && (
         <Notice compact

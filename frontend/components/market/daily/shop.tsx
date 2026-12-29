@@ -24,7 +24,7 @@ import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { Estimate, PrivateRecord } from "./whole";
 import {
-  choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
+  choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, searchTerms, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
 } from "./model";
 
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
@@ -288,7 +288,7 @@ export function Shop({
               <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
                   <div className="contents min-w-0 lg:block">
-                    <Who offered={item} tag={<>{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
+                    <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
                       <span className="flex min-w-0 items-center gap-2">
                         <span className="truncate">{item.shareName}</span>
                         <button
@@ -374,7 +374,7 @@ export function Shop({
               const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
-                  <Who offered={item} tag={item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : undefined}>
+                  <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}</>}>
                     {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
                     <SpeedLine speed={item.speed} showModel={sort === "first"} />
                     <MaintenanceLine plan={item.maintenance} shop />
@@ -405,6 +405,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
   const { t } = useLocaleText();
   const down = item.uptimeMilli === null ? 0 : ((1000 - item.uptimeMilli) / 1000) * 7 * 24 * HOUR;
   const parts: [string, React.ReactNode][] = [
+    [w("工具", "Tools"), searchTerms(item.webSearchPricePicos, item.whole, w)],
     [w("可用模型", "Models"), <>{item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")}<FixedModel model={item.fixedModel} /></>],
     [
       w("你能得到", "What you get"),

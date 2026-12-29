@@ -152,6 +152,7 @@ fn pool_row(r: &Row<'_>) -> crate::db::Result<Pool> {
             min_daily_usd: r.get(5)?,
             rate_milli: r.get(6)?,
             allow_seven_days: None,
+            allow_web_search: None,
             trial_enabled: r.get(7)?,
             whole: false,
         },
@@ -580,9 +581,10 @@ pub(super) fn bind(
     seller: &offers::Seller,
     id: &str,
     share_id: &str,
+    allow_web_search: Option<bool>,
     ts: i64,
 ) -> Result<()> {
-    let p = owned(c, &seller.id, id)?;
+    let mut p = owned(c, &seller.id, id)?;
     if p.status != "reached" || p.bind_by.is_none_or(|by| by <= ts) {
         return Err(if p.status == "open" {
             conflict(
@@ -623,6 +625,8 @@ pub(super) fn bind(
             json!({}),
         ));
     }
+    // The actual account and its prices are first known at delivery.
+    p.terms.allow_web_search = allow_web_search;
     let offer_id = offers::list(c, seller, share_id, &p.terms, ts)?;
     let o = offer(c, &offer_id)?;
     // A Share that is down now would lose every member at the first reset.

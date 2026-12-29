@@ -14,7 +14,7 @@ import { Balance, FOOTER, Progress, TermPicker, TopUp, usePayment, useQuote } fr
 import { SellerHistory } from "./seller-record";
 import { SpeedLine } from "./speed";
 import { daily, Discount, Facts, FixedModel, label, Points, Stepper, sub, Tag, useTask, useWords, Who } from "./common";
-import { charge, cost, money, percent, nearestReplacement, PERIOD, type Term, planName, replacements, type Item, type Policy, type Subscription } from "./model";
+import { searchTerms, charge, cost, money, percent, nearestReplacement, PERIOD, type Term, planName, replacements, type Item, type Policy, type Subscription } from "./model";
 
 /** From a Share that keeps failing to another one. The server leaves and buys
  * in one step, so nobody is charged twice or left without either. */
@@ -129,6 +129,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
         <>
           <MaintenanceLine plan={quote ? quote.maintenance : chosen.maintenance} shop />
           <SellerHistory record={quote?.sellerRecord ?? chosen.sellerRecord} />
+          <p className={sub}>{searchTerms(quote ? quote.webSearchPricePicos : chosen.webSearchPricePicos, chosen.whole, w)}</p>
           {chosen.allowSevenDays && <TermPicker value={days} onChange={setTerm} dailyUsd={amount} rate={quote?.rateMilli ?? chosen.rateMilli} />}
           <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
             <Facts

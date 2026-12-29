@@ -14,6 +14,7 @@ pub(crate) struct Terms {
     pub trial_enabled: bool,
     // Omitted on older edit forms. Preserve the seller's setting.
     pub allow_seven_days: Option<bool>,
+    pub allow_web_search: Option<bool>,
     /// The Share as a whole. The daily figures are then nominal and the rate
     /// is the price of one day in cents.
     #[serde(default)]
@@ -188,12 +189,13 @@ pub(super) fn list(
         ));
     }
     require_seller(c, seller, ts)?;
+    let search = search::setting(c, share_id, &share, terms.allow_web_search)?;
     let new = id("sdo");
     let provider = provider_type(share.capability.as_ref());
     c.execute(
         "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
-         total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,created_ms,updated_ms,whole,allow_seven_days)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12,?12,?13,?14)",
+         total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,created_ms,updated_ms,whole,allow_seven_days,allow_web_search)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12,?12,?13,?14,?15)",
         params![
             new,
             share_id,
@@ -208,7 +210,7 @@ pub(super) fn list(
             terms.trial_enabled,
             ts,
             terms.whole,
-            !terms.whole && terms.allow_seven_days.unwrap_or(true)
+            !terms.whole && terms.allow_seven_days.unwrap_or(true),search
         ],
     )?;
     event(c, &new, &seller.id, "offer_created", detail(terms), ts)?;
@@ -217,7 +219,7 @@ pub(super) fn list(
 
 pub(super) fn detail(terms: &Terms) -> Value {
     json!({"totalDailyUsd": terms.total_daily_usd, "minDailyUsd": terms.min_daily_usd,
-        "rateMilli": terms.rate_milli, "trialEnabled": terms.trial_enabled, "allowSevenDays": terms.allow_seven_days, "whole": terms.whole})
+        "rateMilli": terms.rate_milli, "trialEnabled": terms.trial_enabled, "allowSevenDays": terms.allow_seven_days, "allowWebSearch":terms.allow_web_search, "whole": terms.whole})
 }
 
 pub(super) fn owned(c: &Connection, seller: &str, id: &str) -> Result<Offer> {
@@ -261,9 +263,14 @@ pub(super) fn update(
             json!({"revision": o.revision}),
         ));
     }
+    let search = terms.allow_web_search.unwrap_or(o.allow_web_search);
+    if search && !o.allow_web_search {
+        let share = daily::share_tx(c, &o.share)?.ok_or_else(|| missing("Share"))?;
+        search::setting(c, &o.share, &share, Some(true))?;
+    }
     let weekly = !o.whole && terms.allow_seven_days.unwrap_or(o.allow_seven_days);
     c.execute(
-        "UPDATE share_daily_offers SET total_daily_usd=?2,min_daily_usd=?3,rate_milli=?4,trial_enabled=?5,allow_seven_days=?7,
+        "UPDATE share_daily_offers SET total_daily_usd=?2,min_daily_usd=?3,rate_milli=?4,trial_enabled=?5,allow_seven_days=?7,allow_web_search=?8,
          revision=revision+1,updated_ms=?6 WHERE id=?1",
         params![
             o.id,
@@ -272,9 +279,24 @@ pub(super) fn update(
             terms.rate_milli,
             terms.trial_enabled,
             ts,
-            weekly
+            weekly, search
         ],
     )?;
+    if search && !o.allow_web_search {
+        // A scheduled purchase will use the flag at activation. An in-flight
+        // activation or expansion is refreshed once the Client answers.
+        let changed = rows(
+            c,
+            "UPDATE share_daily_subscriptions SET allow_web_search=1,
+            revision=revision+1,updated_ms=?2 WHERE offer_id=?1 AND allow_web_search=0
+            AND status IN ('pending','active','renewing') RETURNING id",
+            params![id, ts],
+            |r| r.get::<_, String>(0),
+        )?;
+        for subscription in changed {
+            control::refresh_search(c, &sub(c, &subscription)?, ts)?;
+        }
+    }
     if weekly != o.allow_seven_days {
         // The daily price stays locked. An earlier consent cannot authorize
         // a different number of days, even if the rate has not changed.

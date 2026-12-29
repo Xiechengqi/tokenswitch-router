@@ -1,12 +1,13 @@
 //! One buyer rents the whole account behind a Share.
 use super::*;
 
-const PRICE: offers::Terms = offers::Terms {
+pub(super) const PRICE: offers::Terms = offers::Terms {
     total_daily_usd: whole::NOMINAL_USD,
     min_daily_usd: whole::NOMINAL_USD,
     // $1.50 a day.
     rate_milli: 150,
     allow_seven_days: None,
+    allow_web_search: None,
     trial_enabled: false,
     whole: true,
 };
@@ -213,7 +214,7 @@ fn an_account_in_use_cannot_be_rented_out_as_a_whole() {
     assert_eq!(error.code(), Some("DAILY_SHARE_NOT_SELLABLE"));
     offers::set_status(&c, "seller", &quota, "closed", T).unwrap();
     // An older Client cannot say what else runs on the account.
-    usage::supported_tx(&c, "client-a", false, T).unwrap();
+    usage::supported_tx(&c, "client-a", false, None, T).unwrap();
     assert_eq!(
         offers::obstacle(&c, "pro", "client-a", None, true).unwrap(),
         Some("client_upgrade_required")

@@ -347,3 +347,4 @@ separate and is not versioned here.
 | 0215 | `0215_wallet_statement.sql` | Index wallet postings by user, time and journal. Cover journal and Token order lookups for monthly statements and CSV exports. / 为月账单和 CSV 导出增加钱包分录、流水和 Token 订单索引。 |
 | 0216 | `0216_market_maintenance.sql` | Store one open maintenance plan per Client and index recent requests for quiet hours. / 每台 Client 只保留一项未结束的维护，按索引查询近期请求。 |
 | 0217 | `0217_client_first_call.sql` | Record connection and first call milestones for Client rentals and index successful requests. / 记录租户接入和首次调用成功的进度，为成功请求建立索引。 |
+| 0218 | `0218_share_daily_web_search.sql` | Store daily web search support, terms, quoted prices and period entitlements. / 记录每日额度的联网搜索能力、条款、报价和账期权益。 |

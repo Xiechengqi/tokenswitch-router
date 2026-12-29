@@ -503,7 +503,7 @@ fn share_market() -> (Connection, String) {
          UPDATE share_daily_policy SET sales_enabled=1;",
     )
     .unwrap();
-    usage::supported_tx(&c, "client-a", true, T).unwrap();
+    usage::supported_tx(&c, "client-a", true, None, T).unwrap();
     c.execute(
         "INSERT OR REPLACE INTO share_health_checks(share_id,checked_at,is_healthy,status,reason,router_epoch)
          SELECT share_id,?1,1,'healthy','test','test' FROM shares",
@@ -521,6 +521,7 @@ fn share_market() -> (Connection, String) {
         min_daily_usd: 30,
         rate_milli: 50,
         allow_seven_days: None,
+        allow_web_search: None,
         trial_enabled: true,
         whole: false,
     };

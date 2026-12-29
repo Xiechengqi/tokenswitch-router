@@ -8,7 +8,7 @@ import {
   codexDefaultRateKeys, codexDefaultsInput, codexFileSearchTemplate, codexImageTemplate, codexStoreDigest,
   imageSurfaces, imageVariants, parseCodexDefaults, parseResourceRate, publicImageModels,
   publicImageTemplate, RESOURCE_UNITS, resourceRateInput, searchSurfaces,
-  type CodexDefaults, type ResourceDimension, type ResourcePriceState,
+  type ClaudeDefaults, type CodexDefaults, type ResourceDimension, type ResourcePriceState,
 } from "@/lib/resource-prices";
 import type { MessageKey } from "@/lib/i18n";
 
@@ -172,6 +172,7 @@ export function ResourcePricesEditor() {
   const { t } = useLocaleText();
   const [state, setState] = React.useState<ResourcePriceState>();
   const [rates, setRates] = React.useState<RateRow[]>([]);
+  const [claude, setClaude] = React.useState<ClaudeDefaults>();
   const [defaults, setDefaults] = React.useState<CodexDefaults>();
   const [aliases, setAliases] = React.useState<AliasRow[]>([]);
   const [error, setError] = React.useState("");
@@ -186,6 +187,8 @@ export function ResourcePricesEditor() {
         bindings: (data.settings.hostedToolVerifications ?? []).filter(v => v.model === model && v.resource === key).map(v => v.binding).join("\n"),
         usd: resourceRateInput(picos, RESOURCE_UNITS[dimension as ResourceDimension]) };
     }));
+    const search = data.settings.claudeDefaults;
+    setClaude(search && { ...search, webSearch: resourceRateInput(search.webSearch, 1n) });
     setDefaults(data.settings.codexDefaults && codexDefaultsInput(data.settings.codexDefaults));
     setState(data); setRates(rows);
     setAliases(Object.entries(data.settings.exactAliases).map(([alias, target]) => ({ id: nextId.current++, alias, target })));
@@ -208,6 +211,11 @@ export function ResourcePricesEditor() {
   const save = async () => {
     if (!state) return;
     const settings: ResourcePriceState["settings"] = { models: Object.create(null), exactAliases: Object.create(null) };
+    if (claude) {
+      const webSearch = parseResourceRate(claude.webSearch, 1n);
+      if (!webSearch || webSearch === "0") { setError(t("settings.resources.codex.invalid")); return; }
+      settings.claudeDefaults = { ...claude, webSearch };
+    }
     if (defaults) {
       settings.codexDefaults = parseCodexDefaults(defaults);
       if (!settings.codexDefaults) { setError(t("settings.resources.codex.invalid")); return; }
@@ -244,6 +252,23 @@ export function ResourcePricesEditor() {
         update={next => { setDefaults(next); setDirty(true); }} />
       <FileSearchTemplate key={state?.revision} rates={rates} usd={defaults.fileSearch} busy={busy} add={addPrices} />
     </>}
+    {claude && <fieldset disabled={busy} className="grid min-w-0 gap-3 rounded-md border border-slate-300 p-3 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="flex items-center gap-2 font-medium">
+          <input type="checkbox" checked={claude.enabled} onChange={event => { setClaude({ ...claude, enabled: event.target.checked }); setDirty(true); }} />
+          {t("settings.resources.claude.title")}
+        </label>
+        {state?.recommendedClaudeDefaults && <Button variant="outline" size="sm" className="h-9" isDisabled={busy}
+          onPress={() => { setClaude({ ...claude, webSearch: resourceRateInput(state.recommendedClaudeDefaults!.webSearch, 1n) }); setDirty(true); }}>
+          {t("settings.resources.codex.restore")}
+        </Button>}
+      </div>
+      <label className="grid min-w-0 gap-1 text-xs sm:max-w-xs">
+        {t("settings.resources.codex.webSearch")}
+        <input className={inputClass} inputMode="decimal" value={claude.webSearch}
+          onChange={event => { setClaude({ ...claude, webSearch: event.target.value }); setDirty(true); }} />
+      </label>
+    </fieldset>}
     <ImageTemplate rates={rates} busy={busy || !state} add={addPrices} />
     <PublicImageTemplate rates={rates} busy={busy || !state} add={addPrices} />
     {(["image.output", "tool.web_search"] as const).map(dimension => <datalist key={dimension} id={`codex-price-${dimension}`}>

@@ -17,6 +17,7 @@ struct Shown {
     models: Vec<String>,
     fixed_model: Option<String>,
     subscription_level: Option<String>,
+    search: search::Support,
 }
 
 pub(crate) fn share_name(c: &Connection, share: &str) -> Result<Option<String>> {
@@ -37,6 +38,7 @@ pub(super) fn fixed_model(cap: &crate::share_market::ShareMarketAppCapability) -
 fn shown(c: &Connection, share: &str) -> Result<Shown> {
     let name = share_name(c, share)?;
     let bound = daily::share_tx(c, share)?;
+    let search = search::support(c, share, bound.as_ref())?;
     let parallel_limit = bound.as_ref().and_then(|s| s.parallel_limit);
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
         (json!(share.identity), share.capability)
@@ -49,6 +51,7 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
     models.dedup();
     let fixed_model = capability.as_ref().and_then(fixed_model).map(str::to_owned);
     Ok(Shown {
+        search,
         name,
         parallel_limit,
         provider: capability.as_ref().map_or(Value::Null, |capability| {
@@ -215,6 +218,7 @@ pub(crate) fn catalog(
             "soldParts": parts,
             "whole": o.whole,
             "allowSevenDays": o.allow_seven_days,
+            "webSearchPricePicos": shown.search.price_picos.filter(|_| o.allow_web_search),
             // The provider's limits are all there is, so the buyer sees them.
             "capacity": if o.whole { usage::capacity(c, &o.share, ts)? } else { Value::Null },
             "privateDays": if o.whole { whole::record(c, &o.seller, ts)? } else { 0 },
@@ -360,6 +364,19 @@ fn summary(
         "endReason": s.end_reason,
         "createdMs": s.created,
     });
+    view["allowWebSearch"] = json!(s.allow_web_search);
+    // Empty while the bound account cannot search, whatever was sold.
+    view["webSearchPricePicos"] = json!(
+        shown
+            .search
+            .price_picos
+            .as_ref()
+            .filter(|_| s.allow_web_search)
+    );
+    if !s.trial {
+        view["renewal"]["allowWebSearch"] =
+            json!(o.allow_web_search && (s.allow_web_search || shown.search.price_picos.is_some()));
+    }
     if seller {
         // The seller granted this account access and sees it on the Client.
         view["buyerEmail"] = json!(s.email);
@@ -717,6 +734,7 @@ pub(super) fn candidates(
                 "offerId": listed,
                 "capacity": usage::capacity(c, &id, ts)?,
                 "plan": pools::plan_of(&share),
+                "webSearch": shown.search,
                 "blockedReason": offers::obstacle(c, &id, &share.installation, None, false)?,
                 "wholeBlockedReason": offers::obstacle(c, &id, &share.installation, None, true)?,
                 "currentIssue": daily::blocking_reason_tx(c, &id, &share.app, at)?,
@@ -882,6 +900,8 @@ fn offer_view(
         "escrowUnits": number(waiting),
         "createdMs": since,
     });
+    view["allowWebSearch"] = json!(o.allow_web_search);
+    view["webSearch"] = json!(shown.search);
     let performance = speeds.get(&o.id);
     view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
     view["failures"] = json!(performance.map_or(&[][..], |row| row.failures.as_slice()));

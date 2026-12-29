@@ -1023,6 +1023,7 @@ export default {
  "settings.resources.codex.restore": "恢复推荐价格",
  "settings.resources.codex.scope": "Share 与用户范围标识",
  "settings.resources.codex.store": "已有向量索引 ID",
+ "settings.resources.claude.title": "启用 Claude 文本模型的联网搜索默认价",
  "settings.resources.codex.title": "启用 OpenAI OAuth 默认价格",
  "settings.resources.codex.webSearch": "网页搜索（美元 / 次）",
  "settings.resources.conflictHint": "草稿已保留。重新加载最新价格后再试。",

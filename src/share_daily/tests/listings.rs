@@ -240,6 +240,7 @@ fn whole_shares_compare_only_the_same_plan_and_only_while_vacant() {
         total_daily_usd: 10,
         min_daily_usd: 10,
         allow_seven_days: None,
+        allow_web_search: None,
         trial_enabled: false,
         rate_milli: 150,
     };

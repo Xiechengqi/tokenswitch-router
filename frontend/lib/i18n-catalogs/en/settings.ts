@@ -1023,6 +1023,7 @@ export default {
  "settings.resources.codex.restore": "Restore suggested prices",
  "settings.resources.codex.scope": "Share and user scope ID",
  "settings.resources.codex.store": "Vector store ID",
+ "settings.resources.claude.title": "Use the default web search price for Claude text models",
  "settings.resources.codex.title": "Use default OpenAI OAuth prices",
  "settings.resources.codex.webSearch": "Web · USD per search",
  "settings.resources.conflictHint": "Your draft is preserved. Reload to use the latest saved prices before trying again.",

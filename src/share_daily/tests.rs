@@ -16,6 +16,7 @@ mod quota_fit;
 mod records;
 mod renewals;
 mod seller_load;
+mod web_search;
 mod whole_share;
 
 /// 10:00 UTC on some day.
@@ -27,6 +28,7 @@ const TERMS: offers::Terms = offers::Terms {
     min_daily_usd: 30,
     rate_milli: 50,
     allow_seven_days: None,
+    allow_web_search: None,
     trial_enabled: true,
     whole: false,
 };
@@ -127,7 +129,7 @@ fn market() -> (Connection, String) {
          UPDATE share_daily_policy SET sales_enabled=1;",
     )
     .unwrap();
-    usage::supported_tx(&c, "client-a", true, T).unwrap();
+    usage::supported_tx(&c, "client-a", true, None, T).unwrap();
     alive(&c, T);
     let seller = offers::Seller {
         id: "seller".into(),
@@ -1885,7 +1887,7 @@ fn a_starting_client_lease_refuses_daily_purchase_trial_and_group_binding() {
     let trial = atomic(&c, |c| orders::trial(c, &buyer("bob"), &offer, T)).unwrap_err();
     assert_eq!(trial.code(), Some("DAILY_SHARE_UNAVAILABLE"));
     assert_eq!(client_lease_reason(&trial), "client_lease");
-    let bound = atomic(&c, |c| pools::bind(c, &seller(), &pool, "share-b", T)).unwrap_err();
+    let bound = atomic(&c, |c| pools::bind(c, &seller(), &pool, "share-b", None, T)).unwrap_err();
     assert_eq!(bound.code(), Some("DAILY_SHARE_NOT_SELLABLE"));
     assert_eq!(client_lease_reason(&bound), "client_lease");
 
@@ -1992,7 +1994,14 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     join(&c, "ann", &id, 30, T).unwrap();
     delivered(&c, "share-b", "ChatGPT Pro 20x", T);
     assert_eq!(
-        code(atomic(&c, |c| pools::bind(c, &seller(), &id, "share-b", T))),
+        code(atomic(&c, |c| pools::bind(
+            c,
+            &seller(),
+            &id,
+            "share-b",
+            None,
+            T
+        ))),
         "DAILY_POOL_NOT_REACHED"
     );
     join(&c, "bob", &id, 60, T).unwrap();
@@ -2008,7 +2017,7 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     );
     // A Plus account cannot stand in for the promised one.
     delivered(&c, "share-c", "plus", T);
-    let bind = |share: &str, ts| atomic(&c, |c| pools::bind(c, &seller(), &id, share, ts));
+    let bind = |share: &str, ts| atomic(&c, |c| pools::bind(c, &seller(), &id, share, None, ts));
     assert_eq!(code(bind("share-c", T)), "DAILY_POOL_WRONG_PLAN");
     // Nor one that is already on sale.
     delivered(&c, "share-d", "pro", T);
@@ -2092,7 +2101,7 @@ fn a_seller_who_does_not_deliver_returns_everything_and_has_to_wait() {
     assert_eq!(pool_state(&c, &id).0, "reached");
     delivered(&c, "share-b", "pro", T + DAY_MS);
     let late = atomic(&c, |c| {
-        pools::bind(c, &seller(), &id, "share-b", T + DAY_MS)
+        pools::bind(c, &seller(), &id, "share-b", None, T + DAY_MS)
     });
     assert_eq!(code(late), "DAILY_POOL_CLOSED");
     pass(&c, T + DAY_MS);

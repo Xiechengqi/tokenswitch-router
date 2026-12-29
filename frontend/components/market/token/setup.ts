@@ -52,6 +52,7 @@ type Setup = {
   api: Api;
   share?: boolean;
   responsesWebsocket?: boolean;
+  allowWebSearch?: boolean;
   sampleModel?: string | null;
   powershell?: boolean;
 };
@@ -69,7 +70,7 @@ export function pasteSteps(tool: Tool, setup: Setup, placeholder: string) {
 /** What to paste, in order. */
 export function setupSteps(
   tool: Exclude<Tool, "other">,
-  { baseUrl, model, key, api, share = false, responsesWebsocket = false, sampleModel, powershell = false }: Setup,
+  { baseUrl, model, key, api, share = false, responsesWebsocket = false, allowWebSearch, sampleModel, powershell = false }: Setup,
 ): Step[] {
   const setModel = !share || !!model;
   const env = (name: string, value: string) => powershell
@@ -91,7 +92,7 @@ export function setupSteps(
       ];
     case "codex": {
       const keyName = share ? AGENT_ACCESS_API_KEY_ENV : "TOKEN_MARKET_KEY";
-      const provider = share ? codexAccessConfig(baseUrl + "/v1", responsesWebsocket) : [
+      const provider = share ? codexAccessConfig(baseUrl + "/v1", responsesWebsocket, allowWebSearch) : [
         'model_provider = "tokenswitch"',
         "",
         "[model_providers.tokenswitch]",

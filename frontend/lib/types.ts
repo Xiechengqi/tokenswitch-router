@@ -843,6 +843,7 @@ export type UserModelRoutingShareCapability = {
 };
 
 export type UserModelRoutingShare = {
+  allowWebSearch?: boolean;
   providerIdentity?: PublicProviderIdentity;
   shareId: string;
   shareName: string;

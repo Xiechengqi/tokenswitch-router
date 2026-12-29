@@ -366,6 +366,7 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 - 缺价策略扩展 `valueQuotaUnpricedPolicyV1`：heartbeat 声明后 Server 才在 descriptor 的 `policy.valueQuota`／`pendingValueQuota.policy.valueQuota` 写出可选 `unpricedUsage`（`zero`｜`reject`，缺省 `zero` 不序列化，既有载荷与签名凭证不变）。`reject` 让普通授权的缺价模型／tier／资源在发网前以 400 `price_unavailable` 拒绝；Market 席位不论取值始终拒绝。未声明能力时，若存在生效或排期 reject 策略，Server 拒绝发布该 descriptor 并保留本地策略；禁止删字段投影造成后续编辑将 reject 降级为 zero。Router 编辑写入该字段需先升级 Server（旧 Server 严格解析会拒绝该编辑）。
 - 批量水位扩展 `valueQuotaWatermarkBatchV1`：heartbeat 声明后 Server 可用 `POST /v1/shares/value-quota-watermarks`（签名 action `share_value_quota_watermarks`，载荷 `{items:[{shareId,status}]}`，1–64 项，Server 同时将序列化 payload 控制在 192 KiB 内以适配 256 KiB 控制入口）一次上报多个授权的 `ValueQuotaStatus`。每项按单项 `share_value_quota_watermark` 的同一规则校验并在独立 savepoint 中应用，单项失败不影响其他项；响应 `{items:[{shareId,email,ok,usageWatermark?|error?}]}`，成功项与单项 ACK 等价。未声明该能力的 Router 继续使用单项端点；Server 在用量提交／守卫结算后约 5 秒合并推送变化投影，心跳负责保活与旧 Router；整轮网络预算 5 秒，按游标轮转。逐项校验唯一 ACK，只有本地持久化成功才抑制再次发送；失败项继续重试。
 - 按日额度扩展 `dailyQuotaV1`：双方协商后，Server 在 `supportedTariffPolicies` 中附带该名称，Router 才允许其 Share 按日出售。Router 可在市场授权中下发 `policy.dailyQuota=true`，并在价目应答（包括 `unchanged`）中返回 `ownerPricedModels`。Server 用 `POST /v1/shares/daily-statements`（签名 action `share_daily_statements`，载荷 `{items:[{shareId,entitlementId,day,usedPicos,usageWatermark,unpricedRequests}]}`，1–64 项）上报已结束 UTC 日的最终用量；响应 `{items:[{entitlementId,day,ok,retry,error}]}`，只有 `ok` 或 `retry=false` 才停止重发。Server 还会每小时用 `POST /v1/shares/daily-capacity`（签名 action `share_daily_capacity`，载荷 `{items:[{shareId,windowDays,usedMilli,meteredPicos,observedMs}]}`，1–64 项）上报账号容量参考，只给卖家看；失败不重发，等下一小时。未协商时双方都不出现这些字段。规则见[按每日美元额度出售 Share](../share-market/daily-quota.md)。
+- 每日额度联网搜索扩展 `dailyWebSearchV1`。Router 在心跳中声明。支持每日额度与资源价目 v2 的 Client 在签名 fetch 的 `supportedTariffPolicies` 中声明此能力，另附 `dailyWebSearchShares`。键是 Share ID，值为当前能搜索的 `{app,providerId,model,codexBinding}`，后两项可为空。旧 Router 拒绝新字段时，Client 去掉该字段重签重试。未声明或未附列表的 Client 只收到原有授权，不会收到搜索权限。
 - 独立展示扩展 `buddyQuotaPresentationV1`：heartbeat 显式声明且 reader≥7 时，Server 才为 `codebuddy_oauth` / `workbuddy_oauth` 在 quota 写出 `providerUsage`、在 `tiers[]` 写出可选 RFC3339 `expiresAt`。不提高普通 descriptor、reader 上限或市场最低版本；能力绑定 Router URL/installation，300 秒失效。所有 descriptor/claim/lease/runtime 出口对旧 peer 省略新字段，能力变化强制补发已 ACK 的 Share。资源包保留官方 `label`，`resetsAt` 是周期结束，`expiresAt` 是权益失效，两者不能互相替代。
 - Buddy `providerUsage` 是账号级、只读的官方逐请求 credit 汇总：必填 `status=complete|unavailable`、`source=buddy_official_request_usage`、`scope=account`、`timezone=UTC|Asia/Shanghai`、UTC 毫秒 `collectedAt`。complete 必须有 `rangeStart/rangeEnd`（ISO 自然日，含首尾至多 31 日）、非负有限的 `usageToday/usage7Days/usageThisMonth/usageTotal` 和非负整数 `requestCount`；unavailable 省略这些值，不能填零。请求数对应整个采集范围，不是今日次数。严格拒绝未知字段，禁止请求/模型明细、prompt、账号标识及原始错误。公开 Share Market DTO 仅保留校验通过的官方用量摘要。
 - 资源包 `queriedAt` 和官方明细 `collectedAt` 分别记录各自采集时间；用量刷新只更新动态快照并强制完整 descriptor 同步，失败沿用既有错误重试，不提升 configRevision/静态 generation/fingerprint。官方明细沿用 30 分钟成功缓存；手动强制刷新绕过缓存。两套账本包含该账号其他 Share/客户端的活动，资源包周期与自然日不同，金额不要求相等。一类失败不能隐藏另一类的可用证据；新增字段不参与调度、限流、容量评分或本地 Token/USD 计量。CodeBuddy 和 WorkBuddy 账号卡片合并同一账号仍有余额、未过期且未跨期的积分，显示已用/总额及最近一次 `20d12h` 形式的倒计时，随后以 ` · ` 接今日/本月官方 credits，不固定换行。真实失效读取 `expiresAt`。CodeBuddy 月度基础包有独立的本期展示提示，按最早事件显示。有金额时省略重复百分比，不展开完整期限、采集时间、7 日用量、请求范围和重复说明，完整线格式及校验保持。
@@ -1217,7 +1218,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 403 | `share_rented_whole` | Share 被整租，去市场选其他 Share。 |
 | 403 | `share_not_purchased` | 没有使用权。仅公开在售时链接到该 Share。未购买的私有 Share 只提示没有使用权。 |
 | 403 | `value_quota_exhausted` | 额度用完。保留原始 `resetsAt`，显示 UTC 重置时间和剩余时长。每天额度订阅可直接打开该订阅扩容。 |
-| 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
+| 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。含联网搜索的每日额度可直接使用搜索，仍不含生图。未开放搜索时，Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
 | 503 或 403 | `share_offline` | 卖家设备断线。每天额度订阅显示按分钟退款说明和订阅链接。带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
 | 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
@@ -1615,7 +1616,11 @@ Server 保存最多 30 天的能力 admission 及 24 小时续接索引；缺失
 
 近期金额明细读取 attempt 冻结价及 revision，区分估算、未定价、部分计费；owner / 无 USD ledger 时金额缺省显示未知，不能伪造零扣减。普通用户只读取个人有效操作集合，不获得其他用户的确认或运行时指纹。
 
-新 v13 Share Market 报价冻结 schema 3、`allowedOperations:[]` 与 `measurementPolicy=text-tokens-v1`，当前产品仅销售基础模型交互，理解输入不受限。managed grant 使用明确空集合，不继承 owner 以后开启的扩展能力。旧活动合同集合未知时禁止直接采用新策略，须先结束合同或按既有流程迁移；不追改租金、钱包和已冻结服务。
+v13 Share Market 席位报价冻结 schema 3、`allowedOperations:[]` 与 `measurementPolicy=text-tokens-v1`。市场授权不继承卖家个人授权。旧活动合同集合未知时禁止直接采用新策略，须先结束合同或按既有流程迁移。
+
+每日额度的挂售和订阅分别保存 `allowWebSearch`。新挂售仅在 Client 已声明支持、账号能搜索且生效价目能给出统一正价时默认开启。旧挂售默认关闭。试用、拼团交付和整租跟随挂售。卖家打开时给已有买家补发同一订阅的授权，沿用已用额度、并发和到期时间。关闭只影响新订单与续订，订阅的 `renewal.allowWebSearch` 表示按当前条款续订是否含搜索。
+
+市场授权的操作列表只能为空或 `["tool.web_search"]`。Client 在每次请求时核对 App、当前账号和模型资源价，不要求与购买时的账号指纹相同。请求执行中仍校验本次绑定。Codex Responses 的 HTTP 和 WS 使用各自的精确资源价，按回执的搜索次数扣费。Claude Messages 按 `server_tool_use.web_search_requests` 计次。两者沿用美元额度预占和结算。整租没有每日额度上限，仍要求有单价。
 
 错误为 `SHARE_CAPABILITY_DISABLED` 403、`CAPABILITY_REQUEST_INVALID` 400、`CAPABILITY_NOT_SUPPORTED` 422、`CAPABILITY_EXECUTION_QUARANTINED` 503；`CAPABILITY_CONTEXT_REQUIRED`、`CAPABILITY_STATE_CHANGED`、`CAPABILITY_UPGRADE_REQUIRED`、`QUOTA_COVERAGE_REQUIRED`、`CAPABILITY_PREVIEW_EXPIRED`、`MARKET_CAPABILITY_CONFLICT` 为 409。价格/额度错误保留既有语义。
 
@@ -1675,6 +1680,10 @@ Router 首次载入旧缓存时，仅由原清单引入的非种子地址退出�
 ### 公开 OpenAI Images 的按张价格
 
 固定 API Key 使用公开 Images 接口时，`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst` 分型号配置。资源价格编辑器可为任一型号添加 `image.output/1024x1024/medium`，每单位是一张输出。留空会跳过该型号。已有记录保留原价。美元限额要求对应精确型号的正价，两个型号及订阅图片模型互不代用。管理员应按自己的输入、编辑和输出成本定价。这一设置不授予 OAuth 能力。
+
+### Claude 联网搜索
+
+资源价目 v2 为有文本价格的 `claude-*` 模型补上 `tool.web_search` 默认价，每次 0.01 美元（每千次 10 美元）。管理员可在「资源价格与模型映射」修改或停用 `claudeDefaults`。已配置的模型单价优先，含显式零价。v1 价目不变。
 
 ### OpenAI OAuth 托管工具的软限额
 

@@ -87,7 +87,7 @@ function DirectConnection({ s, changed }: { s: Subscription; changed: () => void
   if (!s.shareName) return null;
   const seconds = typeof result === "number" ? (result / 1000).toFixed(1) : null;
   return (
-    <ShareConnectCredentials shareId={s.shareId} subdomain={s.shareName} apps={[s.appType]} models={s.models} sampleModel={s.sampleModel}>
+    <ShareConnectCredentials shareId={s.shareId} subdomain={s.shareName} apps={[s.appType]} models={s.models} sampleModel={s.sampleModel} allowWebSearch={!!s.webSearchPricePicos}>
       <FixedModel model={s.fixedModel} />
       <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-xs leading-5 [overflow-wrap:anywhere]">
         <h3 className="font-semibold text-slate-900">{w("确认接通", "Check the connection")}</h3>

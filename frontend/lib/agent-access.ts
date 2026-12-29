@@ -56,7 +56,7 @@ const tomlString = (value: string) => JSON.stringify(value);
 
 type Spec = Omit<AgentAccessSnippet, "id" | "agentKey" | "baseUrl" | "code" | "notes"> & {
   notes?: AgentAccessNote[];
-  render: (baseUrl: string) => string;
+  render: (baseUrl: string, allowWebSearch: boolean) => string;
 };
 
 function claudeCodeSpecs(): Spec[] {
@@ -72,10 +72,10 @@ function claudeCodeSpecs(): Spec[] {
 }
 
 /** `baseUrl` includes the inference /v1 path. */
-export function codexAccessConfig(baseUrl: string, responsesWebsocket = false): string {
+export function codexAccessConfig(baseUrl: string, responsesWebsocket = false, allowWebSearch = false): string {
   return [
     `model_provider = ${tomlString(AGENT_ACCESS_PROVIDER_ID)}`,
-    'web_search = "disabled"',
+    ...(allowWebSearch ? [] : ['web_search = "disabled"']),
     "",
     `[model_providers.${AGENT_ACCESS_PROVIDER_ID}]`,
     'name = "TokenSwitch"',
@@ -90,7 +90,7 @@ export function codexAccessConfig(baseUrl: string, responsesWebsocket = false): 
 function codexSpecs(): Spec[] {
   return [
     { protocol: "codex", variant: "responses", file: "~/.codex/config.toml", language: "toml",
-      versionSegment: "v1", render: codexAccessConfig },
+      versionSegment: "v1", render: (base, search) => codexAccessConfig(base, false, search) },
   ];
 }
 
@@ -230,7 +230,7 @@ const SPECS: Record<AgentKey, () => Spec[]> = {
   }],
 };
 
-export function agentAccessSnippets(agentKey: AgentKey, apiBaseUrl: string): AgentAccessSnippet[] {
+export function agentAccessSnippets(agentKey: AgentKey, apiBaseUrl: string, allowWebSearch = false): AgentAccessSnippet[] {
   const entry = agentEntryBase(apiBaseUrl);
   if (!entry) return [];
   return SPECS[agentKey]().map(({ render, notes, ...spec }) => {
@@ -241,7 +241,7 @@ export function agentAccessSnippets(agentKey: AgentKey, apiBaseUrl: string): Age
       agentKey,
       baseUrl,
       notes: notes || [],
-      code: render(baseUrl),
+      code: render(baseUrl, allowWebSearch),
     };
   });
 }

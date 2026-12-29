@@ -98,7 +98,7 @@ export function GatewayQueue({ routing, app, selected, close }: {
         {t(!connected && (mixed || error || task.error) ? "shareMarket.gateway.adjust" : "shareMarket.gateway.reorder")}
       </a>
     </div>
-    {connected && <ShareConnectCredentials shareId={first.shareId} baseUrl={profile.apiBaseUrl} apps={[app]} models={first.models} sampleModel={first.sampleModel} />}
+    {connected && <ShareConnectCredentials shareId={first.shareId} baseUrl={profile.apiBaseUrl} apps={[app]} models={first.models} sampleModel={first.sampleModel} allowWebSearch={selected.every(s => !!s.webSearchPricePicos)} />}
   </>;
   return close ? (
     <Dialog title={t("shareMarket.gateway.batch")} close={() => { if (!task.busy) close(); }} footer={action}>
