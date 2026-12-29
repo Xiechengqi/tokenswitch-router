@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { currentPageHref, replaceCurrentSearch } from "./url-search";
+import { currentPageHref, openingSearch, replaceCurrentSearch } from "./url-search";
 
 test("query edits keep the page and, unless dropped, its hash", () => {
   const href = "https://router.example/account/share/?tab=user&focus=sub-1#income";
@@ -67,4 +67,15 @@ test("an empty history entry does not gain a fabricated Next marker", () => {
       Object.assign(globalThis, { window: previous });
     }
   }
+});
+
+test("a page opened from an in-app link reads the link, not the page it came from", () => {
+  const linked = "view=selling&claim=tm_1";
+  const open = (pathname?: string, search = "") =>
+    openingSearch("/token-market/", linked, pathname === undefined ? undefined : { pathname, search }).toString();
+  assert.equal(open("/account/provider-settings/", "?tab=income"), linked);
+  assert.equal(open(), linked);
+  // Signing in remounts the page after its own edits to the address.
+  assert.equal(open("/token-market/", "?view=keys"), "view=keys");
+  assert.equal(open("/token-market"), "");
 });
