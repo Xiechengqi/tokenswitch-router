@@ -353,11 +353,23 @@ pub(crate) fn replace_tx(
         params![user.user_id, expected + 1],
     )
     .map_err(|e| AppError::Internal(format!("supersede old password notices failed: {e}")))?;
-    conn.execute(
-        "INSERT INTO auth_password_notifications(event_id,next_attempt_at) VALUES(?1,?2)",
-        params![event, now.to_rfc3339()],
-    )
-    .map_err(|e| AppError::Internal(format!("queue password notice failed: {e}")))?;
+    let time = now.to_rfc3339();
+    crate::market_notifications::enqueue_user_notification_tx(
+        conn,
+        "buyer",
+        &user.user_id,
+        "login_password_changed",
+        "auth_password_event",
+        event,
+        &format!("login_password_changed:{event}"),
+        serde_json::json!({
+            "source": source,
+            "firstSet": !user.has_password,
+            "authVersion": expected + 1,
+            "notificationTime": time,
+        }),
+        &time,
+    )?;
     status(conn, email)
 }
 
@@ -888,4 +900,4 @@ fn finish_notice(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

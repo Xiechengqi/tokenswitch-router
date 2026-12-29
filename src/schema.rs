@@ -685,6 +685,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (223, include_str!("../schema/0223_binance_pay_outcomes.sql")),
     (224, include_str!("../schema/0224_online_client_moves.sql")),
     (225, include_str!("../schema/0225_dujiaopay_outcomes.sql")),
+    (226, include_str!("../schema/0226_token_market_search.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -3924,6 +3925,7 @@ mod tests {
         assert_eq!(versions[38], (39, migration_checksum(MIGRATIONS[37].1)));
         assert_eq!(versions[39], (40, migration_checksum(MIGRATIONS[38].1)));
         assert_eq!(versions[40], (41, migration_checksum(MIGRATIONS[39].1)));
+        assert_eq!(versions[225], (226, migration_checksum(MIGRATIONS[224].1)));
     }
 
     /// The history assertion above is easy to forget when adding a migration

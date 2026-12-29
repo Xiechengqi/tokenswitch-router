@@ -10,13 +10,13 @@ WITH starts AS (
     WHERE timestamp >= ?1 AND timestamp < ?2 {filter}
     GROUP BY 1
 ), observations AS MATERIALIZED (
-    SELECT CAST({end_group} AS TEXT) AS k, service_time, service_reason, coverage, limitation,
+    SELECT CAST({end_group} AS TEXT) AS k, service_time, service_reason, service_ok, coverage, limitation,
         latency_ms, ttft_ms, stream_started, stream_completed,
         total_tokens, input_tokens, output_tokens, cache_usage_observed, cache_read_tokens
     FROM llm_analytics
     WHERE service_time >= ?1 AND service_time < ?2 {filter} LIMIT -1
 ), completed AS MATERIALIZED (
-    SELECT k, service_time, service_reason, coverage, limitation,
+    SELECT k, service_time, service_reason, service_ok, coverage, limitation,
         CASE WHEN service_reason!='pending' THEN latency_ms END AS latency,
         CASE WHEN service_reason='success' AND stream_started AND stream_completed AND ttft_ms>0 THEN ttft_ms END AS ttft,
         CASE WHEN coverage='confirmed' THEN total_tokens END AS tokens,
@@ -28,8 +28,7 @@ WITH starts AS (
     SELECT k, service_reason, COUNT(*) AS n, MAX(service_time) AS latest
     FROM completed GROUP BY k, service_reason
 ), services AS (
-    SELECT k, json_group_array(json_array(service_reason,n,latest)) AS history,
-        SUM(CASE WHEN service_reason NOT IN ('success','pending','unknown','client_error','policy_rejected','cancelled') THEN n ELSE 0 END) AS errors
+    SELECT k, json_group_array(json_array(service_reason,n,latest)) AS history
     FROM reasons GROUP BY k
 ), frequencies AS (
     SELECT k, 0 AS metric, latency AS value, COUNT(*) AS n FROM completed WHERE latency IS NOT NULL GROUP BY k,latency
@@ -43,7 +42,8 @@ WITH starts AS (
         MIN(value) FILTER (WHERE metric=1) AS p95_ttft_ms
     FROM distribution WHERE cumulative*100>=samples*95 GROUP BY k
 ), totals AS (
-    SELECT k, SUM(tokens) AS total_tokens, SUM(input) AS input_tokens, SUM(output) AS output_tokens,
+    SELECT k, COUNT(*) FILTER (WHERE service_ok=0) AS errors,
+        SUM(tokens) AS total_tokens, SUM(input) AS input_tokens, SUM(output) AS output_tokens,
         SUM(cached)*1.0 / SUM(CASE WHEN cached IS NOT NULL THEN cached+input END) AS hit_rate,
         COUNT(*) FILTER (WHERE limitation='rate') AS rate_limited,
         COUNT(*) FILTER (WHERE limitation='concurrency') AS concurrent,

@@ -3,6 +3,7 @@ import { UsageLine } from "../usage-comparison";
 
 import * as React from "react";
 import { KeyRound } from "lucide-react";
+import { searchText } from "./search";
 import { billOf, microsOf, microsText } from "./bill";
 import { listPriceText } from "./pricing";
 import { heading, money, muted, Provider, useWords, type Order } from "./common";
@@ -23,6 +24,7 @@ export function BillTable({
   const w = useWords();
   const labels = names(w);
   const bill = billOf(o);
+  const search = searchText(w, o);
   const due = BigInt(o.dueUnits);
   const paid = BigInt(o.paidUnits);
   // The rows in millionths, so that what is printed adds up.
@@ -66,6 +68,7 @@ export function BillTable({
           )}
         </span>
       </div>
+      {search && !o.searchCount && <p className={muted}>{search}</p>}
       {bill || due > 0n ? (
         <div className="overflow-hidden rounded-xl border border-slate-300">
           <table className="w-full text-xs tabular-nums text-slate-700">
@@ -91,10 +94,14 @@ export function BillTable({
                   {bill.lines.map((line) => (
                     <tr key={line.field} className="border-t border-slate-200">
                       <th scope="row" className="py-2 pl-3 text-left font-normal">
-                        {labels[line.field]}
+                        {line.field === "webSearch" ? w("联网搜索", "Web search") : labels[line.field]}
                       </th>
-                      <td className="py-2 pl-2 text-right">{line.tokens.toLocaleString()}</td>
-                      <td className="py-2 pl-2 text-right">{line.rate}</td>
+                      <td className="py-2 pl-2 text-right">
+                        {line.field === "webSearch" ? w(`${o.searchCount} 次`, `${o.searchCount}`) : line.tokens.toLocaleString()}
+                      </td>
+                      <td className="py-2 pl-2 text-right">
+                        {line.rate}{line.field === "webSearch" ? w("/次", " each") : null}
+                      </td>
                       <td className="py-2 pl-2 pr-3 text-right text-slate-900">{microsText(line.amount)}</td>
                     </tr>
                   ))}

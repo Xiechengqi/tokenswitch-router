@@ -1,11 +1,10 @@
 //! What a buyer may send. Everything a request may reference has to be
-//! inside it: no stored resources, media links or tools run by the seller's
-//! account. Tools the buyer runs locally exchange text, inline images and PDFs.
+//! inside it. The sole seller-side tool is separately authorized web search.
 //!
 //! Real clients keep adding optional fields. An unknown one is left out and
 //! reported, never forwarded and never a reason to refuse. Only content or
 //! an option whose loss would change the answer is refused, by name.
-use super::{Result, delivery::weigh, invalid, json};
+use super::{Api, Result, delivery::weigh, invalid, json, search};
 use crate::error::AppError;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -32,6 +31,7 @@ const IMAGE_CAP: u64 = 8_192;
 pub(super) struct Request {
     pub api: super::Api,
     pub doc: Value,
+    pub search: Option<search::Tool>,
     pub model: String,
     pub stream: bool,
     /// The conversation key sent in the body, if any.
@@ -54,10 +54,10 @@ fn unsupported(what: &str) -> AppError {
     )
 }
 
-fn search_unavailable() -> AppError {
+pub(super) fn search_unavailable() -> AppError {
     AppError::coded_bad_request(
         "token_market_search_unavailable",
-        "Token Market cannot search the web yet, so this request was not charged. Turn web search off, or use a Share that supports it.",
+        "Web search is unavailable for this request. You were not charged.",
         json!({}),
     )
 }
@@ -69,7 +69,14 @@ pub(super) fn explain(mut error: AppError, zh: bool) -> AppError {
             message,
             ..
         } if zh => {
-            *message = "Token 市场暂时不能联网搜索，这次没有收费。请关闭联网搜索，或改用支持搜索的 Share。".into();
+            *message = "这个请求无法联网搜索，本次未收费。".into();
+        }
+        AppError::Coded {
+            code: "token_market_search_paused",
+            message,
+            ..
+        } if zh => {
+            *message = "上次搜索尚未完成。请重新发送完整问题。".into();
         }
         AppError::Coded {
             code: "token_market_unsupported",
@@ -90,6 +97,7 @@ pub(super) fn explain(mut error: AppError, zh: bool) -> AppError {
 struct Reader {
     tools: Vec<String>,
     web_search: bool,
+    search: Option<search::Tool>,
     fields: BTreeSet<String>,
     images: u64,
     image_bytes: u64,
@@ -117,10 +125,11 @@ impl Reader {
     }
     /// Check the current tool list before validating the remaining local choices.
     /// A buyer-defined function can itself be named web_search.
-    fn check_search(&self, m: &Map<String, Value>) -> Result<()> {
+    fn check_search(&mut self, m: &mut Map<String, Value>) -> Result<()> {
         let choice = m.get("tool_choice").unwrap_or(&Value::Null);
         let kind = choice.as_str().or_else(|| choice["type"].as_str());
         if kind == Some("none") {
+            self.search = None;
             return Ok(());
         }
         let selected = kind.is_some_and(|s| s.starts_with("web_search"))
@@ -128,7 +137,20 @@ impl Reader {
                 name.starts_with("web_search")
                     && !local_tools(m).any(|t| tool_name(t) == Some(name))
             });
-        if selected || (self.web_search && local_tools(m).next().is_none()) {
+        let required = selected || (self.web_search && local_tools(m).next().is_none());
+        if let Some(search) = &mut self.search {
+            search.required = required;
+            if selected {
+                m.insert(
+                    "tool_choice".into(),
+                    if m.contains_key("messages") {
+                        json!({"type":"tool","name":"web_search"})
+                    } else {
+                        json!({"type":"web_search"})
+                    },
+                );
+            }
+        } else if required {
             return Err(search_unavailable());
         }
         Ok(())
@@ -220,6 +242,7 @@ impl Reader {
             stream: head.stream,
             session: head.session,
             removed: self.tools,
+            search: self.search,
             dropped: self.fields.into_iter().collect(),
             documents: self.documents,
             slow: head.slow,
@@ -304,6 +327,9 @@ fn without_tools(
     r: &Reader,
     forced: impl Fn(&Value) -> bool,
 ) -> Result<()> {
+    if r.search.as_ref().is_some_and(|s| s.required) {
+        return Ok(());
+    }
     if m.get("tools")
         .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
     {
@@ -607,6 +633,7 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
         .ok_or_else(|| invalid("invalid Responses JSON"))?;
     let mut r = Reader::default();
     let session = session(m.remove("prompt_cache_key"));
+    r.search = search::Tool::read(m, Api::Responses)?;
     // Codex attaches installation and workspace identifiers.
     r.fields(
         m,
@@ -655,7 +682,9 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
         _ => return Err(invalid("input must be text or a list of messages")),
     }
     r.check_search(m)?;
-    if m.get("tool_choice").is_some_and(|v| !choice(v)) {
+    if m.get("tool_choice")
+        .is_some_and(|v| !choice(v) && !(r.search.is_some() && v["type"] == "web_search"))
+    {
         return Err(unsupported("this `tool_choice`"));
     }
     without_tools(m, &r, |v| v != "auto" && v != "none")?;

@@ -88,7 +88,7 @@ pub struct RouteRefusal {
 pub(super) const SUPPLY_WINDOW_SECS: i64 = 600;
 /// This runs with every sample, so it must never hold the next one up.
 const SUPPLY_TIMEOUT: Duration = Duration::from_secs(2);
-const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize)]
 pub struct ModelRefusals {
@@ -382,7 +382,7 @@ impl MetricsStore {
     }
 
     /// Like `routes`, but the query is stopped when it takes too long.
-    async fn timed_routes<T: Send + 'static>(
+    pub(super) async fn timed_read<T: Send + 'static>(
         &self,
         limit: Duration,
         task: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
@@ -404,7 +404,7 @@ impl MetricsStore {
 
     pub(super) async fn supply_window(&self, end: i64) -> Result<Vec<ModelRefusal>, AppError> {
         let (start, end) = ((end - SUPPLY_WINDOW_SECS) * 1000, end * 1000);
-        self.timed_routes(SUPPLY_TIMEOUT, move |c| {
+        self.timed_read(SUPPLY_TIMEOUT, move |c| {
             if supply_refused(c, start, end)? {
                 model_refusals(c, start, end, None)
             } else {
@@ -424,7 +424,7 @@ impl MetricsStore {
             .ok_or_else(|| AppError::BadRequest("invalid metrics range".into()))?;
         let end = window_end(end)?;
         let items = self
-            .timed_routes(PAGE_TIMEOUT, move |c| {
+            .timed_read(PAGE_TIMEOUT, move |c| {
                 model_refusals(c, (end - seconds) * 1000, end * 1000, Some(limit))
             })
             .await?;
@@ -654,7 +654,7 @@ pub(crate) mod tests {
         let store = MetricsStore::new(dir.path().join("m.db"), 30);
         let started = std::time::Instant::now();
         let endless = store
-            .timed_routes(Duration::from_millis(100), |c| {
+            .timed_read(Duration::from_millis(100), |c| {
                 c.query_row(
                     "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT max(i) FROM n",
                     [],

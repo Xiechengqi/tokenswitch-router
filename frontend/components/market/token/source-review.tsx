@@ -5,15 +5,17 @@
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { api, date, Dialog, field, muted, useAction, useWords, type Supply } from "./common";
+import { renewalPrompt, shortDay } from "./supply-state";
 
 const REASONS = ["verification_required", "verification_expired", "verification_revoked"];
-const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
 
 export function SourceReview({ s, suggestions, done }: { s: Supply; suggestions: string[]; done: () => void }) {
   const w = useWords();
   const [asking, setAsking] = React.useState(false);
   const action = useAction();
-  if (!REASONS.includes(s.reason)) return null;
+  const renewal = renewalPrompt(w, s);
+  if (!renewal && !REASONS.includes(s.reason)) return null;
+  const title = renewal?.action ?? w("申请核验", "Ask for review");
   const review = s.review;
   const open = review?.state === "open";
   const declined = review?.state === "declined";
@@ -24,35 +26,37 @@ export function SourceReview({ s, suggestions, done }: { s: Supply; suggestions:
       done();
     });
   return (
-    <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
+    <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 [overflow-wrap:anywhere] lg:order-last lg:col-span-full">
+      {renewal && <span className={open ? "" : "text-amber-800"}>{renewal.text}</span>}
       {open ? (
         <>
-          <span>
-            {w("已于 ", "Asked on ")}
-            {day(review.createdMs)}
-            {w(" 申请核验，结果会通知你", " for review; you will be told the result")}
-          </span>
+          {!renewal && (
+            <span>
+              {w("已于 ", "Asked on ")}
+              {shortDay(w, review.createdMs)}
+              {w(" 申请核验，结果会通知你", " for review. We’ll notify you of the result.")}
+            </span>
+          )}
           <button
             type="button"
             disabled={action.busy}
             onClick={withdraw}
-            className="rounded px-1 font-medium text-slate-700 underline-offset-4 hover:text-slate-900 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50"
+            className="h-9 rounded px-1 font-medium text-slate-700 underline-offset-4 hover:text-slate-900 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50"
           >
             {w("撤回", "Withdraw")}
           </button>
         </>
       ) : (
         <>
-          {declined ? (
-            <span className="basis-full text-amber-800">
-              {w("未通过：", "Declined: ")}
-              {review.reason}
+          {declined && (!renewal || retry) ? (
+            <span className="min-w-0 text-amber-800">
+              {!renewal && w("未通过：", "Declined: ") + review.reason}
               {retry ? w(" · 可在 ", " · Ask again after ") + date(review.retryMs!) + w(" 后重新申请", "") : null}
             </span>
           ) : null}
           {!retry ? (
             <Button size="sm" className="h-9" variant="outline" onPress={() => setAsking(true)}>
-              {w("申请核验", "Ask for review")}
+              {title}
             </Button>
           ) : null}
         </>
@@ -61,6 +65,8 @@ export function SourceReview({ s, suggestions, done }: { s: Supply; suggestions:
       {asking ? (
         <AskDialog
           s={s}
+          title={title}
+          verified={renewal?.models}
           suggestions={suggestions}
           close={() => setAsking(false)}
           done={() => {
@@ -75,11 +81,15 @@ export function SourceReview({ s, suggestions, done }: { s: Supply; suggestions:
 
 function AskDialog({
   s,
+  title,
+  verified,
   suggestions,
   close,
   done,
 }: {
   s: Supply;
+  title: string;
+  verified?: string[];
   suggestions: string[];
   close: () => void;
   done: () => void;
@@ -87,7 +97,8 @@ function AskDialog({
   const w = useWords();
   const { busy, error, run } = useAction();
   const fixed = s.customModels ?? [];
-  const [typed, setTyped] = React.useState(fixed.join(", "));
+  const initial = (verified ?? fixed).join(", ");
+  const [typed, setTyped] = React.useState(initial);
   const [note, setNote] = React.useState("");
   const id = React.useId();
   const models = [...new Set(typed.split(/[\s,]+/).map((m) => m.trim()).filter(Boolean))];
@@ -99,9 +110,9 @@ function AskDialog({
     });
   return (
     <Dialog
-      title={w("申请核验", "Ask for review")}
+      title={title}
       subtitle={s.subdomain}
-      dirty={!!note.trim() || typed !== fixed.join(", ")}
+      dirty={!!note.trim() || typed !== initial}
       close={() => {
         if (!busy) close();
       }}
@@ -120,7 +131,7 @@ function AskDialog({
           id={id + "-models"}
           className={field}
           value={typed}
-          readOnly={fixed.length === 1}
+          readOnly={fixed.length === 1 && initial === fixed[0]}
           list={id + "-model-list"}
           placeholder={w("模型名，多个用逗号分开", "Model names, separated by commas")}
           onChange={(e) => setTyped(e.target.value)}
@@ -131,9 +142,11 @@ function AskDialog({
           ))}
         </datalist>
         <p className={muted}>
-          {fixed.length
-            ? w("已按当前固定上游预选。", "Preselected from the fixed upstream.")
-            : w("可填写本站商品名，1-20 个。", "Enter 1-20 site product names.")}
+          {verified
+            ? w("已选中当前核验的模型。", "The currently verified models are selected.")
+            : fixed.length
+              ? w("已按当前固定上游预选。", "Preselected from the fixed upstream.")
+              : w("可填写本站商品名，1-20 个。", "Enter 1-20 site product names.")}
         </p>
       </div>
       <div className="grid gap-1">

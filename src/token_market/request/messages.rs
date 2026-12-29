@@ -24,6 +24,14 @@ const REFUSED: &[(&str, &str)] = &[
 const OMITTED: &str = "[omitted]";
 
 pub(super) fn read(m: &mut Map<String, Value>, r: &mut Reader) -> Result<Head> {
+    if search::paused(m) {
+        return Err(AppError::coded_bad_request(
+            "token_market_search_paused",
+            "The last search is unfinished. Resend the full question.",
+            json!({}),
+        ));
+    }
+    r.search = search::Tool::read(m, Api::Messages)?;
     let session = m
         .get("metadata")
         .and_then(|v| v["user_id"].as_str())

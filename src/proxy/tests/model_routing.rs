@@ -6,6 +6,8 @@ mod agent_layers;
 mod answers;
 mod codex_catalog;
 mod daily_queue;
+mod model_lists;
+mod no_model;
 mod no_response;
 mod quota;
 mod request_body;
@@ -155,6 +157,9 @@ impl QueueFixture {
                     let declared = req.headers().contains_key("x-tokenswitch-agent");
                     seen.lock().unwrap().push((index, path, declared));
                     if req.method() == axum::http::Method::GET && req.uri().path() == "/v1/models" {
+                        if !req.uri().query().is_some_and(|q| q.contains("client_version")) {
+                            return axum::Json(serde_json::json!({"object":"list","data":[{"id":"fixture-only","ownedBy":"fixture"}]})).into_response();
+                        }
                         return ([("etag", "\"fixture\"")], CODEX_CATALOG_BODY).into_response();
                     }
                     if req.uri().path()==crate::ingress_context::WS_INTERRUPT {
@@ -191,6 +196,16 @@ impl QueueFixture {
                         }
                         if body["input"] == "uncertain" {
                             return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        if index == 0 || body["previous_response_id"].is_string() {
+                            let refusal = match body["input"].as_str() {
+                                Some("missing-model") => Some((StatusCode::NOT_FOUND, "model_not_found")),
+                                Some("unreadable") => Some((StatusCode::BAD_REQUEST, "invalid_encrypted_content")),
+                                _ => None,
+                            };
+                            if let Some((status, code)) = refusal {
+                                return (status, axum::Json(serde_json::json!({"error":{"code":code}}))).into_response();
+                            }
                         }
                         if body["input"] == "hold" {
                             let chunks = async_stream::stream! {
@@ -1618,6 +1633,50 @@ async fn model_route_balanced_strategy_spreads_new_sessions() {
 }
 
 #[tokio::test]
+async fn balanced_sessions_and_load_survive_a_gateway_restart() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.set_strategy(crate::models::ModelRouteStrategy::Balanced)
+        .await;
+    for session in ["a", "b", "c"] {
+        assert_eq!(f.request_in_session(Some(session)).await.status(), 200);
+    }
+    assert_eq!(f.counts(), [1, 1, 1, 0, 0, 0]);
+
+    let dir = crate::test_support::TestDirectory::new().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    stop.send(true).unwrap();
+    f.state
+        .store
+        .route_affinity
+        .clone()
+        .run_writer(dir.path().into(), stopped)
+        .await;
+    f.state.store.route_affinity = Default::default();
+    f.state.store.restore_gateway_sessions(dir.path()).await;
+
+    // A fresh counter starts at zero. Only the restored counts put d on Share 3.
+    for (session, target) in [("d", 3), ("c", 2), ("a", 0), ("b", 1)] {
+        assert_eq!(f.request_in_session(Some(session)).await.status(), 200);
+        assert_eq!(f.seen.lock().unwrap().last().unwrap().0, target);
+    }
+
+    // A restored pin is only a preference. Access is checked on every request.
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET owner_email='other@example.com' WHERE share_id='queue-1'",
+            [],
+        )
+        .unwrap();
+    let before = f.counts();
+    assert_eq!(f.request_in_session(Some("b")).await.status(), 200);
+    assert_eq!(f.counts()[1], before[1]);
+}
+
+#[tokio::test]
 async fn model_route_rate_limit_with_retry_after_opens_the_account_at_once() {
     let mut statuses = [StatusCode::OK; 6];
     statuses[0] = StatusCode::TOO_MANY_REQUESTS;
@@ -2182,7 +2241,7 @@ async fn unified_key_is_touched_once_and_rechecked_after_selection() {
         1
     );
     let verified =
-        authenticate_user_model_request(&f.state, &headers, "127.0.0.1", "/v1/responses")
+        authenticate_user_model_request(&f.state, &headers, "127.0.0.1", "/v1/responses", false)
             .await
             .unwrap();
     f.state

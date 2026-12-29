@@ -258,11 +258,11 @@ SSH 转发通道建立超时（默认 15 秒）时，Router 立即断开该通�
 
 ### 用户登录与密码救援
 
-Router 默认邮箱验证码登录，可选密码登录。`store::password_auth` 使用 Argon2id（64 MiB / t=3 / p=1），限制两个并发计算任务，并在计算前持久化邮箱、来源、设备与全局尝试预算。网页改密和本机 CLI 共用 credential version-CAS 事务，同时写 hash、撤销全部旧 Session（含 refresh 宽限）、审计与邮件 outbox；不改变 API Token、角色或资金。
+Router 默认邮箱验证码登录，可选密码登录。`store::password_auth` 使用 Argon2id（64 MiB / t=3 / p=1），限制两个并发计算任务，并在计算前持久化邮箱、来源、设备与全局尝试预算。网页改密和本机 CLI 共用版本校验事务，更新密码哈希、撤销全部旧 Session（含 refresh 宽限）、记录审计，并在 `market_notification_outbox` 写入一条 `login_password_changed`。入队失败时事务回滚。改密不改变 API Token、角色或资金。
 
 `user_sessions` 保存真实认证方式、原始邮箱验证时间和登录事件 ID。刷新仅继承这些事实，不续期最近 10 分钟的邮箱证明。旧 Session 不追认新证明。Session 解析和 refresh 使用权威数据库写事务检查 `auth_version`，包括 Turso 委派到主库的事务读取。
 
-`user_cli` 通过受限本机 Unix socket 在线管理任意已有用户；只有 root／服务 UID 可用。显式离线模式复用进程锁和项目数据库层，不运行迁移、不建用户、不自动回退写库。安全通知为英文带样式邮件，冻结内容和幂等键，限次退避重试，发送失败不回滚改密。详见 [密码登录与本机管理](password-authentication.md)。
+`user_cli` 通过受限本机 Unix socket 在线管理任意已有用户；只有 root／服务 UID 可用。显式离线模式复用进程锁和项目数据库层，不运行迁移、不建用户、不自动回退写库。每次设置或修改密码，本人的铃铛都会保留一条通知。邮件和已启用的 Telegram 使用英文，发送失败不回滚改密。再次改密会停发此前尚未发出的通知。详见[密码登录与本机管理](password-authentication.md)。
 
 ### SSH 面
 
@@ -324,7 +324,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 - metrics 始终通过独立本地 `libsql-rusqlite` 文件存储,不进入 Turso。除采样表外,持久化事故、transition、投递 outbox/attempt、渠道测试和 source-event 去重也位于该文件；清空 metrics 采样不会清理这些事故表。
 - 开启 metrics 时，Share 签名推送、补拉和 Gateway 上报在各自的业务事务中把每个已接受版本的指标字段写入 `metrics_usage_outbox`。业务 ACK 代表日志与待同步记录已提交。后台每批最多读取 96 条，指标库事务提交后仅确认本批序号。失败时退避重试，进程重启可以继续。相同请求按 ID 幂等合并，后到的未定用量不能覆盖已确认用量。队列沿用业务日志保留期。
 - 代理在途计数、转发尝试序号和代理终态来自当前 Router。终态通过容量 2,048 条的内存队列批量写入。队列满时增加 `proxyDropped`，进程退出可能丢失尚未写入的代理证据。签名日志和 Gateway 上报有独立的持久队列。
-- 新建或升级指标库时，后台按业务表行号从新到旧扫描一次 Share 与 Gateway 日志，按 metrics 保留期回填。游标与对应批次在指标库同一事务提交。管理员清空采样会原子删除采样行、停止历史回填并记录清空秒。开始时间不晚于该秒的请求即使迟到也会被过滤。升级前的旧库没有保存清空时间，首次回填无法识别当时已清空的区间。
+- 新建或升级指标库时，后台按业务表行号从新到旧扫描一次 Share 与 Gateway 日志，按 metrics 保留期回填。游标与对应批次在指标库同一事务提交。管理员清空采样时，会在同一事务中删除采样、LLM 指标和 Token 市场的路由记录（`token_route_decisions`），停止历史回填并记录清空秒。开始时间不晚于该秒的请求即使迟到也会被过滤。升级前的旧库没有保存清空时间，首次回填无法识别当时已清空的区间。
 - 主机采样只由后台更新基线。网络速率和进程 CPU 按单调时钟差计算，进程 CPU 的 100% 表示一个逻辑核。磁盘历史保留数据目录所在各挂载点，概览和告警按占用率最高的挂载点判断。Client 读失败时跳过该次 Client 采样。趋势缺桶返回空值，进程标识变化时累计计数重新建立基线。
 - `GET /v1/admin/metrics/snapshot` 的 `unavailable` 给出失效数据源，`projection` 包含待同步量、最早排队时间、连续与累计失败、最后成功检查与写入时间、回填状态及代理队列计数。没有流量时检查时间仍会推进。LLM 投影落后或回填期间，服务告警暂停用不完整数据判定恢复。事件历史从 `alert_transitions` 读取，按 transition ID 区分相同时间的多起事故。
 
@@ -437,12 +437,12 @@ Router 拿到进程锁后，`src/run_health.rs` 先读数据目录的 `router-ru
 | `Share Market` | 5s | managed grant、免费期限与 Share 租约状态对账 |
 | `Market wallet delivery` | 5s | 处理钱包合同的试用、服务计费、月租续期与余额不足状态。在线 Client 租约由市场任务按合同状态续期或回收 |
 | `market payments` | 30s（Webhook 可即时唤醒）；Binance Pay 轮询 3s；网关扫描每 10min 检查一次；审计 1h | 充值订单对账与补偿查单、Binance Pay 到账匹配、Provider 收入成熟解锁及自动计入钱包、每日／每周孤儿已付单扫描、财务不变量审计 |
-| `market notifications` | 10s；提醒 1h | 钱包与 Provider 通知 outbox（邮件 / Telegram）；续费与余额不足提醒 |
+| `market notifications` | 10s；提醒 1h | 投递钱包、Provider 和登录密码变更通知（邮件 / Telegram），处理续费与余额不足提醒 |
 | `Market notification tracking` | — | 采集市场通知邮件的 Resend 投递回执（只观测，不触发重发） |
 | `USD/CNY market FX` | 15min | 获取并验证 USD/CNY 展示汇率 |
 | `USD tariff delivery` | — | 向 Server 下发已发布的 Share 美元等值价目并跟踪 ACK |
 | `Router federation` | — | Router 节点发现与对端验证 |
-| `password security notifications` | — | 改密确认邮件 outbox |
+| `password security notifications` | — | 仅处理升级前已排队的改密邮件 |
 | `local user administration` | — | `admin/user-password.sock` 本机用户管理通道 |
 | `Agent detection policy` | 10s | 刷新 Owner 的 Agent 识别策略 |
 | `request moderation` | 30s | 落盘请求审核规则计数并加载其他实例的配置变更 |
@@ -502,6 +502,15 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 - `router_unexpected_exit` 在上次记录有 `startedAt`、没有 `stoppedAt` 时触发。每次在新进程启动时计一次，保留最近 30 分钟内的最多 20 次。第 1、2 次为警告，候选时间可跨短暂重启累计。第 3 次起立即触发严重告警或升级同一事故。本次运行满 10 分钟后开始确认恢复。停机时长用本次启动时间减去指标库最后一条主机采样时间估算，缺失或为负时省略。两次主机启动编号都可用且不同时，通知说明服务器重启过。
 - `router_task_stopped` 在登记中有任务时立即触发，级别为 Action。每个任务单独一条，后停的任务不会被先停的盖住。触发详情只包含任务名、停止时间和 `error` 或 `panic`。通知区分自动重建和需要重启 Router 的任务。登记清空后开始确认恢复。任务卡住但未退出时不会触发。
 
+「指标 → LLM → 没成功的请求」列出服务失败、拒绝、取消和原因未知的请求。管理员只读接口 `GET /v1/admin/metrics/llm/unserved` 接受 `range`、`end` 和 `limit`，按完成时间查询 `[end - range, end)`，默认最近 1 小时，限时 10 秒。按 Share 显示名、模型和原因分组，名称沿用告警的取值和校验规则。结果按次数降序列出最多 20 组，每组标明是否计入服务失败率和最近一次的时间。总组数和总次数包含未显示的组。Token 市场未建单的请求另见「没接成的请求」。
+
+指标库初始化在同一事务内创建 `llm_service_observations_v3` 并重建 `llm_analytics`，保留 v2 供回退。新记录在原有的 `failure_code` 中区分 Share 未开放功能、Client 账号搬迁、未设置价格、额度用完。这四类都计为拒绝，`service_ok` 为空，不进入服务失败率的分子和分母。例外：未设置价格以 5xx 返回时，仍和以前一样计为服务失败。未开放功能从原因未知改计为拒绝，其他三类的总数归属不变。升级不回填历史原因。
+
+LLM 告警按请求完成时间读取指标库 `llm_analytics`。采样先通过 `idx_llm_service_time` 检查最近 10 分钟是否有服务失败，只有发生失败时才按 Share 和模型分组。预查和分组合计限时 2 秒。Share 名称与「指标 → LLM」的 Share 性能表一致，优先显示子域名，缺失时用 Share ID。模型优先用实际模型，缺失时用请求模型。
+
+- `llm_error_rate` 仍按全站最近 5 分钟的可判定请求计算，包含上游限流。至少 3 次失败且失败率达到 10% 时警告，至少 5 次且达到 25% 时为严重，两档分别持续 30 秒才触发。详情中的 `worst` 列出失败最多的 3 组及各组的失败数、可判定数和最常见原因。没有 Share 的请求只按模型分组。触发、升级和提醒时，若首组占全部失败的半数以上且没有并列，通知会点名该组。分组不可用时省略这句话，不影响全站规则。恢复仍需失败率低于 5% 且最后一次失败后有成功，连续满足 60 秒。
+- `llm_target_failing` 检查最近 10 分钟内同一 Share 的同一模型。仅统计可判定请求，上游限流从分子和分母同时剔除。至少失败 5 次、跨至少两个自然分钟、失败率达到 80%，且最后一次失败后没有成功，持续 30 秒后全站只开一条 `metrics` 警告。全站失败率告警未关闭时不开新警告，已开的继续更新。详情按失败数列出前 5 组。警告不升级、不周期提醒。连续 5 分钟没有符合条件的组才关闭，查询失败、超时或采样中断都会重置恢复计时。没有新流量也会解除告警，因此恢复只说明不再看到连续失败。
+
 启用指标后，每次采样按模型汇总指标库 `token_route_decisions` 最近 10 分钟的记录。未建单且原因为 `model_temporarily_unavailable` 或 `market_busy` 的请求按 `requests` 累加。某模型在至少两个不同分钟内共被拒至少 3 次，次数不少于同一窗口的不同订单数，且最后一次拒绝晚于最后一次接单（或没有接单），即符合「有模型买不到」的条件。持续 30 秒后，全站只开一条 `metrics` 范围的 `token_model_unavailable:router:router` 警告。受影响的模型变化时只更新详情，按拒绝次数列出前 5 个模型和各自最近一次供应拒绝中最常见的候选原因。此警告不升级、不周期提醒。连续 5 分钟没有模型符合条件才关闭，查询失败会中断恢复计时。没有新请求也可能解除告警，因此恢复通知只说明不再观察到这类拒绝。
 
 管理员可在「指标 → 大模型 → 没接成的请求」查看所选范围内的拒绝数。`GET /v1/admin/metrics/llm/refusals` 接受 `range`、`end` 和 `limit`，按没有卖家和卖家全忙的合计次数降序返回最多 10 个模型。余额、额度、限价和请求频率限制单独计数，不触发告警。未建单的请求不计入大模型请求数、失败率或 `llm_error_rate`。
@@ -512,7 +521,7 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 
 告警接口返回 `closeMode`。能核对状态或已有恢复信号的事故、客户端离线、指标和时钟告警为 `auto`，上述四类记录为 `record`。其余市场事故为 `manual`，管理员可通过 `POST /v1/admin/alerting/incidents/:incident_id/close` 标记已处理，可附备注。其他类型或已关闭的事故返回 409。核对关闭和手动关闭保留原详情，在详情里分别记录 `closedBy=settled` 和 `closedBy=owner`，记录类满时收起为 `closedBy=age`。两者都会作废未发出的旧投递，不新发渠道消息。除上述四类记录外，站内通知更新为已恢复。业务方发来的恢复信号仍按原有规则处理。
 
-恢复时，事故和流转的 `details.durationSecs` 记录恢复时间减去事故开始时间的秒数，最小为 0。站长站内通知、Telegram、Bark 和告警页共用 `alert_copy` 的中英文文案。Client 恢复在线和移除分别使用「Client 已恢复」和「Client 监控已结束」，手机标题不再重复标注恢复。一般指标和时钟告警显示已恢复正常，市场和 Share 告警显示已处理，触发字段齐全时附原告警摘要。外部市场和 Share 恢复信号在 `trigger` 中保留原详情，买家填写的 `reason` 保持原样。恢复通知不附处理建议。Client 移除、模型无可用卖家、LLM 错误率、SSH 监听文件描述符耗尽、规则停用以及缺少时长的旧记录均不展示持续时间。
+恢复时，事故和流转的 `details.durationSecs` 记录恢复时间减去事故开始时间的秒数，最小为 0。站长站内通知、Telegram、Bark 和告警页共用 `alert_copy` 的中英文文案。Client 恢复在线和移除分别使用「Client 已恢复」和「Client 监控已结束」，手机标题不再重复标注恢复。一般指标和时钟告警显示已恢复正常，市场和 Share 告警显示已处理，触发字段齐全时附原告警摘要。外部市场和 Share 恢复信号在 `trigger` 中保留原详情，买家填写的 `reason` 保持原样。恢复通知不附处理建议。Client 移除、模型无可用卖家、LLM 错误率、Share 上的模型连续失败、SSH 监听文件描述符耗尽、规则停用以及缺少时长的旧记录均不展示持续时间。
 
 站内通知读取时，仅修正缺少 `durationSecs` 且已恢复的站长 `client_offline` 通知。按旧英文摘要的固定格式提取 Client 名称，取不到时只显示标题，不回写数据库。指标概览和事件页共用 `MetricEvent.copy`，快照使用事故当前状态，历史事件按各自流转的状态和详情生成文案。列表跳过 `observed`，缺少文案时显示原消息。事件页的类型代码和 JSON 默认折叠在「详情」中。
 

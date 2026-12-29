@@ -29,6 +29,7 @@ import {
   getLlmMetricsFailover,
   getLlmMetricsRefusals,
   getLlmMetricsTop,
+  getLlmMetricsUnserved,
   getLlmSnapshot,
   getMetricEvents,
   getMetricsHostInfo,
@@ -45,6 +46,7 @@ import type {
   LlmReliabilityResponse,
   LlmMetricsSnapshot,
   LlmTopResponse,
+  LlmUnservedResponse,
   MetricEvent,
   MetricsSeriesResponse,
   MetricsSnapshot,
@@ -66,6 +68,7 @@ import { ClockOffsetChart, type ChartState, ResourceTrendChart } from "./metrics
 import { CountersTable, MetricEventsList, ModelSubstitutionPanel, SharePerformanceTable, TopConsumersTable } from "./metrics-tables";
 import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
 import { RefusalsTable } from "./refusals-table";
+import { UnservedTable } from "./unserved-table";
 import { StoppedTasks } from "./stopped-tasks";
 
 type MetricsTab = "overview" | "host" | "router" | "clients" | "llm" | "alerts" | "events";
@@ -114,6 +117,7 @@ export function MetricsPage() {
   const [top, setTop] = React.useState<LlmTopResponse | null>(null);
   const [failover, setFailover] = React.useState<LlmReliabilityResponse | null>(null);
   const [refusals, setRefusals] = React.useState<LlmRefusalsResponse | null>(null);
+  const [unserved, setUnserved] = React.useState<LlmUnservedResponse | null>(null);
   const [sharePerformance, setSharePerformance] = React.useState<LlmTopResponse | null>(null);
   const [alerting, setAlerting] = React.useState<AlertingOverview | null>(null);
   const [shareControl, setShareControl] = React.useState<ShareControlDeadLetterPage | null>(null);
@@ -137,13 +141,13 @@ export function MetricsPage() {
     const end = Math.floor(Date.now() / 1000) + serverOffset.current + 1;
     const tasks: Promise<void>[] = [];
     const errors: string[] = [];
-    const panel = <T,>(label: string, result: Promise<T>, apply: (value: T) => void, empty: T) => {
+    const panel = <T,>(label: string, result: Promise<T>, apply: (value: T) => void, empty: T, errorMessage?: string) => {
       tasks.push(result.then((value) => {
         if (request === latestLoad.current) apply(value);
       }).catch((err: unknown) => {
         if (request !== latestLoad.current) return;
         apply(empty);
-        errors.push(label + " · " + (err instanceof Error ? err.message : String(err)));
+        errors.push(label + " · " + (errorMessage ?? (err instanceof Error ? err.message : String(err))));
         setError(errors.join(" / "));
       }));
     };
@@ -165,6 +169,7 @@ export function MetricsPage() {
       panel(t("metrics.panel.substitution"), getLlmMetricsFailover(range, 10, end), setFailover, null);
       panel(t("metrics.refusals.title"), getLlmMetricsRefusals(range, end), setRefusals, null);
       panel("Share", getLlmMetricsTop(range, "share-performance", 50, end), setSharePerformance, null);
+      panel(t("metrics.unserved.title"), getLlmMetricsUnserved(range, end), setUnserved, null, t("metrics.unavailable"));
     }
     if (activeTab === "alerts") panel(t("metrics.tab.alerts"), getAlertingOverview(200, focusedIncident), setAlerting, null);
     if (activeTab === "router") panel("Share", getShareControlDeadLetters(), setShareControl, null);
@@ -213,6 +218,7 @@ export function MetricsPage() {
     setSharePerformance(null);
     setFailover(null);
     setRefusals(null);
+    setUnserved(null);
     load().catch(console.error);
     return () => { ++latestLoad.current; };
   }, [load]);
@@ -349,7 +355,7 @@ export function MetricsPage() {
           {activeTab === "host" ? <HostTab snapshot={snapshot} series={series} hostInfo={hostInfo} state={chartState} /> : null}
           {activeTab === "router" ? <RouterTab snapshot={snapshot} series={series} state={chartState} shareControl={shareControl} shareControlBusy={shareControlBusy} onRequeueShareControl={requeueShareControl} onLoadMoreShareControl={loadMoreShareControl} /> : null}
           {activeTab === "clients" ? <ClientsTab clients={snapshot?.clients} series={series} state={chartState} /> : null}
-          {activeTab === "llm" ? <LlmTab snapshot={snapshot} llm={rangeLlm} series={series} top={top} failover={failover} refusals={refusals} sharePerformance={sharePerformance} state={chartState} /> : null}
+          {activeTab === "llm" ? <LlmTab snapshot={snapshot} llm={rangeLlm} series={series} top={top} failover={failover} refusals={refusals} sharePerformance={sharePerformance} unserved={unserved} state={chartState} /> : null}
           {activeTab === "alerts" ? <AlertsTab focusedId={focusedIncident} overview={alerting} onReload={() => load(true)} /> : null}
           {activeTab === "events" ? <EventsTab events={alertEvents} /> : null}
         </>
@@ -492,6 +498,7 @@ function OverviewTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-[2fr_1fr]">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.systemRisk")}
           state={state}
           unit="%"
@@ -559,6 +566,7 @@ function HostTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-[2fr_1fr]">
         <ClockOffsetChart
+          range={series?.range}
           title={t("metrics.chart.clockOffset")}
           state={clockChartState}
           values={clockPts.map((point) => point.offsetMs)}
@@ -568,6 +576,7 @@ function HostTab({
       </div>
       <div className="grid gap-5 xl:grid-cols-[2fr_1fr]">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.hostPerformance")}
           state={state}
           unit="%"
@@ -705,6 +714,7 @@ function RouterTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-2">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.routesVsListeners")}
           maxMode="auto"
           state={state}
@@ -715,6 +725,7 @@ function RouterTab({
           timestamps={series?.router.map((p) => p.timestamp) || []}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.proxyErrorCounters")}
           maxMode="auto"
           state={state}
@@ -729,6 +740,7 @@ function RouterTab({
         />
       </div>
       <ResourceTrendChart
+        range={series?.range}
         title={t("metrics.chart.httpConnections")}
         maxMode="auto"
         state={state}
@@ -761,6 +773,7 @@ function LlmTab({
   failover,
   refusals,
   sharePerformance,
+  unserved,
   state,
 }: {
   snapshot: MetricsSnapshot | null;
@@ -770,6 +783,7 @@ function LlmTab({
   failover: LlmReliabilityResponse | null;
   refusals: LlmRefusalsResponse | null;
   sharePerformance: LlmTopResponse | null;
+  unserved: LlmUnservedResponse | null;
   state: ChartState;
 }) {
   const { t, locale } = useLocaleText();
@@ -868,6 +882,7 @@ function LlmTab({
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-2">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.llm.serviceRate")}
           state={state}
           unit="%"
@@ -877,6 +892,7 @@ function LlmTab({
           timestamps={llmPts.map((p) => p.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.llm.outcomeCounts")}
           maxMode="auto"
           state={state}
@@ -890,6 +906,7 @@ function LlmTab({
           timestamps={llmPts.map((p) => p.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.requestErrorTrend")}
           maxMode="auto"
           state={state}
@@ -901,6 +918,7 @@ function LlmTab({
           timestamps={llmPts.map((p) => p.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.tokenTrend")}
           zeroIsData
           maxMode="auto"
@@ -916,6 +934,7 @@ function LlmTab({
       </div>
       <div className="grid gap-5 xl:grid-cols-2">
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.ttftTrend")}
           maxMode="auto"
           state={state}
@@ -927,6 +946,7 @@ function LlmTab({
           timestamps={llmPts.map((point) => point.timestamp)}
         />
         <ResourceTrendChart
+          range={series?.range}
           title={t("metrics.chart.tpsTrend")}
           maxMode="auto"
           state={state}
@@ -948,6 +968,16 @@ function LlmTab({
         </Card>
       ) : null}
       <SharePerformanceTable data={sharePerformance} />
+      {unserved ? (
+        <Card className="min-w-0 rounded-xl">
+          <Card.Header>
+            <Card.Title>{t("metrics.unserved.title")}</Card.Title>
+          </Card.Header>
+          <Card.Content className="min-w-0">
+            <UnservedTable data={unserved} locale={locale} t={t} />
+          </Card.Content>
+        </Card>
+      ) : null}
       <div className="grid gap-5 xl:grid-cols-[1fr_1fr]">
         <ModelSubstitutionPanel data={failover} />
         <TopConsumersTable top={top} />

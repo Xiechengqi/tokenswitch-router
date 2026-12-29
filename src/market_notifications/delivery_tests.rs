@@ -5,6 +5,7 @@ use super::*;
 
 mod bilingual_market;
 mod market_updates;
+mod rejected_email;
 
 fn has_both(text: &str) -> bool {
     text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
@@ -583,6 +584,50 @@ fn only_an_active_lease_can_still_announce_a_rental() {
 }
 
 #[test]
+fn expiry_reminders_only_render_the_sellers_share_and_link_to_selling() {
+    let end = DateTime::parse_from_rfc3339("2027-01-24T06:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    for pending in [false, true] {
+        let notice = item(
+            "token_source_expiring",
+            json!({
+                "share":"studio-pro","expiresMs":end,"lastDay":pending,"pending":pending,
+                "notificationObjectId":"s/1","actor":"secret-admin","privateNote":"secret-note",
+                "manualEvidence":{"astra":"secret-proof"},"other":"another-share","href":"https://evil.test"
+            }),
+        );
+        assert!(!kind(&notice.event_kind).unwrap().mandatory);
+        assert_eq!(purpose(&notice), Some("token_listing_notice"));
+        let dashboard = "https://router.example";
+        let (subject, html, mail) = render_email(&notice, dashboard);
+        let (_, telegram) = render(&notice, dashboard);
+        let copy = market_copy::notice(&notice, dashboard).unwrap();
+        assert_eq!(
+            copy.url.as_deref(),
+            Some("https://router.example/token-market/?view=selling")
+        );
+        assert!(has_both(&subject));
+        for text in [&mail, &telegram, &html, &copy.intro] {
+            assert!(has_both(text) && text.contains("studio-pro"));
+            for private in ["secret-", "another-share", "evil.test", "s/1"] {
+                assert!(!text.contains(private));
+            }
+            if pending {
+                assert!(text.contains("站长还没处理") && text.contains("site admin"));
+            } else {
+                assert!(
+                    text.contains("1月24日 06:30（UTC）") && text.contains("Jan 24 at 06:30 UTC")
+                );
+            }
+        }
+        for text in [mail, telegram, html] {
+            assert!(text.contains("/token-market/?view=selling") && !text.contains("share="));
+        }
+    }
+}
+
+#[test]
 fn listing_notices_are_optional_and_only_link_to_the_sellers_share() {
     for (kind_name, reason) in [
         ("token_listing_stopped", "usage_rejected"),
@@ -805,7 +850,8 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
     for event in KINDS
         .iter()
         .map(|entry| entry.kind)
-        .filter(|event| *event != "email_check")
+        // Neither is a receipt. The password notice keeps its own subject and has its own test.
+        .filter(|event| !matches!(*event, "email_check" | "login_password_changed"))
         .chain(["refund_status"])
     {
         let english = ([

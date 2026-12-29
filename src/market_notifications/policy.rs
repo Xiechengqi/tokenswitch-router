@@ -51,6 +51,13 @@ pub(super) fn notice_current_tx(
             |r| r.get(0),
         )?);
     }
+    if item.event_kind == "login_password_changed" {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND auth_version=?2)",
+            params![item.recipient_user_id, item.payload["authVersion"].as_i64()],
+            |r| r.get(0),
+        )?);
+    }
     if item.event_kind == "secret_exposed" {
         return Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE id=?1
@@ -61,6 +68,17 @@ pub(super) fn notice_current_tx(
         )?);
     }
     let field = |key: &str| item.payload.get(key).and_then(Value::as_str);
+    if item.event_kind == "token_source_expiring" {
+        let at = DateTime::parse_from_rfc3339(time)
+            .map_err(|_| AppError::Internal("invalid verification reminder time".into()))?;
+        return Ok(crate::token_market::admission::expiry::current_tx(
+            conn,
+            &item.recipient_user_id,
+            &item.payload,
+            at.timestamp_millis(),
+        )?
+        .is_some());
+    }
     if item.event_kind.starts_with("token_listing_") {
         return crate::token_market::listing_notices::current_tx(
             conn,

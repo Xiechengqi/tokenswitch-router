@@ -13,6 +13,7 @@ export type OfferChange = {
   feeBps: number;
 };
 export type Schedule = {
+  allowWebSearch?: boolean;
   confirmed?: boolean;
   offerChanges?: OfferChange[];
   dailyListed?: boolean;

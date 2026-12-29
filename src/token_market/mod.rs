@@ -37,6 +37,7 @@ pub(crate) mod review;
 use crate::market_claims::{self, Market::Token};
 pub(crate) mod schedule;
 mod scheduler;
+pub(crate) mod search;
 mod source_requests;
 mod speed;
 pub(crate) mod spend;

@@ -52,7 +52,8 @@ pub(super) fn accept(c: &Connection, id: &str, ts: i64) -> Result<bool> {
                 decode::<ValueTokens>(raw).ok().filter(|t| bounds.admit(t)),
             ),
         };
-        let priced = tokens.and_then(|t| Some((t, terms.units(&t, 0).ok()?.0)));
+        let searches = search::count(c, id)?;
+        let priced = tokens.and_then(|t| Some((t, terms.with_search(&t, 0, searches).ok()?.0)));
         match priced {
             // Later data never raises an accepted stop fee.
             Some((tokens, amount)) if !evidence::contradiction(c, id)? => {
@@ -93,7 +94,7 @@ pub(super) fn reprice(
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
     )?;
     let s: Stop = decode(&raw)?;
-    let Ok((amount, _)) = t.units(tokens, 0) else {
+    let Ok((amount, _)) = t.with_search(tokens, 0, search::count(c, id)?) else {
         return Ok(false);
     };
     let used = match &measured {

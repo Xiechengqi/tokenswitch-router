@@ -1,4 +1,6 @@
 pub mod collector;
+mod llm_targets;
+pub mod llm_unserved;
 pub mod market_accounts;
 pub mod market_routes;
 pub mod market_suspects;
@@ -312,7 +314,7 @@ impl MetricsRegistry {
             };
         // Stalled or incomplete projection must not clear an open service incident.
         let projection = self.writer.status();
-        let llm = if projection.is_current(host.timestamp) && !projection.backfilling {
+        let mut llm = if projection.is_current(host.timestamp) && !projection.backfilling {
             self.store
                 .llm_snapshot(300)
                 .await
@@ -324,6 +326,14 @@ impl MetricsRegistry {
         } else {
             None
         };
+        if let Some(snapshot) = &mut llm {
+            snapshot.targets = self
+                .store
+                .llm_targets(snapshot.window_end)
+                .await
+                .inspect_err(|error| warn!(%error, "LLM target window unavailable"))
+                .ok();
+        }
         let supply = self
             .store
             .supply_window(host.timestamp)
@@ -1601,6 +1611,21 @@ fn build_alert_conditions(
             );
         }
     }
+    if let Some(targets) = &llm.targets {
+        if let Some(details) = &targets.failing {
+            push(
+                "llm_target_failing",
+                "warning",
+                "Repeated model failures on a Share",
+                "A model keeps failing on a Share",
+                details.clone(),
+            );
+        }
+    } else {
+        conditions
+            .unavailable
+            .insert("llm_target_failing:router:router".into());
+    }
     if llm.rate_limit_per_minute >= 5.0 {
         push(
             "llm_rate_limit",
@@ -1949,6 +1974,79 @@ mod tests {
                 .failure_reason(),
                 reason
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_service_reason_agrees_in_analytics_error_ranking_windows_and_unserved() {
+        let dir = crate::test_support::TestDirectory::new().unwrap();
+        let store = super::store::MetricsStore::new(dir.path().join("metrics.db"), 30);
+        let c = store.open().unwrap();
+        let end = chrono::Utc::now().timestamp();
+        // A zero-error control sorts before the sample on ties, after it on failure.
+        c.execute("INSERT INTO llm_request_metrics (timestamp,route_type,status,actual_model,terminal_outcome)
+                   VALUES (?1,'direct','success','a','success')", [end-1]).unwrap();
+        for (reason, ok) in [
+            ("success", Some(true)),
+            ("pending", None),
+            ("unknown", None),
+            ("cancelled", None),
+            ("client_error", None),
+            ("policy_rejected", None),
+            ("feature_disabled", None),
+            ("client_moved", None),
+            ("price_missing", None),
+            ("quota_used", None),
+            ("upstream_auth", Some(false)),
+            ("upstream_limit", Some(false)),
+            ("capacity", Some(false)),
+            ("timeout", Some(false)),
+            ("transport_error", Some(false)),
+            ("protocol_error", Some(false)),
+            ("service_error", Some(false)),
+            ("upstream_error", Some(false)),
+        ] {
+            c.execute("INSERT OR REPLACE INTO llm_request_metrics
+                (timestamp,request_id,route_type,status,actual_model,failure_code,terminal_outcome,http_status)
+                VALUES (?1,'sample','direct',?2,'b',?2,?2,CASE WHEN ?2='service_error' THEN 503 END)",
+                rusqlite::params![end-1,reason]).unwrap();
+            let observed: (String, Option<bool>) = c
+                .query_row(
+                    "SELECT service_reason,service_ok FROM llm_analytics WHERE request_id='sample'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(observed, (reason.into(), ok));
+            let failed = ok == Some(false);
+            let top = store
+                .llm_top("1m".into(), "errors".into(), 2, Some(end))
+                .await
+                .unwrap();
+            assert_eq!(top.items[0].key, if failed { "b" } else { "a" }, "{reason}");
+            let w = &top.items.iter().find(|i| i.key == "b").unwrap().service;
+            assert_eq!(w.failed, u64::from(failed), "{reason}");
+            assert_eq!(
+                w.error_rate,
+                ok.map(|_| if failed { 1.0 } else { 0.0 }),
+                "{reason}"
+            );
+            assert_eq!(
+                w.rejected,
+                u64::from(ok.is_none() && !matches!(reason, "cancelled" | "pending" | "unknown")),
+                "{reason}"
+            );
+            let page = store
+                .llm_unserved("1m".into(), 20, Some(end))
+                .await
+                .unwrap();
+            let items = serde_json::to_value(page).unwrap()["items"].clone();
+            if matches!(reason, "success" | "pending") {
+                assert_eq!(items, serde_json::json!([]));
+            } else {
+                assert_eq!(items[0]["reason"], reason);
+                assert_eq!(items[0]["countsAsFailure"], failed, "{reason}");
+            }
         }
     }
 

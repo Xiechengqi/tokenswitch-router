@@ -41,6 +41,7 @@ fn terms(c: &Connection) -> pricing::Terms {
 }
 fn offer(pool: &str, share: &str) -> Offer {
     Offer {
+        search: None,
         window: Default::default(),
         pool: pool.into(),
         share: share.into(),
@@ -4639,3 +4640,5 @@ fn maintenance_prefers_other_clients_but_keeps_the_only_source() {
     assert!(!crate::share_daily::maintenance::snapshot().active("maintenance-source", T + 1));
     assert_eq!(selected.offer.share, "b");
 }
+
+mod search_orders;

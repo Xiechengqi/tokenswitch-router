@@ -746,8 +746,14 @@ fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
             .map_err(|err| AppError::Internal(format!("add LLM service evidence {name}: {err}")))?;
         }
     }
-    conn.execute_batch(include_str!("service_observations.sql"))
+    // Take the write lock first: a read that upgrades later can fail with SQLITE_BUSY.
+    let views =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(metrics_error)?;
+    views
+        .execute_batch(include_str!("service_observations.sql"))
         .map_err(|err| AppError::Internal(format!("initialize LLM service observations: {err}")))?;
+    views.commit().map_err(metrics_error)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_llm_request_metrics_ts
              ON llm_request_metrics(timestamp);
@@ -1004,7 +1010,7 @@ fn insert_llm_request_metric(conn: &Connection, metric: &LlmRequestMetric) -> Re
                 COALESCE(evidence_rank, CASE
                 WHEN service_reason = 'pending' THEN 0 WHEN service_reason = 'unknown' THEN 1
                 WHEN usage_state IS NOT NULL AND route_type = 'direct' THEN 3 ELSE 2 END) AS rank
-            FROM llm_service_observations_v2 WHERE request_id = ?2
+            FROM llm_service_observations_v3 WHERE request_id = ?2
         ), precedence AS MATERIALIZED (
             SELECT ((?32 >= 2), (?32 > 0), ?20, ?32) >=
                    ((rank >= 2), (rank > 0), service_revision, rank) AS incoming_wins,
@@ -1573,13 +1579,17 @@ fn load_events(
 
 #[cfg(test)]
 mod tests {
+    mod target_alerts;
+    mod unserved;
+
     use super::*;
     use crate::alerting::{
         models::{AlertChannelPolicy, AlertConditions, AlertDeliveryPolicy},
         store::AlertStore,
     };
     use crate::metrics::models::{
-        ClientMetricsSnapshot, DiskUsage, NetworkMetricsStatus, ProcessMetricsStatus,
+        ClientMetricsSnapshot, DiskUsage, LlmMetricsSnapshot, NetworkMetricsStatus,
+        ProcessMetricsStatus,
     };
     use crate::run_health::{RunHealth, RunRecord, RunStatus};
     use crate::test_support::TestDirectory;
@@ -1597,7 +1607,10 @@ mod tests {
             average,
             &Default::default(),
             None,
-            &Default::default(),
+            &LlmMetricsSnapshot {
+                targets: Some(Default::default()),
+                ..Default::default()
+            },
             Some(&[]),
             None,
             &Default::default(),
@@ -1827,6 +1840,93 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].transition, "resolved");
         assert_eq!(closed[0].incident_id, opened[0].incident_id);
+    }
+
+    #[tokio::test]
+    async fn a_restart_continues_the_open_email_alert_with_its_start_and_count() {
+        use crate::email_health::{Outcome, PlatformEmail, Reason};
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("email.db"));
+        let base = chrono::Utc::now().timestamp();
+        let tick = |offset, email: &PlatformEmail| {
+            let conditions = crate::metrics::build_alert_conditions(
+                &host_sample(base + offset, 0),
+                Some(25.0),
+                &Default::default(),
+                None,
+                &Default::default(),
+                Some(&[]),
+                None,
+                &Default::default(),
+                email.snapshot(),
+            );
+            store.reconcile_conditions(
+                "metrics".into(),
+                conditions,
+                base + offset,
+                3600,
+                Default::default(),
+            )
+        };
+        let restart = || async {
+            let email = PlatformEmail::default();
+            if let Some(details) = store.open_email_failure().await.unwrap() {
+                email.resume(&details);
+            }
+            email
+        };
+        let fail = |email: &PlatformEmail| email.record(Outcome::Failed(Reason::Credentials));
+
+        // Nothing is open: start from zero.
+        let first = restart().await;
+        assert!(first.snapshot().failing_since.is_none());
+        for _ in 0..5 {
+            fail(&first);
+        }
+        let opened = tick(0, &first).await.unwrap();
+        assert_eq!(opened.len(), 1);
+        let since = opened[0].details["since"].clone();
+        assert_eq!(opened[0].details["count"], 5);
+        let current = || async {
+            let id = opened[0].incident_id.clone();
+            store.incident(id).await.unwrap().unwrap()
+        };
+
+        // No mail since the restart: still open and not judged, facts kept.
+        let second = restart().await;
+        assert!(!second.snapshot().firing);
+        assert_eq!(second.snapshot().consecutive_failures, 5);
+        assert!(tick(600, &second).await.unwrap().is_empty());
+        let held = current().await;
+        assert_eq!(held.status, "firing");
+        assert_eq!(held.details["evaluation"], "unavailable");
+        assert_eq!(held.details["count"], 5);
+
+        // The next failure continues the same incident, also after another restart.
+        fail(&second);
+        assert!(tick(610, &second).await.unwrap().is_empty());
+        let third = restart().await;
+        fail(&third);
+        assert!(tick(620, &third).await.unwrap().is_empty());
+        let active = current().await;
+        assert_eq!(active.details["since"], since);
+        assert_eq!(active.details["count"], 7);
+        assert!(active.details["evaluation"].is_null());
+
+        // The first accepted email after a restart closes it once.
+        let fourth = restart().await;
+        fourth.record(Outcome::Accepted);
+        let closed = tick(630, &fourth).await.unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].transition, "resolved");
+        assert!(restart().await.snapshot().failing_since.is_none());
+
+        // Evidence from this process wins, and incomplete facts are ignored.
+        fourth.resume(&serde_json::json!({"since":1,"count":9,"reason":"quota"}));
+        assert_eq!(fourth.snapshot().consecutive_failures, 0);
+        let empty = PlatformEmail::default();
+        empty.resume(&serde_json::json!({"since":1,"count":9}));
+        assert!(empty.snapshot().failing_since.is_none());
     }
 
     #[tokio::test]
@@ -2248,7 +2348,7 @@ mod tests {
                 429,
                 "",
                 Some("value_quota_exhausted"),
-                "policy_rejected",
+                "quota_used",
             ),
             (
                 "auth",
@@ -2288,7 +2388,7 @@ mod tests {
             insert_llm_request_metric(&conn, &m).unwrap();
             let reason: String = conn
                 .query_row(
-                    "SELECT service_reason FROM llm_service_observations_v2 WHERE request_id=?1",
+                    "SELECT service_reason FROM llm_service_observations_v3 WHERE request_id=?1",
                     [id],
                     |r| r.get(0),
                 )
