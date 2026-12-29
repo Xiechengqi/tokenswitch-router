@@ -83,9 +83,10 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "client_lease_expiring" => Some("client_lease_expiring"),
         "market_sold" => Some("market_sold"),
         "seller_income_week" => Some("seller_income_week"),
-        "token_listing_stopped" | "token_listing_resumed" | "token_offer_changed" => {
-            Some("token_listing_notice")
-        }
+        "token_listing_stopped"
+        | "token_listing_resumed"
+        | "token_offer_changed"
+        | "token_source_expiring" => Some("token_listing_notice"),
         "token_source_verified" | "token_source_declined" => Some("token_source_decision"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),
         "share_daily_claim" | "token_claim" => Some("market_claim"),
@@ -515,6 +516,22 @@ pub(super) fn telegram_failure(error: crate::telegram::TelegramFailure) -> Deliv
     result
 }
 
+fn refresh_expiry_tx(conn: &Connection, content: &mut Claimed) -> Result<bool, AppError> {
+    let Some(live) = crate::token_market::admission::expiry::current_tx(
+        conn,
+        &content.recipient_user_id,
+        &content.payload,
+        Utc::now().timestamp_millis(),
+    )?
+    else {
+        return Ok(false);
+    };
+    for key in ["pending", "share", "today"] {
+        content.payload[key] = live[key].clone();
+    }
+    Ok(true)
+}
+
 pub(super) async fn deliver(
     state: &ServerState,
     http: &reqwest::Client,
@@ -629,6 +646,9 @@ pub(super) async fn deliver(
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
             let current = live.and_then(|ok| {
+                if item.event_kind == "token_source_expiring" {
+                    return refresh_expiry_tx(&conn, &mut content);
+                }
                 if purpose == "share_daily_listing_idle" {
                     let Some(live) = crate::share_daily::listing_notices::current_tx(
                         &conn,

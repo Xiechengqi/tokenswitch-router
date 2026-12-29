@@ -110,7 +110,7 @@ export type Product = {
 export type Supply = {
   requests7d?: number;
   speed?: { firstMsP50: number; sourceFirstMsP50?: number };
-  verification?: import("@/lib/types").MarketVerification;
+  verification?: import("@/lib/types").MarketVerification & { expiring?: boolean; listed?: boolean };
   review?: { state: "open" | "declined"; createdMs: number; reason?: string | null; retryMs?: number | null };
   customModels?: string[];
   api?: Api;

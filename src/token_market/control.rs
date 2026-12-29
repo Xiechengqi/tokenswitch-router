@@ -577,7 +577,13 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             if !fixed.is_empty() {
                 row["customModels"] = json!(fixed);
             }
-            if let Some(review) = source_requests::view(&c, install, s, &state.store.market_email)?
+            if row["verification"]["expiring"] == true {
+                let market = &state.store.market_email;
+                let source = network.source(&c, install, s, market)?;
+                row["verification"]["listed"] = json!(source.listed_verified(s, market, ts));
+            }
+            if let Some(review) =
+                source_requests::view(&c, &user.user_id, install, s, &state.store.market_email)?
             {
                 row["review"] = review;
             }

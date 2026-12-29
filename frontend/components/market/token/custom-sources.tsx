@@ -25,39 +25,21 @@ import {
 } from "./common";
 import { priceBadge, type DiscountDraft } from "./pricing";
 import { previewOf, type Config, type Decision, type Editable, type Preview } from "./settings-draft";
-import { CUSTOM, DEFAULT_PPM, withVerified, type CustomOffer } from "./settings-edit";
+import {
+  CUSTOM, DAY, DEFAULT_PPM, sourceRows, verificationDraft, withVerified,
+  type CustomOffer, type Requested, type Reviewed, type Verification, type VerificationSeed,
+} from "./settings-edit";
+import { shortDay } from "./supply-state";
 import { BadDiscount, Discount } from "./settings-parts";
 
-const DAY = 86400000;
 type ModelEdit = { discount?: DiscountDraft; priceKey?: string };
-type Reviewed = {
-  shareId: string;
-  subdomain: string;
-  status: string;
-  /** The seller has put it on sale. */
-  listed: boolean;
-  apis: Api[];
-  models: string[];
-  explanation: string;
-  expiresMs: number;
-};
-type Requested = {
-  id: string;
-  shareId: string;
-  subdomain: string;
-  seller: string;
-  apis: Api[];
-  models: string[];
-  note: string;
-  createdMs: number;
-};
 type Lookup = {
   shareId: string;
   subdomain: string;
   identity: string;
   version: number;
   sources: { api: Api; profile: string; driver: string; policy?: ShareProviderModelPolicy }[];
-  current?: { models: string[]; apis: Api[]; expiresMs: number; explanation: string };
+  current?: Verification | null;
 };
 
 export function CustomSources({
@@ -86,14 +68,19 @@ export function CustomSources({
   const w = useWords();
   const { data, error } = useData<{ items: Reviewed[]; requests?: Requested[] }>("admin/verifications", version);
   // An empty ID asks for one first.
-  const [open, setOpen] = React.useState<{ id: string; seed?: Reviewed }>();
+  const [open, setOpen] = React.useState<{ id: string; seed?: VerificationSeed }>();
   const [decline, setDecline] = React.useState<Requested>();
-  const drafted = new Set(decisions.map((d) => d.shareId));
-  const saved = (data?.items ?? []).filter((v) => !drafted.has(v.shareId));
-  const requested = (data?.requests ?? []).filter((r) => !drafted.has(r.shareId));
+  const { saved, requested } = sourceRows(data?.items ?? [], data?.requests ?? [], decisions);
+  const linked = React.useRef(false);
+  React.useEffect(() => {
+    if (!linked.current && data && window.location.hash === "#tm-custom") {
+      linked.current = true;
+      document.getElementById("tm-custom")?.scrollIntoView({ block: "start" });
+    }
+  }, [data]);
   const status = (v: Reviewed): ["ok" | "warn" | "idle", string] => {
     if (v.status === "verified")
-      return v.expiresMs - Date.now() < 7 * DAY
+      return v.expiring
         ? ["warn", w("即将到期", "Expires soon")]
         : ["ok", w("已核验", "Verified")];
     if (v.status === "expired") return ["warn", w("已到期", "Expired")];
@@ -108,7 +95,7 @@ export function CustomSources({
   return (
     <section aria-labelledby="tm-custom" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 id="tm-custom" className={heading}>
+        <h3 id="tm-custom" className={heading + " scroll-mt-20"}>
           {w("自定义来源", "Custom sources")}
           {count ? <span className="ml-1.5 tabular-nums text-slate-400">{count}</span> : null}
         </h3>
@@ -136,9 +123,17 @@ export function CustomSources({
                 <div className="grid min-w-0 flex-1 basis-64 gap-0.5">
                   <span className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
                     <span className="min-w-0 break-all" title={r.shareId}>{r.subdomain || r.shareId}</span>
-                    <StatusChip tone="warn">{w("待站长核验", "Awaiting owner review")}</StatusChip>
+                    <StatusChip tone="warn">
+                      {r.renewal ? w("卖家申请续期", "Seller requested renewal") : w("待站长核验", "Awaiting review")}
+                    </StatusChip>
                   </span>
-                  <span className={"break-words " + muted}>{r.seller} · {scope(r)}</span>
+                  <span className={"[overflow-wrap:anywhere] " + muted}>{r.seller} · {scope(r)}</span>
+                  {r.renewal && (
+                    <span className={muted}>
+                      {r.renewal.status === "expired" ? w("已到期 ", "Expired ") : w("有效至 ", "Valid until ")}
+                      {date(r.renewal.expiresMs)}
+                    </span>
+                  )}
                   {r.note ? <span className="whitespace-pre-wrap break-words text-xs leading-5 text-slate-700">{r.note}</span> : null}
                   <span className={muted}>{w("提交于 ", "Asked ")}{date(r.createdMs)}</span>
                 </div>
@@ -147,12 +142,9 @@ export function CustomSources({
                     size="sm"
                     className="h-9"
                     variant="outline"
-                    onPress={() => setOpen({
-                      id: r.shareId,
-                      seed: { shareId: r.shareId, subdomain: r.subdomain, status: "", listed: false, apis: r.apis, models: r.models, explanation: "", expiresMs: 0 },
-                    })}
+                    onPress={() => setOpen({ id: r.shareId, seed: r.renewal ?? r })}
                   >
-                    {w("核验", "Review")}
+                    {r.renewal ? w("续期", "Renew") : w("核验", "Review")}
                   </Button>
                   <Button size="sm" className="h-9" variant="outline" onPress={() => setDecline(r)}>
                     {w("不通过", "Decline")}
@@ -205,7 +197,7 @@ export function CustomSources({
                   ) : null}
                 </div>
                 <Button size="sm" className="h-9" variant="outline" onPress={() => setOpen({ id: v.shareId, seed: v })}>
-                  {valid ? w("修改或续期", "Edit or renew") : w("重新核验", "Verify again")}
+                  {v.expiring ? w("续期", "Renew") : valid ? w("修改", "Edit") : w("重新核验", "Verify again")}
                 </Button>
               </li>
             );
@@ -292,7 +284,7 @@ function DeclineDialog({ request, close, done }: { request: Requested; close: ()
           value={reason}
           onChange={(e) => setReason(e.target.value)}
         />
-        <p className={muted}>{w("会通知卖家；不要填写链接或密钥。", "The seller is notified. Do not enter links or keys.")}</p>
+        <p className={muted}>{w("会通知卖家。不要填写链接或密钥。", "The seller is notified. Do not enter links or keys.")}</p>
       </div>
     </Dialog>
   );
@@ -312,7 +304,7 @@ function VerifyDialog({
   preview: Preview[];
   decisions: Decision[];
   id: string;
-  seed?: Reviewed;
+  seed?: VerificationSeed;
   stage: (change: Partial<Editable>) => void;
   changed: (revision: number, id: string) => void;
   close: () => void;
@@ -327,12 +319,10 @@ function VerifyDialog({
   const [adding, setAdding] = React.useState("");
   // Discount and list price of models that no custom source sells yet.
   const [prices, setPrices] = React.useState<Record<string, ModelEdit>>({});
-  const [explanation, setExplanation] = React.useState(seed?.explanation ?? "");
+  const [explanation, setExplanation] = React.useState("");
   const [evidence, setEvidence] = React.useState("");
   const [note, setNote] = React.useState("");
-  const [expiresMs, setExpires] = React.useState(() =>
-    seed?.status === "verified" ? seed.expiresMs : Date.now() + 30 * DAY,
-  );
+  const [expiresMs, setExpires] = React.useState(0);
   const [revoking, setRevoking] = React.useState(false);
 
   const sold = config.products.filter((p) => CUSTOM in p.sources);
@@ -353,7 +343,7 @@ function VerifyDialog({
           w("请输入准确的 Share ID 或本站 Share 卡片链接。", "Enter a Share ID or a Share card link from this site."),
         );
       const v = await api<Lookup>("admin/verifications/" + encodeURIComponent(shareId));
-      const known = seed?.shareId === v.shareId ? seed : v.current;
+      const { scope: known, explanation, expiresMs } = verificationDraft(v.current, seed, Date.now());
       const has = v.sources.map((s) => s.api);
       const targets = fixed(v);
       // One fixed model behind every API is the common case: nothing to choose.
@@ -368,10 +358,8 @@ function VerifyDialog({
             all.indexOf(m) === i && chosen.every((a) => serves(v.sources.find((s) => s.api === a)?.policy, m)),
         ),
       );
-      if (v.current) {
-        setExplanation(v.current.explanation);
-        setExpires(v.current.expiresMs);
-      }
+      setExplanation(explanation);
+      setExpires(expiresMs);
     });
   React.useEffect(() => {
     if (id) void lookup(id);
@@ -457,7 +445,7 @@ function VerifyDialog({
     .map((v) => [keys.get(v.model), v.price!.rates["standard/base"]]));
   return (
     <Dialog
-      title={w("核验来源", "Verify a source")}
+      title={source?.current?.expiring ? w("续期", "Renew") : w("核验来源", "Verify a source")}
       subtitle={source?.subdomain}
       dirty={!!source}
       close={close}
@@ -657,14 +645,20 @@ function VerifyDialog({
             <label className="grid gap-1">
               <span className={muted}>
                 {w(
-                  "核验依据，仅管理员可见；模型目录没有记录时必填",
-                  "Evidence for administrators, required without a catalog record",
+                  "核验依据仅站长可见。模型目录没有记录时必填",
+                  "Only the site admin can see this evidence. Required without a catalog record.",
                 )}
               </span>
               <input className={field} maxLength={500} value={evidence} onChange={(e) => setEvidence(e.target.value)} />
             </label>
           ) : null}
           <div role="group" aria-label={w("有效期", "Valid for")} className="grid gap-1">
+            {source.current?.expiring && (
+              <span className="text-sm font-medium text-slate-900">
+                {w("现在到 ", "Currently valid until ")}{shortDay(w, source.current.expiresMs)}
+                {w("，保存后到 ", ". After saving, valid until ")}{shortDay(w, expiresMs)}
+              </span>
+            )}
             <span className={muted}>
               {w("有效期至 ", "Valid until ")}
               {date(expiresMs)}

@@ -344,6 +344,9 @@ pub(crate) fn start(state: ServerState) {
             {
                 let c = metrics.store.conn.lock().await;
                 let market = metrics.store.market_email.as_str();
+                if let Err(e) = atomic(&c, |c| admission::expiry::scan_tx(c, market, now())) {
+                    tracing::warn!(error=%e,"source verification reminder scan failed");
+                }
                 if let Err(e) = atomic(&c, |c| {
                     offer_changes::scan_tx(c, market, booted, now(), || {
                         crate::store::matching_shares(c, None, Some(market))

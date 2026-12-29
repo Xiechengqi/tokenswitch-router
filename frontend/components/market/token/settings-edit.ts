@@ -6,6 +6,39 @@ import type { Decision, Editable } from "./settings-draft";
 export const CUSTOM = "router_verified";
 export const DEFAULT_PPM = 100000;
 
+export const DAY = 86_400_000;
+
+export type Verification = Pick<Decision, "apis" | "models" | "explanation" | "expiresMs"> & { expiring: boolean };
+export type Reviewed = Verification & { shareId: string; subdomain: string; status: string; listed: boolean };
+export type Requested = Pick<Reviewed, "shareId" | "subdomain" | "apis" | "models"> & {
+  id: string;
+  seller: string;
+  note: string;
+  createdMs: number;
+};
+
+export function sourceRows(items: Reviewed[], requests: Requested[], decisions: Decision[]) {
+  const drafted = new Set(decisions.map((d) => d.shareId));
+  const saved = new Map(items.filter((v) => !drafted.has(v.shareId)).map((v) => [v.shareId, v]));
+  const requested = requests.filter((r) => !drafted.has(r.shareId)).map((r) => {
+    const v = saved.get(r.shareId);
+    saved.delete(r.shareId);
+    const renewal = v && (v.expiring || (v.status === "expired" && r.createdMs < v.expiresMs)) ? v : undefined;
+    return { ...r, renewal };
+  });
+  return { saved: [...saved.values()], requested };
+}
+
+// Prefer the fresh lookup over an earlier list entry or seller suggestions.
+export type VerificationSeed = Pick<Requested, "apis" | "models"> & { explanation?: string };
+export function verificationDraft(current: Verification | null | undefined, seed: VerificationSeed | undefined, now: number) {
+  return {
+    scope: current ?? seed,
+    explanation: current?.explanation ?? seed?.explanation ?? "",
+    expiresMs: current && !current.expiring ? current.expiresMs : now + 30 * DAY,
+  };
+}
+
 type Shared = Pick<Product, "model" | "priceKey" | "enabled">;
 const without = <T>(map: Record<string, T> | undefined, id: string): Record<string, T> =>
   Object.fromEntries(Object.entries(map ?? {}).filter(([key]) => key !== id));

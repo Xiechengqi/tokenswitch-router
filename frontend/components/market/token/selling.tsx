@@ -656,9 +656,9 @@ function ListedRow({
             )}
             {hint.after}
             {fix && <UsageEvidence s={s} />}
-            {fix && <SourceReview s={s} suggestions={suggestions} done={reload} />}
           </div>
         ) : null}
+        <SourceReview s={s} suggestions={suggestions} done={reload} />
         <div
           className={
             "flex items-center justify-end max-lg:-mr-11 max-lg:mt-2 max-lg:empty:hidden" +

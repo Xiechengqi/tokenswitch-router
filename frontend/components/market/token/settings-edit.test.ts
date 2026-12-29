@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CUSTOM, sameOffer, withApis, withOffer, withoutOffer, withVerified } from "./settings-edit";
+import { CUSTOM, DAY, sameOffer, sourceRows, verificationDraft, withApis, withOffer, withoutOffer, withVerified, type Reviewed } from "./settings-edit";
 import type { Decision, Editable } from "./settings-draft";
 
 const config: Editable = {
@@ -57,4 +57,24 @@ test("verifying a source prices its models and opens its APIs in one draft", () 
   const again = withVerified(next, { ...decision, models: ["new"] }, []);
   assert.equal(again.verifications?.length, 1);
   assert.deepEqual(again.products[1].apiRules, { [CUSTOM]: ["chat", "messages"] });
+});
+
+test("a renewal occupies one row and uses the latest scope and a fresh term", () => {
+  const now = Date.UTC(2026, 11, 29);
+  const v: Reviewed = {
+    shareId: "s", subdomain: "studio-pro", status: "verified", expiring: true, listed: true,
+    apis: ["responses"], models: ["astra"], explanation: "Reviewed", expiresMs: now + 2 * DAY,
+  };
+  const r = { ...v, id: "request", seller: "seller", models: ["new"], note: "", createdMs: now };
+  const { saved, requested } = sourceRows([v], [r], []);
+  assert.equal(saved.length, 0);
+  assert.equal(requested.length, 1);
+  assert.equal(requested[0].renewal?.expiresMs, v.expiresMs);
+  assert.deepEqual(sourceRows([v], [r], [decision]), { saved: [], requested: [] });
+  assert.deepEqual(verificationDraft(v, r, now), { scope: v, explanation: "Reviewed", expiresMs: now + 30 * DAY });
+  assert.equal(verificationDraft({ ...v, expiring: false }, r, now).expiresMs, v.expiresMs);
+  assert.equal(verificationDraft(null, undefined, now).expiresMs, now + 30 * DAY);
+  const expired = { ...v, status: "expired", expiring: false };
+  assert.equal(sourceRows([expired], [r], []).requested[0].renewal, expired);
+  assert.equal(sourceRows([expired], [{ ...r, createdMs: expired.expiresMs }], []).requested[0].renewal, undefined);
 });
