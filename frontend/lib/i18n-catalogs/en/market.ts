@@ -543,7 +543,7 @@ export default {
  "marketWallet.payability.payment_processing": "Payment may be in progress. Do not pay this order again.",
  "marketWallet.paymentMethod": "Payment method",
  "marketWallet.paymentTabBlocked": "Your browser blocked the payment tab.",
- "marketWallet.pendingLimit": "Three deposits are already in progress. Check their status below before starting another.",
+ "marketWallet.pendingLimit": "Three deposits are already in progress. Finish or stop one of them before starting another.",
  "marketWallet.quotingTotal": "Calculating",
  "marketWallet.renewal.auto": "Auto-renews from wallet",
  "marketWallet.renewal.chargeOn": "{price} on {date}",
