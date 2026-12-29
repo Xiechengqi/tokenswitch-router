@@ -3474,7 +3474,7 @@ pub struct GatewayShareView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_provider: Option<ShareUpstreamProvider>,
     #[serde(default)]
-    pub app_runtimes: ShareAppRuntimes,
+    pub app_runtimes: Box<ShareAppRuntimes>,
     #[serde(default)]
     pub model_health: ShareModelHealthSummary,
     #[serde(default)]
@@ -3525,7 +3525,7 @@ mod gateway_share_view_tests {
             gateway_disabled_at: None,
             support: ShareSupport::default(),
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             model_health: ShareModelHealthSummary::default(),
             app_availability: CapacityAppAvailability::default(),
             capacity_apps: BTreeMap::new(),
@@ -4228,7 +4228,7 @@ pub struct ShareRuntimeSnapshotResponse {
     pub share_status: Option<String>,
     pub support: ShareSupport,
     #[serde(default)]
-    pub app_runtimes: ShareAppRuntimes,
+    pub app_runtimes: Box<ShareAppRuntimes>,
     #[serde(default)]
     pub app_providers: ShareAppProviders,
     #[serde(default)]
@@ -4330,7 +4330,7 @@ pub struct ShareDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_provider: Option<ShareUpstreamProvider>,
     #[serde(default)]
-    pub app_runtimes: ShareAppRuntimes,
+    pub app_runtimes: Box<ShareAppRuntimes>,
     #[serde(default)]
     pub app_providers: ShareAppProviders,
     #[serde(default)]
@@ -5184,7 +5184,7 @@ pub struct ShareView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_provider: Option<ShareUpstreamProvider>,
     #[serde(default)]
-    pub app_runtimes: ShareAppRuntimes,
+    pub app_runtimes: Box<ShareAppRuntimes>,
     #[serde(default)]
     pub app_providers: ShareAppProviders,
     #[serde(skip_serializing_if = "Option::is_none")]

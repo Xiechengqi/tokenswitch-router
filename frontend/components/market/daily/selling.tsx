@@ -616,7 +616,7 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           ) : advice.empty}
         </Notice>
       ) : null}
-      <dl className="mt-4 grid grid-cols-3 gap-3 border-t border-slate-200 pt-3 tabular-nums">
+      <dl className="mt-4 grid grid-cols-3 gap-3 border-t border-slate-200 pt-3 wrap-anywhere tabular-nums">
         {(
           [
             [w("待进钱包", "On its way"), offer.escrowUnits],
@@ -631,7 +631,14 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
             </dd>
           </div>
         ))}
+        {offer.coverUnits && BigInt(offer.coverUnits) > 0n && (
+          <div className="col-span-full flex flex-wrap items-baseline gap-x-2 text-sm">
+            <dt className={sub}>{t("market.platformCover")}</dt>
+            <dd className="font-semibold text-slate-900">{money(offer.coverUnits)}</dd>
+          </div>
+        )}
       </dl>
+      {BigInt(offer.refundedUnits) > 0n && <p className={cn(sub, "mt-2")}>{t("market.platformCoverHelp")}</p>}
       {buyers.length ? (
         <table className="mt-4 w-full text-left text-sm wrap-anywhere tabular-nums max-lg:block">
           <thead className="border-b border-slate-200 text-xs text-slate-600 max-lg:sr-only">

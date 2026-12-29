@@ -53,7 +53,10 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
     { key: "settings.marketFinance.overview.providerPending", value: units(overview.providerPendingUnits) },
     { key: "settings.marketFinance.overview.providerAvailable", value: units(overview.providerAvailableUnits) },
     { key: "settings.marketFinance.overview.providerHeld", value: units(overview.providerHeldUnits) },
-    { key: "settings.marketFinance.overview.ownerLoss", value: units(overview.ownerLossUnits), alert: positive(overview.ownerLossUnits) },
+    { key: "settings.marketFinance.overview.ownerLoss", value: units(overview.ownerLossUnits),
+      // Downtime payments are a planned expense, not something to look into.
+      alert: overview.ownerLossUnits !== (overview.platformCoverUnits ?? "0") && positive(overview.ownerLossUnits) },
+    { key: "settings.marketFinance.overview.platformCover", value: units(overview.platformCoverUnits ?? "0") },
     { key: "settings.marketFinance.overview.creditedTopups", value: formatMinorUsd(overview.creditedTopupMinor) },
     { key: "marketFinanceOverview.gross", value: formatMinorUsd(overview.grossTopupMinor) },
     { key: "marketFinanceOverview.maintenance", value: units(overview.maintenanceRevenueUnits ?? "0") },

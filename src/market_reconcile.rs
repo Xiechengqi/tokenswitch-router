@@ -41,7 +41,9 @@ const SHARE_DAILY_ORPHAN_SQL: &str = "SELECT j.id FROM market_journal_transactio
       AND NOT EXISTS(SELECT 1 FROM share_daily_lots l WHERE j.source_kind='share_daily' AND l.id=j.source_id)
       AND NOT EXISTS(SELECT 1 FROM share_daily_pool_members m WHERE j.source_kind='share_daily' AND m.id=j.source_id)
       AND NOT EXISTS(SELECT 1 FROM share_daily_settlements s WHERE j.source_kind='share_daily_day'
-        AND s.lot_id || ':' || s.day=j.source_id)";
+        AND s.lot_id || ':' || s.day=j.source_id
+        AND (j.action!='platform_cover' OR EXISTS(SELECT 1 FROM share_daily_covers x
+            WHERE x.lot_id=s.lot_id AND x.day=s.day)))";
 
 const CRITICAL_CODES: &[&str] = &[
     "wallet_projection_mismatch",
@@ -1215,7 +1217,7 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
     for id in fair_ids_tx(
         conn,
         "share_daily",
-        "SELECT id FROM share_daily_mismatches",
+        crate::share_daily::covers::MISMATCHES,
         vec![],
         now,
     )? {

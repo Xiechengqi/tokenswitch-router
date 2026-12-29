@@ -887,6 +887,7 @@ export type MarketFinanceOverview = {
   providerHeldUnits: string;
   buyerRefundHeldUnits: string;
   ownerLossUnits: string;
+  platformCoverUnits?: string;
   estimatedGatewayCostMinor: number;
   creditedTopupMinor: number;
   grossTopupMinor: number;

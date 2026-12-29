@@ -210,6 +210,8 @@ export default {
  "market.claim.end": "结束原因 {reason}",
  "market.claim.day": "{date}的申诉",
  "market.claim.reviewNote": "买家会看到驳回理由。",
+ "market.platformCover": "平台停机补给你",
+ "market.platformCoverHelp": "平台停机造成的退款由平台承担，不从你的收入里扣。",
  "market.usage.both": "输入和输出偏高",
  "market.usage.hidden": "近七天的输出里约 {percent}% 看不见，多为思考",
  "market.usage.high": "{label} · 报的用量是 Router 估算的 {ratio} 倍",

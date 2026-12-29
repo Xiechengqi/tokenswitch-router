@@ -11163,7 +11163,18 @@ impl AppStore {
         })
     }
 
-    pub async fn issue_lease(
+    pub fn issue_lease<'a>(
+        &'a self,
+        config: &'a Config,
+        proxy: &'a ProxyRegistry,
+        input: IssueLeaseRequest,
+        metadata: ClientMetadata,
+        current_user_email: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, Result<IssueLeaseResponse, AppError>> {
+        Box::pin(self.issue_lease_unboxed(config, proxy, input, metadata, current_user_email))
+    }
+
+    pub(crate) async fn issue_lease_unboxed(
         &self,
         config: &Config,
         proxy: &ProxyRegistry,
@@ -16672,7 +16683,7 @@ impl AppStore {
                             gemini: row.get::<_, i64>(11)? != 0,
                         },
                         upstream_provider: gateway_upstream_provider,
-                        app_runtimes,
+                        app_runtimes: Box::new(app_runtimes),
                         model_health,
                         app_availability,
                         capacity_apps: BTreeMap::new(),
@@ -25668,7 +25679,7 @@ pub(crate) fn select_shares(
                     created_at: row.get(16)?,
                     expires_at: row.get(17)?,
                     upstream_provider: parse_upstream_provider(row.get(18)?)?,
-                    app_runtimes: parse_app_runtimes(row.get(19)?)?,
+                    app_runtimes: Box::new(parse_app_runtimes(row.get(19)?)?),
                     app_providers: parse_app_providers(row.get(20)?)?,
                     app_availability: ShareAppAvailability::default(),
                     model_health: ShareModelHealthSummary::default(),
@@ -39629,7 +39640,7 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -40144,7 +40155,7 @@ pub(crate) mod tests {
         .expect("insert model health check");
     }
 
-    fn test_upstream_provider(model: &str) -> ShareUpstreamProvider {
+    pub(crate) fn test_upstream_provider(model: &str) -> ShareUpstreamProvider {
         ShareUpstreamProvider {
             kind: "test".into(),
             app: "codex".into(),
@@ -40953,7 +40964,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    fn test_share_descriptor(share_id: &str, subdomain: &str) -> ShareDescriptor {
+    pub(crate) fn test_share_descriptor(share_id: &str, subdomain: &str) -> ShareDescriptor {
         let subdomain = if subdomain.contains("--") {
             subdomain.to_string()
         } else {
@@ -40989,7 +41000,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -48157,7 +48168,10 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    fn sign_issue_lease_request(signing_key: &SigningKey, request: &IssueLeaseRequest) -> String {
+    pub(crate) fn sign_issue_lease_request(
+        signing_key: &SigningKey,
+        request: &IssueLeaseRequest,
+    ) -> String {
         let payload = IssueLeaseSignaturePayload {
             protocol_epoch: &request.protocol_epoch,
             router_id: &request.router_id,
@@ -48570,10 +48584,10 @@ pub(crate) mod tests {
                 codex: true,
                 ..Default::default()
             },
-            app_runtimes: ShareAppRuntimes {
+            app_runtimes: Box::new(ShareAppRuntimes {
                 codex: Some(runtime),
                 ..Default::default()
-            },
+            }),
             app_providers: ShareAppProviders::default(),
             model_health: ShareModelHealthSummary::default(),
         };
@@ -56500,7 +56514,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57413,7 +57427,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57518,7 +57532,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57619,7 +57633,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57757,7 +57771,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -58038,7 +58052,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -58161,7 +58175,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -64411,10 +64425,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64491,10 +64505,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: Some(1_000_000),
                 tokens_used: Some(999_999),
@@ -64578,10 +64592,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64673,7 +64687,7 @@ pub(crate) mod tests {
                     codex: false,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64763,7 +64777,7 @@ pub(crate) mod tests {
                     codex: false,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64817,7 +64831,7 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: true,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders {
                     codex: vec![ShareAppProvider {
                         id: "provider-1".into(),
@@ -64927,10 +64941,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64957,10 +64971,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("codex")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,

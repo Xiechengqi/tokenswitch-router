@@ -44,7 +44,7 @@ import { ClientListingAddDialog } from "./client-listing-add-dialog";
 import { priceLine } from "./price-changes";
 import { ClientListingEditDialog } from "./client-listing-terms";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-reclaim-dialog";
-import { endReasonKey, endReasonText, leaseChangeText, onlineStatusKey } from "./host-utils";
+import { endReasonKey, endReasonText, leaseChangeText, sellerStatusKey } from "./host-utils";
 import { ONLINE_CLIENT_CARD_GRID_CLASS, OnlineClientCard, OnlineSellingToolbar, useBilledTime } from "./online-shop";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { shareMarketHref } from "@/lib/dashboard-nav";
@@ -315,13 +315,9 @@ export function SellerWorkspace({
     const retrying = !rented && (item.syncRetryAvailable ?? (item.state === "locking" || item.state === "unlocking"));
     const term = rented ? clientLeaseTermText(clientLeaseTerm(item), t, date, (seconds) => trialDuration(seconds, locale)) : "";
     const shareUse = item.state === "share_in_use" ? item.shareUse : undefined;
-    const status = shareUse
-      ? t("clientMarket.shop.shareInUse")
-      : pendingReclaim
-        ? t("clientMarket.reclaim.scheduledShort", { date: date(item.reclaimEffectiveAt) })
-        : !rented && item.hostSyncPending
-          ? t("online.hostSyncPending")
-          : t(!rented && item.paused ? "online.paused" : onlineStatusKey(item.state));
+    const status = pendingReclaim
+      ? t("clientMarket.reclaim.scheduledShort", { date: date(item.reclaimEffectiveAt) })
+      : t(sellerStatusKey(item.state, rented ? undefined : item));
     const unlist = item.listingId && item.state !== "unlisted" && listing?.state !== "unlisted" && !item.hostSyncPending ? (
       <Button size="sm" variant={item.state === "offline" ? "outline" : "ghost"} className="h-9"
         isDisabled={busy} onPress={() => setUnlisting({ installationId: item.listingId!, name: nameOf(item) })}>{t("online.unlist")}</Button>

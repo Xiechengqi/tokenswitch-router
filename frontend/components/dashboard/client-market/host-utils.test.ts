@@ -5,7 +5,7 @@ import { interpolate, type AppLocale, type MessageKey, type MessageValues } from
 import type { ClientLeaseChange } from "@/lib/client-lease-change";
 import {clientMarketWorkspaceFromQuery,clientMarketTenantFromQuery,onlineShopSpecLine,
   onlineListingAvailability,onlineListingBuyerAction,onlineListingDirectlyRentable,onlineListingApprovable,onlineListingApprovalPending,onlineListingCatalogVisible,onlineListingInStock,onlineListingRentable,onlineStatusKey,preferredListingClient,
-  aggregateOnlineShopCountries,shopContinentForCountry,SHOP_CONTINENTS,shopReliability,
+  aggregateOnlineShopCountries,shopContinentForCountry,SHOP_CONTINENTS,shopReliability,sellerStatusKey,
   sortShopListings,matchesShopQuery,endReasonKey,endReasonText,leaseChangeText} from "./host-utils";
 
 test("seller and rental links select their workspace", () => {
@@ -57,6 +57,19 @@ test("region availability uses the signed-in buyer's terms", () => {
   assert.equal(gated.idle, 1);
   assert.equal(pending.total, 1);
   assert.equal(pending.idle, 0);
+});
+
+test("Share usage is distinct from a Client rental for sellers only", () => {
+  const seller = sellerStatusKey("share_in_use");
+  assert.equal(sellerStatusKey("share_in_use", { paused: true, hostSyncPending: true }), seller);
+  assert.equal(messages["zh-CN"][seller], "Share 有买家在用");
+  assert.equal(messages.en[seller], "Share buyers are using it");
+  const buyer = onlineStatusKey("share_in_use");
+  assert.equal(messages["zh-CN"][buyer], "已出租");
+  assert.equal(messages.en[buyer], "Rented");
+  assert.equal(sellerStatusKey("occupied"), "online.occupied");
+  assert.equal(sellerStatusKey("available", { paused: true }), "online.paused");
+  assert.equal(sellerStatusKey("available", { hostSyncPending: true }), "online.hostSyncPending");
 });
 
 test("cards use the shared availability reason and apply self-rental eligibility separately", () => {

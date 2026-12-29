@@ -194,6 +194,9 @@ export function ProviderFinancePanel() {
                   </li>;
                 })}
               </ul>
+              {day.items.some(item => item.kind === "share_daily" && BigInt(item.refundedUnits) > 0n) && (
+                <p className="px-3 py-2 text-xs leading-5 text-slate-600">{t("market.platformCoverHelp")}</p>
+              )}
             </details>;
           })}
         </div>

@@ -10,6 +10,7 @@ use lookup::Facts;
 
 const MARKET: &str = "/share-market/";
 const MINE: &str = "/share-market/?view=mine";
+const TIMEOUT: &str = "share_response_timeout";
 const UNCONFIGURED: &str = "user_model_route_not_configured";
 
 #[derive(Default)]
@@ -23,6 +24,7 @@ enum Refusal {
     Quota(Option<i64>),
     Account(Account),
     Offline(bool),
+    Timeout(Duration),
     Unknown,
     NoRoute(usize),
     Tools,
@@ -87,6 +89,7 @@ impl Refusal {
             Self::Quota(_) => overflow::CODE,
             Self::Account(_) => overflow::ACCOUNT,
             Self::Offline(_) => overflow::OFFLINE,
+            Self::Timeout(_) => TIMEOUT,
             Self::Unknown => "share_address_unknown",
             Self::NoRoute(_) => UNCONFIGURED,
             Self::Tools => TOOLS,
@@ -99,7 +102,11 @@ impl Refusal {
             Self::Ended(_) | Self::TrialEnded | Self::NotPurchased if facts.listed => {
                 format!("{MARKET}?focus={}", encoded(id))
             }
-            Self::Mismatch(_) | Self::Unknown | Self::Tools | Self::Unavailable => MINE.into(),
+            Self::Mismatch(_)
+            | Self::Unknown
+            | Self::Tools
+            | Self::Timeout(_)
+            | Self::Unavailable => MINE.into(),
             Self::Account(_) => match (&facts.subscription, facts.daily) {
                 (Some(id), Some(_)) => format!("{MINE}&daily={}&adjust=overflow", encoded(id)),
                 _ => MINE.into(),
@@ -171,6 +178,17 @@ impl Refusal {
                 }
                 (en, zh)
             }
+            Self::Timeout(wait) => {
+                let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+                let (n, unit, zh_unit) = if seconds > 0 && *wait == Duration::from_secs(seconds / 60 * 60) {
+                    (seconds / 60, "minute", "分钟")
+                } else {
+                    (seconds, "second", "秒")
+                };
+                let plural = if n == 1 { "" } else { "s" };
+                (format!("{en} didn't respond within {n} {unit}{plural}. This request may still use quota. Try again later or use another Share."),
+                 format!("{zh} 等了 {n} {zh_unit}没有回应，这次可能已经产生用量。稍后再试或换一份"))
+            }
             Self::Offline(refund) => {
                 let (en,zh) = if *refund {(" You'll be refunded by the minute during the outage.", "，断线期间按分钟退款")} else {("","")};
                 (format!("The seller's device is offline.{en} Choose another Share or check its status."), format!("卖家的设备断线了{zh}。换一份或查看状态"))
@@ -208,6 +226,42 @@ impl Refusal {
 }
 
 // A model catalog can use the same URL for all three APIs.
+fn protocol_path(app: &str) -> &'static str {
+    match app {
+        "claude" => "/v1/messages",
+        "gemini" => "/v1beta/models",
+        _ => "/v1/responses",
+    }
+}
+
+// Never put transport details or an unrecognised upstream body in the SDK error.
+pub(super) fn late_error(app: &str, status: StatusCode, language: Option<&HeaderValue>) -> Bytes {
+    let status = if status.is_success() {
+        StatusCode::BAD_GATEWAY
+    } else {
+        status
+    };
+    let en = format!(
+        "This Share couldn't complete the request (HTTP {status}). This request may still use quota."
+    );
+    let zh = format!(
+        "这份 Share 未能完成请求（HTTP {}），这次可能已经产生用量。",
+        status.as_u16()
+    );
+    let message = match Language::from(language) {
+        Language::Chinese => zh,
+        Language::English => en,
+        Language::Both => format!("{en} {zh}"),
+    };
+    crate::key_errors::protocol_body(
+        protocol_path(app),
+        status,
+        json!({"code":"share_response_error", "message":message}),
+    )
+    .to_string()
+    .into()
+}
+
 pub(super) fn response(
     mut r: Response,
     app: &str,
@@ -215,13 +269,8 @@ pub(super) fn response(
     message: String,
     details: Value,
 ) -> Response {
-    let path = match app {
-        "claude" => "/v1/messages",
-        "gemini" => "/v1beta/models",
-        _ => "/v1/responses",
-    };
     let body = crate::key_errors::protocol_body(
-        path,
+        protocol_path(app),
         r.status(),
         json!({"code":code,"message":message,"details":details}),
     );
@@ -247,7 +296,7 @@ pub(super) fn response(
     );
     if !matches!(
         code,
-        overflow::OFFLINE | overflow::ACCOUNT | "user_model_route_target_unavailable"
+        overflow::OFFLINE | overflow::ACCOUNT | TIMEOUT | "user_model_route_target_unavailable"
     ) {
         headers.insert("x-should-retry", HeaderValue::from_static("false"));
     }
@@ -260,6 +309,7 @@ pub(super) enum Cause {
     Quota,
     Account(Account),
     Offline(bool),
+    Timeout(Duration),
     Tools,
     Unavailable,
     Busy,
@@ -548,6 +598,7 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
             Cause::Quota => Refusal::Quota(None).short(),
             Cause::Account(_) => ("account limit reached", "卖家账号限额用完"),
             Cause::Offline(_) => Refusal::Offline(false).short(),
+            Cause::Timeout(_) => ("no response", "没有回应"),
             Cause::Tools => Refusal::Tools.short(),
             Cause::Unavailable => Refusal::Unavailable.short(),
             Cause::Busy => ("busy", "繁忙"),
@@ -740,6 +791,7 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
                 .map(|_| (now / lookup::DAY + 1) * lookup::DAY)
         })),
         Cause::Offline(subscribed) => &Refusal::Offline(subscribed || facts.subscription.is_some()),
+        Cause::Timeout(wait) => &Refusal::Timeout(wait),
         Cause::Tools => &Refusal::Tools,
         _ => &Refusal::Unavailable,
     };

@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError } from "@/lib/api";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { MarketProvider, MarketProviderDailySupply } from "@/lib/types";
-import { percent, type Words } from "@/components/market/daily/model";
+import { forcedRefundCount, forcedRefundText, percent, type Words } from "@/components/market/daily/model";
 import { InterruptionTag } from "@/components/market/daily/tag";
 import { isSeatLink, marketTarget } from "@/components/market/daily/route";
 import {
@@ -129,6 +129,44 @@ const translate = (locale: "en" | "zh-CN") => (key: MessageKey, values?: Message
   interpolate(messages[locale][key], values);
 const zh = translate("zh-CN");
 const en = translate("en");
+
+test("only public admin and timeout refunds appear on cards, provider rows and standings", () => {
+  const claims = { total: 10, sellerRefunds: 4, adminRefunds: 0, timeouts: 1, rejected: 3, medianResponseMs: 80571 };
+  assert.equal(forcedRefundCount({ pending: true }), undefined);
+  assert.equal(forcedRefundCount({ pending: false }), undefined);
+  assert.equal(forcedRefundCount({ ...claims, timeouts: 0 }), 0);
+  assert.equal(forcedRefundCount(claims), 1);
+  assert.equal(forcedRefundCount({ ...claims, adminRefunds: 2 }), 3);
+  for (const t of [zh, en]) {
+    for (const count of [undefined, 0]) {
+      assert.equal(forcedRefundText(count, t), null);
+      assert.equal(forcedRefundText(count, t, "providerStanding"), null);
+    }
+  }
+  for (const count of [1, 3]) {
+    const line = `${count} forced refund${count === 1 ? "" : "s"} in 90 days`;
+    assert.equal(forcedRefundText(count, en), line);
+    assert.equal(forcedRefundText(count, en, "providerStanding"), `${line}. Buyers can see this on the Providers page.`);
+    assert.equal(forcedRefundText(count, zh), `90 天内 ${count} 次被判退或超时退款`);
+    assert.equal(forcedRefundText(count, zh, "providerStanding"), `90 天内 ${count} 次被判退或超时退款，买家在供应商页能看到。`);
+  }
+});
+
+test("the score measures activation and the Share record is for reference", () => {
+  const counts = { successes: 50, total: 51 };
+  assert.equal(zh("providers.fulfillmentValue", counts), "开通成功 50/51");
+  assert.equal(en("providers.fulfillmentValue", counts), "50/51 activated");
+  assert.equal(zh("providers.quality"), "开通成功");
+  assert.equal(en("providers.quality"), "Activated");
+  assert.equal(zh("providers.component.fulfillment"), "开通");
+  assert.equal(en("providers.component.fulfillment"), "Activation");
+  assert.match(zh("providers.method.window.fulfillment", { days: 90 }), /^开通看近 90 天/);
+  assert.match(en("providers.method.window.fulfillment"), /^Activation covers/);
+  assert.equal(zh("providers.method.recordNote"), "卖家记录里的续订和申诉只展示，不影响评分。");
+  assert.equal(en("providers.method.recordNote"), "Renewals and claims in the seller record are shown for reference and do not affect the score.");
+  assert.equal(zh("shareMarket.record.scope"), "Share 市场，最近 90 天，只算付费订阅");
+  assert.equal(en("shareMarket.record.scope"), "Share Market, last 90 days, paid subscriptions only");
+});
 
 function seller(service: number, down: number) {
   const row = provider("seller", { rankState: "ranked", rankPosition: 1, scoreBps: 8040 });

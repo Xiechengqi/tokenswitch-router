@@ -31,6 +31,13 @@ test("daily earnings show the UTC date, positive markets and the source calculat
   assert.equal(en.formula(item, format), "Gross $15.00 − refunds $1.00 − platform fee $1.30 = $12.70");
 });
 
+test("downtime payments have their own line with no extra fee", () => {
+  const item = { ...day.items[0], kind: "platform_cover", netUnits: "864000" };
+  assert.equal(zh.source(item), "平台停机补给你");
+  assert.equal(en.source(item), "Platform downtime payment");
+  assert.equal(zh.formula(item, units => roundWalletUnits(units, 2)), "+$0.10");
+});
+
 test("holds take precedence and only recorded credits show as credited", () => {
   assert.equal(zh.day(day).text, "1月2日 到账");
   assert.equal(en.day(day).text, "Arrives Jan 2");
