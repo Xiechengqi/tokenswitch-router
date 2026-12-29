@@ -106,9 +106,10 @@ fn sales_sql(seller: &str, time: &str) -> String {
 
 // Take the newest 30 before ranking by duration. Round off Julian-day noise
 // at millisecond precision so an exact minute never reads as under a minute.
+// A late payment delivered in one step has no waiting time to measure.
 const RELEASE_MINUTES: &str = "sample AS (
     SELECT round((julianday(delivered_at)-julianday(paid_at))*86400000) AS ms
-    FROM sales ORDER BY julianday(delivered_at) DESC,id DESC LIMIT 30
+    FROM sales WHERE delivered_at<>paid_at ORDER BY julianday(delivered_at) DESC,id DESC LIMIT 30
 ), ranked AS (
     SELECT ms,row_number() OVER (ORDER BY ms) AS i,count(*) OVER () AS n FROM sample
 )
@@ -176,7 +177,8 @@ fn seller_record(c: &Connection, seller: &str, time: &str) -> Result<SellerRecor
 fn order_fields(time: &str, owner: &str, admins: &str) -> String {
     format!(
         "'id',o.id,'faceMinor',o.face_minor,'quantity',o.quantity,'priceMinor',o.price_minor,'currency',o.currency,'multiplierBps',o.multiplier_bps,'fxRateMicros',o.fx_rate_micros,'method',o.method,'state',o.state,'deadline',o.deadline,'createdAt',o.created_at,'version',o.version,'lateState',o.late_state,'role',CASE WHEN o.buyer=?1 THEN 'buyer' WHEN o.seller=?1 THEN 'seller' ELSE 'handler' END,\
-'stage',CASE WHEN o.state='paid' AND {expired} THEN 'seller_overdue' \
+         'reopenedFrom',o.reopened_from,'reopenedAs',(SELECT r.id FROM market_voucher_orders r WHERE r.reopened_from=o.id AND r.buyer=o.buyer AND r.seller=o.seller),\
+         'reference',{REFERENCE},'stage',CASE WHEN o.state='paid' AND {expired} THEN 'seller_overdue' \
 WHEN o.state='awaiting_payment' THEN 'awaiting_payment' WHEN o.state='paid' THEN 'seller_check' WHEN o.state='disputed' THEN 'handler' \
 WHEN o.late_state='open' THEN 'late_review' END,\
 'sellerOverdue',json(CASE WHEN {overdue} THEN 'true' ELSE 'false' END),\
@@ -188,6 +190,7 @@ WHEN o.late_state='open' THEN 'late_review' END,\
         resolver = trust::resolver_sql("o.buyer", "o.seller", owner, admins)
     )
 }
+const REFERENCE: &str = "'VP'||upper(substr(coalesce(o.reopened_from,o.id),-14))";
 /// New orders need wallet outflows open; pausing transfers is the voucher
 /// market's emergency stop.
 fn market_open(w: &WalletPolicy) -> bool {
@@ -644,7 +647,7 @@ pub(super) fn get(
             Ok(page(json_rows(
                 c,
                 &format!(
-                    "SELECT json_object({}) FROM market_voucher_orders o WHERE {access} AND o.id<?2 AND (?3='' OR o.id=?3 OR o.listing_id=?3 OR EXISTS(SELECT 1 FROM market_voucher_order_items i WHERE i.order_id=o.id AND i.card_id=?3)) AND (?4='' OR (?4='buyer' AND o.buyer=?1) OR (?4='seller' AND o.seller=?1)) ORDER BY o.id DESC LIMIT 51",
+                    "SELECT json_object({}) FROM market_voucher_orders o WHERE {access} AND o.id<?2 AND (?3='' OR o.id=?3 OR o.listing_id=?3 OR {REFERENCE}=upper(?3) OR EXISTS(SELECT 1 FROM market_voucher_order_items i WHERE i.order_id=o.id AND i.card_id=?3)) AND (?4='' OR (?4='buyer' AND o.buyer=?1) OR (?4='seller' AND o.seller=?1)) ORDER BY o.id DESC LIMIT 51",
                     order_fields("?5", "?6", "?7")
                 ),
                 params![user, before, q.search, q.role, time, resolvers.owner, resolvers.admins_json],
@@ -657,7 +660,10 @@ pub(super) fn get(
                 "(o.buyer=?1 OR o.seller=?1)"
             };
             let payment_visible = "(o.state='awaiting_payment' AND julianday(o.deadline)>julianday(?3)) OR o.state IN('paid','disputed') OR o.late_state='open'";
-            let mut value=json_rows(c,&format!("SELECT json_object({},'instructions',CASE WHEN {payment_visible} THEN o.instructions END,'qr',CASE WHEN {payment_visible} THEN o.qr END,'reference','VP'||upper(substr(o.id,-14))) FROM market_voucher_orders o WHERE {access} AND o.id=?2",order_fields("?3","?4","?5")),params![user,q.id,time,resolvers.owner,resolvers.admins_json])?.into_iter().next().ok_or_else(missing)?;
+            let mut value=json_rows(c,&format!("SELECT json_object({},'instructions',CASE WHEN {payment_visible} THEN o.instructions END,'qr',CASE WHEN {payment_visible} THEN o.qr END) FROM market_voucher_orders o WHERE {access} AND o.id=?2",order_fields("?3","?4","?5")),params![user,q.id,time,resolvers.owner,resolvers.admins_json])?.into_iter().next().ok_or_else(missing)?;
+            if !admin {
+                orders::reopen_preview(c, &q.id, resolvers, time, &mut value)?;
+            }
             value["restricted"] = json!(orders::restriction(c, &q.id)?.is_some());
             if admin {
                 value["parties"]=json_rows(c,"SELECT json_object('buyer',b.email_normalized,'seller',s.email_normalized) FROM market_voucher_orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller WHERE o.id=?1",params![q.id])?.into_iter().next().ok_or_else(missing)?;

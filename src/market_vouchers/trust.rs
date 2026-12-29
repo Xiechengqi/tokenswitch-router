@@ -232,29 +232,32 @@ impl Restriction {
     }
 }
 
-/// An unresolved false-payment decision stops new purchases until it is
-/// corrected. Reaching the unpaid limit within 24 hours stops them for the
-/// cooldown, counted from the strike that reached it.
-fn restricted_tx(c: &Connection, user: &str, time: &str) -> Result<Option<Restriction>, AppError> {
-    let false_payment: bool = c
-        .query_row(
+pub(super) fn false_payment_tx(c: &Connection, user: &str) -> Result<bool, AppError> {
+    c.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_financial_risk_events e WHERE e.kind=?2 AND e.subject_id=?1
                 AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r WHERE r.kind=?3 AND r.subject_id=e.subject_id AND r.object_id=e.id))",
             params![user, FALSE_PAYMENT, FALSE_PAYMENT_CLEARED],
             |r| r.get(0),
         )
-        .storage()?;
-    if false_payment {
+        .storage()
+}
+
+/// A reopened payment excuses the original strike only until the cards are
+/// returned. Exclude it both as a cooldown start and from the rolling count.
+fn restricted_tx(c: &Connection, user: &str, time: &str) -> Result<Option<Restriction>, AppError> {
+    if false_payment_tx(c, user)? {
         return Ok(Some(Restriction::FalsePayment));
     }
     let latest: Option<String> = c
         .query_row(
             "SELECT e.created_at FROM market_financial_risk_events e
              WHERE e.subject_id=?1 AND e.kind=?3
+               AND NOT EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.reopened_from=e.object_id AND o.state IN('paid','disputed','delivered'))
                AND julianday(e.created_at)>julianday(?2)-?4/24.0
                AND julianday(e.created_at)<=julianday(?2)
                AND (SELECT COUNT(*) FROM market_financial_risk_events s
                     WHERE s.subject_id=e.subject_id AND s.kind=e.kind
+                      AND NOT EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.reopened_from=s.object_id AND o.state IN('paid','disputed','delivered'))
                       AND julianday(s.created_at)>julianday(e.created_at)-1
                       AND julianday(s.created_at)<=julianday(e.created_at))>=?5
              ORDER BY julianday(e.created_at) DESC LIMIT 1",
