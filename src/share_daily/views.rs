@@ -478,13 +478,17 @@ fn summary(
         view["everUsed"] = json!(usage::ever_used(c, s)?);
         let mut setting = overflow(c, s, ts)?;
         if !setting.is_null() {
-            let limit = if outage.is_some() {
+            let account = if outage.is_some() {
                 limits::account_limit_tx(c, &s.share, ts)?
             } else {
                 None
-            };
-            setting["accountLimited"] = json!(limit.as_ref().is_some_and(|l| l.interrupted));
-            if let Some(limit) = limit {
+            }
+            .filter(|a| a.interrupted);
+            let limited = account.filter(|a| a.reason == limits::AccountReason::Limit);
+            setting["accountLimited"] = json!(limited.is_some());
+            setting["accountUnavailable"] =
+                json!(account.is_some_and(|a| a.reason == limits::AccountReason::Login));
+            if let Some(limit) = limited {
                 view["outageResetMs"] = json!(limit.reset);
             }
             view["overflow"] = setting;

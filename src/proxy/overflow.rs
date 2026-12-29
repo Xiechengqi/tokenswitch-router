@@ -1,11 +1,14 @@
 //! A Share refusal is a candidate, never a purchase. Only the outer HTTP
 //! handler consumes it, once the Share permits and routing loop are finished.
 use super::*;
-use crate::share_daily::usage::{self, Continuation, Overflow, Reason};
+use crate::share_daily::usage::{
+    self, AccountCheck, AccountReason, Continuation, Overflow, Reason,
+};
 use axum::http::request::Parts;
 
 pub(super) const OFFLINE: &str = "share_offline";
 pub(super) const ACCOUNT: &str = "share_account_limited";
+pub(super) const ACCOUNT_UNAVAILABLE: &str = "share_account_unavailable";
 
 pub(super) const CODE: &str = "value_quota_exhausted";
 const UNSUPPORTED: &str = "The Token Market does not support this endpoint.";
@@ -137,6 +140,29 @@ async fn lookup(
     })
 }
 
+fn account_lookup<'a>(
+    state: &'a ServerState,
+    (share, buyer, email): (&'a str, &'a str, &'a str),
+    check: AccountCheck,
+) -> futures_util::future::BoxFuture<'a, Continuation> {
+    Box::pin(async move {
+        let c = state.store.conn.lock().await;
+        usage::continuation_tx(
+            &c,
+            share,
+            buyer,
+            email,
+            Reason::Account,
+            check,
+            Utc::now().timestamp_millis(),
+        )
+        .unwrap_or_else(|e| {
+            warn!(error=%e, "Share account continuation unavailable");
+            Continuation::default()
+        })
+    })
+}
+
 // A capped key may spend the subscription quota, never the buyer's wallet.
 // Keep the early quota refusal, but never pass a grant to the response handlers.
 pub(super) async fn quota(
@@ -247,30 +273,33 @@ pub(super) async fn no_route(
     .await
 }
 
-/// A live route in cooldown cannot be probed here. Only a reported limit with
-/// a future reset can stand in for a fresh refusal. Buying still needs an outage.
+/// A skipped Share needs either a known future reset or a matching 401
+/// observation. Buying still needs an outage and fresh authorization.
 pub(super) async fn unavailable(
     state: &ServerState,
     parts: &Parts,
     raw: Bytes,
     ip: &str,
     binding: Binding,
-    breaker_open: bool,
+    cooldown: Option<&str>,
 ) -> Option<Response> {
     if state.proxy.route_by_share_id(&binding.id).await.is_none() {
         return Some(no_route(state, parts, Body::from(raw), ip, binding).await);
     }
-    if !breaker_open {
-        return None;
-    }
+    let check = match cooldown? {
+        "unauthorized" => AccountCheck::UnauthorizedCooldown,
+        _ => AccountCheck::Refusal(429),
+    };
     let actor = &parts.extensions.get::<UnifiedIdentity>()?.actor;
     let ids = (
         binding.id.as_str(),
         actor.user_id.as_str(),
         actor.email.as_str(),
     );
-    let result = lookup(state, ids.0, ids.1, ids.2, Reason::Account).await;
-    let mut limit = result.account.filter(|a| a.reset.is_some())?;
+    let result = account_lookup(state, ids, check).await;
+    let mut limit = result
+        .account
+        .filter(|a| a.reason == AccountReason::Login || a.reset.is_some())?;
     authorize(state, parts, &mut Body::from(raw.clone()), ip, &binding)
         .await
         .ok()?;
@@ -293,12 +322,20 @@ fn account_candidate(r: &Response) -> bool {
     use crate::route_breaker::claude::Limit;
     let status = r.status();
     let headers = r.headers();
-    if !matches!(status.as_u16(), 402 | 429)
+    if !matches!(status.as_u16(), 401 | 402 | 403 | 429)
         || matches!(
             r.extensions().get::<Limit>(),
             Some(Limit::Model | Limit::Request)
         )
         || r.extensions().get::<TunnelFailure>().is_some()
+    {
+        return false;
+    }
+    if matches!(status.as_u16(), 401 | 403)
+        && (share_abuse_signal(status, headers).is_some()
+            || r.extensions()
+                .get::<crate::request_moderation::feedback::Signal>()
+                .is_some())
     {
         return false;
     }
@@ -323,8 +360,8 @@ pub(super) async fn client(
     (share, buyer, email): (Option<&str>, Option<&str>, Option<&str>),
     allow_overflow: bool,
 ) -> Response {
-    if long_answer::committed(parts)
-        || !account_candidate(&r)
+    if !account_candidate(&r)
+        || (long_answer::committed(parts) && !matches!(r.status().as_u16(), 401 | 403))
         || parts
             .extensions
             .get::<crate::token_market::Dispatch>()
@@ -353,11 +390,22 @@ async fn account(
     (share, buyer, email): (&str, &str, &str),
     allow_overflow: bool,
 ) -> Response {
-    let result = lookup(state, share, buyer, email, Reason::Account).await;
+    let ids = (share, buyer, email);
+    let status = r.status().as_u16();
+    let result = account_lookup(state, ids, AccountCheck::Refusal(status)).await;
     let Some(mut limit) = result.account else {
         return r;
     };
-    limit.offer &= allow_overflow;
+    if status == 403 && !refusals::account_forbidden(&mut r).await {
+        return r;
+    }
+    let path = parts.uri.path();
+    let eligible = allow_overflow
+        && !long_answer::committed(parts)
+        && parts.extensions.get::<responses_ws::Turn>().is_none()
+        && is_text_metric_request(&parts.method, path)
+        && !is_token_count_path(path);
+    limit.offer &= eligible || (allow_overflow && limit.reason == AccountReason::Limit);
     // Drain the refusal through the Share observers before any purchase.
     // A broken stream is never replayed.
     let complete = axum::body::to_bytes(
@@ -366,19 +414,8 @@ async fn account(
     )
     .await
     .is_ok();
-    let r = refusals::tag(
-        r,
-        parts,
-        (share, buyer, email),
-        refusals::Cause::Account(limit),
-    );
-    let path = parts.uri.path();
-    let Some(grant) = result.grant.filter(|_| {
-        complete
-            && allow_overflow
-            && is_text_metric_request(&parts.method, path)
-            && !is_token_count_path(path)
-    }) else {
+    let r = refusals::tag(r, parts, ids, refusals::Cause::Account(limit));
+    let Some(grant) = result.grant.filter(|_| complete && eligible) else {
         return r;
     };
     let context = parts.extensions.get::<Arc<BodyContext>>().unwrap();

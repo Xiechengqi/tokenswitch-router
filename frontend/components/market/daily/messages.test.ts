@@ -323,3 +323,38 @@ test("daily offers and groups show the buyer's next step in both languages", () 
     }
   }
 });
+
+test("unavailable account cards and notifications show the action but no private cause or reset", () => {
+  const s: Subscription = { ...active, outageReason: "account", outageResetMs: 8,
+    overflow: { accountUnavailable: true, revision: 1, limitUsd: 5, spentUnits: "8640000" } };
+  for (const locale of ["zh-CN", "en"] as const) {
+    const cn = locale === "zh-CN";
+    const w = cn ? zh : en;
+    const t: Parameters<typeof continuationMessage>[2] = (key, values) => interpolate(messages[locale][key], values);
+    const title = cn ? /卖家的账号暂时不可用/ : /seller's account.*temporarily unavailable/;
+    assert.equal(t("shareMarket.overflow.account"), cn ? "卖家的账号用不了时也继续（限额用完、登录失效）"
+      : "Also continue when the seller's account can't be used (limit reached or signed out)");
+    for (const [state, expected] of [
+      ["running", cn ? /正在按量继续.*\$1.*\$5/ : /Paying as you go.*\$1.*\$5/],
+      ["balance", cn ? /余额不足/ : /Balance too low/],
+      ["limit", cn ? /按量已达上限/ : /spending limit reached/],
+      ["unsold", cn ? /暂无货源/ : /No supplier/],
+      ["off", cn ? /请求会失败/ : /Requests will fail/],
+    ] as const) {
+      const card = continuationMessage(s, state, t, w, () => "reset time");
+      assert.match(card.title, title);
+      assert.match(card.title, expected);
+      assert.match(card.detail, cn ? /停用期间按时长退款/ : /refunded for downtime/);
+      assert.doesNotMatch(card.title + card.detail, /登录|预计|重置|reset time|signed out|offline|official limit/);
+    }
+    for (const overflowLimitUsd of [0, 5]) {
+      const p = { role: "buyer", reason: "account", share: "studio", overflowLimitUsd };
+      const notice = outageMessage("share_daily_down", p, w)!;
+      assert.match(notice.title, title);
+      assert.match(notice.detail, overflowLimitUsd ? /\$5/ : cn ? /打开按量继续，程序不停/ : /Turn on pay-as-you-go/);
+      assert.doesNotMatch(notice.detail, /登录|预计|重置|signed out|offline|reset/);
+    }
+    const other = outageMessage("share_daily_down", { role: "buyer", reason: "account" }, w)!;
+    assert.doesNotMatch(other.detail, /已自动按量继续|打开按量继续|started automatically|Turn on pay-as-you-go/);
+  }
+});

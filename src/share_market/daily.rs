@@ -294,19 +294,19 @@ pub(crate) fn model_unavailable_since_tx(
 fn account_quota(
     metadata: &AppMetadata,
     app: &str,
-) -> (Option<crate::models::ShareUpstreamQuota>, bool) {
+) -> (Option<crate::models::ShareUpstreamQuota>, bool, bool) {
     let Some(id) = metadata
         .bindings
         .get(app)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     else {
-        return (None, false);
+        return (None, false, false);
     };
     let candidates = app_provider_candidates(&metadata.providers, app);
     let bound = candidates.iter().find(|p| p.id == id);
     if !candidates.is_empty() && bound.is_none() {
-        return (None, false);
+        return (None, false, false);
     }
     let runtime = app_runtime(&metadata.runtimes, app);
     let blocked = runtime.and_then(|p| p.quota_blocked) == Some(true)
@@ -319,7 +319,11 @@ fn account_quota(
     .flatten()
     .max_by_key(|q| q.queried_at)
     .cloned();
-    (quota, blocked)
+    let auth_failed = !blocked
+        && !bound.is_some_and(|p| !p.enabled)
+        && (provider_auth_failed(runtime.and_then(|p| p.health.as_ref()))
+            || provider_auth_failed(bound.and_then(|p| p.health.as_ref())));
+    (quota, blocked, auth_failed)
 }
 
 /// Only the bound runtime's public model ID may appear in a buyer's curl example.
@@ -369,6 +373,7 @@ pub(crate) struct DailyShare {
     pub capability: Option<ShareMarketAppCapability>,
     pub quota: Option<crate::models::ShareUpstreamQuota>,
     pub quota_blocked: bool,
+    pub authentication_failed: bool,
     pub tokens_exhausted: bool,
     /// Brand and logo as any visitor may see them.
     pub identity: crate::provider_presentation::PublicProviderIdentity,
@@ -416,7 +421,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         return Ok(None);
     };
     let metadata = AppMetadata::parse(&bindings, runtimes.as_deref(), providers.as_deref());
-    let (quota, quota_blocked) = account_quota(&metadata, &app);
+    let (quota, quota_blocked, authentication_failed) = account_quota(&metadata, &app);
     let capability = app_capabilities(&metadata, &app, false)
         .into_iter()
         .find(|capability| capability.app == app);
@@ -430,6 +435,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         capability,
         quota,
         quota_blocked,
+        authentication_failed,
         tokens_exhausted,
         identity: metadata.public_identity(),
     }))

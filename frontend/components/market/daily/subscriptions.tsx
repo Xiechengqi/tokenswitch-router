@@ -28,7 +28,7 @@ import { Switch } from "./switch";
 import { SpeedLine } from "./speed";
 import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { buyerCause, changeText, continuationMessage, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
-import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, enableContinuation, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, searchStatus, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, continuationReason, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, enableContinuation, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, searchStatus, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
@@ -182,7 +182,7 @@ function CardHeader({ s, changed, tag, children }: {
         )}
       </p>
       <MaintenanceLine plan={s.maintenance} />
-      {s.overflow?.accountLimited ? null : s.outage && s.outageReason === "quota" ? (
+      {continuationReason(s) === "account" ? null : s.outage && s.outageReason === "quota" ? (
         !subscriptionOutage(s, w, clock.at) && <span className="text-xs leading-5 text-amber-800">{buyerCause("quota", w, s.outageResetMs, clock.at)}</span>
       ) : <LimitLine source={s} />}
       {connect && !called && firstUse(s) && (
@@ -291,6 +291,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   const unsold = unsoldModels(s.models, market.data?.models);
   const halt = overflowHalt(overflow, s.models, unsold);
   const fallback = outageContinuation(s, halt);
+  const showSettingOnly = interrupted && (overflow?.accountUnavailable || !continuationReason(s));
   const notice = fallback && fallback !== "prompt" && quota !== "exhausted" ? continuationMessage(s, fallback, t, w, clock.at) : null;
   const continuing = (paid && !halt) || fallback === "running";
   const spent = money(overflow?.spentUnits ?? 0);
@@ -499,13 +500,13 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
             ) : null}
             {overflow && (
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                <span className={sub}>{t("shareMarket.overflow.title")}</span>
+                <span className={sub}>{showSettingOnly ? w("按量设置", "Pay-as-you-go settings") : t("shareMarket.overflow.title")}</span>
                 <Button size="sm" variant="outline" className="h-9" onPress={() => setSettings(true)}>
-                  {limit ? t("shareMarket.overflow.summary", { limit }) : t("shareMarket.overflow.stop")}
+                  {!limit ? t("shareMarket.overflow.stop") : showSettingOnly ? w(`每天最多 $${limit}`, `Up to $${limit}/day`) : t("shareMarket.overflow.summary", { limit })}
                 </Button>
               </div>
             )}
-            {fallback === "prompt" && (
+            {!showSettingOnly && fallback === "prompt" && (
               <div className="flex flex-wrap items-center gap-2 text-xs text-amber-900">
                 {t(overflow?.outage ? "shareMarket.overflow.accountPrompt" : overflow?.account ? "shareMarket.overflow.outagePrompt" : "shareMarket.overflow.bothPrompt")}
                 <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={enableOutage}>{t("shareMarket.overflow.open")}</Button>

@@ -7,7 +7,7 @@ import { routingDrafts } from "@/lib/model-routing-session";
 import { routeTargetViews, type RouteTargetState } from "@/lib/model-routing-view";
 import { primaryShareAccountApp } from "@/lib/share-app";
 import type { ModelRoutingApp, ReplaceUserModelRoutingRequest, UserModelRoutingResponse as Profile } from "@/lib/types";
-import { dailyQuotaState, DAY, family, type Subscription } from "./model";
+import { continuationReason, dailyQuotaState, DAY, family, type Subscription } from "./model";
 
 export function subscriptionApp(s: Subscription, profile: Profile) {
   const share = profile.eligibleShares.find(item => item.shareId === s.shareId);
@@ -98,7 +98,7 @@ export async function saveGateway(profile: Profile, app: ModelRoutingApp, ids: s
 export function subscriptionQuota(s: Subscription, now: number) {
   if (s.status !== "active" || s.whole || !(s.resetsAtMs > now)) return "normal";
   const quota = dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd);
-  return !s.outage || (s.overflow?.accountLimited && quota === "exhausted") ? quota : "normal";
+  return !s.outage || (continuationReason(s) === "account" && quota === "exhausted") ? quota : "normal";
 }
 
 export function needsAttention(s: Subscription, now: number) {

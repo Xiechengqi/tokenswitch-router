@@ -4530,7 +4530,15 @@ async fn execute_resolved_model_route(
                 body_bytes.clone(),
                 &ip,
                 binding,
-                attempt.outcome == "breaker_open",
+                if attempt.outcome == "breaker_open" {
+                    state
+                        .store
+                        .route_breakers
+                        .scoped_cooldown(&resolution.route_id, &target_scope, id)
+                        .map(|cooldown| cooldown.reason)
+                } else {
+                    None
+                },
             ))
             .await
             else {
