@@ -674,7 +674,21 @@ Server 发出最终 applied ACK 前须将其写入绑定原 Router URL／install
 
 卖家可对上架或尚未送达的本机同步意图调用 `POST /v1/client-market/online/installations/:id/retry`，重新调度同一序号。
 
-卖家登录后可通过 `GET /v1/client-market/online/seller-inventory` 查看当前上架项和自己售出的租约。`items` 包含 ID、名称、状态、成交月价、完整租户邮箱、授权到期时间和可选的 `terminationId`。`listingId` 指向该卖家仍可管理的物理上架项。买家租约投影还包含 `createdAt,activatedAt,cyclePriceMinor,country,autoRenew,periodEnd,holdStatus` 及访问事件的 `count`。开通成功的站内通知以租约为单位幂等投递。
+卖家登录后可通过 `GET /v1/client-market/online/seller-inventory` 查看当前上架项和自己售出的租约。`items` 包含 ID、名称、状态、本期月价、仅卖家可见的租户邮箱、已付租期结束时间和可选的 `terminationId`。`listingId` 指向该卖家仍可管理的物理上架项。买家租约投影还包含 `createdAt,activatedAt,cyclePriceMinor,country,autoRenew,paidThrough,holdStatus` 及访问事件的 `count`。开通成功的站内通知以租约为单位幂等投递。
+
+**Client 月租价格与到期收回**
+
+金额为美元分，租约中的日期为 Unix 秒。卖家库存、租客列表及个人租约详情以合约 `cyclePriceMinor` 显示本期价格，无合约时读取原报价。付费月租可返回 `nextPriceMinor`、`followingMonthAt`（再下一期起点）和 `priceChange`。后者为空或包含 `priceMinor,version,agreedAt,effectiveAt,effectiveSequence`。版本是不透明字符串。涨价需要同意，`agreedAt` 为空且已到下一次扣款要用新价时，`nextPriceMinor` 和 `nextChargeAt` 为空。`endingAt` 给出租约将结束的时间。
+
+| 请求 | 权限与效果 |
+| --- | --- |
+| `PATCH /v1/client-market/online/installations/:id/listing` | 卖家提交 `cyclePriceMinor,freeDays,trialHours,title`。附带 `priceChange:{leaseId,expectedVersion,effectiveAt}` 时，同一事务内把新月租用于指定租约。首次改价传空版本。服务端重算生效时间，涨价不足七天顺延一个月。免费、自租、未付首月、退租中或收回中不可改。 |
+| `POST /v1/client-market/online/leases/:id/price-change/withdraw` | 仅卖家可提交 `{priceMinor,version}` 撤回。修改已同意的报价只能调低。每次修改金额都须重新确认涨价。 |
+| `PUT /v1/market-wallet/contracts/:id/renewal` | 仅买家可提交 `{expectedPolicy,autoRenew,priceChange:{priceMinor,version}}`。同意时传 `autoRenew:true`，原设置为 `automatic` 时也可同意。原设置为 `manual` 且有待生效价时，重新开启必须携带该报价。传 `false` 关闭续费并撤销同意。版本、金额或日期已变化时返回 409，刷新后再确认。 |
+| `POST /v1/client-market/online/leases/:id/reclaim` | 卖家提交 `{mode,reason,note,denyFutureAccess,unlistAfter}`。新增 `period_end`，只接受还剩超过 72 小时的付费月租。存为 `notice`，`reclaimEffectiveAt` 为本期结束时间，同时关闭续费并撤回改价。`notice` 和 `immediate` 保留原规则。 |
+| `POST /v1/client-market/online/leases/:id/reclaim/cancel` | 卖家在收回前取消，恢复原自动续费和试用后选择，已撤回的改价不恢复。 |
+
+涨价通知 `client_price_increase` 必达，降价和撤回使用 `client_price_changed`。同意或反悔给卖家站内通知 `client_price_decision`。未同意时到期提醒 `client_lease_expiring` 携带 `term=price`。到期未同意的结束原因是 `client_price_unconfirmed`。涨价后租客主动退租时，预览的 `priceWaiver` 表示免补偿，结束原因是 `client_price_increase`。
 
 退租先调用 `POST /v1/client-market/clients/:leaseId/termination-preview`，再向 `POST /v1/client-market/online/leases/:leaseId/end` 提交 `{previewId,reason,claim}`。回执中的 `terminationId` 定位唯一的赔付、争议和审计记录。确认后公网访问立即失效；处于 `ending`、`cleaning` 的 installation 继续被原租约占用。历史事件和回执保留，Client 证明已恢复 owner 工作区后才能再租。
 
@@ -799,7 +813,7 @@ v3 按服务质量、有效选择、履约、供给广度分别计 45%、30%、1
 
 Share 与 Client Host 付费报价冻结商品条款及资金需求。提交只接受当前钱包报价，余额竞争或报价过期要求刷新，不回退到商家直付。报价不冻结资金；提交在 Immediate 事务内创建唯一合同并冻结开通款。远端服务确认后才扣款，不确定失败保留 hold，清理确认后幂等结算与释放。
 
-月租取消仅关闭续费并保留当期服务，试用、按秒和暂停服务走立即清理。续费通过 GET/PUT /v1/market-wallet/contracts/:id/renewal 管理，校验 buyer 与 expectedPolicy。试用 Share 也返回买家私有 walletContract，公开投影清除钱包合同与争议信息。改价只影响新报价，不改写既有合同。
+月租取消仅关闭续费并保留当期服务，试用、按秒和暂停服务走立即清理。续费通过 GET/PUT /v1/market-wallet/contracts/:id/renewal 管理，校验 buyer 与 expectedPolicy。试用 Share 也返回买家私有 walletContract，公开投影清除钱包合同与争议信息。Client 改挂售价默认只影响新报价。另选当前租户的新月租时，先按上表确认，扣款成功后才更新合约。
 
 Host 历史从月租扣款与按秒 posting batch 计算 chargesMinor、refundedMinor 与 netChargesMinor，履约分账不重复计入消费。未履约款只回平台余额，不提供现金退款。卖家收入满 7 天自动入余额，冻结部分等解冻后到账，无提现或手动转入 API。
 

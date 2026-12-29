@@ -247,7 +247,9 @@ fn apply_manual_credit_tx(
         conn,
         order_id,
         actor,
-        gateway,
+        gateway.settled_amount.as_deref(),
+        gateway.confirmations.unwrap_or(0),
+        gateway.paid_at.as_deref(),
         &chain,
         &token,
         &tx_hash,
@@ -271,11 +273,13 @@ fn apply_manual_credit_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn post_manual_credit_tx(
+pub(super) fn post_manual_credit_tx(
     conn: &Connection,
     order_id: &str,
     actor: &str,
-    gateway: &GatewayOrder,
+    settled_amount: Option<&str>,
+    confirmations: i64,
+    paid_at: Option<&str>,
     chain: &str,
     token: &str,
     tx_hash: &str,
@@ -300,8 +304,8 @@ fn post_manual_credit_tx(
             chain,
             token,
             tx_hash,
-            gateway.settled_amount.clone().unwrap_or(settled),
-            gateway.confirmations.unwrap_or(0),
+            settled_amount.unwrap_or(&settled),
+            confirmations,
             receipt_fingerprint,
             time
         ],
@@ -326,13 +330,7 @@ fn post_manual_credit_tx(
              SET status = 'credited', credited_journal_id = ?2, paid_at = ?3, updated_at = ?4,
                  next_reconcile_at = NULL, reconcile_hint_pending = 0
              WHERE id = ?1 AND updated_at = ?5 AND status != 'credited'",
-            params![
-                order_id,
-                journal.id,
-                gateway.paid_at,
-                time,
-                snapshot.updated_at
-            ],
+            params![order_id, journal.id, paid_at, time, snapshot.updated_at],
         )
         .map_err(db_error("mark manual top-up credited"))?;
     if changed != 1 {
@@ -625,7 +623,7 @@ pub(super) fn perpay_reversal_tx(
     input: &ReverseRequest,
     time: &str,
 ) -> Result<ReverseView, AppError> {
-    if !super::perpay::is_order(conn, order_id)? {
+    if !super::perpay::is_order_or_correction(conn, order_id)? {
         return Err(AppError::Conflict("PerPay order required".into()));
     }
     reverse_tx(conn, order_id, actor, input, time, true)

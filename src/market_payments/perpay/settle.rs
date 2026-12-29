@@ -31,8 +31,23 @@ pub(super) fn pause(c: &Connection, cl: &Client, reason: &str) -> Result<(), App
     }
     Ok(())
 }
+/// Money arrived for an order that was already closed as unpaid.
+const LATE_PAYMENT: &str = "topup_perpay_unexpected_order";
+
 pub(super) fn hold(c: &Connection, o: &Local, reason: &str) -> Result<(), AppError> {
-    if o.review.as_deref() == Some(reason) {
+    if o.review.as_deref() == Some(reason)
+        || o.refunded
+        || (o.status == "cancelled"
+            && o.resolved > 0
+            && !(o.disputed && reason == "perpay_disputed")
+            && reason != LATE_PAYMENT)
+        || (o.resolved > 0
+            && o.credited()
+            && !matches!(
+                reason,
+                "perpay_disputed" | "perpay_external_refund" | "perpay_refund_or_amount_conflict"
+            ))
+    {
         return Ok(());
     }
     let time = now();
@@ -41,15 +56,15 @@ pub(super) fn hold(c: &Connection, o: &Local, reason: &str) -> Result<(), AppErr
         params![o.id, reason],
     )
     .map_err(db_error("hold PerPay payment"))?;
-    hold_topup_verification_failure_tx(c, &o.id, reason, &time)?;
-    if o.status != "credited" {
+    hold_topup_verification_failure_tx(c, o.target(), reason, &time)?;
+    if !o.credited() {
         notify_topup_tx(c, &o.id, "topup_review_required", &time)?;
     }
     enqueue_owner_signal_tx(
         c,
         "topup_reconcile_failing",
         "topup",
-        &o.id,
+        o.target(),
         json!({"summary":format!("PerPay {} requires review ({reason})",o.number)}),
         &time,
     )?;
@@ -162,13 +177,29 @@ pub(super) fn apply(
     if lookup {
         observe(c, o, v, &hash)?;
     }
+    // Preserve the remote history after a decision. Only a new withdrawal,
+    // refund, reconfirmation or late payment can reopen the review.
+    if o.refunded || o.resolved >= v.version {
+        return Ok(false);
+    }
+    if o.resolved > 0 && is_final_topup_status(&o.status) {
+        if lookup {
+            if (o.disputed && v.payment.status == "CONFIRMED")
+                || (o.credited() && !o.disputed && v.payment.status == "DISPUTED")
+            {
+                hold(c, o, "perpay_disputed")?;
+            } else if !o.credited() && v.payment.status == "CONFIRMED" {
+                hold(c, o, LATE_PAYMENT)?;
+            } else if o.credited() && !o.refund_seen && v.refund.status != "NONE" {
+                hold(c, o, "perpay_refund_or_amount_conflict")?;
+            }
+        }
+        return Ok(false);
+    }
     if o.never_created {
         // A late receipt contradicts a definitive rejection. Keep the actual
         // remote binding, but require an Owner to reconcile the unexpected payment.
-        hold(c, o, "topup_perpay_unexpected_order")?;
-        return Ok(false);
-    }
-    if o.resolved >= v.version {
+        hold(c, o, LATE_PAYMENT)?;
         return Ok(false);
     }
     if v.payable_amount_cents != o.fen {
@@ -268,6 +299,42 @@ pub(super) struct Approval<'a> {
     pub reason: &'a str,
 }
 
+pub(super) fn credit_block(
+    c: &Connection,
+    o: &Local,
+    v: &Order,
+    gross: i64,
+    time: &str,
+    preview: bool,
+) -> Result<Option<&'static str>, AppError> {
+    if o.credited() || o.refunded || c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_perpay_receipts WHERE merchant_fingerprint=?1 AND gateway_id=?2)
+            OR EXISTS(SELECT 1 FROM market_topup_receipts WHERE chain='perpay' AND tx_id=?2)",
+        params![o.merchant,v.order_id], |r|r.get::<_,bool>(0),
+    ).map_err(db_error("check PerPay receipt reuse"))? {
+        return Err(conflict());
+    }
+    if let Err(e) = crate::market_reconcile::ensure_finance_scopes_safe_tx(
+        c,
+        &[crate::market_reconcile::FinanceScope::User(&o.user)],
+    ) {
+        return if preview && crate::market_reconcile::is_finance_hold(&e) {
+            Ok(Some("frozen"))
+        } else {
+            Err(e)
+        };
+    }
+    if let Some(why) =
+        crate::market_risk::assess_settlement_tx(c, &o.id, &o.channel, gross, time, !preview)?
+    {
+        if !preview {
+            hold(c, o, why)?;
+        }
+        return Ok(Some("risk"));
+    }
+    Ok(None)
+}
+
 pub(super) fn credit(
     c: &Connection,
     o: &Local,
@@ -283,7 +350,7 @@ pub(super) fn credit(
         || v.payable_amount_cents != o.fen
         || v.payment.status != "CONFIRMED"
         || v.refund.status != "NONE"
-        || v.received_amount_cents.is_none_or(|n| n <= 0)
+        || v.received_amount_cents.is_none_or(|n| n < o.fen)
         || v.received_amount_cents != v.payment.received_amount_cents
         || o.notified > v.version
         || o.verified > v.version
@@ -291,14 +358,7 @@ pub(super) fn credit(
         return Err(conflict());
     }
     let time = now();
-    crate::market_reconcile::ensure_finance_scopes_safe_tx(
-        c,
-        &[crate::market_reconcile::FinanceScope::User(&o.user)],
-    )?;
-    if let Some(why) =
-        crate::market_risk::settlement_review_tx(c, &o.id, &o.channel, o.minor, &time)?
-    {
-        hold(c, o, why)?;
+    if credit_block(c, o, v, o.minor, &time, false)?.is_some() {
         return Ok(false);
     }
     let fp = sha(json!([
@@ -344,17 +404,22 @@ pub(super) fn credit(
     {
         return Err(conflict());
     }
+    require_evidence(c, &o.id)?;
+    finish_buyer_recheck_tx(c, &o.id, Some("credited"))?;
+    notify_topup_tx(c, &o.id, "topup_credited", &time)?;
+    Ok(true)
+}
+
+pub(super) fn require_evidence(c: &Connection, id: &str) -> Result<(), AppError> {
     let proven: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM market_completed_topup_evidence WHERE id=?1)",
-            params![o.id],
+            params![id],
             |r| r.get(0),
         )
         .map_err(db_error("check PerPay evidence"))?;
     if !proven {
         return Err(conflict());
     }
-    finish_buyer_recheck_tx(c, &o.id, Some("credited"))?;
-    notify_topup_tx(c, &o.id, "topup_credited", &time)?;
-    Ok(true)
+    Ok(())
 }

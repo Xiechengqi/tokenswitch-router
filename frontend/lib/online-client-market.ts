@@ -140,6 +140,13 @@ export type ClientLeaseOutage = {
   waitSeconds: number;
 };
 
+export type ClientPriceChange = {
+  version: string;
+  priceMinor: number;
+  effectiveAt: number;
+  agreedAt: number | null;
+};
+
 export type OnlineLease = {
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   outage?: ClientLeaseOutage | null;
@@ -225,6 +232,10 @@ export type OnlineSellerItem = {
  * open-ended free rentals and adds grace to a paid month.
  */
 export type ClientLeaseTermFields = {
+  priceChange?: ClientPriceChange | null;
+  nextPriceMinor?: number | null;
+  followingMonthAt?: number;
+
   /** End of the paid month, once one is paid and the contract still runs. */
   paidThrough?: number | null;
   /** The next wallet charge: only a running rental set to renew. */
@@ -305,6 +316,9 @@ const workspaceErrorMessages = new Map<string, MessageKey>([
   ["CLIENT_TRIAL_ONLY_LIMIT", "clientMarket.checkout.trialOnlyLimit"],
   ["CLIENT_TRIAL_ONLY_UNAVAILABLE", "clientMarket.checkout.trialOnlyUnavailable"],
   ["CLIENT_TRIAL_ENDED", "clientMarket.checkout.trialEnded"],
+  ["CLIENT_PRICE_CHANGED", "clientMarket.price.stale"],
+  ["CLIENT_PRICE_UNAVAILABLE", "clientMarket.price.afterPaid"],
+  ["CLIENT_PRICE_AGREED", "clientMarket.price.fixed"],
   ["CLIENT_RECLAIM_PENDING", "clientMarket.reclaim.pending"],
   ["CLIENT_RECLAIM_EXPLANATION_REQUIRED", "clientMarket.reclaim.explanationRequired"],
   ["CLIENT_RENTAL_ENDING", "clientMarket.reclaim.ending"],
@@ -383,13 +397,17 @@ export async function getOwnedOnlineListings(signal?: AbortSignal) {
 }
 
 export type ListingTermsPayload = {
+  priceChange?: { leaseId: string; effectiveAt: number; expectedVersion: string | null };
   cyclePriceMinor: number;
   freeDays: number | null;
   trialHours: number;
   title: string | null;
 };
 
-/** New terms apply to the next order; signed rentals keep theirs. */
+export function withdrawClientPrice(leaseId: string, { priceMinor, version }: ClientPriceChange) {
+  return onlineRequest(`leases/${encodeURIComponent(leaseId)}/price-change/withdraw`, "POST", { priceMinor, version });
+}
+
 export function updateOnlineListing(installationId: string, terms: ListingTermsPayload) {
   return onlineRequest<{ termsChanged: boolean }>(`installations/${encodeURIComponent(installationId)}/listing`, "PATCH", terms);
 }
@@ -402,7 +420,7 @@ export function setOnlineListingPaused(installationId: string, paused: boolean) 
 }
 
 export type ReclaimRequest = {
-  mode: "notice" | "immediate";
+  mode: "period_end" | "notice" | "immediate";
   reason: ReclaimReason;
   note: string;
   denyFutureAccess: boolean;

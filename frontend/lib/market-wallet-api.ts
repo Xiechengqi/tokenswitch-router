@@ -329,7 +329,7 @@ export type MarketWalletRenewal = {
   id: string;
   productKind: "share" | "client_host";
   billingModel: "calendar_month";
-  cyclePriceMinor: number;
+  cyclePriceMinor: number | null;
   renewalPolicy: "manual" | "automatic";
   status: string;
   periodEnd: string | null;
@@ -343,12 +343,12 @@ export async function getMarketWalletRenewal(contractId: string) {
   );
 }
 
-export async function updateMarketWalletRenewal(contractId: string, autoRenew: boolean, expectedPolicy: MarketWalletRenewal["renewalPolicy"]) {
+export async function updateMarketWalletRenewal(contractId: string, autoRenew: boolean, expectedPolicy: MarketWalletRenewal["renewalPolicy"], priceChange?: Pick<import("./online-client-market").ClientPriceChange, "priceMinor" | "version">) {
   return parseJson<MarketWalletRenewal>(
     await authFetch(`/v1/market-wallet/contracts/${encodeURIComponent(contractId)}/renewal`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ autoRenew, expectedPolicy }),
+      body: JSON.stringify({ autoRenew, expectedPolicy, priceChange }),
     }),
   );
 }
@@ -1013,7 +1013,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "client_termination_settled",
   "client_termination_claim",
   "client_lease_down", "client_lease_back", "client_lease_exit_free",
-  "client_lease_changed", "client_lease_expiring",
+  "client_lease_changed", "client_lease_expiring", "client_price_increase", "client_price_changed",
   "client_ai_unreachable",
 ] as const;
 

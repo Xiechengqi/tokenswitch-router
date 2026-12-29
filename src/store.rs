@@ -7454,7 +7454,6 @@ impl AppStore {
         }
 
         let code = generate_numeric_code(AUTH_CODE_DIGITS);
-        let resend = resend.ok_or_else(|| AppError::Internal("resend is not configured".into()))?;
         let provider_message_id = send_login_code_email(
             &self.platform_email,
             resend,
@@ -7463,7 +7462,15 @@ impl AppStore {
             &code,
             config.auth_code_ttl_secs,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "login code email delivery failed");
+            password_auth::coded(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "email_code_unavailable",
+                "We couldn't send the verification code.",
+            )
+        })?;
 
         let issued_at = Utc::now();
         let code_hash = hash_token(&format!("{email}:{code}"));
@@ -31804,12 +31811,13 @@ fn parse_string_vec(value: Option<String>) -> Result<Vec<String>, crate::db::Err
 
 async fn send_login_code_email(
     platform_email: &crate::email_health::PlatformEmail,
-    resend: &Resend,
+    resend: Option<&Resend>,
     config: &Config,
     email: &str,
     code: &str,
     ttl_secs: i64,
 ) -> Result<Option<String>, AppError> {
+    let resend = resend.ok_or_else(|| AppError::Internal("resend is not configured".into()))?;
     let from = resend_from_address(config)?;
     let ttl_minutes = (ttl_secs / 60).max(1);
     let body = format!(
@@ -32034,16 +32042,28 @@ fn enforce_auth_send_limits(
     metadata: &ClientMetadata,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
+    use axum::http::StatusCode;
+
     let hour_cutoff = (now - Duration::hours(1)).to_rfc3339();
     if let Some(next_allowed_at) = latest_challenge_cooldown(conn, email, source_kind, source_id)? {
         if next_allowed_at > now {
-            return Err(AppError::TooManyRequests(format!(
-                "verification email cooldown active, retry in {}s",
-                (next_allowed_at - now).num_seconds().max(1)
-            )));
+            let seconds = (next_allowed_at - now).num_seconds().max(1);
+            return Err(AppError::Coded {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "email_code_cooldown",
+                message: format!("verification email cooldown active, retry in {seconds}s"),
+                details: serde_json::json!({ "retryAfterSeconds": seconds }),
+            });
         }
     }
 
+    let rate_limited = |message: &str| {
+        password_auth::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "email_code_rate_limited",
+            message,
+        )
+    };
     let email_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM email_login_challenges
@@ -32053,9 +32073,7 @@ fn enforce_auth_send_limits(
         )
         .map_err(|e| AppError::Internal(format!("count auth email requests failed: {e}")))?;
     if email_count >= config.auth_email_hourly_limit {
-        return Err(AppError::TooManyRequests(
-            "email verification rate limit exceeded".into(),
-        ));
+        return Err(rate_limited("email verification rate limit exceeded"));
     }
 
     let source_count: i64 = conn
@@ -32067,8 +32085,8 @@ fn enforce_auth_send_limits(
         )
         .map_err(|e| AppError::Internal(format!("count auth source requests failed: {e}")))?;
     if source_count >= config.auth_source_hourly_limit {
-        return Err(AppError::TooManyRequests(
-            "authentication source verification rate limit exceeded".into(),
+        return Err(rate_limited(
+            "authentication source verification rate limit exceeded",
         ));
     }
 
@@ -32082,9 +32100,7 @@ fn enforce_auth_send_limits(
             )
             .map_err(|e| AppError::Internal(format!("count ip auth requests failed: {e}")))?;
         if ip_count >= config.auth_ip_hourly_limit {
-            return Err(AppError::TooManyRequests(
-                "ip verification rate limit exceeded".into(),
-            ));
+            return Err(rate_limited("ip verification rate limit exceeded"));
         }
     }
 

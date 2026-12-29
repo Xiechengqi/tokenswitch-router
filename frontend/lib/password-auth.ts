@@ -1,3 +1,4 @@
+import type { MessageKey, MessageValues } from "./i18n";
 import type { AuthResult } from "./types";
 
 type LoginContext = {
@@ -53,8 +54,39 @@ export const passwordErrorKeys = {
   password_session_changed: "auth.password.sessionChanged",
 } as const;
 
+const loginErrorKeys = {
+  ...passwordErrorKeys,
+  account_limit: "accounts.limit",
+  accounts_changed: "accounts.refresh",
+  email_code_unavailable: "auth.emailCode.unavailable",
+  email_code_cooldown: "auth.emailCode.cooldown",
+  email_code_rate_limited: "auth.emailCode.rateLimited",
+  email_code_invalid: "auth.emailCode.invalid",
+  email_code_expired: "auth.emailCode.expired",
+  email_code_attempts: "auth.emailCode.attempts",
+} as const;
+
+function errorKey<T extends Record<string, string>>(keys: T, code?: string) {
+  return code && Object.hasOwn(keys, code) ? keys[code as keyof T] : undefined;
+}
+
 export function passwordErrorKey(code?: string) {
-  return code && Object.hasOwn(passwordErrorKeys, code)
-    ? passwordErrorKeys[code as keyof typeof passwordErrorKeys]
-    : undefined;
+  return errorKey(passwordErrorKeys, code);
+}
+
+export function loginErrorKey(code?: string) {
+  return errorKey(loginErrorKeys, code);
+}
+
+/** What a sign-in failure means, or undefined for a code we have no text for. */
+export function loginErrorText(
+  error: { code?: string; details?: { retryAfterSeconds?: number } },
+  t: (key: MessageKey, values?: MessageValues) => string,
+) {
+  const key = loginErrorKey(error.code);
+  const seconds = error.details?.retryAfterSeconds;
+  if (key === "auth.emailCode.cooldown") {
+    return typeof seconds === "number" ? t(key, { seconds }) : undefined;
+  }
+  return key && t(key);
 }

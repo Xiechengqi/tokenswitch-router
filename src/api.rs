@@ -163,6 +163,8 @@ where
 }
 
 mod browser_accounts;
+#[cfg(test)]
+mod email_code_tests;
 mod share_keys;
 mod ui_assets;
 mod ui_seo;
@@ -4275,12 +4277,41 @@ async fn request_client_web_email_code(
     ))
 }
 
+// Only login endpoints expose these codes. Other uses of the same challenge
+// (such as proving ownership of a connection) keep their existing errors.
+fn map_email_verification_error(error: AppError) -> AppError {
+    use crate::store::password_auth::coded;
+
+    match &error {
+        AppError::Unauthorized(message) if message == "invalid verification code" => {
+            coded(StatusCode::UNAUTHORIZED, "email_code_invalid", message)
+        }
+        AppError::Unauthorized(message) if message == "verification code expired or not found" => {
+            coded(StatusCode::UNAUTHORIZED, "email_code_expired", message)
+        }
+        AppError::TooManyRequests(message)
+            if message == "too many invalid verification attempts" =>
+        {
+            coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                "email_code_attempts",
+                message,
+            )
+        }
+        _ => error,
+    }
+}
+
 async fn verify_email_code(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(input): Json<VerifyEmailCodeRequest>,
 ) -> Result<Response, AppError> {
-    let response = state.store.verify_email_code(&state.config, input).await?;
+    let response = state
+        .store
+        .verify_email_code(&state.config, input)
+        .await
+        .map_err(map_email_verification_error)?;
     browser_accounts::signed_in(&state, &headers, response).await
 }
 
@@ -4347,7 +4378,8 @@ async fn verify_client_web_email_code(
         state
             .store
             .verify_client_web_email_code(&state.config, input)
-            .await?,
+            .await
+            .map_err(map_email_verification_error)?,
     ))
 }
 

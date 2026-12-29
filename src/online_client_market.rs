@@ -27,6 +27,7 @@ pub(crate) mod expiry;
 pub(crate) mod lifecycle;
 pub(crate) mod moves;
 pub(crate) mod outage;
+pub(crate) mod price_changes;
 mod reconcile;
 #[cfg(test)]
 pub(crate) use reconcile::apply_egress;
@@ -130,6 +131,10 @@ pub fn router() -> Router<ServerState> {
             get(upgrades::restart_status),
         )
         .route("/v1/client-market/online/leases/:id/end", post(end))
+        .route(
+            "/v1/client-market/online/leases/:id/price-change/withdraw",
+            post(price_changes::withdraw),
+        )
         .route(
             "/v1/client-market/online/leases/:id/reclaim",
             post(seller::reclaim),
@@ -1910,6 +1915,8 @@ impl LeaseTerm {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SellerItem {
+    #[serde(flatten)]
+    prices: Option<price_changes::PriceView>,
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     share_use: Option<Value>,
@@ -2057,7 +2064,7 @@ fn seller_items(
     offset: i64,
 ) -> Result<Vec<SellerItem>, AppError> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT r.id, coalesce(r.host_label,r.alias), r.state, q.cycle_price_minor, r.tenant_email, r.created_at,
+        "SELECT r.id, coalesce(r.host_label,r.alias), r.state, coalesce(c.cycle_price_minor,q.cycle_price_minor), r.tenant_email, r.created_at,
                 CASE WHEN l.seller_id=r.seller_id THEN l.installation_id END,(SELECT t.id FROM client_market_terminations t WHERE t.installation_id=r.id),
                 l.title, l.paused_at IS NOT NULL,
                 CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL THEN r.reclaim_effective_at END,
@@ -2101,6 +2108,7 @@ fn seller_items(
             ],
             |row| {
                 Ok(SellerItem {
+                    prices: None,
                     id: row.get(0)?,
                     share_use: None,
                     listing_id: row.get(6)?,
@@ -2144,6 +2152,14 @@ fn seller_items(
             item.share_use = client_share_use(conn, &item.id)?;
         }
         if item.state == "active" {
+            item.prices = price_changes::view_tx(conn, &item.id)?;
+            if item
+                .prices
+                .as_ref()
+                .is_some_and(|v| v.next_price_minor.is_none())
+            {
+                item.term.next_charge_at = None;
+            }
             item.change = changes::status_tx(conn, &item.id, stamp())?;
             item.interrupted =
                 outage::status_tx(conn, &item.id, stamp())?.is_some_and(|s| s.started_at.is_some());
@@ -2256,7 +2272,7 @@ fn buyer_leases(
     use crate::store::client_web_sessions::WORKSPACE_ACCESS;
     let mut stmt=c.prepare(&format!("SELECT r.id,r.installation_id,coalesce(r.host_label,r.alias),r.state,r.activated_at,r.cutoff_at,r.released_at,
         COALESCE((SELECT json_group_array(json_object('kind',kind,'at',recorded_at,'count',occurrences)) FROM (SELECT kind,recorded_at,occurrences FROM online_client_events WHERE lease_id=r.id ORDER BY id DESC LIMIT 50)),'[]'),
-        (SELECT id FROM client_market_terminations t WHERE t.installation_id=r.id),q.cycle_price_minor,coalesce(c.renewal_policy='automatic',q.auto_renew),l.country_code,
+        (SELECT id FROM client_market_terminations t WHERE t.installation_id=r.id),coalesce(c.cycle_price_minor,q.cycle_price_minor),coalesce(c.renewal_policy='automatic',q.auto_renew),l.country_code,
         h.status,r.created_at,
         l.title,
         CASE WHEN r.state='active' AND r.cutoff_at IS NULL THEN l.egress_ip END,
@@ -2295,11 +2311,11 @@ fn buyer_leases(
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         LEFT JOIN client_rental_onboarding called ON called.lease_id=r.id AND called.event='called'
-        {LEASE_TERM_JOINS}
+        {LEASE_TERM_JOINS} {price_join}
         LEFT JOIN market_wallet_holds h ON h.id=c.activation_hold_id WHERE r.buyer_id=?1
         AND (NOT ?2 OR r.released_at IS NULL OR r.id=?3)
         AND (?4 IS NULL OR r.id=?4)
-        ORDER BY r.released_at IS NULL DESC,r.created_at DESC LIMIT CASE WHEN ?2 THEN -1 ELSE 200 END", ending_at=expiry::ENDING_AT)).market()?;
+        ORDER BY r.released_at IS NULL DESC,r.created_at DESC LIMIT CASE WHEN ?2 THEN -1 ELSE 200 END", ending_at=expiry::ending_at(), price_join=price_changes::PRICE_JOIN)).market()?;
     let now = stamp();
     let mut first_calls = Vec::new();
     let mut sellers = Vec::new();
@@ -2380,6 +2396,7 @@ fn buyer_leases(
         if row["state"] == "active"
             && let Some(id) = row["leaseId"].as_str()
         {
+            let lease = id.to_owned();
             let status = outage::status_tx(c, id, now)?;
             row["change"] = json!(changes::status_tx(c, id, now)?);
             row["maintenance"] = json!(maintenance::view(
@@ -2390,6 +2407,7 @@ fn buyer_leases(
                 status.as_ref().and_then(|s| s.started_at).map(|t| t * 1000)
             )?);
             row["outage"] = json!(status);
+            price_changes::attach_tx(c, &lease, row)?;
         }
     }
     Ok(rows)

@@ -17,7 +17,7 @@ import {
   verifyEmailCode,
   type AuthDeviceIdentity,
 } from "@/lib/auth";
-import { passwordErrorKey, sameLoginContext } from "@/lib/password-auth";
+import { loginErrorText, sameLoginContext } from "@/lib/password-auth";
 
 type Target = {
   installationId: string;
@@ -31,13 +31,6 @@ type Target = {
 type Phase = "checking" | "form" | "launching" | "rejected" | "invalid";
 
 const SUBDOMAIN = /^[a-z0-9-]{1,63}$/;
-
-function signInErrorKey(cause: unknown) {
-  if (!(cause instanceof AuthError)) return;
-  if (cause.code === "account_limit") return "accounts.limit";
-  if (cause.code === "accounts_changed") return "accounts.refresh";
-  return passwordErrorKey(cause.code);
-}
 
 async function postJson(path: string, body: object, login: ReturnType<typeof readAuthState>) {
   const response = await authFetch(path, {
@@ -75,6 +68,8 @@ export default function ClientLogin() {
   const [busy, setBusy] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [error, setError] = useState("");
+  const [mailDown, setMailDown] = useState(false);
+  const sent = useRef<{ address: string; identity: AuthDeviceIdentity }>(undefined);
   const started = useRef(false);
 
   const expectedOrigin = (subdomain: string) =>
@@ -161,6 +156,8 @@ export default function ClientLogin() {
   }, [seconds]);
 
   const address = email.trim().toLowerCase();
+  const signInError = (cause: unknown) =>
+    cause instanceof AuthError ? loginErrorText(cause, t) : undefined;
 
   // Runs after a fresh sign-in on this page.
   async function finish() {
@@ -190,16 +187,15 @@ export default function ClientLogin() {
     if (!target || busy || accounts.busy) return;
     setBusy(true);
     setError("");
+    setMailDown(false);
     try {
       if (mode === "password") {
         try {
           await loginWithPassword(address, password);
         } catch (loginError) {
-          const key = signInErrorKey(loginError);
           setError(
-            key
-              ? t(key)
-              : tr("邮箱或密码不正确。", "Email or password is incorrect."),
+            signInError(loginError)
+              ?? tr("邮箱或密码不正确。", "Email or password is incorrect."),
           );
           return;
         } finally {
@@ -207,6 +203,7 @@ export default function ClientLogin() {
         }
       } else if (!identity) {
         const result = await requestEmailCode(address);
+        sent.current = { address, identity: result.identity };
         setIdentity(result.identity);
         setSeconds(60);
         return;
@@ -215,14 +212,22 @@ export default function ClientLogin() {
       }
       await finish();
     } catch (cause) {
-      const key = signInErrorKey(cause);
+      setCode("");
+      if (cause instanceof AuthError && cause.code === "email_code_unavailable") {
+        // The code from the earlier email stays valid when a resend fails.
+        if (sent.current?.address === address) {
+          setIdentity(sent.current.identity);
+          setError(t("auth.emailCode.resendFailed"));
+          return;
+        }
+        setMailDown(true);
+      }
       setError(
-        key ? t(key) : tr(
+        signInError(cause) ?? tr(
           "请检查邮箱、验证码和设备地址，或稍后重试。",
           "Check the email, code and Client address, then try again.",
         ),
       );
-      setCode("");
     } finally {
       setBusy(false);
     }
@@ -415,6 +420,16 @@ export default function ClientLogin() {
                 <p role="alert" className="text-sm text-red-700">
                   {error}
                 </p>
+              )}
+              {error && mailDown && mode === "email" && !identity && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="justify-self-start text-sm text-accent hover:underline focus-visible:outline-offset-[-2px]"
+                  onClick={() => switchMode("password")}
+                >
+                  {t("auth.emailCode.usePassword")}
+                </button>
               )}
               <Button
                 type="submit"
