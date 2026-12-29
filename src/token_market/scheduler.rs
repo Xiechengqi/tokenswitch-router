@@ -828,6 +828,31 @@ fn another_buyer_failed(
     Ok(false)
 }
 
+/// Full answers of this generation still wait a few seconds for their receipt
+/// before they count as a success. Whether there is one, and whether it came
+/// after the last failure.
+fn answered(
+    c: &Connection,
+    id: &str,
+    pool: &str,
+    model: &str,
+    api: Api,
+    generation: i64,
+) -> Result<(bool, bool)> {
+    Ok(c.query_row(
+        "SELECT coalesce(max(finished_ms) FILTER (WHERE effect='verifying'),-1),
+                coalesce(max(finished_ms) FILTER (WHERE effect IN ('model','suspect') AND id<>?5),-1)
+         FROM (SELECT id,generation,effect,finished_ms,binding FROM token_market_attempts
+               WHERE pool=?1 AND model=?2 ORDER BY seq DESC LIMIT 64)
+         WHERE generation=?3 AND coalesce(binding->>'api','responses')=?4",
+        params![pool, model, generation, api.id(), id],
+        |r| {
+            let (answer, failure): (i64, i64) = (r.get(0)?, r.get(1)?);
+            Ok((answer >= 0, answer >= 0 && answer >= failure))
+        },
+    )?)
+}
+
 pub(super) fn finish_tx(
     c: &Connection,
     id: &str,
@@ -876,11 +901,24 @@ pub(super) fn finish_tx(
         let recovering = gate.failures > 0;
         let recovered = effect == Effect::Success && (probing || recovering);
         released_probe |= probing || (recovered && gate.probe.is_some());
+        let (answered, reset) = if i == 0
+            && (ordinary || effect == Effect::Suspect)
+            && (recovering || gate.suspects > 0)
+        {
+            answered(c, id, &pool, &model, binding.api, g)?
+        } else {
+            (false, false)
+        };
+        let suspects = if reset { 0 } else { gate.suspects };
         let weight = if ordinary { SUSPECT_LIMIT - 1 } else { 1 };
         let fail = if i == 0 {
             match effect {
-                Effect::Model => !ordinary || recovering || gate.suspects + weight >= SUSPECT_LIMIT,
-                Effect::Suspect => probing || recovering || gate.suspects + 1 >= SUSPECT_LIMIT,
+                Effect::Model | Effect::Suspect => {
+                    (effect == Effect::Model && !ordinary)
+                        || (recovering && !answered)
+                        || (effect == Effect::Suspect && probing && !recovering)
+                        || suspects + weight >= SUSPECT_LIMIT
+                }
                 Effect::Denied => true,
                 _ => false,
             }
@@ -893,7 +931,7 @@ pub(super) fn finish_tx(
             let most = if reason == "account_refused" { 2 } else { 5 };
             let prior = if ordinary
                 && gate.failures > 0
-                && !another_buyer_failed(c, id, &pool, &model, binding.api, &gate)?
+                && (answered || !another_buyer_failed(c, id, &pool, &model, binding.api, &gate)?)
             {
                 0
             } else {
@@ -914,8 +952,8 @@ pub(super) fn finish_tx(
         if i == 0 && (ordinary || effect == Effect::Suspect) {
             c.execute(
                 "INSERT INTO token_market_circuits(scope,suspects,touched_ms) VALUES(?1,?3,?2)
-                ON CONFLICT(scope) DO UPDATE SET suspects=suspects+?3",
-                params![scope, now, weight],
+                ON CONFLICT(scope) DO UPDATE SET suspects=?3",
+                params![scope, now, suspects + weight],
             )?;
         } else if i == 0 && effect == Effect::Success && gate.suspects > 0 {
             c.execute(

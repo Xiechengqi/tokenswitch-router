@@ -2164,6 +2164,66 @@ fn an_older_success_keeps_the_rate_limit_a_newer_probe_met() {
 }
 
 #[test]
+fn an_answer_waiting_for_its_receipt_already_separates_two_failures() {
+    let c = memory(500);
+    wallet::credit_verified_topup_tx(&c, "b2", "topup2", 500, "proof2", &time(T).unwrap()).unwrap();
+    let t = terms(&c);
+    let ready = offer("p", "s");
+    let only = std::slice::from_ref(&ready);
+    for receipt_first in [true, false] {
+        let model = if receipt_first { "receipt" } else { "again" };
+        let begin = |buyer, at| {
+            atomic(&c, |c| {
+                let id = pending_for(c, &t, at, buyer, model)?;
+                let a = allocate_tx(c, &id, only, None, at, &any)?;
+                c.execute(
+                    "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+                    params![a.id, at],
+                )?;
+                Ok(a)
+            })
+            .unwrap()
+        };
+        let fail = |buyer, at| {
+            let a = begin(buyer, at);
+            finish_tx(&c, &a.id, Effect::Model, "upstream_error", Some(500), 0, at).unwrap();
+            settle_tx(&c, &a.order, Outcome::Failed("upstream_error"), at).unwrap();
+            load(&c, &ready, model, at).unwrap().until
+        };
+        let answer = |buyer, at| {
+            let a = begin(buyer, at);
+            yield_probe(&c, &a).unwrap();
+            release_tx(&c, &a.id, at, "completed", Some("verifying"), Some(200)).unwrap();
+            a
+        };
+        assert_eq!(fail("b2", T), 0);
+        answer("b", T + 1);
+        assert_eq!(fail("b2", T + 2), 0, "not two in a row");
+        assert_eq!(fail("b2", T + 3), T + 60_003);
+        let at = T + 60_003;
+        let a = answer("b", at);
+        assert_eq!(fail("b", at + 1), 0, "it had recovered");
+        if !receipt_first {
+            assert_eq!(fail("b2", at + 2), at + 60_002, "a new first rest");
+            continue;
+        }
+        finish_tx(
+            &c,
+            &a.id,
+            Effect::Success,
+            "completed",
+            Some(200),
+            0,
+            at + 2,
+        )
+        .unwrap();
+        settle_tx(&c, &a.order, complete(10), at + 2).unwrap();
+        assert_eq!(fail("b2", at + 3), 0);
+        assert_eq!(fail("b", at + 4), at + 60_004);
+    }
+}
+
+#[test]
 fn recovery_queues_only_without_a_ready_alternative() {
     let c = memory(500);
     let model = "recovery-queue";
