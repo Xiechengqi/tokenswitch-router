@@ -379,6 +379,7 @@ impl MetricsRegistry {
             .await
             .inspect_err(|error| warn!(%error, "Token Market supply window unavailable"))
             .ok();
+        let backup = app_store.backups.alert(host.timestamp).await;
         let empty = LlmMetricsSnapshot::default();
         let (persistence, reconciliation) = run_sample_sinks(
             || {
@@ -400,6 +401,7 @@ impl MetricsRegistry {
                     client_metrics_error.as_deref(),
                     &self.run_health.status(),
                     app_store.platform_email.snapshot(),
+                    backup,
                 );
                 if client_timeout {
                     // The database watch owns lock waits. This sample says
@@ -1395,6 +1397,7 @@ fn build_alert_conditions(
     client_metrics_error: Option<&str>,
     run: &crate::run_health::RunStatus,
     email: crate::email_health::EmailHealth,
+    backup: anyhow::Result<Option<crate::database_backup::Warning>>,
 ) -> AlertConditions {
     let mut conditions = AlertConditions::default();
     let mut push_entity = |kind: &str,
@@ -1430,6 +1433,21 @@ fn build_alert_conditions(
     let mut push = |kind: &str, severity: &str, title: &str, message: &str, details| {
         push_entity(kind, "router", "router", severity, title, message, details);
     };
+    match backup {
+        Ok(Some(warning)) => push(
+            crate::database_backup::KIND,
+            "warning",
+            "Database backup needs attention",
+            "Check the latest database backup under Service & Version",
+            serde_json::json!(warning),
+        ),
+        Err(_) => {
+            conditions
+                .unavailable
+                .insert(format!("{}:router:router", crate::database_backup::KIND));
+        }
+        Ok(None) => {}
+    }
     if let Some((severity, exit)) = run.unexpected_exit(host.timestamp) {
         push(
             "router_unexpected_exit",
@@ -1884,6 +1902,7 @@ mod tests {
                 None,
                 &Default::default(),
                 Default::default(),
+                Ok(None),
             )
         };
         for count in [None, Some(0), Some(19)] {
@@ -1973,6 +1992,7 @@ mod tests {
             None,
             &Default::default(),
             Default::default(),
+            Ok(None),
         );
         let kinds = conditions
             .firing

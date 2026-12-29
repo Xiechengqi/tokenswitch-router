@@ -13,6 +13,7 @@ export function rollbackStatus(
   info: Pick<VersionResponse, "rollback" | "rollbackPath"> | null,
   error: string,
   { locale, t }: Text,
+  hasUpgradeBackup = false,
 ) {
   const previous = info?.rollback;
   const commit = previous?.commit?.trim();
@@ -41,6 +42,14 @@ export function rollbackStatus(
     content: (
       <div className="min-w-0 wrap-anywhere">
         <span role={error ? "alert" : "status"}>{message}</span>
+        {hasUpgradeBackup && previous?.state === "incompatible" ? (
+          <p>
+            {t("version.backup.recover")}
+            <a className="text-sky-800 underline underline-offset-2 focus-visible:outline-offset-[-2px]"
+              href="https://github.com/Xiechengqi/tokenswitch-router/blob/HEAD/docs/operations/runbook-database-backup.md"
+              target="_blank" rel="noopener noreferrer">{t("version.backup.guide")}</a>
+          </p>
+        ) : null}
         <VersionDetails details={[error, info?.rollbackPath].filter(Boolean).join("\n")} t={t} />
       </div>
     ),

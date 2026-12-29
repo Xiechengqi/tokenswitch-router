@@ -46,6 +46,7 @@ export default {
  "metrics.alerts.offsiteEmailDown": "Telegram and Bark are off and platform email is failing. Urgent alerts are only visible on the site.",
  "metrics.alerts.openAccounts": "Open accounts and holds",
  "metrics.alerts.openAudit": "Open audit",
+ "metrics.alerts.openBackups": "Open database backups",
  "metrics.alerts.openClients": "Open Client metrics",
  "metrics.alerts.openDisputes": "Open service disputes",
  "metrics.alerts.openFinance": "Open finance desk",

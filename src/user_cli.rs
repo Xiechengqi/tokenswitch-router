@@ -395,6 +395,9 @@ fn read_password(stdin: bool) -> Result<Zeroizing<String>> {
 }
 
 fn open_offline(config: &Config) -> Result<Connection> {
+    if config.database.mode == DatabaseMode::Local {
+        crate::database_restore::ensure_idle(&config.database.path)?;
+    }
     anyhow::ensure!(
         config.database.path.is_file(),
         "database does not exist; refusing to create a new database"
@@ -1051,6 +1054,14 @@ mod tests {
                 ..fixture.config.clone()
             })
             .is_err()
+        );
+        drop(conn);
+        let mut marker = fixture.config.database.path.clone().into_os_string();
+        marker.push(".restore.json");
+        std::fs::write(marker, "{}").unwrap();
+        assert!(
+            open_offline(&fixture.config).is_err(),
+            "a write here would be lost when the restore resumes"
         );
     }
 

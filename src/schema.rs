@@ -699,11 +699,21 @@ const MIGRATIONS: &[(i64, &str)] = &[
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
-    if !has_migration_table(conn)? {
+    apply_with_hook(conn, || {})
+}
+
+pub(crate) fn apply_with_hook(conn: &Connection, before: impl FnOnce()) -> Result<(), AppError> {
+    let existing = has_migration_table(conn)?;
+    if !existing {
         reject_nonempty_unmanaged_database(conn)?;
         install_baseline(conn, &migration_checksum(BASELINE_SQL))?;
     }
     let applied_versions = validate_migration_history(conn)?;
+    // The first entry is the baseline. Never open a second connection on a
+    // fresh install or a routine restart, even for the preflight checks.
+    if existing && applied_versions <= MIGRATIONS.len() {
+        before();
+    }
     apply_pending_migrations(conn, applied_versions)?;
     Ok(())
 }
@@ -1233,6 +1243,37 @@ fn migration_checksum(sql: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn hook_runs_only_once_between_validating_an_existing_database_and_upgrading_it() {
+        let mut calls = 0;
+        let fresh = memory_connection();
+        apply_with_hook(&fresh, || calls += 1).unwrap();
+        assert_eq!(calls, 0);
+        apply_with_hook(&fresh, || calls += 1).unwrap();
+        assert_eq!(calls, 0);
+
+        let pending = memory_connection();
+        install_schema_through(&pending, 229);
+        apply_with_hook(&pending, || {
+            calls += 1;
+            let version: i64 = pending
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(version, 229);
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        let invalid = memory_connection();
+        install_schema_through(&invalid, 1);
+        invalid
+            .execute("UPDATE schema_migrations SET checksum='invalid'", [])
+            .unwrap();
+        assert!(apply_with_hook(&invalid, || calls += 1).is_err());
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn fresh_client_market_uses_online_supply_and_has_no_ssh_operations() {

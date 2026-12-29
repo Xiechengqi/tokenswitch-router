@@ -18,7 +18,9 @@ mod client_web_probe;
 mod clock_health;
 mod config;
 mod ctl_client;
+mod database_backup;
 mod database_lock;
+mod database_restore;
 mod database_watch;
 mod db;
 mod debug_capture;
@@ -217,7 +219,8 @@ async fn run() -> Result<()> {
             "legacy request body TIMEOUT is still an absolute upload deadline; set TOKENSWITCH_ROUTER_PROXY_REQUEST_BODY_MAX_DURATION_SECS=300 to enable longer progressing uploads"
         );
     }
-    let _process_lock = crate::process_lock::ProcessLock::acquire(&config.data_dir)?;
+    let process_lock = Arc::new(crate::process_lock::ProcessLock::acquire(&config.data_dir)?);
+    database_restore::resume(&config)?;
     let _log_worker = log_queue.start(&config.data_dir);
     let entries = entry_health::EntryHealth::new(&config);
     let metrics = MetricsRegistry::with_entries(config.metrics.clone(), entries.clone());
@@ -329,7 +332,12 @@ async fn run() -> Result<()> {
         &config,
         federation.clone(),
     )?;
-    let store = AppStore::new(&config)?.with_presence_checks(&metrics);
+    let startup_config = config.clone();
+    let store = tokio::task::spawn_blocking(move || AppStore::new(&startup_config))
+        .await??
+        .with_presence_checks(&metrics);
+    // A blocking copy can outlive cancellation of the async supervisor.
+    let _ = store.backups.process_lock.set(process_lock.clone());
     store.restore_gateway_sessions(&config.data_dir).await;
     match alerting.store().open_email_failure().await {
         Ok(Some(details)) => store.platform_email.resume(&details),
@@ -1026,6 +1034,9 @@ async fn run() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         },
     );
+    let backups = state.store.backups.clone();
+    let backup_task =
+        background_task_health.supervise(run_health::BACKUPS, move || backups.clone().run());
     let metrics_task = background_task_health.supervise(run_health::METRICS, move || {
         let registry = metrics_registry.clone();
         let store = metrics_store.clone();
@@ -1243,6 +1254,7 @@ async fn run() -> Result<()> {
         ("Subscription usage", subscription_usage_task),
         ("Market Provider rank", market_provider_rank_task),
         ("Resend usage refresh", resend_usage_task),
+        (run_health::BACKUPS, backup_task),
         ("metrics collector", metrics_task),
         ("clock health", clock_health_task),
         ("database watch", database_task),
@@ -1729,6 +1741,17 @@ async fn try_handle_cli() -> Result<bool> {
             validate_runtime_config(&Config::from_env())?;
             Ok(true)
         }
+        "restore-db" => {
+            let env_path = ensure_default_env_file()?;
+            load_env_file(&env_path)?;
+            let config = Config::from_env();
+            config
+                .validate_database_config()
+                .map_err(anyhow::Error::msg)?;
+            let args = args.collect();
+            tokio::task::spawn_blocking(move || database_restore::command(config, args)).await??;
+            Ok(true)
+        }
         "check-db" => {
             let env_path = ensure_default_env_file()?;
             load_env_file(&env_path)?;
@@ -1777,6 +1800,7 @@ Usage:
   tokenswitch-router setup
   tokenswitch-router check-config
   tokenswitch-router check-db
+  tokenswitch-router restore-db FILE [--yes]   Restore a local database while Router is stopped
   tokenswitch-router build-info
   tokenswitch-router verify-release-attestation ASSET PROOF
   tokenswitch-router user password status --email EMAIL [--env-file PATH] [--offline]
@@ -1838,6 +1862,9 @@ Default env file:
 }
 
 fn check_database_compatibility(config: &Config) -> Result<()> {
+    if config.database.mode == DatabaseMode::Local {
+        database_restore::ensure_idle(&config.database.path)?;
+    }
     let connection =
         match config.database.mode {
             DatabaseMode::Local => crate::db::Connection::open(&config.database.path),

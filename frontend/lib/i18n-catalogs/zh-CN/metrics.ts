@@ -46,6 +46,7 @@ export default {
  "metrics.alerts.offsiteEmailDown": "Telegram 和 Bark 没开，平台邮件也发不出去。严重告警只能进站看到。",
  "metrics.alerts.openAccounts": "打开用户与收益冻结",
  "metrics.alerts.openAudit": "打开审计",
+ "metrics.alerts.openBackups": "查看数据库备份",
  "metrics.alerts.openClients": "打开 Client 指标",
  "metrics.alerts.openDisputes": "打开服务争议",
  "metrics.alerts.openFinance": "打开财务处理",
