@@ -3610,6 +3610,7 @@ export type MessageKey =
   | "marketNotifications.kind.share_daily_back"
   | "marketNotifications.kind.share_daily_changed"
   | "marketNotifications.kind.share_daily_down"
+  | "marketNotifications.kind.share_daily_ended"
   | "marketNotifications.kind.share_daily_listing_idle"
   | "marketNotifications.kind.share_daily_paused"
   | "marketNotifications.kind.share_daily_quota_low"
