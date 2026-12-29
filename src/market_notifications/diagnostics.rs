@@ -121,6 +121,7 @@ async fn diagnostics(
     let conn = state.store.conn.lock().await;
     let mut result = page_tx(&conn, &filters)?;
     result["overview"] = overview_tx(&conn)?;
+    result["overview"]["emailHealth"] = json!(state.store.platform_email.snapshot());
     result["limits"] = json!(state.config.service_notice_limits);
     result["webhookConfigured"] = json!(
         state
@@ -138,6 +139,98 @@ pub(super) fn router() -> Router<ServerState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn market_submission_health_is_admin_only_and_has_no_provider_text() {
+        use crate::proxy::{
+            ProxyRegistry,
+            tests::{proxy_test_config, proxy_test_state},
+        };
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let mut config = proxy_test_config("email-health");
+        config.resend_api_key = Some("re_test".into());
+        config.resend_from = Some("sender@example.test".into());
+        let mut state = proxy_test_state(&config, std::sync::Arc::new(ProxyRegistry::default()));
+        let (platform, server) = crate::notifications::tests::rejecting_resend().await;
+        state.store.platform_email = platform;
+        let item = {
+            let conn = state.store.conn.lock().await;
+            let session = crate::market_finance_auth::test_session(&conn, "member");
+            conn.execute(
+                "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+                params![
+                    crate::store::hash_token("diagnostics-token"),
+                    session.session_id
+                ],
+            )
+            .unwrap();
+            let now = Utc::now().to_rfc3339();
+            enqueue_user_notification_tx(
+                &conn,
+                "buyer",
+                "member",
+                "wallet_transfer_sent",
+                "transfer",
+                "x",
+                "receipt",
+                json!({}),
+                &now,
+            )
+            .unwrap();
+            claim_tx(&conn, "worker", &now).unwrap().remove(0)
+        };
+        let app = router().with_state(state.clone());
+        let request = || {
+            Request::builder()
+                .uri("/v1/admin/market-notifications")
+                .header("authorization", "Bearer diagnostics-token")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let sent = delivery::deliver(&state, &state.proxy_http, &item)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(sent, "email:failed");
+        state
+            .dynamic
+            .write()
+            .await
+            .admin_emails
+            .insert("member@example.test".into());
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_slice(&body).unwrap();
+        let health = &result["overview"]["emailHealth"];
+        assert_eq!(health.as_object().unwrap().len(), 4);
+        assert!(health["failingSince"].as_str().is_some());
+        assert_eq!(health["consecutiveFailures"], 1);
+        assert_eq!(health.get("lastAcceptedAt"), Some(&Value::Null));
+        assert_eq!(health["reason"], "credentials");
+        assert_eq!(result["overview"]["submissions"]["failed"], 1);
+        // The list keeps the masked reason of each delivery for the administrator.
+        assert!(
+            result["items"][0]["submissionError"]
+                .as_str()
+                .unwrap()
+                .contains("suspended_api_key")
+        );
+        for address in ["member@example.test", "private@example.test"] {
+            assert!(!result.to_string().contains(address));
+        }
+    }
+
     #[test]
     fn diagnostics_are_paginated_and_never_include_envelopes_or_raw_email() {
         let c = crate::test_support::database().unwrap();

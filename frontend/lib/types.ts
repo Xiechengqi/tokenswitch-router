@@ -949,9 +949,9 @@ export type ModelRoutingResolveResponse = {
 
 export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "timeout";
 export type ModelRouteAttempt = {
-  reason?: "quota" | "no_response";
+  reason?: "quota" | "no_response" | "tools" | "rejected" | "own_limit" | "busy";
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
-    | "model_blocked" | "breaker_open" | "offline" | "response" | "ingress_rejected"
+    | "model_blocked" | "breaker_open" | "offline" | "response" | "ingress_rejected" | "busy"
     /** The failover time limit ran out before this target was tried. */
     | "budget_exhausted";
   statusCode?: number; durationMs: number;
@@ -962,7 +962,7 @@ export type ModelRouteTrafficEvent = {
   sequence: string; appType: ModelRoutingApp; requestedModel: string;
   routeId?: string; revision?: number; matchedWildcard: boolean; startedAt: string;
   phase: ModelRouteTrafficPhase; statusCode?: number; errorCode?: string;
-  answerEnd?: "upstream_error" | "timeout" | "connection_lost" | "ended_early" | "client_left";
+  answerEnd?: "upstream_error" | "timeout" | "connection_lost" | "ended_early" | "client_left" | "rejected" | "too_long";
   targetShareId?: string; position?: number; continuedSearch: boolean;
   attempts: ModelRouteAttempt[]; headersMs?: number; durationMs?: number;
   /** Agent-aware Routers always send the fields below; older ones omit them
@@ -2707,6 +2707,7 @@ export type MetricsSnapshot = {
   clock: ClockHealthStatus;
   host: HostMetricsStatus | null;
   router: RouterMetricsStatus;
+  stoppedTasks?: { nameZh: string; nameEn: string; stoppedAt: number; autoRestart: boolean }[];
   clients: ClientMetricsSnapshot | null;
   llm: LlmMetricsSnapshot | null;
   alerts: MetricEvent[];

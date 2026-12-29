@@ -760,7 +760,7 @@ pub(super) async fn deliver(
         };
         let value = |key: &str| a.envelope.get(key).and_then(Value::as_str).unwrap_or("");
         let result = if channel == "email" {
-            crate::notifications::send_resend_frozen_email(
+            crate::notifications::send_resend_frozen_email_to(
                 http,
                 credential.as_deref().unwrap_or(""),
                 FrozenEmailEnvelope {
@@ -772,6 +772,7 @@ pub(super) async fn deliver(
                     reply_to: a.envelope.get("replyTo").and_then(Value::as_str),
                     idempotency_key: &a.key,
                 },
+                &state.store.platform_email,
             )
             .await
         } else {

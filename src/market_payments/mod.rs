@@ -8162,8 +8162,15 @@ pub async fn run_service(
     // Binance Pay polls each receiving account's history on its own task;
     // the requests go through each account's proxy and must never hold up
     // DujiaoPay reconciliation.
-    let perpay_task = tokio::spawn(perpay::run(state.clone(), shutdown.clone()));
-    let binance_task = tokio::spawn(binance_pay::run_poller(state.clone(), shutdown.clone()));
+    let health = &state.metrics.run_health;
+    let perpay_task = health.spawn_loop(
+        "PerPay reconciliation",
+        perpay::run(state.clone(), shutdown.clone()),
+    );
+    let binance_task = health.spawn_loop(
+        "Binance Pay reconciliation",
+        binance_pay::run_poller(state.clone(), shutdown.clone()),
+    );
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut audit_interval = tokio::time::interval(std::time::Duration::from_secs(3_600));
@@ -8171,7 +8178,7 @@ pub async fn run_service(
     // Sweeps page through the gateway with deliberate pauses. They run on
     // their own task so that a long sweep never delays top-up reconciliation
     // or a webhook wakeup.
-    let sweep_task = tokio::spawn({
+    let sweep_task = health.spawn_loop("Payment sweeps", {
         let state = state.clone();
         let mut shutdown = shutdown.clone();
         async move {
@@ -8187,14 +8194,17 @@ pub async fn run_service(
             }
         }
     });
-    let voucher_task = tokio::spawn(crate::market_vouchers::run_housekeeping(
-        state.store.clone(),
-        state.market_payments.clone(),
-        shutdown.clone(),
-    ));
+    let voucher_task = health.spawn_loop(
+        "Voucher maintenance",
+        crate::market_vouchers::run_housekeeping(
+            state.store.clone(),
+            state.market_payments.clone(),
+            shutdown.clone(),
+        ),
+    );
     // Income settlement must not wait behind slow or unavailable payment
     // gateways. This task only performs bounded local ledger transactions.
-    let earnings_task = tokio::spawn({
+    let earnings_task = health.spawn_loop("Earnings settlement", {
         let state = state.clone();
         let mut shutdown = shutdown.clone();
         async move {

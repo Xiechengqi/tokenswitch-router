@@ -1084,6 +1084,7 @@ pub struct AppStore {
     pub agent_audit: Arc<crate::agent_audit::AgentAuditRuntime>,
     database_health: DatabaseHealthHandle,
     database_sync: DatabaseSyncHandle,
+    pub(crate) platform_email: Arc<crate::email_health::PlatformEmail>,
     auth_email_send_locks: Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>,
     pub(crate) market_email: Arc<String>,
     ip_hash_salt: Arc<String>,
@@ -1951,6 +1952,7 @@ impl AppStore {
             agent_audit: Arc::new(agent_audit),
             database_health,
             database_sync,
+            platform_email: Arc::default(),
             auth_email_send_locks: Arc::new(Mutex::new(HashMap::new())),
             ip_hash_salt: Arc::new(salt),
             geo_lookup_base_url: Arc::new("https://ip.im".to_string()),
@@ -2234,6 +2236,7 @@ impl AppStore {
             agent_audit: Arc::new(agent_audit),
             database_health,
             database_sync,
+            platform_email: Arc::default(),
             auth_email_send_locks: Arc::new(Mutex::new(HashMap::new())),
             ip_hash_salt: Arc::new(salt),
             geo_lookup_base_url: Arc::new("https://ip.im".to_string()),
@@ -7451,8 +7454,15 @@ impl AppStore {
 
         let code = generate_numeric_code(AUTH_CODE_DIGITS);
         let resend = resend.ok_or_else(|| AppError::Internal("resend is not configured".into()))?;
-        let provider_message_id =
-            send_login_code_email(resend, config, &email, &code, config.auth_code_ttl_secs).await?;
+        let provider_message_id = send_login_code_email(
+            &self.platform_email,
+            resend,
+            config,
+            &email,
+            &code,
+            config.auth_code_ttl_secs,
+        )
+        .await?;
 
         let issued_at = Utc::now();
         let code_hash = hash_token(&format!("{email}:{code}"));
@@ -31778,6 +31788,7 @@ fn parse_string_vec(value: Option<String>) -> Result<Vec<String>, crate::db::Err
 }
 
 async fn send_login_code_email(
+    platform_email: &crate::email_health::PlatformEmail,
     resend: &Resend,
     config: &Config,
     email: &str,
@@ -31804,11 +31815,10 @@ async fn send_login_code_email(
     if let Some(reply_to) = config.resend_reply_to.as_deref() {
         message = message.with_reply(reply_to);
     }
-    let response = resend
-        .emails
-        .send(message)
-        .await
-        .map_err(|e| AppError::Internal(format!("send verification email failed: {e}")))?;
+    let result = resend.emails.send(message).await;
+    platform_email.record_login(&result);
+    let response =
+        result.map_err(|e| AppError::Internal(format!("send verification email failed: {e}")))?;
     Ok(Some(response.id.to_string()))
 }
 
@@ -66028,6 +66038,47 @@ pub(crate) mod tests {
         assert_eq!(rooms.rooms[0].unread_count, 1);
         assert_eq!(rooms.total_unread, 1);
         let _ = std::fs::remove_file(config.database.path);
+    }
+
+    #[tokio::test]
+    async fn chat_delivery_records_one_provider_attempt_across_store_clones() {
+        let (mut store, mut config) = setup_store("chat-email-health").await;
+        config.resend_api_key = Some("re_test".into());
+        let (platform, server) = crate::notifications::tests::rejecting_resend().await;
+        store.platform_email = platform;
+        insert_installation(&store, "chat-client").await;
+        let room = ensure_test_chat_room(&store, "chat-client").await;
+        let sender = chat_test_session("alice-user", "alice@example.com");
+        store
+            .create_client_chat_message(&room, &sender, "hello".into(), Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE chat_email_events SET window_ends_at=?1",
+                params![(Utc::now() - Duration::seconds(1)).to_rfc3339()],
+            )
+            .unwrap();
+        crate::client_chat::run_chat_email_cycle(
+            &store.clone(),
+            &config,
+            &notification_template(),
+            &reqwest::Client::new(),
+            "chat-worker",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let health = store.platform_email.snapshot();
+        assert_eq!(health.consecutive_failures, 1);
+        assert_eq!(
+            health.reason,
+            Some(crate::email_health::Reason::Credentials)
+        );
     }
 
     #[tokio::test]

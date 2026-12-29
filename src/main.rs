@@ -21,6 +21,7 @@ mod ctl_client;
 mod db;
 mod debug_capture;
 mod dynamic_settings;
+mod email_health;
 mod embed_usage;
 mod error;
 mod fd;
@@ -87,6 +88,7 @@ mod request_moderation;
 mod route_affinity;
 mod route_answers;
 mod route_breaker;
+mod run_health;
 mod scheduling_signals;
 mod schema;
 mod secret_protection;
@@ -195,6 +197,11 @@ async fn main() -> Result<()> {
         );
     }
     let _process_lock = crate::process_lock::ProcessLock::acquire(&config.data_dir)?;
+    let metrics = MetricsRegistry::new(config.metrics.clone());
+    let background_task_health = metrics.run_health.clone();
+    let run = background_task_health
+        .start(&config.data_dir, metrics.store())
+        .await;
     let server_geo = resolve_server_geo().await;
     info!(
         api_addr = %config.api_addr,
@@ -279,9 +286,8 @@ async fn main() -> Result<()> {
         .tcp_keepalive(Duration::from_secs(60))
         .build()
         .context("build proxy http client failed")?;
-    let metrics = MetricsRegistry::new(config.metrics.clone());
     let server_logs = Arc::new(server_logs::ServerLogStore::from_env(&config.data_dir)?);
-    server_logs.spawn_maintenance();
+    server_logs.spawn_maintenance(&background_task_health);
     let clock_health = crate::clock_health::ClockHealthService::new(config.clock_health.clone())?;
     let dynamic = Arc::new(RwLock::new(DynamicSettings::from_config(&config)));
     let client_server_release_validator = Arc::new(
@@ -498,18 +504,18 @@ async fn main() -> Result<()> {
     info!("http listening on {}", config.api_addr);
     info!("ssh listener bound on {}", config.ssh_addr);
 
-    let (background_shutdown_tx, background_shutdown_rx) = watch::channel(false);
+    let background_shutdown_tx = &background_task_health.shutdown;
 
     let federation_task = spawn_background_task(
         "Router federation",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         federation::run(state.clone()),
     );
     let password_notice_store = state.store.clone();
     let password_notice_config = config.clone();
     let password_notice_task = spawn_background_task(
         "password security notifications",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             crate::store::password_auth::deliver_notices(
                 password_notice_store,
@@ -525,14 +531,14 @@ async fn main() -> Result<()> {
         let admin_config = config.clone();
         spawn_background_task(
             "local user administration",
-            background_shutdown_rx.clone(),
+            background_task_health.clone(),
             async move { user_cli::serve(listener, store, admin_config).await },
         )
     };
 
     let ip_blacklist_log_task = spawn_background_task(
         "IP blacklist logger",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -555,7 +561,7 @@ async fn main() -> Result<()> {
     let database_sync_task = database_sync_enabled.then(|| {
         spawn_background_task(
             "database sync",
-            background_shutdown_rx.clone(),
+            background_task_health.clone(),
             async move {
                 let mut interval =
                     tokio::time::interval(Duration::from_secs(database_sync_interval_secs));
@@ -582,7 +588,7 @@ async fn main() -> Result<()> {
     });
 
     let cleanup_task =
-        spawn_background_task("cleanup", background_shutdown_rx.clone(), async move {
+        spawn_background_task("cleanup", background_task_health.clone(), async move {
             tokio::time::sleep(startup_reconnect_grace).await;
             let mut interval =
                 tokio::time::interval(Duration::from_secs(cleanup_config.cleanup_interval_secs));
@@ -629,7 +635,7 @@ async fn main() -> Result<()> {
     let agent_detect_store = state.store.clone();
     let agent_detect_task = spawn_background_task(
         "Agent detection policy",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(
                 crate::agent_detect::policy::REFRESH_INTERVAL_SECS,
@@ -646,29 +652,32 @@ async fn main() -> Result<()> {
         },
     );
     let (moderation_stop, moderation_stopped) = watch::channel(false);
-    let moderation_writer = tokio::spawn(crate::request_moderation::run_writer(
-        request_moderation.clone(),
-        state.store.clone(),
-        moderation_stopped,
-    ));
+    let moderation_writer = background_task_health.clone().spawn(
+        "moderation event writer",
+        crate::request_moderation::run_writer(
+            request_moderation.clone(),
+            state.store.clone(),
+            moderation_stopped,
+        ),
+    );
     let protection_task = spawn_background_task(
         "Free Share protection",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         store::share_protection::run(state.store.clone()),
     );
     let request_moderation_task = spawn_background_task(
         "request moderation",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         crate::request_moderation::run_flusher(request_moderation.clone(), state.store.clone()),
     );
     let agent_capture_task = spawn_background_task(
         "Agent capture writer",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         crate::agent_audit::run_writer(state.store.conn.clone(), state.store.agent_audit.clone()),
     );
     let share_request_watchdog_task = spawn_background_task(
         "Share request watchdog",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -699,7 +708,7 @@ async fn main() -> Result<()> {
     );
     let probe_task = spawn_background_task(
         "route health probe",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -731,7 +740,7 @@ async fn main() -> Result<()> {
     let catalog_config = runtime_config.clone();
     let catalog_task = spawn_background_task(
         "Share catalog refresh",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -746,7 +755,7 @@ async fn main() -> Result<()> {
     );
     let runtime_task = spawn_background_task(
         "Share runtime refresh",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let client = reqwest::Client::builder()
                 .user_agent("tokenswitch-router/0.1 share-runtime")
@@ -778,12 +787,12 @@ async fn main() -> Result<()> {
     );
     let model_retention_task = spawn_background_task(
         "Share model health retention",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         crate::share_model_health::run_retention(state.store.clone()),
     );
     let model_health_task = spawn_background_task(
         "Share model health",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let client = reqwest::Client::builder()
                 .user_agent("tokenswitch-router/0.1 share-model-health")
@@ -814,7 +823,7 @@ async fn main() -> Result<()> {
     // rebuild is idempotent, so a missed tick costs nothing but staleness.
     let usage_rollup_task = spawn_background_task(
         "Share listing usage rollup",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -838,7 +847,7 @@ async fn main() -> Result<()> {
     );
     let subscription_usage_task = spawn_background_task(
         "Subscription usage",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let mut worker = subscription_usage::Worker::default();
             let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -858,7 +867,7 @@ async fn main() -> Result<()> {
     );
     let market_provider_rank_task = spawn_background_task(
         "Market Provider rank",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(
                 crate::market_provider_rank::REFRESH_INTERVAL_SECS,
@@ -890,7 +899,7 @@ async fn main() -> Result<()> {
     );
     let request_log_recovery_task = spawn_background_task(
         "Share request log recovery",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -923,7 +932,7 @@ async fn main() -> Result<()> {
     );
     let resend_usage_task = spawn_background_task(
         "Resend usage refresh",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let client = reqwest::Client::builder()
                 .user_agent("tokenswitch-router/0.1 resend-usage")
@@ -951,25 +960,23 @@ async fn main() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         },
     );
-    let metrics_task = spawn_background_task(
-        "metrics collector",
-        background_shutdown_rx.clone(),
+    let metrics_task = background_task_health.supervise(run_health::METRICS, move || {
+        let registry = metrics_registry.clone();
+        let store = metrics_store.clone();
+        let collector = crate::metrics::run_collector(
+            registry.clone(),
+            metrics_config.clone(),
+            metrics_proxy.clone(),
+            store.clone(),
+            metrics_alerting.clone(),
+        );
         async move {
-            tokio::join!(
-                metrics_registry.run_writer(&metrics_store),
-                crate::metrics::run_collector(
-                    metrics_registry.clone(),
-                    metrics_config,
-                    metrics_proxy,
-                    metrics_store.clone(),
-                    metrics_alerting,
-                )
-            );
-            Ok::<_, anyhow::Error>(())
-        },
-    );
+            tokio::join!(registry.run_writer(&store), collector);
+            Ok(())
+        }
+    });
     let clock_health_task =
-        spawn_background_task("clock health", background_shutdown_rx.clone(), async move {
+        spawn_background_task("clock health", background_task_health.clone(), async move {
             crate::clock_health::run_clock_health_service(
                 clock_health,
                 clock_metrics,
@@ -978,21 +985,12 @@ async fn main() -> Result<()> {
             .await;
             Ok(())
         });
-    let alerting_task = spawn_background_task(
-        "operator alerting",
-        background_shutdown_rx.clone(),
-        async move {
-            let result =
-                crate::alerting::run_alerting_service(alerting_service, alerting_store).await;
-            if let Err(error) = &result {
-                tracing::error!(error = %error, "operator alert service stopped");
-            }
-            result
-        },
-    );
+    let alerting_task = background_task_health.supervise(run_health::ALERTING, move || {
+        crate::alerting::run_alerting_service(alerting_service.clone(), alerting_store.clone())
+    });
     let notification_task = spawn_background_task(
         "client notifications",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let result = crate::notifications::run_client_notification_service(
                 notification_store,
@@ -1010,7 +1008,7 @@ async fn main() -> Result<()> {
     // Inbound half of the user-facing Telegram bot. Idles cheaply when the bot
     // is disabled, and picks up settings changes without a restart.
     let telegram_bot_task =
-        spawn_background_task("telegram bot", background_shutdown_rx.clone(), async move {
+        spawn_background_task("telegram bot", background_task_health.clone(), async move {
             let result = crate::telegram::service::run_telegram_bot_service(
                 telegram_bot_store,
                 telegram_bot_dynamic,
@@ -1024,7 +1022,7 @@ async fn main() -> Result<()> {
         });
     let chat_notification_task = spawn_background_task(
         "chat email notifications",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             let result = crate::client_chat::run_client_chat_email_service(
                 chat_notification_store,
@@ -1039,11 +1037,11 @@ async fn main() -> Result<()> {
     );
     let online_client_task = spawn_background_task(
         "online Client Market",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         crate::online_client_market::run(online_client_state),
     );
     let share_market_task =
-        spawn_background_task("Share Market", background_shutdown_rx.clone(), async move {
+        spawn_background_task("Share Market", background_task_health.clone(), async move {
             let result = crate::share_market::run_service(share_market_state).await;
             if let Err(error) = &result {
                 tracing::error!(error = %error, "Share Market service stopped");
@@ -1052,32 +1050,32 @@ async fn main() -> Result<()> {
         });
     let market_platform_task = spawn_background_task(
         "Market wallet delivery",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move { crate::market_platform_contracts::run_service(market_platform_state).await },
     );
-    let market_payments_shutdown_rx = background_shutdown_rx.clone();
-    let market_notifications_shutdown_rx = background_shutdown_rx.clone();
-    let market_fx_shutdown_rx = background_shutdown_rx.clone();
+    let market_payments_shutdown_rx = background_task_health.shutdown.subscribe();
+    let market_notifications_shutdown_rx = background_task_health.shutdown.subscribe();
+    let market_fx_shutdown_rx = background_task_health.shutdown.subscribe();
     let market_fx_task = spawn_background_task(
         "USD/CNY market FX",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move { crate::market_fx::run_service(market_fx_store, market_fx_shutdown_rx).await },
     );
     let value_tariff_store = state.store.clone();
     let value_tariff_task = spawn_background_task(
         "USD tariff delivery",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move { value_tariff_store.run_value_tariff_delivery().await },
     );
-    let market_payments_task = tokio::spawn({
+    let market_payments_task = background_task_health.clone().spawn("Market payments", {
         let shutdown = market_payments_shutdown_rx;
         async move { crate::market_payments::run_service(market_payments_state, shutdown).await }
     });
     let market_notification_tracking_state = market_notifications_state.clone();
-    let market_notification_tracking_shutdown = background_shutdown_rx.clone();
+    let market_notification_tracking_shutdown = background_task_health.shutdown.subscribe();
     let market_notification_tracking_task = spawn_background_task(
         "Market notification tracking",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             crate::market_notifications::run_tracking_service(
                 market_notification_tracking_state,
@@ -1086,12 +1084,14 @@ async fn main() -> Result<()> {
             .await
         },
     );
-    let market_notifications_task = tokio::spawn({
-        let shutdown = market_notifications_shutdown_rx;
-        async move {
-            crate::market_notifications::run_service(market_notifications_state, shutdown).await
-        }
-    });
+    let market_notifications_task = background_task_health
+        .clone()
+        .spawn("Market notifications", {
+            let shutdown = market_notifications_shutdown_rx;
+            async move {
+                crate::market_notifications::run_service(market_notifications_state, shutdown).await
+            }
+        });
     let (http_shutdown_tx, http_shutdown_rx) = watch::channel(false);
     let (ssh_shutdown_tx, ssh_shutdown_rx) = watch::channel(false);
     let mut ssh_task = tokio::spawn(async move {
@@ -1113,7 +1113,7 @@ async fn main() -> Result<()> {
 
     let upgrade_recovery_task = spawn_background_task(
         "Router upgrade recovery",
-        background_shutdown_rx.clone(),
+        background_task_health.clone(),
         async move {
             upgrade_recovery_registry
                 .confirm_after_startup(upgrade_recovery_address, upgrade_recovery_ssh_address)
@@ -1133,6 +1133,11 @@ async fn main() -> Result<()> {
         result = &mut ssh_task => ServiceExit::Ssh(result),
         result = &mut http_task => ServiceExit::Http(result),
     };
+    // Mark a requested stop now. Draining can outlast systemd's stop timeout,
+    // and a kill after that is still a planned restart.
+    if matches!(exit, ServiceExit::Signal(_)) {
+        run.stop(&config.data_dir, chrono::Utc::now().timestamp());
+    }
     proxy::share_queue::STOP.cancel();
     token_market::shutdown();
     let _ = background_shutdown_tx.send(true);
@@ -1233,13 +1238,14 @@ async fn main() -> Result<()> {
 
 fn spawn_background_task<F>(
     service: &'static str,
-    shutdown: watch::Receiver<bool>,
+    health: Arc<run_health::RunHealth>,
     future: F,
 ) -> tokio::task::JoinHandle<Result<()>>
 where
     F: Future<Output = Result<()>> + Send + 'static,
 {
-    tokio::spawn(async move {
+    let shutdown = health.shutdown.subscribe();
+    health.spawn(service, async move {
         tokio::select! {
             biased;
             _ = wait_for_shutdown(shutdown) => {

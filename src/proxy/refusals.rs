@@ -334,7 +334,11 @@ pub(super) fn client(
     buyer: Option<&str>,
     email: Option<&str>,
 ) -> Response {
-    let cause = if overflow::refused(r.status(), r.headers()) {
+    let cause = if r.status() == StatusCode::BAD_REQUEST
+        && is_text_metric_request(&parts.method, parts.uri.path())
+    {
+        Cause::Http(400)
+    } else if overflow::refused(r.status(), r.headers()) {
         Cause::Quota
     } else if tools(r.status(), r.headers()) {
         Cause::Tools
@@ -490,11 +494,59 @@ pub(super) async fn quota_reset_ms(r: &mut Response) -> Option<i64> {
     reset_ms(&quota_reset(r).await?)
 }
 
+const ENCRYPTED: &str = "invalid_encrypted_content";
+
+pub(super) fn rejected_history(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+        v.pointer("/error/code")
+            .or_else(|| v.get("code"))
+            .and_then(Value::as_str)
+            == Some(ENCRYPTED)
+    })
+}
+
+// Old Clients can pass through a plain upstream 400 with no error header.
+// Preserve unrelated bodies byte for byte, including oversized or broken streams.
+async fn history_hint(mut r: Response, app: &str, lang: Language) -> Response {
+    let known = share_error_code(r.status(), r.headers()) == Some(ENCRYPTED);
+    let mut stream = std::mem::take(r.body_mut()).into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(data) if bytes.len() + data.len() <= MAX_PROXY_ERROR_RESPONSE_BODY_BYTES => {
+                bytes.extend_from_slice(&data)
+            }
+            other if !known => {
+                *r.body_mut() = Body::from_stream(
+                    futures_util::stream::iter([Ok(Bytes::from(bytes)), other]).chain(stream),
+                );
+                return r;
+            }
+            _ => break,
+        }
+    }
+    if !known && !rejected_history(&bytes) {
+        *r.body_mut() = Body::from(bytes);
+        return r;
+    }
+    let en = "Another account wrote part of this conversation. This Share can't open it. Start a new conversation. The seller can prevent this by updating Client.";
+    let zh = "这段对话有一部分是另一个账号写的，这份 Share 打不开。请新开一段对话。卖家升级 Client 后不会再出现。";
+    let message = match lang {
+        Language::Chinese => zh.into(),
+        Language::English => en.into(),
+        Language::Both => format!("{en} {zh}"),
+    };
+    response(r, app, ENCRYPTED, message, json!({}))
+}
+
 pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Response) -> Response {
     let hint = r.extensions_mut().remove::<Hint>();
     let mut r = Box::pin(overflow::finish(state, peer, r)).await;
     let stopped = r.extensions_mut().remove::<overflow::Stopped>();
     let Some(mut hint) = hint else { return r };
+    if matches!(hint.cause, Cause::Http(400)) && r.status() == StatusCode::BAD_REQUEST {
+        return history_hint(r, &hint.app, hint.lang).await;
+    }
     let local_summary = matches!(hint.cause, Cause::Busy | Cause::Blocked);
     if r.status().is_success()
         || (local_summary && hint.total < 2)

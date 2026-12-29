@@ -3,6 +3,10 @@ use super::*;
 const SHARE: &str = "queue-0";
 
 async fn occupied(backup: bool) -> (QueueFixture, ShareConcurrencyPermit) {
+    occupied_by(backup, "other@example.com").await
+}
+
+async fn occupied_by(backup: bool, email: &str) -> (QueueFixture, ShareConcurrencyPermit) {
     let f = QueueFixture::new(
         [true, backup, false, false, false, false],
         [StatusCode::OK; 6],
@@ -40,13 +44,7 @@ async fn occupied(backup: bool) -> (QueueFixture, ShareConcurrencyPermit) {
         )
         .await;
     let permit = proxy
-        .try_acquire_share_permit(
-            "running",
-            SHARE,
-            Some("codex"),
-            1,
-            Some("other@example.com"),
-        )
+        .try_acquire_share_permit("running", SHARE, Some("codex"), 1, Some(email))
         .await
         .unwrap();
     tokio::time::pause();
@@ -73,21 +71,28 @@ async fn queued<'a>(
 
 #[tokio::test]
 async fn gateway_gives_a_busy_share_two_seconds_without_opening_either_breaker() {
-    let (f, _running) = occupied(true).await;
-    let mut call = queued(&f, f.request()).await;
-    tokio::time::advance(Duration::from_millis(1999)).await;
-    assert!(futures_util::poll!(&mut call).is_pending());
-    tokio::time::advance(Duration::from_millis(1)).await;
-    tokio::time::resume();
-    assert_eq!(call.await.status(), 200);
-    assert_eq!(f.counts(), vec![0, 1, 0, 0, 0, 0]);
-    assert!(!f.state.store.route_breakers.is_open(&f.route_id, SHARE));
-    assert!(
-        !f.state
-            .store
-            .route_breakers
-            .is_open(&f.target_scope().await, SHARE)
-    );
+    for (email, reason) in [
+        ("other@example.com", "busy"),
+        ("owner@example.com", "own_limit"),
+    ] {
+        let (f, _running) = occupied_by(true, email).await;
+        let mut call = queued(&f, f.request()).await;
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(futures_util::poll!(&mut call).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::time::resume();
+        assert_eq!(call.await.status(), 200);
+        assert_eq!(f.counts(), vec![0, 1, 0, 0, 0, 0]);
+        let attempt = &f.quota_attempts().await[0];
+        assert_eq!((attempt.outcome, attempt.reason), ("busy", Some(reason)));
+        assert!(!f.state.store.route_breakers.is_open(&f.route_id, SHARE));
+        assert!(
+            !f.state
+                .store
+                .route_breakers
+                .is_open(&f.target_scope().await, SHARE)
+        );
+    }
 }
 
 #[tokio::test]
@@ -210,6 +215,8 @@ async fn busy_gateway_summary_preserves_the_queue_retry_advice() {
     tokio::time::resume();
     let r = call.await;
     assert_eq!(r.status(), 429);
+    let attempt = &f.quota_attempts().await[0];
+    assert_eq!((attempt.outcome, attempt.reason), ("busy", Some("busy")));
     assert_eq!(r.headers()[header::RETRY_AFTER], "5");
     let code = r.headers()["x-tokenswitch-error-code"]
         .to_str()
