@@ -354,6 +354,19 @@ async fn balanced_session_sticks_across_turns() {
 }
 
 #[tokio::test]
+async fn a_parent_stays_on_its_cooling_share() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    complete(&mut ws).await;
+    f.open(0);
+    send(&mut ws, json!({"type":"response.create","model":"test","input":"next","previous_response_id":"resp_ok"})).await;
+    assert_eq!(event(&mut ws).await["type"], "response.created");
+    assert_eq!(event(&mut ws).await["type"], "response.completed");
+    assert_eq!(f.counts(), [2, 0, 0, 0, 0, 0]);
+    assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+}
+
+#[tokio::test]
 async fn only_a_parentless_turn_can_move_after_an_explicit_http_refusal() {
     for (input, status, code) in [
         ("missing-model", 404, "model_not_found"),

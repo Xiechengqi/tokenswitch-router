@@ -470,6 +470,62 @@ fn only_known_capacity_codes_explain_a_busy_share() {
 }
 
 #[tokio::test]
+async fn repeated_capacity_refusals_never_trip_either_breaker() {
+    for (code, status, reason) in [
+        ("value_quota_busy", 429, "busy"),
+        ("tokenswitch_share_concurrency_limit_exceeded", 409, "busy"),
+        (
+            "tokenswitch_provider_account_concurrency_limit_exceeded",
+            409,
+            "busy",
+        ),
+        ("tokenswitch_image_concurrency_limit_exceeded", 409, "busy"),
+        (
+            "tokenswitch_free_share_ip_concurrency_limit_exceeded",
+            409,
+            "busy",
+        ),
+        (
+            "tokenswitch_user_concurrency_limit_exceeded",
+            409,
+            "own_limit",
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        let mut statuses = [StatusCode::OK; 6];
+        statuses[0] = StatusCode::from_u16(status).unwrap();
+        let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+        for _ in 0..5 {
+            let r = f.request().await;
+            if status == 429 {
+                assert_eq!(r.status(), 200);
+            } else {
+                assert_eq!(r.status(), 409);
+                assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+            }
+        }
+        assert_eq!(
+            f.counts(),
+            [5, if status == 429 { 5 } else { 0 }, 0, 0, 0, 0],
+            "{code}"
+        );
+        assert_eq!(f.quota_attempts().await[0].reason, Some(reason));
+        for scope in [&f.route_id, &f.target_scope().await] {
+            assert!(
+                !f.state.store.route_breakers.needs_record(
+                    scope,
+                    "queue-0",
+                    crate::route_breaker::BreakerOutcome::Success,
+                ),
+                "{code}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn unknown_browser_addresses_and_head_or_options_keep_the_old_response() {
     for (method, path) in [
         ("GET", "/"),
