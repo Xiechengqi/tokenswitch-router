@@ -290,6 +290,7 @@ export default {
  "gateway.why.skip.offline": "Offline, skipped",
  "gateway.why.skip.unauthorized": "Access removed, skipped",
  "gateway.why.timing": "Time",
+ "gateway.why.tokenCount": "Token count only. It does not change which Share your conversations use.",
  "gateway.why.tool": "Tool",
  "gateway.why.tools": "Doesn't include the built-in tools in this request",
  "gateway.why.tried": "Tried",

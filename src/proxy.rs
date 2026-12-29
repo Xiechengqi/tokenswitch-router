@@ -3279,6 +3279,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         crate::model_route_traffic::ModelRouteTrafficStart {
             app_type: app_type.clone(),
             requested_model: requested_model.clone(),
+            token_count: is_token_count_path(&path),
             route_id: route.map(|route| route.route_id.clone()),
             revision: route.map(|route| route.revision),
             matched_wildcard: route.is_some_and(|route| route.matched_wildcard),
@@ -3945,6 +3946,7 @@ async fn execute_resolved_model_route(
     let mut sent_to_client = false;
     let mut forwarded = 0u32;
     let mut previous_forward = false;
+    let counts_tokens = is_token_count_path(parts.uri.path());
     loop {
         if queue.is_empty() && !last_resorts.is_empty() {
             last_pass = true;
@@ -4018,7 +4020,8 @@ async fn execute_resolved_model_route(
         }
         // A session pinned to a working target does not spend its request on
         // probing another one; it only probes after everything else failed.
-        let may_probe = retry || (!probed && sticky.is_none_or(|pinned| pinned == index));
+        let may_probe =
+            !counts_tokens && (retry || (!probed && sticky.is_none_or(|pinned| pinned == index)));
         let active = state
             .proxy
             .route_by_share_id(target_share_id)
@@ -4065,6 +4068,15 @@ async fn execute_resolved_model_route(
                 && breakers.tunnel_restored(&target_scope, target_share_id)
             {
                 permit = acquire();
+            }
+            // Counts can use a due Share without taking the conversation's probe.
+            // A deferred account probe returned before checking the rule.
+            if counts_tokens && matches!(permit, ScopedPermit::ProbeDeferred) {
+                permit = if breakers.rejects(&resolution.route_id, target_share_id) {
+                    ScopedPermit::Rejected
+                } else {
+                    ScopedPermit::Allowed { guard: None }
+                };
             }
             match permit {
                 ScopedPermit::Allowed { guard } => (guard, None),
@@ -4142,7 +4154,7 @@ async fn execute_resolved_model_route(
         attempt_parts.extensions.insert(ModelRouteDispatch {
             answer: answer.clone(),
             ordered_at,
-            counts_tokens: is_token_count_path(parts.uri.path()),
+            counts_tokens,
             track_stop: streaming && app_type != "gemini" && body_bytes.len() < LARGE_BODY,
             group: group.clone(),
             number: forwarded + 1,
@@ -4221,6 +4233,7 @@ async fn execute_resolved_model_route(
             attempt.reason = Some(crate::route_answers::NO_RESPONSE);
             let cut_short = header_timeout < default_header_timeout;
             if streaming
+                && !counts_tokens
                 && !cut_short
                 && let Some(sent) = sent
             {
@@ -4244,7 +4257,7 @@ async fn execute_resolved_model_route(
                 )
                 .await;
         } else if status.is_success()
-            && !is_token_count_path(parts.uri.path())
+            && !counts_tokens
             && let Some(sent) = sent
         {
             // A token count spends nothing, so it proves nothing about the quota.
@@ -4268,9 +4281,8 @@ async fn execute_resolved_model_route(
             || (!sent_to_client && !returning.is_empty());
         let queued = response.extensions().get::<share_queue::Busy>().is_some();
         let full = queued || model_route_concurrency_conflict(&response, attempt.reason);
-        // Moving on from a full Share is not a failure, so it must not feed
-        // the Owner's failover count and alert.
-        previous_forward |= did_forward && !full;
+        // Neither full Shares nor token counts feed the Owner's failover alert.
+        previous_forward |= did_forward && !full && !counts_tokens;
         if full {
             // Neither Router nor Client sent this upstream. Even a WS turn
             // can move here. A turn with a parent has only its pinned Share.
@@ -4319,12 +4331,18 @@ async fn execute_resolved_model_route(
                 && !(socket_turn.is_some() && did_forward)
                 && model_route_status_is_failoverable(status)
         };
-        let (target_outcome, route_outcome) =
-            if transport || router_timeout || tools || quota || capacity || refusal.is_some() {
-                (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
-            } else {
-                model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
-            };
+        let (target_outcome, route_outcome) = if counts_tokens
+            || transport
+            || router_timeout
+            || tools
+            || quota
+            || capacity
+            || refusal.is_some()
+        {
+            (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
+        } else {
+            model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
+        };
         let mut target_outcome = if app_type == "claude" {
             scoped_rate_limit(target_outcome, response.extensions().get())
         } else {
@@ -4345,7 +4363,10 @@ async fn execute_resolved_model_route(
         if let Some(seen) = last_resort {
             // Ordinary 403/408/5xx responses count as account successes.
             // Here only a real 2xx or an explicit account wait can write.
-            if status.is_success() || matches!(target_outcome, BreakerOutcome::RateLimited { .. }) {
+            if !counts_tokens
+                && (status.is_success()
+                    || matches!(target_outcome, BreakerOutcome::RateLimited { .. }))
+            {
                 breakers.record_last_resort(
                     &resolution.route_id,
                     &target_scope,
@@ -4401,6 +4422,7 @@ async fn execute_resolved_model_route(
             );
         }
         if let Some(session) = session
+            && !counts_tokens
             && !stop
             && did_forward
             && (status.is_success() || status.is_redirection())

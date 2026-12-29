@@ -1224,7 +1224,7 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 无论命中哪一级，转发给 Share 的模型名**恒等于**客户端请求的模型名——Router 不改写请求体中的 `model`，由目标 Share 自行决定固定上游或继续透传。除用户显式写入的 `*` 记录外，绝不做模型改写、系统推断的默认 Share、按在线状态选 Share、前缀/后缀/正则/大小写不敏感匹配。`*` 命中的请求与精确命中走完全相同的 Share 存在性、App 开启状态、用户 ACL 与活动路由校验，同样 fail closed。找到映射后仍在当前数据库快照中对队列里每个目标重新检查 Share 存在性、App 开启状态和用户 ACL，转发前再确认该目标 Share ID 的活动内存路由，最后把请求交给既有 `proxy_handler`（队列语义见下文“候选切换”）。后者会再次执行 Share edge ACL、并发、请求体限制、IngressContext、流式生命周期和响应清洗。
 
-**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。尚未发出保活响应时，真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。2xx 正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。
+**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。尚未发出保活响应时，真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。2xx 正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。计算 Token 数（Claude `count_tokens`、Gemini `countTokens`）时照常切换 Share，响应不改变账号或规则的熔断状态，不占用冷却到期后的试探名额，也不计入站长的切换次数，隧道离线和额度耗尽仍照常记录。
 
 **并发名额已满**——只有 HTTP 409 且唯一的 `x-tokenswitch-error-code` 是 10.2 表中的五个并发错误码之一，才换下一份 Share。Router 和 Client 都在发往上游前拒绝，不启动切换计时。只看响应头，不读正文。缺少错误码或其他 409 直接返回。非流式和流式生图也在向工具发送响应头前切换。接手成功后，会话留在接手的 Share。
 
@@ -1249,7 +1249,7 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 - 其他额度最多记 5 分钟，有更早的重置时间就提前失效。UTC 每天前 10 分钟收到的拒绝最多记 2 分钟。
 - 拒绝之后实际发出的请求收到 2xx 时清除记录。此前已发出的请求即使较晚返回成功也不清除。计算 Token 数的请求不消耗额度，成功也不清除。
 
-**队列顺序与会话粘性**——会话键只决定同一条规则里先用哪份 Share，不参与 Agent 识别、选层、鉴权或计费。目标返回 2xx 或重定向响应头后，同一会话优先使用这份 Share。切换成功后会话留在新的 Share，首选恢复也不主动切回。
+**队列顺序与会话粘性**——会话键只决定同一条规则里先用哪份 Share，不参与 Agent 识别、选层、鉴权或计费。目标返回 2xx 或重定向响应头后，同一会话优先使用这份 Share。切换成功后会话留在新的 Share，首选恢复也不主动切回。计算 Token 数时优先沿用会话已固定的 Share，即使换到备选也不会新建、更改或延长会话绑定。
 
 Router 先查请求头 `x-claude-code-session-id`、`claude-code-session-id`、`session_id`、`session-id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id`、`conversation_id`。再查正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`、`metadata.sessionId` 和含 `_session_` 的 `metadata.user_id`。最后依次查请求头 `x-session-affinity`、`x-grok-session-id`、`x-grok-conv-id`。不采用 `x-client-request-id`。
 
@@ -1442,6 +1442,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 
 - `sequence`：与 `routeRecentResults` 共用同一个请求序号。
 - 规则：`appType`、`requestedModel`、`routeId`、`revision`、`matchedWildcard`。
+- 仅计算 Token 数的请求返回 `tokenCount: true`。字段缺省时，请求页不显示这条说明。
 - Agent：`agentKey`（识别出的 Agent，仅观察时也填写）、`variant`、`conflict`、`matchedLayer`（`agent` / `default`，未命中规则时为 null）、`inherited`、`ruleset`、`observed`（指纹识别出 Agent 但 Owner 模式不是 `route`，未参与选层）。旧 Router 不返回这些字段，客户端按缺省值（null / false / `none`）解析。
 - 进度：`startedAt`、`phase`，以及最终 `statusCode`、`errorCode`。
 - 可选的 `answerEnd` 说明回答如何结束，保留原状态码。`upstream_error` 表示回答到一半失败，`timeout` 表示等待内容超时，`connection_lost` 表示和 Share 的连接断开，`ended_early` 表示协议错误或缺少必要的结束事件。这四种都算请求和 Share 失败。

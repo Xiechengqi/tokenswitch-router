@@ -965,6 +965,7 @@ export type ModelRouteAttempt = {
 export type ModelRouteTrafficPhase = "routing" | "streaming" | "complete" | "interrupted";
 export type ModelRouteTrafficEvent = {
   sequence: string; appType: ModelRoutingApp; requestedModel: string;
+  tokenCount?: boolean;
   routeId?: string; revision?: number; matchedWildcard: boolean; startedAt: string;
   phase: ModelRouteTrafficPhase; statusCode?: number; errorCode?: string;
   answerEnd?: "upstream_error" | "timeout" | "connection_lost" | "ended_early" | "client_left" | "rejected" | "too_long";
