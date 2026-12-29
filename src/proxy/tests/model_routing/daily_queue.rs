@@ -239,3 +239,15 @@ async fn busy_gateway_summary_preserves_the_queue_retry_advice() {
             .contains("queue-0 繁忙")
     );
 }
+
+#[tokio::test]
+async fn shutdown_releases_daily_waiters_immediately() {
+    let (f, _running) = occupied(false).await;
+    let call = queued(&f, direct_attempt(&f, &f.token)).await;
+    let start = tokio::time::Instant::now();
+    f.state.metrics.run_health.drain.begin();
+    assert_eq!(call.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(start.elapsed().is_zero());
+    assert_eq!(f.state.proxy.share_requests.lock().waiting(SHARE), 0);
+    assert_eq!(f.counts(), [0; 6]);
+}

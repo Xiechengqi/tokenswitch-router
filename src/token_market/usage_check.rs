@@ -129,7 +129,7 @@ impl ShareCount {
     // Store the independent side once. Join the current log only when reading.
     pub(crate) fn finish(self, output: u64) {
         let ts = now();
-        tokio::spawn(async move {
+        crate::shutdown::spawn(async move {
             let Ok(Some(input)) = self.input.await else {
                 return;
             };

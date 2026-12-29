@@ -348,7 +348,8 @@ impl Session {
         }
     }
 
-    async fn run(self, socket: WebSocket) -> Result<(), ()> {
+    async fn run(self, socket: WebSocket, draining: crate::shutdown::Connection) -> Result<(), ()> {
+        let stop = &draining.drain.stop;
         let (mut writer, mut reader) = socket.split();
         let connection = Uuid::new_v4().simple().to_string();
         let mut number = 0u64;
@@ -368,6 +369,10 @@ impl Session {
             // Prioritize deadlines even when control frames are always ready.
             let message = tokio::select! {
                 biased;
+                _ = stop.cancelled() => {
+                    restart(&mut writer).await?;
+                    break;
+                }
                 _ = sleep_until(deadline) => {
                     drop(warm);
                     write(&mut writer, Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -558,6 +563,14 @@ impl Session {
                 target: Default::default(),
                 timing: Default::default(),
             };
+            // A stop may have arrived during validation. Once admitted,
+            // finish this turn (including controls) through the usual POST.
+            let request = draining.request();
+            request.mark();
+            if stop.is_cancelled() {
+                restart(&mut writer).await?;
+                break;
+            }
             let mut active_id: Option<String> = None;
             let mut interrupt_sent = false;
             let mut interrupts = FuturesUnordered::new();
@@ -565,9 +578,10 @@ impl Session {
             let mut stream = Box::pin(self.turn(bytes, turn.clone()));
             loop {
                 tokio::select! {
+                    _ = stop.cancelled(), if terminal => break,
                     _ = ping.tick() => write(&mut writer, Message::Ping(Vec::new())).await?,
                     Some(ack) = interrupts.next(), if !interrupts.is_empty() => send(&mut writer, ack).await?,
-                    event = stream.next(), if !terminal => {
+                    event = request.scope(stream.next()), if !terminal => {
                         let Some((text, done, event_id)) = event else { break };
                         if let Some(id) = event_id {
                             if !done {
@@ -746,6 +760,17 @@ async fn send(writer: &mut Writer, text: String) -> Result<(), ()> {
     write(writer, Message::Text(text)).await
 }
 
+async fn restart(writer: &mut Writer) -> Result<(), ()> {
+    write(
+        writer,
+        Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: 1012,
+            reason: "restarting".into(),
+        })),
+    )
+    .await
+}
+
 async fn write(writer: &mut Writer, message: Message) -> Result<(), ()> {
     timeout(Duration::from_secs(30), writer.send(message))
         .await
@@ -875,12 +900,20 @@ pub(super) async fn upgrade(
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    // Register before returning 101. Axum may not poll the upgrade task
+    // until after Hyper has finished draining its last connection.
+    let drain = &session.state.metrics.run_health.drain;
+    let registered = drain.upgrades.token();
+    let connection = drain.connection();
     let mut response = upgrade
         .max_frame_size(limit)
         .max_message_size(limit)
         .on_upgrade(move |socket| async move {
+            let _registered = registered;
             let _slots = (slot, user_slot);
-            let _ = session.run(socket).await;
+            connection
+                .run(Box::pin(session.run(socket, connection.clone())))
+                .await;
         });
     response.headers_mut().insert(
         "x-codex-websocket-max-message-bytes",

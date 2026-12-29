@@ -284,6 +284,7 @@ async fn api(
         ));
     }
     let endpoint = purchase_endpoint(&parts.uri, &parts.headers)?;
+    crate::shutdown::mark_inference();
     let raw = tokio::time::timeout(
         Duration::from_secs(30),
         axum::body::to_bytes(body, max_input(state)),
@@ -523,6 +524,7 @@ async fn execute(
     scope: Option<keys::Scope>,
     endpoint: request::Endpoint,
 ) -> Result<Response> {
+    crate::shutdown::mark_inference();
     if raw.len() > max_input(state) {
         return Err(too_large(state));
     }
@@ -831,7 +833,12 @@ async fn execute(
                 if let Some(slot) = &ticket {
                     slot.still_busy();
                 } else {
-                    ticket = queue::QUEUE.join(&b.uid, &model, deadline - now());
+                    ticket = queue::QUEUE.join(
+                        &state.metrics.run_health.drain.stop,
+                        &b.uid,
+                        &model,
+                        deadline - now(),
+                    );
                 }
             } else {
                 ticket = None;
@@ -857,7 +864,10 @@ async fn execute(
             ticket.take();
         }
         if matches!(&result,Err(e) if e.code()==Some(scheduler::WAIT)) {
-            waited_ms += capacity_wait(&b.uid, budget).await;
+            waited_ms += tokio::select! {
+                _ = state.metrics.run_health.drain.stop.cancelled() => 0,
+                ms = capacity_wait(&b.uid, budget) => ms,
+            };
             budget = 0;
             continue;
         }
@@ -1364,6 +1374,7 @@ async fn forward(
                 may_wait = false;
                 waited_ms = tokio::select! {
                     _=guard.token.cancelled()=>0,
+                    _=state.metrics.run_health.drain.stop.cancelled()=>0,
                     ms=capacity_wait(&b.uid,budget)=>ms,
                 };
             };
@@ -1829,7 +1840,7 @@ fn relay(
 ) -> Response {
     let mut input = body.into_data_stream();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(2);
-    tokio::spawn(async move {
+    crate::shutdown::spawn(async move {
         let mut guard = guard;
         let mut obs = delivery::Observer::new(a.offer.binding.api);
         // The stop check needs its own task. In this one it could queue for the
@@ -2469,7 +2480,7 @@ pub(crate) mod tests {
         let b = principal(&c, &vault, &raw, &hash(&raw)).unwrap().unwrap();
         verify(&c, &b, now()).unwrap();
         let q = queue::Queue::default();
-        let slot = q.join(&b.uid, "m", 60_000).unwrap();
+        let slot = q.join(&Default::default(), &b.uid, "m", 60_000).unwrap();
         c.execute(
             "UPDATE token_market_keys SET revoked_ms=?2 WHERE id=?1",
             params![id, now()],
