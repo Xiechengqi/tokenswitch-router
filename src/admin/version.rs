@@ -1,8 +1,10 @@
+use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use serde::Serialize;
-use std::time::Instant;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::error::AppError;
 
@@ -108,6 +110,127 @@ fn nohup_status() -> ServiceStatus {
     }
 }
 
+// A public request must not launch systemctl. The running process can tell
+// whether it belongs to our systemd unit without exposing the unit's details.
+pub fn public_service_status() -> ServiceStatus {
+    if std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|groups| {
+        groups
+            .lines()
+            .any(|line| line.split('/').any(|part| part == SERVICE_UNIT))
+    }) {
+        ServiceStatus {
+            manager: ServiceManager::Systemd,
+            active_state: Some("active".into()),
+            ..nohup_status()
+        }
+    } else {
+        nohup_status()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackState {
+    Ready,
+    Incompatible,
+    CheckFailed,
+    Missing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RollbackBuild {
+    version: String,
+    commit: String,
+    build_time: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RollbackInfo {
+    pub(super) state: RollbackState,
+    #[serde(flatten)]
+    pub(super) build: Option<RollbackBuild>,
+}
+
+struct CachedRollback {
+    key: (SystemTime, u64),
+    result: Arc<OnceCell<RollbackInfo>>,
+}
+
+#[derive(Default)]
+pub struct RollbackCache(Mutex<Option<CachedRollback>>);
+
+impl RollbackCache {
+    pub async fn preview(&self, is_admin: bool, path: &Path) -> Option<RollbackInfo> {
+        if !is_admin {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_secs(3), self.lookup(path))
+            .await
+            .ok()
+    }
+
+    pub(super) async fn lookup(&self, path: &Path) -> RollbackInfo {
+        let failed = RollbackInfo {
+            state: RollbackState::CheckFailed,
+            build: None,
+        };
+        let key = match tokio::fs::metadata(path).await {
+            Ok(meta) => match meta.modified() {
+                Ok(time) => (time, meta.len()),
+                Err(_) => return failed,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                *self.0.lock().await = None;
+                return RollbackInfo {
+                    state: RollbackState::Missing,
+                    build: None,
+                };
+            }
+            Err(_) => return failed,
+        };
+        let path = path.to_owned();
+        self.check(
+            key,
+            async move { super::upgrade::probe_rollback(&path).await },
+        )
+        .await
+        .unwrap_or(failed)
+    }
+
+    async fn check(
+        &self,
+        key: (SystemTime, u64),
+        probe: impl Future<Output = RollbackInfo> + Send + 'static,
+    ) -> Option<RollbackInfo> {
+        let mut cache = self.0.lock().await;
+        if let Some(entry) = cache.as_ref() {
+            if entry.key != key
+                || entry
+                    .result
+                    .get()
+                    .is_some_and(|info| info.state == RollbackState::CheckFailed)
+            {
+                *cache = None;
+            }
+        }
+        let entry = cache.get_or_insert_with(|| CachedRollback {
+            key,
+            result: Arc::default(),
+        });
+        if let Some(info) = entry.result.get() {
+            return Some(info.clone());
+        }
+        let result = entry.result.clone();
+        drop(cache);
+        // Only the HTTP waiter times out. A detached task owns the child until
+        // run_check has waited for it, even if every request has gone away.
+        tokio::spawn(async move { result.get_or_init(|| probe).await.clone() })
+            .await
+            .ok()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LatestReleaseMeta {
@@ -161,6 +284,8 @@ pub struct VersionResponse {
     pub binary_path: &'static str,
     pub rollback_path: &'static str,
     pub rollback_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<RollbackInfo>,
     pub uptime_secs: u64,
     pub service: ServiceStatus,
     pub latest: LatestReleaseMeta,
@@ -188,4 +313,135 @@ pub fn ensure_binary_writable() -> Result<(), AppError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestDirectory;
+    use std::fs;
+
+    fn backup(dir: &TestDirectory) -> std::path::PathBuf {
+        let path = dir.path().join("router.bak");
+        crate::admin::upgrade::write_test_program(
+            &path,
+            r#"#!/bin/sh
+echo "$1" >> "$0.calls"
+case "$1" in
+  --help) exit 0;;
+  check-db)
+    if test -f "$0.busy"; then echo busy >&2; exit 1; fi
+    if test -f "$0.newer"; then echo 'database schema version 231 is newer than this binary supports' >&2; exit 1; fi;;
+  build-info) echo '{"version":"1.2","commit":"1a2b3c4","buildTime":"2026-12-28T18:20:00Z","upgradeProtocolVersion":1}';;
+  *) exit 2;;
+esac
+"#,
+        );
+        path
+    }
+
+    #[tokio::test]
+    async fn public_version_omits_rollback_and_does_not_probe_the_backup() {
+        let dir = TestDirectory::new().unwrap();
+        let bak = backup(&dir);
+        let cache = RollbackCache::default();
+        let response = VersionResponse {
+            version: "2",
+            commit: "current",
+            build_time: "now",
+            binary_path: "router",
+            rollback_path: "router.bak",
+            rollback_available: true,
+            rollback: cache.preview(false, &bak).await,
+            uptime_secs: 1,
+            service: public_service_status(),
+            latest: LatestReleaseMeta {
+                binary_url: String::new(),
+                available: false,
+                etag: None,
+                content_length: None,
+                error: None,
+            },
+        };
+        let json = serde_json::to_value(response).unwrap();
+        assert!(json.get("rollback").is_none());
+        assert_eq!(json["rollbackAvailable"], true);
+        assert_eq!(json["rollbackPath"], "router.bak");
+        assert!(!dir.path().join("router.bak.calls").exists());
+        assert!(cache.preview(true, &bak).await.is_some());
+        assert!(cache.preview(false, &bak).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn preview_shares_one_probe_until_mtime_or_size_changes() {
+        let dir = TestDirectory::new().unwrap();
+        let cache = RollbackCache::default();
+        let bak = backup(&dir);
+        let calls = || fs::read_to_string(dir.path().join("router.bak.calls")).unwrap();
+        let read = || cache.lookup(&bak);
+        let (a, b, c) = tokio::join!(read(), read(), read());
+        for info in [a, b, c, read().await] {
+            assert_eq!(
+                serde_json::to_value(info).unwrap(),
+                serde_json::json!({
+                    "state": "ready", "version": "1.2", "commit": "1a2b3c4", "buildTime": "2026-12-28T18:20:00Z"
+                })
+            );
+        }
+        assert_eq!(calls(), "--help\ncheck-db\nbuild-info\n");
+
+        fs::write(dir.path().join("router.bak.newer"), "").unwrap();
+        let fixed = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let set_time = || fs::File::open(&bak).unwrap().set_modified(fixed).unwrap();
+        set_time();
+        for _ in 0..2 {
+            assert_eq!(read().await.state, RollbackState::Incompatible);
+        }
+        assert_eq!(calls().lines().count(), 6);
+        let script = fs::read_to_string(&bak).unwrap();
+        crate::admin::upgrade::write_test_program(&bak, &(script + "\n"));
+        set_time();
+        assert_eq!(read().await.state, RollbackState::Incompatible);
+        assert_eq!(calls().lines().count(), 9);
+        fs::remove_file(&bak).unwrap();
+        assert_eq!(read().await.state, RollbackState::Missing);
+        assert_eq!(calls().lines().count(), 9);
+    }
+
+    #[tokio::test]
+    async fn preview_retries_a_failed_check_for_the_same_file() {
+        let dir = TestDirectory::new().unwrap();
+        let cache = RollbackCache::default();
+        let bak = backup(&dir);
+        let busy = dir.path().join("router.bak.busy");
+        fs::write(&busy, "").unwrap();
+        assert_eq!(cache.lookup(&bak).await.state, RollbackState::CheckFailed);
+        fs::remove_file(busy).unwrap();
+        assert_eq!(cache.lookup(&bak).await.state, RollbackState::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timing_out_the_only_waiter_keeps_the_probe_running() {
+        let cache = RollbackCache::default();
+        let key = (SystemTime::UNIX_EPOCH, 1);
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let probe = cache.check(key, async move {
+            wait.await.unwrap();
+            RollbackInfo {
+                state: RollbackState::Ready,
+                build: None,
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), probe)
+                .await
+                .is_err()
+        );
+        finish.send(()).unwrap();
+        let info = cache
+            .check(key, async { panic!("unexpected second probe") })
+            .await
+            .unwrap();
+        assert_eq!(info.state, RollbackState::Ready);
+    }
 }

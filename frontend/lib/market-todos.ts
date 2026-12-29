@@ -47,9 +47,31 @@ export async function getMarketTodos(): Promise<MarketTodos> {
   return result;
 }
 
-export function notificationBadge(total: number, unread: number) {
+type BadgeItem = { createdAt: string; readAt: string | null };
+
+export function notificationBadge(total: number, unread: number, items: BadgeItem[] = [], seenAt = 0) {
   if (total > 0) return total > 99 ? "99+" : String(total);
-  return unread > 0 ? "dot" : null;
+  if (!unread) return null;
+  return !seenAt || items.some(item => !item.readAt && Date.parse(item.createdAt) > seenAt) ? "dot" : null;
+}
+
+export function latestNotificationTime(previous: number, items: BadgeItem[]) {
+  return items.reduce((latest, item) => Math.max(latest, Date.parse(item.createdAt)), previous);
+}
+
+// Keep the same per-account boundary in this page if browser storage is blocked.
+const seenByUser = new Map<string, number>();
+export function notificationSeenAt(userId: string, opened: BadgeItem[], storage: () => Pick<Storage, "getItem" | "setItem"> = () => localStorage) {
+  const key = `tokenswitch_notification_seen_${userId}`;
+  let latest = latestNotificationTime(seenByUser.get(userId) ?? 0, opened);
+  try {
+    const store = storage();
+    const saved = Number(store.getItem(key));
+    if (Number.isFinite(saved) && saved > latest) latest = saved;
+    else if (latest > 0 && latest !== saved) store.setItem(key, String(latest));
+  } catch { /* The in-page value still applies. */ }
+  seenByUser.set(userId, latest);
+  return latest;
 }
 
 export const sellerClaimHref = (market: "share" | "token", id: string) =>

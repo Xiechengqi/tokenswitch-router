@@ -662,6 +662,8 @@ pub struct ModelRouteAttempt {
     pub reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u8>,
     pub duration_ms: u64,
 }
 

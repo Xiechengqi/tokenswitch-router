@@ -5,7 +5,7 @@ const TALK: &str = "/v1/messages?beta=true";
 const OWNER: &str = "owner@example.com";
 
 /// `queue-0` first, `queue-1` as the backup, for Claude requests.
-async fn fixture(primary: u16) -> QueueFixture {
+pub(super) async fn fixture(primary: u16) -> QueueFixture {
     let mut headers = HeaderMap::new();
     if primary == 429 {
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
@@ -43,7 +43,7 @@ async fn fixture(primary: u16) -> QueueFixture {
 
 impl QueueFixture {
     /// Sends one request and returns the Shares it reached, in order.
-    async fn reached(&self, path: &str, session: &str) -> Vec<usize> {
+    pub(super) async fn reached(&self, path: &str, session: &str) -> Vec<usize> {
         self.seen.lock().unwrap().clear();
         let response = self
             .send_with_headers(path, &[("x-claude-code-session-id", session)])

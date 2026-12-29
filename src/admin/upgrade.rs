@@ -24,7 +24,10 @@ use crate::admin::upgrade_task::{
 pub use crate::admin::upgrade_task::{
     UpgradeHandle, UpgradeLogEntry, UpgradeLogLevel, UpgradeStatus, UpgradeTaskSnapshot,
 };
-use crate::admin::version::{BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, detect_service_status};
+use crate::admin::version::{
+    BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, RollbackCache, RollbackInfo, RollbackState,
+    detect_service_status,
+};
 use crate::error::AppError;
 use crate::service_activity::{ActivitySnapshot, ServiceActivity};
 
@@ -86,6 +89,7 @@ pub struct RollbackResponse {
 }
 
 pub struct UpgradeRegistry {
+    pub rollback_cache: RollbackCache,
     inner: Mutex<Option<UpgradeHandle>>,
     journal: Option<PathBuf>,
     instance_id: String,
@@ -117,6 +121,7 @@ impl ServiceActionGuard {
 impl UpgradeRegistry {
     fn empty(journal: Option<PathBuf>) -> Self {
         Self {
+            rollback_cache: RollbackCache::default(),
             inner: Mutex::new(None),
             journal,
             instance_id: Uuid::new_v4().to_string(),
@@ -801,14 +806,47 @@ async fn read_output(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Ve
     Ok(bytes)
 }
 
+// Released versions report these three migration-history errors on stderr.
+// Other failures (including an unrelated checksum error) are inconclusive.
+fn incompatible_database(stderr: &str) -> bool {
+    let numbered = |prefix: &str, suffix: &str| {
+        stderr
+            .split_once(prefix)
+            .and_then(|(_, s)| s.split_once(suffix))
+            .is_some_and(|(version, _)| version.parse::<i64>().is_ok())
+    };
+    numbered(
+        "database schema version ",
+        " is newer than this binary supports",
+    ) || numbered(
+        "unsupported database migration history: expected version ",
+        ", found ",
+    ) || numbered("database migration ", " checksum mismatch: expected ")
+}
+
+enum CheckFailure {
+    Incompatible(String),
+    Other(AppError),
+}
+
+// Upgrades retain their existing errors. Only rollback distinguishes refusals.
+impl From<CheckFailure> for AppError {
+    fn from(failure: CheckFailure) -> Self {
+        match failure {
+            CheckFailure::Incompatible(message) => Self::Internal(message),
+            CheckFailure::Other(error) => error,
+        }
+    }
+}
+
 async fn run_check(
     path: &Path,
     argument: &str,
     deadline: Duration,
     cancel: &CancellationToken,
-) -> Result<Vec<u8>, AppError> {
+) -> Result<Vec<u8>, CheckFailure> {
     if cancel.is_cancelled() {
-        return Err(cancelled_error());
+        return Err(CheckFailure::Other(cancelled_error()));
     }
     let mut child = Command::new(path)
         .arg(argument)
@@ -817,7 +855,7 @@ async fn run_check(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(io_error)?;
+        .map_err(|err| CheckFailure::Other(io_error(err)))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let result = tokio::select! {
@@ -829,32 +867,53 @@ async fn run_check(
     };
     match result {
         Some(Ok(Ok((status, output, _)))) if status.success() => Ok(output),
-        Some(Ok(Ok((status, _, error)))) => Err(AppError::Internal(format!(
-            "{argument} exited with {status}: {}",
-            String::from_utf8_lossy(&error).trim()
-        ))),
+        Some(Ok(Ok((status, _, error)))) => {
+            let stderr = String::from_utf8_lossy(&error);
+            let message = format!("{argument} exited with {status}: {}", stderr.trim());
+            if argument == "check-db" && status.code().is_some() && incompatible_database(&stderr) {
+                Err(CheckFailure::Incompatible(message))
+            } else {
+                Err(CheckFailure::Other(AppError::Internal(message)))
+            }
+        }
         other => {
             // timeout/drop alone does not reliably reap a Tokio child. Both
             // cancellation and deadline paths explicitly kill and wait.
             let _ = child.start_kill();
             let _ = child.wait().await;
-            match other {
-                None => Err(cancelled_error()),
-                Some(Err(_)) => Err(AppError::Internal(format!("{argument} timed out"))),
-                Some(Ok(Err(error))) => Err(io_error(error)),
+            Err(CheckFailure::Other(match other {
+                None => cancelled_error(),
+                Some(Err(_)) => AppError::Internal(format!("{argument} timed out")),
+                Some(Ok(Err(error))) => io_error(error),
                 _ => unreachable!(),
-            }
+            }))
         }
     }
 }
 
-async fn sanity_exec(path: &Path, check_database: bool) -> Result<(), AppError> {
+async fn sanity_exec(path: &Path, database_timeout: Duration) -> Result<(), CheckFailure> {
     let token = CancellationToken::new();
     run_check(path, "--help", SANITY_TIMEOUT, &token).await?;
-    if check_database {
-        run_check(path, "check-db", DATABASE_SANITY_TIMEOUT, &token).await?;
-    }
+    run_check(path, "check-db", database_timeout, &token).await?;
     Ok(())
+}
+
+pub(super) async fn probe_rollback(path: &Path) -> RollbackInfo {
+    let state = match sanity_exec(path, DATABASE_SANITY_TIMEOUT).await {
+        Ok(()) => RollbackState::Ready,
+        Err(CheckFailure::Incompatible(_)) => RollbackState::Incompatible,
+        Err(CheckFailure::Other(_)) => RollbackState::CheckFailed,
+    };
+    let build = run_check(
+        path,
+        "build-info",
+        SANITY_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .await
+    .ok()
+    .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    RollbackInfo { state, build }
 }
 
 async fn sha256_of_file(path: &Path, cancel: &CancellationToken) -> Result<String, AppError> {
@@ -942,9 +1001,184 @@ fn io_error(error: impl std::fmt::Display) -> AppError {
 
 pub type SharedUpgradeRegistry = Arc<UpgradeRegistry>;
 
+/// Write a program that a test runs next. Another process does the writing: a
+/// child forked by a parallel test could still hold our own write descriptor,
+/// and running the file would then fail with "text file busy".
+#[cfg(test)]
+pub(super) fn write_test_program(path: &Path, script: &str) {
+    let source = path.with_extension("source");
+    std::fs::write(&source, script).unwrap();
+    let status = std::process::Command::new("install")
+        .args(["-m", "700"])
+        .args([source.as_path(), path])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDirectory;
+
+    const NEWER: &str = "database schema version 231 is newer than this binary supports";
+    const HISTORY: &str = "unsupported database migration history: expected version 2, found 3";
+    const CHECKSUM: &str = "database migration 1 checksum mismatch: expected abc, found def";
+
+    #[test]
+    fn published_rollback_errors_match_real_compatibility_failures() {
+        let conn = crate::db::Connection::open_in_memory().unwrap();
+        crate::schema::apply(&conn).unwrap();
+        for sql in [
+            "INSERT INTO schema_migrations SELECT MAX(version)+1, 'extra', 'test' FROM schema_migrations",
+            "DELETE FROM schema_migrations WHERE version=1",
+            "UPDATE schema_migrations SET version=1, checksum='modified' WHERE version=2",
+        ] {
+            conn.execute(sql, []).unwrap();
+            let error = crate::schema::check_compatibility(&conn)
+                .unwrap_err()
+                .to_string();
+            assert!(incompatible_database(&error), "{error}");
+        }
+        assert!(!incompatible_database(
+            "download checksum mismatch: expected abc, found def"
+        ));
+    }
+
+    fn rollback_files(dir: &TestDirectory, check: &str) -> (PathBuf, PathBuf) {
+        let target = dir.path().join("router");
+        let bak = dir.path().join("router.bak");
+        std::fs::write(&target, "current").unwrap();
+        write_test_program(
+            &bak,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n--help) exit 0;;\ncheck-db) {check};;\n*) exit 2;;\nesac\n"
+            ),
+        );
+        (target, bak)
+    }
+
+    fn file_snapshot(path: &Path) -> (Vec<u8>, std::time::SystemTime, u32) {
+        let meta = std::fs::metadata(path).unwrap();
+        (
+            std::fs::read(path).unwrap(),
+            meta.modified().unwrap(),
+            meta.permissions().mode(),
+        )
+    }
+
+    #[tokio::test]
+    async fn compatible_rollback_swaps_files_and_schedules_one_restart() {
+        let dir = TestDirectory::new().unwrap();
+        let (target, bak) = rollback_files(&dir, "echo checked > \"$0.checked\"");
+        let current = file_snapshot(&target);
+        let previous = file_snapshot(&bak);
+        let registry = UpgradeRegistry::new();
+        let mut restarts = 0;
+        let response = rollback_at(
+            registry.reserve_service_action().await.unwrap(),
+            &target,
+            &bak,
+            DATABASE_SANITY_TIMEOUT,
+            || {
+                restarts += 1;
+                Ok(RestartStrategy::Nohup)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(response.ok);
+        assert!(dir.path().join("router.bak.checked").exists());
+        assert_eq!(file_snapshot(&target), previous);
+        assert_eq!(file_snapshot(&bak), current);
+        assert_eq!(restarts, 1);
+        assert!(registry.reserve_service_action().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rollback_rechecks_even_after_a_ready_preview() {
+        let dir = TestDirectory::new().unwrap();
+        let (target, bak) = rollback_files(
+            &dir,
+            &format!("if test -f \"$0.changed\"; then echo '{NEWER}' >&2; exit 1; fi"),
+        );
+        let registry = UpgradeRegistry::new();
+        let preview = registry.rollback_cache.lookup(&bak).await;
+        assert_eq!(preview.state, RollbackState::Ready);
+        assert!(preview.build.is_none(), "build-info is optional");
+        std::fs::write(dir.path().join("router.bak.changed"), "").unwrap();
+        let error = rollback_at(
+            registry.reserve_service_action().await.unwrap(),
+            &target,
+            &bak,
+            DATABASE_SANITY_TIMEOUT,
+            || panic!("a cached preview cannot authorize rollback"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Some("ROLLBACK_DATABASE_INCOMPATIBLE"));
+    }
+
+    #[tokio::test]
+    async fn refused_rollback_preserves_both_files_and_releases_the_operation() {
+        let registry = UpgradeRegistry::new();
+        for (script, code) in [
+            (
+                format!("echo '{NEWER}' >&2; exit 1"),
+                "ROLLBACK_DATABASE_INCOMPATIBLE",
+            ),
+            (
+                format!("echo '{HISTORY}' >&2; exit 1"),
+                "ROLLBACK_DATABASE_INCOMPATIBLE",
+            ),
+            (
+                format!("echo '{CHECKSUM}' >&2; exit 1"),
+                "ROLLBACK_DATABASE_INCOMPATIBLE",
+            ),
+            (
+                "echo 'database busy' >&2; exit 1".into(),
+                "ROLLBACK_CHECK_FAILED",
+            ),
+            ("while :; do :; done".into(), "ROLLBACK_CHECK_FAILED"),
+            ("exit 0".into(), "ROLLBACK_CHECK_FAILED"),
+        ] {
+            let dir = TestDirectory::new().unwrap();
+            let (target, bak) = rollback_files(&dir, &script);
+            if script == "exit 0" {
+                std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let current = file_snapshot(&target);
+            let previous = file_snapshot(&bak);
+            let deadline = if script.starts_with("while") {
+                Duration::from_millis(1)
+            } else {
+                DATABASE_SANITY_TIMEOUT
+            };
+            let error = rollback_at(
+                registry.reserve_service_action().await.unwrap(),
+                &target,
+                &bak,
+                deadline,
+                || panic!("refusal must never restart"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code(), Some(code), "{error}");
+            assert!(matches!(
+                error,
+                AppError::Coded {
+                    status: axum::http::StatusCode::CONFLICT,
+                    ..
+                }
+            ));
+            if script.starts_with("while") {
+                assert!(error.to_string().contains("check-db timed out"));
+            }
+            assert_eq!(file_snapshot(&target), current);
+            assert_eq!(file_snapshot(&bak), previous);
+            assert!(registry.reserve_service_action().await.is_ok());
+        }
+    }
 
     fn idle_task(minutes: u32) -> (UpgradeHandle, IdleGate) {
         let handle = UpgradeHandle::new(
@@ -1216,17 +1450,44 @@ mod tests {
     }
 }
 
-pub async fn rollback_to_previous_binary() -> Result<RollbackResponse, AppError> {
-    let target = Path::new(BINARY_INSTALL_PATH);
-    let bak_path = BINARY_ROLLBACK_PATH.to_string();
-    let bak = Path::new(&bak_path);
-    if !bak.exists() {
-        return Err(AppError::NotFound(format!(
-            "rollback backup not found: {bak_path}"
-        )));
-    }
-    chmod_exec(bak)?;
-    sanity_exec(bak, false).await?;
+pub async fn rollback_to_previous_binary(
+    operation: ServiceActionGuard,
+) -> Result<RollbackResponse, AppError> {
+    rollback_at(
+        operation,
+        Path::new(BINARY_INSTALL_PATH),
+        Path::new(BINARY_ROLLBACK_PATH),
+        DATABASE_SANITY_TIMEOUT,
+        || {
+            let strategy = RestartStrategy::from_manager(detect_service_status().manager);
+            schedule_restart(strategy)?;
+            Ok(strategy)
+        },
+    )
+    .await
+}
+
+async fn rollback_at(
+    operation: ServiceActionGuard,
+    target: &Path,
+    bak: &Path,
+    database_timeout: Duration,
+    restart: impl FnOnce() -> Result<RestartStrategy, AppError>,
+) -> Result<RollbackResponse, AppError> {
+    // Never trust a preview. Even chmod would mutate the backup on refusal.
+    sanity_exec(bak, database_timeout)
+        .await
+        .map_err(|failure| {
+            let code = match failure {
+                CheckFailure::Incompatible(_) => "ROLLBACK_DATABASE_INCOMPATIBLE",
+                CheckFailure::Other(_) => "ROLLBACK_CHECK_FAILED",
+            };
+            AppError::coded_conflict(
+                code,
+                AppError::from(failure).to_string(),
+                serde_json::Value::Null,
+            )
+        })?;
 
     let rollback_tmp = target.with_file_name(format!(
         "tokenswitch-router.rollback-current-{}",
@@ -1255,11 +1516,11 @@ pub async fn rollback_to_previous_binary() -> Result<RollbackResponse, AppError>
             cleanup_tmp(&rollback_tmp);
         }
     }
-    let strategy = RestartStrategy::from_manager(detect_service_status().manager);
-    schedule_restart(strategy)?;
+    let strategy = restart()?;
+    operation.restart_scheduled();
     Ok(RollbackResponse {
         ok: true,
         strategy: strategy.label().to_string(),
-        backup_path: bak_path,
+        backup_path: bak.display().to_string(),
     })
 }
