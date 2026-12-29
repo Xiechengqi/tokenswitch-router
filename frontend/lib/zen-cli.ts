@@ -9,10 +9,12 @@ export type ZenCliModel = {
   id: string;
   displayName: string;
   maxOutputTokens?: number;
-  effort: (typeof CODEX_EFFORTS)[number];
+  effort: (typeof CODEX_EFFORTS)[number] | "none" | null;
 };
 
-export type ZenCliCatalog = { fixed: boolean; models: ZenCliModel[] };
+const REASONS = ["effort", "output", "tools", "protocol"] as const;
+type Unavailable = { id: string; reason: (typeof REASONS)[number] };
+export type ZenCliCatalog = { fixed: boolean; models: ZenCliModel[]; unavailable: Unavailable[] };
 
 export class ZenCliCatalogError extends Error {
   constructor(readonly reason: "stale" | "bindingChanged") {
@@ -59,20 +61,42 @@ export async function loadZenCliCatalog(
   if (data.stale === true) throw new ZenCliCatalogError("stale");
   const ids = new Set<string>();
   const efforts: readonly string[] = app === "claude" ? EFFORTS : CODEX_EFFORTS;
-  const models = catalog.models.map((model: ZenCliModel) => {
+  const models: ZenCliModel[] = catalog.models.map((model: ZenCliModel) => {
     if (typeof model?.id !== "string" || !/^[a-zA-Z0-9_.:/-]{1,256}$/.test(model.id)
       || ids.has(model.id) || typeof model.displayName !== "string"
       || (app === "claude" && (!Number.isSafeInteger(model.maxOutputTokens) || (model.maxOutputTokens ?? 0) <= 0))
-      || !efforts.includes(model.effort)) {
+      || !model.effort || !efforts.includes(model.effort)) {
       throw new Error("invalid CLI model profile");
     }
     ids.add(model.id);
     return { id: model.id, displayName: model.displayName, maxOutputTokens: model.maxOutputTokens, effort: model.effort };
   });
-  return { fixed: catalog.fixed, models };
+  // Keep the v1 list strictly positive. Only a v2 alternative can opt into
+  // omitting the effort or disabling reasoning on a supported Codex wire.
+  const alternatives = catalog.alternativesV2 ?? [];
+  if (!Array.isArray(alternatives) || alternatives.length + models.length > (catalog.fixed ? 1 : 512)) {
+    throw new Error("invalid CLI alternatives");
+  }
+  const unavailable: Unavailable[] = [];
+  for (const row of alternatives) {
+    if (typeof row?.id !== "string" || !/^[a-zA-Z0-9_.:/-]{1,256}$/.test(row.id)
+      || ids.has(row.id) || typeof row.displayName !== "string" || row.effort !== undefined) {
+      throw new Error("invalid CLI alternative");
+    }
+    ids.add(row.id);
+    if (row.mode === "unavailable" && REASONS.includes(row.reason)) {
+      unavailable.push({ id: row.id, reason: row.reason });
+    } else if (app === "codex" && (row.mode === "none" || row.mode === "omit") && row.reason === undefined) {
+      models.push({ id: row.id, displayName: row.displayName, effort: row.mode === "none" ? "none" : null });
+    } else {
+      throw new Error("unsupported CLI profile");
+    }
+  }
+  return { fixed: catalog.fixed, models, unavailable };
 }
 
 export function zenClaudeCodeCommand(baseUrl: string, model: ZenCliModel, verify: boolean) {
+  if (!model.effort || model.effort === "none") throw new Error("Claude requires an explicit effort");
   const id = shellQuote(model.id);
   return [
     `ANTHROPIC_BASE_URL=${shellQuote(baseUrl)}`,
@@ -104,7 +128,7 @@ export function zenCodexCliCommand(baseUrl: string, model: ZenCliModel, verify: 
     // A one-shot check should report the first refusal, even with a long
     // Retry-After. Interactive sessions keep Codex's usual recovery policy.
     ...(verify ? ["model_providers.tokenswitch_zen.stream_max_retries=0"] : []),
-    "model_reasoning_effort=" + JSON.stringify(model.effort),
+    ...(model.effort == null ? [] : ["model_reasoning_effort=" + JSON.stringify(model.effort)]),
     'model_reasoning_summary="auto"',
     'model_verbosity="medium"',
     ...(allowWebSearch ? [] : ['web_search="disabled"']),
