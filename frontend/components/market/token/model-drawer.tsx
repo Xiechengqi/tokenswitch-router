@@ -18,6 +18,7 @@ import {
   heading,
   modelName,
   muted,
+  OfficialPriceLine,
   Provider,
   tab,
   Tariff,
@@ -510,6 +511,7 @@ export function ModelDrawer({
               <div role="tabpanel" aria-label={w("价格", "Pricing")} className="grid min-w-0 gap-5">
                 {apis}
                 <Tariff price={m.price} ppm={m.coefficientPpm} compare />
+                <OfficialPriceLine change={m.officialChange} />
                 <div className="flex flex-wrap items-baseline gap-2 text-sm text-slate-800">
                   {m.searchPicos ? (
                     <>

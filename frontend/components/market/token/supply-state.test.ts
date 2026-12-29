@@ -13,6 +13,21 @@ const en = (_: string, text: string) => text;
 const row = (reason: string, patch: Partial<Supply> = {}) =>
   ({ authorized: true, selected: true, reason, ...patch }) as Supply;
 
+test("a listing shows either direction of the recorded list price even with the same discount", () => {
+  const atMs = Date.UTC(2026, 11, 1, 14, 50);
+  for (const [from, to] of [["$5 / $30", "$4 / $20"], ["$4 / $20", "$5 / $30"]]) {
+    const officialChanges = { astra: { atMs, from: { base: from }, to: { base: to } } };
+    const s = row("ready", { model: "astra", coefficientPpm: 100000, serverNowMs: atMs,
+      schedule: { confirmed: true, officialChanges, scheduleRevision: 1, plan: { mode: "always" }, open: true, windows: [] } });
+    assert.deepEqual(listingChanges(zh, s, 1000), [`astra · 官方价 12月1日 从 ${from} 变成 ${to}`]);
+    assert.deepEqual(listingChanges(en, s, 1000), [`astra · List price changed from ${from} to ${to} on Dec 1`]);
+    assert.ok(offerText(zh, s, 1000).includes(`从 ${from} 变成 ${to}`));
+    for (const patch of [{ stopped: true }, { serverNowMs: atMs + 7 * 86400000 }, { schedule: undefined }]) {
+      assert.deepEqual(listingChanges(en, { ...s, ...patch }, 1000), []);
+    }
+  }
+});
+
 test("only confirmed listings show a recent change for this source at the audited fee", () => {
   const atMs = Date.UTC(2026, 11, 28, 18, 2);
   const change = { supplier: "router_verified", model: "astra", fromPpm: 500000, toPpm: 100000, feeBps: 1000, atMs };

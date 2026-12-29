@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clientLeaseTerm, clientLeaseTermText, leaseExpiryTime, type ClientLeaseTermFields } from "./online-client-market";
+import { clientLeaseTerm, clientLeaseTermText, clientReclaimBannerKey, leaseExpiryTime, type ClientLeaseTermFields } from "./online-client-market";
 import { clientMarketShopMessagesEn, clientMarketShopMessagesZh } from "./client-market-shop-messages";
 
 const paidEnd = 1_769_904_000;
@@ -55,6 +55,16 @@ test("term text formats dates and trial time with the caller's formats", () => {
   assert.equal(clientLeaseTermText(clientLeaseTerm(paid({ trialSecondsRemaining: 7200 })), t, date, duration), "Trial · 2h left");
   assert.equal(clientLeaseTermText(clientLeaseTerm(free()), t, date, duration), "No end date");
   assert.equal(clientLeaseTermText(null, t, date, duration), "");
+});
+
+test("a reclaim promises a refund only while paid time is left", () => {
+  assert.equal(clientReclaimBannerKey(paidEnd - 1, paidEnd), "clientMarket.mine.reclaimBanner");
+  for (const [at, paidThrough] of [[paidEnd, paidEnd], [paidEnd, null], [paidEnd, undefined]] as const) {
+    const key = clientReclaimBannerKey(at, paidThrough);
+    assert.equal(key, "clientMarket.mine.reclaimAtEndBanner");
+    assert.doesNotMatch(clientMarketShopMessagesEn[key], /returned to your balance/);
+    assert.doesNotMatch(clientMarketShopMessagesZh[key], /退回/);
+  }
 });
 
 test("every term key exists in both languages", () => {

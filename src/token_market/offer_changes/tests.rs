@@ -61,7 +61,12 @@ fn listed(
 
 fn scan(c: &Connection, items: &[Listing], ts: i64) {
     // Simulate a fresh process each time, with no in-memory cursor.
-    atomic(c, |c| scan_tx(c, MARKET, ts, ts, || Ok(items.to_vec()))).unwrap();
+    atomic(c, |c| {
+        scan_tx(c, MARKET, ts, ts, &Default::default(), None, || {
+            Ok(items.to_vec())
+        })
+    })
+    .unwrap();
 }
 
 fn database() -> Connection {
@@ -237,6 +242,7 @@ fn long_notice_has_five_items_and_a_count_in_both_languages() {
         label: "studio-pro".into(),
         share: "a".into(),
         changes,
+        official: Default::default(),
         still_selling: true,
     }]);
     assert_eq!(notice["items"].as_array().unwrap().len(), 5);
@@ -317,4 +323,102 @@ fn stopping_and_relisting_at_a_lower_price_is_still_a_price_cut() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].1["items"][0]["fromPpm"], 500000);
     assert_eq!(out[0].1["items"][0]["toPpm"], 100000);
+}
+
+#[test]
+fn list_price_drop_reaches_only_current_listings_and_merges_with_a_discount_cut() {
+    use crate::token_market::tests::set_price;
+    for cut in [false, true] {
+        let c = database();
+        let mut items = [
+            listed(&c, "private-seller", "studio-pro", "astra", false, T - 5000),
+            listed(&c, "other-id", "other-share", "astra", false, T - 5000),
+        ];
+        items[0].1.share_name = "private@example.org".into();
+        items[0].1.subdomain = "studio-pro".into();
+        c.execute(
+            "UPDATE token_market_listings SET retired_ms=?1 WHERE seller='other-id'",
+            params![T],
+        )
+        .unwrap();
+        c.execute_batch("UPDATE token_market_settings SET enabled=1;
+            INSERT INTO token_market_suppliers VALUES('router_verified',500000);
+            INSERT INTO token_market_products VALUES('astra','gpt-5.6-sol',1,json_object('router_verified',null),1)").unwrap();
+        let run = |ts| {
+            let catalog = crate::model_price_catalog::load(&c, ts / 1000).unwrap();
+            atomic(&c, |c| {
+                scan_tx(c, MARKET, ts, ts, &catalog, None, || Ok(items.to_vec()))
+            })
+            .unwrap();
+        };
+        let records = || {
+            c.query_row("SELECT count(*) FROM token_market_audit WHERE actor='router' AND action='official_price'",[],|r|r.get::<_,i64>(0)).unwrap()
+        };
+        let price = |a, b, ts| set_price(&c, "gpt-5.6-sol", a, b, ts);
+        price(5, 30, T - 3000);
+        run(T - 3000);
+        price(5, 30, T - 2000);
+        run(T - 2000);
+        assert_eq!(records(), 1);
+        assert!(notices(&c).is_empty());
+        if cut {
+            save(&c, settings(200000), T);
+        }
+        price(4, 20, T);
+        run(T);
+        run(T + DELAY - 1);
+        assert!(notices(&c).is_empty());
+        run(T + DELAY);
+        run(T + DELAY + 1);
+        let out = notices(&c);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "private-seller");
+        let (zh, en) = text(&out[0].1);
+        assert!(
+            zh.contains("astra 官方价从 $5 / $30 降到 $4 / $20") && zh.contains("涉及 studio-pro")
+        );
+        assert!(en.contains("$5 / $30 to $4 / $20"));
+        assert_eq!(zh.contains("到手从"), cut);
+        assert_eq!(zh.contains("折扣不变"), !cut);
+        assert!(!zh.contains("以前到手 $1"));
+        for secret in [
+            "@",
+            "other-id",
+            "private-seller",
+            "other-share",
+            "OPERATOR",
+            "SECRET",
+        ] {
+            assert!(!format!("{}{}{}", out[0].1, zh, en).contains(secret));
+        }
+        price(5, 30, T + 2 * DELAY);
+        run(T + 2 * DELAY);
+        let ts = T + 2 * DELAY;
+        let source = admission::Source::load(&c, "i", &items[0].1, MARKET).unwrap();
+        let mut summary = json!({});
+        History::recent(&c, ts)
+            .unwrap()
+            .annotate(
+                &c,
+                MARKET,
+                &items[0],
+                &source,
+                "private-seller",
+                ts,
+                &mut summary,
+            )
+            .unwrap();
+        assert_eq!(
+            summary["officialChanges"]["astra"]["to"]["base"],
+            "$5 / $30"
+        );
+        run(T + 3 * DELAY);
+        assert_eq!(notices(&c).len(), 1);
+        price(4, 20, T + 4 * DELAY);
+        run(T + 4 * DELAY);
+        price(5, 30, T + 4 * DELAY + 1000);
+        run(T + 4 * DELAY + 1000);
+        run(T + 6 * DELAY);
+        assert_eq!(notices(&c).len(), 1);
+    }
 }

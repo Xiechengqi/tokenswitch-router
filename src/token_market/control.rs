@@ -158,6 +158,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
     let items = crate::store::matching_shares(&c, None, Some(&state.store.market_email))?;
     let mut rows = Vec::new();
     let products = supply::products(&c)?;
+    let (_, official) = official_prices::read(&c, &products, ts, None)?;
     // Pin one sample generation across all suppliers for this response.
     let estimates = state
         .store
@@ -213,7 +214,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             .as_ref()
             .and_then(|terms| estimates.get(&p.model, terms, ts));
         let search = view.offers.iter().find_map(|o| o.search);
-        rows.push(json!({"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+        rows.push(json!({"officialChange":official.get(&p.model),"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
             "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
@@ -1569,6 +1570,7 @@ async fn preview(
     let sellers =
         offer_changes::preview(&c, &s.store.market_email, &data, &live, &cfg.products, ts)?;
     let mut ready_pools = std::collections::HashSet::new();
+    let (_, official) = official_prices::read(&c, &cfg.products, ts, None)?;
     for product in cfg.products {
         let previous = live.iter().find(|p| p.model == product.model);
         // Source removal is an impact too, including the case where a
@@ -1614,13 +1616,42 @@ async fn preview(
             if cfg.enabled && product.enabled {
                 ready_pools.extend(projection.ready_pools.iter().cloned());
             }
-            rows.push(json!({"priceStamp":stamp,"blocked":projection.blocked,"api":product.api,"impact":admission::impact(&data,&prior,&projection),"actualReady":if cfg.enabled&&product.enabled{projection.pools}else{0},"model":product.model,"supplier":supplier,"price":supply::terms(&c,&s.store,&product,ts).ok().map(|t|t.price),"potential":projection.potential,
+            rows.push(json!({"officialChange":official.get(&product.model),"priceStamp":stamp,"blocked":projection.blocked,"api":product.api,"impact":admission::impact(&data,&prior,&projection),"actualReady":if cfg.enabled&&product.enabled{projection.pools}else{0},"model":product.model,"supplier":supplier,"price":supply::terms(&c,&s.store,&product,ts).ok().map(|t|t.price),"potential":projection.potential,
             "authorized":projection.authorized,"outsideSchedule":projection.outside_schedule,"ready":projection.pools}));
         }
     }
     Ok(Json(
         json!({"items":rows,"removed":removed,"priceStamp":stamp,"affectedKeys":affected,"sellerImpact":sellers,"readyPools":ready_pools.len()}),
     ))
+}
+
+/// A model that is already published stays published, unsold, while its list
+/// price is missing. Only publishing it or editing its own row needs the price:
+/// a supplier's shared discount or API range must stay editable.
+fn check_product_price(
+    c: &Connection,
+    store: &crate::store::AppStore,
+    p: &Product,
+    old: Option<&Product>,
+    ts: i64,
+) -> Result<()> {
+    let own_row = |v: &Product| {
+        v.enabled
+            && p.price_key == v.price_key
+            && p.sources == v.sources
+            && p.api_rules == v.api_rules
+    };
+    let untouched = old.is_some_and(own_row);
+    if !p.enabled || untouched && old.is_some_and(|v| p.same_terms(v)) {
+        return Ok(());
+    }
+    match supply::require_price(c, store, p, ts) {
+        Err(AppError::Coded {
+            code: "market_price_unavailable",
+            ..
+        }) if untouched => Ok(()),
+        other => other,
+    }
 }
 
 async fn update(
@@ -1718,36 +1749,10 @@ async fn update(
         routes::save(c, &config.api_rules, &config.products)?;
         for p in &mut config.products {
             p.rates = config.suppliers.clone();
-            if (p.enabled
-                || !current.iter().any(|old| {
-                    old.model == p.model && old.sources == p.sources && old.price_key == p.price_key
-                }))
-                && (config.enabled
-                    || !current.iter().any(|old| {
-                        old.enabled
-                            && old.model == p.model
-                            && old.price_key == p.price_key
-                            && old.sources == p.sources
-                    }))
-            {
-                supply::terms(c, &state.store, p, ts)?;
-            }
-            // An order keeps the revision it was priced under. Saving another
-            // product must not look like a change to this one.
-            let rev = current
-                .iter()
-                .find(|old| {
-                    old.model == p.model
-                        && old.price_key == p.price_key
-                        && old.sources == p.sources
-                        && old.enabled == p.enabled
-                        && old.effective == p.effective
-                        && old
-                            .sources
-                            .keys()
-                            .all(|id| old.coefficient(id) == p.coefficient(id))
-                })
-                .map_or(rev, |old| old.revision);
+            let old = current.iter().find(|v| v.model == p.model);
+            check_product_price(c, &state.store, p, old, ts)?;
+            // An order keeps the revision it was priced under.
+            let rev = old.filter(|v| p.same_terms(v)).map_or(rev, |v| v.revision);
             c.execute("INSERT INTO token_market_products(model,price_key,enabled,sources_json,revision) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(model) DO UPDATE SET price_key=?2,enabled=?3,sources_json=?4,revision=?5",
                 params![p.model,p.price_key,p.enabled,encode(&p.sources)?,rev])?;
@@ -1903,6 +1908,40 @@ async fn action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_tariff_blocks_only_publishing_or_editing_that_model() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let c = crate::test_support::database().unwrap();
+        c.execute("INSERT INTO token_market_products VALUES('astra','absent',1,json_object('codex_oauth',null),1)",[]).unwrap();
+        let product = supply::products(&c).unwrap().pop().unwrap();
+        let check = |next: &Product, old: Option<&Product>| {
+            check_product_price(&c, &store, next, old, 1800000000000)
+        };
+        assert!(supply::terms(&c, &store, &product, 1800000000000).is_err());
+        check(&product, Some(&product)).unwrap();
+        let mut other = product.clone();
+        other.rates.insert("unrelated".into(), 200000);
+        check(&other, Some(&product)).unwrap();
+        other.rates.insert("codex_oauth".into(), 200000);
+        // The supplier's shared discount moved, not this model's own row.
+        check(&other, Some(&product)).unwrap();
+        other.sources.insert("codex_oauth".into(), Some(200000));
+        assert!(check(&other, Some(&product)).is_err());
+        let mut rekeyed = product.clone();
+        rekeyed.price_key = "also-absent".into();
+        assert!(check(&rekeyed, Some(&product)).is_err());
+        let mut closed = product.clone();
+        closed.enabled = false;
+        check(&closed, Some(&product)).unwrap();
+        for old in [None, Some(&closed)] {
+            let err = check(&product, old).unwrap_err();
+            assert!(
+                matches!(err, AppError::Coded { code: "market_price_unavailable",message,details,.. }
+                if message.contains("astra") && details["model"]=="astra")
+            );
+        }
+    }
 
     #[test]
     fn client_sale_uses_only_live_selected_prices_and_respects_pauses() {
