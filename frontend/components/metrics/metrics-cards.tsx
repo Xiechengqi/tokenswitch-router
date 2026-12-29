@@ -312,7 +312,7 @@ function clockSourceName(url: string) {
   }
 }
 
-export function StatusChip({ status }: { status: MetricsHealth | string }) {
+export function StatusChip({ status }: { status: MetricsHealth }) {
   const { t } = useLocaleText();
   if (status === "unavailable") return <Chip color="warning" size="sm" variant="soft">{t("metrics.unavailable")}</Chip>;
   const color = status === "critical" ? "danger" : status === "warning" ? "warning" : "success";
@@ -326,7 +326,7 @@ export function StatusChip({ status }: { status: MetricsHealth | string }) {
         ) : null}
         <span className={`relative inline-flex h-2 w-2 rounded-full ${dot}`} />
       </span>
-      {status}
+      {status === "healthy" ? t("metrics.status.healthy") : t(`metrics.alerts.severity.${status}`)}
     </Chip>
   );
 }

@@ -762,7 +762,7 @@ fn client_termination_reports_actual_returns_only_and_does_not_assume_offline_cl
 
 #[test]
 fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
-    for kind in KINDS {
+    for kind in KINDS.iter().filter(|kind| kind.kind != "email_check") {
         let item = item(
             kind.kind,
             json!({"amountMinor":1234,"feeMinor":66,"payMinor":1300,"orderId":"order",
@@ -777,6 +777,9 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                     kind.kind,
                     "token_claim"
                         | "finance_hold"
+                        | "topup_credited_received"
+                        | "topup_refunded"
+                        | "topup_duplicate_payment"
                         | "share_daily_claim"
                         | "usage_high"
                         | "secret_exposed"
@@ -2139,5 +2142,127 @@ fn maintenance_delivery_has_both_languages_and_product_links() {
         assert_eq!(purpose(&notice), Some("market_maintenance"));
         let (_, _, text) = render_email(&notice, "https://router.example");
         assert!(text.contains("换网络") && text.contains("Network change") && text.contains(link));
+    }
+}
+
+fn telegram_attempt() -> (Connection, Attempt) {
+    let c = db();
+    c.execute_batch("INSERT INTO users(id,email_normalized,status,created_at,last_login_at)
+        VALUES('user','buyer@example.test','active','t','t');
+        INSERT INTO user_notification_channels(user_id,channel,state,enabled,target,provider_identity,created_at,updated_at)
+        VALUES('user','telegram','ready',1,'42','bot','t','t');
+        INSERT INTO telegram_bind_tokens(token_hash,user_id,email_normalized,bot_id,created_at,expires_at)
+        VALUES('pending','user','buyer@example.test','bot','t','z');
+        INSERT INTO notification_deliveries(id,recipient,from_address,subject,html_body,idempotency_key,
+            status,not_before,template_fingerprint,created_at,updated_at,channel)
+        VALUES('queued','buyer@example.test','','','','test','pending','t','test','t','t','telegram');").unwrap();
+    let attempt = sending(
+        prepare_tx(
+            &c,
+            &task(&c),
+            "telegram",
+            "receipt",
+            json!({"target":"42"}),
+            true,
+            AT,
+        )
+        .unwrap(),
+    );
+    (c, attempt)
+}
+
+fn telegram_error(
+    code: crate::telegram::TelegramFailureCode,
+    http_status: Option<u16>,
+) -> Result<String, crate::notifications::DeliveryFailure> {
+    use crate::telegram::TelegramFailureCode::*;
+    Err(delivery::telegram_failure(
+        crate::telegram::TelegramFailure {
+            code,
+            http_status,
+            retryable: matches!(code, RateLimited | ApiTimeout),
+            chat_unreachable: code == ChatUnreachable,
+            ..crate::telegram::TelegramFailure::config("simulated failure")
+        },
+    ))
+}
+
+#[test]
+fn market_chat_unreachable_fails_once_and_falls_back_in_the_same_transaction() {
+    let (c, a) = telegram_attempt();
+    let result = telegram_error(
+        crate::telegram::TelegramFailureCode::ChatUnreachable,
+        Some(403),
+    );
+    assert!(finish_attempt_tx(&c, &a, &result, AT).unwrap());
+    assert!(!finish_attempt_tx(&c, &a, &result, AT).unwrap());
+    let done: bool = c.query_row("SELECT
+        (SELECT status FROM market_notification_deliveries WHERE id=?1)='failed'
+        AND EXISTS(SELECT 1 FROM user_notification_channels WHERE channel='telegram' AND state='invalid' AND enabled=0 AND target IS NULL)
+        AND EXISTS(SELECT 1 FROM user_notification_channels WHERE channel='email' AND enabled=1)
+        AND EXISTS(SELECT 1 FROM telegram_bind_tokens WHERE revoked_at IS NOT NULL)
+        AND EXISTS(SELECT 1 FROM notification_deliveries WHERE id='queued' AND status='cancelled_channel_changed')
+        AND (SELECT COUNT(*) FROM user_notification_events WHERE event_kind='telegram_unreachable'
+             AND scope='user' AND category='system' AND recipient_email='buyer@example.test')=1",
+        params![a.id], |row| row.get(0)).unwrap();
+    assert!(done);
+}
+
+#[test]
+fn market_telegram_preserves_new_bindings_and_other_failures_never_unbind() {
+    use crate::telegram::TelegramFailureCode::*;
+    for (code, http, rebound, status) in [
+        (ChatUnreachable, Some(403), Some("99"), "failed"),
+        (ChatUnreachable, Some(403), Some("42"), "failed"),
+        (ApiTimeout, None, None, "uncertain"),
+        (RateLimited, Some(429), None, "queued"),
+        (InvalidToken, Some(401), None, "failed"),
+    ] {
+        let (c, a) = telegram_attempt();
+        if let Some(chat) = rebound {
+            c.execute("UPDATE user_notification_channels SET target=?1,revision=revision+1 WHERE channel='telegram'", params![chat]).unwrap();
+        }
+        assert!(finish_attempt_tx(&c, &a, &telegram_error(code, http), AT).unwrap());
+        let unchanged: bool = c.query_row("SELECT
+            EXISTS(SELECT 1 FROM user_notification_channels WHERE channel='telegram' AND state='ready' AND enabled=1 AND target=?1)
+            AND NOT EXISTS(SELECT 1 FROM user_notification_events)
+            AND NOT EXISTS(SELECT 1 FROM telegram_bind_tokens WHERE revoked_at IS NOT NULL)
+            AND (SELECT status FROM market_notification_deliveries WHERE id=?2)=?3",
+            params![rebound.unwrap_or("42"), a.id, status], |row| row.get(0)).unwrap();
+        assert!(unchanged, "{code:?}");
+    }
+}
+
+#[test]
+fn binance_receipts_are_mandatory_bilingual_and_link_to_the_exact_order() {
+    for (event, zh, en) in [
+        (
+            "topup_credited_received",
+            "已按实收入账 $4.90（扣维护费 $0.10）",
+            "credited $4.90 after a $0.10",
+        ),
+        (
+            "topup_refunded",
+            "5 USDT 已在币安退回",
+            "Refund reference R-1",
+        ),
+        ("topup_duplicate_payment", "不用再付", "don’t pay again"),
+    ] {
+        let i = item(
+            event,
+            json!({"received":"5 USDT","ordered":"10 USDT","orderId":"order/a",
+            "creditMinor":490,"feeMinor":10,"reference":"R-1"}),
+        );
+        assert!(kind(event).unwrap().mandatory && purpose(&i).is_some());
+        assert!(crate::notification_kinds::describe(event).is_some());
+        let (_, html, text) = render_email(&i, "https://router.example");
+        let (_, telegram) = render(&i, "https://router.example");
+        for output in [html, text, telegram] {
+            assert!(output.contains(zh) && output.contains(en), "{event}");
+            assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
+            if event == "topup_duplicate_payment" {
+                assert!(!output.contains("5 USDT"));
+            }
+        }
     }
 }

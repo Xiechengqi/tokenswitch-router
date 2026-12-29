@@ -52,15 +52,108 @@ fn decimal(value: f64) -> String {
         .to_string()
 }
 
+pub(crate) fn is_market_alert(kind: &str) -> bool {
+    kind.starts_with("market_")
+        || matches!(
+            kind,
+            "share_control_dead_letter" | "share_grant_contract_violation"
+        )
+}
+
+fn alert_duration(secs: u64) -> (String, String) {
+    let minutes = secs / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+    if minutes == 0 {
+        ("不到 1 分钟".into(), "less than a minute".into())
+    } else if hours == 0 {
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        (format!("{minutes} 分钟"), format!("{minutes} {unit}"))
+    } else if days == 0 {
+        match minutes % 60 {
+            0 => (format!("{hours} 小时"), format!("{hours} h")),
+            m => (
+                format!("{hours} 小时 {m} 分钟"),
+                format!("{hours} h {m} min"),
+            ),
+        }
+    } else {
+        let unit = if days == 1 { "day" } else { "days" };
+        match hours % 24 {
+            0 => (format!("{days} 天"), format!("{days} {unit}")),
+            h => (
+                format!("{days} 天 {h} 小时"),
+                format!("{days} {unit} {h} h"),
+            ),
+        }
+    }
+}
+
+fn sentence(text: &str, period: &str) -> String {
+    let text = text.trim();
+    if text.ends_with(['。', '.', '！', '!', '？', '?', '…']) {
+        text.into()
+    } else {
+        format!("{text}{period}")
+    }
+}
+
+fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
+    match kind {
+        "llm_error_rate" | "ssh_emfile" => {
+            if copy.summary_zh.is_empty() {
+                copy.summary_zh = "告警触发条件已解除。".into();
+                copy.summary_en = "The alert condition cleared.".into();
+            }
+            return;
+        }
+        "client_removed" => return,
+        "client_recovered" => {}
+        _ if is_market_alert(kind) => {
+            if !copy.summary_zh.is_empty() {
+                copy.summary_zh = format!("原告警：{}", sentence(&copy.summary_zh, "。"));
+                copy.summary_en = format!("Original alert: {} ", sentence(&copy.summary_en, "."));
+            }
+            copy.summary_zh.push_str(if duration.is_some() {
+                "已处理，"
+            } else {
+                "已处理。"
+            });
+            copy.summary_en.push_str("Handled.");
+        }
+        _ => {
+            copy.summary_zh = "已恢复正常。".into();
+            copy.summary_en = "Back to normal.".into();
+        }
+    }
+    if let Some(secs) = duration {
+        let (zh, en) = alert_duration(secs);
+        let gap = if secs < 60 { "" } else { " " };
+        copy.summary_zh.push_str(&format!("告警持续{gap}{zh}。"));
+        if !copy.summary_en.is_empty() {
+            copy.summary_en.push(' ');
+        }
+        copy.summary_en.push_str(&format!("The alert lasted {en}."));
+    }
+}
+
 pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
+    let resolved = state == "resolved";
+    let kind = match kind {
+        "client_offline" if resolved && facts["reason"] == "installation_removed" => {
+            "client_removed"
+        }
+        "client_offline" if resolved => "client_recovered",
+        _ => kind,
+    };
     let entry = notification_kinds::describe(kind);
+    let kind = entry.map_or(kind, |e| e.kind);
     let mut copy = AlertCopy {
         title_zh: entry.map_or(title, |e| e.copy.title_zh).into(),
         title_en: entry.map_or(title, |e| e.copy.title_en).into(),
         summary_zh: String::new(),
         summary_en: String::new(),
     };
-    let resolved = state == "resolved";
     if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
         copy.title_zh = "LLM 服务失败率偏高".into();
         copy.title_en = "Elevated LLM service failure rate".into();
@@ -113,27 +206,60 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
             );
         }
     } else if let Some(entry) = entry {
+        let facts = if resolved && is_market_alert(kind) {
+            facts.get("trigger").unwrap_or(facts)
+        } else {
+            facts
+        };
         let complete = entry
             .copy
             .summary_zh
             .split('{')
             .skip(1)
             .filter_map(|part| part.split_once('}'))
-            .all(|(key, _)| facts.get(key).is_some_and(|v| !v.is_null()));
+            .all(|(key, _)| {
+                let v = &facts[key];
+                !v.is_null() && !(resolved && v.as_str().is_some_and(|s| s.trim().is_empty()))
+            });
         if complete {
             copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, facts);
             copy.summary_en = notification_kinds::fill(entry.copy.summary_en, facts);
         }
     }
-    if facts["reason"] == "rule_replaced" {
+    // A marketplace dispute can quote arbitrary buyer text in `reason`.
+    if !is_market_alert(kind) && facts["reason"] == "rule_replaced" {
         copy.summary_zh.push_str("原规则已停用。");
         copy.summary_en
             .push_str(" The previous alert rule was retired.");
-    } else if resolved && copy.summary_zh.is_empty() {
-        copy.summary_zh = "告警触发条件已解除。".into();
-        copy.summary_en = "The alert condition cleared.".into();
+    } else if resolved {
+        recovery_summary(&mut copy, kind, facts["durationSecs"].as_u64());
     }
     copy
+}
+
+/// Old operator notices stored only the rendered summary, without a Client label.
+pub(crate) fn repair_legacy_client_alert(event_kind: &str, payload: &mut serde_json::Value) {
+    if event_kind != "operator_alert_resolved"
+        || payload["kind"] != "client_offline"
+        || payload.get("durationSecs").is_some()
+    {
+        return;
+    }
+    let label = payload["summaryEn"]
+        .as_str()
+        .and_then(|s| {
+            s.strip_prefix("Client ")?
+                .strip_suffix(" is confirmed offline.")
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut facts = payload.clone();
+    facts["clientLabel"] = label.into();
+    let copy = alert_copy("client_offline", "", "resolved", &facts);
+    payload["titleZh"] = copy.title_zh.into();
+    payload["title"] = copy.title_en.into();
+    payload["summaryZh"] = copy.summary_zh.into();
+    payload["summaryEn"] = copy.summary_en.into();
 }
 
 fn ssh_fd_summary(facts: &serde_json::Value, resolved: bool) -> (String, String) {
@@ -219,14 +345,7 @@ impl ComposedNotice {
             summary_zh,
             summary_en,
         } = alert_copy(kind, raw_title, state, facts);
-        let action_zh = registered
-            .filter(|_| state != "resolved" || !matches!(kind, "llm_error_rate" | "ssh_emfile"))
-            .and_then(|entry| entry.copy.action_zh)
-            .map(str::to_string);
-        let action_en = registered
-            .filter(|_| state != "resolved" || !matches!(kind, "llm_error_rate" | "ssh_emfile"))
-            .and_then(|entry| entry.copy.action_en)
-            .map(str::to_string);
+        let actionable = registered.filter(|_| state != "resolved");
         Self {
             level,
             kind: kind.to_string(),
@@ -235,8 +354,12 @@ impl ComposedNotice {
             title_en,
             summary_zh,
             summary_en,
-            action_zh,
-            action_en,
+            action_zh: actionable
+                .and_then(|e| e.copy.action_zh)
+                .map(str::to_string),
+            action_en: actionable
+                .and_then(|e| e.copy.action_en)
+                .map(str::to_string),
             facts: if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
                 let service = &facts["service"];
                 let mut rows = Vec::new();
@@ -272,20 +395,30 @@ impl ComposedNotice {
         }
     }
 
-    /// Bark list title: icon + concrete subject, never a generic "alert push".
-    pub fn bark_title(&self) -> String {
-        let state = match self.state.as_str() {
+    fn title_state(&self) -> &str {
+        if self.state == "resolved"
+            && matches!(
+                self.kind.as_str(),
+                "client_offline" | "client_recovered" | "client_removed"
+            )
+        {
+            return "";
+        }
+        &self.state
+    }
+
+    fn mobile_title(&self) -> String {
+        let state = match self.title_state() {
             "resolved" => "（已恢复）",
             "escalated" => "（已升级）",
             _ => "",
         };
-        format!(
-            "{} {}{} · {}",
-            self.level_icon(),
-            self.title_zh,
-            state,
-            BRAND
-        )
+        format!("{} {}{}", self.level_icon(), self.title_zh, state)
+    }
+
+    /// Bark list title: icon + concrete subject, never a generic "alert push".
+    pub fn bark_title(&self) -> String {
+        format!("{} · {BRAND}", self.mobile_title())
     }
 
     /// Compact plain text for Bark. Kept short: lock-screen real estate.
@@ -304,12 +437,7 @@ impl ComposedNotice {
     /// Plain-text payload for operator alert deliveries (Telegram plain mode
     /// and Bark share this): bilingual title + summary + facts + frame.
     pub fn bark_body_with_header(&self) -> String {
-        let state = match self.state.as_str() {
-            "resolved" => "（已恢复）",
-            "escalated" => "（已升级）",
-            _ => "",
-        };
-        let mut lines = vec![format!("{} {}{}", self.level_icon(), self.title_zh, state)];
+        let mut lines = vec![self.mobile_title()];
         if !self.title_en.is_empty() && self.title_en != self.title_zh {
             lines.push(self.title_en.clone());
         }
@@ -331,7 +459,7 @@ impl ComposedNotice {
 
     /// Telegram MarkdownV2 body. All dynamic content is escaped.
     pub fn telegram_markdown(&self) -> String {
-        let state = match self.state.as_str() {
+        let state = match self.title_state() {
             "resolved" => " · 已恢复",
             "escalated" => " · 已升级",
             _ => "",
@@ -423,7 +551,7 @@ impl ComposedNotice {
     }
 
     pub fn email_subject(&self) -> String {
-        let state = match self.state.as_str() {
+        let state = match self.title_state() {
             "resolved" => "（已恢复）",
             _ => "",
         };
@@ -491,6 +619,7 @@ fn display_facts(facts: &serde_json::Value) -> Vec<(String, String)> {
         "notificationEventKey",
         "reviewCaseId",
         "summary",
+        "durationSecs",
     ];
     let Some(object) = facts.as_object() else {
         return Vec::new();
@@ -599,6 +728,231 @@ mod tests {
             "japan".into(),
             "router.example.com".into(),
         )
+    }
+
+    #[test]
+    fn alert_duration_boundaries_use_whole_units() {
+        for (secs, zh, en) in [
+            (0, "不到 1 分钟", "less than a minute"),
+            (59, "不到 1 分钟", "less than a minute"),
+            (60, "1 分钟", "1 minute"),
+            (3599, "59 分钟", "59 minutes"),
+            (3600, "1 小时", "1 h"),
+            (86399, "23 小时 59 分钟", "23 h 59 min"),
+            (86400, "1 天", "1 day"),
+            (190800, "2 天 5 小时", "2 days 5 h"),
+        ] {
+            assert_eq!(alert_duration(secs), (zh.into(), en.into()), "{secs}");
+        }
+    }
+
+    #[test]
+    fn resolved_alerts_use_the_recovery_copy_in_both_languages() {
+        for (kind, facts, title_zh, title_en, zh, en) in [
+            (
+                "client_offline",
+                json!({"clientLabel":"X","durationSecs":2400}),
+                "Client 已恢复",
+                "Client recovered",
+                "Client X 已恢复在线。告警持续 40 分钟。",
+                "Client X is back online. The alert lasted 40 minutes.",
+            ),
+            (
+                "client_offline",
+                json!({"clientLabel":"X","reason":"installation_removed","durationSecs":2400}),
+                "Client 监控已结束",
+                "Client monitoring ended",
+                "对 X 的监控已结束。",
+                "Monitoring for X has ended.",
+            ),
+            (
+                "host_cpu_pressure",
+                json!({"cpuPercent":83,"durationSecs":1020}),
+                "主机 CPU 负载过高",
+                "Host CPU pressure",
+                "已恢复正常。告警持续 17 分钟。",
+                "Back to normal. The alert lasted 17 minutes.",
+            ),
+            (
+                "router_clock_skew",
+                json!({"durationSecs":0}),
+                "Router 时钟偏移",
+                "Router clock drift",
+                "已恢复正常。告警持续不到 1 分钟。",
+                "Back to normal. The alert lasted less than a minute.",
+            ),
+            (
+                "market_token_dispute",
+                json!({"orderId":"X","reason":"用量偏高。","durationSecs":11280}),
+                "Token 市场买家申请复核订单",
+                "Token Market order disputed by its buyer",
+                "原告警：订单 X：用量偏高。已处理，告警持续 3 小时 8 分钟。",
+                "Original alert: Order X: 用量偏高。 Handled. The alert lasted 3 h 8 min.",
+            ),
+            (
+                "share_control_dead_letter",
+                json!({"shareId":"X","durationSecs":60}),
+                "Share 控制操作重试耗尽",
+                "Share control operation exhausted retries",
+                "原告警：Share X 的控制操作多次失败，已进入死信。已处理，告警持续 1 分钟。",
+                "Original alert: Share X control operation failed repeatedly and was parked. Handled. The alert lasted 1 minute.",
+            ),
+            (
+                "market_share_usage_high",
+                json!({"model":"m","durationSecs":11280}),
+                "Share 上报用量偏高",
+                "High reported Share usage",
+                "已处理，告警持续 3 小时 8 分钟。",
+                "Handled. The alert lasted 3 h 8 min.",
+            ),
+            (
+                "llm_error_rate",
+                json!({"ruleVersion":2,"service":{"failed":0,"succeeded":9,"errorRate":0},"durationSecs":60}),
+                "LLM 服务失败率偏高",
+                "Elevated LLM service failure rate",
+                "恢复时的 5 分钟内，9 个可判定请求中有 0 个服务失败（0%）。",
+                "At recovery, 0 of 9 eligible requests failed in 5 minutes (0%).",
+            ),
+            (
+                "ssh_emfile",
+                json!({"durationSecs":60}),
+                "SSH 监听缺少可用文件描述符",
+                "File descriptor exhaustion on SSH listeners",
+                "SSH 监听的文件描述符告警已恢复。",
+                "The SSH listener file descriptor alert cleared.",
+            ),
+            (
+                "llm_error_rate",
+                json!({"reason":"rule_replaced","durationSecs":60}),
+                "LLM 请求错误率偏高",
+                "LLM request error rate",
+                "原规则已停用。",
+                "The previous alert rule was retired.",
+            ),
+        ] {
+            let copy = alert_copy(kind, "", "resolved", &facts);
+            assert_eq!(copy.title_zh, title_zh, "{kind}");
+            assert_eq!(copy.title_en, title_en, "{kind}");
+            assert_eq!(copy.summary_zh, zh, "{kind}");
+            assert_eq!(copy.summary_en.trim(), en, "{kind}");
+        }
+    }
+
+    #[test]
+    fn old_recoveries_do_not_guess_duration_or_interpret_buyer_text_as_a_rule() {
+        let metric = alert_copy("host_disk_pressure", "", "resolved", &json!({}));
+        assert_eq!(metric.summary_zh, "已恢复正常。");
+        assert_eq!(metric.summary_en, "Back to normal.");
+        let issue = alert_copy(
+            "token_dispute",
+            "",
+            "resolved",
+            &json!({"orderId":"X","reason":"rule_replaced"}),
+        );
+        assert_eq!(issue.summary_zh, "原告警：订单 X：rule_replaced。已处理。");
+        assert_eq!(
+            issue.summary_en,
+            "Original alert: Order X: rule_replaced. Handled."
+        );
+        let missing = alert_copy(
+            "market_token_dispute",
+            "",
+            "resolved",
+            &json!({"orderId":"X"}),
+        );
+        assert_eq!(missing.summary_zh, "已处理。");
+        assert_eq!(missing.summary_en, "Handled.");
+    }
+
+    fn resolved_notice(kind: &str, facts: serde_json::Value) -> ComposedNotice {
+        ComposedNotice::for_alert(
+            kind,
+            "",
+            "resolved",
+            &facts,
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn resolved_notices_never_suggest_action_or_show_raw_duration() {
+        for entry in notification_kinds::KINDS {
+            let notice = resolved_notice(entry.kind, json!({"durationSecs":60}));
+            assert!(
+                notice.action_zh.is_none() && notice.action_en.is_none(),
+                "{}",
+                entry.kind
+            );
+            assert!(!notice.bark_body_with_header().contains("durationSecs"));
+        }
+        assert!(notice().action_zh.is_some());
+    }
+
+    #[test]
+    fn client_mobile_titles_state_the_outcome_once() {
+        for (reason, title) in [
+            ("recovered", "Client 已恢复"),
+            ("installation_removed", "Client 监控已结束"),
+        ] {
+            let notice =
+                resolved_notice("client_offline", json!({"clientLabel":"X","reason":reason}));
+            assert_eq!(notice.bark_title(), format!("🟠 {title} · {BRAND}"));
+            assert_eq!(
+                notice.bark_body_with_header().lines().next().unwrap(),
+                format!("🟠 {title}")
+            );
+            assert_eq!(
+                notice.telegram_markdown().lines().next().unwrap(),
+                format!("🟠 *{title}*")
+            );
+        }
+    }
+
+    #[test]
+    fn only_legacy_resolved_client_notices_are_repaired() {
+        let old = json!({"kind":"client_offline","title":"Client offline","titleZh":"Client 已离线",
+            "summaryEn":"Client hempro is confirmed offline.","summaryZh":"Client hempro 已确认离线。"});
+        let mut fixed = old.clone();
+        repair_legacy_client_alert("operator_alert_resolved", &mut fixed);
+        assert_eq!(fixed["title"], "Client recovered");
+        assert_eq!(fixed["titleZh"], "Client 已恢复");
+        assert_eq!(fixed["summaryEn"], "Client hempro is back online.");
+        assert_eq!(fixed["summaryZh"], "Client hempro 已恢复在线。");
+        let mut removed = old.clone();
+        removed["reason"] = "installation_removed".into();
+        repair_legacy_client_alert("operator_alert_resolved", &mut removed);
+        assert_eq!(removed["titleZh"], "Client 监控已结束");
+        assert_eq!(removed["summaryEn"], "Monitoring for hempro has ended.");
+        for bad in [
+            json!(null),
+            json!("unknown"),
+            json!("Client   is confirmed offline."),
+        ] {
+            let mut unknown = old.clone();
+            unknown["summaryEn"] = bad;
+            repair_legacy_client_alert("operator_alert_resolved", &mut unknown);
+            assert_eq!(unknown["titleZh"], "Client 已恢复");
+            assert_eq!(unknown["summaryZh"], "");
+            assert_eq!(unknown["summaryEn"], "");
+        }
+        for (event, payload) in [
+            ("operator_alert_firing", old),
+            (
+                "operator_alert_resolved",
+                json!({"kind":"client_offline","durationSecs":0}),
+            ),
+            (
+                "operator_alert_resolved",
+                json!({"kind":"host_cpu_pressure"}),
+            ),
+        ] {
+            let mut unchanged = payload.clone();
+            repair_legacy_client_alert(event, &mut unchanged);
+            assert_eq!(unchanged, payload);
+        }
     }
 
     #[test]

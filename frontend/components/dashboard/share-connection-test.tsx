@@ -78,7 +78,7 @@ function ZenCliSetup({ app, allowWebSearch, baseUrl, apiToken, shareId, provider
   const selected = state === "ready" ? catalog?.models.find(model => model.id === selectedId) : undefined;
   const catalogError = state === "stale" || state === "bindingChanged"
     ? t(`dashboard.connectDialog.zenCli.${state}`)
-    : state === "error" || (state === "ready" && !selected) ? t(`${text}.unavailable`) : "";
+    : state === "error" || (state === "ready" && !selected && !catalog?.unavailable.length) ? t(`${text}.unavailable`) : "";
   return (
     <details className="group" onToggle={event => {
       if (event.currentTarget.open) {
@@ -100,6 +100,15 @@ function ZenCliSetup({ app, allowWebSearch, baseUrl, apiToken, shareId, provider
             <Button size="sm" variant="ghost" onPress={() => void load()}>{t("common.retry")}</Button>
           </div>
         ) : null}
+        {state === "ready" && catalog?.unavailable.length ? (
+          <div className="grid max-h-32 gap-1 overflow-auto text-amber-900" role="status">
+            {catalog.unavailable.map(row => (
+              <p className="break-words" key={row.id}>
+                <code>{row.id}</code> · {t(`dashboard.connectDialog.zenCli.${row.reason}`)}
+              </p>
+            ))}
+          </div>
+        ) : null}
         {selected && catalog ? (
           <>
             {catalog.fixed ? <p>{t("dashboard.connectDialog.test.policySingle", { model: selected.id })}</p> : (
@@ -113,6 +122,8 @@ function ZenCliSetup({ app, allowWebSearch, baseUrl, apiToken, shareId, provider
             {!catalog.fixed && <ZenObservations key={selected.id} app={app} model={selected.id}
               shareId={shareId} providerId={providerId} isCurrentActor={isCurrentActor} />}
             <p>{t("dashboard.connectDialog.zenCli.hint")}</p>
+            {selected.effort == null && <p>{t("dashboard.connectDialog.zenCli.omit")}</p>}
+            {selected.effort === "none" && <p>{t("dashboard.connectDialog.zenCli.none")}</p>}
             <div className="flex items-center justify-between gap-2">
               <span>{t(`${text}.start`)}</span>
               <InlineCopyButton t={t} value={command(baseUrl, selected, false, allowWebSearch)} />

@@ -40,6 +40,7 @@ mod delivery;
 mod delivery_tests;
 mod diagnostics;
 mod email;
+mod email_check;
 mod policy;
 mod renewal;
 mod safety;
@@ -49,6 +50,7 @@ mod seller;
 mod tracking;
 pub(crate) mod updates;
 use policy::notice_current_tx;
+pub(crate) use tracking::email_issue_tx;
 
 fn db_error(context: &'static str) -> impl FnOnce(crate::db::Error) -> AppError {
     move |error| AppError::Internal(format!("{context} failed: {error}"))
@@ -63,6 +65,15 @@ pub(crate) struct NotificationKind {
     pub subject_zh: &'static str,
 }
 
+const fn receipt(kind: crate::notification_kinds::NoticeKind) -> NotificationKind {
+    NotificationKind {
+        kind: kind.kind,
+        mandatory: true,
+        subject_en: kind.copy.title_en,
+        subject_zh: kind.copy.title_zh,
+    }
+}
+
 const IN_APP_ONLY: &[&str] = &[
     "share_daily_started",
     "share_daily_sold",
@@ -71,6 +82,12 @@ const IN_APP_ONLY: &[&str] = &[
 ];
 
 pub(crate) const KINDS: &[NotificationKind] = &[
+    NotificationKind {
+        kind: "email_check",
+        mandatory: true,
+        subject_en: "Test email",
+        subject_zh: "测试邮件",
+    },
     NotificationKind {
         kind: "token_claim",
         mandatory: true,
@@ -425,6 +442,9 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_en: "Transfer withdrawn",
         subject_zh: "转账已撤回",
     },
+    receipt(crate::notification_kinds::TOPUP_RECEIVED),
+    receipt(crate::notification_kinds::TOPUP_REFUNDED),
+    receipt(crate::notification_kinds::TOPUP_DUPLICATE),
     NotificationKind {
         kind: "topup_credited",
         mandatory: true,
@@ -746,7 +766,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
         .map(|id| {
             conn.query_row(
                 "SELECT created_at FROM market_notification_outbox
-                 WHERE id = ?1 AND recipient_user_id = ?2",
+                 WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind != 'email_check'",
                 params![id, user_id],
                 |row| row.get::<_, String>(0),
             )
@@ -760,6 +780,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT id, audience, event_kind, object_kind, object_id, payload_json, mandatory,
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
+               AND event_kind != 'email_check'
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
              ORDER BY created_at DESC, id DESC LIMIT 51",
@@ -797,6 +818,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
         .query_row(
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
+               AND event_kind != 'email_check'
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')",
             params![user_id],
             |row| row.get(0),
@@ -833,14 +855,14 @@ async fn mark_read(
     if id == "all" {
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = ?2
-             WHERE recipient_user_id = ?1 AND read_at IS NULL",
+             WHERE recipient_user_id = ?1 AND read_at IS NULL AND event_kind != 'email_check'",
             params![session.user_id, time],
         )
         .map_err(db_error("mark notifications read"))?;
     } else {
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?3)
-             WHERE id = ?1 AND recipient_user_id = ?2",
+             WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind != 'email_check'",
             params![id, session.user_id, time],
         )
         .map_err(db_error("mark notification read"))?;
@@ -860,7 +882,12 @@ struct PreferenceView {
 fn preferences_tx(conn: &Connection, user_id: &str) -> Result<Vec<PreferenceView>, AppError> {
     KINDS
         .iter()
-        .filter(|entry| !matches!(entry.kind, "topup_closed_unpaid" | "earnings_converted"))
+        .filter(|entry| {
+            !matches!(
+                entry.kind,
+                "email_check" | "topup_closed_unpaid" | "earnings_converted"
+            )
+        })
         .map(|entry| {
             let enabled = if entry.mandatory {
                 true
@@ -955,6 +982,7 @@ pub fn router() -> Router<ServerState> {
     Router::new()
         .merge(tracking::router())
         .merge(diagnostics::router())
+        .route("/v1/me/notifications/email-test", post(email_check::send))
         .route("/v1/market-notifications", get(list_feed))
         .route("/v1/market-notifications/:id/read", post(mark_read))
         .route(
@@ -1068,6 +1096,13 @@ fn recipient_tx(conn: &Connection, item: &Claimed) -> Result<Recipient, AppError
         .optional()
         .map_err(db_error("read notification recipient"))?
         .flatten();
+    if item.event_kind == "email_check" {
+        return Ok(Recipient {
+            email,
+            telegram_chat: None,
+            opted_out: false,
+        });
+    }
     let telegram_chat: Option<String> = conn
         .query_row(
             "SELECT target FROM user_notification_channels
@@ -1566,6 +1601,35 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment" => {
+            use crate::notification_kinds::{describe, fill};
+            let copy = &describe(event)?.copy;
+            let money = |k: &str| {
+                let cents = p[k].as_i64().unwrap_or_default();
+                format!("${}.{:02}", cents / 100, cents % 100)
+            };
+            let text = |k: &str| {
+                p[k].as_str()
+                    .and_then(email::clean_text)
+                    .unwrap_or_default()
+            };
+            let facts = json!({"credit":money("creditMinor"), "fee":money("feeMinor"),
+                "ordered":text("ordered"), "received":text("received"), "reference":text("reference")});
+            let (zh, en) = if event == "topup_credited_received" && p["duplicate"] == true {
+                (
+                    "多收到的 {received} 已按实收入账 {credit}（扣维护费 {fee}）。",
+                    "We credited {credit} for the extra {received} after a {fee} maintenance fee.",
+                )
+            } else {
+                (copy.summary_zh, copy.summary_en)
+            };
+            Some(LocalizedCopy {
+                title_zh: copy.title_zh.into(),
+                title_en: copy.title_en.into(),
+                zh: fill(zh, &facts),
+                en: fill(en, &facts),
+            })
+        }
         "finance_hold" => Some(if p["state"] == "ended" {
             LocalizedCopy {
                 title_zh: "核对完成，账户已恢复".into(),
@@ -2062,6 +2126,9 @@ fn escape_html(value: &str) -> String {
 }
 
 fn render_email(item: &Claimed, dashboard: &str) -> (String, String, String) {
+    if item.event_kind == "email_check" {
+        return email_check::render();
+    }
     email::render(item, dashboard)
 }
 

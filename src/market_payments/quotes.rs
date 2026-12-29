@@ -100,6 +100,13 @@ pub(super) async fn create_quote(
     Ok((no_store(), Json(quote)))
 }
 
+pub(super) fn gateway_cost(pay: i64, rate_bps: i64, fixed_minor: i64) -> Result<i64, AppError> {
+    i64::try_from(
+        (i128::from(pay) * i128::from(rate_bps) + 5_000) / 10_000 + i128::from(fixed_minor),
+    )
+    .map_err(|_| AppError::BadRequest("gateway cost overflow".into()))
+}
+
 pub(super) fn quote_tx(
     tx: &Connection,
     user_id: &str,
@@ -148,11 +155,7 @@ pub(super) fn quote_tx(
             "top-up quote rate limit reached".into(),
         ));
     }
-    let estimate = i64::try_from(
-        (i128::from(pay) * i128::from(channel.cost_rate_bps) + 5_000) / 10_000
-            + i128::from(channel.fixed_cost_minor),
-    )
-    .map_err(|_| AppError::BadRequest("gateway cost overflow".into()))?;
+    let estimate = gateway_cost(pay, channel.cost_rate_bps, channel.fixed_cost_minor)?;
     let perpay = if perpay::is_channel(tx, &input.channel_id)? {
         Some(perpay::Quote::new(tx, pay, at.timestamp())?)
     } else {
