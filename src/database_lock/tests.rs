@@ -184,43 +184,42 @@ async fn totals_include_sites_outside_the_top_ten() {
     assert_eq!(data.top[9].held_ms, 2);
 }
 
-#[tokio::test(start_paused = true)]
-async fn slow_warnings_are_per_site_and_report_suppressed_holds() {
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Log {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let db = database();
-    let log = Log::default();
-    let writer = log.clone();
-    let _capture = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
-    for ms in [999, 1000, 1000, 1000, 58000] {
-        let _guard = db.lock().await;
-        advance(Duration::from_millis(ms)).await;
-    }
-    let guard = db.try_lock().unwrap();
-    advance(Duration::from_secs(1)).await;
-    drop(guard);
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    assert_eq!(text.matches("slow main database lock").count(), 3);
-    assert_eq!(text.matches("suppressed=2").count(), 1);
-    assert_eq!(text.matches("held_ms=1000").count(), 2);
-    assert!(text.contains("waited_ms=0"));
-    assert!(text.contains(file!()));
-    assert_eq!(db.snapshot().unwrap().top[0].count, 5);
+#[test]
+fn slow_warnings_are_per_site_and_report_suppressed_holds() {
+    let mut stats = Stats::default();
+    // Read the decision itself. Captured log output depends on which test
+    // thread reaches the shared tracing callsite first.
+    let mut hold = |line, start, end| {
+        stats.current += 1;
+        let since = Duration::from_millis(start);
+        let id = stats.current;
+        stats.holds.insert(
+            id,
+            Hold {
+                entry: Entry {
+                    site: (file!(), line),
+                    since,
+                },
+                changed: since,
+                queued: 2,
+                waited: Duration::ZERO,
+            },
+        );
+        stats
+            .finish(id, Duration::from_millis(end))
+            .map(|(site, sample, suppressed)| {
+                assert_eq!(site, (file!(), line));
+                assert_eq!(sample.waited, sample.held * 2);
+                (sample.held.as_millis(), suppressed)
+            })
+    };
+    assert_eq!(hold(1, 0, 999), None);
+    assert_eq!(hold(1, 1000, 2000), Some((1000, 0)));
+    assert_eq!(hold(1, 2000, 3000), None);
+    assert_eq!(hold(2, 3000, 4500), Some((1500, 0)));
+    assert_eq!(hold(1, 60_000, 61_999), None);
+    assert_eq!(hold(1, 61_000, 62_000), Some((1000, 2)));
+    assert_eq!(hold(1, 121_000, 122_000), Some((1000, 0)));
 }
 
 #[tokio::test(start_paused = true)]
