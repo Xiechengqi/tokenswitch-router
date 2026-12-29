@@ -145,7 +145,7 @@ test("the tenant's rental card follows the Share card and opens the console in t
   assert.match(rentals, /workspaceEntry\(lease.leaseId\)/);
   assert.match(rentals, /<RentalDetailDrawer/);
   assert.match(rentals, /<LeaseExpiry /);
-  assert.match(detail, /<LeaseExpiry drawer /);
+  assert.match(detail, /<LeaseExpiry key=\{rental\.priceChange\?\.version\} drawer\s/);
 });
 
 test("Client seller history reads a page on demand and shares the expandable table", () => {
@@ -210,7 +210,7 @@ test("a Share-busy seller card is amber but not attention, explains itself, and 
   assert.match(source, /clientMarket\.shareUse\.sellerLine/);
   assert.match(source, /<ClientShareUseList shareUse=\{shareUse\} \/>/);
   assert.match(source, /shareMarketHref\(\{ workspace: "selling" \}\)/);
-  assert.match(source, /!attention\(item\) \? editButton\(listing\) : null/);
+  assert.match(source, /!attention\(item\) \? editButton\(listing, rented \? item : undefined\) : null/);
   assert.match(source, /!attention\(item\) \? pauseButton\(item, listing\) : null/);
 });
 
