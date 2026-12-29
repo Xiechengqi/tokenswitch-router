@@ -162,7 +162,8 @@ impl AppStore {
         {
             let map = |r: &Row<'_>| {
                 if i == 0 {
-                    Ok(share_metric(&map_share_request_log_row(r)?))
+                    let subdomain = r.get(r.column_count() - 2)?;
+                    Ok(share_metric(&map_share_request_log_row(r)?, subdomain))
                 } else {
                     gateway_row(r).map(Some)
                 }
@@ -175,9 +176,19 @@ impl AppStore {
                 } else {
                     PAGE / 4
                 };
+                // Keep logs of deleted Shares, and keep rowid last for both cursors.
+                let (extra, join) = if i == 0 {
+                    (
+                        ", subdomain",
+                        "LEFT JOIN (SELECT share_id, subdomain FROM shares) USING(share_id)",
+                    )
+                } else {
+                    ("", "")
+                };
                 let mut st = conn
                     .prepare(&format!(
-                        "{fields}, rowid FROM {table} WHERE rowid<?1 ORDER BY rowid DESC LIMIT ?2"
+                        "{fields}{extra}, {table}.rowid FROM {table} {join}
+                         WHERE {table}.rowid<?1 ORDER BY {table}.rowid DESC LIMIT ?2"
                     ))
                     .map_err(err)?;
                 let rows = st

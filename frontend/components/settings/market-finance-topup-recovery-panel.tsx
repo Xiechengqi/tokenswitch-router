@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { PaymentReportDetails } from "./topup-payment-report";
 import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
 import { fullyReversed, reversalForm } from "@/lib/topup-reversal";
 import { ownerErrorText } from "@/components/settings/market-finance-shared";
@@ -15,6 +16,7 @@ import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import {
+  dismissTopupPayment,
   getMarketFinanceTopups,
   getMarketFinanceTopupObservations,
   cancelMarketFinanceTopup,
@@ -54,6 +56,16 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
   const [notice, setNotice] = React.useState("");
   const [ownerAction, setOwnerAction] = React.useState<TopupOwnerAction | null>(null);
   const selected = topups.find((item) => item.gatewayKind !== "perpay" && item.id === selectedId) ?? null;
+  const openId = selected?.id;
+  const detailsRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!openId) return;
+    detailsRef.current?.scrollIntoView({ block: "nearest" });
+    // Also runs for an order opened from a link, not only from "Inspect".
+    setGatewayId(selected?.gatewayOrderId ?? "");
+    void loadObservations(openId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openId]);
   const manualReferenceValid = /^[A-Za-z0-9_.:/-]{8,128}$/.test(manualReference.trim());
   const canSubmit = !!preview?.canRecover && (!preview.requiresManualReference || (manualReferenceValid && manualChecked));
   const previewDeadline = preview?.gatewayStatus === "awaiting_payment" ? preview.selectionDeadline : preview?.expiresAt;
@@ -115,13 +127,11 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
 
   const select = (item: MarketFinanceTopup) => {
     setSelectedId(item.id);
-    setGatewayId(item.gatewayOrderId ?? "");
     setManualReference("");
     setManualChecked(false);
     setPreview(null);
     setError("");
     setNotice("");
-    void loadObservations(item.id);
   };
 
   const loadObservations = async (id: string, cursor?: string) => {
@@ -141,6 +151,23 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
       if (version === observationVersion.current) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       if (version === observationVersion.current) setObservationsLoading(false);
+    }
+  };
+
+  const dismiss = async () => {
+    if (busy || !selected?.paymentReport) return;
+    setBusy(true);
+    setError("");
+    try {
+      await dismissTopupPayment(selected.id, selected.paymentReport.count);
+      setSelectedId(null);
+      setNotice(t("marketCheckout.report.dismissed"));
+      await onRecovered();
+    } catch {
+      setError(t("marketCheckout.report.failed"));
+      await reload().catch(() => {});
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -236,6 +263,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
           <div className="min-w-0">
             <p className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium">
               <span>${(item.amountMinor / 100).toFixed(2)} · {statusLabel(item)}{item.buyerAbandonedAt ? ` · ${t("settings.marketFinance.topupRecovery.buyerAbandoned")}` : ""}</span>
+              {item.paymentReport && !item.paymentReport.result ? <WalletBadge tone="warning">{t("marketCheckout.report.reported")}</WalletBadge> : null}
               {item.orderMode ? <WalletBadge tone={item.orderMode === "direct" ? "accent" : "neutral"}>{t(`settings.marketFinance.topupRecovery.mode.${item.orderMode}`)}</WalletBadge> : null}
             </p>
             <p className="break-all text-xs text-muted-foreground">{t("settings.marketFinance.topupRecovery.user")}: {item.userEmail || item.userId}</p>
@@ -257,13 +285,15 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
         {loadingMore ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
         {t("settings.marketFinance.topupRecovery.loadMore")}
       </Button> : null}
-      {selected ? <div className="grid gap-3 rounded-md bg-muted/50 p-3">
+      {selected ? <div className="grid min-w-0 scroll-mt-16 gap-3 rounded-md bg-muted/50 p-3"
+        ref={detailsRef}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm font-semibold">${(selected.amountMinor / 100).toFixed(2)} · {statusLabel(selected)}{selected.buyerAbandonedAt ? ` · ${t("settings.marketFinance.topupRecovery.buyerAbandoned")}` : ""}</p>
           <Button size="sm" className="h-9" variant="ghost" isDisabled={busy} onPress={() => { observationVersion.current += 1; setSelectedId(null); setPreview(null); setObservationCursor(null); }}>
             {t("settings.marketFinance.topupRecovery.close")}
           </Button>
         </div>
+        <PaymentReportDetails report={selected.paymentReport} busy={busy} onDismiss={() => void dismiss()} />
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">{t("settings.marketFinance.topupRecovery.identifiers")}</summary>
           <p className="mt-2 break-all font-mono">Router: {selected.id}</p>
@@ -300,6 +330,8 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
             {t("settings.marketFinance.topupRecovery.moreObservations")}
           </Button> : null}
         </div>
+        {/* A closed order has nothing left to verify and close here. */}
+        {!["expired", "cancelled"].includes(selected.status) && <>
         <label className="grid gap-1 text-xs font-medium">
           {t("settings.marketFinance.topupRecovery.gatewayId")}
           <input className="h-9 min-w-0 rounded-md border border-input bg-background px-3 font-mono text-sm"
@@ -347,6 +379,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
             {t("settings.marketFinance.topupRecovery.cancelGateway")}
           </Button> : null}
         </div>
+        </>}
         </>}
       </div> : null}
       <Modal.Backdrop isOpen={confirmOpen} onOpenChange={(open) => { if (!busy) setConfirmOpen(open); }}>

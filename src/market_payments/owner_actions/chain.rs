@@ -109,10 +109,23 @@ pub(super) fn resolve_tx(
         && g.settled_amount
             .as_deref()
             .is_some_and(valid_positive_decimal);
-    if order.status != "review_required"
-        || !(g.status == "paid" || terminal)
-        || !reviewable_tx(conn, id)?
-    {
+    if g.status != "paid" && !terminal {
+        return Err(AppError::coded_conflict(
+            "topup_gateway_unpaid",
+            "DujiaoPay has not matched a payment to this order.",
+            json!({}),
+        ));
+    }
+    // DujiaoPay already has the payment, but the next scheduled check has not
+    // moved this closed order to review yet.
+    if matches!(order.status.as_str(), "expired" | "cancelled") {
+        return Err(AppError::coded_conflict(
+            "topup_not_in_review",
+            "Router has not checked this payment yet. Try again in a few minutes.",
+            json!({}),
+        ));
+    }
+    if order.status != "review_required" || !reviewable_tx(conn, id)? {
         return Err(AppError::Conflict(
             "this top-up has no reviewable payment".into(),
         ));
@@ -273,6 +286,16 @@ pub(super) fn resolve_tx(
     )?;
     conn.execute("UPDATE market_topup_events SET status='processed', processed_at=?2, processed_by='reconcile'
         WHERE order_id=?1 AND status='pending'",params![id,time]).map_err(db_error("close reviewed payment events"))?;
+    crate::market_payments::payment_report::finish_tx(
+        conn,
+        id,
+        if kind == "topup_refunded" {
+            "refunded"
+        } else {
+            "credited"
+        },
+        time,
+    )?;
     let mut payload = payload;
     payload["orderId"] = json!(target);
     payload["channel"] = json!("dujiaopay");

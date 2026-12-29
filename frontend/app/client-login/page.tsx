@@ -189,9 +189,10 @@ export default function ClientLogin() {
     setError("");
     setMailDown(false);
     try {
+      let signedIn;
       if (mode === "password") {
         try {
-          await loginWithPassword(address, password);
+          signedIn = await loginWithPassword(address, password);
         } catch (loginError) {
           setError(
             signInError(loginError)
@@ -208,9 +209,19 @@ export default function ClientLogin() {
         setSeconds(60);
         return;
       } else {
-        await verifyEmailCode(address, code, identity);
+        signedIn = await verifyEmailCode(address, code, identity);
       }
-      await finish();
+      try {
+        await finish();
+      } catch (cause) {
+        if (reject) throw cause;
+        // The sign-in worked, but this account cannot open the Client.
+        sent.current = undefined;
+        setIdentity(undefined);
+        setCode("");
+        setCurrentId(signedIn.user.id);
+        setError(signInError(cause) ?? t("accounts.denied"));
+      }
     } catch (cause) {
       setCode("");
       if (cause instanceof AuthError && cause.code === "email_code_unavailable") {
@@ -312,7 +323,9 @@ export default function ClientLogin() {
                     "Only sign in to a server you installed or trust. Its administrator may read saved provider credentials.",
                   )}
             </p>
-            {allowSwitch && accounts.error && <p role="alert" className="text-sm text-red-700">{accounts.error}</p>}
+            {allowSwitch && (accounts.error || (canChoose && error)) && (
+              <p role="alert" className="text-sm text-red-700">{accounts.error || error}</p>
+            )}
             {canChoose ? (
               <div className="grid min-w-0 gap-3">
                 <p className="text-sm font-medium">{t("accounts.client")}</p>
@@ -320,6 +333,7 @@ export default function ClientLogin() {
                   {accounts.list.accounts.map(account => (
                     <AccountRow key={account.id} account={account} current={account.id === currentId && !account.expired}
                       busy={accounts.busy} choose={() => accounts.choose(account, signIn, async () => {
+                        setError("");
                         setCurrentId(account.id);
                         setEmail(account.email);
                         try { await launch(target, false); }

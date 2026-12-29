@@ -45,6 +45,8 @@ export function validLoginPassword(password: string) {
 }
 
 export const passwordErrorKeys = {
+  current_password_invalid: "auth.password.currentInvalid",
+  password_proof_required: "auth.password.proof",
   password_unavailable: "auth.password.unavailable",
   password_invalid: "auth.password.invalid",
   password_changed: "auth.password.changedElsewhere",

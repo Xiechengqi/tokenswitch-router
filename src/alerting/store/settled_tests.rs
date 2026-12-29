@@ -12,6 +12,7 @@ const CHECKED: &[(&str, &str)] = &[
     ("market_token_dispute", "token_order"),
     ("market_finance_audit_mismatch", "finance_control"),
     ("market_topup_review_stale", "finance_control"),
+    ("market_topup_payment_reported", "topup"),
     ("market_topup_review_stale", "topup"),
     ("market_topup_reconcile_failing", "topup"),
     ("market_gateway_identity_conflict", "topup"),
@@ -213,6 +214,12 @@ fn business_checks_require_positive_evidence_and_wait_for_all_cases() {
     let open = |code, entity, id| {
         crate::market_reconcile::case_tx(&c, code, entity, id, &at(86_400)).unwrap()
     };
+    c.execute("UPDATE market_topup_orders SET payment_reported_at='t',payment_report_count=1 WHERE id='x'",[]).unwrap();
+    for result in ["not_found", "refunded", "credited"] {
+        c.execute("UPDATE market_topup_orders SET payment_report_ended_at='u',payment_report_result=?1 WHERE id='x'",crate::db::params![result]).unwrap();
+        assert!(check("market_topup_payment_reported", "topup").unwrap());
+    }
+    c.execute("UPDATE market_topup_orders SET payment_report_ended_at=NULL,payment_report_result=NULL WHERE id='x'",[]).unwrap();
     assert_eq!(open("voucher_card_mismatch", "voucher_card", "card"), 1);
     assert_eq!(open("voucher_card_mismatch", "voucher_card", "card"), 0);
     open("topup_verification_failed", "topup", "x");
@@ -241,6 +248,7 @@ fn business_checks_require_positive_evidence_and_wait_for_all_cases() {
     .unwrap();
     assert!(!check("market_gateway_external_refund", "topup").unwrap());
     c.execute_batch("
+        UPDATE market_topup_orders SET payment_report_ended_at='u',payment_report_result='credited' WHERE id='x';
         DELETE FROM token_market_blocks WHERE kind='share' AND subject='s';
         UPDATE share_daily_claims SET resolved_ms=2,resolution='refund' WHERE id='x';
         UPDATE token_market_claims SET resolved_ms=2,resolution='refunded' WHERE order_id='x';
@@ -303,6 +311,33 @@ async fn reminders(store: &AlertStore, elapsed: i64) -> Vec<AlertTransition> {
         .remind_signals(NOW + elapsed, 300, policy())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn payment_report_replay_after_restart_does_not_send_twice() {
+    let dir = TestDirectory::new().unwrap();
+    let path = dir.path().join("metrics.db");
+    let event = signal("market_topup_payment_reported", "topup", "o");
+    let store = AlertStore::new(path.clone());
+    let first = store
+        .ingest_signal(event.clone(), policy())
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .complete_in_app_events(vec![first.id], NOW)
+        .await
+        .unwrap();
+    let store = AlertStore::new(path);
+    assert!(
+        store
+            .ingest_signal(event, policy())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.pending_in_app_events().await.unwrap().is_empty());
+    assert!(reminders(&store, 86400).await.is_empty());
 }
 
 #[tokio::test]

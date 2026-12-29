@@ -421,6 +421,20 @@ async fn session_switch_is_not_interactive_even_during_the_client_claim_window()
         .unwrap()
         .login
         .unwrap();
+    assert!(resumed.password.as_ref().unwrap().proof_required);
+    let session = store
+        .resolve_session_by_access_token(&resumed.access_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let input =
+        serde_json::from_value(serde_json::json!({"newPassword":"valid6","expectedVersion":0}))
+            .unwrap();
+    let error = store
+        .update_password(&browser.config, &session, input, "192.0.2.1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("password_proof_required"));
     let renewed = store
         .refresh_session(
             &browser.config,
@@ -430,6 +444,7 @@ async fn session_switch_is_not_interactive_even_during_the_client_claim_window()
         )
         .await
         .unwrap();
+    assert!(renewed.password.as_ref().unwrap().proof_required);
     let c = store.conn.lock().await;
     assert!(!client_activation::recent(&c, &original).unwrap());
     let current = get_session_by_access_hash(&c, &hash_token(&renewed.access_token))

@@ -70,6 +70,119 @@ async fn tick(store: &AlertStore, now: i64, snapshot: &LlmMetricsSnapshot) -> Ve
 }
 
 #[tokio::test]
+async fn share_rankings_unserved_and_both_alerts_group_the_same_requests() {
+    let dir = TestDirectory::new().unwrap();
+    let store = MetricsStore::new(dir.path().join("metrics.db"), 7);
+    let c = store.open().unwrap();
+    let end = chrono::Utc::now().timestamp();
+    // One measured success on the named half, three on the unnamed half.
+    for i in 1..=20 {
+        let at = end - 240 + i * 10;
+        let success = matches!(i, 1 | 11..=13);
+        c.execute(
+            "INSERT INTO llm_request_metrics
+             (timestamp,service_ended_at,route_type,share_id,subdomain,actual_model,status,
+              stream_started,stream_completed,stream_status,latency_ms,ttft_ms,
+              usage_state,total_tokens,output_tokens,usage_estimated)
+             VALUES (?1-2,?1,'direct','id-night',?2,?3,?4,1,?5,?6,?7*100,?7*10,'observed',?7*?7,?7*?7,0)",
+            params![at, (i <= 10).then_some("night--node"), MODEL,
+                if success { "success" } else { "error" }, success,
+                if success { "completed" } else { "timeout" }, i],
+        ).unwrap();
+    }
+    record(&c, "night", end, "timeout", 1); // Future name outside the half-open window.
+    for (change, name) in [
+        ("", "night--node"),
+        // Only a success knows the new name. Later failures have no name.
+        (
+            "UPDATE llm_request_metrics SET subdomain='new--node' WHERE latency_ms=1300",
+            "new--node",
+        ),
+        (
+            "UPDATE llm_request_metrics SET subdomain='' WHERE subdomain IS NOT NULL",
+            "id-night",
+        ),
+        (
+            "UPDATE llm_request_metrics SET subdomain='reused', share_id=CASE WHEN latency_ms>1000
+          THEN 'new-id' ELSE 'old-id' END",
+            "reused",
+        ),
+    ] {
+        c.execute_batch(change).unwrap();
+        for by in ["share", "shares", "share-performance"] {
+            let top = load_llm_top(&c, end - 600, end, by, 10).unwrap();
+            assert_eq!(top.len(), 1);
+            let row = &top[0];
+            assert_eq!(row.key, name);
+            assert_eq!(
+                (row.requests, row.errors, row.error_rate),
+                (20, 16, Some(0.8))
+            );
+            assert_eq!(row.total_tokens, Some(2870));
+            assert_eq!(row.p95_latency_ms, Some(1900));
+            assert_eq!(
+                (row.ttft_sample_count, row.average_ttft_ms),
+                (4, Some(92.5))
+            );
+            assert_eq!((row.tps_sample_count, row.average_tps), (4, Some(92.5)));
+        }
+        let page = json!(
+            store
+                .llm_unserved("10m".into(), 20, Some(end))
+                .await
+                .unwrap()
+        );
+        assert_eq!(page["totalGroups"], 1);
+        assert_eq!(page["items"][0]["share"], name);
+        assert_eq!(page["items"][0]["requests"], 16);
+        let targets = llm_targets::load(&c, end).unwrap();
+        let expected =
+            json!({"share":name,"model":MODEL,"failed":16,"eligible":20,"reason":"timeout"});
+        assert_eq!(targets.worst, vec![expected.clone()]);
+        assert_eq!(targets.failing.len(), 1);
+        assert_eq!(targets.failing[name]["targets"], json!([expected]));
+    }
+}
+
+#[tokio::test]
+async fn three_named_and_two_unnamed_failures_open_one_alert_and_an_unnamed_success_settles_it() {
+    let dir = TestDirectory::new().unwrap();
+    let store = AlertStore::new(dir.path().join("alerts.db"));
+    let c = database();
+    record(&c, "healthy", 930, "success", 500);
+    record(&c, "night--node", 810, "timeout", 3);
+    record(&c, "night--node", 910, "timeout", 2);
+    record(&c, "night--node", 1005, "success", 1);
+    c.execute(
+        "UPDATE llm_request_metrics SET subdomain=NULL
+               WHERE share_id='id-night--node' AND service_ended_at>=910",
+        [],
+    )
+    .unwrap();
+
+    assert!(tick(&store, 970, &snapshot(&c, 970)).await.is_empty());
+    let opened = tick(&store, 1000, &snapshot(&c, 1000)).await;
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].details["failed"], 5);
+    let incidents = store.list_incidents(10, true).await.unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(
+        incidents[0].fingerprint,
+        "llm_target_failing:share:night--node"
+    );
+    for t in (1030..1330).step_by(30) {
+        assert!(tick(&store, t, &snapshot(&c, t)).await.is_empty());
+    }
+    let closed = tick(&store, 1330, &snapshot(&c, 1330)).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].incident_id, opened[0].incident_id);
+    assert_eq!(closed[0].transition, "resolved");
+    assert_eq!(closed[0].details["allSucceeded"], true);
+    let copy = alert_copy("llm_target_failing", "", "resolved", &closed[0].details);
+    assert!(copy.summary_zh.contains("已有请求成功"));
+}
+
+#[tokio::test]
 async fn december_failures_name_the_affected_share_only_on_active_notices() {
     for (share, reason, zh) in [
         ("night-pro", "upstream_limit", "上游限流"),
@@ -315,7 +428,9 @@ fn both_target_queries_search_the_service_time_index() {
             .unwrap()
             .join(" ");
         assert!(
-            plan.contains("SEARCH") && plan.contains("idx_llm_service_time"),
+            plan.contains("SEARCH")
+                && plan.contains("idx_llm_service_time")
+                && !plan.contains("SCAN llm_request_metrics"),
             "{plan}"
         );
     }

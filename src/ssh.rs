@@ -487,7 +487,19 @@ fn log_client_failure(peer: SocketAddr, phase: &str, error: &anyhow::Error) {
     }
 }
 
-async fn run_client_session(
+fn run_client_session(
+    config: Arc<server::Config>,
+    socket: tokio::net::TcpStream,
+    handler: ClientHandler,
+    peer: SocketAddr,
+    shutdown: watch::Receiver<bool>,
+) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(run_client_session_unboxed(
+        config, socket, handler, peer, shutdown,
+    ))
+}
+
+async fn run_client_session_unboxed(
     config: Arc<server::Config>,
     socket: tokio::net::TcpStream,
     mut handler: ClientHandler,

@@ -93,6 +93,16 @@ A change the buyer was told about stops automatic charging at expiry. One still 
 
 没有任何原因时说明价格和条件没有明显问题，并提供分享链接。没有同类可比时只说没有可比的同类，不评价价格。
 
+## 请求表现 / Request performance
+
+Router 按小时统计近 7 天转发的文字请求。成功率为成功次数除以成功次数与卖家侧失败次数之和。上游限流、卖家账号额度用完和 Client 离线都算卖家侧失败。买家自己的额度或并发已满、取消、坏请求和测试均不计入成功率。公开页和卖家页排除卖家自己的调用。我的订阅只看自己的请求。仅买家和卖家能看到各自范围内因买家限额排除的次数。
+
+上线时从空表开始，累计满 20 次有效请求才显示成功率，不回填，也不沿用旧算法。Router 每分钟合并计数，保留 8 天。最常用模型、首字时间和输出速度仍来自卖家设备上报的日志，单独计算样本数。旧租用市场沿用 24 小时窗口。
+
+The Router counts forwarded text requests by hour over the last 7 days. The success rate divides successful requests by successes plus seller-side failures, including provider limits and offline devices. Buyer limits, cancellations, bad requests and tests are excluded. Public and seller views omit the seller’s calls. Subscribers see only their own calls. Only buyers and sellers see the number excluded for buyer limits in their respective views.
+
+Counts start empty at launch. The rate appears after 20 eligible requests, with no backfill or fallback. The Router saves counts every minute and keeps 8 days. The most used model, time to first token and output speed still use separate samples reported by the seller’s device. The rental market keeps its 24-hour window.
+
 ## 并发与排队
 
 一个 Share 上多名按天付费的买家共用总并发。上表的个人上限 N 不变，卖出量不受并发限制。Router 用已验证的按天授权，在进程内的 `ShareRequestRegistry` 中分配名额。整租、总并发为 `-1` 或只有一个付费买家时沿用原有准入方式。

@@ -8,6 +8,7 @@ mod correction;
 mod crypto;
 mod dujiaopay;
 mod owner_actions;
+mod payment_report;
 mod perpay;
 mod quotes;
 mod sweep;
@@ -305,6 +306,10 @@ pub fn router() -> Router<ServerState> {
         )
         .route("/v1/market-wallet/topups/:id", get(get_topup))
         .route(
+            "/v1/market-wallet/topups/:id/payment-report",
+            post(payment_report::submit),
+        )
+        .route(
             "/v1/market-wallet/topups/:id/recheck",
             post(recheck_buyer_topup),
         )
@@ -408,6 +413,10 @@ pub fn router() -> Router<ServerState> {
             get(admin_finance::user_finance_lookup),
         )
         .route("/v1/admin/market-finance/topups", get(list_admin_topups))
+        .route(
+            "/v1/admin/market-finance/topups/:id/payment-not-found",
+            post(payment_report::dismiss),
+        )
         .route(
             "/v1/admin/market-finance/topups/:id/observations",
             get(list_admin_topup_observations),
@@ -2606,6 +2615,8 @@ fn ensure_general_case_can_resolve_tx(conn: &Connection, id: &str) -> Result<(),
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminTopupView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_report: Option<payment_report::Report>,
     gateway_kind: String,
     id: String,
     user_id: String,
@@ -2752,12 +2763,17 @@ async fn list_admin_topups(
     headers: HeaderMap,
     Query(query): Query<AdminTopupQuery>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
-    crate::api::require_admin_session(&state, &headers).await?;
+    let session = crate::api::require_admin_session(&state, &headers).await?;
     let conn = state.store.conn.lock().await;
-    let page = match query.order_id.as_deref() {
+    let mut page = match query.order_id.as_deref() {
         Some(id) => admin_topup_page_tx(&conn, None, Some(id))?,
         None => admin_topups_tx(&conn, query.cursor.as_deref())?,
     };
+    if !crate::api::is_finance_owner(&state.config, &session.email) {
+        for item in &mut page.items {
+            item.payment_report = None;
+        }
+    }
     Ok((no_store(), Json(page)))
 }
 
@@ -2776,7 +2792,7 @@ fn admin_topup_page_tx(
     let cursor_at = cursor
         .map(|id| {
             conn.query_row(
-                "SELECT created_at FROM market_topup_orders WHERE id = ?1",
+                "SELECT COALESCE(payment_reported_at,created_at) FROM market_topup_orders WHERE id = ?1",
                 params![id],
                 |row| row.get::<_, String>(0),
             )
@@ -2798,22 +2814,27 @@ fn admin_topup_page_tx(
                            WHERE r.object_kind='topup' AND r.object_id=market_topup_orders.id
                            AND r.status='open' AND r.code='external_refund_recorded') AS refund_recorded,
                     (SELECT c.id FROM market_topup_orders c WHERE c.corrects_order_id=market_topup_orders.id
-                     AND c.status='credited' AND c.user_id=market_topup_orders.user_id)
+                     AND c.status='credited' AND c.user_id=market_topup_orders.user_id),
+                    payment_report_reference,payment_reported_at,payment_report_count,payment_report_result,gateway_chain,
+                    gateway_token_id,COALESCE(payment_reported_at,created_at) AS sort_at
              FROM market_topup_orders
              WHERE (?4 IS NOT NULL AND id=?4) OR (?4 IS NULL AND
                (status IN ('review_required', 'create_unknown')
+                OR (payment_reported_at IS NOT NULL AND payment_report_ended_at IS NULL)
                 OR (status='credited' AND refund_recorded)
                 OR EXISTS (SELECT 1 FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id AND p.review_reason IS NOT NULL)
                 OR (status IN ('created', 'creating', 'pending', 'verifying')
                     AND (updated_at < ?1 OR (buyer_abandoned_at IS NOT NULL AND buyer_abandoned_at < ?1))))
-               AND (?2 IS NULL OR created_at > ?2 OR (created_at = ?2 AND id > ?3)))
-             ORDER BY created_at, id LIMIT 51",
+               AND (?2 IS NULL OR sort_at > ?2 OR (sort_at = ?2 AND id > ?3)))
+             ORDER BY sort_at, id LIMIT 51",
         )
         .map_err(db_error("prepare unresolved top-ups"))?;
     let cutoff = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
     let mut items = statement
         .query_map(params![cutoff, cursor_at, cursor, order_id], |row| {
             Ok(AdminTopupView {
+                payment_report: payment_report::owner_view(row)?,
+
                 id: row.get(0)?,
                 user_id: row.get(1)?,
                 channel_id: row.get(2)?,
@@ -3738,6 +3759,9 @@ struct CreateTopupRequest {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct TopupView {
+    can_report_payment: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_report: Option<payment_report::Report>,
     id: String,
     channel_id: String,
     amount_minor: i64,
@@ -3847,13 +3871,18 @@ const TOPUP_VIEW_SQL: &str = "SELECT id, channel_id, amount_minor, status,
         (SELECT COALESCE(SUM(p.signed_units),0) FROM market_topup_owner_actions a
          JOIN market_journal_postings p ON p.journal_id=a.journal_id
          WHERE a.order_id=market_topup_orders.id AND a.action='reverse_external_refund'
-           AND p.account_kind='wallet_available' AND p.subject_id=market_topup_orders.user_id)
+           AND p.account_kind='wallet_available' AND p.subject_id=market_topup_orders.user_id),
+        payment_report_reference, payment_reported_at, payment_report_count, payment_report_result, gateway_chain,
+        (credited_journal_id IS NULL AND refunded_at IS NULL
+         AND channel_id IN (SELECT id FROM market_payment_channels WHERE gateway_kind IN ('dujiaopay','perpay'))
+         AND NOT EXISTS (SELECT 1 FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id AND p.refund_status!='NONE'))
      FROM market_topup_orders";
 
 fn topup_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<TopupView> {
     let status: String = row.get(3)?;
     let buyer_abandoned_at: Option<String> = row.get(7)?;
     let mut view = topup_view_fields(row, status, buyer_abandoned_at)?;
+    view.can_report_payment = payment_report::eligible(&view, row.get(39)?);
     view.buyer_view = buyer_view::buyer_topup_view(
         &buyer_view::BuyerTopupFacts {
             status: &view.status,
@@ -3890,6 +3919,8 @@ fn topup_view_fields(
         None
     };
     Ok(TopupView {
+        can_report_payment: false,
+        payment_report: payment_report::read(row, 34)?,
         id: row.get(0)?,
         channel_id: row.get(1)?,
         amount_minor: row.get(2)?,
@@ -7735,6 +7766,9 @@ fn notify_topup_tx(
     kind: &str,
     time: &str,
 ) -> Result<(), AppError> {
+    if kind == "topup_credited" {
+        payment_report::finish_tx(conn, order_id, "credited", time)?;
+    }
     let (user_id, amount_minor, status, fee, gross): (String, i64, String, i64, i64) = conn
         .query_row(
             "SELECT user_id, COALESCE(credit_amount_minor, amount_minor), status, platform_fee_minor,
@@ -8499,6 +8533,7 @@ async fn verify_channel_secrets_on_start(state: &ServerState) -> Result<(), AppE
 
 #[cfg(test)]
 mod tests {
+    mod reports;
     use super::*;
     use crate::market_wallet::{reconcile_wallet_tx, wallet_snapshot_tx};
 
@@ -9380,9 +9415,16 @@ mod tests {
             record_gateway_terms_tx(&c, "order-1", &gateway).unwrap();
             let at = Utc::now();
             hold_paid_review_tx(&c, "order-1", detail, &at.to_rfc3339()).unwrap();
+            c.execute(
+                "UPDATE market_topup_orders SET created_at=?1",
+                params![at.to_rfc3339()],
+            )
+            .unwrap();
             let view = read_topup(&c, "order-1", "buyer").unwrap();
             assert_eq!(view.review_reason.as_deref(), Some(detail));
             assert!(!view.buyer_view.can_pay);
+            // The gateway already sees a payment that waits for confirmations.
+            assert_eq!(view.can_report_payment, detail == "paid_amount_missing");
             if detail == "paid_confirmations_low" {
                 assert_eq!(
                     (view.confirmations, view.minimum_confirmations),

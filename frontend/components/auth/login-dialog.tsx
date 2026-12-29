@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Alert, Button, Form, Input, InputOTP, Modal, REGEXP_ONLY_DIGITS } from "@heroui/react";
+import { Alert, Button, Form, Input, Modal } from "@heroui/react";
 import { Loader2, Mail } from "lucide-react";
 import { AuthError, loginWithPassword, requestEmailCode, verifyEmailCode } from "@/lib/auth";
 import { loginErrorText } from "@/lib/password-auth";
@@ -9,16 +9,7 @@ import { PasswordField } from "./password-field";
 import type { AuthDeviceIdentity } from "@/lib/auth";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-
-function fallbackMask(email: string) {
-  const trimmed = email.trim();
-  const at = trimmed.indexOf("@");
-  if (at <= 0) return trimmed;
-  const local = trimmed.slice(0, at);
-  const domain = trimmed.slice(at);
-  if (local.length <= 1) return `${local}***${domain}`;
-  return `${local[0]}${"*".repeat(Math.max(3, local.length - 1))}${domain}`;
-}
+import { EmailCodeField, fallbackMask } from "./email-code-field";
 
 type LoginProps = {
   initialEmail?: string;
@@ -138,7 +129,7 @@ export function LoginForm({
   const Footer = inline ? "div" : Modal.Footer;
   const form = (
     <Form
-      className="grid gap-4"
+      className="grid min-h-0 min-w-0 gap-4"
       onSubmit={(event) => {
         event.preventDefault();
         if (mode === "password") {
@@ -150,7 +141,7 @@ export function LoginForm({
         }
       }}
     >
-      <Body className="grid gap-4 !text-slate-900">
+      <Body className="grid min-w-0 gap-4 !text-slate-900">
         {adding && !isCodeStep && <p className="text-sm text-slate-600">{t("accounts.trust")}</p>}
         {!isCodeStep ? <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label={t("auth.title")}>
           {(["email", "password"] as const).map((item) => <button key={item} type="button" disabled={busy}
@@ -160,24 +151,15 @@ export function LoginForm({
           </button>)}
         </div> : null}
         {isCodeStep ? (
-          <div className="grid justify-items-center gap-3 pt-6">
-            <InputOTP
+          <div className="grid min-w-0 justify-items-center gap-3 pt-6">
+            <EmailCodeField
+              aria-label={t("auth.code")}
               value={code}
               onChange={(value) => {
                 setCode(value);
                 if (value.length === 6 && !busy) verify(value).catch(console.error);
               }}
-              maxLength={6}
-              pattern={REGEXP_ONLY_DIGITS}
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              aria-label={t("auth.code")}
-              autoFocus
-            >
-              <InputOTP.Group>
-                {Array.from({ length: 6 }).map((_, index) => <InputOTP.Slot key={index} index={index} />)}
-              </InputOTP.Group>
-            </InputOTP>
+            />
             <p className="text-xs text-muted-foreground">
               {t("auth.noCode")}{" "}
               <button
@@ -263,7 +245,7 @@ export function LoginForm({
         <Modal.Container placement="center">
           <Modal.Dialog className="light !bg-white !text-slate-900">
             {!busy && !resending ? <Modal.CloseTrigger /> : null}
-            <Modal.Header>
+            <Modal.Header className="pr-10 [overflow-wrap:anywhere]">
               <div>
                 <Modal.Heading className="!text-slate-900">{isCodeStep ? t("auth.verifyTitle") : adding ? t("accounts.add") : t("auth.title")}</Modal.Heading>
                 {isCodeStep ? (

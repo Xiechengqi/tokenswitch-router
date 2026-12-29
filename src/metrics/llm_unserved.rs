@@ -9,11 +9,13 @@ use crate::error::AppError;
 
 // service_reason is the view's allowlisted classification, never the original code.
 const GROUPS: &str = concat!(
+    include_str!("llm_share_names.sql"),
     "SELECT ",
-    include_str!("llm_target_labels.sql"),
-    ", service_reason, COUNT(*) AS requests, service_ok IS 0, MAX(service_time) AS last_at,
+    include_str!("llm_share_label.sql"),
+    " AS share, COALESCE(NULLIF(actual_model,''),NULLIF(requested_model,''),'-') AS model,
+       service_reason, COUNT(*) AS requests, service_ok IS 0, MAX(service_time) AS last_at,
        COUNT(*) OVER (), SUM(COUNT(*)) OVER ()
-    FROM llm_analytics
+    FROM llm_analytics LEFT JOIN share_names USING(share_id)
     WHERE service_time>=?1 AND service_time<?2 AND service_reason NOT IN ('success','pending')
     GROUP BY 1,2,3
     ORDER BY requests DESC, last_at DESC, share, model, service_reason LIMIT 20"

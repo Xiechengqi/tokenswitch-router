@@ -157,3 +157,21 @@ test("password copy and structured errors have complete English and Chinese reso
   for (const unknown of [undefined, "OTHER", "__proto__", "constructor"])
     assert.equal(passwordErrorKey(unknown), undefined);
 });
+
+test("password proof instructions and errors agree in both source and shipped catalogs", () => {
+  assert.equal(passwordErrorKey("current_password_invalid"), "auth.password.currentInvalid");
+  assert.equal(passwordErrorKey("password_proof_required"), "auth.password.proof");
+  for (const [key, en, zh] of [
+    ["auth.password.current", "Current password", "当前密码"],
+    ["auth.password.changeByCode", "Forgot it? Use an email code", "忘记了？用邮箱验证码"],
+    ["auth.password.useCurrent", "Use current password", "用当前密码"],
+    ["auth.password.proof", "To protect your account, confirm it's you first.", "为了账号安全，请先验证是你本人。"],
+    ["auth.password.currentInvalid", "Current password is incorrect.", "当前密码不对。"],
+    ["auth.password.updateRateLimited", "Too many attempts. Try again in 15 minutes.", "尝试次数太多，请 15 分钟后再试。"],
+    ["auth.password.sendFailed", "We couldn't send the code. Use your current password or try again later.", "验证码没有发出。请用当前密码，或稍后再试。"],
+    ["auth.password.setupSendFailed", "We couldn't send the code, so you can't set a password yet. Try again later or contact the operator.", "验证码没有发出，暂时不能设置密码。请稍后再试，或联系站长。"],
+  ] as const) {
+    assert.deepEqual([passwordMessagesEn[key], enCore[key]], [en, en]);
+    assert.deepEqual([passwordMessagesZh[key], zhCore[key]], [zh, zh]);
+  }
+});

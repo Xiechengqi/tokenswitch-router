@@ -112,6 +112,8 @@ mod share_route_probe;
 mod share_value_pricing;
 mod share_value_quotas;
 mod ssh;
+#[cfg(test)]
+mod stack_budget;
 mod startup_config;
 mod store;
 mod subscription_usage;
@@ -169,8 +171,22 @@ const SHARE_RUNTIME_REFRESH_CONCURRENCY: usize = 16;
 /// 30-day public window so a bucket is never missed at the boundary.
 const USAGE_ROLLUP_WINDOW_DAYS: u32 = 31;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // 4 MiB is headroom only. The real paths must pass on a 1.25 MiB worker.
+    let stack_size = env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_default()
+        .max(4 * 1024 * 1024);
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(stack_size)
+        .enable_all()
+        .build()
+        .expect("Failed building the Runtime")
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     if try_handle_cli().await? {
         return Ok(());
     }
@@ -1239,10 +1255,12 @@ async fn main() -> Result<()> {
     }
     let background_result =
         stop_background_tasks(background_tasks, BACKGROUND_SHUTDOWN_TIMEOUT).await;
-    share_daily::concurrency::flush(
-        &*shutdown_database_sync_store.conn.lock().await,
-        chrono::Utc::now().timestamp_millis(),
-    );
+    {
+        let c = shutdown_database_sync_store.conn.lock().await;
+        let ts = chrono::Utc::now().timestamp_millis();
+        share_daily::concurrency::flush(&c, ts);
+        share_daily::service_counts::flush(&c, ts);
+    }
     if database_sync_enabled && let Err(error) = shutdown_database_sync_store.sync_database() {
         tracing::warn!(error = %error, "final Turso Embedded Replica sync failed");
     }
@@ -1267,6 +1285,8 @@ fn spawn_background_task<F>(
 where
     F: Future<Output = Result<()>> + Send + 'static,
 {
+    // Keep select! and the health monitor independent of the service's size.
+    let future: futures_util::future::BoxFuture<'static, _> = Box::pin(future);
     let shutdown = health.shutdown.subscribe();
     health.spawn(service, async move {
         tokio::select! {
