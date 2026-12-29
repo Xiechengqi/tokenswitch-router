@@ -123,7 +123,10 @@ async fn long_primary_and_fast_failure_then_long_backup_both_get_the_extended_wa
         .write()
         .await;
         let mut r = commit(&f, target, f.request()).await;
-        assert!(f.quota_attempts().await.is_empty());
+        // The record already names the Share it is waiting for.
+        let attempts = f.quota_attempts().await;
+        assert_eq!(attempts.len(), target + 1);
+        assert_eq!(attempts[target].outcome, "waiting");
         assert!(
             f.state
                 .recent_traffic
