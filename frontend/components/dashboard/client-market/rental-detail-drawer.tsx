@@ -68,7 +68,7 @@ export function RentalDetailDrawer({ id, onClose, onChanged, market }: {
           {record === null ? <p role="status">{t("common.loading")}</p>
             : !record ? <p role="alert">{t("clientRentals.error")} <Button variant="outline" onPress={retry}>{t("common.retry")}</Button></p>
             : <RentalDetail key={record} id={record} refreshKey={String(revision)} onChanged={onChanged}
-                onForbidden={forbidden} onTerminationOpen={setTermination} />}
+                beforeChat={onClose} onForbidden={forbidden} onTerminationOpen={setTermination} />}
           {!market && <a className="mt-4 inline-block text-sm text-accent hover:underline" href={clientMarketTenantHref() + "&section=history"}>{t("clientRentals.history")}</a>}
           <ClientTerminationDialog terminationId={termination} initialRole="buyer" onClose={() => setTermination(null)}
             onChanged={() => { retry(); onChanged(); }} />

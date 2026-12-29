@@ -520,6 +520,72 @@ impl AlertStore {
         }).await.map_err(|e| AppError::Internal(format!("market alert check task: {e}")))?
     }
 
+    pub(super) async fn remind_signals(
+        &self,
+        now: i64,
+        repeat_interval_secs: i64,
+        policy: AlertDeliveryPolicy,
+    ) -> Result<Vec<AlertTransition>, AppError> {
+        use crate::notification_kinds::{NoticeLevel, alert_level};
+
+        let store = self.clone();
+        spawn_blocking(move || {
+            let mut conn = store.open()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| AppError::Internal(format!("begin alert reminders: {e}")))?;
+            let active = load_active_incidents_for_scope_tx(&tx, "client")?;
+            let mut groups = HashMap::new();
+            for incident in &active {
+                if incident.status != "firing"
+                    || alert_level(&incident.kind, &incident.severity) != NoticeLevel::Action
+                {
+                    continue;
+                }
+                let (oldest, count) = groups.entry(&incident.kind).or_insert((incident, 0usize));
+                *count += 1;
+                if (incident.started_at, &incident.id) < (oldest.started_at, &oldest.id) {
+                    *oldest = incident;
+                }
+            }
+
+            let mut reminders = Vec::new();
+            for (incident, count) in groups.into_values() {
+                let last = latest_notification_transition_at_tx(&tx, &incident.id)?;
+                let interval = reminder_interval_secs_tx(&tx, &incident.id, repeat_interval_secs)?;
+                if now.saturating_sub(last) < interval {
+                    continue;
+                }
+                // A previous representative may already be closed. Only reminders
+                // from its kind count here, never another incident's first alert.
+                let since: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(t.occurred_at), ?2)
+                     FROM alert_transitions t JOIN alert_incidents i ON i.id = t.incident_id
+                     WHERE i.kind = ?1 AND t.transition = 'reminder' AND t.occurred_at > ?2",
+                        params![incident.kind, last],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| AppError::Internal(format!("load last reminder by kind: {e}")))?;
+                if now.saturating_sub(since) >= interval {
+                    reminders.push(notify_active_tx(
+                        &tx,
+                        incident,
+                        "reminder",
+                        Some(count),
+                        now,
+                        &policy,
+                    )?);
+                }
+            }
+            tx.commit()
+                .map_err(|e| AppError::Internal(format!("commit alert reminders: {e}")))?;
+            Ok(reminders)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("alert reminder task: {e}")))?
+    }
+
     pub async fn expire_silences(
         &self,
         now: i64,
@@ -1822,9 +1888,9 @@ fn observe_condition_tx(
 
     incident.severity = condition_severity.into();
     incident.status = next_status.into();
-    incident.title = condition.title.clone();
-    incident.message = condition.message.clone();
-    incident.details = condition.details.clone();
+    incident.title = condition.title;
+    incident.message = condition.message;
+    incident.details = condition.details;
     incident.last_seen_at = now;
     incident.occurrence_count = incident.occurrence_count.saturating_add(1);
 
@@ -1844,6 +1910,24 @@ fn observe_condition_tx(
     let Some(transition_kind) = transition_kind else {
         return Ok(None);
     };
+    notify_active_tx(tx, &incident, transition_kind, None, now, policy).map(Some)
+}
+
+fn notify_active_tx(
+    tx: &Transaction<'_>,
+    incident: &StoredIncident,
+    transition_kind: &str,
+    open_count: Option<usize>,
+    now: i64,
+    policy: &AlertDeliveryPolicy,
+) -> Result<AlertTransition, AppError> {
+    let mut details = incident.details.clone();
+    if transition_kind == "reminder" {
+        details = with_duration(details, incident.started_at, now);
+        if let Some(count) = open_count {
+            details["openCount"] = count.into();
+        }
+    }
     tx.execute(
         "UPDATE alert_incidents SET last_transition_at = ?2 WHERE id = ?1",
         params![incident.id, now],
@@ -1851,18 +1935,17 @@ fn observe_condition_tx(
     .map_err(|error| AppError::Internal(format!("touch alert transition time failed: {error}")))?;
     insert_transition_tx(
         tx,
-        &incident,
+        incident,
         None,
         transition_kind,
-        &condition.message,
-        condition.details.clone(),
+        &incident.message,
+        details,
         None,
         None,
         now,
         true,
         policy,
     )
-    .map(Some)
 }
 
 fn reminder_interval_secs_tx(
@@ -2075,22 +2158,27 @@ fn close_incident_tx(
     Ok(())
 }
 
+fn with_duration(mut details: serde_json::Value, started_at: i64, now: i64) -> serde_json::Value {
+    if !details.is_object() {
+        details = serde_json::json!({"original": details});
+    }
+    details["durationSecs"] = now.saturating_sub(started_at).max(0).into();
+    details
+}
+
 fn resolve_incident_tx(
     tx: &Transaction<'_>,
     incident: &StoredIncident,
     source_event_id: Option<&str>,
     message: &str,
-    mut details: serde_json::Value,
+    details: serde_json::Value,
     now: i64,
     policy: &AlertDeliveryPolicy,
 ) -> Result<Option<AlertTransition>, AppError> {
     if incident.resolved_at.is_some() {
         return Ok(None);
     }
-    if !details.is_object() {
-        details = serde_json::json!({"original": details});
-    }
-    details["durationSecs"] = now.saturating_sub(incident.started_at).max(0).into();
+    let mut details = with_duration(details, incident.started_at, now);
     // An external resolution can contain just an ID or a new summary of the outcome.
     // Local closures already carry the incident's original facts.
     if source_event_id.is_some() && crate::notification_compose::is_market_alert(&incident.kind) {
@@ -2194,7 +2282,7 @@ fn enqueue_deliveries_tx(
     transition: &AlertTransition,
     policy: &AlertDeliveryPolicy,
 ) -> Result<(), AppError> {
-    let payload = render_delivery_payload(incident, transition, policy);
+    let notice = compose_delivery_notice(incident, transition, policy);
     for channel in &policy.channels {
         let recovery_for_previously_targeted_channel = transition.transition == "resolved"
             && tx
@@ -2220,6 +2308,11 @@ fn enqueue_deliveries_tx(
         {
             continue;
         }
+        let payload = if channel.channel == super::channels::TELEGRAM_CHANNEL {
+            notice.telegram_plain()
+        } else {
+            notice.bark_body_with_header()
+        };
         tx.execute(
             "INSERT OR IGNORE INTO alert_deliveries (
                 id, incident_id, transition_id, channel, status, payload_text,
@@ -2265,11 +2358,11 @@ fn supersede_stale_deliveries_tx(
 
 /// Every operator alert now renders through the shared composer so Bark,
 /// Telegram and the in-app center show the same title, facts and frame.
-fn render_delivery_payload(
+fn compose_delivery_notice(
     incident: &StoredIncident,
     transition: &AlertTransition,
     policy: &AlertDeliveryPolicy,
-) -> String {
+) -> crate::notification_compose::ComposedNotice {
     let href = if policy.dashboard_url.trim().is_empty() {
         String::new()
     } else {
@@ -2294,7 +2387,7 @@ fn render_delivery_payload(
             .to_string(),
     );
     notice.level = crate::notification_kinds::alert_level(&incident.kind, &transition.severity);
-    notice.bark_body_with_header()
+    notice
 }
 
 fn latest_notification_transition_at_tx(
@@ -3257,6 +3350,54 @@ mod tests {
                 .resolved_at,
             Some(20)
         );
+    }
+
+    #[tokio::test]
+    async fn metrics_and_clock_reminders_only_add_duration_to_the_transition() {
+        let dir = crate::test_support::TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("metrics.db"));
+        for (scope, kind) in [
+            ("metrics", "route_lifecycle"),
+            ("clock", "router_clock_skew"),
+        ] {
+            let input = AlertCondition {
+                scope: scope.into(),
+                kind: kind.into(),
+                fingerprint: kind.into(),
+                ..condition()
+            };
+            let observe = |now| {
+                store.reconcile_conditions(
+                    scope.into(),
+                    vec![input.clone()],
+                    now,
+                    300,
+                    no_delivery(),
+                )
+            };
+            let firing = observe(100).await.unwrap();
+            let id = firing[0].incident_id.clone();
+            assert!(
+                store
+                    .remind_signals(400, 300, no_delivery())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            for elapsed in [300, 900] {
+                assert!(observe(100 + elapsed - 1).await.unwrap().is_empty());
+                let due = observe(100 + elapsed).await.unwrap();
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].transition, "reminder");
+                let mut expected = input.details.clone();
+                expected["durationSecs"] = elapsed.into();
+                assert_eq!(due[0].details, expected);
+            }
+            assert_eq!(
+                store.incident(id).await.unwrap().unwrap().details,
+                input.details
+            );
+        }
     }
 
     #[tokio::test]

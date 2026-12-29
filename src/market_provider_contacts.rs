@@ -1,8 +1,11 @@
-use crate::db::{OptionalExtension, params};
+use crate::db::{Connection, OptionalExtension, params};
 use crate::{ServerState, error::AppError, models::AuthSession, store::AppStore};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::get};
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+pub(crate) const CONTACT_WINDOW: Duration = Duration::days(14);
 const MAX_PAYMENT_CONTACTS: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -11,6 +14,27 @@ pub struct ProviderContact {
     /// `wechat` | `telegram` | `custom`
     pub channel: String,
     pub handle: String,
+}
+
+/// Callers supply the sellers of authorized rentals only. Never project account emails.
+pub(crate) fn provider_contacts<'a>(
+    conn: &Connection,
+    sellers: impl IntoIterator<Item = &'a str>,
+) -> Result<HashMap<String, Vec<ProviderContact>>, AppError> {
+    let ids = sellers.into_iter().collect::<HashSet<_>>();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT user_id, contacts_json FROM market_provider_contacts
+         WHERE user_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = stmt.query_map(params![serde_json::json!(ids).to_string()], |row| {
+        let raw: String = row.get(1)?;
+        let contacts = serde_json::from_str(&raw).unwrap_or_default();
+        Ok((row.get(0)?, contacts))
+    })?;
+    Ok(rows.collect::<crate::db::Result<_>>()?)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,9 +191,8 @@ impl AppStore {
     ) -> Result<ProviderContactsView, AppError> {
         let email = normalize_email(&session.email)?;
         let now = Utc::now().to_rfc3339();
-        let contacts_json = serde_json::to_string(contacts).map_err(|error| {
-            AppError::Internal(format!("encode Provider contacts failed: {error}"))
-        })?;
+        let contacts_json = serde_json::to_string(contacts)
+            .map_err(|_| AppError::Internal("encode seller contacts failed".into()))?;
         let conn = self.conn.lock().await;
         conn.execute(
             "INSERT INTO market_provider_contacts (user_id, owner_email, contacts_json, updated_at)
@@ -180,9 +203,24 @@ impl AppStore {
                 updated_at = excluded.updated_at",
             params![session.user_id, email, contacts_json, now],
         )
-        .map_err(|error| AppError::Internal(format!("save Provider contacts failed: {error}")))?;
+        .map_err(|_| AppError::Internal("save seller contacts failed".into()))?;
         drop(conn);
         self.client_market_provider_contacts(&session.user_id, &session.email)
             .await
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_contacts(conn: &Connection, seller: &str) {
+    let inserted = conn
+        .execute(
+            "INSERT INTO market_provider_contacts(user_id, owner_email, contacts_json, updated_at)
+         SELECT id, email_normalized, ?2, datetime('now') FROM users WHERE id=?1",
+            params![
+                seller,
+                r#"[{"channel":"telegram","handle":"private_fixture"}]"#
+            ],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1);
 }

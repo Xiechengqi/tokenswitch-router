@@ -501,7 +501,13 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 
 站内通知读取时，仅修正缺少 `durationSecs` 且已恢复的站长 `client_offline` 通知。按旧英文摘要的固定格式提取 Client 名称，取不到时只显示标题，不回写数据库。指标概览和事件页共用 `MetricEvent.copy`，快照使用事故当前状态，历史事件按各自流转的状态和详情生成文案。列表跳过 `observed`，缺少文案时显示原消息。事件页的类型代码和 JSON 默认折叠在「详情」中。
 
-确认与静默不伪造恢复；严重级别升级会重新唤醒已确认事故，静默到期仍异常时自动回到 firing，真实恢复始终产生 recovery transition。warning 不产生周期提醒；未确认 critical 的提醒以配置间隔为起点指数退避，最长 24 小时。每次可通知 transition 在同一 metrics SQLite 事务内冻结渠道 payload 并创建 delivery；同一事故尚未发送的旧 delivery 会先进入不可重试的 `superseded`，且曾接收高等级 firing 的当前启用渠道不会因事故降级而漏掉 recovery。worker 使用 60 秒 claim lease、带稳定 jitter 的指数退避和 12 次自动尝试；attempt number 防止过期 worker 覆盖已被重新认领的投递。
+确认和静默不会关闭事故。严重级别升级会重新唤醒已确认事故，静默到期仍异常时回到 `firing` 并通知一次 `unsilenced`。真实恢复始终产生恢复流转。warning、已确认和静默中的事故不产生周期提醒。指标和时钟告警在采样时检查仍在触发的 critical 事故，提醒间隔从 `TOKENSWITCH_ROUTER_ALERT_REPEAT_INTERVAL_SECS`（默认 6 小时）起步，每提醒一次翻倍，最长 24 小时。
+
+市场和 Share 告警每 60 秒先核对并关闭已处理的事故。核对成功后，在指标库写事务内重新读取 `client` 范围内未关闭、状态为 `firing` 且级别为 `Action` 的事故。每个 `kind` 只给开始最早的一条写 `reminder`。间隔按这条事故已有的提醒次数同样翻倍，从它最近一次通知与同类最近一次提醒中较晚的时间算起。同类提醒包括已关闭事故的提醒，换代表和重启都不会重置计时。新事故的首次通知单独发送，不推迟旧事故的提醒。
+
+提醒流转在原详情上加 `durationSecs`，市场和 Share 再加 `openCount`（含代表在内的同类待提醒事故数），两个字段都不写回事故。手机标题标明「仍未解决」，正文显示已持续多久、同类还有几条未处理，并保留处理建议。事件页显示提醒，站内铃铛不新增条目，也不改变已读状态。
+
+每次可通知的流转在同一指标库事务内保存渠道消息并创建投递。总开关关闭时不创建投递。同一事故尚未发送的旧投递会先进入不可重试的 `superseded`，曾接收高等级首次通知的当前启用渠道不会因事故降级而漏掉恢复通知。worker 使用 60 秒 claim lease、带稳定 jitter 的指数退避和 12 次自动尝试。attempt number 防止过期 worker 覆盖已被重新认领的投递。
 
 渠道适配器通过稳定的字符串 ID 注册，投递 policy、outbox、渠道状态和管理 API 均不依赖具体供应商。当前注册 Telegram adapter（Bot `sendMessage`）与独立的运维 Bark adapter（`POST /push`）；未来渠道可在不改动事故状态机和存储模型的前提下加入。所有渠道错误在持久化和 API 返回前截断并清除换行或 Token/Device Key，Secret Settings 只返回 `hasValue`。
 

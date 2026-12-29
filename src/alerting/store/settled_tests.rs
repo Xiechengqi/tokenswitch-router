@@ -297,6 +297,218 @@ async fn fire(store: &AlertStore, kind: &str, entity: &str, id: &str) -> String 
         .incident_id
 }
 
+async fn reminders(store: &AlertStore, elapsed: i64) -> Vec<AlertTransition> {
+    store
+        .remind_signals(NOW + elapsed, 300, policy())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn market_reminders_back_off_across_restarts_and_replace_pending_deliveries() {
+    let dir = TestDirectory::new().unwrap();
+    let path = dir.path().join("metrics.db");
+    let store = AlertStore::new(path.clone());
+    let mut action = policy();
+    for channel in &mut action.channels {
+        channel.min_severity = "action".into();
+    }
+    let audit = || signal("market_finance_audit_mismatch", "finance_control", "audit");
+    let firing = store
+        .ingest_signal(audit(), action.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .complete_in_app_events(vec![firing.id], NOW)
+        .await
+        .unwrap();
+    let mut repeat = audit();
+    repeat.occurred_at += 299;
+    repeat.details["findings"] = 8.into();
+    let observed = store
+        .ingest_signal(repeat, action.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.transition, "observed");
+    assert!(reminders(&store, 299).await.is_empty());
+    let first = store
+        .remind_signals(NOW + 300, 300, action.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].incident_id, firing.incident_id);
+    let mut expected = observed.details.clone();
+    expected["durationSecs"] = 300.into();
+    expected["openCount"] = 1.into();
+    assert_eq!(first[0].details, expected);
+    let incident = store.incident(firing.incident_id).await.unwrap().unwrap();
+    assert_eq!(incident.details, observed.details);
+    assert_eq!(incident.last_seen_at, NOW + 299);
+    assert_eq!(incident.occurrence_count, 2);
+    assert_eq!(incident.last_transition_at, NOW + 300);
+    assert!(reminders(&store, 300).await.is_empty());
+    assert!(store.pending_in_app_events().await.unwrap().is_empty());
+
+    let deliveries = store.list_deliveries(10).await.unwrap();
+    assert_eq!(deliveries.len(), 4);
+    for delivery in deliveries {
+        if delivery.transition == "firing" {
+            assert_eq!(delivery.status, "superseded");
+        } else {
+            assert_eq!(delivery.transition, "reminder");
+            assert_eq!(delivery.status, "pending");
+            let suffix = if delivery.channel == "telegram" {
+                " · 仍未解决"
+            } else {
+                "（仍未解决）"
+            };
+            assert!(
+                delivery
+                    .body_preview
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .ends_with(suffix)
+            );
+            assert!(delivery.body_preview.contains("已持续 5 分钟。"));
+        }
+    }
+
+    drop(store);
+    let store = AlertStore::new(path);
+    for elapsed in [300, 899] {
+        assert!(reminders(&store, elapsed).await.is_empty());
+    }
+    action.enabled = false;
+    let second = store.remind_signals(NOW + 900, 300, action).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].details["durationSecs"], 900);
+    let deliveries = store.list_deliveries(10).await.unwrap();
+    assert_eq!(deliveries.len(), 4);
+    assert!(deliveries.iter().all(|d| d.status == "superseded"));
+}
+
+#[tokio::test]
+async fn only_firing_action_signals_count_and_unsilencing_starts_a_new_interval() {
+    let dir = TestDirectory::new().unwrap();
+    let store = AlertStore::new(dir.path().join("metrics.db"));
+    let case = |id| fire(&store, "market_finance_critical_case", "finance_case", id);
+    let ack = case("ack").await;
+    let silent = case("silent").await;
+    let closed = case("closed").await;
+    let owner = "owner@example.test";
+    store
+        .acknowledge(ack, owner.into(), None, NOW)
+        .await
+        .unwrap();
+    store
+        .silence(silent.clone(), owner.into(), None, NOW, 600)
+        .await
+        .unwrap();
+    store.close(closed, owner.into(), None, NOW).await.unwrap();
+    fire(&store, "market_token_dispute", "token_order", "x").await;
+    // A repeated signal's raw severity cannot turn an Attention kind into Action.
+    for _ in 0..2 {
+        fire(&store, "client_offline", "client", "x").await;
+    }
+    assert!(reminders(&store, 599).await.is_empty());
+    let expired = store.expire_silences(NOW + 600, policy()).await.unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].transition, "unsilenced");
+    for elapsed in [600, 899] {
+        assert!(reminders(&store, elapsed).await.is_empty());
+    }
+    let due = reminders(&store, 900).await;
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].incident_id, silent);
+    assert_eq!(due[0].details["openCount"], 1);
+}
+
+#[tokio::test]
+async fn reminders_group_by_kind_and_wait_after_the_oldest_case_closes() {
+    let dir = TestDirectory::new().unwrap();
+    let store = AlertStore::new(dir.path().join("metrics.db"));
+    let mut cases = HashMap::new();
+    for offset in [1, 0, 2, 3, 299] {
+        let mut event = signal(
+            "market_finance_critical_case",
+            "finance_case",
+            &offset.to_string(),
+        );
+        event.occurred_at += offset;
+        let transition = store.ingest_signal(event, policy()).await.unwrap().unwrap();
+        assert_eq!(transition.transition, "firing");
+        cases.insert(offset, transition.incident_id);
+    }
+    let share = fire(&store, "share_control_dead_letter", "share", "s").await;
+    let first = reminders(&store, 300).await;
+    assert_eq!(first.len(), 2);
+    let count = |id: &str| {
+        first.iter().find(|t| t.incident_id == id).unwrap().details["openCount"].as_u64()
+    };
+    assert_eq!(count(&cases[&0]), Some(5));
+    assert_eq!(count(&share), Some(1));
+
+    store
+        .close(
+            cases[&0].clone(),
+            "owner@example.test".into(),
+            None,
+            NOW + 301,
+        )
+        .await
+        .unwrap();
+    assert!(reminders(&store, 599).await.is_empty());
+    let next = reminders(&store, 600).await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].incident_id, cases[&1]);
+    assert_eq!(next[0].details["openCount"], 4);
+    assert_eq!(next[0].details["durationSecs"], 599);
+}
+
+#[tokio::test]
+async fn cycle_only_reminds_after_settled_incidents_close_successfully() {
+    let (_dir, state) = fixture();
+    let store = state.alerting.store();
+    // The share has no block, so the order is ready to close.
+    let settled = fire(store, "market_token_usage_rejected", "token_order", "order").await;
+    let open = fire(store, "share_control_dead_letter", "share", "s").await;
+    let conn = store.open().unwrap();
+    let count =
+        |id: &str| {
+            conn.query_row(
+        "SELECT COUNT(*) FROM alert_transitions WHERE incident_id=?1 AND transition='reminder'",
+        [id], |row| row.get::<_,i64>(0),
+    ).unwrap()
+        };
+    conn.execute_batch(
+        "CREATE TRIGGER fail_close BEFORE INSERT ON alert_transitions
+        WHEN NEW.transition='resolved' BEGIN SELECT RAISE(ABORT, 'closure failed'); END;",
+    )
+    .unwrap();
+    state
+        .alerting
+        .process_cycle(&state.store, "worker", &mut None)
+        .await
+        .unwrap();
+    assert_eq!(store.overview_counts().await.unwrap().active, 2);
+    assert_eq!((count(&settled), count(&open)), (0, 0));
+
+    conn.execute_batch("DROP TRIGGER fail_close").unwrap();
+    state
+        .alerting
+        .process_cycle(&state.store, "worker", &mut None)
+        .await
+        .unwrap();
+    assert_eq!((count(&settled), count(&open)), (0, 1));
+    assert_eq!(
+        store.incident(settled).await.unwrap().unwrap().status,
+        "resolved"
+    );
+}
+
 async fn assert_closed(state: &crate::ServerState, id: &str, closed_by: &str, order: &str) {
     let store = state.alerting.store();
     let row = store.incident(id.to_owned()).await.unwrap().unwrap();

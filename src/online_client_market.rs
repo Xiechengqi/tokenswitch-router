@@ -5,6 +5,7 @@ use crate::{
     ServerState,
     db::{Connection, OptionalExtension, Transaction, params},
     error::AppError,
+    market_provider_contacts::{CONTACT_WINDOW, provider_contacts},
     models::AuthSession,
     share_daily::{maintenance, views::client_share_use},
 };
@@ -2285,7 +2286,10 @@ fn buyer_leases(
         called.lease_id IS NOT NULL,
         EXISTS(SELECT 1 FROM online_client_share_bindings WHERE lease_id=r.id),
         EXISTS(SELECT 1 FROM client_rental_onboarding WHERE lease_id=r.id AND event='connected'),
-        EXISTS(SELECT 1 FROM client_rental_onboarding WHERE lease_id=r.id AND event='provider')
+        EXISTS(SELECT 1 FROM client_rental_onboarding WHERE lease_id=r.id AND event='provider'),
+        CASE WHEN r.buyer_id!=r.seller_id AND (
+          (r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL)
+          OR coalesce(r.cutoff_at,r.released_at)>=?5) THEN r.seller_id END
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         LEFT JOIN client_rental_onboarding called ON called.lease_id=r.id AND called.event='called'
@@ -2294,9 +2298,12 @@ fn buyer_leases(
         AND (NOT ?2 OR r.released_at IS NULL OR r.id=?3)
         AND (?4 IS NULL OR r.id=?4)
         ORDER BY r.released_at IS NULL DESC,r.created_at DESC LIMIT CASE WHEN ?2 THEN -1 ELSE 200 END", ending_at=expiry::ENDING_AT)).market()?;
+    let now = stamp();
     let mut first_calls = Vec::new();
+    let mut sellers = Vec::new();
     let mut rows = stmt
-        .query_map(params![buyer_id, query.current, query.focus, query.lease_id], |r| {
+        .query_map(params![buyer_id, query.current, query.focus, query.lease_id, now - CONTACT_WINDOW.num_seconds()], |r| {
+            sellers.push(r.get::<_, Option<String>>(43)?);
             let alias: String = r.get(2)?;
             let share: Option<String> = r.get(22)?;
             let mut lease = json!({
@@ -2363,8 +2370,11 @@ fn buyer_leases(
         )
         .market()?;
     }
-    let now = stamp();
-    for row in &mut rows {
+    let profiles = provider_contacts(c, sellers.iter().flatten().map(String::as_str))?;
+    for (row, seller) in rows.iter_mut().zip(sellers) {
+        if let Some(id) = seller {
+            row["sellerContacts"] = json!(profiles.get(&id).map(Vec::as_slice).unwrap_or_default());
+        }
         if row["state"] == "active"
             && let Some(id) = row["leaseId"].as_str()
         {
@@ -3108,6 +3118,87 @@ mod inventory_tests {
                 assert!(row.get(retired).is_none(), "{lease} {retired}");
             }
         }
+    }
+
+    #[test]
+    fn only_the_buyer_can_read_contacts_until_two_weeks_after_cutoff() {
+        let c = crate::test_support::database().unwrap();
+        lease_term_fixtures(&c);
+        crate::market_finance_auth::test_session(&c, "seller");
+        crate::test_support::online_listing(&c, "own", "buyer", "buyer@example.test");
+        crate::test_support::online_lease(&c, "self", "own", "buyer", "buyer", TERM_START);
+        let config = crate::store::tests::test_config("client-contact-window");
+        let read = |user: &str, id: Option<&str>| {
+            let query = LeaseListQuery {
+                current: id.is_some(),
+                focus: id.map(str::to_owned),
+                lease_id: id.map(str::to_owned),
+            };
+            buyer_leases(&c, &config, user, &query).unwrap()
+        };
+        assert_eq!(read("buyer", Some("auto"))[0]["sellerContacts"], json!([]));
+        crate::market_provider_contacts::seed_contacts(&c, "seller");
+        let set_cutoff = |days: i64| {
+            c.execute(
+                "UPDATE online_client_leases SET state='released',cutoff_at=unixepoch()-?1*86400,
+                 released_at=unixepoch() WHERE id='ending'",
+                params![days],
+            )
+            .unwrap();
+        };
+        set_cutoff(13);
+        let leases = read("buyer", None);
+        for id in ["auto", "trial", "pending", "manual", "ending"] {
+            let row = leases.iter().find(|v| v["leaseId"] == id).unwrap();
+            assert_eq!(row["sellerContacts"][0]["handle"], "private_fixture");
+        }
+        assert!(
+            read("buyer", Some("self"))[0]
+                .get("sellerContacts")
+                .is_none()
+        );
+        for user in ["seller", "other"] {
+            assert!(read(user, Some("auto")).is_empty());
+        }
+        set_cutoff(15);
+        assert!(
+            read("buyer", Some("ending"))[0]
+                .get("sellerContacts")
+                .is_none()
+        );
+        let inventory = seller_items(
+            &c,
+            &SellerInventoryScope {
+                seller_id: "seller",
+                ..Default::default()
+            },
+            -1,
+            0,
+        )
+        .unwrap();
+        assert!(!inventory.is_empty());
+        assert!(!json!(inventory).to_string().contains("private_fixture"));
+        c.execute(
+            "UPDATE market_provider_contacts SET contacts_json='[{}]'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read("buyer", Some("trial"))[0]["sellerContacts"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn client_catalog_never_includes_seller_contacts() {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let state = proxy_test_state(&proxy_test_config("client-contacts"), Default::default());
+        {
+            let c = state.store.conn.lock().await;
+            paid_client_fixture(&c, "machine", "seller");
+            crate::market_provider_contacts::seed_contacts(&c, "seller");
+        }
+        let public = public_listings_value(&state).await.unwrap();
+        assert_eq!(public["listings"][0]["installationId"], "machine");
+        assert!(public["listings"][0].get("sellerContacts").is_none());
+        assert!(!public.to_string().contains("private_fixture"));
     }
 
     #[test]
