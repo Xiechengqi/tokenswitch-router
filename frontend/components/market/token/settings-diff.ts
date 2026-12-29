@@ -1,6 +1,31 @@
 // What a save would change. Free of React, so the unit tests can load it.
-import type { Api } from "./common";
-import type { Editable } from "./settings-draft";
+import type { Api, Words } from "./common";
+import { sellerPrice } from "./pricing";
+import type { Editable, SellerImpact } from "./settings-draft";
+
+export function sellerImpactText(w: Words, impact?: SellerImpact) {
+  if (!impact) return;
+  const { lower, stopped } = impact;
+  const count = ({ sellers, shares }: typeof stopped) => w(
+    `${sellers} 位卖家的 ${shares} 个 Share`,
+    `${shares} ${shares === 1 ? "Share" : "Shares"} from ${sellers} ${sellers === 1 ? "seller" : "sellers"}`,
+  );
+  const lines = [];
+  if (lower.shares) {
+    const { fromPpm, toPpm, feeBps } = lower;
+    const price = fromPpm != null && toPpm != null && feeBps != null
+      ? sellerPrice(fromPpm, feeBps, w) + " → " + sellerPrice(toPpm, feeBps, w)
+      : "";
+    lines.push(count(lower) + w(" 到手变少", " will earn less") +
+      (price ? w(`（${price}）`, ` (${price})`) : "") + w("。", "."));
+  }
+  if (stopped.shares) {
+    lines.push(count(stopped) + w(" 将不再接停售模型的订单。", " will stop taking orders for discontinued models."));
+  }
+  if (!lines.length) return;
+  lines.push(w("10 分钟后通知他们。", "Sellers will be notified in 10 minutes."));
+  return lines.join(w("", " "));
+}
 
 /** One edited value. A missing side means it was added or removed. */
 export type Edit =

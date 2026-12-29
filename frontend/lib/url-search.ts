@@ -42,3 +42,14 @@ export function replaceCurrentSearch(update: (params: URLSearchParams) => void, 
     currentPageHref(window.location.href, update, options),
   );
 }
+
+/**
+ * The query a page opens with. During an in-app navigation the first render
+ * runs before the address changes, so `location` still belongs to the previous
+ * page and only the router knows the new query. Once on the page, `location` is
+ * newer: `replaceCurrentSearch` edits it behind the router's back.
+ */
+export function openingSearch(path: string, routed: string, at?: Pick<Location, "pathname" | "search">) {
+  const here = at && at.pathname.replace(/\/$/, "") === path.replace(/\/$/, "");
+  return new URLSearchParams(here ? at.search : routed);
+}

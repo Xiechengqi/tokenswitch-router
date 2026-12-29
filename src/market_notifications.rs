@@ -543,6 +543,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "收入已解冻",
     },
     NotificationKind {
+        kind: "token_offer_changed",
+        mandatory: false,
+        subject_en: "Your Token Market listings changed",
+        subject_zh: "Token 挂售价格或可售模型有变化",
+    },
+    NotificationKind {
         kind: "token_listing_stopped",
         mandatory: false,
         subject_en: "Your Share stopped taking Token Market orders",

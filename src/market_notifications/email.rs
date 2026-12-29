@@ -204,6 +204,11 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("focus", field(&item.payload, "installationId")?);
         return Some(url.to_string());
     }
+    if item.event_kind == "token_offer_changed" {
+        url.set_path("/token-market/");
+        url.set_query(Some("view=selling"));
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("token_listing_")
         || item.event_kind.starts_with("token_source_")
         || item.event_kind == "market_sold"

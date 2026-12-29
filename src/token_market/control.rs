@@ -490,6 +490,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
     auth::require_live_session_tx(&c, &user, &time(ts)?)?;
     let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
     let mut rows = seller_rows(&c, &state, &network, &items, &user.email, ts)?;
+    let history = offer_changes::History::recent(&c, ts)?;
     let mut schedules = serde_json::Map::new();
     let mut pools = std::collections::HashMap::<_, Vec<_>>::new();
     for (_, s) in &items {
@@ -506,7 +507,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
     }
     let inflight=c.prepare("SELECT share_id,count(*) FROM token_market_attempts WHERE seller=?1 AND finished_ms IS NULL GROUP BY share_id")?
         .query_map(params![user.user_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<crate::db::Result<std::collections::HashMap<_,_>>>()?;
-    for (installation, s) in &items {
+    for item @ (installation, s) in &items {
         let view = network.schedule(&c, installation, s, &state.store.market_email, ts)?;
         let mut summary = view.summary(ts);
         if view.problem == Some("schedule_unconfirmed") {
@@ -528,7 +529,17 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 .filter(|id| *id != s.share_id)
                 .collect::<Vec<_>>()
         );
-        let listing = listing::Listing::read(&c, installation, s, &state.store.market_email)?;
+        let source = network.source(&c, installation, s, &state.store.market_email)?;
+        history.annotate(
+            &c,
+            &state.store.market_email,
+            item,
+            &source,
+            &user.user_id,
+            ts,
+            &mut summary,
+        )?;
+        let listing = &source.listing;
         summary["listedScope"] = json!(
             listing
                 .targets
@@ -1217,7 +1228,7 @@ fn ledger_tx(
     }
     if admin {
         data["events"]=json!(list(c,"SELECT json_object('at',created_ms,'actor',actor,'action',action,'subject',subject,'details',json(details_json))
-            FROM token_market_audit WHERE action NOT IN ('settle','credited','listing_state','listing_notice_cursor') ORDER BY seq DESC LIMIT 50",[])?);
+            FROM token_market_audit WHERE action NOT IN ('settle','credited','listing_state','listing_notice_cursor','offer_notice_cursor') ORDER BY seq DESC LIMIT 50",[])?);
         data["blocks"] = json!(list(
             c,
             "SELECT json_object('kind',kind,'subject',subject,'reason',reason) FROM token_market_blocks",
@@ -1544,6 +1555,8 @@ async fn preview(
     let mut rows = Vec::new();
     let mut removed = Vec::new();
     let affected = affected_keys(&c, &live, &cfg.products, ts)?;
+    let sellers =
+        offer_changes::preview(&c, &s.store.market_email, &data, &live, &cfg.products, ts)?;
     let mut ready_pools = std::collections::HashSet::new();
     for product in cfg.products {
         let previous = live.iter().find(|p| p.model == product.model);
@@ -1595,7 +1608,7 @@ async fn preview(
         }
     }
     Ok(Json(
-        json!({"items":rows,"removed":removed,"priceStamp":stamp,"affectedKeys":affected,"readyPools":ready_pools.len()}),
+        json!({"items":rows,"removed":removed,"priceStamp":stamp,"affectedKeys":affected,"sellerImpact":sellers,"readyPools":ready_pools.len()}),
     ))
 }
 
