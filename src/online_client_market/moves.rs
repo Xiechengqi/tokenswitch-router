@@ -569,7 +569,8 @@ fn finish(c: &Connection, job: &Job) -> ResultOf<Option<move_targets::Updates>> 
     for link in &mut receipt.shares {
         let address: Option<String> = tx.query_row("SELECT s.subdomain FROM online_client_share_bindings b JOIN shares s USING(share_id)
             JOIN online_client_leases r ON r.id=b.lease_id AND r.installation_id=s.installation_id
-            WHERE b.lease_id=?1 AND r.buyer_id=?2 AND b.share_id=?3 AND substr(s.subdomain,-length(r.name)-2)='--'||r.name"
+            WHERE b.lease_id=?1 AND r.buyer_id=?2 AND b.share_id=?3 AND substr(s.subdomain,-length(r.name)-2)='--'||r.name
+            AND NOT EXISTS(SELECT 1 FROM public_hosts h WHERE h.label=s.subdomain AND h.subject_id!=s.share_id)"
                 .replace("r.name", "coalesce(r.host_label,r.alias)").as_str(),
             params![job.new,job.buyer,link.new_id],|r|r.get(0)).optional()?;
         // The tenant may rename or delete a Share as soon as the Client is live.

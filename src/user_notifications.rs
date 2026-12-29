@@ -32,14 +32,14 @@ const VISIBLE: &str = "WITH visible AS (
             'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
-            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed'
+            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'token_source_expiring'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND event_kind != 'email_check'
-        AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')
+        AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND o.buyer=?1 AND o.state='awaiting_payment' AND julianday(o.deadline)>julianday('now')))
@@ -219,6 +219,7 @@ fn feed_tx(
             || item.payload.get("shortfallUnits").is_some()
             || item.payload.get("overflowLimitUsd").is_some()
             || item.payload["overdue"] == true
+            || item.payload["validUntilMs"].is_i64()
             || matches!(
                 item.event_kind.as_str(),
                 "finance_hold"
@@ -234,6 +235,7 @@ fn feed_tx(
                     | "token_price_blocked"
                     | "token_price_up"
                     | "token_offer_changed"
+                    | "token_source_expiring"
                     | "secret_exposed"
                     | "login_password_changed"
                     | "usage_high"
@@ -359,7 +361,7 @@ async fn todos(
     let page = crate::market_todos::of(
         &tx,
         &actor.user_id,
-        owner,
+        owner.then_some(state.store.market_email.as_str()),
         chrono::Utc::now().timestamp_millis(),
     )?;
     tx.commit()?;
@@ -681,6 +683,34 @@ mod tests {
         );
         assert!(feed_tx(&c, &owner(), None).unwrap().items.is_empty());
         assert_eq!(unread_tx(&c, &owner()).unwrap(), 0);
+    }
+
+    #[test]
+    fn verification_expiry_is_a_personal_service_notice_even_for_an_admin_viewer() {
+        let c = memory();
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "provider",
+            buyer().user_id,
+            "token_source_expiring",
+            "token_verification",
+            "s1",
+            "expiry:1",
+            json!({"share":"studio-pro","expiresMs":1800000000000_i64}),
+            "2026-12-28T18:12:00Z",
+        )
+        .unwrap();
+        let page = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(page.items[0].category, "service");
+        for lang in ["summaryZh", "summaryEn"] {
+            assert!(
+                page.items[0].payload[lang]
+                    .as_str()
+                    .unwrap()
+                    .contains("studio-pro")
+            );
+        }
+        assert!(feed_tx(&c, &owner(), None).unwrap().items.is_empty());
     }
 
     #[test]

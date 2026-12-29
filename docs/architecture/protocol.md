@@ -1071,7 +1071,7 @@ Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imag
 
 Client 在已签名的 `share-runtime` 响应头中以 `x-tokenswitch-catalog-scope` 声明可共享目录版本。该值包含绑定、配置、供应商及账号身份代际的摘要。Router 经原 Share 隧道请求 `GET /_share-router/model-catalog?shareId=…&app=…&providerId=…&scope=…`，Codex 原生菜单另带 `version`。Client 校验控制签名、入口 Share 和绑定，使用 Share 所有者身份调用现有目录读取逻辑，回源完成时再次核对版本。供应商凭据只在 Client 使用。
 
-Router 在完成调用方认证、授权和封禁检查后，允许直连和单通配路由共用同一份 `GET /v1/models` 缓存。缓存隔离安装、Share、App、绑定、策略、过滤版本及协议格式。Codex 菜单按 Client 的 0.177.0 模式兼容边界分组。普通 OpenAI 列表独立存储。旧 Client 未声明版本、发现失败、附带绑定校验参数、带 `anthropic-version` 的请求、原生 Gemini 路径和未知参数均保留原转发逻辑。缓存命中可按 ETag 返回 304，响应使用 `private, no-cache`。
+Router 在完成身份、Key 范围、Share 授权和封禁检查后，让直连和单通配路由共用目录缓存。缓存按安装、Share、App、绑定、策略和过滤版本隔离。Codex 菜单按 Client 的 0.177.0 兼容边界分组。其他格式从各 App 的普通目录转换，见 9.2。携带 `expectedShareId` 或 `expectedProviderId` 时由 Client 校验绑定。没有可用缓存时也转给 Client。若 Client 返回 `quota_unavailable`，列表返回 `503 model_list_unavailable` 和 `Retry-After: 30`。响应按最终正文计算 ETag，支持 `If-None-Match` 和 304，缓存策略为 `private, no-cache`。
 
 每个 Router 进程最多保存 96 个目录，每个响应上限 2 MiB、4096 条。同一目录同时最多一次控制回源，首次收到运行时版本后预热，缓存有效期 15 分钟，30 分钟没有访问后停止主动刷新。过期后再次访问时，在配置和权限仍有效的前提下可先返回一小时内的旧目录，由每 30 秒运行的后台任务刷新。刷新超时为 15 秒，失败退避依次为 30、60、300 秒。临时网络错误或 429、502、504 时，仅在版本仍有效的情况下允许使用一小时以内的快照。距运行时版本确认超过 11 分钟停止复用，权限和配置变更按 Router 已接收的最新状态判断。
 
@@ -1128,13 +1128,20 @@ x-goog-api-key: <router-user-api-key>
 
 公开 `GET/HEAD /v1/healthz` 不要求 Key。除 CORS `OPTIONS` 外，其余统一入口能力必须先通过 API Key 鉴权：
 
-Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bearer CORS；合法 OPTIONS 预检不要求 Key、不调用上游、不计量、不计入无效鉴权。实际请求仍执行原有 API Key、Share ACL、配额与计费检查，成功和错误响应均带跨域头。该能力不覆盖 Router 管理接口、`/_ctl/**`、`/_share-router/**` 或 Client Web。连接弹窗经用户确认（可按账号和目标站点记住选择）后，用 URL fragment 把 Share Chat Completions 地址、当前用户 Key 和测试模型传给外部本地测试站；配套工具以独立临时会话导入，不自动保存或调用模型，历史凭证脱敏。安全边界和两端发布顺序见 `docs/share/share-local-test.md`。
+Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bearer CORS；合法 OPTIONS 预检不要求 Key、不调用上游、不计量、不计入无效鉴权。实际请求仍检查 API Key 和 Share ACL，推理请求另做配额和计费检查，成功和错误响应均带跨域头。该能力不覆盖 Router 管理接口、`/_ctl/**`、`/_share-router/**` 或 Client Web。连接弹窗经用户确认（可按账号和目标站点记住选择）后，用 URL fragment 把 Share Chat Completions 地址、当前用户 Key 和测试模型传给外部本地测试站；配套工具以独立临时会话导入，不自动保存或调用模型，历史凭证脱敏。安全边界和两端发布顺序见 `docs/share/share-local-test.md`。
 
 | App | 统一 Host 允许的完整推理路径白名单 | requested model 来源 | 模型列表 |
 |---|---|---|---|
-| Claude | `POST /v1/messages`、`POST /v1/messages/count_tokens` | JSON body 的非空字符串 `model` | `GET /v1/models` 且带 `anthropic-version` |
-| Codex/OpenAI | `POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/completions`、`POST /v1/images/generations`、`POST /v1/embeddings` | JSON body 的非空字符串 `model` | `GET /v1/models`，不带 `anthropic-version` |
-| Gemini | `POST /v1beta/models/:model:{action}`、`POST /gemini/v1beta/models/:model:{action}`、`POST /gemini/v1/models/:model:{action}`、`POST /v1/models/:model:{action}`；`action` 仅允许 `generateContent`、`streamGenerateContent`、`countTokens`、`embedContent`、`batchEmbedContents` | URL 中 `/models/` 后、动作冒号前的模型段做 UTF-8 percent decode 后得到的非空值 | `GET /v1beta/models` 、`/gemini/v1beta/models` 或 `/gemini/v1/models` |
+| Claude | `POST /v1/messages`、`POST /v1/messages/count_tokens` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Claude |
+| Codex/OpenAI | `POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/completions`、`POST /v1/images/generations`、`POST /v1/embeddings` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Codex |
+| Gemini | `POST /v1beta/models/:model:{action}`、`POST /gemini/v1beta/models/:model:{action}`、`POST /gemini/v1/models/:model:{action}`、`POST /v1/models/:model:{action}`；`action` 仅允许 `generateContent`、`streamGenerateContent`、`countTokens`、`embedContent`、`batchEmbedContents` | URL 中 `/models/` 后、动作冒号前的模型段做 UTF-8 percent decode 后得到的非空值 | `GET /v1beta/models[/<id>]`、`/gemini/v1beta/models[/<id>]`、`/gemini/v1/models[/<id>]` 或选中 Gemini 的 `/v1/models[/<id>]` |
+
+**模型列表和单个模型**适用于 Share 直连、统一入口和单通配转发。只处理 GET，末尾斜杠可省略。读取目录免费，不占 Router 的推理并发，不计入调用次数、首次使用和可用率。Key 的当日消费上限和 Share 的每日额度用完后仍可读目录。回退到 Client 时保留其授权、绑定和并发校验。
+
+- 三个 Gemini 专用协议路径固定使用 Gemini。`/v1/models` 按顺序检查明确的 `app=claude|codex|gemini`、非空 `client_version`（Codex）、`anthropic-version` 或 `x-api-key`（Claude）、`x-goog-api-key`（Gemini）。仅凭请求头推断且直连 Share 只开了一种接口时，使用该接口。明确指定未开的接口仍返回 403。
+- 没有提示时，直连优先使用已开启的 Codex，统一入口优先使用有有效规则的 Codex。没有 Codex 时，若只有一种接口可选就用它。其余情况按 Codex 检查，直连未开时返回 403，网关没有对应规则时返回 404。接口选择不改变 Agent 指纹识别或规则分层。单通配转发沿用统一入口选定的接口。
+- Claude 返回 `data[].id/type/display_name/created_at`、`first_id`、`last_id` 和 `has_more=false`，同时提供 OpenAI 的 `object` 和 `owned_by`。Gemini 返回 `models[].name`（`models/<id>`）、`displayName`、`supportedGenerationMethods`，已知上限时带 `inputTokenLimit` 和 `outputTokenLimit`。Codex 的 OpenAI 列表保留原字段并补齐 `owned_by`、`created`。带版本号的 Codex 清单保持原格式。`/v1/models?app=claude` 和 `?app=gemini` 在没有上述请求头时也返回 OpenAI 列表，没有任何提示、按唯一接口选中 Gemini 时同样如此。
+- `limit`、`before_id` 和 `pageSize` 不截断列表。首次返回全部可见模型，带 `after_id` 或 `pageToken` 时返回空列表，不发下一页令牌。未知参数忽略。在列表地址后追加 `/<id>` 可读单个对象，ID 按 UTF-8 百分号解码，允许 `/` 和 `%2F`。带 `:action` 的路径仍走原有动作处理。不存在、被屏蔽或不符合过滤规则的模型均返回对应协议的 `404 model_not_found`。
 
 上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。
 

@@ -68,6 +68,17 @@ pub(super) fn notice_current_tx(
         )?);
     }
     let field = |key: &str| item.payload.get(key).and_then(Value::as_str);
+    if item.event_kind == "token_source_expiring" {
+        let at = DateTime::parse_from_rfc3339(time)
+            .map_err(|_| AppError::Internal("invalid verification reminder time".into()))?;
+        return Ok(crate::token_market::admission::expiry::current_tx(
+            conn,
+            &item.recipient_user_id,
+            &item.payload,
+            at.timestamp_millis(),
+        )?
+        .is_some());
+    }
     if item.event_kind.starts_with("token_listing_") {
         return crate::token_market::listing_notices::current_tx(
             conn,

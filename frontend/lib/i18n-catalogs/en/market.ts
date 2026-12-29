@@ -379,6 +379,7 @@ export default {
  "marketNotifications.kind.token_released": "Token Market earnings hold released",
  "marketNotifications.kind.token_restricted": "Token Market earnings on hold",
  "marketNotifications.kind.token_source_declined": "Custom source review declined",
+ "marketNotifications.kind.token_source_expiring": "Custom source verification expires soon",
  "marketNotifications.kind.token_source_verified": "Custom source verified",
  "marketNotifications.kind.token_unlist_failed": "Token Market sales stopped; access removal needs attention",
  "marketNotifications.kind.topup_closed_unpaid": "Top-up closed without payment",

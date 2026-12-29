@@ -281,14 +281,7 @@ struct Hint {
 }
 
 fn app(parts: &Parts) -> String {
-    infer_share_request_app_with_headers(
-        parts
-            .uri
-            .path_and_query()
-            .map_or(parts.uri.path(), |p| p.as_str()),
-        &parts.headers,
-    )
-    .unwrap_or_default()
+    share_request_app(parts).unwrap_or_default()
 }
 
 pub(super) fn tag(

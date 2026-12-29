@@ -90,6 +90,17 @@ fn close(c: &Connection, id: &str, outcome: &str, reason: &str, ts: i64) -> Resu
     signal(c, id, json!({"outcome": outcome}), true, ts)
 }
 
+pub(super) fn stale_tx(c: &Connection, share: &str, key: &str, ts: i64) -> Result<()> {
+    if let Some(r) = open_for_share(c, share)?.filter(|r| r.identity == key) {
+        close(c, &r.id, "stale", "", ts)?;
+    }
+    Ok(())
+}
+
+pub(super) fn pending(c: &Connection, share: &str, seller: &str, key: &str) -> Result<bool> {
+    Ok(open_for_share(c, share)?.is_some_and(|r| r.seller == seller && r.identity == key))
+}
+
 fn signal(c: &Connection, id: &str, details: Value, resolved: bool, ts: i64) -> Result<()> {
     crate::market_notifications::owner_signal_tx(
         c,
@@ -178,6 +189,7 @@ fn view_row(open: Option<Request>, closed: Option<Request>, key: &str) -> Option
 /// The seller-visible request state for the identity installed right now.
 pub(super) fn view(
     c: &Connection,
+    seller: &str,
     install: &str,
     s: &Share,
     market: &str,
@@ -186,8 +198,8 @@ pub(super) fn view(
         return Ok(None);
     };
     Ok(view_row(
-        open_for_share(c, &s.share_id)?,
-        latest_closed(c, &s.share_id)?,
+        open_for_share(c, &s.share_id)?.filter(|r| r.seller == seller),
+        latest_closed(c, &s.share_id)?.filter(|r| r.seller == seller),
         &key,
     ))
 }
@@ -202,13 +214,10 @@ pub(super) fn ask_tx(
     ts: i64,
 ) -> Result<Value> {
     let source = admission::Source::load(c, install, s, market)?;
-    if !matches!(
-        source.waiting(s, ts),
-        "verification_required" | "verification_expired" | "verification_revoked"
-    ) {
-        return Err(invalid(
-            "only an unverified custom source can ask for review",
-        ));
+    match source.waiting(s, ts) {
+        "verification_required" | "verification_expired" | "verification_revoked" => (),
+        "market_waiting" if source.expiring(ts) => (),
+        _ => return Err(invalid("this source is not due for review")),
     }
     let key = admission::identity(install, s, market)
         .ok_or_else(|| invalid("no eligible custom source for this Share"))?;
@@ -230,7 +239,7 @@ pub(super) fn ask_tx(
         ));
     }
     if let Some(open) = open_for_share(c, &s.share_id)? {
-        if open.identity == key {
+        if open.identity == key && open.seller == user.user_id {
             return Ok(
                 json!({"request":{"id":open.id,"state":"open","createdMs":open.created_ms},"existing":true}),
             );
@@ -327,26 +336,37 @@ pub(super) async fn withdraw(
     let ts = now();
     atomic(&c, |c| {
         let (_, share) = schedule::owned(c, &user, &share, ts)?;
-        let Some(open) = open_for_share(c, &share.share_id)? else {
-            return Err(AppError::Conflict("no open review request".into()));
-        };
-        close(c, &open.id, "withdrawn", "", ts)?;
-        audit(
-            c,
-            &user.user_id,
-            "withdraw_source_review",
-            &share.share_id,
-            json!({"request":open.id}),
-            ts,
-        )?;
-        Ok(())
+        withdraw_tx(c, &user.user_id, &share.share_id, ts)
     })?;
     Ok(Json(json!({"ok":true})))
 }
 
+pub(super) fn withdraw_tx(c: &Connection, seller: &str, share: &str, ts: i64) -> Result<()> {
+    let Some(open) = open_for_share(c, share)?.filter(|r| r.seller == seller) else {
+        return Err(AppError::Conflict("no open review request".into()));
+    };
+    close(c, &open.id, "withdrawn", "", ts)?;
+    audit(
+        c,
+        seller,
+        "withdraw_source_review",
+        share,
+        json!({"request":open.id}),
+        ts,
+    )?;
+    Ok(())
+}
+
 /// Close the Share's open request when an Owner verification decision commits.
 /// An identity mismatch cannot become an approval; it is stale evidence instead.
-pub(super) fn approve_tx(c: &Connection, s: &Share, identity: &str, ts: i64) -> Result<()> {
+/// `renewed_until` is set when the earlier check was still valid.
+pub(super) fn approve_tx(
+    c: &Connection,
+    s: &Share,
+    identity: &str,
+    renewed_until: Option<i64>,
+    ts: i64,
+) -> Result<()> {
     let Some(open) = open_for_share(c, &s.share_id)? else {
         return Ok(());
     };
@@ -367,7 +387,7 @@ pub(super) fn approve_tx(c: &Connection, s: &Share, identity: &str, ts: i64) -> 
             "token_source_request",
             &open.id,
             &format!("token-source-request:{}:approved", open.id),
-            json!({"role":"provider","shareId":s.share_id,"share":s.subdomain,"notificationObjectId":s.share_id}),
+            json!({"role":"provider","shareId":s.share_id,"share":s.subdomain,"notificationObjectId":s.share_id,"validUntilMs":renewed_until}),
             &time(ts)?,
         )?;
     }
@@ -385,34 +405,51 @@ fn seller_email(c: &Connection, id: &str) -> Result<String> {
     .unwrap_or_default())
 }
 
-/// Open queue for the Owner. Stale identity rows are closed in the same read.
-pub(super) fn queue(c: &Connection, market: &str, ts: i64) -> Result<Vec<Value>> {
-    atomic(c, |c| {
-        let rows = c
+// The to-do count is uncapped and read-only. Only the review queue retires stale rows.
+fn requests(
+    c: &Connection,
+    market: &str,
+    close_at: Option<i64>,
+    mut visit: impl FnMut(Request, Share) -> Result<()>,
+) -> Result<()> {
+    let rows = c
             .prepare(&format!(
                 "SELECT {REQUEST_COLUMNS} FROM token_source_requests WHERE market=?1 AND closed_ms IS NULL ORDER BY created_ms"
             ))?
             .query_map(params![market], |r| row(r))?
             .collect::<crate::db::Result<Vec<_>>>()?;
-        let mut items = Vec::new();
-        for r in rows {
-            let Some((install, share)) =
-                crate::store::select_shares(c, None, None, Some(&r.share_id))?.pop()
-            else {
-                close(c, &r.id, "stale", "", ts)?;
-                continue;
-            };
-            if admission::identity(&install, &share, market).as_deref() != Some(r.identity.as_str())
-            {
-                close(c, &r.id, "stale", "", ts)?;
-                continue;
-            }
-            if items.len() >= 100 {
-                continue;
-            }
-            items.push(json!({"id":r.id,"shareId":r.share_id,"subdomain":share.subdomain,"seller":seller_email(c,&r.seller)?,
-                "models":r.models,"note":r.note,"createdMs":r.created_ms,"apis":custom_apis(&share)}));
+    for r in rows {
+        if let Some((install, share)) =
+            crate::store::select_shares(c, None, None, Some(&r.share_id))?.pop()
+            && admission::identity(&install, &share, market).as_ref() == Some(&r.identity)
+        {
+            visit(r, share)?;
+        } else if let Some(ts) = close_at {
+            close(c, &r.id, "stale", "", ts)?;
         }
+    }
+    Ok(())
+}
+
+pub(super) fn requested_shares(c: &Connection, market: &str) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    requests(c, market, None, |r, _| {
+        ids.insert(r.share_id);
+        Ok(())
+    })?;
+    Ok(ids)
+}
+
+pub(super) fn queue(c: &Connection, market: &str, ts: i64) -> Result<Vec<Value>> {
+    atomic(c, |c| {
+        let mut items = Vec::new();
+        requests(c, market, Some(ts), |r, share| {
+            if items.len() < 100 {
+                items.push(json!({"id":r.id,"shareId":r.share_id,"subdomain":share.subdomain,"seller":seller_email(c,&r.seller)?,
+                "models":r.models,"note":r.note,"createdMs":r.created_ms,"apis":custom_apis(&share)}));
+            }
+            Ok(())
+        })?;
         Ok(items)
     })
 }
@@ -435,7 +472,9 @@ pub(super) fn decline_tx(
         return Err(AppError::Conflict("review request is closed".into()));
     };
     close(c, &open.id, "declined", &reason, ts)?;
-    let share = crate::store::select_shares(c, None, None, Some(&open.share_id))?
+    let valid_until = admission::Review::load(c, &open.share_id)?.valid_until(&open.identity, ts);
+    let email = seller_email(c, &open.seller)?;
+    let share = crate::store::select_shares(c, Some(&email), None, Some(&open.share_id))?
         .pop()
         .map(|(_, s)| s.subdomain)
         .unwrap_or_else(|| open.share_id.clone());
@@ -455,7 +494,7 @@ pub(super) fn decline_tx(
         "token_source_request",
         &open.id,
         &format!("token-source-request:{}:declined", open.id),
-        json!({"role":"provider","shareId":open.share_id,"share":share,"reason":reason,"notificationObjectId":open.share_id}),
+        json!({"role":"provider","shareId":open.share_id,"share":share,"reason":reason,"notificationObjectId":open.share_id,"validUntilMs":valid_until}),
         &time(ts)?,
     )?;
     Ok(())

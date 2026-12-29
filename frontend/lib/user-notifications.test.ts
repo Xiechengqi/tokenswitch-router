@@ -116,6 +116,29 @@ test("seller price changes open only the selling page and use the localized serv
   }
 });
 
+test("verification reminders use only the selling tab and the localized summary", () => {
+  const payload = { titleZh: "自定义来源核验快到期了", title: "Custom source verification expires soon",
+    summaryZh: "studio-pro 的来源核验明天到期。", summaryEn: "Source verification for studio-pro expires tomorrow.",
+    href: "https://evil.example", shareId: "someone-else" };
+  const entry = { ...item, category: "service" as const, eventKind: "token_source_expiring", objectKind: "token_verification", payload };
+  assert.equal(notificationHref(entry), "/token-market/?view=selling");
+  for (const locale of ["zh-CN", "en"] as const) {
+    const title = locale === "zh-CN" ? payload.titleZh : payload.title;
+    assert.equal(messages[locale][notificationKindKey(entry.eventKind)], title);
+    assert.equal(messages[locale][notificationTypeKey(entry.eventKind)], title);
+    assert.deepEqual(localizedNotice(entry, locale), { title, summary: locale === "zh-CN" ? payload.summaryZh : payload.summaryEn });
+  }
+});
+
+test("a renewal result names its deadline and a first review keeps its plain label", () => {
+  const entry = { ...item, category: "service" as const, eventKind: "token_source_declined", objectKind: "token_source_request" };
+  assert.equal(localizedNotice({ ...entry, payload: { share: "studio-pro", reason: "More proof", validUntilMs: null } }, "en"), null);
+  const payload = { titleZh: "自定义来源续期未通过", title: "Custom source renewal declined",
+    summaryZh: "1月24日前照常接单。", summaryEn: "Orders continue until Jan 24.", validUntilMs: Date.UTC(2027, 0, 24) };
+  assert.deepEqual(localizedNotice({ ...entry, payload }, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+  assert.deepEqual(localizedNotice({ ...entry, payload }, "en"), { title: payload.title, summary: payload.summaryEn });
+});
+
 test("price notices open the price cap or the matching subscription", () => {
   for (const eventKind of ["token_price_blocked", "token_price_up"]) {
     const entry = { ...item, eventKind, objectKind: "token_price", objectId: "k/1",
@@ -229,7 +252,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];

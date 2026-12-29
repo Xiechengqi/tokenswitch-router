@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use supply::{Product, Snapshot};
 
 pub(super) const VERIFIED: &str = "router_verified";
+const DAY: i64 = 86_400_000;
+const NOTICE_WINDOW: i64 = 7 * DAY;
+
+pub(crate) mod expiry;
 
 /// Source checks that do not depend on a seller listing or an owner review.
 pub(super) fn waiting(s: &Share) -> Option<&'static str> {
@@ -97,7 +101,9 @@ pub(crate) fn publish(c: &Connection, install: &str, s: &Share) -> Result<()> {
     if let Some((market, key)) = head
         && identity(install, s, &market).as_ref() != Some(&key)
     {
-        retire(c, &s.share_id, "source_changed", now())?;
+        let ts = now();
+        retire(c, &s.share_id, "source_changed", ts)?;
+        source_requests::stale_tx(c, &s.share_id, &key, ts)?;
     }
     Ok(())
 }
@@ -110,16 +116,17 @@ pub(super) struct Review {
     apis: BTreeSet<Api>,
     evidence: BTreeSet<String>,
     text: String,
+    created: i64,
     until: i64,
     retired: Option<String>,
 }
 impl Review {
-    fn load(c: &Connection, id: &str) -> Result<Self> {
+    pub(super) fn load(c: &Connection, id: &str) -> Result<Self> {
         // A reapproval after a lapsed grant is independent. Earlier reviews
         // can never spring back to life when the seller renews later.
         let v = c
             .query_row(
-                "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note
+                "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note,created_ms
             FROM token_market_verifications v WHERE share_id=?1 ORDER BY id DESC LIMIT 1",
                 params![id],
                 |r| {
@@ -132,11 +139,12 @@ impl Review {
                         r.get::<_, Option<String>>(5)?,
                         r.get::<_, String>(6)?,
                         r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, key, models, text, until, retired, apis, note)) = v else {
+        let Some((id, key, models, text, until, retired, apis, note, created)) = v else {
             return Ok(Self::default());
         };
         Ok(Self {
@@ -153,6 +161,7 @@ impl Review {
                 })
                 .unwrap_or_default(),
             text,
+            created,
             until,
             retired,
         })
@@ -168,9 +177,17 @@ impl Review {
             "verified"
         }
     }
+    /// The deadline of a check that still holds for this exact source.
+    pub(super) fn valid_until(&self, key: &str, ts: i64) -> Option<i64> {
+        (self.key == key && self.status(ts) == "verified").then_some(self.until)
+    }
+    fn expiring(&self, ts: i64) -> bool {
+        self.status(ts) == "verified"
+            && self.until - ts <= NOTICE_WINDOW.min((self.until - self.created) / 2)
+    }
     fn public(&self, ts: i64) -> Option<Value> {
         (self.status(ts) == "verified")
-            .then(|| json!({"apis":self.apis,"models":self.models,"explanation":self.text,"expiresMs":self.until}))
+            .then(|| json!({"apis":self.apis,"models":self.models,"explanation":self.text,"expiresMs":self.until,"expiring":self.expiring(ts)}))
     }
 }
 
@@ -248,6 +265,18 @@ impl Source {
     }
     pub fn badge(&self, ts: i64) -> Option<Value> {
         self.review.public(ts)
+    }
+    pub fn expiring(&self, ts: i64) -> bool {
+        self.review.expiring(ts)
+    }
+    pub fn listed_verified(&self, s: &Share, market: &str, ts: i64) -> bool {
+        grant(s, market).is_some_and(|g| g.policy.expires_at.is_none_or(|end| end > ts))
+            && self.review.apis.iter().any(|a| {
+                self.review
+                    .models
+                    .iter()
+                    .any(|m| self.listing.covers(s, *a, VERIFIED, m))
+            })
     }
     pub fn boundary(&self) -> i64 {
         if self.review.status(now()) == "verified" {
@@ -517,7 +546,14 @@ impl Batch<'_> {
                     json!({"version":id,"operation":op,"apis":d.apis,"models":d.models,"expiresMs":d.expires_ms}),
                     self.ts,
                 )?;
-                source_requests::approve_tx(c, s, &d.identity, self.ts)?;
+                let renewed = v.review.valid_until(&d.identity, self.ts);
+                source_requests::approve_tx(
+                    c,
+                    s,
+                    &d.identity,
+                    renewed.map(|_| d.expires_ms),
+                    self.ts,
+                )?;
             }
             v.review = Review {
                 id,
@@ -526,6 +562,7 @@ impl Batch<'_> {
                 apis: d.apis.clone(),
                 evidence: d.manual_evidence.keys().cloned().collect(),
                 text: d.explanation.trim().into(),
+                created: self.ts,
                 until: d.expires_ms,
                 retired: None,
             };
@@ -607,13 +644,8 @@ fn reviewed(c: &Connection, market: &str, ts: i64) -> Result<Vec<Value>> {
             continue;
         };
         let v = Source::load(c, &install, &share, market)?;
-        let listed = v.review.apis.iter().any(|a| {
-            v.review
-                .models
-                .iter()
-                .any(|m| v.listing.covers(&share, *a, VERIFIED, m))
-        });
-        items.push(json!({"shareId":id,"subdomain":share.subdomain,"status":v.review.status(ts),"listed":listed,
+        items.push(json!({"shareId":id,"subdomain":share.subdomain,"status":v.review.status(ts),
+            "listed":v.listed_verified(&share,market,ts),"expiring":v.expiring(ts),
             "apis":v.review.apis,"models":v.review.models,"explanation":v.review.text,"expiresMs":v.review.until}));
     }
     Ok(items)
@@ -647,6 +679,7 @@ pub(super) async fn lookup(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod renewal;
     use super::*;
     use crate::models::{MarketSource, ShareAppProvider as Provider};
     const RESP: &str = "http.openai_responses";
@@ -991,7 +1024,9 @@ pub(super) mod tests {
         assert_eq!(after.route(&s, Api::Responses, "astra", TS), None);
         assert!(after.badge(TS).is_none());
         assert_eq!(
-            source_requests::view(&c, "i", &s, MARKET).unwrap().unwrap()["state"],
+            source_requests::view(&c, &u.user_id, "i", &s, MARKET)
+                .unwrap()
+                .unwrap()["state"],
             "open"
         );
     }
@@ -1064,7 +1099,7 @@ pub(super) mod tests {
         let id = first["request"]["id"].as_str().unwrap().to_owned();
         s.market_source.as_mut().unwrap().binding = "c".repeat(64);
         assert!(
-            source_requests::view(&c, "i", &s, MARKET)
+            source_requests::view(&c, &u.user_id, "i", &s, MARKET)
                 .unwrap()
                 .is_none()
         );
@@ -1087,8 +1122,8 @@ pub(super) mod tests {
         let key = identity("i", &s, MARKET).unwrap();
         let first = ask(&c, &s, &u, "astra", "", TS).unwrap();
         let id = first["request"]["id"].as_str().unwrap().to_owned();
-        source_requests::approve_tx(&c, &s, &key, TS + 10).unwrap();
-        source_requests::approve_tx(&c, &s, &key, TS + 11).unwrap();
+        source_requests::approve_tx(&c, &s, &key, None, TS + 10).unwrap();
+        source_requests::approve_tx(&c, &s, &key, None, TS + 11).unwrap();
         let outcome: String = c
             .query_row(
                 "SELECT outcome FROM token_source_requests WHERE id=?1",
@@ -1110,7 +1145,7 @@ pub(super) mod tests {
                 r.get(0)
             })
             .unwrap();
-        source_requests::approve_tx(&c, &s, &key, TS + 12).unwrap();
+        source_requests::approve_tx(&c, &s, &key, None, TS + 12).unwrap();
         let after: i64 = c
             .query_row("SELECT COUNT(*) FROM market_notification_outbox", [], |r| {
                 r.get(0)

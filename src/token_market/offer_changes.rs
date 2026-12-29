@@ -506,7 +506,7 @@ fn line(item: &Value, zh: bool) -> Option<String> {
     } else {
         let when = at.format("%b %-d at %H:%M UTC");
         format!(
-            "{what} earnings fell from {old} to {new} on {when}. The same usage that earned $1 now earns about {amount}. Affected Shares: {shares}."
+            "{what}: your rate fell from {old} to {new} on {when}. The same usage that earned $1 now earns about {amount}. Affected Shares: {shares}."
         )
     })
 }

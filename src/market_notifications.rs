@@ -561,6 +561,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "你的 Share 已恢复接单",
     },
     NotificationKind {
+        kind: "token_source_expiring",
+        mandatory: false,
+        subject_en: "Custom source verification expires soon",
+        subject_zh: "自定义来源核验快到期了",
+    },
+    NotificationKind {
         kind: "token_source_verified",
         mandatory: false,
         subject_en: "Custom source verified",
@@ -799,7 +805,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
                AND event_kind != 'email_check'
-               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')
+               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
              ORDER BY created_at DESC, id DESC LIMIT 51",
         )
@@ -837,7 +843,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
                AND event_kind != 'email_check'
-               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')",
+               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')",
             params![user_id],
             |row| row.get(0),
         )

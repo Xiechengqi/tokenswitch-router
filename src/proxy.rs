@@ -1,6 +1,8 @@
 use crate::route_answers::RouteAnswer;
 use crate::token_market::usage_check;
 pub(crate) mod client_connection;
+pub(crate) mod model_list;
+use model_list::ModelList;
 mod overflow;
 mod refusals;
 pub(crate) mod responses_trace;
@@ -3060,11 +3062,19 @@ async fn user_model_proxy_handler_inner(
 
     let client_metadata = crate::client_meta::extract_client_metadata(&parts.headers, peer);
     let user_ip = client_metadata.ip.unwrap_or_else(|| peer.ip().to_string());
-    let verified =
-        match authenticate_user_model_request(&state, &parts.headers, &user_ip, &path).await {
-            Ok(identity) => identity,
-            Err(response) => return response,
-        };
+    let list = ModelList::request(&parts);
+    let verified = match authenticate_user_model_request(
+        &state,
+        &parts.headers,
+        &user_ip,
+        &path,
+        list.is_some(),
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
 
     body_context.stage("unified_auth", None);
     if parts.extensions.get::<responses_ws::Probe>().is_some() {
@@ -3076,6 +3086,7 @@ async fn user_model_proxy_handler_inner(
     // Agent detection (plan §4): after authentication, before any routing.
     // Discard the retired routing header before capture or forwarding.
     parts.headers.remove("x-tokenswitch-agent");
+    // Preserve the original fingerprint inputs. Catalog defaults are resolved only afterwards.
     let catalog_app = (method == axum::http::Method::GET)
         .then(|| unified_model_list_app(parts.uri.path_and_query()?.as_str(), &parts.headers))
         .flatten();
@@ -3112,122 +3123,10 @@ async fn user_model_proxy_handler_inner(
 
     let observation_sequence = state.store.model_route_runtime.next_sequence();
 
-    if method == axum::http::Method::GET {
-        if let Some(app_type) = catalog_app {
-            // No rule for this app means nothing is routable. An empty 200 list
-            // leaves CLIs with a vague "no models" message, so answer with the
-            // same coded 404 that inference would return.
-            match state
-                .store
-                .agent_app_has_model_routes(&principal.user_id, app_type, routing_agent)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    return match model_route_not_configured(
-                        &state,
-                        &principal.user_id,
-                        &principal.email,
-                        app_type,
-                        None,
-                        routing_agent,
-                        parts.headers.get(header::ACCEPT_LANGUAGE),
-                    )
-                    .await
-                    {
-                        crate::error::AppError::Coded {
-                            status,
-                            code,
-                            message,
-                            details,
-                        } => refusals::response(
-                            status.into_response(),
-                            app_type,
-                            code,
-                            message,
-                            details,
-                        ),
-                        error => error.into_response(),
-                    };
-                }
-                Err(error) => return error.into_response(),
-            }
-            // When this app is a pure passthrough to one Share, the entry point is
-            // just a forwarding layer, so the catalog is forwarded too and the
-            // client gets that Share's real list — identical to connecting to it
-            // directly. Any other routing shape has no single upstream to speak
-            // for it and falls through to the synthesised list. docs/architecture/protocol.md 9.2.
-            match state
-                .store
-                .resolve_agent_passthrough_model_list_route(
-                    &principal.user_id,
-                    &principal.email,
-                    app_type,
-                    routing_agent,
-                )
-                .await
-            {
-                Ok(Some(resolution)) if !principal.allows(&resolution.target_share_id) => {}
-                Ok(Some(resolution)) => {
-                    debug!(
-                        user_id = %principal.user_id,
-                        app_type = %app_type,
-                        target_share_id = %resolution.target_share_id,
-                        "unified API forwards model catalog to passthrough target"
-                    );
-                    let response =
-                        forward_to_selected_share(state.clone(), peer, parts, body, &resolution)
-                            .await;
-                    return Box::pin(refusals::finish(&state, peer, response)).await;
-                }
-                Ok(None) => {}
-                Err(error) => return error.into_response(),
-            }
-            if app_type == "gemini" {
-                return match state
-                    .store
-                    .gemini_model_catalog(
-                        &principal.user_id,
-                        &principal.email,
-                        routing_agent,
-                        Some(&principal),
-                    )
-                    .await
-                {
-                    // The generic /v1/models endpoint keeps its OpenAI list envelope
-                    // when an explicit query selects the Gemini binding.
-                    Ok(models) if path.trim_end_matches('/') == "/v1/models" => {
-                        unified_model_list_response(app_type, models.into_keys().collect())
-                    }
-                    Ok(models) => gemini_catalog_response(models),
-                    Err(error) => error.into_response(),
-                };
-            }
-            return match state
-                .store
-                .list_agent_model_names(
-                    &principal.user_id,
-                    &principal.email,
-                    app_type,
-                    routing_agent,
-                    Some(&principal),
-                )
-                .await
-            {
-                Ok(models)
-                    if app_type == "codex"
-                        && parts.uri.query().is_some_and(|query| {
-                            url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
-                                key == "client_version" && !value.trim().is_empty()
-                            })
-                        }) =>
-                {
-                    unified_codex_models_manifest(models)
-                }
-                Ok(models) => unified_model_list_response(app_type, models),
-                Err(error) => error.into_response(),
-            };
-        }
+    if let Some(list) = list {
+        return list
+            .unified(state, peer, parts, body, &principal, routing_agent)
+            .await;
     }
 
     let Some(app_type) = infer_user_model_request_app(&path) else {
@@ -4492,6 +4391,7 @@ async fn lookup_account_key(
     client_ip: &str,
     token: &str,
     hash: &str,
+    catalog: bool,
 ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
     // Not a lookup: the same key is valid at another address, so its verdict
     // here must never be remembered.
@@ -4503,7 +4403,9 @@ async fn lookup_account_key(
         .lookup(
             client_ip,
             hash,
-            state.store.lookup_user_api_token_hash(hash, "share:invoke"),
+            state
+                .store
+                .lookup_key_for_request(hash, "share:invoke", catalog),
         )
         .await
 }
@@ -4513,13 +4415,14 @@ async fn authenticate_user_model_request(
     headers: &HeaderMap,
     client_ip: &str,
     path: &str,
+    catalog: bool,
 ) -> Result<UnifiedIdentity, Response> {
     let reject = |reason: KeyError| reason.response(&state.config, KeySite::Gateway, path);
     let Some(token) = crate::api::extract_router_api_token(headers) else {
         return Err(reject(KeyError::Missing));
     };
     let hash = crate::store::hash_token(token);
-    match lookup_account_key(state, client_ip, token, &hash).await {
+    match lookup_account_key(state, client_ip, token, &hash, catalog).await {
         Ok(Ok(actor)) if actor.client_binding.is_some() => Err(reject(KeyError::ShareRestricted)),
         Ok(Ok(actor)) => Ok(UnifiedIdentity { actor, hash }),
         Ok(Err(reason)) => Err(reject(reason)),
@@ -4655,78 +4558,6 @@ fn unified_model_list_app(path: &str, headers: &HeaderMap) -> Option<&'static st
         "/v1beta/models" | "/gemini/v1beta/models" | "/gemini/v1/models" => Some("gemini"),
         _ => None,
     }
-}
-
-fn gemini_catalog_response(
-    models: BTreeMap<String, std::collections::BTreeSet<String>>,
-) -> Response {
-    json_response(
-        StatusCode::OK,
-        serde_json::json!({
-            "models": models.into_iter().map(|(model, methods)| serde_json::json!({
-                "name": format!("models/{model}"), "displayName": model, "supportedGenerationMethods": methods
-            })).collect::<Vec<_>>()
-        }),
-    )
-}
-
-fn unified_model_list_response(app_type: &str, models: Vec<String>) -> Response {
-    if app_type == "claude" {
-        let first_id = models.first().cloned();
-        let last_id = models.last().cloned();
-        return json_response(
-            StatusCode::OK,
-            serde_json::json!({
-                "data": models.into_iter().map(|model| serde_json::json!({
-                    "type": "model",
-                    "id": model,
-                    "display_name": model,
-                    "created_at": "1970-01-01T00:00:00Z",
-                })).collect::<Vec<_>>(),
-                "has_more": false,
-                "first_id": first_id,
-                "last_id": last_id,
-            }),
-        );
-    }
-    json_response(
-        StatusCode::OK,
-        serde_json::json!({
-            "object": "list",
-            "data": models.into_iter().map(|model| serde_json::json!({
-                "id": model,
-                "object": "model",
-                "created": 0,
-                "owned_by": "openai-via-tokenswitch-router",
-            })).collect::<Vec<_>>()
-        }),
-    )
-}
-
-fn unified_codex_models_manifest(ids: Vec<String>) -> Response {
-    // An aggregate router catalog knows the routable names, not the capabilities of
-    // the selected Provider. Use the standard Responses dialect for these entries.
-    let models: Vec<_> = ids
-        .into_iter()
-        .map(|id| {
-            serde_json::json!({
-                "slug": id,
-                "display_name": id,
-                "base_instructions": "You are a coding assistant. Use the available tools to inspect the repository and complete the user's task.",
-                "supported_reasoning_levels": [],
-                "shell_type": "shell_command",
-                "visibility": "list",
-                "supported_in_api": true,
-                "priority": 0,
-                "support_verbosity": false,
-                "truncation_policy": {"mode": "tokens", "limit": 10000},
-                "experimental_supported_tools": [],
-                "input_modalities": ["text"],
-                "supports_reasoning_summary_parameter": false
-            })
-        })
-        .collect();
-    json_response(StatusCode::OK, serde_json::json!({ "models": models }))
 }
 
 const USER_MODEL_ROUTE_TEST_BODY_LIMIT: usize = 16 * 1024;
@@ -5250,12 +5081,7 @@ pub(crate) fn unified_api_preflight_response(request_headers: &HeaderMap) -> Res
 
 fn is_browser_share_model_api_path(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
-    if matches!(*method, Method::GET | Method::OPTIONS)
-        && matches!(
-            path,
-            "/v1/models" | "/v1beta/models" | "/gemini/v1beta/models" | "/gemini/v1/models"
-        )
-    {
+    if matches!(*method, Method::GET | Method::OPTIONS) && model_list::is_path(path) {
         return true;
     }
     matches!(*method, Method::POST | Method::OPTIONS)
@@ -5425,7 +5251,14 @@ async fn authenticate_share(
             )
             .await
     } else {
-        lookup_account_key(state, user_ip, user_token, &hash).await
+        lookup_account_key(
+            state,
+            user_ip,
+            user_token,
+            &hash,
+            parts.extensions.get::<ModelList>().is_some(),
+        )
+        .await
     };
     let mut principal = match resolution {
         Ok(Ok(principal)) => principal,
@@ -5472,12 +5305,13 @@ async fn authenticate_share(
         .share_invocation_access_checked(
             &principal.email,
             share_id,
-            infer_share_request_app_with_headers(path_and_query, &parts.headers).as_deref(),
+            share_request_app(parts).as_deref(),
             verified.map(|v| {
                 (
                     v.hash.as_str(),
                     v.actor.user_id.as_str(),
                     &mut principal.has_daily_limit,
+                    parts.extensions.get::<ModelList>().is_some(),
                 )
             }),
             shared,
@@ -5553,7 +5387,7 @@ async fn check_share_policy(
     error_capture: &StdMutex<ShareErrorCapture>,
 ) -> Result<(), Response> {
     let path = parts.uri.path();
-    if infer_share_request_app_with_headers(path, &parts.headers).as_deref() == Some("gemini") {
+    if share_request_app(parts).as_deref() == Some("gemini") {
         match state
             .store
             .gemini_share_allows(share_id, gemini_action(path))
@@ -5576,7 +5410,7 @@ async fn check_share_policy(
         .extensions
         .get::<crate::token_market::Dispatch>()
         .is_none()
-        && is_abuse_tracked_api_path(path)
+        && (is_abuse_tracked_api_path(path) || parts.extensions.get::<ModelList>().is_some())
         && let Some(remaining) = state.share_abuse.ban_remaining(share_id, user_ip).await
     {
         warn!(
@@ -5695,7 +5529,7 @@ fn dashboard_test(peer: SocketAddr, headers: &HeaderMap) -> bool {
 }
 
 async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request) -> Response {
-    let (parts, mut body) = req.into_parts();
+    let (mut parts, mut body) = req.into_parts();
     let display_agent = request_display_agent(&state, &parts);
     let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
     let model_route_dispatch = parts.extensions.get::<ModelRouteDispatch>().cloned();
@@ -6424,6 +6258,22 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         return simple_response(StatusCode::SERVICE_UNAVAILABLE, "connection-lost-cached");
     }
 
+    if let Some(id) = route.share_id()
+        && parts.extensions.get::<ModelList>().is_none()
+        && let Some(list) = ModelList::request(&parts)
+    {
+        if list.app.is_empty() {
+            return model_list::invalid_app();
+        }
+        match list.direct(&state.store, id).await {
+            Ok(selected) => {
+                parts.extensions.insert(selected);
+            }
+            Err(e) => return e.into_response(),
+        }
+    }
+    let list = parts.extensions.get::<ModelList>();
+
     // User-facing credentials terminate at the router. The client only sees
     // the internal share secret registered with this tunnel route.
     let mut api_user_email = None;
@@ -6498,12 +6348,11 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         return StatusCode::FORBIDDEN.into_response();
     }
     // Model discovery shares only the Client-approved catalog after edge auth and bans.
-    if method == axum::http::Method::GET
-        && path == "/v1/models"
+    if let Some(list) = list
         && let (Some(id), Some(email)) = (route.share_id.as_deref(), api_user_email.as_deref())
         && let Some(response) = state
             .store
-            .cached_models(&state.config, id, email, &path_and_query, &parts.headers)
+            .cached_models(&state.config, id, email, list, &parts.headers)
             .await
     {
         return response;
@@ -6726,9 +6575,15 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     {
         return reconnecting_response(None);
     }
-    let target = format!("http://{backend}{path_and_query}");
+    let client_path = list.map(|list| list.client_path(&parts.uri));
+    let target = format!(
+        "http://{backend}{}",
+        client_path.as_deref().unwrap_or(&path_and_query)
+    );
 
-    let metrics_permit = state.metrics.proxy_request_started();
+    let metrics_permit = list
+        .is_none()
+        .then(|| state.metrics.proxy_request_started());
     let http = if route.is_client_web() && is_health_check_request {
         match crate::client_web_probe::http() {
             Ok(client) => client,
@@ -6754,6 +6609,14 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let connection_listed_headers = connection_listed_header_names(&parts.headers);
     for (name, value) in &parts.headers {
         let n = name.as_str();
+        if list.is_some()
+            && matches!(
+                n,
+                "if-none-match" | "if-modified-since" | "accept-encoding" | "range"
+            )
+        {
+            continue;
+        }
         if n.eq_ignore_ascii_case("host")
             || (negotiate_zstd && name == header::CONTENT_LENGTH)
             || n.eq_ignore_ascii_case(responses_ws::HEADER)
@@ -6849,7 +6712,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     if model_route_dispatch.is_none() {
         body_context.stage("body_received", None);
     }
-    let share_permit = if skips_share_edge_auth {
+    let share_permit = if skips_share_edge_auth || list.is_some() {
         None
     } else if let Some(grant) = daily_grant.as_ref() {
         let email = api_user_email.as_deref().unwrap();
@@ -6958,7 +6821,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         None
     };
 
-    let free_share_ip_permit = if !skips_share_edge_auth
+    let free_share_ip_permit = if list.is_none()
+        && !skips_share_edge_auth
         && route.is_free_share
         && state.config.free_share_ip_limit_enabled()
     {
@@ -7029,7 +6893,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
 
     // Generate the downstream identity before signing. Recording happens only after all
     // local request preparation succeeds, so early local failures cannot leak inflight rows.
-    let live_request_id = if !skips_share_edge_auth && !is_share_router_probe {
+    let live_request_id = if list.is_none() && !skips_share_edge_auth && !is_share_router_probe {
         route.share_id.as_ref().map(|_| {
             admission_request_id
                 .clone()
@@ -7612,7 +7476,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     if let Some(guard) = recent_traffic_guard.as_mut() {
         guard.set_status(status);
     }
-    state.metrics.record_proxy_status(status);
+    if list.is_none() {
+        state.metrics.record_proxy_status(status);
+    }
     if let Some(guard) = &mut share_llm_metrics_guard {
         guard.response_headers(status, &response_headers);
     }
@@ -7766,7 +7632,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             _free_share_ip: free_share_ip_permit,
             _recent_traffic: recent_traffic_guard,
             _share_llm_metrics: share_llm_metrics_guard,
-            _metrics: Some(metrics_permit),
+            _metrics: metrics_permit,
             error_snapshot: if api_user_email.is_some() && is_llm_inference_request(&method, &path)
             {
                 share_error_snapshot_context(
@@ -7874,6 +7740,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .insert(crate::token_market::FromClient);
     }
     let response = debug_capture.response(response);
+    if let (Some(list), Some(share), Some(email)) =
+        (list, route.share_id(), api_user_email.as_deref())
+    {
+        return list
+            .client(&state.store, share, email, &parts.headers, response)
+            .await;
+    }
     if request_source == "user" {
         return overflow::client(
             &state,
@@ -9832,6 +9705,13 @@ fn infer_share_request_app(path: &str) -> Option<String> {
         return Some("codex".to_string());
     }
     None
+}
+
+fn share_request_app(parts: &axum::http::request::Parts) -> Option<String> {
+    if let Some(list) = parts.extensions.get::<ModelList>() {
+        return Some(list.app.to_owned());
+    }
+    infer_share_request_app_with_headers(parts.uri.path_and_query()?.as_str(), &parts.headers)
 }
 
 fn infer_share_request_app_with_headers(path: &str, headers: &HeaderMap) -> Option<String> {
@@ -13228,21 +13108,25 @@ pub(crate) mod tests {
             serde_json::from_slice(&body).expect("parse model list response")
         }
 
-        let claude = response_json(unified_model_list_response(
-            "claude",
-            vec!["claude-sonnet".to_string()],
-        ))
+        let h = HeaderMap::new();
+        let claude = response_json(
+            ModelList::parse("/v1/models", &h)
+                .unwrap()
+                .with_apps(&["claude"], true)
+                .names(vec!["claude-sonnet".to_string()], &h),
+        )
         .await;
         assert_eq!(claude["data"][0]["type"], "model");
         assert_eq!(claude["data"][0]["display_name"], "claude-sonnet");
         assert_eq!(claude["has_more"], false);
         assert_eq!(claude["first_id"], "claude-sonnet");
-        assert!(claude.get("object").is_none());
+        assert_eq!(claude["object"], "list");
 
-        let codex = response_json(unified_model_list_response(
-            "codex",
-            vec!["gpt-5.6".to_string()],
-        ))
+        let codex = response_json(
+            ModelList::parse("/v1/models", &h)
+                .unwrap()
+                .names(vec!["gpt-5.6".to_string()], &h),
+        )
         .await;
         assert_eq!(codex["object"], "list");
         assert_eq!(codex["data"][0]["object"], "model");
@@ -13252,10 +13136,13 @@ pub(crate) mod tests {
         );
         assert!(codex.get("has_more").is_none());
 
-        let gemini = response_json(gemini_catalog_response(BTreeMap::from([(
-            "text-embedding-004".into(),
-            std::collections::BTreeSet::from(["embedContent".into()]),
-        )])))
+        let gemini = response_json(ModelList::parse("/v1beta/models", &h).unwrap().gemini(
+            BTreeMap::from([(
+                "text-embedding-004".into(),
+                std::collections::BTreeSet::from(["embedContent".into()]),
+            )]),
+            &h,
+        ))
         .await;
         assert_eq!(gemini["models"][0]["name"], "models/text-embedding-004");
         assert!(
