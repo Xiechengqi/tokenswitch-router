@@ -341,6 +341,17 @@ pub(crate) fn start(state: ServerState) {
         let mut listing_ends = None;
         loop {
             interval.tick().await;
+            {
+                let c = metrics.store.conn.lock().await;
+                let market = metrics.store.market_email.as_str();
+                if let Err(e) = atomic(&c, |c| {
+                    offer_changes::scan_tx(c, market, booted, now(), || {
+                        crate::store::matching_shares(c, None, Some(market))
+                    })
+                }) {
+                    tracing::warn!(error=%e,"seller offer notice scan failed");
+                }
+            }
             if let Err(e) = spend_notices(&metrics, &mut spend_cursor).await {
                 tracing::warn!(error=%e,"token spending notice scan failed");
             }

@@ -80,7 +80,9 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "client_lease_expiring" => Some("client_lease_expiring"),
         "market_sold" => Some("market_sold"),
         "seller_income_week" => Some("seller_income_week"),
-        "token_listing_stopped" | "token_listing_resumed" => Some("token_listing_notice"),
+        "token_listing_stopped" | "token_listing_resumed" | "token_offer_changed" => {
+            Some("token_listing_notice")
+        }
         "token_source_verified" | "token_source_declined" => Some("token_source_decision"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),
         "share_daily_claim" | "token_claim" => Some("market_claim"),

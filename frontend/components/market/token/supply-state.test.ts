@@ -5,13 +5,47 @@ import type { Supply, Words } from "./common";
 import type { Schedule } from "./schedule";
 import {
   availableText, busyHint, byAvailableRequests, byRequests, demandDetail, isListed, lead, listingHint,
-  listingMessage, listingParallel, listingSelection, offerNote, offerText, supplyGroups, supplyState, targetId,
+  listingChanges, listingMessage, listingParallel, listingSelection, offerNote, offerText, recentOffers, supplyGroups, supplyState, targetId,
 } from "./supply-state";
 
 const zh = (text: string) => text;
 const en = (_: string, text: string) => text;
 const row = (reason: string, patch: Partial<Supply> = {}) =>
   ({ authorized: true, selected: true, reason, ...patch }) as Supply;
+
+test("only confirmed listings show a recent change for this source at the audited fee", () => {
+  const atMs = Date.UTC(2026, 11, 28, 18, 2);
+  const change = { supplier: "router_verified", model: "astra", fromPpm: 500000, toPpm: 100000, feeBps: 1000, atMs };
+  const s = row("ready", {
+    supplier: change.supplier, model: change.model, coefficientPpm: change.toPpm, serverNowMs: atMs + 1,
+    schedule: { confirmed: true, offerChanges: [change] } as Schedule,
+  });
+  assert.equal(offerText(zh, s, 1000), "到手 0.9 折（12月28日前 4.5 折）");
+  assert.equal(offerText(en, s, 1000), "9% of list (45% of list before Dec 28)");
+  assert.equal(offerText(zh, s, 2000), "到手 0.8 折（12月28日前 4.5 折）");
+  for (const patch of [
+    { selected: false }, { stopped: true }, { supplier: "codex_oauth" }, { model: "opus" },
+    { serverNowMs: atMs + 7 * 86400000 }, { schedule: { ...s.schedule!, confirmed: false } },
+  ]) assert.equal(offerText(zh, { ...s, ...patch }, 1000), "到手 0.9 折");
+  change.fromPpm = change.toPpm;
+  assert.equal(offerText(zh, s, 1000), "到手 0.9 折");
+  change.fromPpm = 50000;
+  assert.equal(offerText(zh, s, 1000), "到手 0.9 折（12月28日前 0.45 折）");
+  assert.deepEqual(listingChanges(en, s, 1000), ["astra · 9% of list (4.5% of list before Dec 28)"]);
+  // A source-wide change stays on one line, however many models it has.
+  const all = (models: string[], toPpm: number | null) => ({ ...s, schedule: { ...s.schedule!,
+    offerChanges: models.map((model) => ({ ...change, model, toPpm })) } });
+  assert.deepEqual(listingChanges(zh, all(["a", "b", "c", "d"], 100000), 1000),
+    ["a、b 等 4 个模型 · 到手 0.9 折（12月28日前 0.45 折）"]);
+  assert.deepEqual(listingChanges(en, all(["a", "b", "c", "d"], null), 1000),
+    ["The site admin stopped sales of a, b and 2 more models"]);
+  assert.deepEqual(listingChanges(zh, all(["a", "b"], null), 1000), ["站长已停售 a、b"]);
+  const stop = { ...change, toPpm: null };
+  s.schedule!.offerChanges = [stop];
+  assert.deepEqual(listingChanges(zh, s, 1000), ["站长已停售 astra"]);
+  assert.deepEqual(listingChanges(en, s, 1000), ["The site admin stopped sales of astra"]);
+  assert.deepEqual(recentOffers({ ...s, serverNowMs: atMs + 7 * 86400000 }), []);
+});
 
 const offer = (model: string, requests7d?: number) => row("eligible", {
   model, requests7d, api: "chat", supplier: "openai", quote: model, coefficientPpm: 50000,

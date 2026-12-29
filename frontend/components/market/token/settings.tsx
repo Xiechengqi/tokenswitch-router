@@ -17,10 +17,11 @@ import {
   type Decision,
   type Editable,
   type Preview,
+  type SellerImpact,
   type SettingsDraft,
 } from "./settings-draft";
 export type { SettingsDraft } from "./settings-draft";
-import { diffOf, type Change, type Edit } from "./settings-diff";
+import { diffOf, sellerImpactText, type Change, type Edit } from "./settings-diff";
 import * as React from "react";
 import Link from "next/link";
 import { Alert, Button } from "@heroui/react";
@@ -79,6 +80,7 @@ export function TokenMarketSettings({
     error?: string;
     priceStamp?: string;
     affectedKeys?: number;
+    sellerImpact?: SellerImpact;
     readyPools?: number;
     loading?: boolean;
   }>({ items: [] });
@@ -306,6 +308,7 @@ export function TokenMarketSettings({
               loading={!!supply.loading}
               priceStamp={supply.priceStamp}
               affectedKeys={supply.affectedKeys}
+              sellerImpact={supply.sellerImpact}
               readyPools={supply.readyPools}
               close={() => edit(undefined)}
               done={() => {
@@ -522,6 +525,7 @@ function SaveDialog({
   loading,
   priceStamp,
   affectedKeys,
+  sellerImpact,
   readyPools,
   close,
   done,
@@ -533,6 +537,7 @@ function SaveDialog({
   loading: boolean;
   priceStamp?: string;
   affectedKeys?: number;
+  sellerImpact?: SellerImpact;
   readyPools?: number;
   close: () => void;
   done: () => void;
@@ -541,6 +546,7 @@ function SaveDialog({
   const { run, busy, error } = useAction();
   const [rights, setRights] = React.useState(false);
   const [acceptPause, setAcceptPause] = React.useState(false);
+  const sellerNotice = draft && sellerImpactText(w, sellerImpact);
   const paused = preview.filter(
     (p) =>
       p.removed &&
@@ -618,6 +624,7 @@ function SaveDialog({
           {affectedKeys} {w("把有效 Key 会失去部分可调用范围。在用的买家会收到通知。", "active keys lose access to some offers. Buyers using them will be notified.")}
         </Alert>
       )}
+      {sellerNotice && <Alert status="warning">{sellerNotice}</Alert>}
       {draft && !!paused.length && (
         <label className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-900">
           <input

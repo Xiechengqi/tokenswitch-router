@@ -139,6 +139,14 @@ struct Head {
     ended: Option<String>,
 }
 
+// share_name defaults to an email. Use the subdomain in that case.
+pub(super) fn share_label(name: &str, subdomain: &str) -> String {
+    [name, subdomain]
+        .into_iter()
+        .find(|s| !s.trim().is_empty() && !s.contains('@') && !s.contains(char::is_control))
+        .map_or_else(|| "Share".to_owned(), |s| s.chars().take(80).collect())
+}
+
 fn head(c: &Connection, share: &str, market: &str) -> Result<Option<Head>> {
     Ok(c.query_row(
         "SELECT l.seller,coalesce(s.share_name,''),coalesce(s.subdomain,''),l.applied_ms,
@@ -147,11 +155,7 @@ fn head(c: &Connection, share: &str, market: &str) -> Result<Option<Head>> {
          WHERE l.share_id=?1 AND l.market=?2 AND l.applied_ms IS NOT NULL
          ORDER BY l.created_ms DESC,l.rowid DESC LIMIT 1", params![share,market],
         |r| {
-            // Same name as on the listing page: share_name defaults to an email,
-            // and then the subdomain is what tells the seller's Shares apart.
-            let usable = |s: &String| !s.trim().is_empty() && !s.contains('@') && !s.contains(char::is_control);
-            let label = [r.get::<_, String>(1)?, r.get(2)?].into_iter().find(usable)
-                .map_or_else(|| "Share".to_owned(), |s| s.chars().take(80).collect());
+            let label = share_label(&r.get::<_, String>(1)?, &r.get::<_, String>(2)?);
             Ok(Head {share:share.into(), seller:r.get(0)?, label, applied:r.get(3)?, ended:r.get(4)?})
         },
     ).optional()?)

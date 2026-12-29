@@ -567,6 +567,10 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
                 "查看收入 / View income"
             }
         }
+        "token_offer_changed" => {
+            n.localized(super::localized_copy(event, p)?);
+            super::updates::action(event, p)?
+        }
         "token_listing_stopped"
         | "token_listing_resumed"
         | "token_source_verified"

@@ -409,6 +409,7 @@ export default {
  "notificationCenter.kind.token_claim": "Token 订单申诉",
  "notificationCenter.kind.token_price_blocked": "Token 市场价格超过上限",
  "notificationCenter.kind.token_price_up": "Token 市场实付价格上涨",
+ "notificationCenter.kind.token_offer_changed": "Token 挂售价格或可售模型有变化",
  "notificationCenter.kind.token_listing_resumed": "Share 已恢复接单",
  "notificationCenter.kind.token_listing_stopped": "Share 已停止接单",
  "notificationCenter.kind.token_source_declined": "自定义来源核验未通过",
