@@ -108,15 +108,10 @@ impl Rule<'_> {
             TokenClaim => ("SELECT resolved_ms IS NOT NULL FROM token_market_claims WHERE order_id=?1", params![id]),
             Audit => return Ok(crate::market_reconcile::critical_case_count_tx(c)? == 0),
             StaleReviews => {
-                // Same cutoff and join as market_payments::stale_topup_review_count_tx.
-                let Some(cutoff) = chrono::DateTime::from_timestamp(now.saturating_sub(86_400), 0) else {
+                let Some(at) = chrono::DateTime::from_timestamp(now, 0) else {
                     return Ok(false);
                 };
-                ("SELECT NOT EXISTS(
-                    SELECT 1 FROM market_topup_orders t JOIN market_finance_reconciliation_cases r
-                      ON r.object_kind='topup' AND r.object_id=t.id
-                    WHERE t.status='review_required' AND r.status='open' AND r.created_at<=?1)",
-                 params![cutoff.to_rfc3339()])
+                return Ok(crate::market_payments::stale_topup_review_count_at_tx(c, at)? == 0);
             }
             Topup => (
                 "SELECT status IN ('credited','expired','cancelled') AND NOT EXISTS(

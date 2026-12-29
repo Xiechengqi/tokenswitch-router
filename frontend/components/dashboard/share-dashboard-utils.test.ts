@@ -17,6 +17,7 @@ import {
   quotaSummary,
   providerQuotaDetails,
   recentSharePerformance,
+  shareOutputThroughput,
   shareAppProviderRuntime,
   utilizationPercentForDisplay,
   buddyOfficialUsageText,
@@ -195,23 +196,40 @@ function performanceLog(overrides: Partial<ShareRequestLog> = {}): ShareRequestL
   };
 }
 
-test("TPS excludes terminal-flush-sized generation windows", () => {
+test("TPS spans the whole request, so a burst at the end does not inflate it", () => {
   const performance = recentSharePerformance([
     performanceLog({ latencyMs: 10_000, firstTokenMs: 9_999, outputTokens: 480 }),
   ]);
 
   assert.equal(performance.ttftSampleCount, 1);
-  assert.equal(performance.tpsSampleCount, 0);
-  assert.equal(performance.averageTps, null);
+  assert.equal(performance.tpsSampleCount, 1);
+  assert.equal(performance.medianTps, 48);
 });
 
-test("TPS retains generation windows at the reliability boundary", () => {
+test("TTFT and TPS are medians of their own valid samples", () => {
   const performance = recentSharePerformance([
-    performanceLog({ latencyMs: 1_000, firstTokenMs: 900, outputTokens: 10 }),
+    performanceLog({ firstTokenMs: 100, outputTokens: 10 }),
+    performanceLog({ firstTokenMs: 200, outputTokens: 20 }),
+    performanceLog({ firstTokenMs: 900, outputTokens: 900 }),
+    performanceLog({ firstTokenMs: 400, usageState: "missing" }),
+    performanceLog({ firstTokenMs: 50, streamStatus: "interrupted" }),
   ]);
 
-  assert.equal(performance.tpsSampleCount, 1);
-  assert.equal(performance.averageTps, 100);
+  assert.deepEqual(performance, {
+    medianTtftMs: 300,
+    medianTps: 20,
+    ttftSampleCount: 4,
+    tpsSampleCount: 3,
+  });
+});
+
+test("Share throughput sums its Apps, or shows the only one", () => {
+  const share = { outputTps10mByApp: { codex: 136.7, claude: 4.25 } };
+
+  assert.equal(shareOutputThroughput(share), "141 tok/s");
+  assert.equal(shareOutputThroughput(share, "claude"), "4.3 tok/s");
+  assert.equal(shareOutputThroughput(share, "gemini"), "0 tok/s");
+  assert.equal(shareOutputThroughput({}), "0 tok/s");
 });
 
 test("share quota utilization is a 0-100 percent, so 1 stays 1%", () => {

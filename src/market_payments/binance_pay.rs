@@ -648,7 +648,7 @@ pub(super) fn reject_channel_tx(conn: &Connection, channel_id: &str) -> Result<(
 pub(super) fn is_binance_order_tx(conn: &Connection, order_id: &str) -> Result<bool, AppError> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM market_binance_pay_orders WHERE order_id = ?1)
-          OR EXISTS(SELECT 1 FROM market_topup_orders WHERE id = ?1 AND corrects_order_id IS NOT NULL)",
+          OR EXISTS(SELECT 1 FROM market_topup_orders WHERE id = ?1 AND corrects_order_id IS NOT NULL AND gateway_chain = 'binance_pay')",
         params![order_id],
         |row| row.get(0),
     )

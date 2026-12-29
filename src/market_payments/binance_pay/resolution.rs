@@ -47,57 +47,6 @@ pub(super) fn credit_option(
     }
 }
 
-fn correction_tx(
-    conn: &Connection,
-    order: &OrderFacts,
-    transfer: &TransferRow,
-    credit: i64,
-    fee: i64,
-    time: &str,
-) -> Result<String, AppError> {
-    let gross = credit + fee;
-    let (rate, fixed, estimate): (Option<i64>, Option<i64>, i64) = conn
-        .query_row(
-            "SELECT b.cost_rate_bps, b.fixed_cost_minor, o.gateway_cost_minor
-         FROM market_topup_orders o JOIN market_binance_pay_orders b ON b.order_id = o.id
-         WHERE o.id = ?1",
-            params![order.order_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .map_err(db_error("read original Binance Pay costs"))?;
-    let cost = match (rate, fixed) {
-        (Some(rate), Some(fixed)) => quotes::gateway_cost(gross, rate, fixed)?,
-        _ => estimate,
-    };
-    let id = Uuid::new_v4().to_string();
-    conn.execute(
-        "INSERT INTO market_topup_orders (
-            id, user_id, channel_id, channel_revision, merchant_fingerprint,
-            merchant_order_id, idempotency_key, request_fingerprint, amount_minor,
-            status, created_at, updated_at, order_mode, gateway_token_id, gateway_chain,
-            payable_amount, credit_amount_minor, platform_fee_minor, platform_fee_rate_bps,
-            wallet_policy_version, gateway_cost_minor, corrects_order_id
-         ) SELECT ?2, user_id, channel_id, channel_revision, merchant_fingerprint,
-            'binance-' || ?2, 'correction:' || ?2, 'correction:' || id, ?3,
-            'pending', ?4, ?4, 'cashier', ?5, 'binance_pay', ?6, ?7, ?8,
-            platform_fee_rate_bps, wallet_policy_version, ?9, id
-         FROM market_topup_orders WHERE id = ?1",
-        params![
-            order.order_id,
-            id,
-            gross,
-            time,
-            token_for(&transfer.currency)?,
-            transfer.amount_text,
-            credit,
-            fee,
-            cost
-        ],
-    )
-    .map_err(db_error("create Binance Pay correction"))?;
-    Ok(id)
-}
-
 fn notify_payment_tx(
     conn: &Connection,
     order: &OrderFacts,
@@ -156,24 +105,6 @@ fn has_transfer_tx(conn: &Connection, id: &str) -> Result<bool, AppError> {
     .map_err(db_error("check linked Binance Pay transfers"))
 }
 
-fn finish_order_tx(
-    conn: &Connection,
-    order: &OrderFacts,
-    status: &str,
-    actor: &str,
-    reason: &str,
-    time: &str,
-) -> Result<(), AppError> {
-    owner_actions::resolve_order_cases_tx(conn, &order.order_id, actor, reason, time)?;
-    conn.execute(
-        "UPDATE market_topup_orders SET status = ?2, updated_at = ?3,
-             next_reconcile_at = NULL, reconcile_hint_pending = 0 WHERE id = ?1",
-        params![order.order_id, status, time],
-    )
-    .map_err(db_error("finish Binance Pay review"))?;
-    finish_buyer_recheck_tx(conn, &order.order_id, Some(status))
-}
-
 pub(super) fn resolve_order_tx(
     conn: &Connection,
     id: &str,
@@ -195,7 +126,7 @@ pub(super) fn resolve_order_tx(
             ));
         }
         let reason = reason_or(input.reason_code.as_deref(), "owner_dismissed")?;
-        finish_order_tx(conn, &order, "expired", actor, &reason, time)?;
+        correction::finish_order_tx(conn, id, "expired", actor, &reason, time)?;
         audit_tx(
             conn,
             actor,
@@ -243,7 +174,7 @@ pub(super) fn resolve_order_tx(
             )
             .map_err(db_error("release Binance Pay claim"))?;
             if !has_transfer_tx(conn, id)? {
-                finish_order_tx(conn, &order, "pending", actor, &reason, time)?;
+                correction::finish_order_tx(conn, id, "pending", actor, &reason, time)?;
             }
             "topup_binance_detached"
         }
@@ -269,7 +200,7 @@ pub(super) fn resolve_order_tx(
             )
             .map_err(db_error("record Binance Pay refund"))?;
             if !order.settled() {
-                finish_order_tx(conn, &order, "expired", actor, &reason, time)?;
+                correction::finish_order_tx(conn, id, "expired", actor, &reason, time)?;
             }
             notify_payment_tx(
                 conn,
@@ -297,8 +228,16 @@ pub(super) fn resolve_order_tx(
                         fee_minor,
                     },
                 ) => {
-                    let target =
-                        correction_tx(conn, &order, &transfer, credit_minor, fee_minor, time)?;
+                    let target = correction::create_tx(
+                        conn,
+                        id,
+                        CHAIN,
+                        token_for(&transfer.currency)?,
+                        &transfer.amount_text,
+                        credit_minor,
+                        fee_minor,
+                        time,
+                    )?;
                     let notice = serde_json::json!({
                         "orderId": target, "creditMinor": credit_minor, "feeMinor": fee_minor,
                         "ordered": format!("{} {}", whole_amount(order.amount_minor), order.currency),
@@ -336,7 +275,7 @@ pub(super) fn resolve_order_tx(
             )?;
             if let Some(payload) = notice {
                 if !order.settled() {
-                    finish_order_tx(conn, &order, "expired", actor, &reason, time)?;
+                    correction::finish_order_tx(conn, id, "expired", actor, &reason, time)?;
                 }
                 notify_payment_tx(
                     conn,

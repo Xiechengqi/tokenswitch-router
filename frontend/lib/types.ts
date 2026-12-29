@@ -624,6 +624,8 @@ export type ShareView = {
   activeRequests: number;
   activeRequestsByApp?: Record<string, number>;
   activeRequestsByUser?: Record<string, Record<string, number>>;
+  /** Output tokens per second across all requests finished in the last 10 minutes. */
+  outputTps10mByApp?: Record<string, number>;
   tokensUsedByApp?: Record<string, number>;
   requestsCountByApp?: Record<string, number>;
   onlineMinutes24h?: number;

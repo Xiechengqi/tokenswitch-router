@@ -1,27 +1,15 @@
 "use client";
 
-/* Router Owner only: top-ups that need a person, handled on the balance page.
- * One dialog per order. Opening it asks the server for a dry run, which
- * re-reads DujiaoPay, so the Owner sees the gateway's own transfer hash (with
- * an explorer link) and the credit/fee split before deciding:
- *   - the gateway reports it paid  → 确认到账并入账 (all server checks still run)
- *   - otherwise                    → 关闭订单 (gateway cancel)
- * The full finance desk stays one link away for anything else. */
-
 import * as React from "react";
 import Link from "next/link";
-import { Button, Modal } from "@heroui/react";
+import { Button } from "@heroui/react";
 import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { OWNER_DIALOG_CLASS } from "@/components/settings/market-finance-shared";
+import { MarketFinanceTopupOwnerActionDialog } from "@/components/settings/market-finance-topup-owner-actions";
 import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
-import { chainTransactionUrl } from "@/lib/market-explorer";
 import {
-  cancelMarketFinanceTopup,
   getMarketFinanceTopups,
-  manualCreditMarketFinanceTopup,
   type MarketFinanceTopup,
-  type MarketTopupManualCreditResult,
 } from "@/lib/market-wallet-api";
 import { formatMinorUsd } from "@/lib/market-wallet-money";
 import { walletErrorText } from "@/lib/wallet-errors";
@@ -119,9 +107,8 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
         </ul>
       ) : null}
       {open ? (
-        <AuditDialog
-          order={open}
-          t={t}
+        <MarketFinanceTopupOwnerActionDialog
+          action="credit" topup={open} allowCancel
           onClose={() => setOpen(null)}
           onDone={async (message) => {
             setOpen(null);
@@ -131,120 +118,5 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
         />
       ) : null}
     </section>
-  );
-}
-
-function AuditDialog({
-  order,
-  t,
-  onClose,
-  onDone,
-}: {
-  order: MarketFinanceTopup;
-  t: (en: string, zh: string) => string;
-  onClose: () => void;
-  onDone: (message: string) => Promise<void>;
-}) {
-  const { t: translate } = useLocaleText();
-  const [preview, setPreview] = React.useState<MarketTopupManualCreditResult | null>(null);
-  const [checking, setChecking] = React.useState(true);
-  const [previewError, setPreviewError] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState("");
-
-  React.useEffect(() => {
-    let alive = true;
-    manualCreditMarketFinanceTopup(order.id, { expectedUpdatedAt: order.updatedAt, dryRun: true })
-      .then((result) => { if (alive) setPreview(result); })
-      .catch((cause) => { if (alive) setPreviewError(walletErrorText(cause, translate)); })
-      .finally(() => { if (alive) setChecking(false); });
-    return () => { alive = false; };
-  }, [order.id, order.updatedAt, translate]);
-
-  const act = async (work: () => Promise<unknown>, message: string) => {
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await work();
-      await onDone(message);
-    } catch (cause) {
-      setError(walletErrorText(cause, translate));
-      setBusy(false);
-    }
-  };
-  const explorer = preview ? chainTransactionUrl(preview.chain, preview.txHash) : null;
-
-  return (
-    <Modal.Backdrop isOpen onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
-      <Modal.Container placement="center">
-        <Modal.Dialog className={OWNER_DIALOG_CLASS}>
-          <Modal.CloseTrigger isDisabled={busy} />
-          <Modal.Header>
-            <Modal.Heading>{t(`Top-up ${formatMinorUsd(order.amountMinor)}`, `充值 ${formatMinorUsd(order.amountMinor)}`)}</Modal.Heading>
-          </Modal.Header>
-          <Modal.Body className="grid max-h-[65vh] gap-3 overflow-y-auto text-sm">
-            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2.5">
-              <dt className="text-slate-500">{t("Buyer", "买家")}</dt>
-              <dd className="min-w-0 break-all text-slate-900">{order.userEmail ?? order.userId}</dd>
-              <dt className="text-slate-500">{t("Order", "订单")}</dt>
-              <dd className="min-w-0 break-all font-mono text-xs text-slate-700">{order.merchantOrderId}</dd>
-              {preview ? (
-                <>
-                  <dt className="text-slate-500">{t("Gateway", "DujiaoPay")}</dt>
-                  <dd className="text-slate-900">{t("Reports paid", "报告已付款")}{preview.paidSource ? ` · ${preview.paidSource}` : ""}</dd>
-                  <dt className="text-slate-500">{t("Transfer", "转账")}</dt>
-                  <dd className="min-w-0 break-all font-mono text-xs text-slate-700">
-                    {preview.tokenId} · {preview.txHash}
-                    {explorer ? (
-                      <a className="ml-1 inline-flex items-center gap-0.5 font-sans text-accent hover:underline" href={explorer} target="_blank" rel="noopener noreferrer">
-                        {t("View on explorer", "在区块浏览器核对")}<ArrowUpRight className="size-3" aria-hidden />
-                      </a>
-                    ) : null}
-                  </dd>
-                  <dt className="text-slate-500">{t("Credit", "入账")}</dt>
-                  <dd className="tabular-nums text-slate-900">
-                    {formatMinorUsd(preview.creditMinor)}
-                    <span className="text-slate-500"> · {t("fee", "维护费")} {formatMinorUsd(preview.feeMinor)}</span>
-                  </dd>
-                </>
-              ) : null}
-            </dl>
-            {checking ? <p role="status" className="text-slate-500">{t("Checking DujiaoPay…", "正在向 DujiaoPay 核对…")}</p> : null}
-            {preview ? (
-              <p className="text-slate-600">
-                {t(
-                  "Open the explorer and check the transfer reached your receiving address for the right amount. Then credit it.",
-                  "请先在区块浏览器核对这笔转账确实到了你的收款地址、金额正确，再确认入账。",
-                )}
-              </p>
-            ) : null}
-            {previewError ? (
-              <p className="border-l-2 border-amber-400 bg-amber-50 px-3 py-2 text-amber-800">
-                {t("Cannot credit: ", "不能入账：")}{previewError}
-              </p>
-            ) : null}
-            {error ? <p role="alert" className="border-l-2 border-rose-400 bg-rose-50 px-3 py-2 text-rose-700">{error}</p> : null}
-          </Modal.Body>
-          <Modal.Footer className="flex flex-wrap justify-end gap-2">
-            {!preview && !checking ? (
-              <Button variant="outline" className="min-h-11" isDisabled={busy}
-                onPress={() => void act(() => cancelMarketFinanceTopup(order.id), t("Order closed.", "订单已关闭。"))}>
-                {t("Not paid, close order", "未收到付款，关闭订单")}
-              </Button>
-            ) : null}
-            {preview ? (
-              <Button variant="primary" className="min-h-11" isDisabled={busy}
-                onPress={() => void act(
-                  () => manualCreditMarketFinanceTopup(order.id, { expectedUpdatedAt: order.updatedAt, txHash: preview.txHash, dryRun: false }),
-                  t(`Credited ${formatMinorUsd(preview.creditMinor)}.`, `已入账 ${formatMinorUsd(preview.creditMinor)}。`),
-                )}>
-                {t("Confirm received and credit", "确认到账并入账")}
-              </Button>
-            ) : null}
-          </Modal.Footer>
-        </Modal.Dialog>
-      </Modal.Container>
-    </Modal.Backdrop>
   );
 }

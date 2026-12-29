@@ -160,23 +160,11 @@ export function averageRecentLatencyMs(logs?: ShareRequestLog[], limit = 10) {
 }
 
 export type RecentSharePerformance = {
-  averageTtftMs: number | null;
-  averageTps: number | null;
+  medianTtftMs: number | null;
+  medianTps: number | null;
   ttftSampleCount: number;
   tpsSampleCount: number;
 };
-
-const MIN_RELIABLE_GENERATION_MS = 100;
-const MIN_RELIABLE_GENERATION_LATENCY_RATIO = 0.01;
-
-function hasReliableGenerationWindow(latencyMs: number, firstTokenMs: number) {
-  const generationMs = latencyMs - firstTokenMs;
-  const minimumMs = Math.max(
-    MIN_RELIABLE_GENERATION_MS,
-    latencyMs * MIN_RELIABLE_GENERATION_LATENCY_RATIO,
-  );
-  return Number.isFinite(generationMs) && generationMs >= minimumMs;
-}
 
 function isCompletedStreamingRequest(log: ShareRequestLog) {
   const statusCode = Number(log.statusCode || 0);
@@ -195,6 +183,8 @@ function isCompletedStreamingRequest(log: ShareRequestLog) {
   );
 }
 
+/** One request at a time. Upstreams may send a held answer in one burst, so
+ *  speed is output over the whole request, not over the time after the first token. */
 export function recentSharePerformance(
   logs?: ShareRequestLog[],
   limit = 10,
@@ -214,27 +204,40 @@ export function recentSharePerformance(
     if (log.usageState !== "observed") continue;
     const outputTokens = tokenCount(log.outputTokens);
     if (!(outputTokens > 0)) continue;
-    const latencyMs = Number(log.latencyMs);
-    if (!hasReliableGenerationWindow(latencyMs, firstTokenMs)) continue;
-    const generationMs = latencyMs - firstTokenMs;
-    const tps = outputTokens / (generationMs / 1000);
-    if (Number.isFinite(tps) && tps > 0) tpsSamples.push(tps);
+    tpsSamples.push(outputTokens / (Number(log.latencyMs) / 1000));
   }
-  const average = (samples: number[]) =>
-    samples.length
-      ? samples.reduce((sum, sample) => sum + sample, 0) / samples.length
-      : null;
   return {
-    averageTtftMs: average(ttftSamples),
-    averageTps: average(tpsSamples),
+    medianTtftMs: median(ttftSamples),
+    medianTps: median(tpsSamples),
     ttftSampleCount: ttftSamples.length,
     tpsSampleCount: tpsSamples.length,
   };
 }
 
+function median(samples: number[]) {
+  if (!samples.length) return null;
+  const sorted = [...samples].sort((left, right) => left - right);
+  const middle = sorted.length >> 1;
+  return sorted.length % 2
+    ? sorted[middle]
+    : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+/** All concurrent requests together, over the last ten minutes. */
+export function shareOutputThroughput(
+  share: Pick<ShareView, "outputTps10mByApp">,
+  app?: string | null,
+) {
+  const rates = share.outputTps10mByApp ?? {};
+  const rate = app
+    ? (rates[app] ?? 0)
+    : Object.values(rates).reduce((sum, value) => sum + value, 0);
+  return `${rate === 0 || rate >= 100 ? Math.round(rate) : rate.toFixed(1)} tok/s`;
+}
+
 export function formatTtftTps(performance: RecentSharePerformance) {
-  const ttft = formatLatencySeconds(performance.averageTtftMs);
-  const tps = performance.averageTps;
+  const ttft = formatLatencySeconds(performance.medianTtftMs);
+  const tps = performance.medianTps;
   const formattedTps =
     tps != null && Number.isFinite(tps) && tps > 0
       ? `${tps.toFixed(1)} tok/s`
