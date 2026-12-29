@@ -135,6 +135,35 @@ async fn one_order_survives_recovery_then_share_wins_again() {
 }
 
 #[tokio::test]
+async fn a_full_share_prevents_a_quota_purchase_in_either_order() {
+    for full_first in [true, false] {
+        let f = quota::fixture(StatusCode::OK, true).await;
+        fund(&f).await;
+        let _running = f.occupy_share("queue-1", "other@example.com").await;
+        let mut rule = quota::rule("*", true);
+        if full_first {
+            std::mem::swap(&mut rule.target_share_id, &mut rule.candidates[0]);
+        }
+        f.save_rules(1, vec![rule]).await;
+        let r = f.request().await;
+        assert_eq!(r.status(), 409);
+        assert_eq!(
+            r.headers()["x-tokenswitch-error-code"],
+            "tokenswitch_share_concurrency_limit_exceeded"
+        );
+        assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
+        let attempts = f.quota_attempts().await;
+        let quota = usize::from(full_first);
+        assert_eq!(attempts[quota].reason, Some("quota"));
+        assert_eq!(attempts[1 - quota].reason, Some("busy"));
+        assert_eq!(orders(&f).await, 0);
+        // The same exhausted Share alone really does offer a purchase.
+        let direct = direct_attempt(&f, &f.token).await;
+        assert!(direct.extensions().get::<overflow::Pending>().is_some());
+    }
+}
+
+#[tokio::test]
 async fn a_cooling_share_gets_its_turn_before_a_purchase() {
     let f = fixture().await;
     fund(&f).await;

@@ -33001,6 +33001,7 @@ fn model_route_cooldowns(
                 target_share_id: target.clone(),
                 app_type: route.app_type.clone(),
                 remaining_secs: info.remaining_secs,
+                probing: info.rejecting && info.remaining_secs == 0,
                 scope: info.scope,
                 reason: info.reason,
                 opened_at_ms: info.opened_at_ms,

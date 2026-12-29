@@ -71,6 +71,7 @@ for (const locale of ["en", "zh-CN"] as const) {
       [{ reason: "no_model", statusCode: 404 }, "没有这个模型", "Doesn't have this model"],
       [{ reason: "rejected", statusCode: 400 }, "请求被上游拒绝，换 Share 也可能一样", "Refused upstream; another Share may refuse it too"],
       [{ reason: "own_limit", statusCode: 409 }, "你同时发的请求太多", "Too many of your requests at once"],
+      [{ reason: "busy", statusCode: 409 }, "正忙，没有空位", "Busy, no free slot"],
       [{ reason: "busy", statusCode: 429 }, "正忙，没有空位", "Busy, no free slot"],
       [{ outcome: "busy", reason: "own_limit", statusCode: 429 }, "你同时发的请求太多", "Too many of your requests at once"],
       [{ outcome: "busy", reason: "busy", statusCode: 429 }, "正忙，没有空位", "Busy, no free slot"],
@@ -101,7 +102,14 @@ for (const locale of ["en", "zh-CN"] as const) {
       assert.ok(closed.includes(`>${prefix}${text}<`) && closed.includes(String(row.statusCode)), JSON.stringify(patch));
       assert.ok(open.includes(`>${text}<`) && open.includes(`>${row.statusCode}<`), JSON.stringify(patch));
       const switched = { ...events[1], attempts: [attempt, events[1].attempts[1]] };
-      assert.ok(render({ events: [switched], initialOpen: row.sequence }).includes(`>${next(text)}<`));
+      const details = render({ events: [switched], initialOpen: row.sequence });
+      assert.ok(details.includes(`>${next(text)}<`));
+      if (attempt.outcome === "response" && attempt.statusCode === 409) {
+        const answered = locale === "en" ? "Answered" : "回答成功";
+        const handoff = details.slice(details.indexOf(`>${next(text)}<`));
+        assert.match(handoff, /b-share[\s\S]*>200</);
+        assert.ok(handoff.includes(`>${answered}<`));
+      }
       const compact = render({ events: [switched] });
       assert.ok(!compact.includes(`>${text}<`) && !compact.includes(next(text)));
     }

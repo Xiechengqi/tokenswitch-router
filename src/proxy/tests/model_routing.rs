@@ -5,6 +5,7 @@ mod account;
 mod agent_layers;
 mod answers;
 mod codex_catalog;
+mod concurrency;
 mod daily_queue;
 mod last_resort;
 mod model_lists;
@@ -87,6 +88,28 @@ impl QueueFixture {
         primary_response: &'static str,
         secondary_response: Option<&'static str>,
     ) -> Self {
+        let mut headers = HeaderMap::new();
+        if secondary_response.is_some() {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+        }
+        Self::with_replies(
+            online,
+            statuses,
+            (primary_headers, primary_response),
+            (headers, secondary_response.unwrap_or_default()),
+        )
+        .await
+    }
+
+    async fn with_replies(
+        online: [bool; 6],
+        statuses: [StatusCode; 6],
+        primary: (HeaderMap, &'static str),
+        backup: (HeaderMap, &'static str),
+    ) -> Self {
         let config = proxy_test_config("model-route-queue");
         let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[19_u8; 32]);
@@ -137,14 +160,18 @@ impl QueueFixture {
             let address = listener.local_addr().unwrap();
             let primary_status = primary_status.clone();
             let gate = primary_headers_gate.clone();
-            let primary_headers = primary_headers.clone();
+            let (headers, response) = if index == 0 {
+                primary.clone()
+            } else {
+                backup.clone()
+            };
             let seen = seen.clone();
             let upstream = axum::Router::new().fallback(any(move |req: Request| {
                 let count = count.clone();
                 let seen = seen.clone();
                 let primary_status = primary_status.clone();
                 let gate = gate.clone();
-                let primary_headers = primary_headers.clone();
+                let headers = headers.clone();
                 async move {
                     count.fetch_add(1, AtomicOrdering::SeqCst);
                     if index == 0 {
@@ -178,7 +205,12 @@ impl QueueFixture {
                         assert_eq!(target["response_id"],"resp_hold");
                         return axum::Json(serde_json::json!({"type":"response.interrupt.accepted","response_id":"resp_hold"})).into_response();
                     }
-                    if req.headers().contains_key("x-tokenswitch-responses-websocket") {
+                    let status = if index == 0 {
+                        StatusCode::from_u16(primary_status.load(AtomicOrdering::SeqCst)).unwrap()
+                    } else {
+                        status
+                    };
+                    if status.is_success() && req.headers().contains_key("x-tokenswitch-responses-websocket") {
                         assert_eq!(req.method(), "POST");
                         assert!(!req.headers().contains_key("upgrade"));
                         assert_eq!(req.headers().get("accept-encoding").unwrap(), "identity");
@@ -221,16 +253,7 @@ impl QueueFixture {
                         ]);
                         return ([("content-type","text/event-stream")],Body::from_stream(chunks)).into_response();
                     }
-                    if index == 0 {
-                        let status =
-                            StatusCode::from_u16(primary_status.load(AtomicOrdering::SeqCst))
-                                .unwrap();
-                        (status, primary_headers, Body::from(primary_response)).into_response()
-                    } else if let Some(body) = secondary_response {
-                        (status, [("content-type", "application/json")], body).into_response()
-                    } else {
-                        (status, HeaderMap::new()).into_response()
-                    }
+                    (status, headers, Body::from(response)).into_response()
                 }
             }));
             servers.push(tokio::spawn(async move {
@@ -565,9 +588,7 @@ async fn model_route_queue_tries_deferred_probes_before_failing() {
     );
 }
 
-#[tokio::test]
-async fn model_route_image_stream_forwards_to_every_target_and_counts_retries() {
-    let f = QueueFixture::new([true; 6], [StatusCode::INTERNAL_SERVER_ERROR; 6]).await;
+async fn image_request(f: &QueueFixture, stream: bool) -> Response {
     {
         let conn = f.state.store.conn.lock().await;
         conn.execute(
@@ -586,7 +607,7 @@ async fn model_route_image_stream_forwards_to_every_target_and_counts_retries() 
         )
         .unwrap();
     }
-    let response = user_model_proxy_handler(
+    user_model_proxy_handler(
         State(f.state.clone()),
         ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
         Request::builder()
@@ -596,11 +617,20 @@ async fn model_route_image_stream_forwards_to_every_target_and_counts_retries() 
             .header("authorization", format!("Bearer {}", f.token))
             .header("content-type", "application/json")
             .body(Body::from(
-                r#"{"model":"fixture-model","prompt":"fixture","stream":true}"#,
+                serde_json::json!({
+                    "model":"fixture-model","prompt":"fixture","stream":stream,
+                })
+                .to_string(),
             ))
             .unwrap(),
     )
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn model_route_image_stream_forwards_to_every_target_and_counts_retries() {
+    let f = QueueFixture::new([true; 6], [StatusCode::INTERNAL_SERVER_ERROR; 6]).await;
+    let response = image_request(&f, true).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(f.counts(), vec![1; 6]);
     assert_eq!(f.state.metrics.model_route_failover_total_for_tests(), 5);

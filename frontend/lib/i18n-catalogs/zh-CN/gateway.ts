@@ -97,6 +97,7 @@ export default {
  "gateway.now.lastResortRoute": "没有别的可用，仍会试 {name}。它最近失败过。",
  "gateway.now.noRules": "还没有规则，这个接口的请求会失败。",
  "gateway.now.noneReady": "队列里暂时没有可用的 Share，请求可能失败。",
+ "gateway.now.retryDue": "没有别的可用，下次请求会重试 {name}。",
  "gateway.now.single": "现在走 {name}，没有备选。",
  "gateway.now.withBackup": "现在走 {name}，失败时自动换下一个。",
  "gateway.protocol.own": "单独",

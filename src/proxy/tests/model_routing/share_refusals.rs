@@ -497,21 +497,37 @@ async fn repeated_capacity_refusals_never_trip_either_breaker() {
         let mut statuses = [StatusCode::OK; 6];
         statuses[0] = StatusCode::from_u16(status).unwrap();
         let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
-        for _ in 0..5 {
+        for n in 1..=5 {
             let r = f.request().await;
-            if status == 429 {
-                assert_eq!(r.status(), 200);
-            } else {
-                assert_eq!(r.status(), 409);
-                assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+            assert_eq!(r.status(), 200);
+            if status == 409 {
+                assert!(!r.headers().contains_key(header::RETRY_AFTER));
             }
+            assert_eq!(f.counts(), [n, n, 0, 0, 0, 0], "{code}");
         }
+        let attempts = f.quota_attempts().await;
         assert_eq!(
-            f.counts(),
-            [5, if status == 429 { 5 } else { 0 }, 0, 0, 0, 0],
+            attempts
+                .iter()
+                .map(|a| (
+                    a.target_share_id.as_str(),
+                    a.outcome,
+                    a.status_code,
+                    a.reason
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("queue-0", "response", Some(status), Some(reason)),
+                ("queue-1", "response", Some(200), None),
+            ],
             "{code}"
         );
-        assert_eq!(f.quota_attempts().await[0].reason, Some(reason));
+        // A full Share is no failure: the Owner's failover alert ignores it.
+        assert_eq!(
+            f.state.metrics.model_route_failover_total_for_tests(),
+            if status == 409 { 0 } else { 5 },
+            "{code}"
+        );
         for scope in [&f.route_id, &f.target_scope().await] {
             assert!(
                 !f.state.store.route_breakers.needs_record(

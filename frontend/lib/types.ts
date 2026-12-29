@@ -815,6 +815,8 @@ export type ModelRouteCooldown = {
   targetShareId: string;
   /** Seconds left. Only breakers can wait for a probe at 0. */
   remainingSecs: number;
+  /** At 0 seconds: a request is testing the target now, others are turned away. */
+  probing?: boolean;
   /** `account`: the Share account is limited or signed out, for every rule.
    * `route`: only this rule is affected. */
   scope: "account" | "route";

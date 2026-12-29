@@ -3075,6 +3075,7 @@ export type MessageKey =
   | "gateway.now.lastResortRoute"
   | "gateway.now.noRules"
   | "gateway.now.noneReady"
+  | "gateway.now.retryDue"
   | "gateway.now.single"
   | "gateway.now.withBackup"
   | "gateway.protocol.own"

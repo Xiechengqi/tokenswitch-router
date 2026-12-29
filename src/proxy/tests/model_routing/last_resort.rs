@@ -181,6 +181,28 @@ async fn a_finished_rate_limit_no_longer_blocks_a_share_in_a_failure_wait() {
 }
 
 #[tokio::test]
+async fn a_finished_wait_says_whether_a_request_is_testing_the_share() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.save_rules(1, vec![quota::rule("*", false)]).await;
+    f.rate_limit(0, 60).await;
+    let scope = f.target_scope().await;
+    let headers = f.session_headers().await;
+    let seen = async || {
+        let held = f.quota_profile().await.route_cooldowns;
+        let status = f.preview(&headers).await["candidates"][0]["status"].clone();
+        (held[0].remaining_secs > 0, held[0].probing, status)
+    };
+    let breakers = &f.state.store.route_breakers;
+    assert_eq!(seen().await, (true, false, json!("circuit_open")));
+    breakers.end_cooldown(&scope, ID);
+    assert_eq!(seen().await, (false, false, json!("eligible")));
+    let probe = breakers.acquire_scoped(&f.route_id, &scope, ID, true);
+    assert_eq!(seen().await, (false, true, json!("circuit_open")));
+    drop(probe);
+    assert_eq!(seen().await, (false, false, json!("eligible")));
+}
+
+#[tokio::test]
 async fn offline_wait_keeps_its_retry_advice_without_a_forward() {
     let f = QueueFixture::new([false; 6], [StatusCode::OK; 6]).await;
     f.save_rules(1, vec![quota::rule("*", false)]).await;
