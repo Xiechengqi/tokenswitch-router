@@ -2333,6 +2333,7 @@ export type MetricEvent = {
 };
 
 export type AlertIncident = {
+  closeMode: "auto" | "manual" | "record";
   copy?: { titleEn: string; titleZh: string; summaryEn: string; summaryZh: string };
   triggerCopy?: { summaryEn: string; summaryZh: string };
   id: string;
