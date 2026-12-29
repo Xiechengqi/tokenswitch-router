@@ -1402,11 +1402,12 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 403 | `share_not_purchased` | 没有使用权。仅公开在售时链接到该 Share。未购买的私有 Share 只提示没有使用权。 |
 | 403 | `value_quota_exhausted` | 额度用完。保留原始 `resetsAt`，显示 UTC 重置时间和剩余时长。每天额度订阅可直接打开该订阅扩容。 |
 | 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。含联网搜索的每日额度可直接使用搜索，仍不含生图。这时提示只说明其他工具不可用，不再让买家关掉搜索。未开放搜索时，Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
+| 503 | `share_account_unavailable` | 买家已通过鉴权，卖家账号暂时不可用且未接上按量继续。中断成立前带 `Retry-After: 5`，成立后带 `x-should-retry: false`。仅付费按日订阅显示退款和接续设置链接。 |
 | 503 或 403 | `share_offline` | 重启重连超时或等待已满返回 503。平时卖家设备断线，每天额度订阅显示按分钟退款说明和订阅链接，带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
 | 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
 
-尚未发出保活响应时，这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线和等待响应头超时外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。全部尝试都因额度用完而失败时，沿用最后一份的额度提示、重置时间和可用的扩容链接。其他多份 Share 均失败的情况最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。只有明确在上游发送前拒绝的额度错误和 `SHARE_CAPABILITY_DISABLED` 会改写卖家 Client 的响应，其他上游错误在保活前原样返回。保活后保留符合该协议的错误 JSON，纯文本等其他格式改为该协议的错误提示。卖家错误记录保留原文。
+尚未发出保活响应时，这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线、卖家账号暂时不可用和等待响应头超时外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。全部尝试都因额度用完而失败时，沿用最后一份的额度提示、重置时间和可用的扩容链接。其他多份 Share 均失败的情况最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。除额度错误和 `SHARE_CAPABILITY_DISABLED` 外，有效订阅买家遇到卖家侧 401 或 Client 同时报告账号认证失败的 403 时，Router 也会改写响应，不转发上游原文和响应头。买家 Key 错误、身份要求、滥用拦截、入口签名错误、模型限制、内容审核、工具权限和买家额度仍按原规则处理。其他上游错误在保活前原样返回。保活后保留符合该协议的错误 JSON，纯文本等其他格式改为该协议的错误提示。卖家错误记录保留原文。
 
 ### 9.4 模型路由测试与最近结果
 

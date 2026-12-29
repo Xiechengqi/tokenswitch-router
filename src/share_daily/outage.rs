@@ -35,6 +35,8 @@ struct Evidence {
     success: i64,
     /// The latest failure found no tunnel to the seller's device.
     offline: bool,
+    /// Unlike the streak start, this must follow every subsequent failure.
+    last_status: Option<u16>,
 }
 impl Evidence {
     fn failed(&mut self, at: i64, needed: usize, window: i64, offline: bool) {
@@ -46,6 +48,7 @@ impl Evidence {
     }
     fn worked(&mut self, at: i64) {
         self.failures.clear();
+        self.last_status = None;
         self.success = self.success.max(at);
     }
     /// When the failing streak began, if there is one.
@@ -103,12 +106,18 @@ fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bo
 }
 
 pub(crate) fn account_refusal(status: u16, code: Option<&str>) -> bool {
-    matches!(status, 402 | 429)
+    matches!(status, 401 | 402 | 403 | 429)
         && verdict(status, None, code) == Some(false)
         && !code.is_some_and(|code| {
             let code = code.to_ascii_lowercase();
-            code.ends_with("concurrency_limit_exceeded") || code.ends_with("share_tokens_exhausted")
+            code == "tokenswitch_share_client_abuse"
+                || code.ends_with("concurrency_limit_exceeded")
+                || code.ends_with("share_tokens_exhausted")
         })
+}
+
+pub(super) fn last_failure(share: &str) -> Option<u16> {
+    SEEN.lock().ok()?.get(share)?.last_status
 }
 
 /// The account ran into one of its provider's limits, or the renter into the
@@ -157,12 +166,32 @@ pub(crate) fn observe(
             evidence.worked(now());
         } else {
             evidence.failed(now(), needed, window, code == Some(OFFLINE));
+            evidence.last_status = Some(
+                if matches!(
+                    terminal,
+                    Some("timeout" | "transport_error" | "protocol_error")
+                ) || code == Some("tokenswitch_share_client_abuse")
+                {
+                    0
+                } else {
+                    status
+                },
+            );
         }
     }
 }
 
+/// Other tests refresh the process-wide list from their own databases.
+#[cfg(test)]
+static KEPT: LazyLock<Mutex<HashMap<String, HashSet<String>>>> = LazyLock::new(Default::default);
+
 #[cfg(test)]
 pub(crate) fn watch_test_buyer(share: &str, email: &str) {
+    KEPT.lock()
+        .unwrap()
+        .entry(share.into())
+        .or_default()
+        .insert(email.into());
     WATCHED
         .write()
         .unwrap()
@@ -204,6 +233,11 @@ pub(super) fn refresh(c: &Connection) -> Result<Vec<String>> {
         let watched = buyers.entry(share).or_default();
         watched.buyers.insert(email);
         watched.whole |= whole;
+    }
+    #[cfg(test)]
+    for (share, emails) in KEPT.lock().unwrap().iter() {
+        let watched = buyers.entry(share.clone()).or_default();
+        watched.buyers.extend(emails.iter().cloned());
     }
     if let Ok(mut seen) = SEEN.lock() {
         seen.retain(|share, _| buyers.contains_key(share));

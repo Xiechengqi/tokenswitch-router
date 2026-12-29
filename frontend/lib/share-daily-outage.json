@@ -102,6 +102,14 @@
     "zh": ["{share} 卖家账号的限额用完", "{reason}。{action}。停用期间按时长自动退款，当天结束后结算。"],
     "en": ["The seller's account for {share} hit its official limit", "{reason}. {action} Downtime refunds settle at the end of each UTC day."]
   },
+  "buyerAccount": {
+    "zh": ["{share}：卖家的账号暂时不可用", "你的 Key 和设置没问题。{action}。停用期间按时长自动退款，当天结束后结算。"],
+    "en": ["The seller's account for {share} is temporarily unavailable", "Your key and settings are fine. {action} Downtime refunds settle at the end of each UTC day."]
+  },
+  "continueAccount": {
+    "zh": "已自动按量继续，今天最多 ${limit}，恢复后自动用回包月",
+    "en": "Pay-as-you-go started automatically with a ${limit} limit today. Your subscription resumes when the seller's account is available again."
+  },
   "continueLimit": {
     "zh": "已自动按量继续，今天最多 ${limit}，恢复后自动用回包月",
     "en": "Pay-as-you-go started automatically with a ${limit} limit today. Your subscription resumes when the limit resets."

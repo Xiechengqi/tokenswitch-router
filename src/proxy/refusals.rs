@@ -1,7 +1,7 @@
 //! Buyer-facing Share errors. Keep the original responses through capture,
 //! failover and overflow. Only the final refusal gets a market link.
 use super::*;
-use crate::share_daily::usage::Account;
+use crate::share_daily::usage::{Account, AccountReason};
 use axum::http::{Method, request::Parts};
 use serde_json::json;
 
@@ -87,6 +87,7 @@ impl Refusal {
             Self::Rented => crate::share_daily::whole::RENTED,
             Self::NotPurchased => "share_not_purchased",
             Self::Quota(_) => overflow::CODE,
+            Self::Account(a) if a.reason == AccountReason::Login => overflow::ACCOUNT_UNAVAILABLE,
             Self::Account(_) => overflow::ACCOUNT,
             Self::Offline(_) => overflow::OFFLINE,
             Self::Timeout(_) => TIMEOUT,
@@ -161,8 +162,13 @@ impl Refusal {
                 (en,zh)
             }
             Self::Account(limit) => {
-                let mut en = "The seller's account hit its official limit.".to_owned();
-                let mut zh = "卖家账号的官方限额用完".to_owned();
+                let (mut en, mut zh) = match limit.reason {
+                    AccountReason::Login => (
+                        format!("The seller's account for {en} is temporarily unavailable. Your key and settings are fine."),
+                        format!("{zh} 的卖家账号暂时不可用，你的 Key 和设置没问题"),
+                    ),
+                    AccountReason::Limit => ("The seller's account hit its official limit.".to_owned(), "卖家账号的官方限额用完".to_owned()),
+                };
                 if let Some(at) = limit.reset.and_then(DateTime::from_timestamp_millis) {
                     let time = at.format("%Y-%m-%d %H:%M UTC");
                     en.push_str(&format!(" Service should resume at {time}."));
@@ -296,7 +302,11 @@ pub(super) fn response(
     );
     if !matches!(
         code,
-        overflow::OFFLINE | overflow::ACCOUNT | TIMEOUT | "user_model_route_target_unavailable"
+        overflow::OFFLINE
+            | overflow::ACCOUNT
+            | overflow::ACCOUNT_UNAVAILABLE
+            | TIMEOUT
+            | "user_model_route_target_unavailable"
     ) {
         headers.insert("x-should-retry", HeaderValue::from_static("false"));
     }
@@ -412,6 +422,33 @@ pub(super) fn model_denied(status: u16, header: Option<&str>, body: &Value) -> b
             && error["status"] == "NOT_FOUND"
             && message.starts_with("models/")
             && message.contains("is not found for API version")
+}
+
+/// Older Clients may forward a request-specific 403 only in the body.
+/// Peek through the observers and replay it unchanged on any doubt.
+pub(super) fn account_forbidden(r: &mut Response) -> futures_util::future::BoxFuture<'_, bool> {
+    use crate::request_moderation::feedback::Signal;
+    Box::pin(async move {
+        if r.headers().contains_key(header::CONTENT_ENCODING) {
+            return false;
+        }
+        let Some(body) = peek_json(r.body_mut(), 64 * 1024).await else {
+            return false;
+        };
+        let header = share_error_code(r.status(), r.headers());
+        !model_denied(403, header, &body)
+            && Signal::event(&body, None).is_none()
+            && [body["error"]["code"].as_str(), body["code"].as_str()]
+                .into_iter()
+                .flatten()
+                .all(|code| {
+                    matches!(
+                        code,
+                        "invalid_api_key" | "authentication_error" | "tokenswitch_auth_error"
+                    ) || (Signal::code(code).is_none()
+                        && crate::share_daily::outage::account_refusal(403, Some(code)))
+                })
+    })
 }
 
 pub(super) async fn queue_refusal(parts: &Parts, r: &mut Response) -> Option<&'static str> {
@@ -596,6 +633,9 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
         let (e, z) = match cause {
             Cause::Access => facts.access.short(),
             Cause::Quota => Refusal::Quota(None).short(),
+            Cause::Account(a) if a.reason == AccountReason::Login => {
+                ("seller's account unavailable", "卖家账号不可用")
+            }
             Cause::Account(_) => ("account limit reached", "卖家账号限额用完"),
             Cause::Offline(_) => Refusal::Offline(false).short(),
             Cause::Timeout(_) => ("no response", "没有回应"),
@@ -765,6 +805,26 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
     }
     let refusal = match hint.cause {
         Cause::Access => &facts.access,
+        Cause::Account(a) if a.reason == AccountReason::Login => {
+            // Only now, after recording the original response and trying
+            // backups, discard every upstream header (including challenges).
+            // Keep the Router's own references for support.
+            *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            let old = std::mem::take(r.headers_mut());
+            for name in ["x-tokenswitch-request-id", "x-tokenswitch-order-id"] {
+                if let Some(value) = old.get(name) {
+                    r.headers_mut().insert(name, value.clone());
+                }
+            }
+            if a.interrupted {
+                r.headers_mut()
+                    .insert("x-should-retry", HeaderValue::from_static("false"));
+            } else {
+                r.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            }
+            &Refusal::Account(a)
+        }
         Cause::Account(limit) => {
             *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
             if let Some(at) = limit.reset {

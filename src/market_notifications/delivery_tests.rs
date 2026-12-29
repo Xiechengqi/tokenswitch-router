@@ -2615,3 +2615,33 @@ fn perpay_review_outcomes_reach_both_channels_in_both_languages() {
         }
     }
 }
+
+#[test]
+fn account_unavailable_messages_follow_consent_without_an_eta_or_private_diagnostics() {
+    for limit in [0, 5] {
+        let notice = item(
+            "share_daily_down",
+            json!({"role":"buyer","reason":"account",
+            "subscriptionId":"sub","share":"studio","overflowLimitUsd":limit}),
+        );
+        let (_, _, mail) = render_email(&notice, "https://router.example");
+        let (_, message) = render(&notice, "https://router.example");
+        for text in [mail, message] {
+            assert!(
+                text.contains("卖家的账号暂时不可用") && text.contains("temporarily unavailable")
+            );
+            assert!(text.contains(if limit == 0 {
+                "打开按量继续，程序不停"
+            } else {
+                "已自动按量继续，今天最多 $5"
+            }));
+            assert!(text.contains(if limit == 0 {
+                "Turn on pay-as-you-go"
+            } else {
+                "Pay-as-you-go started automatically"
+            }));
+            assert!(!text.contains("登录") && !text.contains("预计") && !text.contains("offline"));
+            assert!(text.contains("daily=sub&adjust=overflow"));
+        }
+    }
+}
