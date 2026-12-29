@@ -677,6 +677,33 @@ test("usage notices open the affected subscription or the seller's listings", ()
   assert.equal(notificationHref({ ...notice, payload: { role: "provider", shareId: "sh" } }), "/share-market/?view=selling&focus=sh");
 });
 
+test("daily seller notices focus the listing and the subscription independently", () => {
+  const base = { ...item, category: "service" as const, objectKind: "share_daily", objectId: "sub/1&x=2" };
+  const payload = { role: "provider", shareId: "share/1?x=#文", subscriptionId: base.objectId, stage: "refund" };
+  for (const eventKind of ["share_daily_sold", "share_daily_ended", "share_daily_claim"]) {
+    const entry = { ...base, eventKind, payload };
+    assert.equal(notificationHref(entry), "/share-market/?view=selling&focus=share%2F1%3Fx%3D%23%E6%96%87&buyer=sub%2F1%26x%3D2");
+    assert.equal(notificationHref({ ...entry, payload: { ...payload, shareId: undefined } }), "/share-market/?view=selling");
+  }
+  for (const eventKind of ["share_daily_started", "share_daily_ended", "share_daily_claim"]) {
+    assert.equal(notificationHref({ ...base, eventKind, payload: { ...payload, role: "buyer" } }),
+      "/share-market/?view=mine&daily=sub%2F1%26x%3D2");
+  }
+  for (const stage of ["opened", "reminder"]) {
+    assert.equal(notificationHref({ ...base, eventKind: "share_daily_claim", payload: { ...payload, stage, claimId: "c/1" } }),
+      "/share-market/?view=selling&claim=c%2F1");
+  }
+});
+
+test("both sides of a Share sale use the localized bell copy", () => {
+  for (const eventKind of ["share_daily_sold", "share_daily_started"]) {
+    const payload = { titleZh: "加量已生效", title: "Quota increase is active", summaryZh: "加到每天 $35，已扣 $3.08。", summaryEn: "Increased to $35 a day. You were charged $3.08." };
+    const entry: UserNotification = { ...item, category: "service", eventKind, payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+  }
+});
+
 test("claim notices link to the exact seller row or buyer order", () => {
   for (const market of ["share", "token"]) {
     const entry = { ...item, eventKind: market === "share" ? "share_daily_claim" : "token_claim",

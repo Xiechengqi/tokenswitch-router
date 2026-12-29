@@ -607,6 +607,103 @@ fn group_copy_uses_deadlines_recipient_and_failure_reason() {
 }
 
 #[test]
+fn daily_purchases_describe_the_period_and_what_the_buyer_paid() {
+    let purchase = [
+        ("卖出一份 Share 额度", "Share quota sold"),
+        ("Share 额度已开通", "Share quota is ready"),
+    ];
+    let renewal = [
+        ("买家续订了", "Buyer renewed"),
+        ("Share 已续订", "Share renewed"),
+    ];
+    let increase = [
+        ("买家加量了", "Buyer increased their quota"),
+        ("加量已生效", "Quota increase is active"),
+    ];
+    for (payload, titles, seller_zh, seller_en, buyer_zh, buyer_en) in [
+        (
+            json!({"dailyUsd":20,"days":7,"amountUnits":"26611200"}),
+            purchase,
+            "每天 $20，共 7 天。买家付了 $3.08。",
+            "$20 a day for 7 days. The buyer paid $3.08.",
+            "每天 $20，共 7 天，已扣 $3.08。",
+            "$20 a day for 7 days. You were charged $3.08.",
+        ),
+        (
+            json!({"expanded":true,"dailyUsd":35,"days":28,"amountUnits":"26611200"}),
+            increase,
+            "加到每天 $35，本期还有 28 天。买家为加量付了 $3.08。",
+            "Increased to $35 a day with 28 days left this period. The buyer paid $3.08 for the increase.",
+            "加到每天 $35，本期还有 28 天，已扣 $3.08。",
+            "Increased to $35 a day with 28 days left this period. You were charged $3.08.",
+        ),
+        (
+            json!({"renewed":true,"dailyUsd":40,"days":7,"amountUnits":"53222400"}),
+            renewal,
+            "每天 $40，续 7 天。买家付了 $6.16。",
+            "$40 a day for 7 more days. The buyer paid $6.16.",
+            "每天 $40，续 7 天，已扣 $6.16。",
+            "$40 a day for 7 more days. You were charged $6.16.",
+        ),
+        (
+            json!({"whole":true,"dailyUsd":10,"days":30,"amountUnits":"311040000"}),
+            purchase,
+            "整租，共 30 天。买家付了 $36.00。",
+            "Whole Share for 30 days. The buyer paid $36.00.",
+            "整租，共 30 天，已扣 $36.00。",
+            "Whole Share for 30 days. You were charged $36.00.",
+        ),
+        (
+            json!({"whole":true,"renewed":true,"dailyUsd":null,"days":30,"amountUnits":"311040000"}),
+            renewal,
+            "整租，续 30 天。买家付了 $36.00。",
+            "Whole Share for 30 more days. The buyer paid $36.00.",
+            "整租，续 30 天，已扣 $36.00。",
+            "Whole Share for 30 more days. You were charged $36.00.",
+        ),
+        (
+            json!({"dailyUsd":20,"amountUnits":"26611200"}),
+            purchase,
+            "每天 $20。买家付了 $3.08。",
+            "$20 a day. The buyer paid $3.08.",
+            "每天 $20，已扣 $3.08。",
+            "$20 a day. You were charged $3.08.",
+        ),
+    ] {
+        for (kind, (title_zh, title_en), zh, en) in [
+            ("share_daily_sold", titles[0], seller_zh, seller_en),
+            ("share_daily_started", titles[1], buyer_zh, buyer_en),
+        ] {
+            let c = localized_copy(kind, &payload).unwrap();
+            assert_eq!(c.title_zh, title_zh);
+            assert_eq!(c.title_en, title_en);
+            assert_eq!(c.zh, zh);
+            assert_eq!(c.en, en);
+        }
+    }
+}
+
+#[test]
+fn seller_results_link_to_the_subscription_without_disclosing_the_buyer() {
+    let root = "https://router.example";
+    let link = "/share-market/?view=selling&focus=sh%2F1&buyer=sub%26two";
+    for event in ["share_daily_ended", "share_daily_claim"] {
+        let notice = item(
+            event,
+            json!({"role":"provider","stage":"refund","reason":"cancelled",
+            "shareId":"sh/1","subscriptionId":"sub&two","amountUnits":"8640000","buyerEmail":"private@example.test"}),
+        );
+        let (subject, html, text) = render_email(&notice, root);
+        let (title, telegram) = render(&notice, root);
+        assert!(html.contains(&link.replace('&', "&amp;")));
+        assert!(text.contains(link) && telegram.contains(link));
+        for part in [subject, html, text, title, telegram] {
+            assert!(!part.contains("private@example.test"));
+        }
+    }
+}
+
+#[test]
 fn quota_copy_explains_the_cause_and_only_promises_a_return_when_applicable() {
     let mut n = update("share_daily_failed", "buyer", "client_refused");
     let copy = localized_copy(&n.event_kind, &n.payload).unwrap();

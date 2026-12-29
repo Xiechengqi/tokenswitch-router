@@ -162,13 +162,18 @@ fn feed_tx(
     cursor: Option<&str>,
 ) -> Result<FeedPage, AppError> {
     let cursor_at = cursor.map(|id| position_tx(conn, viewer, id)).transpose()?;
-    let mut statement = conn
-        .prepare(&visible_sql(&format!(
-        "SELECT id, category, event_kind, object_kind, object_id, payload_json, read_at, sort_at
-         FROM visible WHERE (?4 IS NULL OR sort_at < ?4 OR (sort_at = ?4 AND id < ?5))
-         ORDER BY sort_at DESC, id DESC LIMIT {}", PAGE_SIZE + 1
-    )))
-        .map_err(db_error("prepare notification center"))?;
+    let mut statement = conn.prepare(&visible_sql(&format!(
+        ", page AS (
+            SELECT id, category, event_kind, object_kind, object_id, payload_json, read_at, sort_at
+            FROM visible WHERE (?4 IS NULL OR sort_at < ?4 OR (sort_at = ?4 AND id < ?5))
+            ORDER BY sort_at DESC, id DESC LIMIT {}
+         )
+         SELECT page.*, s.share_id, s.whole, CASE WHEN s.provider_user_id=?1 THEN s.buyer_email END
+         FROM page LEFT JOIN share_daily_subscriptions s
+           ON s.id=page.object_id AND s.kind='paid' AND page.object_kind='share_daily'
+           AND page.event_kind IN ('share_daily_sold','share_daily_started','share_daily_ended','share_daily_claim')
+         ORDER BY page.sort_at DESC, page.id DESC", PAGE_SIZE + 1
+    ))).map_err(db_error("prepare notification center"))?;
     let mut items = statement
         .query_map(
             params![
@@ -180,6 +185,22 @@ fn feed_tx(
             ],
             |row| {
                 let payload: String = row.get(5)?;
+                let mut payload: Value =
+                    serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+                // Only enrich the bell response. Delivery always reads the original outbox.
+                if let Some(share) = row.get::<_, Option<String>>(8)?
+                    && payload.is_object()
+                    && payload.get("items").is_none()
+                    && payload["trial"] != true
+                {
+                    payload["shareId"] = json!(share);
+                    payload["whole"] = json!(row.get::<_, bool>(9)?);
+                    if payload["role"] == "provider"
+                        && let Some(email) = row.get::<_, Option<String>>(10)?
+                    {
+                        payload["buyerEmail"] = json!(email);
+                    }
+                }
                 let millis: i64 = row.get(7)?;
                 Ok(NotificationView {
                     id: row.get(0)?,
@@ -187,7 +208,7 @@ fn feed_tx(
                     event_kind: row.get(2)?,
                     object_kind: row.get(3)?,
                     object_id: row.get(4)?,
-                    payload: serde_json::from_str(&payload).unwrap_or_else(|_| json!({})),
+                    payload,
                     read_at: row.get(6)?,
                     created_at: DateTime::from_timestamp_millis(millis)
                         .unwrap_or_default()
@@ -236,6 +257,10 @@ fn feed_tx(
             item.payload["orderId"] = json!(item.object_id);
         }
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || (matches!(
+                item.event_kind.as_str(),
+                "share_daily_sold" | "share_daily_started"
+            ) && item.payload["whole"].is_boolean())
             || (item.payload["role"].is_string()
                 && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
                     .is_some())
@@ -739,6 +764,94 @@ mod tests {
             user_id: "owner",
             email: "owner@example.com",
             owner: true,
+        }
+    }
+
+    #[test]
+    fn daily_bell_adds_the_buyer_email_only_for_the_subscription_seller() {
+        let c = memory();
+        c.execute_batch("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+            app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+            VALUES('o','share','client','seller','seller@example.test','codex','codex_oauth',10,10,50,'closed',1,1);
+            INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+            provider_user_id,entitlement_id,status,whole,created_ms,updated_ms)
+            VALUES('s','paid','o','share','client','buyer','ben@example.test','seller','e','ended',1,1,1);").unwrap();
+        let seller = Viewer {
+            user_id: "seller",
+            email: "seller@example.test",
+            owner: false,
+        };
+        let send = |user, kind, id, key, mut p: Value| {
+            let role = if user == "buyer" { "buyer" } else { "provider" };
+            p["role"] = json!(role);
+            p["subscriptionId"] = json!(id);
+            let at = "2026-12-28T18:12:00Z";
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                role,
+                user,
+                kind,
+                "share_daily",
+                id,
+                key,
+                p,
+                at,
+            )
+            .unwrap();
+        };
+        let sale = json!({"dailyUsd":10,"amountUnits":"311040000"});
+        send("seller", "share_daily_sold", "s", "sale", sale.clone());
+        send("seller", "share_daily_ended", "s", "end", json!({}));
+        send(
+            "seller",
+            "share_daily_claim",
+            "s",
+            "claim",
+            json!({"stage":"refund"}),
+        );
+        send("buyer", "share_daily_started", "s", "start", sale.clone());
+        // A provider role in the payload is not proof of ownership.
+        send("owner", "share_daily_sold", "s", "other", sale);
+        let page = feed_tx(&c, &seller, None).unwrap();
+        assert_eq!(page.items.len(), 3);
+        for item in page.items {
+            assert_eq!(item.payload["shareId"], "share");
+            assert_eq!(item.payload["whole"], true);
+            assert_eq!(item.payload["buyerEmail"], "ben@example.test");
+            if item.event_kind == "share_daily_sold" {
+                assert_eq!(item.payload["summaryZh"], "整租。买家付了 $36.00。");
+            }
+        }
+        let page = feed_tx(&c, &buyer(), None).unwrap();
+        let p = &page.items[0].payload;
+        assert_eq!(p["shareId"], "share");
+        assert_eq!(p["summaryZh"], "整租，已扣 $36.00。");
+        assert!(p.get("buyerEmail").is_none());
+        assert!(
+            feed_tx(&c, &owner(), None).unwrap().items[0]
+                .payload
+                .get("buyerEmail")
+                .is_none()
+        );
+        assert!(!c.query_row("SELECT EXISTS(SELECT 1 FROM market_notification_outbox
+            WHERE payload_json LIKE '%ben@example.test%' OR json_type(payload_json,'$.shareId') IS NOT NULL)",
+            [], |r| r.get::<_, bool>(0)).unwrap());
+
+        for (id, key, payload) in [
+            ("missing", "gone", json!({})),
+            ("s", "trial", json!({"trial":true})),
+            ("s", "group", json!({"items":[]})),
+        ] {
+            send("seller", "share_daily_ended", id, key, payload);
+        }
+        let page = feed_tx(&c, &seller, None).unwrap();
+        assert_eq!(page.items.len(), 6);
+        for item in page.items.iter().filter(|i| {
+            i.object_id == "missing" || i.payload["trial"] == true || i.payload["items"].is_array()
+        }) {
+            for field in ["shareId", "whole", "buyerEmail"] {
+                assert!(item.payload.get(field).is_none());
+            }
         }
     }
 
