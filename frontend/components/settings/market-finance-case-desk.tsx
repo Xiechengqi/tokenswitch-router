@@ -9,6 +9,8 @@ import { ChevronRight, Loader2 } from "lucide-react";
 import { WalletBadge } from "@/components/market/wallet-primitives";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { financeDeskHref } from "@/lib/finance-navigation";
+import { differenceAmounts, getDifferences, type Difference } from "@/lib/market-finance-receipts";
 import { ApiError } from "@/lib/api";
 import {
   getMarketFinanceCases,
@@ -26,7 +28,10 @@ export const TOPUP_RECOVERY_SECTION_ID = "market-finance-topup-recovery";
 export function focusTopupRecovery(orderId?: string) {
   const inspect = orderId ? document.getElementById(`topup-inspect-${orderId}`) : null;
   const section = inspect ?? document.getElementById(TOPUP_RECOVERY_SECTION_ID);
-  if (!section) return;
+  if (!section) {
+    window.location.assign(financeDeskHref("cases", orderId));
+    return;
+  }
   section.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
   section.focus({ preventScroll: true });
   inspect?.click();
@@ -34,12 +39,13 @@ export function focusTopupRecovery(orderId?: string) {
 
 type Group = MarketFinanceCaseSummary["groups"][number];
 
-function CaseGroup({ group, busy, openResolve, refreshKey }: {
+function CaseGroup({ group, busy, openResolve, refreshKey, initial, owner }: {
+  initial: boolean; owner: boolean;
   group: Group; busy: boolean; openResolve: (item: MarketFinanceCase) => void; refreshKey: number;
 }) {
   const { t, locale } = useLocaleText();
-  const [expanded, setExpanded] = React.useState(false);
-  const [cases, setCases] = React.useState<MarketFinanceCase[]>([]);
+  const [expanded, setExpanded] = React.useState(initial);
+  const [cases, setCases] = React.useState<(MarketFinanceCase & { difference?: Difference })[]>([]);
   const [next, setNext] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -52,7 +58,11 @@ function CaseGroup({ group, busy, openResolve, refreshKey }: {
     try {
       const page = await getMarketFinanceCases(cursor, group.code);
       if (current !== version.current) return;
-      setCases((rows) => cursor ? [...rows, ...page.items] : page.items);
+      const ids = page.items.filter(row => row.objectKind === "token_order").map(row => row.objectId);
+      const differences: Record<string, Difference> = ids.length ? await getDifferences(ids).catch(() => ({})) : {};
+      if (current !== version.current) return;
+      const items = page.items.map(row => ({ ...row, difference: differences[row.objectId] }));
+      setCases(rows => cursor ? [...rows, ...items] : items);
       setNext(page.nextCursor);
     } catch (cause) {
       if (current === version.current) setError(ownerErrorText(t, cause));
@@ -90,14 +100,22 @@ function CaseGroup({ group, busy, openResolve, refreshKey }: {
             <li key={item.id} className="grid min-w-0 gap-2 py-3 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
               <div className="grid min-w-0 gap-1">
                 {item.userEmails.length > 0 && <span className="break-all font-medium">{item.userEmails.join(" · ")}</span>}
-                {item.detailCode && <span>{codeLabel(t, "settings.marketFinance.caseDetail.", item.detailCode)}</span>}
+                <span className="break-words tabular-nums">{item.objectKind === "token_order"
+                  ? item.difference ? t(`settings.receipts.diff.${item.difference.kind}`, differenceAmounts(item.difference))
+                    : t("settings.receipts.unknown")
+                  : item.detailCode ? codeLabel(t, "settings.marketFinance.caseDetail.", item.detailCode)
+                    : codeLabel(t, "settings.marketFinance.case.", item.code)}</span>
                 <span className="break-all font-mono text-xs text-slate-600">{item.objectKind} · {item.objectId}</span>
                 <span className="text-xs text-slate-600">{t("settings.marketFinance.cases.opened", { time: ownerDateText(item.createdAt, locale) })}</span>
               </div>
-              <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" isDisabled={busy}
+              <div className="flex flex-wrap items-center gap-2">
+                {owner && item.objectKind === "token_order" && <a className="inline-flex h-9 items-center text-accent hover:underline"
+                  href={`/token-market/?view=manage&tab=audit&order=${encodeURIComponent(item.objectId)}`}>{t("settings.receipts.viewOrder")}</a>}
+                <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" isDisabled={busy}
                 onPress={() => item.objectKind === "topup" ? focusTopupRecovery(item.objectId) : openResolve(item)}>
                 {t(item.objectKind === "topup" ? "settings.marketFinance.cases.openRecovery" : "settings.marketFinance.cases.resolve")}
-              </Button>
+                </Button>
+              </div>
             </li>
           ))}
         </ul>
@@ -111,7 +129,8 @@ function CaseGroup({ group, busy, openResolve, refreshKey }: {
   );
 }
 
-export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner }: {
+export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner, initialCode, criticalOnly }: {
+  initialCode?: string; criticalOnly?: boolean;
   refreshKey: number; onChanged: () => Promise<unknown>; owner: boolean;
 }) {
   const { t } = useLocaleText();
@@ -188,6 +207,8 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner }: {
     }
   };
 
+  const groups = summary?.groups.filter(g => !criticalOnly || g.critical)
+    .sort((a, b) => Number(b.code === initialCode) - Number(a.code === initialCode));
   const goToRecovery = () => {
     setSelected(null);
     window.setTimeout(focusTopupRecovery, 0);
@@ -206,7 +227,11 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner }: {
           {t("settings.marketFinance.cases.recheck")}
         </Button>}
       </div>
-      {summary && (
+      {criticalOnly && <div className="flex flex-wrap items-center gap-3 text-sm">
+        {t("settings.receipts.onlyCritical", { n: summary?.criticalCases ?? 0 })}
+        <a className="inline-flex h-9 items-center text-accent hover:underline" href={financeDeskHref("cases")}>{t("settings.receipts.allCases")}</a>
+      </div>}
+      {summary && !criticalOnly && (
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium tabular-nums">
           {t("settings.marketFinance.cases.summary", { n: summary.openCases, u: summary.heldAccounts })}
           {summary.criticalCases > 0 && <WalletBadge tone="danger">{t("settings.marketFinance.cases.critical")} {summary.criticalCases}</WalletBadge>}
@@ -223,9 +248,9 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner }: {
           {progress.error && <p>{progress.error}</p>}
         </Alert>}
       </div>
-      {summary?.openCases === 0 && <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("settings.marketFinance.cases.empty")}</p>}
+      {groups?.length === 0 && <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("settings.marketFinance.cases.empty")}</p>}
       <ul className="grid min-w-0 gap-2">
-        {summary?.groups.map((group) => <CaseGroup key={group.code} group={group} busy={busy} openResolve={openResolve} refreshKey={refreshKey} />)}
+        {groups?.map((group) => <CaseGroup key={group.code} owner={owner} initial={group.code === initialCode} group={group} busy={busy} openResolve={openResolve} refreshKey={refreshKey} />)}
       </ul>
 
       <Modal.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open && !busy) setSelected(null); }}>

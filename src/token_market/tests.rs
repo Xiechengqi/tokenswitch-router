@@ -1937,8 +1937,9 @@ async fn a_busy_admission_holds_nothing_and_delivery_releases_capacity_once() {
     let first = admit("first", 0).unwrap();
     let err = admit("next", 0).unwrap_err();
     assert_eq!(inference::refusal_reason(&err), "market_busy");
-    let ticket = queue::QUEUE.join("b", model, 60_000).unwrap();
-    let last = queue::QUEUE.join("c", model, 60_000).unwrap();
+    let stop = Default::default();
+    let ticket = queue::QUEUE.join(&stop, "b", model, 60_000).unwrap();
+    let last = queue::QUEUE.join(&stop, "c", model, 60_000).unwrap();
     let start = Instant::now();
     assert_eq!(ticket.wait().now_or_never(), None);
     tokio::time::advance(Duration::from_millis(750)).await;

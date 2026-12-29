@@ -27,6 +27,7 @@ use tower::Service;
 
 use crate::fd::{AcceptBackoff, ListenerOperation};
 use crate::metrics::MetricsRegistry;
+use crate::shutdown;
 
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(60);
 
@@ -89,6 +90,7 @@ struct Activity {
     usage: watch::Sender<Usage>,
     metrics: Arc<HttpConnectionMetrics>,
     http1: AtomicBool,
+    flushing: Mutex<Option<Arc<shutdown::Request>>>,
 }
 
 impl Connection {
@@ -100,6 +102,7 @@ impl Connection {
                 usage,
                 metrics,
                 http1: AtomicBool::new(false),
+                flushing: Mutex::default(),
             }),
             _slot: slot,
         }
@@ -150,7 +153,7 @@ struct RequestActivity(Arc<Activity>);
 /// Hyper runs multiplexed streams and CONNECT upgrade bridges on its executor.
 /// A CONNECT stream can outlive both HTTP bodies without taking over the TCP socket.
 #[derive(Clone)]
-struct Http2Executor(Arc<Activity>);
+struct Http2Executor(Arc<Activity>, shutdown::Connection);
 
 impl<F> hyper::rt::Executor<F> for Http2Executor
 where
@@ -158,10 +161,10 @@ where
 {
     fn execute(&self, future: F) {
         let activity = self.0.start();
-        tokio::spawn(async move {
+        tokio::spawn(self.1.stream(async move {
             let _activity = activity;
             future.await;
-        });
+        }));
     }
 }
 
@@ -277,7 +280,15 @@ impl AsyncWrite for HttpSocket {
         self.stream.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let flushed = Pin::new(&mut self.stream).poll_flush(cx);
+        let activity = &self.connection.activity;
+        if matches!(flushed, Poll::Ready(Ok(())))
+            && activity.http1.load(Ordering::Relaxed)
+            && matches!(*activity.usage.borrow(), Usage::Idle(_))
+        {
+            activity.flushing.lock().unwrap().take();
+        }
+        flushed
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
@@ -304,7 +315,7 @@ async fn serve_connection(
     peer: SocketAddr,
     app: Router,
     admitted: Connection,
-    shutdown: watch::Receiver<bool>,
+    draining: shutdown::Connection,
 ) {
     let activity = admitted.activity.clone();
     let mut usage = activity.usage.subscribe();
@@ -313,11 +324,13 @@ async fn serve_connection(
         connection: admitted,
     });
     let metrics = activity.metrics.clone();
-    let builder = Builder::new(Http2Executor(activity.clone()));
+    let builder = Builder::new(Http2Executor(activity.clone(), draining.clone()));
+    let shutdown = draining.drain.clone();
     let service = service_fn(move |mut req: Request<Incoming>| {
-        let guard = activity.start();
         req.extensions_mut().insert(ConnectInfo(peer));
         let http1 = matches!(req.version(), Version::HTTP_10 | Version::HTTP_11);
+        let guard = activity.start();
+        let request = http1.then(|| draining.request());
         if http1 {
             activity.http1.store(true, Ordering::Relaxed);
         }
@@ -326,7 +339,18 @@ async fn serve_connection(
             .clone()
             .call(req.map(|body| guard.track(Body::new(body))));
         async move {
-            let response = reply.await?;
+            // HTTP/1 holds the request through both bodies. Hyper runs each
+            // HTTP/2 stream in its own scoped executor task above.
+            let response = if let Some(request) = request {
+                let response = request.scope(reply).await?;
+                if request.is_inference() {
+                    // EOF can precede the last socket write.
+                    *guard.0.flushing.lock().unwrap() = Some(request);
+                }
+                response
+            } else {
+                reply.await?
+            };
             if http1
                 && (response.status() == StatusCode::SWITCHING_PROTOCOLS
                     || (connect && response.status().is_success()))
@@ -341,7 +365,7 @@ async fn serve_connection(
     let result = tokio::select! {
         biased;
         result = &mut connection => result,
-        () = crate::wait_for_shutdown(shutdown) => {
+        () = shutdown.stop.cancelled() => {
             connection.as_mut().graceful_shutdown();
             connection.await
         }
@@ -370,13 +394,13 @@ pub async fn serve(
     app: Router,
     limit: usize,
     metrics: Arc<MetricsRegistry>,
-    shutdown: watch::Receiver<bool>,
 ) {
     let slots = Arc::new(Semaphore::new(limit));
     metrics.http_connections.update(|s| s.limit = limit);
     let mut tasks = JoinSet::new();
     let mut backoff = AcceptBackoff::default();
-    let stop = crate::wait_for_shutdown(shutdown.clone());
+    let drain = &metrics.run_health.drain;
+    let stop = drain.stop.cancelled();
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -392,7 +416,8 @@ pub async fn serve(
                 Ok((stream, peer, slot)) => {
                     backoff.reset();
                     let activity = Connection::new(metrics.http_connections.clone(), slot);
-                    tasks.spawn(serve_connection(stream, peer, app.clone(), activity, shutdown.clone()));
+                    let conn = drain.connection();
+                    tasks.spawn(conn.run(Box::pin(serve_connection(stream, peer, app.clone(), activity, conn.clone()))));
                 }
                 Err(error) => {
                     let op = ListenerOperation::HttpAccept;
@@ -403,6 +428,7 @@ pub async fn serve(
     }
     drop(listener);
     while tasks.join_next().await.is_some() {}
+    drain.wait().await;
 }
 
 #[cfg(test)]

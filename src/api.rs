@@ -95,6 +95,7 @@ use crate::scheduling_signals::{
     ShareFeedbackKind, ShareFeedbackRequest, ShareFeedbackResponse, ShareHeadroomEntry,
     ShareHeadroomRequest, ShareHeadroomResponse,
 };
+use crate::shutdown::Feed;
 use crate::store::{ShareForTest, image_result_path};
 use tower_http::cors::{Any, CorsLayer};
 
@@ -9179,7 +9180,13 @@ async fn share_edit_events(
             }
         }
     };
-    Ok(Sse::new(stream))
+    Ok(Sse::new(
+        state
+            .metrics
+            .run_health
+            .drain
+            .events(Feed::ShareEdits, stream),
+    ))
 }
 
 fn initial_share_edit_stream_events() -> [(&'static str, &'static str); 2] {
@@ -9834,11 +9841,13 @@ async fn client_chat_room_stream(
             }
         }
     };
-    Ok(Sse::new(stream).keep_alive(
-        axum::response::sse::KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
+    Ok(
+        Sse::new(state.metrics.run_health.drain.events(Feed::Chat, stream)).keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        ),
+    )
 }
 
 async fn list_chat_messages(
@@ -10693,8 +10702,10 @@ async fn admin_upgrade_stream(
             }
         }
     };
-    Ok(Sse::new(stream)
-        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok(
+        Sse::new(state.metrics.run_health.drain.events(Feed::Upgrade, stream))
+            .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))),
+    )
 }
 
 fn emit_done_if_finished(status: UpgradeStatus) -> Option<Event> {
@@ -10794,8 +10805,10 @@ async fn admin_router_log_tail(
             }
         }
     };
-    Ok(Sse::new(stream)
-        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok(
+        Sse::new(state.metrics.run_health.drain.events(Feed::LogTail, stream))
+            .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))),
+    )
 }
 
 #[derive(Default, Deserialize)]

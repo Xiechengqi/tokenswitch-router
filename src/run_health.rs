@@ -167,6 +167,7 @@ impl RunStatus {
 
 #[derive(Debug)]
 pub struct RunHealth {
+    pub(crate) drain: Arc<crate::shutdown::Drain>,
     pub shutdown: watch::Sender<bool>,
     status: Mutex<RunStatus>,
 }
@@ -174,6 +175,7 @@ pub struct RunHealth {
 impl Default for RunHealth {
     fn default() -> Self {
         Self {
+            drain: Default::default(),
             shutdown: watch::channel(false).0,
             status: Mutex::default(),
         }

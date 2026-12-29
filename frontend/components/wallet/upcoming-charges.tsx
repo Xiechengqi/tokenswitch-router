@@ -13,6 +13,7 @@ import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import { getUpcomingCharges } from "@/lib/market-wallet-api";
 import { formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { ledgerHref, shortfallAfter } from "@/lib/wallet-ledger";
+import { useHashScroll } from "@/lib/use-hash-scroll";
 
 const VISIBLE = 5;
 
@@ -49,13 +50,7 @@ export function WalletUpcomingCharges({ onTopup }: { onTopup: () => void }) {
   const plan = useUpcoming();
   const { wallet } = useMarketWalletBalance();
   const [expanded, setExpanded] = React.useState(false);
-  const visible = !!plan;
-  React.useEffect(() => {
-    // The hash can arrive before the buyer's forecast.
-    if (visible && window.location.hash === `#${WALLET_UPCOMING_ID}`) {
-      document.getElementById(WALLET_UPCOMING_ID)?.scrollIntoView({ block: "start" });
-    }
-  }, [visible]);
+  useHashScroll(WALLET_UPCOMING_ID, !!plan);
   if (!plan) return null;
 
   const { items, firstShortfallMs } = plan;

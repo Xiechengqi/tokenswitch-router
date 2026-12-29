@@ -263,9 +263,6 @@ fn budget(next: bool) -> Duration {
     Duration::from_millis(ms.clamp(0, if next { 2_000 } else { 120_000 }) as u64)
 }
 
-pub(crate) static STOP: std::sync::LazyLock<CancellationToken> =
-    std::sync::LazyLock::new(CancellationToken::new);
-
 #[derive(Clone)]
 pub(super) struct Busy;
 
@@ -321,7 +318,6 @@ impl Attempt<'_> {
             let ticket = self.ticket.as_mut().unwrap();
             tokio::select! {
                 biased;
-                _ = STOP.cancelled() => return Err(reconnecting_response(None)),
                 _ = changes.changed() => {
                     changes = route_changes(&state.proxy, route).await?;
                 }
@@ -369,8 +365,11 @@ pub(super) async fn acquire(
         Err(e) => e,
     };
     if let Some(deadline) = a.ticket.as_ref().map(|t| t.deadline)
-        && let Ok(result) =
-            tokio::time::timeout_at(deadline, a.wait(state, route, app, &mut exceeded)).await
+        && let Ok(result) = tokio::select! {
+            biased;
+            _ = state.metrics.run_health.drain.stop.cancelled() => return Err(reconnecting_response(None)),
+            result = tokio::time::timeout_at(deadline, a.wait(state, route, app, &mut exceeded)) => result,
+        }
     {
         return result.map(|permit| (permit, true)).map_err(|r| {
             if r.headers()
