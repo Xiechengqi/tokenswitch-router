@@ -2,6 +2,15 @@
 // Buyer wallet, Provider finance and wallet & trading notifications.
 
 export const marketWalletMessagesEn = {
+  "marketWallet.chainAmountMissing": "DujiaoPay hasn’t reported the amount yet. We’ll check again.",
+  "marketWallet.chainConfirming": "Payment received. Waiting for network confirmations.",
+  "marketWallet.chainCredited": "Credited {credit} after a {fee} fee.",
+  "marketWallet.chainMethod": "The token or network doesn’t match the order. Please don’t pay again.",
+  "marketWallet.chainReturned": "Payment returned. Refund reference {reference}.",
+  "marketWallet.chainShort": "The payment is short. Amount due {due}. Please don’t pay again.",
+  "marketWallet.chainTerminal": "DujiaoPay closed the order with signs of payment. We’re checking it.",
+  "marketWallet.chainWaiting": "Payment received. Waiting for network confirmations ({count}/{minimum}).",
+  "marketWallet.paymentReturned": "Payment returned",
   "marketWallet.navBalance": "Platform balance",
   "marketWallet.quotingTotal": "Calculating",
   "marketWallet.entry.holdPlaced": "Balance reserved",
@@ -113,6 +122,7 @@ export const marketWalletMessagesEn = {
   "marketNotifications.kind.share_daily_quota_low": "Daily quota is running low",
   "marketNotifications.kind.share_daily_quota_used": "Today's daily quota is used up",
   "marketNotifications.kind.token_listing_stopped": "Share stopped taking Token Market orders",
+  "marketNotifications.kind.token_offer_changed": "Your Token Market listings changed",
   "marketNotifications.kind.token_listing_resumed": "Share is taking Token Market orders again",
   "marketNotifications.kind.market_sold": "Sale notifications",
   "marketNotifications.kind.seller_income_week": "Weekly income summary",
@@ -145,6 +155,15 @@ export const marketWalletMessagesEn = {
 } as const;
 
 export const marketWalletMessagesZh = {
+  "marketWallet.chainAmountMissing": "DujiaoPay 还没提供金额。系统会再查。",
+  "marketWallet.chainConfirming": "已收到付款，等待链上确认。",
+  "marketWallet.chainCredited": "已入账 {credit}，已扣维护费 {fee}。",
+  "marketWallet.chainMethod": "币种或网络与订单不符。请勿重复付款。",
+  "marketWallet.chainReturned": "付款已退回。退款编号为 {reference}。",
+  "marketWallet.chainShort": "付款金额不足，应付 {due}。请勿重复付款。",
+  "marketWallet.chainTerminal": "DujiaoPay 已关闭订单，付款记录正在核对。",
+  "marketWallet.chainWaiting": "已收到付款，等待链上确认（{count}/{minimum}）",
+  "marketWallet.paymentReturned": "付款已退回",
   "marketWallet.navBalance": "平台余额",
   "marketWallet.quotingTotal": "计算中",
   "marketWallet.entry.holdPlaced": "余额预留",
@@ -250,6 +269,7 @@ export const marketWalletMessagesZh = {
   "marketNotifications.kind.share_daily_quota_low": "每日额度快用完",
   "marketNotifications.kind.share_daily_quota_used": "今日额度已用完",
   "marketNotifications.kind.token_listing_stopped": "Share 已停止接单",
+  "marketNotifications.kind.token_offer_changed": "Token 挂售价格或可售模型有变化",
   "marketNotifications.kind.token_listing_resumed": "Share 已恢复接单",
   "marketNotifications.kind.market_sold": "卖出通知",
   "marketNotifications.kind.seller_income_week": "每周收入汇总",

@@ -132,6 +132,12 @@ pub(super) fn notice_current_tx(
         ).map_err(db_error("verify voucher order notice")),
         "voucher_seller_changed" => super::voucher_seller_notice_current_tx(conn, item),
         "wallet_transfer_return_requested" => conn.query_row("SELECT EXISTS(SELECT 1 FROM market_transfer_returns r JOIN market_wallet_transfers t ON t.id=r.transfer_id WHERE r.id=?1 AND r.status='requested' AND t.recipient_user_id=?2)",params![field("returnId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck return request")),
+        "topup_refunded" if field("channel") == Some("dujiaopay") => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_topup_orders WHERE id=?1 AND user_id=?2
+             AND status='expired' AND refunded_at IS NOT NULL AND refund_reference=?3
+             AND ?4='topup_refunded:dujiaopay:' || id)",
+            params![field("orderId"), item.recipient_user_id, field("reference"), field("notificationEventKey")], |r|r.get(0))
+            .map_err(db_error("recheck returned chain payment")),
         "topup_duplicate_payment" | "topup_refunded" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_topup_orders o JOIN market_binance_pay_transfers t ON t.order_id=o.id
              WHERE o.id=?1 AND o.user_id=?2 AND ?3=?4 || ':' || t.account_id || ':' || t.binance_order_id
@@ -148,7 +154,7 @@ pub(super) fn notice_current_tx(
                 WHERE t.id=?1 AND t.user_id=?2 AND t.status='review_required'
                 AND (?3 IS NULL OR c.id=?3)
                 AND NOT(c.code='topup_verification_failed' AND COALESCE(c.detail_code,'') IN
-                    ('gateway_lookup_failed','gateway_status_unknown','create_result_unknown','gateway_unavailable')))",
+                    ('gateway_lookup_failed','gateway_status_unknown','create_result_unknown','gateway_unavailable','paid_confirmations_low')))",
             params![field("orderId"),item.recipient_user_id,field("reviewCaseId")],|r|r.get(0)).map_err(db_error("recheck payment review notice")),
         "wallet_low_runway" | "renewal_upcoming_shortfall" => {
             let Some(id)=field("contractId") else{return Ok(false);};
@@ -208,6 +214,11 @@ pub(super) fn notice_current_tx(
                 params![field("poolId"), now.timestamp_millis()], |r| r.get(0),
             )?)
         }
+        "share_daily_ended" if item.payload["trial"] == true => Ok(conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM share_daily_subscriptions
+             WHERE buyer_user_id=?1 AND share_id=?2 AND kind='paid' AND status!='ended')",
+            params![item.recipient_user_id, field("shareId")], |r| r.get(0),
+        )?),
         "share_daily_exit_available" => Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions
              WHERE id=?1 AND buyer_user_id=?2 AND status='active' AND exit_notice_ms IS NOT NULL)",

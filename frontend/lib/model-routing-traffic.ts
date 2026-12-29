@@ -2,7 +2,7 @@
 // executions. Everything shown is a fact the Router observed; nothing here
 // predicts where a future request will land.
 import type {
-  AgentKey, ModelRouteTrafficEvent, ModelRouteTrafficSnapshot, ModelRoutingApp,
+  AgentKey, ModelRouteAttempt, ModelRouteTrafficEvent, ModelRouteTrafficSnapshot, ModelRoutingApp,
   ModelRoutingMatchedLayer,
 } from "@/lib/types";
 import { AGENT_KEYS, isAgentKey } from "@/lib/agent-detection";
@@ -61,6 +61,15 @@ export function answerFailed(event: ModelRouteTrafficEvent) {
   return !!event.answerEnd && event.answerEnd !== "client_left";
 }
 
+/** A rejected request can fail without counting against the Share that received it. */
+export function shareAttemptFailed(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt) {
+  const { outcome, reason, statusCode } = attempt;
+  if (outcome !== "response" || reason === "quota" || reason === "tools" || reason === "rejected" || reason === "own_limit"
+    || statusCode === 400 || statusCode === 413 || statusCode === 422) return false;
+  return !!statusCode && !is2xx(statusCode)
+    || attempt.targetShareId === event.targetShareId && answerFailed(event) && event.answerEnd !== "rejected";
+}
+
 export type ProtocolTrafficSummary = { total: number; ended: number; succeeded: number; continued: number; inflight: number };
 
 /** Without `app` every protocol counts. */
@@ -103,11 +112,11 @@ export function routeShareTraffic(events: ModelRouteTrafficEvent[], routeId: str
     for (const attempt of forwarded) {
       const stats = entry(attempt.targetShareId);
       stats.forwarded += 1;
-      if (attempt.reason !== "quota" && (!is2xx(attempt.statusCode) || attempt.targetShareId === event.targetShareId && answerFailed(event))) stats.failed += 1;
+      if (shareAttemptFailed(event, attempt)) stats.failed += 1;
       if (bucket >= 0) stats.buckets[bucket] += 1;
     }
     const landed = event.targetShareId;
-    if (landed && forwarded.some(attempt => attempt.targetShareId !== landed && attempt.reason !== "quota")
+    if (landed && forwarded.some(attempt => attempt.targetShareId !== landed && shareAttemptFailed(event, attempt))
       && forwarded.length > 1 && forwarded[0].targetShareId !== landed) entry(landed).landedAfterFailure += 1;
   }
   return byShare;

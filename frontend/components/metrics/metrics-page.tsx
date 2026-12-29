@@ -66,6 +66,7 @@ import { ClockOffsetChart, type ChartState, ResourceTrendChart } from "./metrics
 import { CountersTable, MetricEventsList, ModelSubstitutionPanel, SharePerformanceTable, TopConsumersTable } from "./metrics-tables";
 import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
 import { RefusalsTable } from "./refusals-table";
+import { StoppedTasks } from "./stopped-tasks";
 
 type MetricsTab = "overview" | "host" | "router" | "clients" | "llm" | "alerts" | "events";
 
@@ -263,6 +264,7 @@ export function MetricsPage() {
   const showSkeleton = !snapshot && !series && !rangeLlm && busy === "load";
   const alertEvents = mergeMetricEvents(snapshot?.alerts, events);
   const pipeline = pipelineState(snapshot, busy === "load");
+  const headerStatus = !snapshot ? (error && busy !== "load" ? "unavailable" : "loading") : error && snapshot.status === "healthy" ? "unavailable" : snapshot.status;
   const chartState = series && pipeline !== "disabled" ? "ready" : pipeline;
   const sourceLabels: Record<string, string> = {
     host: t("metrics.tab.host"), clients: "Client", incidents: t("metrics.tab.alerts"), llm: "LLM",
@@ -274,7 +276,7 @@ export function MetricsPage() {
       <section className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <StatusChip status={error && snapshot?.status === "healthy" ? "unavailable" : snapshot?.status || "unavailable"} />
+            <StatusChip status={headerStatus} />
             <h1 className="font-display text-3xl">{t("metrics.title")}</h1>
             {chartState === "disabled" ? (
               <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-700">
@@ -662,7 +664,7 @@ function RouterTab({
   onRequeueShareControl: (operationId: string) => Promise<void> | void;
   onLoadMoreShareControl: () => Promise<void> | void;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const router = snapshot?.router;
   const routerPts = series?.router || [];
   const mainListener = router?.listenerFdErrors?.sshAccept;
@@ -670,6 +672,7 @@ function RouterTab({
   const sshFdAlert = snapshot?.incidents?.some((incident) => incident.kind === "ssh_emfile" && !incident.resolvedAt);
   return (
     <div className="grid animate-fade-in-up gap-5">
+      <StoppedTasks stoppedTasks={snapshot?.stoppedTasks} locale={locale} t={t} />
       <KpiGrid>
         <MetricKpiCard
           label={t("metrics.kpi.activeRoutes")}

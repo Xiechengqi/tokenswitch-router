@@ -32,7 +32,7 @@ const VISIBLE: &str = "WITH visible AS (
             'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
-            'token_listing_stopped', 'token_listing_resumed'
+            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
@@ -233,6 +233,7 @@ fn feed_tx(
                     | "share_daily_claim"
                     | "token_price_blocked"
                     | "token_price_up"
+                    | "token_offer_changed"
                     | "secret_exposed"
                     | "usage_high"
             ))
@@ -552,7 +553,10 @@ pub(crate) async fn store_owner_alerts(
         let level = if alert.details["ruleVersion"] == 2
             || matches!(
                 alert.kind.as_str(),
-                "fd_pressure" | "host_disk_pressure" | "host_memory_pressure"
+                "fd_pressure"
+                    | "host_disk_pressure"
+                    | "host_memory_pressure"
+                    | "router_unexpected_exit"
             ) {
             crate::notification_kinds::alert_level(&alert.kind, &alert.severity)
         } else {
@@ -625,6 +629,34 @@ mod tests {
             email: "owner@example.com",
             owner: true,
         }
+    }
+
+    #[test]
+    fn only_the_seller_sees_the_offer_change_in_service_notices() {
+        let c = memory();
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "provider",
+            buyer().user_id,
+            "token_offer_changed",
+            "token_offer",
+            "42",
+            "offer:42",
+            json!({"items":[{"model":"astra","toPpm":null,"shares":["studio-pro"]}]}),
+            "2026-12-28T18:12:00Z",
+        )
+        .unwrap();
+        let feed = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(feed.items[0].category, "service");
+        for lang in ["summaryZh", "summaryEn"] {
+            assert!(
+                feed.items[0].payload[lang]
+                    .as_str()
+                    .unwrap()
+                    .contains("studio-pro")
+            );
+        }
+        assert!(feed_tx(&c, &owner(), None).unwrap().items.is_empty());
     }
 
     fn market(conn: &Connection, user: &str, key: &str, time: &str) -> String {

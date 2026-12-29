@@ -463,9 +463,9 @@ impl ServerLogStore {
         Ok(installation_ids)
     }
 
-    pub fn spawn_maintenance(self: &Arc<Self>) {
+    pub fn spawn_maintenance(self: &Arc<Self>, health: &Arc<crate::run_health::RunHealth>) {
         let store = Arc::clone(self);
-        tokio::spawn(async move {
+        health.spawn_loop("Server log maintenance", async move {
             let mut interval = tokio::time::interval(MAINTENANCE_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {

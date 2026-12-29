@@ -10,7 +10,7 @@ import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { messages, type MessageKey } from "@/lib/i18n";
 import { notificationTypeKey } from "@/lib/user-notifications";
-import { deliveryState, providerFailureCount, type MarketNotificationDiagnostics } from "@/lib/market-notification-diagnostics";
+import { deliveryFailureCount, deliveryState, emailHealthWarning, type MarketNotificationDiagnostics } from "@/lib/market-notification-diagnostics";
 
 export function MarketNotificationDiagnosticsPanel() {
   const { locale, t } = useLocaleText();
@@ -44,18 +44,20 @@ export function MarketNotificationDiagnosticsPanel() {
     const key = notificationTypeKey(kind);
     return key === "notificationCenter.other" ? kind : t(key);
   };
+  const emailWarning = emailHealthWarning(data?.overview.emailHealth, locale);
   return <Card className="rounded-lg">
     <Card.Header className="flex-row items-start justify-between gap-4 space-y-0">
       <div className="flex min-w-0 items-center gap-1"><Card.Title>{t("settings.marketNotifications.title")}</Card.Title><InfoHint>{t("settings.marketNotifications.hint")}</InfoHint></div>
-      <Button variant="outline" onClick={() => void load()} isDisabled={loading} aria-label={t("common.reload")}>
+      <Button variant="outline" className="h-9 shrink-0" onClick={() => void load()} isDisabled={loading} aria-label={t("common.reload")}>
         {loading ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}{t("common.reload")}
       </Button>
     </Card.Header>
     <Card.Content className="grid gap-4">
+      {emailWarning ? <Alert status="warning">{emailWarning}</Alert> : null}
       {error ? <Alert status="danger">{error}</Alert> : null}
       {data ? <>
         <dl className="grid grid-cols-2 gap-3 rounded-lg bg-muted/40 p-4 lg:grid-cols-4">
-          {[[t("settings.marketNotifications.accepted"), data.overview.submissions.sent || 0], [t("settings.marketNotifications.delivered"), data.overview.provider.delivered || 0], [t("settings.marketNotifications.delayed"), data.overview.provider.delayed || 0], [t("settings.marketNotifications.failed"), providerFailureCount(data.overview.provider)]].map(([name, count]) =>
+          {[[t("settings.marketNotifications.accepted"), data.overview.submissions.sent || 0], [t("settings.marketNotifications.delivered"), data.overview.provider.delivered || 0], [t("settings.marketNotifications.delayed"), data.overview.provider.delayed || 0], [t("settings.marketNotifications.failed"), deliveryFailureCount(data.overview)]].map(([name, count]) =>
             <div key={name}><dt className="text-xs text-muted-foreground">{name}</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{count}</dd></div>)}
         </dl>
         <div className="grid gap-1 text-xs text-muted-foreground">
@@ -65,12 +67,12 @@ export function MarketNotificationDiagnosticsPanel() {
         </div>
         {data.overview.tracking.pollErrorCode ? <Alert status="warning">{data.overview.tracking.pollErrorCode} · {t("settings.marketNotifications.pollOnly")}</Alert> : null}
       </> : null}
-      <div className="flex items-center justify-between gap-3">
-        <CompactSelect value={status} onChange={(next) => { setData(null); setStatus(next); setCursors([null]); }} ariaLabel={t("notifications.status")} triggerClassName="min-w-44 text-sm"
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <CompactSelect value={status} onChange={(next) => { setData(null); setStatus(next); setCursors([null]); }} ariaLabel={t("notifications.status")} triggerClassName="h-9 min-w-44 text-sm"
           options={[{ value: "all", label: t("settings.marketNotifications.all") }, ...["accepted", "delayed", "delivered", "failed", "suppressed", "queued", "uncertain"].map((value) => ({ value, label: label(value) }))]} />
         <div className="flex gap-2">
-          <Button size="sm" variant="outline" isDisabled={loading || cursors.length === 1} onClick={() => { setData(null); setCursors((current) => current.slice(0, -1)); }}>{t("common.previous")}</Button>
-          <Button size="sm" variant="outline" isDisabled={loading || !data?.nextCursor} onClick={() => { if (data?.nextCursor) { setCursors((current) => [...current, data.nextCursor]); setData(null); } }}>{t("common.next")}</Button>
+          <Button size="sm" variant="outline" className="h-9" isDisabled={loading || cursors.length === 1} onClick={() => { setData(null); setCursors((current) => current.slice(0, -1)); }}>{t("common.previous")}</Button>
+          <Button size="sm" variant="outline" className="h-9" isDisabled={loading || !data?.nextCursor} onClick={() => { if (data?.nextCursor) { setCursors((current) => [...current, data.nextCursor]); setData(null); } }}>{t("common.next")}</Button>
         </div>
       </div>
       <div className="max-h-[32rem] overflow-auto rounded-lg border" aria-busy={loading}>

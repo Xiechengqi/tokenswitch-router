@@ -4,15 +4,15 @@
 import { normalizeCompactTierLabel, countdownStr } from "@/components/dashboard/share-dashboard-utils";
 import { dailyQuotaState, usageText } from "@/components/market/daily/model";
 import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quota";
-import type { AppLocale } from "@/lib/i18n";
+import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
   agentLayerFor, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, sharesForProtocol,
   type DraftAgentLayer, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
-import { answerFailed, is2xx, trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
+import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
 import type {
-  AgentKey, ModelRouteCooldown, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
+  AgentKey, ModelRouteAttempt, ModelRouteCooldown, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
   UserModelRoutingShareCapability,
 } from "@/lib/types";
 
@@ -35,11 +35,16 @@ export type RouteTargetView = {
   shareId: string; share?: UserModelRoutingShare; state: RouteTargetState; cooldown?: ModelRouteCooldown;
 };
 
+/** These preferences change order but always allow a last resort. */
+export function isAnswerDeferred(item?: ModelRouteCooldown): item is ModelRouteCooldown & { reason: "unfinished" | "no_response" } {
+  return item?.reason === "unfinished" || item?.reason === "no_response";
+}
+
 /** What holds `shareId` back for this rule. An account-level cooldown
  * covers every rule of the protocol, so an unsaved rule sees it too. */
 export function targetCooldown(profile: RoutingProfile | null, app: ModelRoutingApp, routeId: string, shareId: string) {
   const held = profile?.routeCooldowns?.filter(item => item.targetShareId === shareId
-    && (item.reason !== "unfinished" || item.remainingSecs > 0)) || [];
+    && (!isAnswerDeferred(item) || item.remainingSecs > 0)) || [];
   const own = held.find(item => item.routeId === routeId);
   if (own || !held.length) return own;
   const saved = [...profile!.routes, ...(profile!.agentLayers || []).flatMap(layer => layer.routes)];
@@ -52,13 +57,13 @@ export function routeTargetViews(profile: RoutingProfile | null, route: DraftMod
     if (!share) return { shareId, state: "unavailable" };
     if (!share.isOnline) return { shareId, share, state: "offline" };
     const cooldown = targetCooldown(profile, route.appType, route.clientId, shareId);
-    if ((!cooldown || cooldown.reason === "unfinished") && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
+    if ((!cooldown || isAnswerDeferred(cooldown)) && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
     return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
   });
   // Offline or cooling alternatives (and unsaved removals) can leave only
   // deferred targets. They still answer in the original order.
   if (targets.some(target => target.state === "ready")) return targets;
-  return targets.map(target => target.cooldown?.reason === "unfinished"
+  return targets.map(target => isAnswerDeferred(target.cooldown)
     ? { shareId: target.shareId, share: target.share, state: "ready" } : target);
 }
 
@@ -270,14 +275,73 @@ export function findRuleLayer(draft: RoutingDraft, routeId: string): { layer: Mo
 
 // ---- Requests ----
 
+export function gatewayRefusalKey(code?: string): MessageKey {
+  switch (code) {
+    case "user_model_route_not_configured": return "gateway.requests.noRule";
+    case "tokenswitch_content_policy_blocked": return "gateway.why.blocked";
+    case "user_model_route_unauthorized": return "gateway.why.noAccess";
+    case "user_model_route_app_unavailable": return "gateway.why.unsupported";
+    case "user_model_route_target_unavailable": return "gateway.why.unavailable";
+    default: return "gateway.why.refused";
+  }
+}
+
+export function httpFailureKey(status?: number): MessageKey {
+  switch (status) {
+    case 400: case 422: return "gateway.why.http.notAccepted";
+    case 401: return "gateway.why.http.signIn";
+    case 403: return "gateway.why.http.refused";
+    case 404: return "gateway.why.http.notFound";
+    case 408: case 504: return "gateway.why.http.timeout";
+    case 413: return "gateway.why.http.tooLarge";
+    case 429: return "gateway.why.http.limited";
+    case 503: case 529: return "gateway.why.http.unavailable";
+    default: return status && status >= 500 && status < 600 ? "gateway.why.http.error" : "gateway.why.failed";
+  }
+}
+
+const SKIP_KEYS: Record<Exclude<ModelRouteAttempt["outcome"], "response">, MessageKey> = {
+  app_unavailable: "gateway.why.skip.app_unavailable",
+  breaker_open: "gateway.why.skip.breaker_open",
+  budget_exhausted: "gateway.why.skip.budget_exhausted",
+  busy: "gateway.why.skip.busy",
+  ingress_rejected: "gateway.why.skip.ingress_rejected",
+  missing: "gateway.why.skip.missing",
+  model_blocked: "gateway.why.skip.model_blocked",
+  offline: "gateway.why.skip.offline",
+  unauthorized: "gateway.why.skip.unauthorized",
+};
+
+/** The request log and saved-rule test share the same explanations. A 2xx
+ * alone says nothing about how the answer ended. */
+export function attemptReason(
+  attempt: ModelRouteAttempt, last: boolean, share: UserModelRoutingShare | undefined,
+  t: (key: MessageKey, params?: MessageValues) => string,
+) {
+  const { reason, outcome, statusCode } = attempt;
+  let note: string;
+  if (reason === "quota") note = t(share?.myQuota ? "gateway.quota.used" : "gateway.why.quota");
+  else if (reason === "no_response") note = t("gateway.why.noResponse", { n: Math.round(attempt.durationMs / 100) / 10 });
+  else if (reason === "tools" || reason === "rejected" || reason === "own_limit") note = t(`gateway.why.${reason}`);
+  else if (reason === "busy") note = t("gateway.why.skip.busy");
+  else if (!reason && outcome !== "response" && Object.hasOwn(SKIP_KEYS, outcome)) {
+    note = t(SKIP_KEYS[outcome]);
+    // The other skip texts already say what happened next ("skipped", "not tried").
+    if (outcome !== "busy") return note;
+  }
+  else if (is2xx(statusCode)) return null;
+  else note = t(httpFailureKey(statusCode));
+  return last ? note : t("gateway.why.next", { reason: note });
+}
+
 /** The tool a request is listed under; null when none was recognised. */
 export function requestTool(event: ModelRouteTrafficEvent): AgentKey | null {
   const info = trafficAgentInfo(event);
   return info.conflict ? null : info.agentKey;
 }
 
-/** A quota switch is normal. A final 403 still counts as a failed request. */
+/** A final refusal still counts even if no Share failed. */
 export function requestHadFailure(event: ModelRouteTrafficEvent) {
   const failed = event.answerEnd ? answerFailed(event) : event.phase === "interrupted" || trafficEnded(event) && !is2xx(event.statusCode);
-  return failed || event.attempts.some(attempt => attempt.outcome === "response" && attempt.reason !== "quota" && !!attempt.statusCode && !is2xx(attempt.statusCode));
+  return failed || event.attempts.some(attempt => shareAttemptFailed(event, attempt));
 }

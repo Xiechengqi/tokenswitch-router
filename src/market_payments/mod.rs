@@ -4,6 +4,7 @@ mod buyer_view;
 mod chain_verifier;
 mod chains;
 mod channel_settings;
+mod correction;
 mod crypto;
 mod dujiaopay;
 mod owner_actions;
@@ -458,13 +459,24 @@ struct FinanceReadinessView {
 }
 
 fn stale_topup_review_count_tx(conn: &Connection) -> Result<i64, AppError> {
+    stale_topup_review_count_at_tx(conn, Utc::now())
+}
+
+pub(crate) fn stale_topup_review_count_at_tx(
+    conn: &Connection,
+    at: chrono::DateTime<Utc>,
+) -> Result<i64, AppError> {
     conn.query_row(
         "SELECT COUNT(DISTINCT topup.id) FROM market_topup_orders topup
          JOIN market_finance_reconciliation_cases review
            ON review.object_kind = 'topup' AND review.object_id = topup.id
          WHERE topup.status = 'review_required' AND review.status = 'open'
-           AND review.created_at <= ?1",
-        params![(Utc::now() - chrono::Duration::hours(24)).to_rfc3339()],
+           AND review.created_at <= CASE WHEN review.detail_code = 'paid_confirmations_low'
+             THEN ?2 ELSE ?1 END",
+        params![
+            (at - chrono::Duration::hours(24)).to_rfc3339(),
+            (at - chrono::Duration::hours(2)).to_rfc3339()
+        ],
         |row| row.get(0),
     )
     .map_err(db_error("count stale top-up reviews"))
@@ -2421,6 +2433,8 @@ fn open_reconciliation_case_detail_tx(
                AND status = 'open'
                AND (detail_code IS NULL
                     OR detail_code = ''
+                    OR (detail_code IN ('paid_confirmations_low','paid_amount_missing')
+                        AND ?4 != 'gateway_status_unknown')
                     OR (detail_code = 'gateway_status_unknown'
                         AND ?4 != 'gateway_status_unknown'))",
             params![code, object_kind, object_id, detail_code],
@@ -3166,6 +3180,7 @@ fn recovery_assessment_tx(
                         | "paid_amount_short"
                         | "paid_method_not_allowed"
                         | "paid_confirmations_low"
+                        | "paid_amount_missing"
                         | "paid_source_manual"
                 ) =>
             {
@@ -3704,6 +3719,14 @@ struct TopupView {
     created_at: String,
     auto_close_at: Option<String>,
     buyer_abandoned_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refund_reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_payable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmations: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_confirmations: Option<i64>,
     review_reason: Option<String>,
     buyer_recheck_requested_at: Option<String>,
     buyer_recheck_completed_at: Option<String>,
@@ -3742,31 +3765,17 @@ const TOPUP_VIEW_SQL: &str = "SELECT id, channel_id, amount_minor, status,
             ) THEN checkout_url ELSE NULL END,
         created_at, auto_close_at,
         buyer_abandoned_at,
-        CASE WHEN status = 'review_required' AND EXISTS (
-            SELECT 1 FROM market_finance_reconciliation_cases review
+        CASE WHEN status = 'review_required' THEN (
+            SELECT CASE
+                WHEN detail_code IN ('paid_receipt_invalid','paid_amount_short','paid_method_not_allowed',
+                    'paid_confirmations_low','paid_amount_missing') THEN detail_code
+                WHEN detail_code = 'gateway_terminal_payment_evidence' THEN 'terminal_payment_marker'
+                WHEN detail_code IN ('paid_source_manual','binance_order_type','binance_currency_mismatch',
+                    'binance_amount_mismatch','binance_outside_window','binance_payer_conflict') THEN 'paid_terms_review'
+            END FROM market_finance_reconciliation_cases review
             WHERE review.object_kind = 'topup' AND review.object_id = market_topup_orders.id
-              AND review.code = 'topup_verification_failed'
-              AND review.status = 'open'
-              AND review.detail_code = 'paid_receipt_invalid'
-        ) THEN 'paid_receipt_invalid'
-        WHEN status = 'review_required' AND EXISTS (
-            SELECT 1 FROM market_finance_reconciliation_cases review
-            WHERE review.object_kind = 'topup' AND review.object_id = market_topup_orders.id
-              AND review.code = 'topup_verification_failed'
-              AND review.status = 'open'
-              AND review.detail_code = 'gateway_terminal_payment_evidence'
-        ) THEN 'terminal_payment_marker'
-        WHEN status = 'review_required' AND EXISTS (
-            SELECT 1 FROM market_finance_reconciliation_cases review
-            WHERE review.object_kind = 'topup' AND review.object_id = market_topup_orders.id
-              AND review.code = 'topup_verification_failed'
-              AND review.status = 'open'
-              AND review.detail_code IN ('paid_amount_short', 'paid_method_not_allowed',
-                                         'paid_confirmations_low', 'paid_source_manual',
-                                         'binance_order_type', 'binance_currency_mismatch',
-                                         'binance_amount_mismatch', 'binance_outside_window',
-                                         'binance_payer_conflict')
-        ) THEN 'paid_terms_review' ELSE NULL END,
+              AND review.code = 'topup_verification_failed' AND review.status = 'open'
+        ) END,
         buyer_recheck_requested_at, buyer_recheck_completed_at, buyer_recheck_result,
         (SELECT observation.gateway_status FROM market_topup_gateway_observations observation
          WHERE observation.order_id = market_topup_orders.id
@@ -3790,7 +3799,8 @@ const TOPUP_VIEW_SQL: &str = "SELECT id, channel_id, amount_minor, status,
         gateway_expires_at, (SELECT p.received_fen FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),
         (SELECT p.review_reason FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),
         corrects_order_id, (SELECT c.id FROM market_topup_orders c
-            WHERE c.corrects_order_id = market_topup_orders.id AND c.user_id = market_topup_orders.user_id)
+            WHERE c.corrects_order_id = market_topup_orders.id AND c.user_id = market_topup_orders.user_id),
+        refund_reference, payable_amount, gateway_confirmations
      FROM market_topup_orders";
 
 fn topup_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<TopupView> {
@@ -3819,6 +3829,19 @@ fn topup_view_fields(
     status: String,
     buyer_abandoned_at: Option<String>,
 ) -> crate::db::Result<TopupView> {
+    let review_reason: Option<String> = row.get(8)?;
+    let waiting = review_reason.as_deref() == Some("paid_confirmations_low");
+    let payment_token_id: Option<String> = row.get(15)?;
+    let rail = payment_token_id.as_deref().and_then(token_rail);
+    // Neither checkout mode guarantees a unique receiving address. Show the
+    // amount due and progress, never an unreviewed transfer or its hash.
+    let review_payable = if review_reason.as_deref() == Some("paid_amount_short") {
+        row.get::<_, Option<String>>(30)?
+            .zip(rail)
+            .map(|(due, r)| format!("{due} {}", r.symbol))
+    } else {
+        None
+    };
     Ok(TopupView {
         id: row.get(0)?,
         channel_id: row.get(1)?,
@@ -3848,14 +3871,18 @@ fn topup_view_fields(
         created_at: row.get(5)?,
         auto_close_at: row.get(6)?,
         buyer_abandoned_at,
-        review_reason: row.get(8)?,
+        review_reason,
+        review_payable,
+        refund_reference: row.get(29)?,
+        confirmations: if waiting { row.get(31)? } else { None },
+        minimum_confirmations: rail.filter(|_| waiting).map(|r| r.min_confirmations),
         buyer_recheck_requested_at: row.get(9)?,
         buyer_recheck_completed_at: row.get(10)?,
         buyer_recheck_result: row.get(11)?,
         last_gateway_status: row.get(12)?,
         last_gateway_checked_at: row.get(13)?,
         order_mode: row.get(14)?,
-        payment_token_id: row.get(15)?,
+        payment_token_id,
         has_payment_instructions: row.get::<_, i64>(16)? == 1,
         local_close_reason: row.get(17)?,
         paid_at: row.get(18)?,
@@ -5354,113 +5381,118 @@ async fn create_topup(
             active_matching_topup_tx(&tx, &session.user_id, &request_fingerprint)?
         };
         let reused = !replay && prior.is_some();
-        let (id, merchant_order_id, revision, already_created, body) =
-            if let Some((id, fingerprint, merchant_order_id, revision)) = prior {
-                if fingerprint != request_fingerprint {
-                    return Err(AppError::Conflict("top-up idempotency conflict".into()));
-                }
-                let body: Option<String> = tx
-                    .query_row(
-                        "SELECT create_request_body FROM market_topup_orders WHERE id = ?1",
-                        params![id],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error("read frozen top-up request"))?;
-                (
-                    id,
-                    merchant_order_id,
-                    revision,
-                    true,
-                    body.map(String::into_bytes),
+        let (id, merchant_order_id, revision, already_created, body) = if let Some((
+            id,
+            fingerprint,
+            merchant_order_id,
+            revision,
+        )) = prior
+        {
+            if fingerprint != request_fingerprint {
+                return Err(AppError::Conflict("top-up idempotency conflict".into()));
+            }
+            let body: Option<String> = tx
+                .query_row(
+                    "SELECT create_request_body FROM market_topup_orders WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
                 )
-            } else {
-                if mode == "enabled" && (!MARKET_WALLET_CUTOVER_IMPLEMENTED || !cutover_approved) {
-                    return Err(AppError::ServiceUnavailable(
-                        "platform wallet cutover has not been approved".into(),
-                    ));
-                }
-                if !user_topup_allowed(&mode, owner, cutover_approved) {
-                    return Err(AppError::ServiceUnavailable(
-                        "platform wallet top-up is not enabled".into(),
-                    ));
-                }
-                crate::market_reconcile::ensure_finance_scopes_safe_tx(
-                    &tx,
-                    &[crate::market_reconcile::FinanceScope::User(
-                        &session.user_id,
-                    )],
-                )?;
-                require_new_topups_open_tx(&tx)?;
-                let channel = topup_channel_tx(&tx, &input.channel_id, owner)?;
-                quotes::validate_current_tx(&tx, &quote, &channel, &now())?;
-                quotes::validate_method(&channel, input.token_id.as_deref())?;
-                ensure_pending_topup_capacity_tx(&tx, &session.user_id)?;
-                let recent: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM market_topup_orders
-                     WHERE user_id = ?1 AND created_at >= ?2",
-                        params![
-                            session.user_id,
-                            (Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
-                        ],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error("count recent top-ups"))?;
-                if recent >= MAX_TOPUPS_PER_HOUR {
-                    return Err(AppError::TooManyRequests(
-                        "top-up rate limit reached".into(),
-                    ));
-                }
-                if !state.market_payments.allow_topup_ip(client_ip) {
-                    return Err(AppError::TooManyRequests(
-                        "top-up IP rate limit reached".into(),
-                    ));
-                }
-                crate::market_risk::require_topup_admission_tx(
-                    &tx,
+                .map_err(db_error("read frozen top-up request"))?;
+            (
+                id,
+                merchant_order_id,
+                revision,
+                true,
+                body.map(String::into_bytes),
+            )
+        } else {
+            if mode == "enabled" && (!MARKET_WALLET_CUTOVER_IMPLEMENTED || !cutover_approved) {
+                return Err(AppError::ServiceUnavailable(
+                    "platform wallet cutover has not been approved".into(),
+                ));
+            }
+            if !user_topup_allowed(&mode, owner, cutover_approved) {
+                return Err(AppError::ServiceUnavailable(
+                    "platform wallet top-up is not enabled".into(),
+                ));
+            }
+            crate::market_reconcile::ensure_finance_scopes_safe_tx(
+                &tx,
+                &[crate::market_reconcile::FinanceScope::User(
                     &session.user_id,
-                    &input.channel_id,
-                    quote.pay_minor,
-                    &now(),
-                )?;
-                // R6: one payable order. Capacity is checked first, so a
-                // superseded order never makes this creation fail; superseded
-                // orders keep reconciling and still credit late payments.
-                supersede_payable_topups_tx(&tx, &session.user_id, &now())?;
-                let id = Uuid::new_v4().to_string();
-                let merchant_order_id = format!("router-{}", Uuid::new_v4().simple());
-                let (success_url, cancel_url) = topup_return_urls(&topup_base_url(&state), &id);
-                let body = dujiaopay::create_order_body(&dujiaopay::CreateOrderInput {
-                    merchant_order_id: &merchant_order_id,
-                    amount_minor: quote.pay_minor,
-                    allowed_methods: &channel.allowed_methods,
-                    fixed_token_id: input.token_id.as_deref(),
-                    success_url: &success_url,
-                    cancel_url: &cancel_url,
-                    metadata: Some(serde_json::json!({
-                        "router_order_id": id,
-                        "user_ref": user_reference(&session.user_id),
-                    })),
-                })?;
-                let loaded = load_revision(
-                    &tx,
-                    &state.market_payments,
-                    &input.channel_id,
-                    channel.revision,
-                )?;
-                let created_at = Utc::now();
-                let time = created_at.to_rfc3339();
-                let fixed_rail = input.token_id.as_deref().and_then(token_rail);
-                tx.execute(
+                )],
+            )?;
+            require_new_topups_open_tx(&tx)?;
+            let channel = topup_channel_tx(&tx, &input.channel_id, owner)?;
+            quotes::validate_current_tx(&tx, &quote, &channel, &now())?;
+            quotes::validate_method(&channel, input.token_id.as_deref())?;
+            ensure_pending_topup_capacity_tx(&tx, &session.user_id)?;
+            let recent: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM market_topup_orders
+                     WHERE user_id = ?1 AND created_at >= ?2",
+                    params![
+                        session.user_id,
+                        (Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(db_error("count recent top-ups"))?;
+            if recent >= MAX_TOPUPS_PER_HOUR {
+                return Err(AppError::TooManyRequests(
+                    "top-up rate limit reached".into(),
+                ));
+            }
+            if !state.market_payments.allow_topup_ip(client_ip) {
+                return Err(AppError::TooManyRequests(
+                    "top-up IP rate limit reached".into(),
+                ));
+            }
+            crate::market_risk::require_topup_admission_tx(
+                &tx,
+                &session.user_id,
+                &input.channel_id,
+                quote.pay_minor,
+                &now(),
+            )?;
+            // R6: one payable order. Capacity is checked first, so a
+            // superseded order never makes this creation fail; superseded
+            // orders keep reconciling and still credit late payments.
+            supersede_payable_topups_tx(&tx, &session.user_id, &now())?;
+            let id = Uuid::new_v4().to_string();
+            let merchant_order_id = format!("router-{}", Uuid::new_v4().simple());
+            let (success_url, cancel_url) = topup_return_urls(&topup_base_url(&state), &id);
+            let body = dujiaopay::create_order_body(&dujiaopay::CreateOrderInput {
+                merchant_order_id: &merchant_order_id,
+                amount_minor: quote.pay_minor,
+                allowed_methods: &channel.allowed_methods,
+                fixed_token_id: input.token_id.as_deref(),
+                success_url: &success_url,
+                cancel_url: &cancel_url,
+                metadata: Some(serde_json::json!({
+                    "router_order_id": id,
+                    "user_ref": user_reference(&session.user_id),
+                })),
+            })?;
+            let loaded = load_revision(
+                &tx,
+                &state.market_payments,
+                &input.channel_id,
+                channel.revision,
+            )?;
+            let created_at = Utc::now();
+            let time = created_at.to_rfc3339();
+            let fixed_rail = input.token_id.as_deref().and_then(token_rail);
+            tx.execute(
                     "INSERT INTO market_topup_orders (
                     id, user_id, channel_id, channel_revision, merchant_fingerprint,
                     merchant_order_id, idempotency_key, request_fingerprint, amount_minor,
                     status, created_at, updated_at, next_reconcile_at, auto_close_at,
                     create_request_body, order_mode, gateway_token_id, gateway_chain,
                     credit_amount_minor, platform_fee_minor, platform_fee_rate_bps,
-                    wallet_policy_version, gateway_cost_minor, quote_id
+                    wallet_policy_version, gateway_cost_minor, quote_id, cost_rate_bps, fixed_cost_minor
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'creating', ?10, ?10, ?11, ?12,
-                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                     params![
                         id,
                         session.user_id,
@@ -5485,12 +5517,14 @@ async fn create_topup(
                         quote.fee_bps,
                         quote.policy_version,
                         quote.gateway_cost_minor,
-                        quote.id
+                        quote.id,
+                        channel.cost_rate_bps,
+                        channel.fixed_cost_minor
                     ],
                 )
                 .map_err(db_error("insert top-up order"))?;
-                (id, merchant_order_id, channel.revision, false, Some(body))
-            };
+            (id, merchant_order_id, channel.revision, false, Some(body))
+        };
         let loaded = load_revision(&tx, &state.market_payments, &input.channel_id, revision)?;
         let existing_view = already_created
             .then(|| read_topup(&tx, &id, &session.user_id))
@@ -5633,13 +5667,18 @@ fn receipt_fingerprint(merchant: &str, order: &GatewayOrder) -> Result<String, A
     {
         return Err(AppError::Conflict("DujiaoPay payment needs review".into()));
     }
-    let source = format!(
-        "{merchant}:{}:{}:{}",
+    Ok(chain_fingerprint(
+        merchant,
         chain.unwrap(),
         token.unwrap(),
-        tx_id.unwrap()
-    );
-    Ok(hex::encode(Sha256::digest(source.as_bytes())))
+        tx_id.unwrap(),
+    ))
+}
+
+fn chain_fingerprint(merchant: &str, chain: &str, token: &str, tx_id: &str) -> String {
+    hex::encode(Sha256::digest(format!(
+        "{merchant}:{chain}:{token}:{tx_id}"
+    )))
 }
 
 fn valid_positive_decimal(value: &str) -> bool {
@@ -5872,6 +5911,37 @@ fn restore_verified_checkout_tx(
     Ok(())
 }
 
+fn ensure_unused_receipt_tx(
+    conn: &Connection,
+    order_id: &str,
+    chain: &str,
+    tx_id: &str,
+    fingerprint: &str,
+) -> Result<(), AppError> {
+    let canonical = if chain == "solana" {
+        tx_id.to_owned()
+    } else {
+        tx_id.to_ascii_lowercase()
+    };
+    let existing_receipt = conn
+        .query_row(
+            "SELECT order_id FROM market_topup_receipts WHERE receipt_fingerprint = ?1 OR (chain=?2
+                AND (CASE WHEN chain='solana' THEN tx_id ELSE lower(tx_id) END)=?3) LIMIT 1",
+            params![fingerprint, chain, canonical],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_error("check DujiaoPay receipt reuse"))?;
+    if let Some(existing) = existing_receipt {
+        return Err(if existing == order_id {
+            AppError::Internal("top-up receipt exists without credited order".into())
+        } else {
+            AppError::Conflict("DujiaoPay receipt was already used".into())
+        });
+    }
+    Ok(())
+}
+
 fn validate_paid_order_tx(
     conn: &Connection,
     order_id: &str,
@@ -5910,26 +5980,18 @@ fn validate_paid_order_tx(
             "DujiaoPay order identity mismatch".into(),
         ));
     }
-    if status == "credited" {
+    if status == "credited" || owner_payment_resolved_tx(conn, order_id)? {
         return Ok(None);
     }
     validate_paid_terms_tx(conn, order_id, loaded, gateway)?;
     let fingerprint = receipt_fingerprint(&loaded.merchant_fingerprint, gateway)?;
-    let existing_receipt = conn
-        .query_row(
-            "SELECT order_id FROM market_topup_receipts WHERE receipt_fingerprint = ?1 OR (chain=?2 AND token_id=?3 AND (CASE WHEN chain='solana' THEN tx_id ELSE lower(tx_id) END)=?4) LIMIT 1",
-            params![fingerprint,gateway.chain,gateway.token_id,gateway.tx_id.as_deref().map(|s|if gateway.chain.as_deref()==Some("solana"){s.to_owned()}else{s.to_ascii_lowercase()})],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(db_error("check DujiaoPay receipt reuse"))?;
-    if let Some(existing) = existing_receipt {
-        return Err(if existing == order_id {
-            AppError::Internal("top-up receipt exists without credited order".into())
-        } else {
-            AppError::Conflict("DujiaoPay receipt was already used".into())
-        });
-    }
+    ensure_unused_receipt_tx(
+        conn,
+        order_id,
+        gateway.chain.as_deref().unwrap_or_default(),
+        gateway.tx_id.as_deref().unwrap_or_default(),
+        &fingerprint,
+    )?;
     // A journal without a credited order is an invariant failure. Detect it
     // before inserting a receipt, because the webhook caller may persist a
     // review state after a validation conflict in this same transaction.
@@ -6092,6 +6154,8 @@ fn compatible_paid_hold_ids_tx(
             || !matches!(
                 detail.as_str(),
                 "gateway_terminal_payment_evidence"
+                    | "paid_confirmations_low"
+                    | "paid_amount_missing"
                     | "independent_chain_evidence_required"
                     | "topup_velocity_exceeded"
                     | "topup_circuit_open"
@@ -6172,8 +6236,9 @@ fn hold_topup_verification_failure_tx(
     )?;
     conn.execute(
         "UPDATE market_topup_orders SET status = 'review_required', updated_at = ?2
-         WHERE id = ?1 AND status != 'credited'",
-        params![order_id, time],
+         WHERE id = ?1 AND status != 'credited'
+           AND (status != 'review_required' OR ?3 NOT IN ('paid_confirmations_low','paid_amount_missing'))",
+        params![order_id, time, detail_code],
     )
     .map_err(db_error("hold top-up verification failure"))?;
     Ok(())
@@ -6185,7 +6250,7 @@ fn persist_signed_event_tx(
     merchant_fingerprint: &str,
     event: &WebhookEvent,
     time: &str,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let inserted = conn
         .execute(
             "INSERT OR IGNORE INTO market_topup_events (
@@ -6221,7 +6286,19 @@ fn persist_signed_event_tx(
             ));
         }
     }
-    Ok(())
+    // Later refunds and unknown events still need the owner's attention.
+    let settled =
+        is_order_lifecycle_event(&event.event_type) && owner_payment_resolved_tx(conn, order_id)?;
+    if settled {
+        mark_event_tx(
+            conn,
+            merchant_fingerprint,
+            &event.event_id,
+            "processed",
+            time,
+        )?;
+    }
+    Ok(settled)
 }
 
 fn benign_progress_review_case_tx(
@@ -6607,7 +6684,85 @@ fn bound_webhook_order_tx(
     .map_err(db_error("bind DujiaoPay webhook"))
 }
 
+fn is_order_lifecycle_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "order.created"
+            | "order.method_selected"
+            | "order.confirming"
+            | "order.paid"
+            | "order.expired"
+            | "order.cancelled"
+            | "order.canceled"
+    )
+}
+
+/// A refund belongs to the order that credited the wallet, which may be a
+/// correction. A payment the owner already returned credited nothing.
+fn record_gateway_refund_tx(
+    conn: &Connection,
+    order_id: &str,
+    merchant_fingerprint: &str,
+    event_id: &str,
+    time: &str,
+) -> Result<bool, AppError> {
+    let credited: Option<String> = conn
+        .query_row(
+            "SELECT id FROM market_topup_orders
+             WHERE (id = ?1 OR corrects_order_id = ?1) AND status = 'credited'
+             ORDER BY id = ?1 DESC LIMIT 1",
+            params![order_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error("find credited top-up"))?;
+    if credited.is_none() && owner_payment_resolved_tx(conn, order_id)? {
+        mark_event_tx(conn, merchant_fingerprint, event_id, "processed", time)?;
+        return Ok(false);
+    }
+    let order_id = credited.as_deref().unwrap_or(order_id);
+    open_reconciliation_case_tx(conn, "external_refund_recorded", "topup", order_id, time)?;
+    conn.execute(
+        "UPDATE market_topup_orders SET status = 'review_required', updated_at = ?2
+         WHERE id = ?1 AND status != 'credited'",
+        params![order_id, time],
+    )
+    .map_err(db_error("hold top-up for refund review"))?;
+    mark_event_tx(
+        conn,
+        merchant_fingerprint,
+        event_id,
+        "review_required",
+        time,
+    )?;
+    enqueue_owner_signal_tx(
+        conn,
+        "gateway_external_refund",
+        "topup",
+        order_id,
+        serde_json::json!({ "orderId": order_id }),
+        time,
+    )?;
+    Ok(true)
+}
+
+// Ordinary expired orders still accept late payments. An owner outcome is final.
+fn owner_payment_resolved_tx(conn: &Connection, order_id: &str) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_topup_orders WHERE id=?1 AND refunded_at IS NOT NULL)
+            OR EXISTS(SELECT 1 FROM market_topup_orders WHERE corrects_order_id=?1)
+            OR EXISTS(SELECT 1 FROM market_topup_owner_actions WHERE order_id=?1
+                AND action='credit_manual_claim' AND reason_code='owner_chain_credit')",
+        params![order_id],
+        |r| r.get(0),
+    )
+    .map_err(db_error("check owner payment outcome"))
+}
+
 fn queue_webhook_hint_tx(conn: &Connection, order_id: &str, time: &str) -> Result<bool, AppError> {
+    if owner_payment_resolved_tx(conn, order_id)? {
+        return Ok(false);
+    }
     let next_hint =
         (Utc::now() + chrono::Duration::seconds(WEBHOOK_HINT_COOLDOWN_SECS)).to_rfc3339();
     let recovery_until =
@@ -6632,6 +6787,9 @@ fn queue_signed_event_reconcile_tx(
     order_id: &str,
     time: &str,
 ) -> Result<(), AppError> {
+    if owner_payment_resolved_tx(conn, order_id)? {
+        return Ok(());
+    }
     let recovery_until =
         (Utc::now() + chrono::Duration::seconds(WEBHOOK_HINT_RECOVERY_SECS)).to_rfc3339();
     conn.execute(
@@ -6687,7 +6845,8 @@ fn record_gateway_terms_tx(
              pay_address = COALESCE(?4, pay_address),
              payable_amount = COALESCE(?5, payable_amount),
              fx_rate = COALESCE(?6, fx_rate),
-             gateway_expires_at = COALESCE(?7, gateway_expires_at)
+             gateway_expires_at = COALESCE(?7, gateway_expires_at),
+             gateway_confirmations = ?8
          WHERE id = ?1",
         params![
             order_id,
@@ -6702,7 +6861,8 @@ fn record_gateway_terms_tx(
             gateway.pay_address,
             gateway.payable_amount,
             gateway.fx_rate,
-            gateway.expires_at
+            gateway.expires_at,
+            gateway.confirmations
         ],
     )
     .map_err(db_error("record gateway payment terms"))?;
@@ -7064,19 +7224,19 @@ async fn dujiaopay_webhook(
     }
     let (order_id, revision) = bound;
     let time = now();
-    persist_signed_event_tx(&tx, &order_id, &loaded.merchant_fingerprint, &event, &time)?;
+    let settled =
+        persist_signed_event_tx(&tx, &order_id, &loaded.merchant_fingerprint, &event, &time)?;
     if let Some(current_revision) = verified_current_revision {
         mark_channel_webhook_verified_tx(&tx, &channel_id, current_revision, &time)?;
     }
+    if settled {
+        tx.commit()
+            .map_err(db_error("record settled order event"))?;
+        return Ok(Json(serde_json::json!({"accepted": true})));
+    }
     let mut review_required = false;
     match event.event_type.as_str() {
-        "order.created"
-        | "order.method_selected"
-        | "order.confirming"
-        | "order.paid"
-        | "order.expired"
-        | "order.cancelled"
-        | "order.canceled" => {
+        kind if is_order_lifecycle_event(kind) => {
             // Signed callbacks can arrive before the create API returns. Their
             // order ID is a recovery locator, never evidence of payment.
             match bind_signed_gateway_order_tx(
@@ -7134,35 +7294,13 @@ async fn dujiaopay_webhook(
             }
         }
         "refund.recorded" => {
-            open_reconciliation_case_tx(
+            review_required = record_gateway_refund_tx(
                 &tx,
-                "external_refund_recorded",
-                "topup",
                 &order_id,
-                &time,
-            )?;
-            tx.execute(
-                "UPDATE market_topup_orders SET status = 'review_required', updated_at = ?2
-                 WHERE id = ?1 AND status != 'credited'",
-                params![order_id, time],
-            )
-            .map_err(db_error("hold top-up for refund review"))?;
-            mark_event_tx(
-                &tx,
                 &loaded.merchant_fingerprint,
                 &event.event_id,
-                "review_required",
                 &time,
             )?;
-            enqueue_owner_signal_tx(
-                &tx,
-                "gateway_external_refund",
-                "topup",
-                &order_id,
-                serde_json::json!({ "orderId": order_id }),
-                &time,
-            )?;
-            review_required = true;
         }
         _ => {
             // An unrecognized signed event is kept as evidence (it still
@@ -7260,7 +7398,8 @@ fn pending_topups_tx(conn: &Connection) -> Result<Vec<PendingTopup>, AppError> {
                 (buyer_abandoned_at IS NOT NULL OR cancel_requested_at IS NOT NULL)
          FROM market_topup_orders
          WHERE COALESCE(next_reconcile_at, updated_at) <= ?1
-           AND local_close_reason IS NULL
+           AND local_close_reason IS NULL AND refunded_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM market_topup_orders c WHERE c.corrects_order_id = market_topup_orders.id)
            AND channel_id IN (SELECT id FROM market_payment_channels WHERE gateway_kind='dujiaopay')
            AND status IN ('created', 'creating', 'create_unknown', 'pending', 'verifying',
                           'expired', 'cancelled', 'review_required')
@@ -7301,6 +7440,9 @@ fn pending_topups_tx(conn: &Connection) -> Result<Vec<PendingTopup>, AppError> {
 }
 
 fn claim_reconciliation_tx(conn: &Connection, order_id: &str) -> Result<bool, AppError> {
+    if owner_payment_resolved_tx(conn, order_id)? {
+        return Ok(false);
+    }
     let time = now();
     let leased_until = (Utc::now() + chrono::Duration::seconds(RECONCILE_LEASE_SECS)).to_rfc3339();
     let changed = conn
@@ -7321,12 +7463,20 @@ fn finish_reconciliation_tx(
     order_id: &str,
     had_hint: bool,
 ) -> Result<(), AppError> {
-    let (status, created_at, hint_reconcile_until): (String, String, Option<String>) = conn
+    let (status, created_at, hint_reconcile_until, retry_terms): (
+        String,
+        String,
+        Option<String>,
+        bool,
+    ) = conn
         .query_row(
-            "SELECT status, created_at, hint_reconcile_until
+            "SELECT status, created_at, hint_reconcile_until, EXISTS (
+                SELECT 1 FROM market_finance_reconciliation_cases WHERE object_kind='topup'
+                AND object_id=?1 AND status='open' AND code='topup_verification_failed'
+                AND detail_code IN ('paid_confirmations_low','paid_amount_missing'))
              FROM market_topup_orders WHERE id = ?1",
             params![order_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(db_error("read reconciled top-up state"))?;
     if status == "credited" {
@@ -7349,6 +7499,8 @@ fn finish_reconciliation_tx(
         } else {
             86_400
         }
+    } else if status == "review_required" && retry_terms {
+        if age < 7200 { 30 } else { 300 }
     } else if status == "review_required" {
         86_400
     } else if age < 3_600 {
@@ -7735,6 +7887,9 @@ fn hold_paid_review_tx(
     time: &str,
 ) -> Result<(), AppError> {
     hold_topup_verification_failure_tx(conn, order_id, detail, time)?;
+    if detail == "paid_confirmations_low" {
+        return Ok(());
+    }
     if matches!(detail, "paid_source_manual" | "paid_amount_short") {
         enqueue_owner_signal_tx(
             conn,
@@ -7805,6 +7960,9 @@ async fn reconcile_one_topup(state: &ServerState, pending: PendingTopup) -> Resu
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin top-up reconciliation"))?;
+    if owner_payment_resolved_tx(&tx, &pending.id)? {
+        return Ok(());
+    }
     if let Err(error) = validate_gateway_identity_tx(
         &tx,
         &pending.id,
@@ -7963,6 +8121,9 @@ fn note_reconcile_failure_tx(
     order_id: &str,
     code: &str,
 ) -> Result<(), AppError> {
+    if owner_payment_resolved_tx(conn, order_id)? {
+        return Ok(());
+    }
     conn.execute(
         "UPDATE market_topup_orders SET reconcile_failures = reconcile_failures + 1 WHERE id = ?1",
         params![order_id],
@@ -8001,8 +8162,15 @@ pub async fn run_service(
     // Binance Pay polls each receiving account's history on its own task;
     // the requests go through each account's proxy and must never hold up
     // DujiaoPay reconciliation.
-    let perpay_task = tokio::spawn(perpay::run(state.clone(), shutdown.clone()));
-    let binance_task = tokio::spawn(binance_pay::run_poller(state.clone(), shutdown.clone()));
+    let health = &state.metrics.run_health;
+    let perpay_task = health.spawn_loop(
+        "PerPay reconciliation",
+        perpay::run(state.clone(), shutdown.clone()),
+    );
+    let binance_task = health.spawn_loop(
+        "Binance Pay reconciliation",
+        binance_pay::run_poller(state.clone(), shutdown.clone()),
+    );
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut audit_interval = tokio::time::interval(std::time::Duration::from_secs(3_600));
@@ -8010,7 +8178,7 @@ pub async fn run_service(
     // Sweeps page through the gateway with deliberate pauses. They run on
     // their own task so that a long sweep never delays top-up reconciliation
     // or a webhook wakeup.
-    let sweep_task = tokio::spawn({
+    let sweep_task = health.spawn_loop("Payment sweeps", {
         let state = state.clone();
         let mut shutdown = shutdown.clone();
         async move {
@@ -8026,14 +8194,17 @@ pub async fn run_service(
             }
         }
     });
-    let voucher_task = tokio::spawn(crate::market_vouchers::run_housekeeping(
-        state.store.clone(),
-        state.market_payments.clone(),
-        shutdown.clone(),
-    ));
+    let voucher_task = health.spawn_loop(
+        "Voucher maintenance",
+        crate::market_vouchers::run_housekeeping(
+            state.store.clone(),
+            state.market_payments.clone(),
+            shutdown.clone(),
+        ),
+    );
     // Income settlement must not wait behind slow or unavailable payment
     // gateways. This task only performs bounded local ledger transactions.
-    let earnings_task = tokio::spawn({
+    let earnings_task = health.spawn_loop("Earnings settlement", {
         let state = state.clone();
         let mut shutdown = shutdown.clone();
         async move {
@@ -8177,7 +8348,7 @@ async fn run_finance_audit(state: &ServerState) {
     };
     match stale_reviews {
         Ok(count) if count > 0 => {
-            tracing::warn!(count, "market top-ups need owner review for over 24 hours")
+            tracing::warn!(count, "market top-up reviews overdue")
         }
         Err(_) => tracing::warn!("market top-up review age check unavailable"),
         _ => {}
@@ -9122,6 +9293,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stale_topup_review_count_tx(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn confirmation_and_amount_holds_clear_only_after_a_full_paid_check() {
+        for detail in ["paid_confirmations_low", "paid_amount_missing"] {
+            let c = memory();
+            fixture_revision(&c, 1);
+            fixture_topup(&c, "order-1", "router-test", "pending", 1);
+            let mut gateway = paid_order("router-test", "chain-hash");
+            if detail == "paid_confirmations_low" {
+                gateway.confirmations = Some(12);
+            } else {
+                gateway.settled_amount = None;
+            }
+            let apply = |g: &GatewayOrder| {
+                apply_paid_order_tx(&c, "order-1", "channel", 1, &loaded(), &event(g), g)
+            };
+            assert_eq!(
+                paid_review_detail(&apply(&gateway).unwrap_err()),
+                Some(detail)
+            );
+            record_gateway_terms_tx(&c, "order-1", &gateway).unwrap();
+            let at = Utc::now();
+            hold_paid_review_tx(&c, "order-1", detail, &at.to_rfc3339()).unwrap();
+            let view = read_topup(&c, "order-1", "buyer").unwrap();
+            assert_eq!(view.review_reason.as_deref(), Some(detail));
+            assert!(!view.buyer_view.can_pay);
+            if detail == "paid_confirmations_low" {
+                assert_eq!(
+                    (view.confirmations, view.minimum_confirmations),
+                    (Some(12), Some(19))
+                );
+                assert_eq!(
+                    stale_topup_review_count_at_tx(&c, at + chrono::Duration::minutes(119))
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    stale_topup_review_count_at_tx(&c, at + chrono::Duration::minutes(121))
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    c.query_row("SELECT COUNT(*) FROM market_notification_outbox", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+            }
+            assert!(apply(&gateway).is_err());
+            gateway.confirmations = Some(19);
+            gateway.settled_amount = Some("1.00".into());
+            apply(&gateway).unwrap();
+            apply(&gateway).unwrap();
+            assert!(!topup_has_manual_hold_tx(&c, "order-1").unwrap());
+            assert_eq!(
+                read_topup(&c, "order-1", "buyer").unwrap().status,
+                "credited"
+            );
+            assert_eq!(
+                crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
+                0
+            );
+        }
     }
 
     #[test]

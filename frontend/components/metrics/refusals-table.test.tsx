@@ -37,6 +37,17 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.doesNotMatch(html, /gpt-6\.3-astra/);
   });
 
+  test(`refusals explain delivery and upstream failures in ${locale}`, () => {
+    const codes = [
+      "incomplete_response", "invalid_stream", "invalid_response_body", "stream_error", "deadline",
+      "rejected", "upstream_error", "upstream_timeout", "outcome_unknown", "missing_usage", "conflicting_receipt",
+    ];
+    const html = render(locale, codes.map((reason, i) => ({ ...row, model: `model-${i}`, reason })));
+    assert.ok(html.includes(zh ? "响应未完整送达" : "Incomplete delivery"));
+    assert.doesNotMatch(html, />其他<|>Other</);
+    for (const code of codes) assert.ok(!html.includes(code));
+  });
+
   test(`refusal reasons never expose unknown codes in ${locale}`, () => {
     const html = render(locale, ["account_busy", "not_listed", "new_unknown_reason"].map(
       (reason, i) => ({ ...row, model: `model-${i}`, reason }),

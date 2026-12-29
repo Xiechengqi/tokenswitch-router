@@ -1084,6 +1084,7 @@ pub struct AppStore {
     pub agent_audit: Arc<crate::agent_audit::AgentAuditRuntime>,
     database_health: DatabaseHealthHandle,
     database_sync: DatabaseSyncHandle,
+    pub(crate) platform_email: Arc<crate::email_health::PlatformEmail>,
     auth_email_send_locks: Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>,
     pub(crate) market_email: Arc<String>,
     ip_hash_salt: Arc<String>,
@@ -1951,6 +1952,7 @@ impl AppStore {
             agent_audit: Arc::new(agent_audit),
             database_health,
             database_sync,
+            platform_email: Arc::default(),
             auth_email_send_locks: Arc::new(Mutex::new(HashMap::new())),
             ip_hash_salt: Arc::new(salt),
             geo_lookup_base_url: Arc::new("https://ip.im".to_string()),
@@ -2234,6 +2236,7 @@ impl AppStore {
             agent_audit: Arc::new(agent_audit),
             database_health,
             database_sync,
+            platform_email: Arc::default(),
             auth_email_send_locks: Arc::new(Mutex::new(HashMap::new())),
             ip_hash_salt: Arc::new(salt),
             geo_lookup_base_url: Arc::new("https://ip.im".to_string()),
@@ -7451,8 +7454,15 @@ impl AppStore {
 
         let code = generate_numeric_code(AUTH_CODE_DIGITS);
         let resend = resend.ok_or_else(|| AppError::Internal("resend is not configured".into()))?;
-        let provider_message_id =
-            send_login_code_email(resend, config, &email, &code, config.auth_code_ttl_secs).await?;
+        let provider_message_id = send_login_code_email(
+            &self.platform_email,
+            resend,
+            config,
+            &email,
+            &code,
+            config.auth_code_ttl_secs,
+        )
+        .await?;
 
         let issued_at = Utc::now();
         let code_hash = hash_token(&format!("{email}:{code}"));
@@ -9825,6 +9835,7 @@ impl AppStore {
             active_requests,
             active_requests_by_app: BTreeMap::new(),
             active_requests_by_user: BTreeMap::new(),
+            output_tps_10m_by_app: BTreeMap::new(),
             tokens_used_by_app,
             requests_count_by_app,
             availability_24h: summary.availability,
@@ -14248,6 +14259,7 @@ impl AppStore {
             health_timeline_by_installation,
             health_minutes_by_installation,
             recent_logs,
+            mut throughput_by_share,
             recent_model_health_checks,
             model_health_by_share,
             model_health_status_by_share,
@@ -14318,6 +14330,7 @@ impl AppStore {
                 list_installation_health_timeline_24h(&conn, now)?,
                 installation_health_minutes_24h(&conn)?,
                 list_recent_share_request_logs(&conn, SHARE_REQUEST_LOG_RECOVERY_LIMIT)?,
+                share_output_throughput(&conn, now.timestamp())?,
                 list_recent_share_model_health_checks(&conn, SHARE_MODEL_HEALTH_CHECK_LIMIT)?,
                 list_model_health_summaries(&conn)?,
                 statuses,
@@ -14528,6 +14541,9 @@ impl AppStore {
                     .unwrap_or_default();
                 let (tokens_used_by_app, requests_count_by_app) =
                     authoritative_share_usage_by_app(&share);
+                let output_tps_10m_by_app = throughput_by_share
+                    .remove(&share.share_id)
+                    .unwrap_or_default();
                 let recent_requests = logs_by_share
                     .get(&share.share_id)
                     .cloned()
@@ -14673,6 +14689,7 @@ impl AppStore {
                     active_requests,
                     active_requests_by_app,
                     active_requests_by_user,
+                    output_tps_10m_by_app,
                     tokens_used_by_app,
                     requests_count_by_app,
                     availability_24h: summary.map(|s| s.availability.clone()).unwrap_or_default(),
@@ -28297,6 +28314,51 @@ fn list_user_recent_share_request_logs(
     Ok(logs)
 }
 
+/// Output tokens per second by Share and App, all concurrent requests together.
+/// A request counts in full when it finishes, so running ones are not included.
+fn share_output_throughput(
+    conn: &Connection,
+    now: i64,
+) -> Result<HashMap<String, BTreeMap<String, f64>>, AppError> {
+    const WINDOW_SECS: i64 = 10 * 60;
+    // Logs are indexed by the time a request started.
+    const LONGEST_REQUEST_SECS: i64 = 2 * 60 * 60;
+    let mut stmt = conn
+        .prepare(
+            "SELECT share_id, lower(trim(app_type)), SUM(output_tokens)
+             FROM share_request_logs INDEXED BY idx_share_request_logs_created_at
+             WHERE created_at > ?1
+               AND created_at + latency_ms / 1000 > ?2
+               AND created_at + latency_ms / 1000 <= ?3
+               AND is_health_check = 0 AND request_kind = 'text'
+               AND usage_state = 'observed' AND usage_estimated = 0
+               AND output_tokens > 0
+             GROUP BY 1, 2",
+        )
+        .map_err(|e| AppError::Internal(format!("prepare Share throughput failed: {e}")))?;
+    let rows = stmt
+        .query_map(
+            params![
+                now - WINDOW_SECS - LONGEST_REQUEST_SECS,
+                now - WINDOW_SECS,
+                now
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? as f64 / WINDOW_SECS as f64,
+                ))
+            },
+        )
+        .map_err(|e| AppError::Internal(format!("query Share throughput failed: {e}")))?;
+    let mut throughput = HashMap::<String, BTreeMap<String, f64>>::new();
+    for (share_id, app, rate) in collect_rows(rows)? {
+        throughput.entry(share_id).or_default().insert(app, rate);
+    }
+    Ok(throughput)
+}
+
 fn list_recent_share_request_logs(
     conn: &Connection,
     per_share_limit: usize,
@@ -31726,6 +31788,7 @@ fn parse_string_vec(value: Option<String>) -> Result<Vec<String>, crate::db::Err
 }
 
 async fn send_login_code_email(
+    platform_email: &crate::email_health::PlatformEmail,
     resend: &Resend,
     config: &Config,
     email: &str,
@@ -31752,11 +31815,10 @@ async fn send_login_code_email(
     if let Some(reply_to) = config.resend_reply_to.as_deref() {
         message = message.with_reply(reply_to);
     }
-    let response = resend
-        .emails
-        .send(message)
-        .await
-        .map_err(|e| AppError::Internal(format!("send verification email failed: {e}")))?;
+    let result = resend.emails.send(message).await;
+    platform_email.record_login(&result);
+    let response =
+        result.map_err(|e| AppError::Internal(format!("send verification email failed: {e}")))?;
     Ok(Some(response.id.to_string()))
 }
 
@@ -44539,6 +44601,75 @@ pub(crate) mod tests {
                 .map(|row| row.role.as_str()),
             Some("shareto")
         );
+
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn share_throughput_adds_up_every_request_that_finished_in_ten_minutes() {
+        let (store, config) = setup_store("dashboard-share-throughput").await;
+        insert_installation(&store, "inst-1").await;
+        insert_share(&store, "inst-1", "share-a", "a-sub", "active").await;
+        insert_share(&store, "inst-1", "share-b", "b-sub", "active").await;
+        let now = Utc::now().timestamp();
+        {
+            let conn = store.conn.lock().await;
+            // Request, Share, seconds since the start, duration, output, exception.
+            for (id, share, ago, seconds, output, except) in [
+                ("together-1", "share-a", 60, 30, 600, ""),
+                ("together-2", "share-a", 60, 30, 1_200, ""),
+                // Started before the window, finished inside it.
+                ("long", "share-a", 1_500, 1_000, 3_000, ""),
+                ("other-app", "share-a", 60, 30, 300, "claude"),
+                ("other-share", "share-b", 60, 30, 60, ""),
+                ("too-old", "share-a", 700, 10, 9_000, ""),
+                ("unfinished", "share-a", 10, 60, 9_000, ""),
+                ("probe", "share-a", 60, 30, 9_000, "probe"),
+                ("image", "share-a", 60, 30, 9_000, "image"),
+                ("estimated", "share-a", 60, 30, 9_000, "estimated"),
+                ("missing", "share-a", 60, 30, 9_000, "missing"),
+            ] {
+                let mut log = test_share_request_log_entry(id, share, now - ago);
+                log.latency_ms = seconds * 1_000;
+                log.output_tokens = output;
+                match except {
+                    "claude" => log.app_type = "claude".into(),
+                    "probe" => log.is_health_check = true,
+                    "image" => log.request_kind = "image".into(),
+                    "estimated" => log.usage_estimated = true,
+                    "missing" => log.usage_state = "missing".into(),
+                    _ => {}
+                }
+                upsert_share_request_log_tx(&conn, "inst-1", log).expect("insert log");
+            }
+
+            let rates = share_output_throughput(&conn, now).expect("Share throughput");
+            assert_eq!(rates.len(), 2);
+            assert_eq!(
+                rates["share-a"],
+                BTreeMap::from([("claude".into(), 0.5), ("codex".into(), 8.0)])
+            );
+            assert_eq!(rates["share-b"], BTreeMap::from([("codex".into(), 0.1)]));
+            assert!(
+                share_output_throughput(&conn, now + 1_200)
+                    .expect("Share throughput later")
+                    .is_empty()
+            );
+        }
+        let geo = ServerGeo {
+            lat: None,
+            lon: None,
+        };
+        let snapshot = store
+            .dashboard_snapshot(&config, &geo, &ProxyRegistry::default(), None)
+            .await
+            .expect("dashboard snapshot");
+        let share = snapshot
+            .shares
+            .iter()
+            .find(|share| share.share_id == "share-b")
+            .expect("share view");
+        assert_eq!(share.output_tps_10m_by_app["codex"], 0.1);
 
         let _ = std::fs::remove_file(&config.database.path);
     }
@@ -65907,6 +66038,47 @@ pub(crate) mod tests {
         assert_eq!(rooms.rooms[0].unread_count, 1);
         assert_eq!(rooms.total_unread, 1);
         let _ = std::fs::remove_file(config.database.path);
+    }
+
+    #[tokio::test]
+    async fn chat_delivery_records_one_provider_attempt_across_store_clones() {
+        let (mut store, mut config) = setup_store("chat-email-health").await;
+        config.resend_api_key = Some("re_test".into());
+        let (platform, server) = crate::notifications::tests::rejecting_resend().await;
+        store.platform_email = platform;
+        insert_installation(&store, "chat-client").await;
+        let room = ensure_test_chat_room(&store, "chat-client").await;
+        let sender = chat_test_session("alice-user", "alice@example.com");
+        store
+            .create_client_chat_message(&room, &sender, "hello".into(), Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE chat_email_events SET window_ends_at=?1",
+                params![(Utc::now() - Duration::seconds(1)).to_rfc3339()],
+            )
+            .unwrap();
+        crate::client_chat::run_chat_email_cycle(
+            &store.clone(),
+            &config,
+            &notification_template(),
+            &reqwest::Client::new(),
+            "chat-worker",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let health = store.platform_email.snapshot();
+        assert_eq!(health.consecutive_failures, 1);
+        assert_eq!(
+            health.reason,
+            Some(crate::email_health::Reason::Credentials)
+        );
     }
 
     #[tokio::test]

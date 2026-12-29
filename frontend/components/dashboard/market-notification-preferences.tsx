@@ -94,13 +94,14 @@ export function MarketNotificationPreferenceRows({ items, savingKind, toggle, t 
 }) {
   return items.map((item) => {
     const id = `market-notification-pref-${item.eventKind}`;
+    const label = item.eventKind === "topup_refunded" ? "marketWallet.paymentReturned" : notificationTypeKey(item.eventKind);
     return (
       <li key={item.eventKind} className="flex min-h-11 items-center justify-between gap-3 py-1.5">
         {item.inAppOnly ? (
-          <span className="min-w-0 text-sm text-foreground">{t(notificationTypeKey(item.eventKind))}</span>
+          <span className="min-w-0 text-sm text-foreground">{t(label)}</span>
         ) : (
           <label htmlFor={id} className={cn("min-w-0 text-sm", item.mandatory ? "text-muted-foreground" : "cursor-pointer text-foreground")}>
-            {t(notificationTypeKey(item.eventKind))}
+            {t(label)}
           </label>
         )}
         {item.inAppOnly ? (

@@ -91,6 +91,17 @@ test("queue counters attribute forwards, failures and landings per Share and min
   assert.equal(stats.get("a")!.buckets[TRAFFIC_BUCKETS - 4], 1, "the three-minute-old request lands three buckets back");
 });
 
+test("a header timeout counts against the silent Share even if the next one answers", () => {
+  const timeout = { ...event(1).attempts[0], reason: "no_response" as const, statusCode: 504 };
+  const backup = { ...event(1).attempts[0], targetShareId: "b", position: 1 };
+  const rows = [event(1, { targetShareId: "b", continuedSearch: true, attempts: [timeout, backup] }),
+    event(2, { statusCode: 504, attempts: [timeout] })];
+  const traffic = routeShareTraffic(rows, "r", now);
+  assert.equal(traffic.get("a")?.failed, 2);
+  assert.equal(traffic.get("b")?.landedAfterFailure, 1);
+  assert.equal(protocolTrafficSummary(rows).succeeded, 1);
+});
+
 test("quota counts as a try, only the final answer determines the request success rate", () => {
   const quota = { ...event(1).attempts[0], reason: "quota" as const, statusCode: 403 };
   const backup = { ...event(1).attempts[0], targetShareId: "b", position: 1 };
@@ -103,6 +114,27 @@ test("quota counts as a try, only the final answer determines the request succes
   assert.deepEqual(protocolTrafficSummary([switched, exhausted]), { total: 2, ended: 2, succeeded: 1, continued: 1, inflight: 0 });
   const old = event(3, { statusCode: 403, attempts: [{ ...quota, reason: undefined }] });
   assert.equal(routeShareTraffic([old], "r", now).get("a")?.failed, 1);
+});
+
+test("request problems cost a try, but only Share failures count toward a recovery", () => {
+  for (const [statusCode, reason, failed] of [
+    [403, "tools", 0], [403, "rejected", 0], [429, "own_limit", 0],
+    [400, undefined, 0], [413, undefined, 0], [422, undefined, 0],
+    [429, "busy", 1], [429, undefined, 1], [403, undefined, 1],
+  ] as const) {
+    const attempt = { ...event(1).attempts[0], statusCode, reason };
+    const backup = { ...event(1).attempts[0], targetShareId: "b", position: 1 };
+    const rows = [event(1, { statusCode, attempts: [attempt] }),
+      event(2, { targetShareId: "b", continuedSearch: true, attempts: [attempt, backup] })];
+    const stats = routeShareTraffic(rows, "r", now);
+    assert.equal(stats.get("a")?.forwarded, 2);
+    assert.equal(stats.get("a")?.failed, 2 * failed);
+    assert.equal(stats.get("b")?.landedAfterFailure, failed);
+    assert.deepEqual(protocolTrafficSummary(rows), { total: 2, ended: 2, succeeded: 1, continued: 1, inflight: 0 });
+  }
+  const queued = event(3, { statusCode: 429, attempts: [{ ...event(1).attempts[0], statusCode: 429, outcome: "busy", reason: "busy" }] });
+  assert.equal(routeShareTraffic([queued], "r", now).size, 0);
+  assert.equal(protocolTrafficSummary([queued]).succeeded, 0);
 });
 
 test("Agent fields default to null / false when an older Router omits them", () => {
@@ -154,14 +186,16 @@ test("two unfinished 200s and a success give 33%, even when another caller left"
 });
 
 test("only the answering Share gets the body failure, earlier attempts keep their HTTP result", () => {
-  for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early", "client_left", undefined] as const) {
+  for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early", "client_left", "rejected", "too_long", undefined] as const) {
     const row = event(1, { answerEnd, targetShareId: "b", attempts: [
       { targetShareId: "a", position: 0, outcome: "response", statusCode: 429, durationMs: 10 },
       { targetShareId: "b", position: 1, outcome: "response", statusCode: 200, durationMs: 30 },
     ] });
     const stats = routeShareTraffic([row], "r", now);
     assert.equal(stats.get("a")!.failed, 1);
-    assert.equal(stats.get("b")!.failed, answerEnd && answerEnd !== "client_left" ? 1 : 0);
-    assert.equal(protocolTrafficSummary([row]).succeeded, answerEnd ? 0 : 1);
+    assert.equal(stats.get("b")!.failed, answerEnd && answerEnd !== "client_left" && answerEnd !== "rejected" ? 1 : 0);
+    const summary = protocolTrafficSummary([row]);
+    assert.equal(summary.succeeded, answerEnd ? 0 : 1);
+    assert.equal(summary.ended, answerEnd === "client_left" ? 0 : 1);
   }
 });

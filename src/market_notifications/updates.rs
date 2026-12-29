@@ -8,17 +8,29 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
             "查看拼团 / View group buy"
         }
         "share_daily_self_use" | "share_daily_private_use" => "查看挂售 / View listings",
+        "share_daily_ended" if p["trial"] == true => {
+            if trial_offer(p).is_some() {
+                "查看并购买 / View and buy"
+            } else {
+                "看看其他 Share / Browse Shares"
+            }
+        }
         "share_daily_ended" if p["role"] == "provider" => "查看挂售 / View listings",
         "share_daily_failed"
         | "share_daily_ended"
         | "share_daily_declined"
         | "share_daily_exit_available" => "查看订阅 / View subscription",
         "share_termination_updated" => "查看退租进度 / View rental termination",
-        "token_unlist_failed" => "查看挂售 / View listings",
+        "token_unlist_failed" | "token_offer_changed" => "查看挂售 / View listings",
         "token_restricted" | "token_released" | "token_dismissed" | "token_refunded"
         | "token_matured" => "查看订单 / View order",
         _ => return None,
     })
+}
+
+pub(super) fn trial_offer(p: &Value) -> Option<(&str, i64)> {
+    let daily = p["minDailyUsd"].as_i64().filter(|n| *n > 0)?;
+    Some((email::field(p, "offerId")?, daily))
 }
 
 fn utc(ms: &Value) -> Option<(String, String)> {
@@ -57,6 +69,53 @@ fn ended(reason: &str) -> (&'static str, &'static str) {
         "exit" => ("买家已提前退出。", "The buyer left early."),
         _ => ("订阅已结束。", "The subscription ended."),
     }
+}
+
+fn trial_body(reason: &str, p: &Value) -> (String, String) {
+    let (mut zh, mut en) = match (reason, p["trialUsdMicros"].as_i64()) {
+        // The policy may have changed since this trial started, so no length here.
+        ("trial_over", _) => ("试用时间已到。".into(), "Your trial time is up.".into()),
+        // Only a quota equal to the current policy can end as spent.
+        ("trial_spent", Some(micros)) => {
+            let usd = format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000);
+            let usd = usd.trim_end_matches('0').trim_end_matches('.');
+            (
+                format!("{usd} 试用额度已用完。"),
+                format!("You used all {usd} of your trial quota."),
+            )
+        }
+        ("trial_failed", _) if p["canRetry"] == true => (
+            "这次不算，可以再试。".into(),
+            "This attempt does not count. You can try again.".into(),
+        ),
+        ("trial_failed", _) => (
+            "卖家的设备没有完成开通。".into(),
+            "The seller’s device did not set it up.".into(),
+        ),
+        _ => {
+            let (zh, en) = ended(reason);
+            (
+                format!("{zh}试用提前结束。"),
+                format!("{en} Your trial ended early."),
+            )
+        }
+    };
+    zh.push_str("没有扣款。");
+    en.push_str(" You were not charged.");
+    if reason != "trial_failed" {
+        zh.push_str("新请求会被拒绝。");
+        en.push_str(" New requests will be rejected.");
+    }
+    if let Some((_, daily)) = trial_offer(p)
+        && let Some(cents) = p["startingPriceCents"].as_i64()
+    {
+        let price = format!("${}.{:02}", cents / 100, cents % 100);
+        zh.push_str(&format!("每天 ${daily} 额度，30 天 {price} 起。"));
+        en.push_str(&format!(
+            " A ${daily} daily quota starts at {price} for 30 days."
+        ));
+    }
+    (zh, en)
 }
 
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
@@ -119,6 +178,14 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                  format!("Your quota did not start. {amount} is available in your wallet again."))
             }
         }
+        "share_daily_ended" if p["trial"] == true => {
+            title = if reason == "trial_failed" {
+                ("试用没有开通", "Your trial did not start")
+            } else {
+                ("试用已结束", "Your trial has ended")
+            };
+            trial_body(reason, p)
+        }
         "share_daily_ended" => {
             let (zh, en) = ended(reason);
             (format!("{zh}这份订阅不会再扣续订费。"), format!("{en} There will be no further renewal charges."))
@@ -154,6 +221,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             "整租账号已记录私用。请停止使用，买家可以退款退出。".into(),
             "Personal use of the rented account was recorded. Stop using it. The buyer can leave with a refund.".into()),
         "share_termination_updated" => termination(p),
+        "token_offer_changed" => crate::token_market::offer_changes::text(p),
         "token_unlist_failed" => (
             "已停止接新订单，但未能移除授权。请检查挂售并移除授权。".into(),
             "New orders have stopped, but access is still active. Check your listing and remove access.".into()),

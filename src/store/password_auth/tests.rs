@@ -627,6 +627,49 @@ async fn credential_audit_failure_rolls_back_hash_version_revocation_and_outbox(
 }
 
 #[tokio::test]
+async fn password_notice_records_one_provider_attempt() {
+    let (mut store, config, key) = fixture();
+    let session = seed(&store, &key).await;
+    let (platform, server) = crate::notifications::tests::rejecting_resend().await;
+    store.platform_email = platform;
+    {
+        let conn = store.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        replace_tx(
+            &tx,
+            &session.email,
+            "hash",
+            0,
+            "local_cli",
+            "uid:0",
+            "notice",
+            Utc::now(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    deliver_one_notice(
+        &store,
+        &reqwest::Client::new(),
+        "re_test",
+        "sender@example.test",
+        &NotificationTemplateContext::from_config(&config),
+        &config.data_dir,
+    )
+    .await
+    .unwrap();
+    server.abort();
+    let health = store.platform_email.snapshot();
+    assert_eq!(health.consecutive_failures, 1);
+    assert_eq!(
+        health.reason,
+        Some(crate::email_health::Reason::Credentials)
+    );
+}
+
+#[tokio::test]
 async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
     let (store, config, key) = fixture();
     let session = seed(&store, &key).await;

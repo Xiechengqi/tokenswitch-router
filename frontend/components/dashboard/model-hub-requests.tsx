@@ -8,7 +8,7 @@ import { ArrowRight, ChevronDown, CircleDot, Loader2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS } from "@/lib/model-routing";
 import { TRAFFIC_WINDOW_MS, is2xx, protocolTrafficSummary, trafficAgentInfo, trafficAgentRouted, trafficEnded } from "@/lib/model-routing-traffic";
-import { fixedAnswerModel, requestHadFailure, requestTool, shareDisplayName } from "@/lib/model-routing-view";
+import { attemptReason, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestHadFailure, requestTool, shareDisplayName } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import type { ModelRoutingTrafficStatus } from "@/lib/use-model-routing-traffic";
 import { cn } from "@/lib/utils";
@@ -56,22 +56,18 @@ const HOP_TONES: Record<HopState, string> = {
 function Hop({ name, state, status }: { name: string; state: HopState; status?: number }) {
   return <span className={cn("inline-flex h-[1.375rem] min-w-0 max-w-full items-center gap-1.5 rounded-md border px-1.5 font-mono text-[11px]", HOP_TONES[state])}>
     <span className="min-w-0 truncate">{name}</span>
-    {state !== "skip" && state !== "live" ? <span className="shrink-0 tabular-nums">{status ?? "—"}</span> : null}
+    {state !== "live" && (state !== "skip" || status !== undefined) ? <span className="shrink-0 tabular-nums">{status ?? "—"}</span> : null}
   </span>;
 }
 
 function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean, share: UserModelRoutingShare | undefined, t: T) {
+  if (last && event.answerEnd) return t(`gateway.why.answer.${event.answerEnd}`) || t("gateway.why.failed");
+  const reason = attemptReason(attempt, last, share, t);
+  if (reason) return reason;
   const state = hopState(event, attempt, last);
-  if (state === "quota") {
-    if (share?.myQuota) return t(last ? "gateway.quota.used" : "gateway.why.dailyQuotaNext");
-    return t(last ? "gateway.why.quota" : "gateway.why.quotaNext");
-  }
-  if (state === "skip") return t(`gateway.why.skip.${attempt.outcome as Exclude<ModelRouteAttempt["outcome"], "response">}`);
-  if (last && event.answerEnd) return t(`gateway.why.answer.${event.answerEnd}`);
   if (state === "live") return t("gateway.why.answering");
   if (state === "ok") return t("gateway.why.answered");
-  if (is2xx(attempt.statusCode)) return t("gateway.why.interrupted");
-  return last ? t("gateway.why.failed") : t(attempt.statusCode === 429 ? "gateway.why.limited" : "gateway.why.failedNext");
+  return t("gateway.why.interrupted");
 }
 
 function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t }: {
@@ -97,7 +93,7 @@ function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t
           {ruleExists(event.routeId) ? <button type="button" onClick={() => onOpenRule(event.routeId!)}
             className={cn("ml-1 rounded text-xs font-medium text-primary hover:underline", focusRing)}>{t("gateway.why.openRule")}</button>
             : <span className="ml-1 text-xs text-slate-500">{t("gateway.why.ruleGone")}</span>}
-        </> : event.errorCode === "user_model_route_not_configured" ? t("gateway.why.noRule", { model: event.requestedModel }) : event.errorCode || "—"}
+        </> : t(gatewayRefusalKey(event.errorCode))}
       </dd>
       {event.attempts.length ? <>
         <dt className={term}>{t("gateway.why.tried")}</dt>
@@ -107,7 +103,7 @@ function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t
             const share = byId.get(attempt.targetShareId);
             return <li key={`${attempt.targetShareId}:${index}`} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <Hop name={shareDisplayName(share, attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
-              <span className={cn("text-xs", attempt.reason === "quota" ? "text-amber-800"
+              <span className={cn("min-w-0 text-xs [overflow-wrap:anywhere]", attempt.reason === "quota" ? "text-amber-800"
                 : last && event.answerEnd && event.answerEnd !== "client_left" ? "text-rose-700" : "text-slate-500")}>{attemptNote(event, attempt, last, share, t)}</span>
             </li>;
           })}
@@ -173,7 +169,6 @@ export function ModelHubRequests({ events, shares, status, captureUntil = null, 
   const switched = rows.filter(event => event.attempts.filter(attempt => attempt.outcome === "response").length > 1).length;
   const now = useNow(visible.some(event => !trafficEnded(event)));
   const byId = new Map(shares.map(share => [share.shareId, share]));
-  const name = (id: string) => shareDisplayName(byId.get(id), id);
 
   if (status === "idle") {
     return <p className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-6 text-xs text-slate-500">
@@ -228,14 +223,7 @@ export function ModelHubRequests({ events, shares, status, captureUntil = null, 
                 <ToolCell event={event} t={t} />
                 <span className="truncate font-mono text-xs text-slate-900 max-sm:order-4 max-sm:col-span-3" title={event.requestedModel}>{event.requestedModel}</span>
                 <span className="flex min-w-0 flex-wrap items-center gap-1 max-sm:order-5 max-sm:col-span-3">
-                  {!event.routeId ? <span className={cn("inline-flex h-[1.375rem] items-center rounded-md border px-1.5 text-[11px]", HOP_TONES.bad)}>{t("gateway.requests.noRule")}{event.statusCode ? ` ${event.statusCode}` : ""}</span>
-                    : pathHops(event).map(({ attempt, last }, index) => <React.Fragment key={`${attempt.targetShareId}:${index}`}>
-                      {index ? <><ArrowRight className="size-3 shrink-0 text-slate-400" aria-hidden /><span className="sr-only">{t("modelHub.traffic.then")}</span></> : null}
-                      <Hop name={name(attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
-                    </React.Fragment>)}
-                  {!on && event.answerEnd ? <span className={cn("min-w-0 text-xs", event.answerEnd === "client_left" ? "text-slate-500" : "text-rose-700")}>
-                    {t(`gateway.why.answer.${event.answerEnd}`)}
-                  </span> : null}
+                  <RequestPath event={event} open={on} byId={byId} t={t} />
                 </span>
                 <span className="flex items-center justify-self-end"><RequestTime event={event} now={now} t={t} /></span>
                 <ChevronDown aria-hidden className={cn("size-4 text-slate-400 transition-transform duration-200", on && "rotate-180")} />
@@ -255,10 +243,30 @@ export function ModelHubRequests({ events, shares, status, captureUntil = null, 
   );
 }
 
-/** The row shows only Shares that were really tried; passed-over ones appear
- * when nothing was tried, and always in the opened request. */
-function pathHops(event: ModelRouteTrafficEvent) {
-  const all = event.attempts.map((attempt, index) => ({ attempt, last: index === event.attempts.length - 1 }));
-  const tried = all.filter(({ attempt }) => attempt.outcome === "response");
-  return tried.length ? tried : all;
+function RequestPath({ event, open, byId, t }: {
+  event: ModelRouteTrafficEvent; open: boolean; byId: Map<string, UserModelRoutingShare>; t: T;
+}) {
+  if (!event.routeId) return <span className={cn("min-h-[1.375rem] min-w-0 rounded-md border px-1.5 py-0.5 text-[11px] [overflow-wrap:anywhere]", HOP_TONES.bad)}>
+    {t(gatewayRefusalKey(event.errorCode))}{event.statusCode ? ` ${event.statusCode}` : ""}
+  </span>;
+
+  // A busy Share can supply the final 429 even when later candidates were skipped.
+  const { attempts, statusCode } = event;
+  const tried = attempts.filter(a => a.outcome === "response");
+  const final = attempts.find(a => a.targetShareId === event.targetShareId) ?? tried.at(-1) ?? attempts.at(-1);
+  const hops = tried.length ? attempts.filter(a => a.outcome === "response" || a === final) : attempts;
+  const failed = trafficEnded(event) && (event.phase === "interrupted" || !is2xx(statusCode));
+  const showNote = (!open || !attempts.length) && (event.answerEnd || failed);
+  return <>
+    {hops.map((attempt, index) => <React.Fragment key={attempt.targetShareId}>
+      {index ? <><ArrowRight className="size-3 shrink-0 text-slate-400" aria-hidden /><span className="sr-only">{t("modelHub.traffic.then")}</span></> : null}
+      <Hop name={shareDisplayName(byId.get(attempt.targetShareId), attempt.targetShareId)} state={hopState(event, attempt, attempt === final)}
+        status={attempt.outcome === "response" ? attempt.statusCode : undefined} />
+    </React.Fragment>)}
+    {showNote ? <span className={cn("min-w-0 text-xs [overflow-wrap:anywhere]", event.answerEnd === "client_left" ? "text-slate-500" : "text-rose-700")}>
+      {final?.outcome !== "response" && statusCode ? `${statusCode} ` : ""}
+      {final ? attemptNote(event, final, true, byId.get(final.targetShareId), t)
+        : event.answerEnd ? t(`gateway.why.answer.${event.answerEnd}`) : t(httpFailureKey(statusCode))}
+    </span> : null}
+  </>;
 }

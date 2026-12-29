@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n-all";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, shareTrialAction, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { marketTarget, takeIntent } from "../components/market/daily/route";
 import sellerNotices from "./seller-notices.test.json";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
@@ -83,6 +84,18 @@ test("exposure notices use the masked summary and a local key management page", 
   assert.equal(notificationHref(entry), "/account/security/#secret-protection");
   assert.equal(notificationHref({ ...entry, payload: { shareKey: true } }), "/account/security/#api-token-title");
   assert.equal(notificationHref({ ...entry, payload: { tokenMarket: true } }), "/token-market/?view=keys");
+});
+
+test("seller price changes open only the selling page and use the localized service notice", () => {
+  const payload = { titleZh: "挂售价格有变化", title: "Listing price changed", summaryZh: "到手从 4.5 折变成 0.9 折。",
+    summaryEn: "Earnings fell from 45% to 9% of list.", href: "https://evil.example", shareId: "someone-else" };
+  const entry = { ...item, category: "service" as const, eventKind: "token_offer_changed", objectKind: "token_offer", payload };
+  assert.equal(notificationHref(entry), "/token-market/?view=selling");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+  for (const locale of ["zh-CN", "en"] as const) {
+    assert.equal(messages[locale][notificationKindKey(entry.eventKind)], messages[locale][notificationTypeKey(entry.eventKind)]);
+  }
 });
 
 test("price notices open the price cap or the matching subscription", () => {
@@ -198,7 +211,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];
@@ -303,6 +316,51 @@ test("earnings credits open Sell in the wallet and have a localized title", () =
   const key = notificationKindKey(credit.eventKind);
   assert.equal(messages["zh-CN"][key], "收益已转入平台余额");
   assert.equal(messages.en[key], "Earnings credited to your balance");
+});
+
+test("Share trial notices use the Router copy and open the catalog without checkout", () => {
+  const base = { ...item, eventKind: "share_daily_ended", objectKind: "share_daily", objectId: "sdt_1" };
+  const trial = { role: "buyer", trial: true, titleZh: "试用已结束", title: "Your trial has ended", href: "https://invalid.test/" };
+  const offer = { offerId: "sdo_1", minDailyUsd: 15, startingPriceCents: 1800 };
+  const buy = { href: "/share-market/?offer=sdo_1&dailyUsd=15", zh: "查看并购买", en: "View and buy" };
+  const browse = { href: "/share-market/", zh: "看看其他 Share", en: "Browse Shares" };
+  for (const [payload, action] of [
+    [{ ...trial, ...offer, reason: "trial_spent",
+      summaryZh: "$1 试用额度已用完。没有扣款。新请求会被拒绝。每天 $15 额度，30 天 $18.00 起。",
+      summaryEn: "You used all $1 of your trial quota. You were not charged. New requests will be rejected. A $15 daily quota starts at $18.00 for 30 days." }, buy],
+    [{ ...trial, reason: "share_deleted",
+      summaryZh: "Share 已下架。试用提前结束。没有扣款。新请求会被拒绝。",
+      summaryEn: "The Share was taken off the market. Your trial ended early. You were not charged. New requests will be rejected." }, browse],
+    [{ ...trial, ...offer, reason: "trial_failed", titleZh: "试用没有开通", title: "Your trial did not start",
+      summaryZh: "这次不算，可以再试。没有扣款。每天 $15 额度，30 天 $18.00 起。",
+      summaryEn: "This attempt does not count. You can try again. You were not charged. A $15 daily quota starts at $18.00 for 30 days." }, buy],
+  ] as const) {
+    const entry = { ...base, payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+    assert.deepEqual(shareTrialAction(entry), action);
+    assert.equal(notificationHref(entry), action.href);
+    const params = new URL(action.href, "https://router.example").searchParams;
+    assert.equal(marketTarget(params).offer, action === buy ? offer.offerId : undefined);
+    assert.equal(takeIntent(params), null);
+  }
+  assert.equal(notificationHref({ ...base, payload: { ...trial, ...offer, offerId: "one/two&buy=x" } }),
+    "/share-market/?offer=one%2Ftwo%26buy%3Dx&dailyUsd=15");
+  assert.equal(notificationHref({ ...base, payload: { ...trial, ...offer, minDailyUsd: 0 } }), browse.href);
+});
+
+test("the preference includes trials while existing paid Share notices keep their copy and link", () => {
+  const eventKind = "share_daily_ended";
+  const entry = { ...item, eventKind, objectKind: "share_daily", objectId: "sds_1", payload: {
+    role: "buyer", titleZh: "每日额度订阅已结束", title: "Daily quota subscription ended",
+    summaryZh: "卖家不再续订。这份订阅不会再扣续订费。", summaryEn: "The seller declined renewal. There will be no further renewal charges.",
+  } };
+  assert.equal(messages["zh-CN"][notificationTypeKey(eventKind)], "Share 额度或试用已结束");
+  assert.equal(messages.en[notificationTypeKey(eventKind)], "Share quota or trial ended");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: entry.payload.titleZh, summary: entry.payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: entry.payload.title, summary: entry.payload.summaryEn });
+  assert.equal(shareTrialAction(entry), null);
+  assert.equal(notificationHref(entry), "/share-market/?view=mine&daily=sds_1");
 });
 
 test("notification links use existing local routes and cannot follow payload URLs", () => {
@@ -490,5 +548,18 @@ test("Binance payment outcomes use bilingual wallet receipts and the local order
     assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: titleZh, summary: payload.summaryZh });
     assert.deepEqual(localizedNotice(entry, "en"), { title, summary: payload.summaryEn });
     assert.equal(notificationHref(entry), "/wallet-checkout/?topup=correction%2F1");
+  }
+});
+
+test("DujiaoPay outcomes use the channel receipt in the bell and open the local order", () => {
+  for (const [eventKind, titleZh, title] of [
+    ["topup_credited_received", "充值已入账", "Top-up credited"],
+    ["topup_refunded", "付款已退回", "Payment returned"],
+  ]) {
+    const payload = { channel: "dujiaopay", titleZh, title, summaryEn: "DujiaoPay payment", summaryZh: "DujiaoPay 付款" };
+    const entry = { ...item, eventKind, objectId: "payment/1", payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title, summary: payload.summaryEn });
+    assert.equal(notificationHref(entry), "/wallet-checkout/?topup=payment%2F1");
   }
 });

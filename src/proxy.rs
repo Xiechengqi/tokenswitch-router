@@ -3468,6 +3468,10 @@ struct DispatchProgress {
 #[derive(Clone)]
 struct ModelRouteDispatch {
     answer: Arc<RouteAnswer>,
+    ordered_at: Instant,
+    /// A token count can succeed while answers hang, so it neither claims the
+    /// trial of a silent Share nor proves that it answers again.
+    counts_tokens: bool,
     group: String,
     number: u32,
     retry: bool,
@@ -3477,17 +3481,44 @@ struct ModelRouteDispatch {
     /// a half-open probe, or what is left of the failover deadline.
     header_timeout: Option<Duration>,
 }
+
+/// Another request claimed the trial while this one was preparing to send.
+/// Internal only. Nothing was forwarded, so the queue can still be reordered.
+#[derive(Clone, Copy)]
+struct ReorderBeforeSend;
+
 impl ModelRouteDispatch {
     fn answer(self, status: StatusCode) -> Option<Arc<RouteAnswer>> {
         (status.is_success() && self.progress.started.get().is_some()).then_some(self.answer)
     }
 
-    fn start(&self, metrics: &MetricsRegistry, cancellation: &CancellationToken) {
-        if !cancellation.is_cancelled()
-            && self.progress.started.set(Instant::now()).is_ok()
-            && self.retry
-        {
+    fn start(
+        &self,
+        metrics: &MetricsRegistry,
+        cancellation: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<(), ReorderBeforeSend> {
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        let sent = if self.counts_tokens {
+            Instant::now()
+        } else {
+            self.answer
+                .start(self.has_next.then_some(self.ordered_at), timeout)
+                .ok_or(ReorderBeforeSend)?
+        };
+        if self.progress.started.set(sent).is_ok() && self.retry {
             metrics.record_model_route_failover();
+        }
+        Ok(())
+    }
+
+    fn headers(&self) {
+        if !self.counts_tokens
+            && let Some(&sent) = self.progress.started.get()
+        {
+            self.answer.headers(sent);
         }
     }
 }
@@ -3590,6 +3621,29 @@ fn upload_failure(status: StatusCode, headers: &HeaderMap) -> bool {
             Some("request_body_read_error" | "invalid_tunnel_encoding")
         )
     )
+}
+
+/// Display only. Keep unknown codes (including unrelated Share errors) out of the trace.
+fn model_route_attempt_reason(
+    code: Option<&str>,
+    tools: bool,
+    request_rejected: bool,
+) -> Option<&'static str> {
+    if tools {
+        return Some("tools");
+    }
+    if request_rejected {
+        return Some("rejected");
+    }
+    match code? {
+        "tokenswitch_user_concurrency_limit_exceeded" => Some("own_limit"),
+        "tokenswitch_share_concurrency_limit_exceeded"
+        | "tokenswitch_provider_account_concurrency_limit_exceeded"
+        | "tokenswitch_image_concurrency_limit_exceeded"
+        | "tokenswitch_free_share_ip_concurrency_limit_exceeded"
+        | "value_quota_busy" => Some("busy"),
+        _ => None,
+    }
 }
 
 /// Statuses that move a request on to the next target.
@@ -3838,16 +3892,15 @@ async fn execute_resolved_model_route(
             queue.iter().copied().map(share),
         )
         .await;
-    runtime.answers.defer(
-        &resolution.route_id,
-        &mut queue,
-        &mut sticky,
-        &exhausted,
-        share,
-    );
     let maintenance = crate::share_daily::maintenance::snapshot();
     let dispatch_ms = Utc::now().timestamp_millis();
-    let deferred_for_maintenance = maintenance.defer(&mut queue, &mut sticky, share, dispatch_ms);
+    let order = |queue: &mut VecDeque<usize>, sticky: &mut Option<usize>| {
+        let at = runtime
+            .answers
+            .defer(&resolution.route_id, queue, sticky, &exhausted, share);
+        (at, maintenance.defer(queue, sticky, share, dispatch_ms))
+    };
+    let (mut ordered_at, mut deferred_for_maintenance) = order(&mut queue, &mut sticky);
     let streaming = model_route_request_streams(parts.uri.path(), &body_bytes);
     let default_header_timeout =
         Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
@@ -4014,8 +4067,11 @@ async fn execute_resolved_model_route(
         }
         let mut attempt_parts = parts.clone();
         let dispatched = Arc::new(DispatchProgress::default());
+        let answer = RouteAnswer::new(&state.store, &attempt_resolution);
         attempt_parts.extensions.insert(ModelRouteDispatch {
-            answer: RouteAnswer::new(&state.store, &attempt_resolution),
+            answer: answer.clone(),
+            ordered_at,
+            counts_tokens: is_token_count_path(parts.uri.path()),
             group: group.clone(),
             number: forwarded + 1,
             retry: previous_forward,
@@ -4035,6 +4091,12 @@ async fn execute_resolved_model_route(
         let duration_ms = started.elapsed().saturating_sub(waited).as_millis() as u64;
         if let Some(start) = failover_started.as_mut() {
             *start += waited;
+        }
+        if response.extensions().get::<ReorderBeforeSend>().is_some() {
+            drop(guard);
+            queue.push_front(index);
+            (ordered_at, deferred_for_maintenance) = order(&mut queue, &mut sticky);
+            continue;
         }
         if response.extensions().get::<KeyError>().is_some()
             || response
@@ -4081,6 +4143,17 @@ async fn execute_resolved_model_route(
         let status = response.status();
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = duration_ms;
+        let router_timeout = response.extensions().get::<RouterHeaderTimeout>().is_some();
+        if router_timeout {
+            attempt.reason = Some(crate::route_answers::NO_RESPONSE);
+            let cut_short = header_timeout < default_header_timeout;
+            if streaming
+                && !cut_short
+                && let Some(sent) = sent
+            {
+                answer.no_response(sent, body_bytes.len());
+            }
+        }
         refusals::note(&mut reasons, target_share_id, &response);
         // A quota continuation is tagged before Pending. An outage can also
         // carry a purchase grant, but its refusal is still an outage.
@@ -4106,6 +4179,17 @@ async fn execute_resolved_model_route(
                 .quotas
                 .success(&resolution.user_id, target_share_id, sent);
         }
+        let code = share_error_code(status, response.headers());
+        let tools = refusals::tools(status, response.headers());
+        let request_rejected = did_forward
+            && (response
+                .extensions()
+                .get::<crate::request_moderation::feedback::Signal>()
+                .is_some()
+                || code.is_some_and(crate::models::is_devin_request_rejection));
+        if attempt.reason.is_none() {
+            attempt.reason = model_route_attempt_reason(code, tools, request_rejected);
+        }
         if response.extensions().get::<share_queue::Busy>().is_some() {
             // No seller attempt. A local wait cannot trip a breaker or turn a
             // different candidate's quota/outage refusal into a purchase.
@@ -4123,13 +4207,6 @@ async fn execute_resolved_model_route(
             continued_search |= !queue.is_empty();
             continue;
         }
-        let request_rejected = did_forward
-            && (response
-                .extensions()
-                .get::<crate::request_moderation::feedback::Signal>()
-                .is_some()
-                || share_error_code(status, response.headers())
-                    .is_some_and(crate::models::is_devin_request_rejection));
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
         // A lost HTTP response does not prove that the selected Client
@@ -4137,13 +4214,9 @@ async fn execute_resolved_model_route(
         let failoverable = !request_rejected
             && !(socket_turn.is_some() && did_forward)
             && model_route_status_is_failoverable(status);
-        // A wait this loop shortened ran out: the target was not given its
-        // usual time, so the timeout is not held against it.
-        let cut_short = header_timeout < default_header_timeout
-            && response.extensions().get::<RouterHeaderTimeout>().is_some();
+        // Missing headers affect preference only, never either breaker.
         let transport = response.extensions().get::<TunnelFailure>().is_some();
-        let tools = refusals::tools(status, response.headers());
-        let (target_outcome, route_outcome) = if transport || cut_short || tools || quota {
+        let (target_outcome, route_outcome) = if transport || router_timeout || tools || quota {
             (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
         } else {
             model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
@@ -7120,28 +7193,32 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let mut recent_traffic_guard = live_request_id
         .as_ref()
         .map(|id| RecentTrafficGuard::new(state.recent_traffic.clone(), id.clone()));
-    let mut share_llm_metrics_guard = if route.is_share()
-        && !market.is_some_and(crate::token_market::Dispatch::from_subscription)
-        && !is_share_router_probe
-        && !skips_share_edge_auth
-        && is_allowed_direct_share_api_path(&path)
-    {
-        share_llm_proxy_metrics_guard(
-            &state,
-            &route,
-            live_request_id.as_deref(),
-            infer_share_request_app(&path),
-            None,
-            is_text_metric_request(&method, &path),
-            share_permit.as_ref(),
-        )
-        .map(|mut guard| {
-            guard.caller_email = api_user_email.clone();
-            guard
-        })
-    } else {
-        None
+    // A gateway dispatch may still yield to another trial before sending.
+    let share_metrics = || {
+        if route.is_share()
+            && !market.is_some_and(crate::token_market::Dispatch::from_subscription)
+            && !is_share_router_probe
+            && !skips_share_edge_auth
+            && is_allowed_direct_share_api_path(&path)
+        {
+            share_llm_proxy_metrics_guard(
+                &state,
+                &route,
+                live_request_id.as_deref(),
+                infer_share_request_app(&path),
+                None,
+                is_text_metric_request(&method, &path),
+                share_permit.as_ref(),
+            )
+            .map(|mut guard| {
+                guard.caller_email = api_user_email.clone();
+                guard
+            })
+        } else {
+            None
+        }
     };
+    let mut share_llm_metrics_guard = model_route_dispatch.is_none().then(share_metrics).flatten();
 
     let debug_capture = match (&live_request_id, &route.share_id, &api_user_email) {
         (Some(id), Some(share), Some(email))
@@ -7201,14 +7278,6 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .min(Duration::from_secs(
                 state.config.proxy_stream.max_request_lifetime_secs,
             ));
-    }
-    if let Some(dispatch) = &model_route_dispatch {
-        dispatch.start(&state.metrics, &share_cancellation);
-        if dispatch.progress.started.get().is_some()
-            && let Some(guard) = share_llm_metrics_guard.as_mut()
-        {
-            guard.attempt = Some((dispatch.group.clone(), dispatch.number));
-        }
     }
     if let Some(d) = market {
         if let Err(e) = crate::token_market::authority::permit(&state, d).await {
@@ -7282,6 +7351,17 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     } else {
         None
     };
+    if let Some(dispatch) = &model_route_dispatch {
+        if let Err(reorder) = dispatch.start(&state.metrics, &share_cancellation, header_timeout) {
+            return axum::Extension(reorder).into_response();
+        }
+        share_llm_metrics_guard = share_metrics();
+        if dispatch.progress.started.get().is_some()
+            && let Some(guard) = share_llm_metrics_guard.as_mut()
+        {
+            guard.attempt = Some((dispatch.group.clone(), dispatch.number));
+        }
+    }
     body_context.stage("tunnel_send", live_request_id.as_deref());
     let continuation = continuation.map(|grant| (grant, body.clone()));
     let upstream = match send_proxy_upstream_request(
@@ -7293,7 +7373,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     )
     .await
     {
-        Ok(response) => response,
+        Ok(response) => {
+            if let Some(dispatch) = &model_route_dispatch {
+                dispatch.headers();
+            }
+            response
+        }
         Err(ProxyUpstreamRequestError::ResponseHeaderTimeout) => {
             if let Some(permit) = &web_permit {
                 permit.failed();
@@ -8212,27 +8297,32 @@ async fn handle_image_generation_stream_submit(
         client_ip: Some(user_ip.clone()),
         user_country: Some(user_country.clone()),
     };
-    if let Err(err) = record_image_stream_log(
-        &state.store,
-        &state.config,
-        &log_meta,
-        ImageStreamLogOutcome {
-            status: "running",
-            status_code: None,
-            latency_ms: 0,
-            completed_at: None,
-            error_message: None,
-            result_mime_type: None,
-            result_size_bytes: None,
-            result_storage_key: None,
-            result_access_token: None,
-        },
-    )
-    .await
-    {
-        warn!(request_id = %log_meta.request_id, error = %err, "record image stream start log failed");
+    let start_log = async || {
+        if let Err(err) = record_image_stream_log(
+            &state.store,
+            &state.config,
+            &log_meta,
+            ImageStreamLogOutcome {
+                status: "running",
+                status_code: None,
+                latency_ms: 0,
+                completed_at: None,
+                error_message: None,
+                result_mime_type: None,
+                result_size_bytes: None,
+                result_storage_key: None,
+                result_access_token: None,
+            },
+        )
+        .await
+        {
+            warn!(request_id = %log_meta.request_id, error = %err, "record image stream start log failed");
+        }
+    };
+    // Don't leave a running image log if another trial wins during admission.
+    if model_route_dispatch.is_none() {
+        start_log().await;
     }
-
     let target = format!("http://{}/v1/images/generations", route.backend);
     let mut builder = state
         .proxy_http
@@ -8298,17 +8388,28 @@ async fn handle_image_generation_stream_submit(
 
     let request_started = Instant::now();
     let header_timeout = model_route_header_timeout(state, model_route_dispatch.as_ref());
-    if let Some(dispatch) = &model_route_dispatch {
-        dispatch.start(&state.metrics, &share_cancellation);
+    if let Some(dispatch) = &model_route_dispatch
+        && let Err(reorder) = dispatch.start(&state.metrics, &share_cancellation, header_timeout)
+    {
+        return axum::Extension(reorder).into_response();
     }
-    let upstream = match send_proxy_upstream_request(
+    let send = send_proxy_upstream_request(
         builder.body(outgoing_body(state, exposure, upstream_body)),
         header_timeout,
         Some(share_permit.cancellation_token()),
-    )
-    .await
-    {
-        Ok(response) => response,
+    );
+    let upstream = if model_route_dispatch.is_some() {
+        tokio::join!(send, start_log()).0
+    } else {
+        send.await
+    };
+    let upstream = match upstream {
+        Ok(response) => {
+            if let Some(dispatch) = &model_route_dispatch {
+                dispatch.headers();
+            }
+            response
+        }
         Err(ProxyUpstreamRequestError::ResponseHeaderTimeout) => {
             if let Some(guard) = recent_traffic_guard.as_mut() {
                 guard.set_status(StatusCode::GATEWAY_TIMEOUT);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diffOf } from "./settings-diff";
+import { diffOf, sellerImpactText } from "./settings-diff";
 import type { Editable } from "./settings-draft";
 
 const stored: Editable = {
@@ -8,6 +8,24 @@ const stored: Editable = {
   apiRules: { codex_oauth: ["responses"], openrouter: ["chat"] },
   products: [{ model: "m", priceKey: "m", enabled: true, sources: { codex_oauth: null } }],
 };
+
+test("the seller warning counts Shares and shows only a shared price change", () => {
+  const zh = (v: string) => v;
+  const en = (_: string, v: string) => v;
+  const none = { sellers: 0, shares: 0 };
+  const lower = { sellers: 2, shares: 3, fromPpm: 500000, toPpm: 100000, feeBps: 1000 };
+  assert.equal(sellerImpactText(zh, { lower, stopped: none }),
+    "2 位卖家的 3 个 Share 到手变少（4.5 折 → 0.9 折）。10 分钟后通知他们。");
+  assert.equal(sellerImpactText(en, { lower, stopped: none }),
+    "3 Shares from 2 sellers will earn less (45% of list → 9% of list). Sellers will be notified in 10 minutes.");
+  const stopped = { sellers: 1, shares: 1 };
+  assert.equal(sellerImpactText(zh, { lower: none, stopped }),
+    "1 位卖家的 1 个 Share 将不再接停售模型的订单。10 分钟后通知他们。");
+  assert.match(sellerImpactText(en, { lower, stopped })!, /1 Share from 1 seller.*discontinued models/);
+  assert.doesNotMatch(sellerImpactText(zh, { lower: stopped, stopped })!, /→|。 /);
+  assert.equal(sellerImpactText(zh, { lower: none, stopped: none }), undefined);
+  assert.equal(sellerImpactText(en), undefined);
+});
 
 test("saving unchanged settings lists nothing", () => {
   assert.deepEqual(diffOf(stored, structuredClone(stored)), []);

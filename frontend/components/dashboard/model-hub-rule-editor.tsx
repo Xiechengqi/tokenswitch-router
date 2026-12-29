@@ -8,10 +8,10 @@ import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { MAX_MODEL_ROUTE_TARGETS, modelRouteStrategy, type DraftModelRoute } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
-import { shareDisplayName, type RouteTargetView, type RoutingProblem } from "@/lib/model-routing-view";
+import { isAnswerDeferred, shareDisplayName, type RouteTargetView, type RoutingProblem } from "@/lib/model-routing-view";
 import type { ModelRouteStrategy } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { ModelHubShareQueue, QuotaStatus, type QueueAction } from "./model-hub-share-queue";
+import { ModelHubShareQueue, QuotaStatus, targetReason, type QueueAction } from "./model-hub-share-queue";
 
 type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 export function modelRouteEditorId(clientId: string) { return `model-route-${encodeURIComponent(clientId)}`; }
@@ -59,7 +59,7 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
             {open ? null : <span className="ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden text-xs text-slate-500 max-sm:hidden">
               {targets.length ? targets.map((target, index) => <React.Fragment key={target.shareId}>
                 {index ? balanced ? <Plus className="size-3 shrink-0" aria-hidden /> : <ChevronRight className="size-3 shrink-0" aria-hidden /> : null}
-                <span className={cn("truncate font-mono", target.state === "exhausted" || target.cooldown?.reason === "unfinished" ? "text-amber-700" : target.state !== "ready" && "text-slate-400 line-through")}>{shareDisplayName(target.share, target.shareId)}</span>
+                <span className={cn("truncate font-mono", target.state === "exhausted" || isAnswerDeferred(target.cooldown) ? "text-amber-700" : target.state !== "ready" && "text-slate-400 line-through")}>{shareDisplayName(target.share, target.shareId)}</span>
               </React.Fragment>) : t("gateway.rule.noTargets")}
             </span>}
           </button>
@@ -70,11 +70,15 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
           <Trash2 className="size-4" aria-hidden />
         </button>}
       </div>
-      {targets.map(({ state, share, shareId }) => state === "exhausted" && share?.myQuota ?
-        <p key={shareId} className="px-3.5 pb-2 text-xs text-amber-800 [overflow-wrap:anywhere]">
+      {targets.map(target => {
+        const { state, share, shareId } = target;
+        const note = state === "exhausted" && share?.myQuota ? <QuotaStatus quota={share.myQuota} locale={locale} t={t} />
+          : isAnswerDeferred(target.cooldown) ? targetReason(target, t) : null;
+        return note ? <p key={shareId} className="px-3.5 pb-2 text-xs text-amber-800 [overflow-wrap:anywhere]">
           {targets.length > 1 ? <span className="mr-1 font-mono">{shareDisplayName(share, shareId)}</span> : null}
-          <QuotaStatus quota={share.myQuota} locale={locale} t={t} />
-        </p> : null)}
+          {note}
+        </p> : null;
+      })}
       {open ? <div className="grid min-w-0 gap-3 px-3.5 pb-3.5 max-sm:px-2.5">
         {fallback || readOnly ? null : <div className="grid min-w-0 gap-2">
           <input value={route.requestedModel} disabled={disabled} aria-label={t("gateway.rule.modelLabel")} aria-required="true"
