@@ -5182,6 +5182,10 @@ pub struct ShareView {
     pub active_requests_by_app: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active_requests_by_user: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Output tokens per second across every request that finished in the last
+    /// ten minutes. An App without any is absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub output_tps_10m_by_app: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tokens_used_by_app: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

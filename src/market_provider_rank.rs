@@ -17,7 +17,6 @@ pub(crate) const HOST_QUALITY_WINDOW_DAYS: i64 = 30;
 pub(crate) const FULFILLMENT_WINDOW_DAYS: i64 = 90;
 pub(crate) const PERFORMANCE_WINDOW_DAYS: i64 = 30;
 pub(crate) const GENERATION_RETENTION_DAYS: i64 = 30;
-const PERFORMANCE_MIN_GENERATION_MS: i64 = 100;
 pub(crate) const MIN_INDEPENDENT_BUYERS: i64 = 3;
 pub(crate) const MIN_OBSERVATION_DAYS: i64 = 7;
 
@@ -365,8 +364,7 @@ WITH windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
 ), requests AS (
     SELECT DISTINCT w.profile,l.request_id,l.first_token_ms,
            CASE WHEN lower(l.usage_state)='observed' AND l.output_tokens>0
-                     AND l.latency_ms-l.first_token_ms>=MAX(?4,(l.latency_ms+99)/100)
-                THEN l.output_tokens*1000.0/(l.latency_ms-l.first_token_ms) END AS tps
+                THEN l.output_tokens*1000.0/l.latency_ms END AS tps
     FROM windows w
     CROSS JOIN share_request_logs l INDEXED BY idx_share_request_logs_share_id
       ON l.share_id=w.share_id AND l.installation_id=w.installation_id
@@ -387,18 +385,18 @@ WITH windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     WHERE (p.user_id IS NULL OR s.renter_user_id!=p.user_id)
       AND lower(trim(s.renter_email))!=p.canonical_email
       AND (s.activated_at IS NOT NULL OR s.status='grant_failed')
-      AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(?5)
+      AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(?4)
     UNION ALL
     SELECT p.id,r.activated_at IS NOT NULL FROM online_client_leases r
     JOIN market_provider_profiles p ON p.user_id=r.seller_id
     JOIN client_market_rental_identities a ON a.installation_id=r.id
-    WHERE r.created_at>=unixepoch(?5) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
+    WHERE r.created_at>=unixepoch(?4) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
       AND r.buyer_id!=r.seller_id AND lower(trim(r.tenant_email)) NOT IN (p.canonical_email,lower(trim(a.provider_email)))
     UNION ALL
     SELECT p.id,l.status IN ('active','closed') FROM share_daily_lots l
     JOIN share_daily_subscriptions s ON s.id=l.subscription_id
     JOIN market_provider_profiles p ON p.user_id=l.provider_user_id
-    WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?6
+    WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?5
       AND (l.status IN ('active','closed') OR
            (l.status='failed' AND l.failure IN ('client_refused','client_silent')))
 ), fulfillment AS (
@@ -423,7 +421,6 @@ fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
             .format("%Y-%m-%d")
             .to_string(),
         (now - Duration::days(PERFORMANCE_WINDOW_DAYS)).timestamp(),
-        PERFORMANCE_MIN_GENERATION_MS,
         fulfillment.to_rfc3339(),
         fulfillment.timestamp_millis(),
     ]
@@ -972,7 +969,7 @@ mod tests {
             provider_id,provider_name,app_type,model,request_model,status_code,latency_ms,first_token_ms,
             input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,is_streaming,stream_status,usage_state,
             is_health_check,created_at)
-            SELECT observation_id,installation_id,'both','test','up','up','claude','m','m',200,1100,100,1,10,0,0,
+            SELECT observation_id,installation_id,'both','test','up','up','claude','m','m',200,1000,100,1,10,0,0,
                 1,'completed','observed',0,slot_start FROM share_model_probe_observations",[]).unwrap();
         let tx = c.transaction().unwrap();
         let check = |n| {
@@ -1393,11 +1390,11 @@ mod tests {
             "success",
         );
         for (request_id, share_id, latency_ms, first_token_ms, output_tokens) in [
-            ("request-a", "share-a", 1_100, 100, 10),
-            ("request-b", "share-b", 1_100, 100, 30),
-            // A terminal-flush-sized window has TTFT evidence but is not a
-            // reliable throughput sample.
-            ("request-flush", "share-b", 1_000, 950, 1_000),
+            ("request-a", "share-a", 1_000, 100, 10),
+            ("request-b", "share-b", 1_000, 100, 30),
+            // Output that arrives in one burst at the end still counts over
+            // the whole request.
+            ("request-burst", "share-b", 1_000, 950, 20),
         ] {
             conn.execute(
                 "INSERT INTO share_request_logs (

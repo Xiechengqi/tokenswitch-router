@@ -301,7 +301,7 @@ export default {
  "shareMarket.catalog.ownerRented": "Renting",
  "shareMarket.catalog.ownerSearch": "Search owner email",
  "shareMarket.catalog.page": "Page {page} / {pages}",
- "shareMarket.catalog.performanceSamples": "TTFT: {ttft} samples · TPS: {tps} samples",
+ "shareMarket.catalog.performanceSamples": "Median for a single request. TPS = output tokens ÷ total time, including the wait for the first token. Samples: {ttft} for TTFT, {tps} for TPS",
  "shareMarket.catalog.postpaid": "Paid",
  "shareMarket.catalog.previousPage": "Previous",
  "shareMarket.catalog.providerUnknown": "Provider details unavailable",

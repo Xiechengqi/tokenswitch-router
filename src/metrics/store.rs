@@ -2225,7 +2225,7 @@ mod tests {
         assert_eq!(snapshot.ttft_sample_count, 2);
         assert_eq!(snapshot.tps_sample_count, 1);
         assert_eq!(snapshot.average_ttft_ms, Some(1_500.0));
-        assert_eq!(snapshot.average_tps, Some(10.0));
+        assert_eq!(snapshot.average_tps, Some(8.0));
 
         let top = load_llm_top(
             &conn,
@@ -2238,7 +2238,7 @@ mod tests {
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].ttft_sample_count, 2);
         assert_eq!(top[0].tps_sample_count, 1);
-        assert_eq!(top[0].average_tps, Some(10.0));
+        assert_eq!(top[0].average_tps, Some(8.0));
     }
 
     #[test]

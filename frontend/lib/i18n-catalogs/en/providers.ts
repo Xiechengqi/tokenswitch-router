@@ -75,7 +75,7 @@ export default {
  "providers.method.notes": "What does not change the rank",
  "providers.method.officialNote": "Official status identifies the operator only.",
  "providers.method.open": "How ranking works",
- "providers.method.performanceNote": "TTFT and TPS are detail-only observations and do not affect the score.",
+ "providers.method.performanceNote": "TTFT and TPS are detail-only observations and do not affect the score. TPS is one request’s output tokens ÷ its total time.",
  "providers.method.published": "Data published",
  "providers.method.refresh": "The ranking is rebuilt every {minutes} minutes.",
  "providers.method.summary": "Scores range from 0 to 100. Small samples lead to more cautious estimates of success rates.",
