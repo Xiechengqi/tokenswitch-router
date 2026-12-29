@@ -91,10 +91,33 @@ fn alert_duration(secs: u64) -> (String, String) {
 
 fn sentence(text: &str, period: &str) -> String {
     let text = text.trim();
-    if text.ends_with(['。', '.', '！', '!', '？', '?', '…']) {
+    if text.is_empty() || text.ends_with(['。', '.', '！', '!', '？', '?', '…']) {
         text.into()
     } else {
         format!("{text}{period}")
+    }
+}
+
+fn reminder_summary(copy: &mut AlertCopy, secs: u64, open_count: Option<u64>) {
+    let (zh, en) = alert_duration(secs);
+    let gap = if secs < 60 { "" } else { " " };
+    copy.summary_zh = format!("{}已持续{gap}{zh}。", sentence(&copy.summary_zh, "。"));
+    copy.summary_en = sentence(&copy.summary_en, ".");
+    if !copy.summary_en.is_empty() {
+        copy.summary_en.push(' ');
+    }
+    copy.summary_en.push_str(&format!("Open for {en}."));
+    if let Some(count) = open_count.filter(|&n| n > 1) {
+        let more = count - 1;
+        copy.summary_zh
+            .push_str(&format!("同类还有 {more} 条未处理。"));
+        let (noun, verb) = if more == 1 {
+            ("alert", "is")
+        } else {
+            ("alerts", "are")
+        };
+        copy.summary_en
+            .push_str(&format!(" {more} more {noun} of this kind {verb} open."));
     }
 }
 
@@ -186,7 +209,7 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
                         _ => ("服务错误", "service errors"),
                     };
                     if let Some(n) = n.as_u64() {
-                        copy.summary_zh.push_str(&format!(" {zh} {n} 次。"));
+                        copy.summary_zh.push_str(&format!("{zh} {n} 次。"));
                         copy.summary_en.push_str(&format!(" {en}: {n}."));
                     }
                 }
@@ -227,7 +250,11 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
         }
     }
     // A marketplace dispute can quote arbitrary buyer text in `reason`.
-    if !is_market_alert(kind) && facts["reason"] == "rule_replaced" {
+    if state == "reminder"
+        && let Some(secs) = facts["durationSecs"].as_u64()
+    {
+        reminder_summary(&mut copy, secs, facts["openCount"].as_u64());
+    } else if !is_market_alert(kind) && facts["reason"] == "rule_replaced" {
         copy.summary_zh.push_str("原规则已停用。");
         copy.summary_en
             .push_str(" The previous alert rule was retired.");
@@ -411,6 +438,7 @@ impl ComposedNotice {
         let state = match self.title_state() {
             "resolved" => "（已恢复）",
             "escalated" => "（已升级）",
+            "reminder" => "（仍未解决）",
             _ => "",
         };
         format!("{} {}{}", self.level_icon(), self.title_zh, state)
@@ -434,10 +462,13 @@ impl ComposedNotice {
         lines.join("\n")
     }
 
-    /// Plain-text payload for operator alert deliveries (Telegram plain mode
-    /// and Bark share this): bilingual title + summary + facts + frame.
+    /// Plain-text payload for operator alert deliveries.
     pub fn bark_body_with_header(&self) -> String {
-        let mut lines = vec![self.mobile_title()];
+        self.plain_body_with_title(self.mobile_title())
+    }
+
+    fn plain_body_with_title(&self, title: String) -> String {
+        let mut lines = vec![title];
         if !self.title_en.is_empty() && self.title_en != self.title_zh {
             lines.push(self.title_en.clone());
         }
@@ -457,18 +488,34 @@ impl ComposedNotice {
         lines.join("\n")
     }
 
-    /// Telegram MarkdownV2 body. All dynamic content is escaped.
-    pub fn telegram_markdown(&self) -> String {
-        let state = match self.title_state() {
+    fn telegram_title_suffix(&self) -> &'static str {
+        match self.title_state() {
             "resolved" => " · 已恢复",
             "escalated" => " · 已升级",
+            "reminder" => " · 仍未解决",
             _ => "",
-        };
+        }
+    }
+
+    pub fn telegram_plain(&self) -> String {
+        if self.state != "reminder" {
+            return self.bark_body_with_header();
+        }
+        self.plain_body_with_title(format!(
+            "{} {}{}",
+            self.level_icon(),
+            self.title_zh,
+            self.telegram_title_suffix()
+        ))
+    }
+
+    /// Telegram MarkdownV2 body. All dynamic content is escaped.
+    pub fn telegram_markdown(&self) -> String {
         let mut out = format!(
             "{} *{}*{}\n",
             self.level_icon(),
             escape_markdown(&self.title_zh),
-            escape_markdown(state),
+            escape_markdown(self.telegram_title_suffix()),
         );
         if !self.summary_zh.is_empty() {
             out.push_str(&escape_markdown(&self.summary_zh));
@@ -620,6 +667,7 @@ fn display_facts(facts: &serde_json::Value) -> Vec<(String, String)> {
         "reviewCaseId",
         "summary",
         "durationSecs",
+        "openCount",
     ];
     let Some(object) = facts.as_object() else {
         return Vec::new();
@@ -743,6 +791,82 @@ mod tests {
             (190800, "2 天 5 小时", "2 days 5 h"),
         ] {
             assert_eq!(alert_duration(secs), (zh.into(), en.into()), "{secs}");
+        }
+    }
+
+    #[test]
+    fn reminders_append_duration_and_only_count_other_open_alerts() {
+        for (kind, facts, zh, en) in [
+            (
+                "market_finance_audit_mismatch",
+                json!({"durationSecs":198000,"openCount":1}),
+                "已持续 2 天 7 小时。",
+                "Open for 2 days 7 h.",
+            ),
+            (
+                "market_finance_critical_case",
+                json!({"summary":"ABC","durationSecs":300,"openCount":2}),
+                "ABC。已持续 5 分钟。同类还有 1 条未处理。",
+                "ABC. Open for 5 minutes. 1 more alert of this kind is open.",
+            ),
+            (
+                "share_control_dead_letter",
+                json!({"shareId":"X","durationSecs":198000,"openCount":5}),
+                "Share X 的控制操作多次失败，已进入死信。已持续 2 天 7 小时。同类还有 4 条未处理。",
+                "Share X control operation failed repeatedly and was parked. Open for 2 days 7 h. 4 more alerts of this kind are open.",
+            ),
+            (
+                "router_clock_skew",
+                json!({"directionZh":"快","direction":"fast","offsetSeconds":5,"durationSecs":60}),
+                "Router 时钟快 5 秒。已持续 1 分钟。",
+                "Router clock is fast by 5s. Open for 1 minute.",
+            ),
+            (
+                "route_lifecycle",
+                json!({"durationSecs":0}),
+                "已持续不到 1 分钟。",
+                "Open for less than a minute.",
+            ),
+        ] {
+            let copy = alert_copy(kind, "", "reminder", &facts);
+            assert_eq!(copy.summary_zh, zh, "{kind}");
+            assert_eq!(copy.summary_en, en, "{kind}");
+        }
+    }
+
+    #[test]
+    fn reminder_titles_keep_advice_and_hide_raw_counts_and_duration() {
+        let notice = ComposedNotice::for_alert(
+            "market_finance_audit_mismatch",
+            "",
+            "reminder",
+            &json!({"durationSecs":300,"openCount":5}),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+        );
+        let title = "🔴 市场财务审计发现不一致（仍未解决）";
+        assert_eq!(notice.bark_title(), format!("{title} · {BRAND}"));
+        assert_eq!(notice.bark_body_with_header().lines().next(), Some(title));
+        assert_eq!(
+            notice.telegram_plain().lines().next(),
+            Some("🔴 市场财务审计发现不一致 · 仍未解决")
+        );
+        assert_eq!(
+            notice.telegram_markdown().lines().next(),
+            Some("🔴 *市场财务审计发现不一致* · 仍未解决")
+        );
+        assert!(notice.action_en.is_some());
+        for body in [
+            notice.bark_body(),
+            notice.bark_body_with_header(),
+            notice.telegram_plain(),
+            notice.telegram_markdown(),
+        ] {
+            assert!(body.contains("已持续 5 分钟。同类还有 4 条未处理。"));
+            assert!(body.contains(notice.action_zh.as_deref().unwrap()));
+            assert!(!body.contains("durationSecs") && !body.contains("openCount"));
         }
     }
 
