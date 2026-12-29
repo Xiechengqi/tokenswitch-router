@@ -168,27 +168,13 @@ pub(super) fn json_app(path: &str) -> Option<&'static str> {
     }
 }
 
-// The two handlers are the largest futures in the proxy. Plain functions build
-// them on the heap, so no caller's frame has to hold one.
-fn unified_reply(
-    state: ServerState,
-    peer: SocketAddr,
-    req: Request,
-) -> BoxFuture<'static, Response> {
-    Box::pin(user_model_proxy_handler_inner(state, peer, req))
-}
-
-fn share_reply(state: ServerState, peer: SocketAddr, req: Request) -> BoxFuture<'static, Response> {
-    Box::pin(proxy_handler_inner(state, peer, req))
-}
-
 fn direct_reply(
     state: ServerState,
     peer: SocketAddr,
     req: Request,
 ) -> BoxFuture<'static, Response> {
     Box::pin(async move {
-        let response = share_reply(state.clone(), peer, req).await;
+        let response = proxy_handler_inner(state.clone(), peer, req).await;
         Box::pin(refusals::finish(&state, peer, response)).await
     })
 }
@@ -207,7 +193,7 @@ pub(super) fn run(
     let budget = state.proxy.request_body_budget.clone();
     let req = Request::from_parts(parts, body);
     let forward = if unified {
-        unified_reply(state, peer, req)
+        user_model_proxy_handler_inner(state, peer, req)
     } else {
         direct_reply(state, peer, req)
     };
