@@ -68,7 +68,7 @@
     "test:share-capabilities": "tsx --test lib/share-capabilities.test.ts",
     "test:share-capabilities-browser": "node scripts/share-capabilities-browser-test.mjs",
     "test:client-web-login-browser": "node scripts/client-web-login-browser-test.mjs",
-    "test:market-alerts": "tsx --test components/market/alerts/*.test.ts lib/dashboard-nav.test.ts lib/market-todos.test.ts",
+    "test:market-alerts": "tsx --test components/market/alerts/*.test.ts components/metrics/metrics-tables.test.tsx lib/dashboard-nav.test.ts lib/market-todos.test.ts",
     "test:market-guide": "tsx --test components/market/*.test.ts components/market/guide/*.test.ts"
   },
   "dependencies": {
