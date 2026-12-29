@@ -162,17 +162,45 @@ pub(crate) fn refund_path(order_id: &str) -> Option<String> {
     Some(format!("{CASES_PATH}&topup={id}"))
 }
 
+fn topup_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn report_path(details: &serde_json::Value) -> Option<String> {
+    let facts = details.get("trigger").unwrap_or(details);
+    let id: String =
+        url::form_urlencoded::byte_serialize(facts["orderId"].as_str()?.as_bytes()).collect();
+    Some(if facts["gatewayKind"] == "perpay" {
+        format!("/settings/?section=payment_channels&perpayOrder={id}#perpay")
+    } else {
+        format!("/operations/?section=finance&view=cases&topup={id}#market-finance-topup-recovery")
+    })
+}
+
 impl NoticeKind {
     // Follow financeDeskLocation's identifier constraints. No URL comes from alert facts.
     pub fn alert_link(
         &self,
         entity: &str,
         id: Option<&str>,
-        order_id: Option<&str>,
+        facts: &serde_json::Value,
     ) -> Option<AlertLink> {
-        let (path, label_key) = self.destination?;
+        let (path, mut label_key) = self.destination?;
         let href = match (self.kind, entity, id) {
-            ("market_binance_possible_refund", _, _) => order_id.and_then(refund_path),
+            ("market_binance_possible_refund", _, _) => {
+                facts["orderId"].as_str().and_then(refund_path)
+            }
+            ("market_topup_payment_reported", _, _)
+                if facts["orderId"].as_str().is_some_and(topup_id) =>
+            {
+                if facts["gatewayKind"] == "perpay" {
+                    label_key = PAYMENTS?.1;
+                }
+                report_path(facts)
+            }
             ("market_voucher_dispute", "voucher_order", Some(id))
                 if id.len() == 48
                     && id
@@ -181,13 +209,7 @@ impl NoticeKind {
             {
                 Some(format!("{path}&voucherOrder={id}"))
             }
-            (_, "topup", Some(id))
-                if path == CASES_PATH
-                    && (1..=128).contains(&id.len())
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
-            {
+            (_, "topup", Some(id)) if path == CASES_PATH && topup_id(id) => {
                 Some(format!("{path}&topup={id}"))
             }
             _ => None,
@@ -270,6 +292,7 @@ const METRIC_FLAP_SECS: i64 = 15 * 60;
 pub(crate) const TOPUP_REVIEW: NoticeKind = record(
     "topup_review_required",
     NO_FLAP,
+    NO_LINK,
     "Top-up needs review",
     "充值需要人工核对",
     "The site owner is checking this payment. Open the top-up to check progress. Do not pay again.",
@@ -280,6 +303,7 @@ pub(crate) const TOPUP_REVIEW: NoticeKind = record(
 pub(crate) const TOPUP_NOT_FOUND: NoticeKind = record(
     "topup_payment_not_found",
     NO_FLAP,
+    NO_LINK,
     "Payment not found",
     "没查到付款",
     "The site owner couldn’t find this payment. Check the reference and submit it again.",
@@ -767,6 +791,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_topup_payment_reported",
         NO_FLAP,
+        FINANCE,
         "Buyer reported a payment",
         "买家说已付款",
         "Buyer {buyer} reported a {channel} payment of {amount}.",
@@ -1196,10 +1221,16 @@ mod tests {
     #[test]
     fn every_kind_has_a_local_destination_or_an_explicit_exemption() {
         for entry in KINDS {
-            let link = entry.alert_link("topup", Some("//other.test"), Some("https://other.test"));
+            let link = entry.alert_link(
+                "topup",
+                Some("//other.test"),
+                &serde_json::json!({"orderId": "https://other.test"}),
+            );
             if matches!(
                 entry.kind,
-                "topup_credited_received"
+                "topup_review_required"
+                    | "topup_payment_not_found"
+                    | "topup_credited_received"
                     | "topup_refunded"
                     | "topup_reversed"
                     | "topup_duplicate_payment"
@@ -1222,8 +1253,9 @@ mod tests {
                 assert!(link.label_key.starts_with("metrics.alerts.open"));
             }
         }
+        let facts = serde_json::json!({});
         let topup = describe("topup_review_stale").unwrap();
-        let path = |id| topup.alert_link("topup", Some(id), None).unwrap().href;
+        let path = |id| topup.alert_link("topup", Some(id), &facts).unwrap().href;
         assert_eq!(path("order-7"), format!("{CASES_PATH}&topup=order-7"));
         for id in ["x&view=accounts", "x#fragment", "x%2f", "x?y", ""] {
             assert_eq!(path(id), CASES_PATH);
@@ -1231,13 +1263,30 @@ mod tests {
         let voucher = describe("voucher_dispute").unwrap();
         let path = |id| {
             voucher
-                .alert_link("voucher_order", Some(id), None)
+                .alert_link("voucher_order", Some(id), &facts)
                 .unwrap()
                 .href
         };
         assert!(!path("../evil").contains("voucherOrder"));
         let id = "b".repeat(48);
         assert!(path(&id).ends_with(&format!("&voucherOrder={id}")));
+        let reported = describe("topup_payment_reported").unwrap();
+        for (gateway, href, label) in [
+            (
+                "perpay",
+                "/settings/?section=payment_channels&perpayOrder=o-1#perpay",
+                "metrics.alerts.openPayments",
+            ),
+            (
+                "dujiaopay",
+                "/operations/?section=finance&view=cases&topup=o-1#market-finance-topup-recovery",
+                "metrics.alerts.openFinance",
+            ),
+        ] {
+            let facts = serde_json::json!({"orderId": "o-1", "gatewayKind": gateway});
+            let link = reported.alert_link("topup", Some("o-1"), &facts).unwrap();
+            assert_eq!((link.href.as_str(), link.label_key), (href, label));
+        }
     }
 
     #[test]
