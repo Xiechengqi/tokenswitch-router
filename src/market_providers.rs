@@ -91,6 +91,8 @@ pub struct MarketProviderQualityView {
     pub host_observed_samples: i64,
     pub fulfillment_successes: i64,
     pub fulfillment_total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forced_refunds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +164,8 @@ pub struct MarketProviderClientSupplyView {
 pub struct MarketProviderDetailView {
     #[serde(flatten)]
     pub provider: MarketProviderView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) seller_record: Option<crate::share_daily::SellerRecord>,
     pub daily_supply: Vec<DailySupply>,
     pub share_supply: Vec<MarketProviderShareSupplyView>,
     pub client_supply: Vec<MarketProviderClientSupplyView>,
@@ -186,6 +190,8 @@ struct StoredMetrics {
     fulfillment_successes: i64,
     #[serde(default)]
     fulfillment_total: i64,
+    #[serde(default)]
+    forced_refunds: Option<i64>,
     #[serde(flatten)]
     inventory: MarketProviderInventoryView,
     #[serde(default)]
@@ -398,6 +404,7 @@ fn internal_provider_views(
                     host_observed_samples: metrics.host_observed_samples,
                     fulfillment_successes: metrics.fulfillment_successes,
                     fulfillment_total: metrics.fulfillment_total,
+                    forced_refunds: metrics.forced_refunds,
                 },
                 performance: MarketProviderPerformanceView {
                     average_ttft_ms: row.15,
@@ -701,15 +708,18 @@ async fn get_market_provider(
     .find(|provider| provider.id == id)
     .cloned()
     .ok_or_else(provider_not_found)?;
-    let live = live_supply(&conn, Some(&id), Utc::now().timestamp_millis())?
+    let ts = Utc::now().timestamp_millis();
+    let detail = live_supply(&conn, Some(&id), ts)?
         .remove(&id)
-        .ok_or_else(provider_not_found)?;
+        .ok_or_else(provider_not_found)?
+        .detail(&conn, provider, ts)?;
     drop(conn);
-    public_json(&headers, &live.detail(provider))
+    public_json(&headers, &detail)
 }
 
 #[derive(Default)]
 pub(crate) struct LiveSupply {
+    pub seller_id: Option<String>,
     pub inventory: MarketProviderInventoryView,
     pub token_only: i64,
     daily: Vec<DailySupply>,
@@ -718,14 +728,24 @@ pub(crate) struct LiveSupply {
 }
 
 impl LiveSupply {
-    fn detail(self, mut provider: MarketProviderView) -> MarketProviderDetailView {
+    fn detail(
+        self,
+        conn: &crate::db::Connection,
+        mut provider: MarketProviderView,
+        ts: i64,
+    ) -> Result<MarketProviderDetailView, AppError> {
+        let seller_record = match self.seller_id {
+            Some(id) => crate::share_daily::provider_record(conn, &id, ts, !self.daily.is_empty())?,
+            None => None,
+        };
         provider.inventory = self.inventory;
-        MarketProviderDetailView {
+        Ok(MarketProviderDetailView {
             provider,
+            seller_record,
             daily_supply: self.daily,
             share_supply: self.seats,
             client_supply: self.clients,
-        }
+        })
     }
 }
 
@@ -792,8 +812,8 @@ pub(crate) fn live_supply(
         let (id, seller, has_daily, token_share_count, token_only, apps) = row?;
         let seats = share_supply(conn, &id)?;
         let clients = client_supply(conn, &id)?;
-        let daily = match seller.filter(|_| has_daily == Some(true)) {
-            Some(seller) => supply::for_seller(conn, &seller, ts, only.is_some())?,
+        let daily = match seller.as_deref().filter(|_| has_daily == Some(true)) {
+            Some(seller) => supply::for_seller(conn, seller, ts, only.is_some())?,
             None => Vec::new(),
         };
         if only.is_none()
@@ -814,6 +834,7 @@ pub(crate) fn live_supply(
         result.insert(
             id,
             LiveSupply {
+                seller_id: seller,
                 inventory,
                 token_only,
                 daily,
@@ -1160,6 +1181,7 @@ mod tests {
                     host_observed_samples: 0,
                     fulfillment_successes: 1,
                     fulfillment_total: 1,
+                    forced_refunds: None,
                 },
                 performance: MarketProviderPerformanceView {
                     average_ttft_ms: None,
@@ -1251,6 +1273,7 @@ mod tests {
         let saved: StoredMetrics =
             serde_json::from_str(r#"{"activeShareCount":2,"availableShareSeats":1,"hostTotal":3}"#)
                 .unwrap();
+        assert_eq!(saved.forced_refunds, None);
         assert_eq!(
             (saved.share_service_seconds, saved.share_down_seconds),
             (0, 0)
@@ -1287,9 +1310,13 @@ mod tests {
                 .unwrap()
                 .remove("mp_public")
                 .unwrap()
-                .detail(provider("mp_public", "ranked").public)
+                .detail(&c, provider("mp_public", "ranked").public, ts)
+                .unwrap()
         };
         let new = detail(1000);
+        let record = &serde_json::to_value(&new).unwrap()["sellerRecord"];
+        assert!(record["sellingDays"].is_null());
+        assert_eq!(record["claims"]["total"], 0);
         assert_eq!(new.daily_supply[0].uptime_milli, None);
         assert!(new.daily_supply[0].steady);
         c.execute(
@@ -1333,6 +1360,108 @@ mod tests {
         assert!(response.daily_supply.is_empty());
         assert!(!response.provider.inventory.has_share_market);
         assert!(response.provider.inventory.has_token_market);
+        assert!(
+            serde_json::to_value(response)
+                .unwrap()
+                .get("sellerRecord")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_snapshots_and_live_detail_follow_the_catalog_claims() {
+        use rank::tests::{daily_listing, insert_profile, settled_days};
+        use serde_json::json;
+        let c = database();
+        let now = Utc::now();
+        let ts = now.timestamp_millis();
+        let first = ts / 86_400_000 - 7;
+        insert_profile(&c, "mp_shop", Some("private-seller"));
+        daily_listing(&c, "private-seller", "shop");
+        c.execute("UPDATE shares SET subdomain=share_id", [])
+            .unwrap();
+        c.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
+            .unwrap();
+        for buyer in ["private-a", "private-b"] {
+            settled_days(&c, "shop", buyer, "paid", first, 7, (86_400, 0));
+        }
+        let claim = |buyer: &str, day: i64, response: &str| {
+            let id = format!("{buyer}-{day}");
+            c.execute(
+                "INSERT INTO share_daily_claims(id,subscription_id,buyer_user_id,day,reason,opened_ms,resolved_ms,resolution)
+                 VALUES(?1,?2,?2,?3,'private-reason',?4-1000,
+                    CASE WHEN ?5!='waiting' THEN ?4 END,
+                    CASE WHEN ?5 NOT IN ('waiting','withdrawn') THEN 'refund' END)",
+                params![id, buyer, first+day, ts, response],
+            ).unwrap();
+            c.execute(
+                "INSERT INTO market_claim_feedback(market,claim_id,seller,deadline_ms,response,facts_json)
+                 VALUES('share',?1,'private-seller',?2,?3,'{\"amountUnits\":987654321}')",
+                params![id, ts, response],
+            ).unwrap();
+        };
+        let check =
+            |second, expected: Option<i64>| {
+                let at = now + Duration::seconds(second);
+                rank::generate_conn(&c, at).unwrap();
+                let generation = latest_generation_view(&c, at).unwrap();
+                let provider = internal_provider_views(&c, &generation.id, None)
+                    .unwrap()
+                    .remove(0)
+                    .public;
+                let metrics: String = c.query_row(
+                "SELECT metrics_json FROM market_provider_rank_entries WHERE generation_id=?1",
+                params![generation.id], |r| r.get(0),
+            ).unwrap();
+                let metrics: serde_json::Value = serde_json::from_str(&metrics).unwrap();
+                let list = json!(provider);
+                assert_eq!(list["rankState"], "collecting");
+                assert_eq!(
+                    metrics.get("forcedRefunds"),
+                    expected.map(|n| json!(n)).as_ref()
+                );
+                assert_eq!(
+                    list["quality"].get("forcedRefunds"),
+                    metrics.get("forcedRefunds")
+                );
+                assert!(list.get("sellerRecord").is_none());
+                let live = live_supply(&c, Some("mp_shop"), at.timestamp_millis())
+                    .unwrap()
+                    .remove("mp_shop")
+                    .unwrap();
+                let detail = json!(live.detail(&c, provider, at.timestamp_millis()).unwrap());
+                let catalog =
+                    crate::share_daily::views::catalog(&c, None, 30, None, at.timestamp_millis())
+                        .unwrap();
+                assert_eq!(detail["sellerRecord"], catalog["items"][0]["sellerRecord"]);
+                for body in [list.to_string(), detail.to_string()] {
+                    for secret in [
+                        "private-",
+                        "@",
+                        "userId",
+                        "buyer",
+                        "reason",
+                        "amountUnits",
+                        "987654321",
+                        "claimId",
+                    ] {
+                        assert!(!body.contains(secret), "{secret}");
+                    }
+                }
+                detail["sellerRecord"]["claims"].clone()
+            };
+        claim("private-b", 0, "withdrawn");
+        claim("private-a", 0, "waiting");
+        assert_eq!(check(0, None), json!({"pending":true}));
+        c.execute("UPDATE share_daily_claims SET resolved_ms=?1,resolution='refund' WHERE resolved_ms IS NULL", params![ts]).unwrap();
+        assert_eq!(check(1, None), json!({"pending":false}));
+        claim("private-b", 1, "refund");
+        claim("private-b", 2, "timeout");
+        let claims = check(2, Some(2));
+        assert_eq!(claims["total"], 3);
+        assert_eq!(claims["sellerRefunds"], 1);
+        assert_eq!(claims["adminRefunds"], 1);
+        assert_eq!(claims["timeouts"], 1);
     }
 
     #[test]
@@ -1439,7 +1568,8 @@ mod tests {
             .unwrap()
             .remove("mp_a")
             .unwrap()
-            .detail(a.standing.unwrap());
+            .detail(&c, a.standing.unwrap(), now.timestamp_millis())
+            .unwrap();
         let detail = serde_json::to_value(detail).unwrap();
         assert_eq!(detail["quality"]["shareServiceSeconds"], 5 * 86_400);
         assert_eq!(detail["quality"]["shareDownSeconds"], 3_600);
@@ -1566,6 +1696,27 @@ mod tests {
         )
         .expect("enable public Client supply");
         let supply = client_supply(&conn, "mp_client_supply").unwrap();
+        let live = live_supply(
+            &conn,
+            Some("mp_client_supply"),
+            Utc::now().timestamp_millis(),
+        )
+        .unwrap()
+        .remove("mp_client_supply")
+        .unwrap();
+        let detail = live
+            .detail(
+                &conn,
+                provider("mp_client_supply", "collecting").public,
+                Utc::now().timestamp_millis(),
+            )
+            .unwrap();
+        assert!(
+            serde_json::to_value(detail)
+                .unwrap()
+                .get("sellerRecord")
+                .is_none()
+        );
         assert_eq!(supply.len(), 1);
         assert_eq!(supply[0].country_code, "US");
         assert_eq!(supply[0].idle_hosts, 1);

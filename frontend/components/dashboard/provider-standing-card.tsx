@@ -20,6 +20,7 @@ import {
 } from "@/components/dashboard/provider-rank-parts";
 import { formatBasisPointScore, isFormallyRanked, standingDowntime } from "@/components/dashboard/providers-page-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { forcedRefundText } from "@/components/market/daily/model";
 import { ApiError, getMyMarketProvider, updateMyMarketProviderDisplayName } from "@/lib/api";
 import { clientMarketAddHostHref, providerRankingHref, shareMarketHref } from "@/lib/dashboard-nav";
 import type { MyMarketProvider } from "@/lib/types";
@@ -98,6 +99,7 @@ export function ProviderStandingCard() {
 
   const standing = view.standing;
   const downtime = standingDowntime(view, t);
+  const refunds = forcedRefundText(standing?.quality.forcedRefunds, t, "providerStanding");
   const generation = view.generation;
   const ranked = standing ? isFormallyRanked(standing) : false;
   const limits = { min: view.displayNameMinChars, max: view.displayNameMaxChars };
@@ -203,21 +205,26 @@ export function ProviderStandingCard() {
         </div>
       ) : null}
 
-      {downtime ? (
+      {downtime || refunds ? (
         <div className="grid min-w-0 gap-1.5 rounded-lg bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950 [overflow-wrap:anywhere]">
-          <p>
-            {downtime.summary}
-            <InfoHint className="ml-1">{t("providerStanding.downtimeHint")}</InfoHint>
-          </p>
-          <ul className="text-xs leading-5 tabular-nums">
-            {downtime.shares.map((line, index) => <li key={index}>{line}</li>)}
-          </ul>
+          {downtime ? (
+            <>
+              <p>
+                {downtime.summary}
+                <InfoHint className="ml-1">{t("providerStanding.downtimeHint")}</InfoHint>
+              </p>
+              <ul className="text-xs leading-5 tabular-nums">
+                {downtime.shares.map((line, index) => <li key={index}>{line}</li>)}
+              </ul>
+            </>
+          ) : null}
+          {refunds ? <p className="tabular-nums">{refunds}</p> : null}
         </div>
       ) : null}
 
       {standing ? (
         <div className="flex min-w-0 flex-wrap gap-x-4">
-          {downtime ? (
+          {downtime || refunds ? (
             <Link href={shareMarketHref({ workspace: "selling" })} className={standingLink}>
               {t("providerStanding.viewListings")}
               <ArrowUpRight className="h-4 w-4" aria-hidden="true" />

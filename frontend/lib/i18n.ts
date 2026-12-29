@@ -126,7 +126,7 @@ export function routeMessageRegions(pathname: string): readonly Region[] {
   if (pathname.startsWith("/operations")) return ["core", "operations"];
   if (pathname.startsWith("/metrics")) return ["core", "metrics"];
   if (pathname.startsWith("/gateway")) return ["core", "gateway"];
-  if (pathname.startsWith("/providers")) return ["core", "market", "providers"];
+  if (pathname.startsWith("/providers")) return ["core", "market", "providers", "share-market"];
   if (pathname.startsWith("/account")) return ["core", "account"];
   if (pathname.startsWith("/clients") || pathname === "/") return ["core", "clients"];
   return ["core"];

@@ -2,6 +2,7 @@
  * price moves with the finger. The server prices every order again. */
 import { resourceRateInput } from "../../../lib/resource-prices";
 import type { Feedback } from "../claims";
+import type { MessageKey, MessageValues } from "@/lib/i18n";
 import type { PublicProviderIdentity } from "@/lib/types";
 import type { SellerContact } from "@/lib/seller-contact";
 
@@ -44,6 +45,20 @@ export type SellerRecord = {
     medianResponseMs: number | null;
   };
 };
+
+export function forcedRefundCount(claims: SellerRecord["claims"]) {
+  return "total" in claims ? claims.adminRefunds + claims.timeouts : undefined;
+}
+
+export function forcedRefundText(
+  count: number | undefined,
+  t: (key: MessageKey, values?: MessageValues) => string,
+  section: "shareMarket.record" | "providerStanding" = "shareMarket.record",
+) {
+  if (count == null || count <= 0) return null;
+  return t(`${section}.${count === 1 ? "oneRefund" : "refunds"}`, { count });
+}
+
 export type Speed = {
   model: string | null;
   firstMsP50: number | null;

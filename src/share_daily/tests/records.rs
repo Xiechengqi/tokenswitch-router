@@ -25,6 +25,9 @@ fn age_starts_with_settlement_and_an_expansion_does_not_double_delivery() {
     assert_eq!(at(90)["deliveredDays"], 6);
     assert_eq!(at(100)["deliveredDays"], 0);
     assert_eq!(at(100)["sellingDays"], 100);
+    let unlisted = |day| record::provider_record(&c, "seller", T + day * DAY_MS, false).unwrap();
+    assert!(unlisted(90).is_some());
+    assert!(unlisted(100).is_none(), "selling age alone does not count");
 }
 
 #[test]
@@ -114,6 +117,12 @@ fn claim_outcomes_use_first_reply_and_hide_a_single_claimant() {
     let b = subscribed(&c, &buyer("bob"), &offer, 30, T);
     let ts = T + 3 * DAY_MS;
     pass(&c, ts);
+    let refunds = |at| {
+        record::forced_refunds(&c, ["seller"], at)
+            .unwrap()
+            .get("seller")
+            .copied()
+    };
     let open = |who: &str, sub: &str, day: i64| {
         atomic(&c, |c| {
             claims::open(c, &buyer(who), sub, day_of(T) + day, "slow", "", ts)
@@ -125,8 +134,10 @@ fn claim_outcomes_use_first_reply_and_hide_a_single_claimant() {
         .respond(&c, &withdrawn, "bob", Withdraw, "", ts)
         .unwrap();
     assert_eq!(history(&c, ts)["claims"]["total"], 0);
+    assert_eq!(refunds(ts), Some(0));
     let refund = open("ann", &a, 0);
     assert_eq!(history(&c, ts)["claims"], json!({"pending":true}));
+    assert_eq!(refunds(ts), None);
     Share
         .respond(&c, &refund, "seller", Refund, "", ts + HOUR_MS)
         .unwrap();
@@ -134,6 +145,7 @@ fn claim_outcomes_use_first_reply_and_hide_a_single_claimant() {
         history(&c, ts + HOUR_MS)["claims"],
         json!({"pending":false})
     );
+    assert_eq!(refunds(ts + HOUR_MS), None);
     for (day, hours, refund) in [(1, 2, true), (2, 4, false)] {
         let claim = open("bob", &b, day);
         Share
@@ -157,7 +169,14 @@ fn claim_outcomes_use_first_reply_and_hide_a_single_claimant() {
     let expected = json!({"total":4,"sellerRefunds":1,"adminRefunds":1,"timeouts":1,
         "rejected":1,"medianResponseMs":3 * HOUR_MS});
     assert_eq!(history(&c, ts + 89 * DAY_MS)["claims"], expected);
+    assert!(
+        record::provider_record(&c, "seller", ts + 89 * DAY_MS, false)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(refunds(ts + 89 * DAY_MS), Some(2));
     assert_eq!(history(&c, ts + 90 * DAY_MS)["claims"]["total"], 0);
+    assert_eq!(refunds(ts + 90 * DAY_MS), Some(0));
 }
 
 #[test]
