@@ -1350,6 +1350,7 @@ export default {
  "dashboard.userLimit.note.unknownServiceTier": "Unrecognised service tier on these requests; priced as standard.",
  "dashboard.userLimit.note.usageStateNotFullyObserved": "Some requests report estimated rather than observed token counts.",
  "dashboard.userLimit.parallel": "Parallel",
+ "dashboard.userLimit.parallelCeiling": "The Share total is {limit}, so this user gets at most {limit} requests at once.",
  "dashboard.userLimit.parallelDefault": "Default: 10",
  "dashboard.userLimit.parallelInvalid": "Enter a whole number from 1 to 4,294,967,295 for the parallel limit.",
  "dashboard.userLimit.parallelScopeHint": "A user's parallel limit is shared across Claude, Codex, and Gemini requests within this Share.",

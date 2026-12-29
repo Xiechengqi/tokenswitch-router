@@ -12,6 +12,9 @@ import {
   voucherMaxBatch,
   voucherOrderLane,
   voucherOrderOpen,
+  validVoucherOrderLinks,
+  voucherRecovery,
+  voucherReopenReason,
   voucherSellerStep,
   voucherSellerText,
   voucherSellerWait,
@@ -137,6 +140,57 @@ test("a restricted buyer or an order without dispute coverage cannot reserve", (
 });
 
 const order = (role: Order["role"], stage: VoucherOrderStage | null) => ({ role, stage });
+
+test("expired buyers can restore through the 24-hour boundary or report a late payment", () => {
+  const buyer = { role: "buyer", state: "expired", deadline: "2026-12-28T00:00:00Z", lateState: null } as const;
+  const end = Date.parse(buyer.deadline) + 86_400_000;
+  assert.equal(voucherRecovery(buyer, end)?.operation, "paid");
+  assert.equal(voucherRecovery(buyer, end + 1)?.reason, "tooLate");
+  assert.equal(voucherRecovery({ ...buyer, state: "cancelled" }, end)?.operation, "late");
+  for (const reason of ["tooLate", "cancelled", "falsePayment", "openRecovery", "noResolver",
+    "stock", "financeHold", "paused", "sellerOutflow", "buyerIncoming"]) {
+    const action = voucherRecovery({ ...buyer, reopenReason: reason }, end);
+    assert.equal(action?.operation, "late");
+    assert.equal(action.reason, reason);
+    assert.match(voucherReopenReason(reason, (_, zh) => zh), /[\u4e00-\u9fff]/);
+    assert.doesNotMatch(voucherReopenReason(reason, en => en), /unavailable|[\u4e00-\u9fff]/);
+  }
+  for (const lateState of ["open", "closed"])
+    assert.equal(voucherRecovery({ ...buyer, lateState }, end), null);
+  assert.equal(voucherRecovery({ ...buyer, state: "awaiting_payment" }, end), null);
+  const reopenedAs = "b".repeat(48);
+  assert.equal(voucherRecovery({ ...buyer, reopenedAs }, end), null);
+  assert.equal(voucherOrderLane({ ...order("buyer", "late_review"), reopenedAs }), null);
+  assert.equal(voucherOrderOpen({ stage: "awaiting_payment", reopenedAs }), false);
+});
+
+test("only a seller can deliver a late case and stock must fit one listing", () => {
+  for (const state of ["expired", "cancelled"]) {
+    const seller = { role: "seller", state, lateState: "open", deadline: "2026-12-20T00:00:00Z", missingCards: 0 } as const;
+    const now = Date.parse("2026-12-29T00:00:00Z");
+    const available = voucherRecovery(seller, now);
+    assert.equal(available?.operation, "deliver");
+    assert.ok(!available.reason);
+    const short = voucherRecovery({ ...seller, missingCards: 2 }, now);
+    assert.equal(short?.reason, "stock");
+    assert.equal(short?.missing, 2);
+    assert.equal(voucherRecovery({ ...seller, reopenReason: "paused" }, now)?.reason, "paused");
+    assert.equal(voucherRecovery({ ...seller, lateState: "closed" }, now), null);
+    assert.equal(voucherRecovery({ ...seller, role: "handler" }, now), null);
+  }
+});
+
+test("voucher reads accept either link and older records, and reject invalid links", () => {
+  const id = "a".repeat(48), other = "b".repeat(48);
+  assert.ok(validVoucherOrderLinks({ id }));
+  assert.ok(validVoucherOrderLinks({ id, reopenedAs: other, reopenedFrom: null }));
+  assert.ok(validVoucherOrderLinks({ id, reopenedFrom: other, reopenedAs: null }));
+  assert.ok(!validVoucherOrderLinks({ id, reopenedFrom: other, reopenedAs: other }));
+  for (const bad of [id, "", "abc", "../orders", "g".repeat(48)]) {
+    assert.ok(!validVoucherOrderLinks({ id, reopenedAs: bad }));
+    assert.ok(!validVoucherOrderLinks({ id, reopenedFrom: bad }));
+  }
+});
 
 const translate = (locale: AppLocale) => (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
 

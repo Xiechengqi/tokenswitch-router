@@ -385,7 +385,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
     >
       <UsageTrend value={item.usageComparison} showModel />
       <MaintenanceLine plan={item.maintenance} shop />
-      <LimitLine source={item} context="daily" />
+      <LimitLine source={item} context="trial" />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       <p className={sub}>{searchTerms(item.webSearchPricePicos, item.whole, w)}</p>

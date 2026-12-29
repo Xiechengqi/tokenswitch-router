@@ -182,7 +182,7 @@ export default {
  "nav.myInFlightTitle": "Your own requests currently in-flight.",
  "nav.operations": "Operations",
  "nav.preferences": "Preferences",
- "nav.providersTab": "Providers",
+ "nav.providersTab": "Suppliers",
  "nav.region": "Region",
  "nav.regions": "Regions",
  "nav.settings": "Settings",

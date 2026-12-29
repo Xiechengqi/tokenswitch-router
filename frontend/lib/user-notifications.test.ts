@@ -199,18 +199,21 @@ test("notification center labels cover every category and known new kind in both
   assert.equal(notificationKindKey("future_kind"), "notificationCenter.other");
 });
 
-const voucher = { quantity: 2, faceMinor: 1000, payMinor: 7200, currency: "CNY",
+const voucher = { quantity: 2, faceMinor: 1000, payMinor: 7200, currency: "CNY", minutes: 10,
   dueAt: "2026-12-27T16:30:00Z", deliveredBy: "seller", note: "PRIVATE", instructions: "PRIVATE" };
 
 test("voucher notices tell each party and the handler what happened in both languages", () => {
   for (const [action, roles, zh, en] of [
     ["ordered", "seller", "有人下单了", "New voucher order"],
+    ["paymentReminder", "buyer", "还没确认付款", "Payment not confirmed"],
+    ["reopened", "seller", "买家说已付款（订单曾超时）", "Buyer reports payment on an expired order"],
     ["paid", "seller", "买家已付款，请核对后交卡", "Buyer says it is paid: check and deliver"],
     ["reminder", "seller", "还没交卡", "Still waiting for your cards"],
     ["delivered", "buyer", "卡密已到，去兑换", "Your vouchers have arrived"],
     ["delivered", "seller", "已交卡", "You delivered the vouchers"],
     ["cancelled", "seller", "买家取消了订单", "Buyer cancelled the order"],
-    ["expired", "buyer seller", "订单超时未付款", "Voucher order expired unpaid"],
+    ["expired", "buyer", "订单已超时", "Voucher order expired"],
+    ["expired", "seller", "订单超时未付款", "Voucher order expired unpaid"],
     ["disputed", "buyer seller", "订单已发起争议", "Voucher dispute opened"],
     ["disputed", "handler", "卡密订单有新争议", "New voucher dispute"],
     ["escalated", "buyer seller", "逾期未交卡，已转入争议", "Overdue delivery escalated"],
@@ -231,6 +234,11 @@ test("voucher notices tell each party and the handler what happened in both lang
         assert.ok(notice.summary);
         const text = notice.title + notice.summary;
         assert.doesNotMatch(text, /PRIVATE|undefined|\{|Invalid Date/);
+        if (action === "paymentReminder")
+          assert.match(text, locale === "en" ? /10 min.*I have paid/ : /10 分钟后作废。已转账请点「我已付款」/);
+        if (action === "expired" && role === "buyer")
+          assert.match(text, locale === "en" ? /24 hours/ : /24 小时/);
+        if (action === "reopened") assert.match(text, /¥72\.00/);
         if (action === "paid" || action === "reminder") {
           assert.ok(text.includes(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(voucher.dueAt))));
           assert.equal(text.split("¥72.00").length, 2);

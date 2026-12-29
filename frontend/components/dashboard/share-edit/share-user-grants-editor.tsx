@@ -46,6 +46,7 @@ import {
   applyShareUserPolicyBatch,
   parseUserParallelLimit,
   patchedUserPolicy,
+  shareParallelCeiling,
   toggleUserParallelUnlimited,
   updateUserParallelInput,
   userParallelDraft,
@@ -319,6 +320,7 @@ export function ShareUserGrantsEditor({
   disabled,
   grantCapabilities,
   shareTokenLimit = -1,
+  shareParallelLimit,
   grantCapabilityRequest = previewShareGrantCapabilities,
   shareId,
   configRevision,
@@ -340,6 +342,8 @@ export function ShareUserGrantsEditor({
   disabled?: boolean;
   grantCapabilities?: boolean;
   shareTokenLimit?: number;
+  /** The Share's own concurrency total; unset when it has none. */
+  shareParallelLimit?: number;
   grantCapabilityRequest?: GrantCapabilityRequest;
   shareId?: string;
   configRevision?: number;
@@ -1164,6 +1168,12 @@ export function ShareUserGrantsEditor({
       {row.wouldExceed ? <span className="text-warning">{` · ${t("dashboard.userLimit.accountReset.exceeded")}`}</span> : null}
     </div>)}
   </div> : null;
+  const parallelCeiling = (parallel: UserParallelDraft) => {
+    const limit = shareParallelCeiling(parallel, shareParallelLimit);
+    return limit === undefined ? null : (
+      <p role="status" className="text-xs text-muted-foreground">{t("dashboard.userLimit.parallelCeiling", { limit })}</p>
+    );
+  };
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1363,6 +1373,7 @@ export function ShareUserGrantsEditor({
                     </Checkbox.Control>
                     <Checkbox.Content>{t("common.unlimited")}</Checkbox.Content>
                   </Checkbox>
+                  {grantDraft ? parallelCeiling(grantDraft.parallel) : null}
                 </div>
                 <div className="grid content-start gap-1.5">
                   <span className={FIELD_LABEL_CLASS}>{t("dashboard.userLimit.value.unit")}</span>
@@ -1571,6 +1582,7 @@ export function ShareUserGrantsEditor({
                   </Checkbox.Control>
                   <Checkbox.Content>{t("common.unlimited")}</Checkbox.Content>
                 </Checkbox>
+                {batchDraft?.applyParallelLimit ? parallelCeiling(batchDraft.parallel) : null}
               </div>
               <div className="grid gap-2">
                 <Checkbox

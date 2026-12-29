@@ -15,6 +15,8 @@ import {
   voucherNow,
   voucherOrderLane,
   voucherRead,
+  voucherRecovery,
+  voucherReopenReason,
   voucherSellerWait,
   voucherWaiting,
   type Order,
@@ -91,6 +93,8 @@ export function VoucherOrders({
   const [query, setQuery] = React.useState(""),
     [search, setSearch] = React.useState(""),
     [id, setId] = React.useState(initialId);
+  // A late report moves the row to another table and remounts its detail.
+  const [lateResult, setLateResult] = React.useState<{ id: string; reason: string }>();
   // Typing settles for 300ms before the list reloads.
   React.useEffect(() => {
     const timer = window.setTimeout(() => setSearch(query.trim()), 300);
@@ -205,11 +209,12 @@ export function VoucherOrders({
       className: role === "buyer" ? "w-24 sm:w-52 lg:w-72" : "w-24 sm:w-32",
       cell: (o) => {
         const wait = !admin && voucherSellerWait(o, translate);
+        const label = status(o.reopenedAs ? "reopened" : o.state);
         return (
           <div className={cn("text-xs leading-4 sm:text-sm sm:leading-5",
             needsMe(o) ? "font-medium text-amber-700" : "text-slate-600",
           )}>
-            <span className="line-clamp-2" title={status(o.state)}>{status(o.state)}</span>
+            <span className="line-clamp-2" title={label}>{label}</span>
             {!admin && (o.sellerOverdue ?? o.stage === "seller_overdue") ? (
               <span className="block text-xs font-semibold text-rose-700">
                 {t("Overdue", "已逾期")}
@@ -258,6 +263,9 @@ export function VoucherOrders({
           order={opened && opened.version >= item.version ? opened : null}
           error={error}
           onRetry={detail.retry}
+          onSelect={select}
+          lateReason={lateResult?.id === item.id ? lateResult.reason : undefined}
+          onReport={(reason) => setLateResult({ id: item.id, reason })}
           work={work}
           admin={admin}
           onInventory={onInventory}
@@ -302,13 +310,13 @@ export function VoucherOrders({
       <label className="ml-auto flex h-9 w-56 min-w-0 shrink grow items-center gap-1.5 rounded-md border border-input bg-white px-2.5 text-sm shadow-sm hover:border-slate-400 focus-within:outline focus-within:outline-2 focus-within:outline-offset-[-2px] focus-within:outline-ring sm:grow-0">
         <Search className="size-3.5 shrink-0 text-slate-400" aria-hidden />
         <span className="sr-only">
-          {t("Find order or card number", "查找订单或卡号")}
+          {t("Find order, reference or card", "查找订单号、付款备注或卡号")}
         </span>
         <input
           className="min-w-0 flex-1 bg-transparent text-xs outline-none focus-visible:outline-none"
           value={query}
           maxLength={100}
-          placeholder={t("Order or card number", "订单号或卡号")}
+          placeholder={t("Order, reference or card", "订单号、付款备注或卡号")}
           onChange={(e) => setQuery(e.target.value)}
         />
         {query ? (
@@ -515,6 +523,9 @@ function OrderView({
   order,
   error,
   onRetry,
+  onSelect,
+  lateReason,
+  onReport,
   work,
   admin,
   onInventory,
@@ -524,6 +535,9 @@ function OrderView({
   /** The last read failed; `order` (if any) is the last good one. */
   error: string;
   onRetry: () => void;
+  onSelect: (id: string) => void;
+  lateReason?: string;
+  onReport: (reason: string) => void;
   work: Actions;
   admin: boolean;
   onInventory?: (orderId: string) => void;
@@ -540,13 +554,21 @@ function OrderView({
   }, []);
   // A failed write on this order shows here, not at the top of the page.
   const scope = `order:${id}`;
+  const recovery = !admin && order ? voucherRecovery(order, clock) : null;
   const writeError = work.errorScope === scope ? work.error : "";
   const write = async (command: VoucherCommand) => {
     const receipt = await work.run(
       command,
-      () => {
+      (result) => {
         setNote("");
         setCheckedVersion(null);
+        if (command.action === "order") {
+          if (result.id !== id) onSelect(result.id);
+          else if (command.operation === "late" || command.operation === "paid") {
+            const reason = result.reopenReason ?? recovery?.reason;
+            if (reason) onReport(reason);
+          }
+        }
       },
       { scope },
     );
@@ -632,8 +654,7 @@ function OrderView({
   const deadline = Date.parse(order.deadline);
   const reviewable = ["paid", "disputed"].includes(order.state);
   const late = order.lateState === "open";
-  const lateReport =
-    buyer && ["expired", "cancelled"].includes(order.state) && !order.lateState;
+  const linked = order.reopenedAs || order.reopenedFrom;
   const independent = admin && order.role === "handler";
   // On a phone the narrow status column leaves no room for this line.
   const wait = !admin && voucherSellerWait(order, translate);
@@ -677,6 +698,17 @@ function OrderView({
       <p className="break-all text-xs text-slate-500">
         {t("Order", "订单")} {id}
       </p>
+      {linked && (
+        <Button size="sm" variant="outline" className={cn(actionButton, "justify-self-start")}
+          onPress={() => onSelect(linked)}>
+          {order.reopenedAs ? t("Restored order", "查看恢复订单") : t("Original order", "查看原订单")} {linked.slice(-8)}
+        </Button>
+      )}
+      {!order.instructions && !awaiting && (
+        <p className="break-all text-xs text-slate-600">
+          {t("Payment reference", "付款备注")} <span className="font-mono">{order.reference}</span>
+        </p>
+      )}
       {admin && order.parties && (
         <dl className="grid gap-1 text-sm text-slate-700">
           <div>
@@ -696,8 +728,9 @@ function OrderView({
         </p>
       )}
       {late && (
-        <p className="text-sm text-amber-700">
-          {t("Late payment under review", "迟到付款正在核对")}
+        <p role="status" className="text-sm text-amber-800">
+          {buyer ? t("Sent to the seller for review.", "已交给卖家核对。") : t("Late payment under review", "迟到付款正在核对")}
+          {buyer && lateReason && <span className="block">{voucherReopenReason(lateReason, t)}</span>}
         </p>
       )}
       {awaiting && (
@@ -741,8 +774,8 @@ function OrderView({
                 "付款窗口已关闭。如已转账，请立即声明付款。",
               )
             : t(
-                "Payment window closed. Once the reservation expires, you can report a late payment.",
-                "付款窗口已关闭。订单释放后可报告迟到付款。",
+                "Releasing the order. You can restore it here in a minute or two.",
+                "正在释放订单，一两分钟后可以在这里恢复。",
               )}
         </p>
       )}
@@ -813,9 +846,28 @@ function OrderView({
           </Button>
         </div>
       )}
+      {recovery && recovery.operation !== "deliver" && (
+        <section className="grid min-w-0 gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <h3 className="font-semibold">{t("Already paid?", "已经转账了？")}</h3>
+          <label className="grid min-w-0 gap-1.5">
+            {t("Payment time and last digits of the transaction ID", "付款时间和流水尾号")}
+            <input required maxLength={800} className={cn(field, "h-9")}
+              value={note} onChange={(e) => setNote(e.target.value)} />
+          </label>
+          <Button size="sm" variant="primary" className={cn(actionButton, "justify-self-start")}
+            isDisabled={work.busy || !note.trim()} onPress={() => handle(recovery.operation)}>
+            {recovery.operation === "paid"
+              ? t("I paid, restore order", "我已转账，恢复订单")
+              : t("Report late payment", "报告迟到付款")}
+          </Button>
+          {recovery.reason && <p>{voucherReopenReason(recovery.reason, t)}</p>}
+          <p className="text-xs leading-5">
+            {t("If you did not pay, do nothing. A false report will block purchases.", "没转账就不用操作。虚假付款会被停止购买。")}
+          </p>
+        </section>
+      )}
       {(reviewable ||
         late ||
-        lateReport ||
         (independent && order.restricted)) && (
         <label className="grid gap-1.5 text-sm font-medium text-slate-700">
           {t("Evidence or explanation", "凭据或说明")}
@@ -829,7 +881,7 @@ function OrderView({
         </label>
       )}
       {((buyer && awaiting) ||
-        (seller && reviewable) ||
+        (seller && (reviewable || recovery?.operation === "deliver")) ||
         (independent &&
           (order.state === "disputed" || late || order.restricted))) && (
         <label className="flex items-start gap-2 text-sm text-slate-700">
@@ -860,6 +912,32 @@ function OrderView({
           {writeError}
         </p>
       ) : null}
+      {recovery?.operation === "deliver" && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-slate-700">
+          <Button size="sm" variant="primary" className={actionButton}
+            isDisabled={!confirmed || !!recovery.reason} onPress={() => handle("deliver")}>
+            {t("Payment received, deliver", "已收到款，交卡")}
+          </Button>
+          {recovery.missing ? (
+            <>
+              <span className="text-amber-800">{t(
+                `List ${recovery.missing} more ${faceLabel(order.faceMinor)} ${recovery.missing === 1 ? "voucher" : "vouchers"} in one listing to deliver.`,
+                `再挂 ${recovery.missing} 张 ${faceLabel(order.faceMinor)} 的卡才能交付。请放在同一挂售里。`,
+              )}</span>
+              <a className="inline-flex h-9 items-center rounded text-sky-800 underline focus-visible:outline-offset-[-2px]" href="#voucher-stock">
+                {t("List vouchers", "去挂售")}
+              </a>
+            </>
+          ) : recovery.reason ? (
+            <span className="text-amber-800">{voucherReopenReason(recovery.reason, t)}</span>
+          ) : (
+            <span>{t(
+              `Uses ${order.quantity} listed ${faceLabel(order.faceMinor)} ${order.quantity === 1 ? "voucher" : "vouchers"}.`,
+              `从在售的 ${faceLabel(order.faceMinor)} 卡里取 ${order.quantity} 张`,
+            )}</span>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap gap-2">
         {!admin && buyer && awaiting && (
           <>
@@ -914,17 +992,6 @@ function OrderView({
             onPress={() => handle("note")}
           >
             {t("Add evidence", "补充证据")}
-          </Button>
-        )}
-        {!admin && lateReport && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={actionButton}
-            isDisabled={work.busy || !note.trim()}
-            onPress={() => handle("late")}
-          >
-            {t("Report late payment", "报告迟到付款")}
           </Button>
         )}
         {independent && order.state === "disputed" && (

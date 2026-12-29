@@ -8,10 +8,8 @@ use crate::db::{Connection, Transaction, TransactionBehavior, params};
 use crate::error::AppError;
 use crate::store::AppStore;
 
-/// v2 bounds every signal to a recent window: a 400-day probe history and
-/// an all-time fulfillment ledger let old failures (and old successes)
-/// outweigh what a buyer would meet today.
-pub(crate) const ALGORITHM_VERSION: &str = "provider-rank-v2";
+/// Only compare positions from generations that use the same markets.
+pub(crate) const ALGORITHM_VERSION: &str = "provider-rank-v3";
 pub(crate) const REFRESH_INTERVAL_SECS: u64 = 15 * 60;
 pub(crate) const SELECTION_WINDOW_DAYS: i64 = 90;
 pub(crate) const SHARE_QUALITY_WINDOW_DAYS: i64 = 90;
@@ -134,12 +132,8 @@ struct ProviderMetrics {
     fulfillment_successes: i64,
     fulfillment_total: i64,
     effective_choice_weight_millis: i64,
-    active_share_count: i64,
-    available_share_seats: i64,
-    host_total: i64,
-    idle_host_total: i64,
-    country_count: i64,
-    app_count: i64,
+    #[serde(flatten)]
+    inventory: crate::market_providers::MarketProviderInventoryView,
     performance_samples: i64,
 }
 
@@ -273,416 +267,249 @@ fn refresh_effective_selections_tx(
     tx: &Transaction<'_>,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    #[derive(Debug)]
-    struct Selection {
-        first: String,
-        last: String,
-        source_mask: i64,
-        weight_millis: i64,
-    }
-
-    let cutoff = (now - Duration::days(SELECTION_WINDOW_DAYS)).to_rfc3339();
-    let mut selections = HashMap::<(String, String), Selection>::new();
-    let share_rows = tx
-        .prepare(
-            "SELECT window.market_provider_id, subscription.renter_user_id,
-                    MIN(subscription.activated_at), MAX(subscription.activated_at),
-                    MAX(CASE WHEN subscription.daily_rate_minor IS NULL
-                                  AND subscription.cycle_price_minor IS NULL
-                             THEN 250 ELSE 1000 END)
-             FROM share_market_subscriptions subscription
-             JOIN market_provider_share_windows window
-               ON window.listing_id = subscription.listing_id
-              AND julianday(subscription.activated_at) >= julianday(window.starts_at)
-              AND (window.ends_at IS NULL
-                   OR julianday(subscription.activated_at) < julianday(window.ends_at))
-             JOIN market_provider_profiles profile
-               ON profile.id = window.market_provider_id
-             WHERE subscription.activated_at >= ?1
-               AND subscription.activated_at IS NOT NULL
-               AND NOT (
-                    (profile.user_id IS NOT NULL
-                        AND subscription.renter_user_id = profile.user_id)
-                    OR lower(trim(subscription.renter_email)) =
-                       profile.canonical_email
-               )
-               AND (subscription.status != 'released'
-                    OR julianday(COALESCE(subscription.released_at, subscription.updated_at))
-                       - julianday(subscription.activated_at) >= 1.0)
-             GROUP BY window.market_provider_id, subscription.renter_user_id",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_map(params![cutoff], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(map_db("read Share Market effective choices"))?;
-    for (profile, buyer, first, last, weight) in share_rows {
-        selections.insert(
-            (profile, buyer),
-            Selection {
-                first,
-                last,
-                source_mask: 1,
-                weight_millis: weight,
-            },
-        );
-    }
-
-    let client_rows = tx
-        .prepare(
-            "SELECT profile.id, r.buyer_id,
-                    strftime('%Y-%m-%dT%H:%M:%SZ',MIN(r.activated_at),'unixepoch'),
-                    strftime('%Y-%m-%dT%H:%M:%SZ',MAX(r.activated_at),'unixepoch'),
-                    MAX(CASE WHEN q.cycle_price_minor=0 THEN 250 ELSE 1000 END)
-               FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
-               JOIN market_provider_profiles profile ON profile.user_id=r.seller_id
-               JOIN client_market_rental_identities a ON a.installation_id=r.id
-              WHERE r.activated_at>=unixepoch(?1) AND r.buyer_id!=r.seller_id
-                AND lower(trim(r.tenant_email)) NOT IN (profile.canonical_email,lower(trim(a.provider_email)))
-                AND (r.cutoff_at IS NULL OR r.cutoff_at-r.activated_at>=86400)
-              GROUP BY profile.id,r.buyer_id",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_map(params![cutoff], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(map_db("read Client Market effective choices"))?;
-    for (profile, buyer, first, last, weight) in client_rows {
-        selections
-            .entry((profile, buyer))
-            .and_modify(|selection| {
-                if first < selection.first {
-                    selection.first = first.clone();
-                }
-                if last > selection.last {
-                    selection.last = last.clone();
-                }
-                selection.source_mask |= 2;
-                selection.weight_millis = selection.weight_millis.max(weight);
-            })
-            .or_insert(Selection {
-                first,
-                last,
-                source_mask: 2,
-                weight_millis: weight,
-            });
-    }
-
+    let cutoff = now - Duration::days(SELECTION_WINDOW_DAYS);
     tx.execute("DELETE FROM market_provider_effective_selections", [])
         .map_err(map_db("clear Market Provider effective choices"))?;
-    let refreshed_at = now.to_rfc3339();
-    for ((profile, buyer), selection) in selections {
-        tx.execute(
-            "INSERT INTO market_provider_effective_selections (
-                market_provider_id, buyer_user_id, first_selected_at,
-                last_selected_at, source_mask, weight_millis, refreshed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                profile,
-                buyer,
-                selection.first,
-                selection.last,
-                selection.source_mask,
-                selection.weight_millis,
-                refreshed_at,
-            ],
+    // source_mask is constrained to 1..3. All three ways to buy a Share
+    // share bit 1. Client is bit 2. A buyer gets only their highest weight.
+    tx.execute(
+        "WITH choices(profile, buyer, first_at, last_at, source, weight) AS (
+            SELECT w.market_provider_id, s.renter_user_id, s.activated_at, s.activated_at, 1,
+                   CASE WHEN s.daily_rate_minor IS NULL AND s.cycle_price_minor IS NULL
+                        THEN 250 ELSE 1000 END
+            FROM share_market_subscriptions s
+            JOIN market_provider_share_windows w ON w.listing_id=s.listing_id
+             AND julianday(s.activated_at)>=julianday(w.starts_at)
+             AND (w.ends_at IS NULL OR julianday(s.activated_at)<julianday(w.ends_at))
+            JOIN market_provider_profiles p ON p.id=w.market_provider_id
+            WHERE s.activated_at>=?1
+              AND (p.user_id IS NULL OR s.renter_user_id!=p.user_id)
+              AND lower(trim(s.renter_email))!=p.canonical_email
+              AND (s.status!='released' OR
+                   julianday(COALESCE(s.released_at,s.updated_at))-julianday(s.activated_at)>=1.0)
+            UNION ALL
+            SELECT p.id, r.buyer_id,
+                   strftime('%Y-%m-%dT%H:%M:%SZ',r.activated_at,'unixepoch'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ',r.activated_at,'unixepoch'), 2,
+                   CASE WHEN q.cycle_price_minor=0 THEN 250 ELSE 1000 END
+            FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
+            JOIN market_provider_profiles p ON p.user_id=r.seller_id
+            JOIN client_market_rental_identities a ON a.installation_id=r.id
+            WHERE r.activated_at>=unixepoch(?1) AND r.buyer_id!=r.seller_id
+              AND lower(trim(r.tenant_email)) NOT IN (p.canonical_email,lower(trim(a.provider_email)))
+              AND (r.cutoff_at IS NULL OR r.cutoff_at-r.activated_at>=86400)
+            UNION ALL
+            SELECT p.id, s.buyer_user_id,
+                   strftime('%Y-%m-%dT00:00:00Z',MIN(d.day)*86400,'unixepoch'),
+                   strftime('%Y-%m-%dT00:00:00Z',MAX(d.day)*86400,'unixepoch'), 1, 1000
+            FROM share_daily_subscriptions s
+            JOIN market_provider_profiles p ON p.user_id=s.provider_user_id
+            JOIN share_daily_settlements d ON d.subscription_id=s.id
+            WHERE s.kind='paid' AND s.buyer_user_id!=s.provider_user_id
+              AND d.service_seconds>d.down_seconds AND d.day BETWEEN ?2 AND ?3
+            GROUP BY p.id,s.buyer_user_id
+            UNION ALL
+            SELECT p.id, o.buyer,
+                   strftime('%Y-%m-%dT%H:%M:%SZ',MIN(o.started_ms)/1000,'unixepoch'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ',MAX(o.started_ms)/1000,'unixepoch'), 1, 1000
+            FROM token_market_orders o INDEXED BY token_market_orders_history
+            JOIN market_provider_profiles p ON p.user_id=o.seller
+            WHERE o.started_ms BETWEEN ?4 AND ?5 AND o.status='success' AND o.paid_units>0
+              AND o.buyer!=o.seller
+            GROUP BY p.id,o.buyer
+            HAVING MIN(o.started_ms)/86400000 != MAX(o.started_ms)/86400000
         )
-        .map_err(map_db("write Market Provider effective choice"))?;
-    }
+        INSERT INTO market_provider_effective_selections (
+            market_provider_id,buyer_user_id,first_selected_at,last_selected_at,
+            source_mask,weight_millis,refreshed_at
+        )
+        SELECT profile,buyer,MIN(first_at),MAX(last_at),MIN(source) | MAX(source),MAX(weight),?6
+        FROM choices GROUP BY profile,buyer",
+        params![cutoff.to_rfc3339(),cutoff.timestamp()/86400+1,now.timestamp()/86400,
+            cutoff.timestamp_millis(),now.timestamp_millis(),now.to_rfc3339()],
+    ).map_err(map_db("refresh Market Provider effective choices"))?;
     Ok(())
 }
 
-fn candidate_tx(
-    tx: &Transaction<'_>,
-    profile_id: &str,
-    now: DateTime<Utc>,
-) -> Result<Candidate, AppError> {
-    let probe_cutoff = (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).timestamp();
-    let host_cutoff = (now - Duration::days(HOST_QUALITY_WINDOW_DAYS))
-        .format("%Y-%m-%d")
-        .to_string();
-    let request_cutoff = (now - Duration::days(PERFORMANCE_WINDOW_DAYS)).timestamp();
-    let fulfillment_cutoff = (now - Duration::days(FULFILLMENT_WINDOW_DAYS)).to_rfc3339();
-    let (probe_success, probe_total): (i64, i64) = tx
-        .query_row(
-            "SELECT COALESCE(SUM(CASE WHEN observation.outcome = 'success' THEN 1 ELSE 0 END), 0),
-                    COUNT(observation.observation_id)
-             FROM share_model_probe_observations observation
-             WHERE observation.slot_start >= ?2
-               AND EXISTS (
-                   SELECT 1 FROM share_model_health_slots slot
-                   JOIN share_market_listings listing
-                     ON listing.share_id = slot.share_id
-                   JOIN market_provider_share_windows window
-                     ON window.listing_id = listing.id
-                   WHERE slot.observation_id = observation.observation_id
-                     AND slot.slot_start = observation.slot_start
-                     AND listing.installation_id = observation.installation_id
-                     AND window.market_provider_id = ?1
-                     AND observation.slot_start >= unixepoch(window.starts_at)
-                     AND (window.ends_at IS NULL
-                          OR observation.slot_start < unixepoch(window.ends_at))
-               )",
-            params![profile_id, probe_cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(map_db("read Market Provider Share quality"))?;
-    let (online_samples, observed_samples): (i64, i64) = tx
-        .query_row(
-            "SELECT COALESCE(SUM(p.healthy),0),COUNT(*) FROM online_client_probes p
-               JOIN market_provider_profiles profile ON profile.user_id=p.seller_id
-              WHERE profile.id=?1 AND p.checked_at>=unixepoch(?2)",
-            params![profile_id, host_cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(map_db("read Market Provider Host quality"))?;
-    let observation_days: i64 = tx
-        .query_row(
-            "SELECT COUNT(DISTINCT observation_day) FROM (
-                SELECT date(observation.slot_start, 'unixepoch') AS observation_day
-                FROM share_model_probe_observations observation
-                WHERE observation.slot_start >= ?2
-                  AND EXISTS (
-                      SELECT 1 FROM share_model_health_slots slot
-                      JOIN share_market_listings listing
-                        ON listing.share_id = slot.share_id
-                      JOIN market_provider_share_windows window
-                        ON window.listing_id = listing.id
-                      WHERE slot.observation_id = observation.observation_id
-                        AND slot.slot_start = observation.slot_start
-                        AND listing.installation_id = observation.installation_id
-                        AND window.market_provider_id = ?1
-                        AND observation.slot_start >= unixepoch(window.starts_at)
-                        AND (window.ends_at IS NULL
-                             OR observation.slot_start < unixepoch(window.ends_at))
-                  )
-                UNION
-                SELECT date(p.checked_at,'unixepoch') FROM online_client_probes p
-                JOIN market_provider_profiles profile ON profile.user_id=p.seller_id
-                WHERE profile.id=?1 AND p.checked_at>=unixepoch(?3)
-             )",
-            params![profile_id, probe_cutoff, host_cutoff],
-            |row| row.get(0),
-        )
-        .map_err(map_db("count Market Provider observation days"))?;
-    let (independent_buyers, choice_weight): (i64, i64) = tx
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(weight_millis), 0)
-             FROM market_provider_effective_selections WHERE market_provider_id = ?1",
-            params![profile_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(map_db("read Market Provider effective choice score"))?;
-    let (share_success, share_total): (i64, i64) = tx
-        .query_row(
-            "SELECT COALESCE(SUM(CASE WHEN subscription.activated_at IS NOT NULL THEN 1 ELSE 0 END), 0),
-                    COUNT(*)
-             FROM share_market_subscriptions subscription
-             JOIN market_provider_share_windows window
-               ON window.listing_id = subscription.listing_id
-              AND julianday(COALESCE(subscription.activated_at, subscription.created_at))
-                    >= julianday(window.starts_at)
-              AND (window.ends_at IS NULL
-                   OR julianday(COALESCE(subscription.activated_at, subscription.created_at))
-                        < julianday(window.ends_at))
-             JOIN market_provider_profiles profile
-               ON profile.id = window.market_provider_id
-             WHERE window.market_provider_id = ?1
-               AND NOT (
-                    (profile.user_id IS NOT NULL
-                        AND subscription.renter_user_id = profile.user_id)
-                    OR lower(trim(subscription.renter_email)) =
-                       profile.canonical_email
-               )
-               AND (subscription.activated_at IS NOT NULL
-                    OR subscription.status = 'grant_failed')
-               AND julianday(COALESCE(subscription.activated_at, subscription.created_at))
-                   >= julianday(?2)",
-            params![profile_id, fulfillment_cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(map_db("read Market Provider Share fulfillment"))?;
-    let (client_success, client_total): (i64, i64) = tx
-        .query_row(
-            "SELECT COUNT(r.activated_at),COUNT(*)
-               FROM online_client_leases r JOIN market_provider_profiles profile ON profile.user_id=r.seller_id
-               JOIN client_market_rental_identities a ON a.installation_id=r.id
-              WHERE profile.id=?1 AND r.created_at>=unixepoch(?2) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
-                AND r.buyer_id!=r.seller_id AND lower(trim(r.tenant_email)) NOT IN (profile.canonical_email,lower(trim(a.provider_email)))",
-            params![profile_id, fulfillment_cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(map_db("read Market Provider Client fulfillment"))?;
-    let fulfillment_success = share_success.saturating_add(client_success);
-    let fulfillment_total = share_total.saturating_add(client_total);
-    let (active_shares, available_seats): (i64, i64) = tx
-        .query_row(
-            "SELECT COUNT(DISTINCT listing.id),
-                    COUNT(DISTINCT CASE WHEN seat.status = 'available'
-                                             AND seat.retired_at IS NULL
-                                        THEN seat.id END)
-             FROM share_market_listings listing
-             JOIN shares share ON share.share_id = listing.share_id
-             LEFT JOIN share_market_seats seat ON seat.listing_id = listing.id
-             WHERE listing.market_provider_id = ?1
-               AND listing.status = 'active' AND listing.deleted_at IS NULL
-               AND share.share_status = 'active'
-               AND lower(COALESCE(share.owner_email, '')) = lower(listing.owner_email)
-               AND EXISTS (
-                   SELECT 1 FROM share_market_seats visible_seat
-                   WHERE visible_seat.listing_id = listing.id
-                     AND visible_seat.retired_at IS NULL
-                     AND visible_seat.status IN ('available', 'reserved', 'occupied', 'revoking')
-               )",
-            params![profile_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(map_db("read Market Provider Share breadth"))?;
-    let (host_total, idle_hosts, countries): (i64, i64, i64) = tx
-        .query_row(
-            "SELECT COUNT(*),COALESCE(SUM(l.availability='available'),0),COUNT(DISTINCT l.country_code)
-               FROM online_client_supply l JOIN market_provider_profiles profile ON profile.user_id=l.seller_id
-              WHERE profile.id=?1 AND l.state='listed'",
-            params![profile_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(map_db("read Market Provider Host breadth"))?;
-    let app_count: i64 = tx
-        .query_row(
-            "SELECT COUNT(DISTINCT binding.app_type)
-             FROM share_market_listings listing
-             JOIN shares share ON share.share_id = listing.share_id
-             JOIN share_bindings binding ON binding.share_id = listing.share_id
-             WHERE listing.market_provider_id = ?1
-               AND listing.status = 'active' AND listing.deleted_at IS NULL
-               AND share.share_status = 'active'
-               AND lower(COALESCE(share.owner_email, '')) = lower(listing.owner_email)
-               AND (
-                   (binding.app_type = 'claude' AND share.enabled_claude != 0)
-                   OR (binding.app_type = 'codex' AND share.enabled_codex != 0)
-                   OR (binding.app_type = 'gemini' AND share.enabled_gemini != 0)
-               )
-               AND EXISTS (
-                   SELECT 1 FROM share_market_seats visible_seat
-                   WHERE visible_seat.listing_id = listing.id
-                     AND visible_seat.retired_at IS NULL
-                     AND visible_seat.status IN ('available', 'reserved', 'occupied', 'revoking')
-               )",
-            params![profile_id],
-            |row| row.get(0),
-        )
-        .map_err(map_db("read Market Provider app breadth"))?;
-    let (ttft_ms, tps, performance_samples) = tx
-        .query_row(
-            "SELECT AVG(CASE WHEN log.is_streaming != 0
-                                  AND lower(COALESCE(log.stream_status, '')) = 'completed'
-                                  AND log.first_token_ms > 0
-                                  AND log.latency_ms > log.first_token_ms
-                             THEN log.first_token_ms END),
-                    AVG(CASE WHEN log.is_streaming != 0
-                                  AND lower(COALESCE(log.stream_status, '')) = 'completed'
-                                  AND lower(log.usage_state) = 'observed'
-                                  AND log.first_token_ms > 0
-                                  AND log.output_tokens > 0
-                                  AND log.latency_ms - log.first_token_ms
-                                      >= MAX(?3, (log.latency_ms + 99) / 100)
-                             THEN (log.output_tokens * 1000.0)
-                                  / (log.latency_ms - log.first_token_ms) END),
-                    COUNT(CASE WHEN log.is_streaming != 0
-                                    AND lower(COALESCE(log.stream_status, '')) = 'completed'
-                                    AND log.first_token_ms > 0
-                                    AND log.latency_ms > log.first_token_ms
-                               THEN 1 END)
-             FROM share_request_logs log
-             WHERE log.created_at >= ?2
-               AND log.status_code BETWEEN 200 AND 299 AND log.is_health_check = 0
-               AND EXISTS (
-                   SELECT 1 FROM share_market_listings listing
-                   JOIN market_provider_share_windows window
-                     ON window.listing_id = listing.id
-                   WHERE window.market_provider_id = ?1
-                     AND listing.share_id = log.share_id
-                     AND log.created_at >= unixepoch(window.starts_at)
-                     AND (window.ends_at IS NULL
-                          OR log.created_at < unixepoch(window.ends_at))
-               )",
-            params![profile_id, request_cutoff, PERFORMANCE_MIN_GENERATION_MS],
-            |row| {
-                Ok((
-                    row.get::<_, Option<f64>>(0)?,
-                    row.get::<_, Option<f64>>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .map_err(map_db("read display-only Market Provider performance"))?;
+// Resolve ownership once per generation. CROSS JOIN keeps each indexed range
+// lookup on the inside, even before SQLite has statistics for a new database.
+const HISTORY_SQL: &str = "
+WITH windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
+    SELECT w.market_provider_id,l.share_id,l.installation_id,unixepoch(w.starts_at),unixepoch(w.ends_at)
+    FROM market_provider_share_windows w JOIN share_market_listings l ON l.id=w.listing_id
+    UNION ALL
+    SELECT p.id,o.share_id,o.installation_id,o.created_ms/1000,
+           CASE WHEN o.status='closed' THEN o.updated_ms/1000 END
+    FROM share_daily_offers o JOIN market_provider_profiles p ON p.user_id=o.provider_user_id
+    UNION ALL
+    SELECT p.id,l.share_id,l.installation,l.applied_ms/1000,
+           COALESCE(MIN(l.retired_ms,l.expires_ms),l.retired_ms,l.expires_ms)/1000
+    FROM token_market_listings l JOIN market_provider_profiles p ON p.user_id=l.seller
+    WHERE l.applied_ms IS NOT NULL
+), probes AS (
+    SELECT DISTINCT w.profile,o.observation_id,o.slot_start,o.outcome='success' AS healthy
+    FROM windows w
+    CROSS JOIN share_model_health_slots slot ON slot.share_id=w.share_id
+     AND slot.slot_start>=MAX(?1,w.starts) AND slot.slot_start<COALESCE(w.ends,9223372036854775807)
+    CROSS JOIN share_model_probe_observations o ON o.observation_id=slot.observation_id
+     AND o.slot_start=slot.slot_start AND o.installation_id=w.installation_id
+), quality AS (
+    SELECT profile,SUM(share_ok) AS successes,COUNT(share_ok) AS probes,
+           SUM(host_ok) AS online,COUNT(host_ok) AS observed,COUNT(DISTINCT at/86400) AS days
+    FROM (
+        SELECT profile,slot_start AS at,healthy AS share_ok,NULL AS host_ok FROM probes
+        UNION ALL
+        SELECT p.id,h.checked_at,NULL,h.healthy FROM market_provider_profiles p
+        CROSS JOIN online_client_probes h ON h.seller_id=p.user_id AND h.checked_at>=unixepoch(?2)
+    ) GROUP BY profile
+), requests AS (
+    SELECT DISTINCT w.profile,l.request_id,l.first_token_ms,
+           CASE WHEN lower(l.usage_state)='observed' AND l.output_tokens>0
+                     AND l.latency_ms-l.first_token_ms>=MAX(?4,(l.latency_ms+99)/100)
+                THEN l.output_tokens*1000.0/(l.latency_ms-l.first_token_ms) END AS tps
+    FROM windows w
+    CROSS JOIN share_request_logs l INDEXED BY idx_share_request_logs_share_id
+      ON l.share_id=w.share_id AND l.installation_id=w.installation_id
+     AND l.created_at>=MAX(?3,w.starts) AND l.created_at<COALESCE(w.ends,9223372036854775807)
+    WHERE l.status_code BETWEEN 200 AND 299 AND l.is_health_check=0
+      AND l.is_streaming!=0 AND lower(l.stream_status)='completed'
+      AND l.first_token_ms>0 AND l.latency_ms>l.first_token_ms
+), speed AS (
+    SELECT profile,AVG(first_token_ms) AS ttft,AVG(tps) AS tps,COUNT(*) AS samples
+    FROM requests GROUP BY profile
+), outcomes AS (
+    SELECT w.market_provider_id AS profile,s.activated_at IS NOT NULL AS success
+    FROM share_market_subscriptions s
+    JOIN market_provider_share_windows w ON w.listing_id=s.listing_id
+     AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(w.starts_at)
+     AND (w.ends_at IS NULL OR julianday(COALESCE(s.activated_at,s.created_at))<julianday(w.ends_at))
+    JOIN market_provider_profiles p ON p.id=w.market_provider_id
+    WHERE (p.user_id IS NULL OR s.renter_user_id!=p.user_id)
+      AND lower(trim(s.renter_email))!=p.canonical_email
+      AND (s.activated_at IS NOT NULL OR s.status='grant_failed')
+      AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(?5)
+    UNION ALL
+    SELECT p.id,r.activated_at IS NOT NULL FROM online_client_leases r
+    JOIN market_provider_profiles p ON p.user_id=r.seller_id
+    JOIN client_market_rental_identities a ON a.installation_id=r.id
+    WHERE r.created_at>=unixepoch(?5) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
+      AND r.buyer_id!=r.seller_id AND lower(trim(r.tenant_email)) NOT IN (p.canonical_email,lower(trim(a.provider_email)))
+    UNION ALL
+    SELECT p.id,l.status IN ('active','closed') FROM share_daily_lots l
+    JOIN share_daily_subscriptions s ON s.id=l.subscription_id
+    JOIN market_provider_profiles p ON p.user_id=l.provider_user_id
+    WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?6
+      AND (l.status IN ('active','closed') OR
+           (l.status='failed' AND l.failure IN ('client_refused','client_silent')))
+), fulfillment AS (
+    SELECT profile,SUM(success) AS fulfilled,COUNT(*) AS total FROM outcomes GROUP BY profile
+), choices AS (
+    SELECT market_provider_id AS profile,COUNT(*) AS buyers,SUM(weight_millis) AS weight
+    FROM market_provider_effective_selections GROUP BY market_provider_id
+)
+SELECT p.id,COALESCE(q.successes,0),COALESCE(q.probes,0),COALESCE(q.online,0),
+       COALESCE(q.observed,0),COALESCE(q.days,0),COALESCE(c.buyers,0),COALESCE(c.weight,0),
+       COALESCE(f.fulfilled,0),COALESCE(f.total,0),s.ttft,s.tps,COALESCE(s.samples,0)
+FROM market_provider_profiles p
+LEFT JOIN quality q ON q.profile=p.id LEFT JOIN speed s ON s.profile=p.id
+LEFT JOIN choices c ON c.profile=p.id LEFT JOIN fulfillment f ON f.profile=p.id
+WHERE p.status IN ('active','paused')";
 
-    let service_quality =
-        blended_quality(probe_success, probe_total, online_samples, observed_samples);
-    let effective_choice = choice_score(choice_weight);
-    let fulfillment = wilson_lower_bound(fulfillment_success, fulfillment_total);
-    let supply_breadth = breadth_score(
-        app_count,
-        countries,
-        available_seats.saturating_add(idle_hosts),
-    );
-    let signals = RankSignals {
-        service_quality,
-        effective_choice,
-        fulfillment,
-        supply_breadth,
-        independent_buyers,
-        observation_days,
-    };
-    let metrics_json = serde_json::to_string(&ProviderMetrics {
-        share_probe_successes: probe_success,
-        share_probe_total: probe_total,
-        host_online_samples: online_samples,
-        host_observed_samples: observed_samples,
-        fulfillment_successes: fulfillment_success,
-        fulfillment_total,
-        effective_choice_weight_millis: choice_weight,
-        active_share_count: active_shares,
-        available_share_seats: available_seats,
-        host_total,
-        idle_host_total: idle_hosts,
-        country_count: countries,
-        app_count,
-        performance_samples,
-    })
-    .map_err(|error| {
-        AppError::Internal(format!("encode Market Provider metrics failed: {error}"))
+fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
+    let fulfillment = now - Duration::days(FULFILLMENT_WINDOW_DAYS);
+    params![
+        (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).timestamp(),
+        (now - Duration::days(HOST_QUALITY_WINDOW_DAYS))
+            .format("%Y-%m-%d")
+            .to_string(),
+        (now - Duration::days(PERFORMANCE_WINDOW_DAYS)).timestamp(),
+        PERFORMANCE_MIN_GENERATION_MS,
+        fulfillment.to_rfc3339(),
+        fulfillment.timestamp_millis(),
+    ]
+}
+
+fn candidates_tx(
+    tx: &Transaction<'_>,
+    now: DateTime<Utc>,
+    only: Option<&str>,
+) -> Result<Vec<Candidate>, AppError> {
+    let mut supply = crate::market_providers::live_supply(tx, only, now.timestamp_millis())?;
+    if supply.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = tx.prepare(HISTORY_SQL)?;
+    let rows = statement.query_map(history_params(now), |r| {
+        let metrics = ProviderMetrics {
+            share_probe_successes: r.get(1)?,
+            share_probe_total: r.get(2)?,
+            host_online_samples: r.get(3)?,
+            host_observed_samples: r.get(4)?,
+            effective_choice_weight_millis: r.get(7)?,
+            fulfillment_successes: r.get(8)?,
+            fulfillment_total: r.get(9)?,
+            performance_samples: r.get(12)?,
+            inventory: Default::default(),
+        };
+        Ok((
+            r.get::<_, String>(0)?,
+            metrics,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(10)?,
+            r.get(11)?,
+        ))
     })?;
-    Ok(Candidate {
-        profile_id: profile_id.to_string(),
-        signals,
-        service_quality_bps: bps(service_quality),
-        effective_choice_bps: bps(effective_choice),
-        fulfillment_bps: bps(fulfillment),
-        supply_breadth_bps: bps(supply_breadth),
-        share_probe_count: probe_total,
-        ttft_ms,
-        tps,
-        metrics_json,
-    })
+    let mut candidates = Vec::with_capacity(supply.len());
+    for row in rows {
+        let (profile_id, mut metrics, observation_days, independent_buyers, ttft_ms, tps) = row?;
+        let Some(live) = supply.remove(&profile_id) else {
+            continue;
+        };
+        metrics.inventory = live.inventory;
+        let inventory = &metrics.inventory;
+        let service_quality = blended_quality(
+            metrics.share_probe_successes,
+            metrics.share_probe_total,
+            metrics.host_online_samples,
+            metrics.host_observed_samples,
+        );
+        let effective_choice = choice_score(metrics.effective_choice_weight_millis);
+        let fulfillment =
+            wilson_lower_bound(metrics.fulfillment_successes, metrics.fulfillment_total);
+        let supply_breadth = breadth_score(
+            inventory.app_count,
+            inventory.country_count,
+            inventory.available_share_seats
+                + inventory.daily_available_count
+                + live.token_only
+                + inventory.idle_host_total,
+        );
+        let signals = RankSignals {
+            service_quality,
+            effective_choice,
+            fulfillment,
+            supply_breadth,
+            independent_buyers,
+            observation_days,
+        };
+        let metrics_json = serde_json::to_string(&metrics).map_err(|error| {
+            AppError::Internal(format!("encode Market Provider metrics failed: {error}"))
+        })?;
+        candidates.push(Candidate {
+            profile_id,
+            signals,
+            service_quality_bps: bps(service_quality),
+            effective_choice_bps: bps(effective_choice),
+            fulfillment_bps: bps(fulfillment),
+            supply_breadth_bps: bps(supply_breadth),
+            share_probe_count: metrics.share_probe_total,
+            ttft_ms,
+            tps,
+            metrics_json,
+        });
+    }
+    Ok(candidates)
 }
 
 fn generate_tx(
@@ -702,44 +529,7 @@ fn generate_tx(
     .map_err(map_db("start Market Provider rank generation"))?;
     validate_share_windows_tx(tx)?;
     refresh_effective_selections_tx(tx, now)?;
-    let profile_ids = tx
-        .prepare(
-            "SELECT profile.id FROM market_provider_profiles profile
-             WHERE profile.status IN ('active', 'paused')
-               AND (
-                   EXISTS (
-                       SELECT 1 FROM share_market_listings listing
-                       JOIN shares share ON share.share_id = listing.share_id
-                       WHERE listing.market_provider_id = profile.id
-                         AND listing.status = 'active' AND listing.deleted_at IS NULL
-                         AND share.share_status = 'active'
-                         AND lower(COALESCE(share.owner_email, '')) =
-                             lower(listing.owner_email)
-                         AND EXISTS (
-                             SELECT 1 FROM share_market_seats visible_seat
-                             WHERE visible_seat.listing_id = listing.id
-                               AND visible_seat.retired_at IS NULL
-                               AND visible_seat.status IN (
-                                   'available', 'reserved', 'occupied', 'revoking'
-                               )
-                         )
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM online_client_supply l WHERE l.seller_id=profile.user_id AND l.state='listed'
-                   )
-               )
-             ORDER BY profile.id",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(map_db("read Market Provider rank candidates"))?;
-    let mut candidates = profile_ids
-        .iter()
-        .map(|profile_id| candidate_tx(tx, profile_id, now))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut candidates = candidates_tx(tx, now, None)?;
     candidates.sort_by(|left, right| {
         right
             .signals
@@ -881,6 +671,16 @@ mod tests {
         conn
     }
 
+    fn candidate_tx(
+        tx: &Transaction<'_>,
+        profile_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Candidate, AppError> {
+        Ok(candidates_tx(tx, now, Some(profile_id))?
+            .pop()
+            .expect("test profile"))
+    }
+
     fn insert_profile(conn: &Connection, profile_id: &str, user_id: Option<&str>) {
         if let Some(user_id) = user_id {
             conn.execute(
@@ -908,6 +708,65 @@ mod tests {
             ],
         )
         .expect("insert Market Provider profile");
+    }
+
+    fn insert_backing_share(conn: &Connection, share_id: &str, installation_id: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO shares (
+                    share_id, capacity_pool_id, installation_id, share_name,
+                    owner_email, app_type, enabled_claude, token_limit,
+                    parallel_limit, tokens_used, requests_count, share_status,
+                    created_at, expires_at, user_grants_json, bindings_json,
+                    supported_user_token_periods_json, config_revision, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 'owner@example.com', 'claude', 1,
+                           -1, 3, 0, 0, 'active', '2020-01-01T00:00:00Z',
+                           '9999-12-31T23:59:59Z', '{}',
+                           '{\"claude\":\"provider-test\"}', '[]', 1,
+                           '2020-01-01T00:00:00Z')",
+            params![
+                share_id,
+                format!("pool-{share_id}"),
+                installation_id,
+                format!("Share {share_id}"),
+            ],
+        )
+        .expect("insert active Share backing row");
+        conn.execute(
+            "INSERT OR IGNORE INTO share_bindings (share_id, app_type, provider_id)
+                 VALUES (?1, 'claude', 'provider-test')",
+            params![share_id],
+        )
+        .expect("insert active Share binding");
+    }
+
+    fn daily_listing(c: &Connection, seller: &str, share: &str) {
+        insert_backing_share(c, share, share);
+        c.execute("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,
+            provider_email,app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+            VALUES(?1,?1,?1,?2,'owner@example.com','claude','anthropic',100,5,200,'active',1000,1000)",
+            params![share,seller]).unwrap();
+    }
+
+    fn token_listing(c: &Connection, seller: &str, share: &str) {
+        insert_backing_share(c, share, share);
+        c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
+            VALUES(?1,?1,?1,'owner@example.com',?2,'market','pool','[]',0,1000)",params![share,seller]).unwrap();
+    }
+
+    fn observe_shares(c: &Connection, at: i64, slots: i64, step: i64) {
+        c.execute("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?2)
+            INSERT INTO share_model_probe_observations(observation_id,installation_id,cycle_id,slot_start,
+                capacity_pool_id,app_type,api_type,provider_id,health_fingerprint,requested_model,
+                actual_model,status,outcome,latency_ms,checked_at,created_at)
+            SELECT share_id||'-'||i,installation_id,'cycle-'||i,?1-i*?3,capacity_pool_id,'claude','anthropic',
+                'model','fingerprint','model','model','success','success',100,?1-i*?3,?1-i*?3
+            FROM shares CROSS JOIN n",params![at,slots,step]).unwrap();
+        c.execute("INSERT INTO share_model_health_slots(share_id,slot_start,claim_token,claimed_at,app_type,api_type,
+            requested_model,actual_model,status,provider_id,health_fingerprint,observation_id,outcome,evidence_scope,
+            evidence_version,checked_at,source,updated_at)
+            SELECT installation_id,slot_start,observation_id,slot_start,app_type,api_type,requested_model,actual_model,
+                status,provider_id,health_fingerprint,observation_id,outcome,'provider_runtime',2,checked_at,'rank-test',created_at
+            FROM share_model_probe_observations",[]).unwrap();
     }
 
     fn insert_listing(
@@ -941,32 +800,7 @@ mod tests {
         )
         .expect("insert Provider Share window");
         if status == "active" {
-            conn.execute(
-                "INSERT OR IGNORE INTO shares (
-                    share_id, capacity_pool_id, installation_id, share_name,
-                    owner_email, app_type, enabled_claude, token_limit,
-                    parallel_limit, tokens_used, requests_count, share_status,
-                    created_at, expires_at, user_grants_json, bindings_json,
-                    supported_user_token_periods_json, config_revision, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, 'owner@example.com', 'claude', 1,
-                           -1, 3, 0, 0, 'active', '2020-01-01T00:00:00Z',
-                           '9999-12-31T23:59:59Z', '{}',
-                           '{\"claude\":\"provider-test\"}', '[]', 1,
-                           '2020-01-01T00:00:00Z')",
-                params![
-                    share_id,
-                    format!("pool-{share_id}"),
-                    installation_id,
-                    format!("Share {share_id}"),
-                ],
-            )
-            .expect("insert active Share backing row");
-            conn.execute(
-                "INSERT OR IGNORE INTO share_bindings (share_id, app_type, provider_id)
-                 VALUES (?1, 'claude', 'provider-test')",
-                params![share_id],
-            )
-            .expect("insert active Share binding");
+            insert_backing_share(conn, share_id, installation_id);
             conn.execute(
                 "INSERT INTO share_market_seats (
                     id, listing_id, position, status, token_period_json,
@@ -1080,6 +914,233 @@ mod tests {
             ],
         )
         .expect("insert ranked Share subscription");
+    }
+
+    #[test]
+    fn daily_and_token_listings_independently_publish_a_seller() {
+        let c = database();
+        let now = Utc::now();
+        insert_profile(&c, "mp_daily", Some("daily"));
+        insert_profile(&c, "mp_token", Some("token"));
+        daily_listing(&c, "daily", "first");
+        token_listing(&c, "token", "second");
+        c.execute_batch(
+            "UPDATE share_daily_policy SET sales_enabled=1;
+            UPDATE token_market_settings SET enabled=1;",
+        )
+        .unwrap();
+        assert_eq!(generate_conn(&c, now).unwrap(), 2);
+        let tx = c.transaction().unwrap();
+        for (id, daily, token) in [("mp_daily", 1, 0), ("mp_token", 0, 1)] {
+            let candidate = candidate_tx(&tx, id, now).unwrap();
+            let metrics: serde_json::Value = serde_json::from_str(&candidate.metrics_json).unwrap();
+            assert_eq!(metrics["dailyShareCount"], daily);
+            assert_eq!(metrics["tokenShareCount"], token);
+            assert_eq!(metrics["hasShareMarket"], daily > 0);
+            assert_eq!(metrics["hasTokenMarket"], token > 0);
+            assert_eq!(metrics["appCount"], 1);
+        }
+        drop(tx);
+        c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+            .unwrap();
+        assert_eq!(generate_conn(&c, now + Duration::minutes(1)).unwrap(), 1);
+        assert!(
+            !latest_rank_projections(&c)
+                .unwrap()
+                .contains_key("mp_daily")
+        );
+        c.execute("UPDATE token_market_settings SET enabled=0", [])
+            .unwrap();
+        assert_eq!(generate_conn(&c, now + Duration::minutes(2)).unwrap(), 0);
+    }
+
+    #[test]
+    fn overlapping_offers_count_one_sample_and_stop_at_the_earlier_end() {
+        let c = database();
+        let now = Utc::now();
+        let at = now.timestamp() / 1800 * 1800;
+        insert_profile(&c, "mp_both", Some("seller"));
+        daily_listing(&c, "seller", "both");
+        token_listing(&c, "seller", "both");
+        c.execute_batch(
+            "UPDATE share_daily_policy SET sales_enabled=1;
+            UPDATE token_market_settings SET enabled=1;",
+        )
+        .unwrap();
+        observe_shares(&c, at, 3, 86400);
+        c.execute("INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,
+            provider_id,provider_name,app_type,model,request_model,status_code,latency_ms,first_token_ms,
+            input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,is_streaming,stream_status,usage_state,
+            is_health_check,created_at)
+            SELECT observation_id,installation_id,'both','test','up','up','claude','m','m',200,1100,100,1,10,0,0,
+                1,'completed','observed',0,slot_start FROM share_model_probe_observations",[]).unwrap();
+        let tx = c.transaction().unwrap();
+        let check = |n| {
+            let candidate = candidate_tx(&tx, "mp_both", now).unwrap();
+            let metrics: serde_json::Value = serde_json::from_str(&candidate.metrics_json).unwrap();
+            assert_eq!(candidate.signals.observation_days, n);
+            assert_eq!(candidate.share_probe_count, n);
+            assert_eq!(metrics["performanceSamples"], n);
+            assert_eq!(candidate.ttft_ms, Some(100.0));
+            assert_eq!(candidate.tps, Some(10.0));
+            candidate
+        };
+        assert_eq!(check(3).signals.supply_breadth, breadth_score(1, 0, 0));
+        tx.execute(
+            "UPDATE token_market_listings SET expires_ms=?1,retired_ms=?2",
+            params![(at - 86400) * 1000, at * 1000],
+        )
+        .unwrap();
+        tx.execute("UPDATE share_daily_offers SET status='paused'", [])
+            .unwrap();
+        check(3);
+        tx.execute(
+            "UPDATE share_daily_offers SET status='closed',updated_ms=?1",
+            params![(at - 86400) * 1000],
+        )
+        .unwrap();
+        check(1);
+        tx.execute(
+            "UPDATE token_market_listings SET retired_ms=?1,expires_ms=NULL,installation='another'",
+            params![at * 1000],
+        )
+        .unwrap();
+        check(1);
+    }
+
+    #[test]
+    fn paid_delivery_and_two_paid_token_days_count_once_per_buyer() {
+        let c = database();
+        let now = Utc::now();
+        let ts = now.timestamp_millis();
+        insert_profile(&c, "mp_seller", Some("seller"));
+        daily_listing(&c, "seller", "daily");
+        token_listing(&c, "seller", "token");
+        c.execute_batch(
+            "UPDATE share_daily_policy SET sales_enabled=1;
+            UPDATE token_market_settings SET enabled=1;",
+        )
+        .unwrap();
+        observe_shares(&c, now.timestamp() / 1800 * 1800, 7, 86400);
+        for (buyer, kind, down) in [
+            ("both", "paid", 1),
+            ("daily-only", "paid", 0),
+            ("seller", "paid", 0),
+            ("trial", "trial", 0),
+            ("outage", "paid", 60),
+        ] {
+            c.execute("INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,
+                buyer_user_id,buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
+                VALUES(?1,?2,'daily','daily','daily',?1,?1||'@example.com','seller',?1,'ended',?3,?3)",
+                params![buyer,kind,ts]).unwrap();
+            c.execute("INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,
+                daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,
+                debit_journal_id,status,applied_ms,created_ms,updated_ms)
+                VALUES(?1,?1,?1,'seller',1,'base',15,1,?2/86400000,1,15*8640,0,1,?1,?1,'closed',?2,?2,?2)",
+                params![buyer,ts]).unwrap();
+            c.execute("INSERT INTO share_daily_settlements(lot_id,day,subscription_id,fee_units,service_seconds,
+                down_seconds,quota_usd,usage_source,refund_units,commission_units,payout,unlock_ms,settled_ms)
+                VALUES(?1,?2/86400000,?1,100,60,?3,15,'none',0,0,'pending',?2,?2)",params![buyer,ts,down]).unwrap();
+        }
+        for (reason, kind) in [
+            ("client_refused", "base"),
+            ("client_silent", "base"),
+            ("plan_changed", "base"),
+            ("period_over", "base"),
+            ("client_silent", "expand"),
+        ] {
+            c.execute("INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,
+                daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,
+                status,failure,created_ms,updated_ms)
+                VALUES(?1||?2,'both','both','seller',2,?2,15,1,1,1,15*8640,0,1,?1||?2,'failed',?1,?3,?3)",
+                params![reason,kind,ts]).unwrap();
+        }
+        for (i, (buyer, days, paid)) in [
+            ("both", 0, 1),
+            ("both", 1, 1),
+            ("token-only", 1, 1),
+            ("token-only", 2, 1),
+            ("once", 0, 1),
+            ("once", 0, 1),
+            ("once", 1, 0),
+            ("once", 91, 1),
+            ("seller", 0, 1),
+            ("seller", 1, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("order-{i}");
+            c.execute("INSERT INTO market_wallet_holds(id,user_id,asset_code,source_kind,source_id,purpose,
+                amount_units,remaining_units,status,created_at,updated_at)
+                VALUES(?1,?2,'USD','token_order',?1,'generation',1,0,'captured','now','now')",params![id,buyer]).unwrap();
+            c.execute("INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,
+                started_ms,deadline_ms,status,seller,share_id,input_estimate,input_cap,output_cap,reserve_units,
+                settlement_seq,paid_units,due_units,unlock_ms,payout)
+                VALUES(?1,?2,'key',?1,'req','m','{}',?1,?3,?3,'success','seller','token',0,1,1,1,?4,?5,?5,?3,'credited')",
+                params![id,buyer,ts-days*86_400_000_i64,i as i64+1,paid]).unwrap();
+        }
+        assert_eq!(generate_conn(&c, now).unwrap(), 1);
+        assert_eq!(
+            latest_rank_projections(&c).unwrap()["mp_seller"].rank_position,
+            Some(1)
+        );
+        let buyers = c
+            .prepare(
+                "SELECT buyer_user_id FROM market_provider_effective_selections
+                              WHERE source_mask=1 AND weight_millis=1000 ORDER BY buyer_user_id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<crate::db::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(buyers, ["both", "daily-only", "token-only"]);
+        let candidate = candidate_tx(&c.transaction().unwrap(), "mp_seller", now).unwrap();
+        let metrics: serde_json::Value = serde_json::from_str(&candidate.metrics_json).unwrap();
+        assert_eq!(candidate.signals.independent_buyers, 3);
+        assert_eq!(metrics["fulfillmentSuccesses"], 3);
+        assert_eq!(metrics["fulfillmentTotal"], 5);
+    }
+
+    #[test]
+    fn refresh_200_sellers_and_100k_probes_uses_share_indexes() {
+        let c = database();
+        let now = Utc::now();
+        let tx = c.transaction().unwrap();
+        tx.execute("UPDATE token_market_settings SET enabled=1", [])
+            .unwrap();
+        for i in 0..200 {
+            let user = format!("seller-{i}");
+            insert_profile(&tx, &format!("mp_{i}"), Some(&user));
+            token_listing(&tx, &user, &format!("share-{i}"));
+        }
+        observe_shares(&tx, now.timestamp() / 1800 * 1800, 500, 1800);
+        tx.commit().unwrap();
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {HISTORY_SQL}"))
+            .unwrap()
+            .query_map(history_params(now), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<crate::db::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        eprintln!("{plan}");
+        assert!(plan.contains("SEARCH slot") && plan.contains("idx_share_request_logs_share_id"));
+        let start = std::time::Instant::now();
+        assert_eq!(generate_conn(&c, now).unwrap(), 200);
+        let elapsed = start.elapsed();
+        eprintln!("200 sellers, 100000 probes: {elapsed:?}");
+        assert!(elapsed <= std::time::Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(
+            c.query_row(
+                "SELECT SUM(share_probe_count) FROM market_provider_rank_entries",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            100_000
+        );
     }
 
     #[test]

@@ -9,6 +9,18 @@
       "en": ["Voucher order placed", "Pay {pay} by {dueAt}"]
     }
   },
+  "paymentReminder": {
+    "buyer": {
+      "zh": ["还没确认付款", "订单 {minutes} 分钟后作废。已转账请点「我已付款」。还没转账，现在付还来得及。来不及就不要再转。"],
+      "en": ["Payment not confirmed", "Your order expires in {minutes} min. If you paid, select I have paid. Otherwise, pay now only if you can finish in time."]
+    }
+  },
+  "reopened": {
+    "seller": {
+      "zh": ["买家说已付款（订单曾超时）", "请核对收款后交卡。应收 {pay}。"],
+      "en": ["Buyer reports payment on an expired order", "Check your account for {pay} before delivering the vouchers."]
+    }
+  },
   "paid": {
     "seller": {
       "zh": ["买家已付款，请核对后交卡", "查收 {pay}", "超过 1 小时没处理会暂停接新单，{dueAt} 转为争议"],
@@ -54,6 +66,10 @@
     }
   },
   "expired": {
+    "buyer": {
+      "zh": ["订单已超时", "没付款就不用管。已经转账，请在 24 小时内打开订单恢复。"],
+      "en": ["Voucher order expired", "If you did not pay, no action is needed. If you paid, open the order within 24 hours to restore it."]
+    },
     "seller": {
       "zh": ["订单超时未付款", "卡密还是你的，无需操作"],
       "en": ["Voucher order expired unpaid", "The vouchers are still yours. No action needed"]
@@ -89,8 +105,8 @@
       "en": ["Late payment needs review", "Check both parties' payment evidence and record the external resolution"]
     },
     "seller": {
-      "zh": ["买家报告了迟到付款", "请核对收款并在订单中补充证据"],
-      "en": ["Buyer reported a late payment", "Check your account and add evidence to the order"]
+      "zh": ["买家报告了迟到付款", "请核对收款。确认全额到账后交卡。"],
+      "en": ["Buyer reported a late payment", "Check your account and deliver once the full amount arrives."]
     },
     "default": {
       "zh": ["已报告迟到付款", "等待核对，可在订单中补充证据"],

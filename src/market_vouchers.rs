@@ -70,6 +70,10 @@ fn parse_time(time: &str) -> Result<DateTime<chrono::FixedOffset>, AppError> {
 fn after(time: &str, minutes: i64) -> Result<String, AppError> {
     Ok((parse_time(time)? + Duration::minutes(minutes)).to_rfc3339())
 }
+pub(crate) fn payment_minutes_left(deadline: &str, time: &str) -> Result<i64, AppError> {
+    let left = parse_time(deadline)? - parse_time(time)?;
+    Ok((left.num_milliseconds() + 59_999) / 60_000)
+}
 /// A trimmed free-text field of at most `max` characters. Line breaks are
 /// stored as "\n" (browsers submit textarea breaks as "\r\n"); tabs are
 /// kept; other control characters are refused. Store the returned text.
@@ -494,7 +498,7 @@ impl Action {
                 operation: orders::Operation::Deliver,
                 ..
             } => {
-                let total=c.query_row("SELECT quantity*face_minor FROM market_voucher_orders WHERE id=?1 AND seller=?2 AND state IN('paid','disputed')",params![order_id,actor.user_id],|r|r.get(0)).optional().storage()?;
+                let total=c.query_row("SELECT quantity*face_minor FROM market_voucher_orders WHERE id=?1 AND seller=?2 AND (state IN('paid','disputed') OR late_state='open')",params![order_id,actor.user_id],|r|r.get(0)).optional().storage()?;
                 total.map_or(Risk::None, |n| amount_risk(n, Risk::None))
             }
             _ => Risk::None,
