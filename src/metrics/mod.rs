@@ -322,6 +322,12 @@ impl MetricsRegistry {
         } else {
             None
         };
+        let supply = self
+            .store
+            .supply_window(host.timestamp)
+            .await
+            .inspect_err(|error| warn!(%error, "Token Market supply window unavailable"))
+            .ok();
         let empty = LlmMetricsSnapshot::default();
         let (persistence, reconciliation) = run_sample_sinks(
             || {
@@ -339,6 +345,7 @@ impl MetricsRegistry {
                     &router,
                     previous_router.as_ref(),
                     llm.as_ref().unwrap_or(&empty),
+                    supply.as_deref(),
                     client_metrics_error.as_deref(),
                 );
                 alerting.reconcile_metrics(
@@ -1299,6 +1306,7 @@ fn build_alert_conditions(
     router: &RouterMetricsStatus,
     previous_router: Option<&RouterMetricsStatus>,
     llm: &LlmMetricsSnapshot,
+    supply: Option<&[market_routes::ModelRefusal]>,
     client_metrics_error: Option<&str>,
 ) -> AlertConditions {
     let mut conditions = AlertConditions::default();
@@ -1565,6 +1573,21 @@ fn build_alert_conditions(
             serde_json::json!({ "rateLimitPerMinute": llm.rate_limit_per_minute }),
         );
     }
+    if let Some(rows) = supply {
+        if let Some(details) = market_routes::unavailable_details(rows) {
+            push(
+                "token_model_unavailable",
+                "warning",
+                "A model has no available seller",
+                "No seller could take repeated requests for a model",
+                details,
+            );
+        }
+    } else {
+        conditions
+            .unavailable
+            .insert("token_model_unavailable:router:router".into());
+    }
     if let Some(error) = client_metrics_error {
         push(
             "client_metrics_unavailable",
@@ -1704,6 +1727,7 @@ mod tests {
                 },
                 None,
                 &LlmMetricsSnapshot::default(),
+                Some(&[]),
                 None,
             )
         };
@@ -1790,6 +1814,7 @@ mod tests {
             &current,
             Some(&previous),
             &LlmMetricsSnapshot::default(),
+            Some(&[]),
             None,
         );
         let kinds = conditions

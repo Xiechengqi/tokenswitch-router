@@ -472,7 +472,7 @@ impl MetricsStore {
 }
 
 const MAX_RANGE: i64 = 366 * 86400;
-fn window_end(value: Option<i64>) -> Result<i64, AppError> {
+pub(super) fn window_end(value: Option<i64>) -> Result<i64, AppError> {
     let now = chrono::Utc::now().timestamp() + 1;
     match value {
         None => Ok(now),
@@ -1595,6 +1595,7 @@ mod tests {
             &Default::default(),
             None,
             &Default::default(),
+            Some(&[]),
             None,
         )
     }
@@ -1614,6 +1615,79 @@ mod tests {
                     .contains(&format!("host_{resource}_pressure:router:router"))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn supply_has_one_warning_and_requires_five_observed_minutes_to_resolve() {
+        use crate::metrics::market_routes::tests::decision;
+        let dir = TestDirectory::new().unwrap();
+        let metrics = MetricsStore::new(dir.path().join("routes.db"), 7);
+        let store = AlertStore::new(dir.path().join("alerts.db"));
+        let mut items = Vec::new();
+        for (model, start) in [("a", 0), ("b", 0), ("c", 120_000)] {
+            for t in [start, start + 60_000] {
+                let mut d = decision(t, None);
+                d.model = model.into();
+                d.requests = 10_000;
+                items.push(d);
+            }
+        }
+        metrics.insert_routes(items).await.unwrap();
+        let tick = |now, rows| {
+            let conditions = crate::metrics::build_alert_conditions(
+                &host_sample(now, 0),
+                Some(25.0),
+                &Default::default(),
+                None,
+                &Default::default(),
+                rows,
+                None,
+            );
+            store.reconcile_conditions("metrics".into(), conditions, now, 300, Default::default())
+        };
+        let two = metrics.supply_window(90).await.unwrap();
+        let three = metrics.supply_window(210).await.unwrap();
+        let one = metrics.supply_window(675).await.unwrap();
+        assert!(tick(90, Some(&two)).await.unwrap().is_empty());
+        let opened = tick(120, Some(&two)).await.unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].transition, "firing");
+        assert_eq!(opened[0].details["modelCount"], 2);
+        let current = || store.incident(opened[0].incident_id.clone());
+        for (t, rows, n) in [(210, &three, 3), (675, &one, 1)] {
+            assert!(tick(t, Some(rows)).await.unwrap().is_empty());
+            let active = current().await.unwrap().unwrap();
+            assert_eq!(active.fingerprint, "token_model_unavailable:router:router");
+            assert_eq!(active.severity, "warning");
+            assert_eq!(active.details["modelCount"], n);
+        }
+        assert_eq!(
+            current().await.unwrap().unwrap().details["models"][0]["model"],
+            "c"
+        );
+        let broken = MetricsStore::new(dir.path().to_owned(), 7);
+        let failed = broken.supply_window(1035).await;
+        assert!(failed.is_err());
+        for start in [735, 1050, 1365] {
+            for t in (start..start + 300).step_by(15) {
+                assert!(tick(t, Some(&[])).await.unwrap().is_empty());
+            }
+            let recovering = current().await.unwrap().unwrap();
+            assert_eq!(recovering.details["recoveryMinutes"], 5);
+            if start == 735 {
+                assert!(tick(1035, failed.as_deref().ok()).await.unwrap().is_empty());
+                assert_eq!(
+                    current().await.unwrap().unwrap().details["evaluation"],
+                    "unavailable"
+                );
+            } else if start == 1050 {
+                assert!(tick(1350, Some(&one)).await.unwrap().is_empty());
+            }
+        }
+        let closed = tick(1665, Some(&[])).await.unwrap();
+        assert_eq!(closed[0].transition, "resolved");
+        assert_eq!(closed[0].incident_id, opened[0].incident_id);
+        assert_eq!(store.list_incidents(10, false).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
