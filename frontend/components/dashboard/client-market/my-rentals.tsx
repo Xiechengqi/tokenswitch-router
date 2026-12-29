@@ -268,13 +268,14 @@ function RentalCard({
 
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <EgressIp lease={lease} />
-        <p className={cn(
+        {/* The notice below already says why a paused rental is closed. */}
+        {paused && lease.suspensionEndsAt ? null : <p className={cn(
           "rounded-md px-2 py-1 text-[11px] font-medium leading-4",
           tone === "attention" ? "bg-amber-50 text-amber-900" : tone === "pending"
             ? "bg-slate-100 text-slate-700" : "bg-emerald-50 text-emerald-800",
         )}>
           {status}
-        </p>
+        </p>}
       </div>
       {change ? (
         <p role="status" className="min-w-0 text-xs leading-5 text-amber-800">{change}</p>
