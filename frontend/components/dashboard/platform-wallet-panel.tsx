@@ -40,6 +40,7 @@ import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import { issueCapacity, money, voucherSellQuote, type VoucherAccess } from "@/lib/market-vouchers";
 import { getMarketWalletTopup, recheckMarketWalletTopup, type MarketWallet, type MarketWalletTopup } from "@/lib/market-wallet-api";
 import { parseUsdMinor, safeMarketReturnPath } from "@/lib/market-wallet-money";
+import { pendingTransferQuote } from "@/lib/wallet-policy-api";
 
 export { WalletActionButton } from "@/components/market/wallet-topup-form";
 
@@ -101,7 +102,9 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
 
   const linkedTask = params.get("task");
   const linkedTab = linkedTask === "transfer" ? "send" : linkedTask === "sell" ? "sell" : null;
-  const [tab, setTab] = React.useState<WalletTab>(linkedTab ?? "topup");
+  const [tab, setTab] = React.useState<WalletTab>(() =>
+    // A transfer whose result is still unknown is settled there first.
+    linkedTab ?? (actorId && pendingTransferQuote(actorId) ? "send" : "topup"));
   const [prefill, setPrefill] = React.useState<TransferPrefill>(null);
   const [formBusy, setFormBusy] = React.useState(false);
   // A transfer under review: changing its prefill would drop the quote.
@@ -290,8 +293,9 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
                 <Button size="sm" variant="ghost" className="h-9 shrink-0" isDisabled={transferBusy} onPress={() => setPrefill(null)}>{t("common.cancel")}</Button>
               </div>
             ) : null}
-            <WalletTransferPanel
-              key={prefill ? `${prefill.email}:${prefill.amount}` : "new"}
+            {actorId && <WalletTransferPanel
+              key={`${actorId}:${prefill?.email ?? ""}:${prefill?.amount ?? ""}`}
+              actor={actorId}
               embedded
               inlineConfirmation
               initialRecipient={prefill?.email}
@@ -299,7 +303,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
               walletVersion={wallet.version}
               onBusyChange={setTransferBusy}
               onTransferred={reload}
-            />
+            />}
           </div>
           <div {...panel("sell")}>
             {tab === "sell" && actorId && <WalletSellPanel key={actorId} version={wallet.version} />}
@@ -316,7 +320,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
           hasMoreTopups={!!data.topupCursor}
           hasMoreTransactions={!!data.transactionCursor}
           loadMore={data.loadMore}
-          onSendBack={(email, amountUnits) => { setPrefill({ email, amount: unitsToDollarInput(amountUnits) }); setTab("send"); focusActions(); }}
+          onSendBack={transferBusy ? undefined : (email, amountUnits) => { setPrefill({ email, amount: unitsToDollarInput(amountUnits) }); setTab("send"); focusActions(); }}
         />
       ) : null}
       {wallet.hasWalletActivity ? <MarketBuyerDisputesList /> : null}
