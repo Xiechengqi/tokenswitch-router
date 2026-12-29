@@ -494,6 +494,7 @@ async fn gateway_summary_names_the_seller_failure_without_a_401() {
             outcome: "response",
             reason: None,
             status_code: Some(status),
+            retries: None,
             duration_ms: 0,
         });
     refusals::summarize(&mut r, &trace, &reasons);

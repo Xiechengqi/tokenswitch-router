@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { interpolate, type MessageKey, type MessageValues } from "./i18n";
+import { messages } from "./i18n-all";
 import type { DraftModelRoute } from "./model-routing";
 import {
-  copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
+  attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
   requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
 import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
@@ -237,4 +239,26 @@ test("no response moves the current Share for this rule only and still counts as
     { targetShareId: "a", position: 0, outcome: "response", reason: "no_response", statusCode: 504, durationMs: 120000 },
     { targetShareId: "b", position: 1, outcome: "response", statusCode: 200, durationMs: 800 },
   ] })));
+});
+
+test("overload notes use the actual retry count and keep the old explanation for older records", () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+    const zh = locale === "zh-CN";
+    const attempt = { targetShareId: "a", position: 0, outcome: "response", durationMs: 10, statusCode: 200 } as const;
+    assert.equal(attemptReason(attempt, true, undefined, t), null);
+    assert.equal(attemptReason({ ...attempt, statusCode: 529 }, false, undefined, t),
+      t("gateway.why.next", { reason: t("gateway.why.http.unavailable") }));
+    for (const retries of [1, 2]) {
+      const count = retries === 1 ? "1 retry" : "2 retries";
+      const worked = zh ? `上游过载，重试 ${retries} 次后成功` : `Upstream overloaded, worked after ${count}`;
+      const failed = zh ? `上游过载，重试 ${retries} 次仍不行` : `Upstream overloaded, still failing after ${count}`;
+      const error = { ...attempt, retries, statusCode: 529 };
+      assert.equal(attemptReason({ ...attempt, retries }, true, undefined, t), worked);
+      assert.equal(attemptReason(error, true, undefined, t), failed);
+      assert.equal(attemptReason(error, false, undefined, t), t("gateway.why.next", { reason: failed }));
+      // A retry refused for a known reason says that reason.
+      assert.equal(attemptReason({ ...error, statusCode: 403, reason: "quota" }, true, undefined, t), t("gateway.why.quota"));
+    }
+  }
 });

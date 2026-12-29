@@ -959,7 +959,7 @@ export type ModelRouteAttempt = {
     | "model_blocked" | "breaker_open" | "offline" | "waiting" | "response" | "ingress_rejected" | "busy"
     /** The failover time limit ran out before this target was tried. */
     | "budget_exhausted";
-  statusCode?: number; durationMs: number;
+  statusCode?: number; durationMs: number; retries?: number;
 };
 /** Plan P5-1: one unified-API request as the Router executed it. */
 export type ModelRouteTrafficPhase = "routing" | "streaming" | "complete" | "interrupted";
