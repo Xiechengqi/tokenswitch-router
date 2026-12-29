@@ -48,3 +48,37 @@ test("owner preview compares the exact amounts and only defaults to an eligible 
   for (const value of ["x", "R_1-9", "z".repeat(128)]) assert.ok(validChainRefundReference(value));
   for (const value of ["", " ", "R.9", "A B", "还款", "a".repeat(129)]) assert.ok(!validChainRefundReference(value));
 });
+
+import { reportState, topupResult, validPaymentReference } from "./topup-report";
+
+test("the ledger and cashier open closed and reviewed hosted orders, including Alipay", () => {
+  for (const perpay of [null, { review: false, expiresAt: null, cnyAmountFen: 700, receivedFen: null }]) {
+    for (const status of ["expired", "cancelled", "review_required", "credited"]) {
+      const order = { status, perpay, canReportPayment: true };
+      assert.ok(topupResult(order));
+      assert.equal(reportState(order), status === "credited" ? null : "new");
+      assert.equal(reportState({ ...order, correctionOrderId: "fixed" }), null);
+      assert.equal(reportState({ ...order, refundReference: "sent" }), null);
+      assert.equal(reportState({ ...order, canReportPayment: false }), null);
+    }
+    assert.equal(topupResult({ status: "pending", perpay }), false);
+  }
+  assert.equal(reportState({ status: "expired", paymentTokenId: "binance-usdt", canReportPayment: true }), null);
+  const order = { status: "expired", canReportPayment: true };
+  const report = { reference: "0x1234567890abcdef", submittedAt: "2026-12-01", count: 1 };
+  assert.equal(reportState({ ...order, paymentReport: report }), "pending");
+  assert.equal(reportState({ ...order, paymentReport: { ...report, result: "not_found" } }), "not_found");
+  assert.equal(reportState({ ...order, paymentReport: { ...report, result: "credited" } }), null);
+  assert.equal(validPaymentReference(report.reference, false), true);
+  assert.equal(validPaymentReference(report.reference, true), false);
+  assert.equal(validPaymentReference("1".repeat(64), true), true);
+  assert.equal(validPaymentReference("1".repeat(65), true), false);
+  assert.equal(validPaymentReference("a".repeat(129), false), false);
+  for (const locale of ["zh-CN", "en"] as const) {
+    for (const key of ["marketCheckout.closedHelp", "perpay.reviewHelp", "marketWallet.reviewHelp",
+      "marketCheckout.report.title", "marketCheckout.report.pending", "marketCheckout.report.notFound"] as const) {
+      assert.ok(messages[locale][key]);
+      assert.doesNotMatch(messages[locale][key], /联系|contact/i);
+    }
+  }
+});

@@ -841,6 +841,60 @@ fn withdrawn_then_reconfirmed_payment_cannot_silently_restore_a_reversed_credit(
     assert_eq!(balance(&c, &o.user), 0);
 }
 
+#[test]
+fn alipay_number_is_only_a_hint_and_wakes_the_original_order() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    v.checkout.status = "EXPIRED".into();
+    assert!(observe(&c, &o, &cl, &v));
+    c.execute(
+        "UPDATE market_perpay_orders SET next_check=?2 WHERE order_id=?1",
+        params![o.id, Utc::now().timestamp() + 3600],
+    )
+    .unwrap();
+    let report = |s: &str| payment_report::submit_tx(&c, &o.id, "buyer", s);
+    for bad in ["012345678901234", "0123456789abcdef", &"1".repeat(65)] {
+        assert!(report(bad).is_err());
+    }
+    report("202611302200001234567890").unwrap();
+    assert_eq!(balance(&c, "buyer"), 0);
+    assert_eq!(load(&c, &o.id).unwrap().status, "expired");
+    assert!(
+        c.query_row(
+            "SELECT next_check<=?2 FROM market_perpay_orders WHERE order_id=?1",
+            params![o.id, Utc::now().timestamp()],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    let rows = review::list(
+        &c,
+        &review::Filter {
+            order: Some("review".into()),
+            before: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rows[0]["paymentReport"]["reference"],
+        "202611302200001234567890"
+    );
+    paid(&mut v, 7200, "INFERRED");
+    observe(&c, &o, &cl, &v);
+    observe(&c, &o, &cl, &v);
+    assert_eq!(balance(&c, "buyer"), 950 * 86400);
+    assert_eq!(
+        read_topup(&c, &o.id, "buyer")
+            .unwrap()
+            .payment_report
+            .unwrap()
+            .result
+            .as_deref(),
+        Some("credited")
+    );
+}
+
 fn submit(c: &Connection, o: &Local, v: &Order, request: Value) -> Result<Value, AppError> {
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1200,6 +1254,50 @@ fn reassignment_checks_the_correction_even_after_closing_a_dispute() {
     submit(&c, &next, &b, transfer).unwrap();
     assert_eq!(balance(&c, &first.user), 0);
     assert_eq!(balance(&c, &next.user), 475 * 86400);
+}
+
+#[test]
+fn every_alipay_review_outcome_ends_the_buyers_report() {
+    for (action, result) in [
+        ("credit", "credited"),
+        ("refund", "refunded"),
+        ("resolve", "not_found"),
+    ] {
+        let (c, rt, cl) = fixture();
+        let o = start(&c, &rt, "buyer");
+        let mut v = open(&o);
+        paid(&mut v, 3600, "MANUAL");
+        if action == "resolve" {
+            v.payment.status = "DISPUTED".into();
+        }
+        observe(&c, &o, &cl, &v);
+        payment_report::submit_tx(&c, &o.id, "buyer", "2026113022000012").unwrap();
+        let open_reports = || {
+            c.query_row(
+                "SELECT COUNT(*) FROM market_topup_orders
+                 WHERE payment_reported_at IS NOT NULL AND payment_report_ended_at IS NULL",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(open_reports(), 1);
+        let mut body = if action == "credit" {
+            received(&v)
+        } else {
+            request(&v, action)
+        };
+        body["dryRun"] = json!(true);
+        submit(&c, &o, &v, body.clone()).unwrap();
+        assert_eq!(open_reports(), 1);
+        body["dryRun"] = json!(false);
+        submit(&c, &o, &v, body).unwrap();
+        assert_eq!(open_reports(), 0);
+        let view = read_topup(&c, &o.id, "buyer").unwrap();
+        assert_eq!(view.payment_report.unwrap().result.as_deref(), Some(result));
+        // Only an order closed without a payment can be reported again.
+        assert_eq!(view.can_report_payment, action == "resolve");
+    }
 }
 
 #[test]
