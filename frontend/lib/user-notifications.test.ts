@@ -60,6 +60,19 @@ test("Client outage notices open only the affected rental and only the waiver op
   }
 });
 
+test("Client changes and recoveries link each party to their own rental or listing", () => {
+  for (const eventKind of ["client_lease_changed", "client_lease_restored"]) {
+    const payload = { leaseId: "a/b", role: "buyer", summaryZh: "日本", summaryEn: "Japan" };
+    const notice = { ...item, eventKind, category: "client" as const, objectKind: "client_lease", payload };
+    const href = "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb";
+    assert.equal(notificationHref(notice), href + (eventKind === "client_lease_changed" ? "&leaseAction=end" : ""));
+    assert.equal(notificationHref({ ...notice, payload: { ...payload, role: "provider", listingId: "host/1" } }),
+      "/client-market/?view=selling&focus=host%2F1");
+    assert.equal(localizedNotice(notice, "zh-CN")?.summary, "日本");
+    assert.equal(localizedNotice(notice, "en")?.summary, "Japan");
+  }
+});
+
 test("Client deadlines open the exact rental and only offer valid actions", () => {
   const eventKind = "client_lease_expiring";
   const href = "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb";

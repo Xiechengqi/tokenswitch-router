@@ -894,14 +894,15 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
             let child = c.transaction().market()?;
             match children_finished(&child, &id, &iso(cutoff)?) {
                 Ok(done) => {
-                    // A long outage already qualifies for the full refund.
+                    // A verified waiver already qualifies for the full refund.
                     // As with the timeout, cleanup still gates relisting.
                     if done
                         && (cutoff <= now - OFFLINE_SETTLEMENT_SECS
                             || child
                                 .query_row(
                                     "SELECT EXISTS(SELECT 1 FROM client_market_terminations
-                         WHERE installation_id=?1 AND reason=?2 AND status='cleanup_pending')",
+                         WHERE installation_id=?1 AND (reason=?2 OR change_waiver_json IS NOT NULL)
+                           AND status='cleanup_pending')",
                                     params![id, crate::client_market_termination::OUTAGE_REASON],
                                     |r| r.get::<_, bool>(0),
                                 )
@@ -960,7 +961,7 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
 
 /// Tenants evaluate the egress IP themselves, so the real outbound path is
 /// re-measured about hourly and a change is reported to the current tenant.
-const EGRESS_RECHECK_SECS: i64 = 3_600;
+pub(super) const EGRESS_RECHECK_SECS: i64 = 3_600;
 /// A failed re-check is retried after about ten minutes.
 const EGRESS_RETRY_SECS: i64 = 600;
 
@@ -992,11 +993,13 @@ async fn recheck_egress(s: &ServerState, id: &str) -> Result<(), AppError> {
         .market()?;
     if let (Ok(st), Some((Some(ip), country))) = (checked, measured) {
         apply_egress(&tx, id, &ip, country, &st.ai_reach, stamp())?;
+    } else if let Some(l) = current(&tx, id)? {
+        changes::interrupt_tx(&tx, &l.id, stamp())?;
     }
     tx.commit().market()
 }
 
-fn apply_egress(
+pub(crate) fn apply_egress(
     tx: &Connection,
     id: &str,
     ip: &str,
@@ -1014,7 +1017,6 @@ fn apply_egress(
         .market()? else { return Ok(()) };
     let previous = ai_reach::stored(check.filter(|_| old_ip.as_deref() == Some(ip)));
     let reach = ai_reach::update(&previous, report, now);
-    let country = country.or(old_country.clone());
     tx.execute(
         "UPDATE online_client_listings SET egress_ip=?2,country_code=?3,egress_checked_at=?4,
             check_json=json_set(CASE WHEN json_valid(check_json) THEN check_json ELSE '{}' END,'$.aiReach',json(?5))
@@ -1024,12 +1026,12 @@ fn apply_egress(
     .market()?;
     let changed = old_ip.as_deref().is_some_and(|old| old != ip);
     let services = ai_reach::blocked_since(&reach, now, now);
-    if (changed || !services.is_empty())
-        && let Some(rental) = current(tx, id)?
+    if let Some(rental) = current(tx, id)?
         && matches!(rental.state.as_str(), "starting" | "active")
         && rental.cutoff.is_none()
     {
         let lease = rental.id;
+        changes::observe_tx(tx, &lease, ip, country.as_deref(), report, now)?;
         if changed {
             super::seller::lease_event_tx(
                 tx,
@@ -1048,11 +1050,11 @@ fn apply_egress(
                 json!({
                     "fromIp": old_ip, "toIp": ip,
                     "fromCountry": old_country, "toCountry": country,
-                    "countryChanged": old_country.is_some() && old_country != country,
+                    "countryChanged": country.is_some() && old_country.is_some() && old_country != country,
                 }),
                 now * 1000,
             )?;
-        } else if rental.until > now {
+        } else if !services.is_empty() && rental.until > now {
             // The outbox also supplies the in-app inbox.
             crate::market_notifications::enqueue_user_notification_tx(
                 tx,

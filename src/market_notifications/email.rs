@@ -264,6 +264,13 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("share", share);
         return Some(url.to_string());
     }
+    if item.event_kind == "client_lease_changed" && item.payload["role"] == "provider" {
+        url.set_path("/client-market/");
+        url.query_pairs_mut()
+            .append_pair("view", "selling")
+            .append_pair("focus", field(&item.payload, "listingId")?);
+        return Some(url.to_string());
+    }
     let rental = client::action(item).is_some();
     if rental || item.event_kind == "client_ai_unreachable" {
         let record = if rental {
@@ -276,7 +283,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("view", "catalog")
             .append_pair("scope", "mine")
             .append_pair("recordId", &record);
-        if item.event_kind == "client_lease_exit_free" {
+        if matches!(
+            item.event_kind.as_str(),
+            "client_lease_exit_free" | "client_lease_changed"
+        ) {
             url.query_pairs_mut().append_pair("leaseAction", "end");
         } else if item.event_kind == "client_lease_expiring" {
             let renew = matches!(field(&item.payload, "term"), Some("monthly" | "trial"));

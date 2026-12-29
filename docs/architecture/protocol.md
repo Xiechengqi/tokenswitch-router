@@ -723,6 +723,19 @@ Client 只回传分类，例如 `"aiReach":{"openai":"unknown","claude":"blocked
 {"aiReach":{"openai":{"state":"unknown","checkedAt":null},"claude":{"state":"blocked","checkedAt":1798329600}}}
 ```
 
+#### Client 租约的出口变化与免费退租
+
+成交时，Router 在租约上保存已验证的出口 IP、国家和 Claude、OpenAI 各自的状态。续租和修改挂售条款都保留这份记录。迁移 0219 用当前挂售值回填尚未截止的租约，从升级后开始计算，不追溯历史。
+
+仅对正在付费、尚未截止的有效租约逐小时复查。自租、试用和免费租约不参与。
+
+- 国家和 IP 都与成交时不同，连续两次小时复查确认后可免费退租。首次换 IP 仍通知租客。缺少国家、同国换 IP、同一 IP 重新标注国家均不成立。
+- 每项服务单独计算。成交时为 `ok`，随后从首次 `blocked` 到最新一次 `blocked` 满 48 小时才成立。检测失败、缺项、`unknown` 或相邻两次结果间隔超过 24 小时会中断计时。超过 24 小时未更新的结果失效。
+- 租客租约、个人详情的 `rental` 和卖家挂售行返回可选的 `change`。例如 `{"country":{"from":"JP","to":"SG","pending":true},"services":["Claude"]}` 表示国家待复查，Claude 已满足免费退租条件。没有国家变化时 `country` 为 `null`，没有符合条件的服务时 `services` 为空数组。
+- 条件成立时，双方各收到一次 `client_lease_changed` 站内通知和邮件。邮件不含完整 IP。租客链接打开退租预览，卖家链接定位挂售。换回原国家或服务恢复 `ok` 后，对应资格取消。只对已通知的变化发送 `client_lease_restored` 站内通知。
+
+退租预览的 `outageWaiver` 表示停机豁免，`changeWaiver` 仅含已确认的变化。恢复后，原预览在同一账期和规则版本下仍有效 120 秒（从打开预览起算）。租客确认后按原流程退回全部剩余租金，补偿为零，不产生赔付争议。多项同时成立时，退租记录的 `reason` 依次优先取 `client_outage`、`client_country_changed`、`client_ai_blocked`。退租记录、双方历史详情和站长审计保留 `changeWaiver`，旧记录可缺省。
+
 ### 7.2 Share / Client Market 统一准入
 
 准入按 share/free、share/paid、client_host/free、client_host/paid 隔离。免费默认 blacklist，付费默认 whitelist；关系支持邮箱预授权，首次使用绑定已验证用户。每个作用域可设置 inherit / allow / deny。准入不创建信用或债务，余额是否足够由钱包报价与提交事务判断。

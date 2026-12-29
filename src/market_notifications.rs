@@ -346,6 +346,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Client 租约可免补偿退租",
     },
     NotificationKind {
+        kind: "client_lease_changed",
+        mandatory: false,
+        subject_en: "Client rental changes that allow a free exit",
+        subject_zh: "Client 租约变化，可免费退租",
+    },
+    NotificationKind {
         kind: "client_lease_expiring",
         mandatory: true,
         subject_en: "Your Client rental is ending",
@@ -1580,6 +1586,8 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "market_sold" | "seller_income_week" => Some(seller::copy(event, p, false)),
         "client_lease_down"
         | "client_lease_back"
+        | "client_lease_changed"
+        | "client_lease_restored"
         | "client_lease_exit_free"
         | "client_lease_expiring"
         | "client_termination_settled"

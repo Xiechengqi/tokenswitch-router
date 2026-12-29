@@ -22,7 +22,7 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 // unread counts and mark-all. The client cannot choose an audience or recipient.
 const VISIBLE: &str = "WITH visible AS (
     SELECT 'market:' || id AS id,
-        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring',
+        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',

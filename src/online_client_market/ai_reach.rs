@@ -2,7 +2,7 @@
 //! Router assigns timestamps and confirms changes across successive probes.
 use super::*;
 
-const SERVICES: [(&str, &str); 2] = [("claude", "Claude"), ("openai", "OpenAI")];
+pub(super) const SERVICES: [(&str, &str); 2] = [("claude", "Claude"), ("openai", "OpenAI")];
 const MAX_AGE: i64 = 86_400;
 
 pub(crate) fn stored(check: Option<String>) -> Value {
@@ -12,11 +12,15 @@ pub(crate) fn stored(check: Option<String>) -> Value {
         .unwrap_or_default()
 }
 
+pub(super) fn recent(at: i64, now: i64) -> bool {
+    (now - MAX_AGE..=now).contains(&at)
+}
+
 fn fresh(result: &Value, now: i64) -> bool {
     matches!(result["state"].as_str(), Some("ok" | "blocked"))
         && result["checkedAt"]
             .as_i64()
-            .is_some_and(|at| (now - MAX_AGE..=now).contains(&at))
+            .is_some_and(|at| recent(at, now))
 }
 
 /// Whitelist the public fields even on seller and tenant endpoints.

@@ -527,6 +527,7 @@ export function useClientCheckout({
                     </summary>
                     <div className="grid gap-3 pb-3 pt-1 text-xs leading-5 text-muted-foreground">
                       <p>{t("clientMarket.checkout.billingRule")}</p>
+                      <p>{t("clientMarket.change.rule")}</p>
                       <p>{t("clientTermination.quote", { rate: quote.terms.terminationPolicy.rateBps / 100 })}</p>
                       {fundingValid && funding ? (
                         <dl className="grid gap-1.5 tabular-nums">

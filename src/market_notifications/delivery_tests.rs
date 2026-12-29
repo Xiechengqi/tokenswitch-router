@@ -1860,6 +1860,45 @@ fn token_spend_emails_are_ascii_actionable_and_do_not_expose_account_details() {
 }
 
 #[test]
+fn lease_changes_use_localized_names_and_links_for_each_party_without_ips() {
+    for (role, target) in [
+        ("buyer", "recordId=lease%3Aa%2Fb"),
+        ("provider", "view=selling&focus=host"),
+    ] {
+        let i = item(
+            "client_lease_changed",
+            json!({"leaseId":"a/b","role":role,"listingId":"host",
+            "clientLabel":"myclient","fromIp":"192.0.2.1","toIp":"192.0.2.2",
+            "change":{"country":{"from":"JP","to":"SG","pending":false},"services":["Claude","OpenAI"]}}),
+        );
+        assert_eq!(purpose(&i), Some("client_lease_changed"));
+        let (_, html, text) = render_email(&i, "https://router.example");
+        assert!(!html.contains("192.0.2."));
+        for body in [text, render(&i, "https://router.example").1] {
+            for word in [
+                "日本",
+                "新加坡",
+                "Japan",
+                "Singapore",
+                "Claude / OpenAI",
+                target,
+            ] {
+                assert!(body.contains(word), "{word}");
+            }
+            assert!(!body.contains("192.0.2."));
+            assert_eq!(body.contains("leaseAction=end"), role == "buyer");
+            assert!(body.contains(if role == "buyer" {
+                "剩余租金会退回"
+            } else {
+                "换回日本"
+            }));
+        }
+        let copy = localized_copy("client_lease_restored", &i.payload).unwrap();
+        assert!(copy.zh.contains("已换回日本") && copy.en.contains("again"));
+    }
+}
+
+#[test]
 fn rental_outages_use_one_snapshot_and_a_scoped_action_on_both_channels() {
     let host = "https://router.example";
     for (kind, zh, en) in [

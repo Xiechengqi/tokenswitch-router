@@ -94,7 +94,11 @@ test("workbench projections reject malformed money, dates, capabilities and pagi
     permissions: { buyer: false, provider: true, owner: false, dispute: false, withdraw: false, waive: true, respond: false, resolve: false },
     attention: "completed", actionRequired: false, serverNow: "2026-10-01T00:00:00Z", events: [], eventsNextCursor: null };
   assert.equal(parseClientTerminationDetail(detail, detail.id), detail);
+  const changeWaiver = { country: { from: "JP", to: "SG", pending: false }, services: ["Claude"] };
+  assert.deepEqual(parseClientTerminationDetail({ ...detail, changeWaiver }, detail.id).changeWaiver, changeWaiver);
   for (const patch of [
+    { changeWaiver: { ...changeWaiver, country: { ...changeWaiver.country, pending: true } } },
+    { changeWaiver: { ...changeWaiver, services: "Claude" } },
     { returnedUnits: "NaN" }, { heldUnits: "-1" }, { compensationUnits: "1e5" }, { creditedUnits: "9223372036854775808" },
     { cleanupConfirmedAt: "invalid" }, { serverNow: "invalid" }, { permissions: { ...detail.permissions, waive: "yes" } },
     { version: 1.5 }, { events: [{ id: "event", action: "owner_decision", actorRole: "owner", note: null, awardUnits: "bad", createdAt: detail.serverNow }] },

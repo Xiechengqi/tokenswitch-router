@@ -1,4 +1,5 @@
 import { ApiError, parseJson } from "@/lib/api";
+import type { ClientLeaseChange } from "./client-lease-change";
 import type { ClientAiReach } from "./client-ai-reach";
 import type { MessageKey } from "@/lib/i18n";
 import { authFetch, type AuthState } from "@/lib/auth";
@@ -142,6 +143,7 @@ export type ClientLeaseOutage = {
 export type OnlineLease = {
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   outage?: ClientLeaseOutage | null;
+  change?: ClientLeaseChange | null;
   /** Business deadline in seconds. No deadline for a renewing or open-ended lease. */
   endingAt?: number | null;
   canOpen?: boolean;
@@ -187,6 +189,8 @@ export type OnlineLease = {
 export type ReclaimReason = "need_machine" | "tenant_violation" | "other";
 export type OnlineSellerItem = {
   interrupted?: boolean;
+  change?: ClientLeaseChange | null;
+  changeWaiver?: ClientLeaseChange | null;
   shareUse?: ClientShareUse;
   terminationId: string | null;
   id: string;

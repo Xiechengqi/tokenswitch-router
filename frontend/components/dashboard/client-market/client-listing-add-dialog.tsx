@@ -531,6 +531,7 @@ export function ClientListingAddDialog({
                     {!paidOnly && (
                       <div className="grid gap-1">
                         <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.notice")}</p>
+                        {paid && <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.change.rule")}</p>}
                         {selected?.installation.sharesOnSale && !selected.installation.shareBuyers ? (
                           <p className="text-xs leading-5 text-muted-foreground">
                             {t("clientMarket.listing.sharesOnSale", { count: selected.installation.sharesOnSale })}

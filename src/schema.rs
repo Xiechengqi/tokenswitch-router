@@ -672,6 +672,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         218,
         include_str!("../schema/0218_share_daily_web_search.sql"),
     ),
+    (219, include_str!("../schema/0219_client_lease_changes.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1224,6 +1225,52 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_219_starts_at_current_egress_and_keeps_old_previews() {
+        let c = memory_connection();
+        install_schema_through(&c, 218);
+        let lease = |id| {
+            crate::test_support::online_lease(
+                &c,
+                id,
+                "host",
+                "seller",
+                "buyer",
+                "2026-01-01T00:00:00Z",
+            )
+        };
+        crate::test_support::online_listing(&c, "host", "seller", "seller@example.test");
+        lease("old");
+        c.execute_batch(
+            "UPDATE online_client_leases SET state='released',released_at=unixepoch();",
+        )
+        .unwrap();
+        lease("live");
+        c.execute_batch("INSERT INTO client_termination_previews VALUES('outage:old','live','buyer',NULL,0,'2030-01-01T00:00:00Z');
+          UPDATE online_client_listings SET egress_ip='192.0.2.10',country_code='JP',
+            check_json=json_object('aiReach',json_object(
+              'claude',json_object('state','ok','checkedAt',unixepoch()),
+              'openai',json_object('state','ok','checkedAt',unixepoch()-86401)));").unwrap();
+        apply(&c).unwrap();
+        c.execute_batch("UPDATE online_client_listings SET egress_ip='192.0.2.11',country_code='SG',cycle_price_minor=200;
+            UPDATE online_client_leases SET grant_until=grant_until+3600;").unwrap();
+        let yes = |sql| c.query_row(sql, [], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(yes(
+            "SELECT original_egress_ip IS NULL FROM online_client_leases WHERE id='old'"
+        ));
+        assert!(yes("SELECT original_egress_ip='192.0.2.10' AND original_country='JP'
+           AND json_extract(original_ai_json,'$.claude')='ok' AND json_extract(original_ai_json,'$.openai')='unknown'
+           AND change_checks_json IS NULL FROM online_client_leases WHERE id='live'"));
+        assert!(yes(
+            "SELECT change_waiver_json IS NULL FROM client_termination_previews WHERE id='outage:old'"
+        ));
+        c.execute_batch("UPDATE online_client_leases SET state='released',released_at=unixepoch() WHERE id='live';").unwrap();
+        lease("new");
+        assert!(yes(
+            "SELECT original_country='SG' AND original_egress_ip='192.0.2.11' FROM online_client_leases WHERE id='new'"
+        ));
     }
 
     #[test]

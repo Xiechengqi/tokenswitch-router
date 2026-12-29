@@ -19,6 +19,7 @@ import {
   onlineListingAvailability,
   onlineListingBuyerAction,
   onlineStatusKey,
+  regionName,
   shopReliability,
   SHOP_CONTINENTS,
   SHOP_SORTS,
@@ -34,13 +35,9 @@ const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible
 export const ONLINE_CLIENT_CARD_GRID_CLASS =
   "grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4";
 
-function useRegionName() {
+export function useRegionName() {
   const { locale, t } = useLocaleText();
-  const names = React.useMemo(() => new Intl.DisplayNames([locale], { type: "region" }), [locale]);
-  return (code: string | null | undefined) => {
-    const normalized = (code || "").toUpperCase();
-    return /^[A-Z]{2}$/.test(normalized) ? names.of(normalized) || normalized : t("clientMarket.shop.unknownRegion");
-  };
+  return React.useCallback((code: string | null | undefined) => regionName(code, locale, t), [locale, t]);
 }
 
 /** Share Market filter chip (`market-listing-filters.tsx`): gray, sky when selected. */

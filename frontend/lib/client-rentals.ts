@@ -1,7 +1,8 @@
 import { authFetch } from "./auth";
 import { parseJson } from "./api";
+import { validChangeWaiver, validLeaseChange, type ClientLeaseChange } from "./client-lease-change";
 import { validAiReach, type ClientAiReach } from "./client-ai-reach";
-import { AUDIT_ATTENTION, AUDIT_STATUSES, type AuditRecord } from "./client-rental-audit";
+import { AUDIT_ATTENTION, AUDIT_STATUSES, type AuditDetail, type AuditRecord } from "./client-rental-audit";
 
 export const CLIENT_RENTAL_PAGE_SIZE = 5;
 export const CLIENT_RENTAL_MONEY_FIELDS = ["chargedUnits", "returnedUnits", "unfulfilledUnits", "serviceUnits", "compensationUnits", "netUnits"] as const;
@@ -35,6 +36,7 @@ export type ClientRentalDetail = {
     /** Full egress IP while the rental runs; the tenant judges its quality. */
     egressIp?: string | null; country?: string | null; egressDiffers?: boolean; title?: string | null;
     aiReach?: ClientAiReach;
+    change?: ClientLeaseChange | null;
     endingAt?: number | null;
     maintenance?: import("./market-maintenance").Maintenance | null;
     outage?: import("./online-client-market").ClientLeaseOutage | null;
@@ -47,8 +49,7 @@ export type ClientRentalDetail = {
   periods: ClientRentalPeriod[]; periodsNextCursor: number | null;
   events: ClientRentalEvent[]; eventsNextCursor: string | null;
   trialConsumedSeconds: number; serverNow: string;
-  settlement: { heldUnits: string; returnedUnits: string; compensationUnits: string; reason: string;
-    responsibility: string; cutoffAt: string; cleanupConfirmedAt: string | null } | null;
+  settlement: AuditDetail["settlement"];
 };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 2048;
@@ -67,6 +68,7 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && (v.activationDeadline === undefined || integer(v.activationDeadline))
     && (v.grantUntil === undefined || integer(v.grantUntil))
     && (v.endingAt == null || integer(v.endingAt))
+    && (v.change == null || validLeaseChange(v.change))
     && (v.outage == null || (object(v.outage) && nullableInteger(v.outage.startedAt)
       && integer(v.outage.continuousSeconds) && integer(v.outage.weekSeconds)
       && integer(v.outage.waitSeconds) && typeof v.outage.exitFree === "boolean"))
@@ -121,6 +123,7 @@ export function parseClientRentalDetail(v: unknown, id: string): ClientRentalDet
     || !Array.isArray(v.events) || v.events.length > 50 || !v.events.every(e => object(e) && text(e.id) && text(e.action) && (e.occurrences === undefined || integer(e.occurrences) && e.occurrences > 0) && time(e.createdAt) && (e.note === null || typeof e.note === "string" && Array.from(e.note).length <= 2000))
     || !nullableText(v.eventsNextCursor) || v.eventsNextCursor !== null && v.eventsNextCursor !== v.events.at(-1)?.id
     || !(v.settlement === null || object(v.settlement) && ["heldUnits", "returnedUnits", "compensationUnits"].every(k => units((v.settlement as Record<string, unknown>)[k]))
+      && validChangeWaiver(v.settlement.changeWaiver)
       && text(v.settlement.reason) && text(v.settlement.responsibility) && time(v.settlement.cutoffAt) && nullableTime(v.settlement.cleanupConfirmedAt))) throw new Error("Invalid personal rental detail");
   return v as ClientRentalDetail;
 }

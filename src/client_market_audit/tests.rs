@@ -480,7 +480,7 @@ fn failed_delivery_is_not_a_successfully_completed_rental() {
 }
 
 pub(super) fn accept_voluntary_exit(conn: &Connection, at: &str, reason: &str) {
-    conn.execute("INSERT INTO client_termination_previews
+    conn.execute("INSERT INTO client_termination_previews(id,installation_id,buyer_user_id,period_id,policy_version,expires_at)
         SELECT 'audit-preview',s.id,s.buyer_id,p.id,COALESCE(t.policy_version,0),'2026-02-01T00:00:00Z'
         FROM online_client_leases s JOIN market_platform_contracts c ON c.product_ref=s.id
         LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence

@@ -938,7 +938,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "client_termination_settled",
   "client_termination_claim",
   "client_lease_down", "client_lease_back", "client_lease_exit_free",
-  "client_lease_expiring",
+  "client_lease_changed", "client_lease_expiring",
   "client_ai_unreachable",
 ] as const;
 

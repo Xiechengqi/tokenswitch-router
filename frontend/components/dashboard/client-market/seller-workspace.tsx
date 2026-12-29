@@ -42,7 +42,7 @@ import {
 import { ClientListingAddDialog } from "./client-listing-add-dialog";
 import { ClientListingEditDialog } from "./client-listing-terms";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-reclaim-dialog";
-import { endReasonKey, onlineStatusKey } from "./host-utils";
+import { endReasonKey, endReasonText, leaseChangeText, onlineStatusKey } from "./host-utils";
 import { ONLINE_CLIENT_CARD_GRID_CLASS, OnlineClientCard, OnlineSellingToolbar, useBilledTime } from "./online-shop";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { shareMarketHref } from "@/lib/dashboard-nav";
@@ -306,6 +306,7 @@ export function SellerWorkspace({
   const renderCard = (item: OnlineSellerItem) => {
     const listing = item.listingId ? listingById.get(item.listingId) : undefined;
     const rented = sellerItemRented(item);
+    const change = leaseChangeText(item.change, locale, t, "seller");
     const pendingReclaim = item.reclaimEffectiveAt != null && ["starting", "active"].includes(item.state);
     const cancellable = pendingReclaim && (item.reclaimEffectiveAt ?? 0) * 1000 > Date.now();
     const retrying = !rented && (item.syncRetryAvailable ?? (item.state === "locking" || item.state === "unlocking"));
@@ -329,10 +330,11 @@ export function SellerWorkspace({
         name={nameOf(item)}
         price={price(item.cyclePriceMinor)}
         status={status}
-        tone={item.interrupted || attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
+        tone={change || item.interrupted || attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
         detail={rented ? (
           <>
             <span>{item.tenantEmail ? t("clientMarket.shop.tenantLine", { email: item.tenantEmail }) : t("clientMarket.shop.rentedOut")}</span>
+            {change && <span role="status" className="min-w-0 text-amber-800">{change}</span>}
             {item.interrupted && <span className="min-w-0 text-amber-800">
               {t(item.cyclePriceMinor && !item.trialSecondsRemaining ? "clientMarket.outage.seller" : "clientMarket.outage.sellerFree")}
             </span>}
@@ -548,7 +550,7 @@ export function SellerWorkspace({
                           { label: t("rentalAudit.price"), value: price(row.cyclePriceMinor) },
                           { label: t("rentalAudit.activated"), value: date(row.startedAt) },
                           { label: t("rentalAudit.ended"), value: date(row.endedAt) },
-                          { label: t("clientRentals.reason"), value: row.endReason ? t(endReasonKey(row.endReason)) : "—" },
+                          { label: t("clientRentals.reason"), value: row.endReason ? endReasonText(row.endReason, row.changeWaiver, locale, t) : "—" },
                           { label: t("clientMarket.seller.income"), value: income(row) },
                         ]} />
                         {row.listingId ? <ListingSyncDetail installationId={row.listingId} revision={listingById.get(row.listingId)?.revision} /> : null}

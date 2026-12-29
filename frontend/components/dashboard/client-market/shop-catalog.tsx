@@ -38,6 +38,7 @@ import {
 } from "./host-utils";
 import {
   ClientEgressLine,
+  useRegionName,
   ClientHardware,
   ClientOfferAction,
   ClientOfferCard,
@@ -92,13 +93,9 @@ export function ShopCatalog({
   searchParams: URLSearchParams;
   updateSearch: (update: (params: URLSearchParams) => void) => void;
 }) {
-  const { locale, t } = useLocaleText();
+  const { t } = useLocaleText();
   const alerts = useMarketAlerts("client", { onAvailable: reload });
-  const names = React.useMemo(() => new Intl.DisplayNames([locale], { type: "region" }), [locale]);
-  const countryName = React.useCallback(
-    (code: string) => (/^[A-Z]{2}$/.test(code) ? names.of(code) || code : t("clientMarket.shop.unknownRegion")),
-    [names, t],
-  );
+  const countryName = useRegionName();
   const [browse, setBrowse] = usePersistentState<{ country: string; continent?: string; rentableOnly: boolean; sort?: ShopSort }>(SHOP_BROWSE_KEY, {
     country: "",
     continent: "all",
