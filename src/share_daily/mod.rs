@@ -26,6 +26,7 @@ pub(crate) mod concurrency;
 mod content;
 pub(crate) mod content_notices;
 pub(crate) mod control;
+pub(crate) mod covers;
 mod fit;
 mod limits;
 mod listing_advice;
@@ -633,9 +634,12 @@ pub(crate) fn occupied_error() -> AppError {
 pub(crate) fn lot_mismatched_tx(c: &Connection, lot: &str) -> Result<bool> {
     exists(
         c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_mismatches WHERE id=?1)
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM ({}) WHERE id=?1)
              OR NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE id=?1
                 UNION ALL SELECT 1 FROM share_daily_pool_members WHERE id=?1)",
+            covers::MISMATCHES
+        ),
         params![lot],
     )
 }

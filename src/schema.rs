@@ -690,6 +690,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         227,
         include_str!("../schema/0227_online_client_price_changes.sql"),
     ),
+    (273, include_str!("../schema/0273_share_daily_covers.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1867,7 +1868,7 @@ mod tests {
     // Migration 208 adds call-only key requests, daily use and older key aliases.
     // Migration 211 adds the shared seller response window.
     // Migration 224 adds the tenant move receipts.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 436;
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 437;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -3931,6 +3932,40 @@ mod tests {
         assert_eq!(versions[40], (41, migration_checksum(MIGRATIONS[39].1)));
         assert_eq!(versions[225], (226, migration_checksum(MIGRATIONS[224].1)));
         assert_eq!(versions[226], (227, migration_checksum(MIGRATIONS[225].1)));
+        assert_eq!(versions[227], (273, migration_checksum(MIGRATIONS[226].1)));
+    }
+
+    #[test]
+    fn daily_covers_do_not_reopen_pre_upgrade_settlements() {
+        let c = memory_connection();
+        install_schema_through(&c, 227);
+        crate::market_provider_rank::tests::daily_listing(&c, "seller", "old");
+        c.execute_batch(
+            "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+                buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
+             VALUES('sub','paid','old','old','old','buyer','b@example.com','seller','grant','ended',1,1);
+             INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,
+                daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,
+                debit_journal_id,status,applied_ms,created_ms,updated_ms)
+             VALUES('lot','sub','buyer','seller',1,'base',5,10,1,1,432000,1000,1,'key','debit','closed',86400000,1,1);
+             INSERT INTO share_daily_outages VALUES('old',86400000,172800000,'router_gap');
+             INSERT INTO share_daily_settlements(lot_id,day,subscription_id,fee_units,service_seconds,
+                down_seconds,quota_usd,usage_source,refund_units,commission_units,payout,unlock_ms,settled_ms)
+             VALUES('lot',1,'sub',432000,86400,86400,5,'none',432000,0,'none',777600000,172800000);",
+        ).unwrap();
+        apply(&c).unwrap();
+        apply(&c).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM share_daily_covers", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(!crate::share_daily::lot_mismatched_tx(&c, "lot").unwrap());
+        assert_eq!(
+            crate::market_reconcile::audit_finance_tx(&c, "2026-12-29T00:00:00Z").unwrap(),
+            0
+        );
     }
 
     /// The history assertion above is easy to forget when adding a migration

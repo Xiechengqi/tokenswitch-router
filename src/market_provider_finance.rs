@@ -16,6 +16,7 @@ use crate::{
     error::AppError,
     market_wallet::serialize_units,
     market_wallet_policy::db_error,
+    share_daily::covers,
     token_market::MATURITY_MS,
 };
 
@@ -107,7 +108,7 @@ struct FinanceResponse {
 
 fn next_payout_tx(conn: &Connection, user: &str) -> Result<Option<NextPayout>, AppError> {
     conn.query_row(
-        "SELECT min(unlock_at),sum(amount) FROM (
+        &format!("SELECT min(unlock_at),sum(amount) FROM (
             SELECT unlock_at,net_amount_units-reversed_units-converted_units-paid_units-held_units AS amount
             FROM market_provider_income_view WHERE provider_user_id=?1 AND disputed=0
             UNION ALL
@@ -115,10 +116,11 @@ fn next_payout_tx(conn: &Connection, user: &str) -> Result<Option<NextPayout>, A
                    d.fee_units-d.refund_units-d.commission_units
             FROM share_daily_settlements d JOIN share_daily_lots l ON l.id=d.lot_id
             WHERE l.provider_user_id=?1 AND d.payout='pending'
+            UNION ALL SELECT unlock_at,pending FROM ({})
             UNION ALL
             SELECT strftime('%Y-%m-%dT00:00:00Z',settlement_day*86400+?2/1000,'unixepoch'),pending
             FROM token_market_daily WHERE audience='seller' AND subject=?1 AND pending>0
-        ) WHERE amount>0 GROUP BY date(unlock_at) ORDER BY date(unlock_at) LIMIT 1",
+        ) WHERE amount>0 GROUP BY date(unlock_at) ORDER BY date(unlock_at) LIMIT 1", covers::INCOME),
         params![user, MATURITY_MS],
         |r| Ok(NextPayout { at: r.get(0)?, amount_units: r.get(1)? }),
     )
@@ -139,7 +141,8 @@ fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError
         bool,
     ) = conn
         .query_row(
-            "SELECT coalesce(sum(gross),0),coalesce(sum(fee),0),coalesce(sum(pending),0),
+            &format!(
+                "SELECT coalesce(sum(gross),0),coalesce(sum(fee),0),coalesce(sum(pending),0),
                 coalesce(sum(disputed),0),coalesce(sum(credited),0),count(*)>0 FROM (
             SELECT gross,fee,pending,disputed,credited FROM token_market_daily
             WHERE audience='seller' AND subject=?1 AND (gross>0 OR first_sale_ms IS NOT NULL)
@@ -152,7 +155,10 @@ fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError
             FROM (SELECT d.*,fee_units-refund_units-commission_units AS net
                   FROM share_daily_lots l JOIN share_daily_settlements d ON d.lot_id=l.id
                   WHERE l.provider_user_id=?1 AND d.payout!='none')
+            UNION ALL SELECT amount,0,pending,restricted,credited FROM ({})
         )",
+                covers::INCOME
+            ),
             params![user],
             |r| {
                 Ok((
@@ -271,10 +277,19 @@ fn days_tx(
     user: &str,
     before: Option<&str>,
 ) -> Result<Vec<IncomeDay>, AppError> {
+    income_days_tx(conn, user, before, true)
+}
+
+fn income_days_tx(
+    conn: &Connection,
+    user: &str,
+    before: Option<&str>,
+    include_covers: bool,
+) -> Result<Vec<IncomeDay>, AppError> {
     // Pick the page before grouping or resolving display names. Token counters
     // already exclude refunds. Keep settlement_day independent of order start time.
     let mut stmt = conn.prepare(
-        "WITH token AS NOT MATERIALIZED (
+        &format!("WITH covers AS ({} AND ?4), token AS NOT MATERIALIZED (
             SELECT date(settlement_day*86400,'unixepoch') AS day,*
             FROM token_market_daily
             WHERE audience='seller' AND subject=?1 AND (gross>0 OR first_sale_ms IS NOT NULL)
@@ -285,6 +300,7 @@ fn days_tx(
                 SELECT date(d.day*86400,'unixepoch') FROM share_daily_lots l
                 JOIN share_daily_settlements d ON d.lot_id=l.id
                 WHERE l.provider_user_id=?1 AND d.payout!='none'
+                UNION ALL SELECT day FROM covers
                 UNION ALL SELECT day FROM token
             ) WHERE day<coalesce(?2,'9999-12-31') GROUP BY day ORDER BY day DESC LIMIT 30
         ), income AS (
@@ -296,6 +312,10 @@ fn days_tx(
                    CASE WHEN disputed=0 THEN held_units ELSE net_amount_units-reversed_units-converted_units-paid_units END AS restricted,
                    unlock_at
             FROM market_provider_service_income WHERE provider_user_id=?1 AND day IN (SELECT day FROM page_days)
+            UNION ALL
+            SELECT x.day,'share',s.share_id,'platform_cover',1,x.amount,0,0,x.credited,x.pending,x.restricted,x.unlock_at
+            FROM covers x JOIN share_daily_subscriptions s ON s.id=x.subscription_id
+            WHERE x.day IN (SELECT day FROM page_days)
             UNION ALL
             SELECT day,'token',share_id,'token_order',requests,
                    gross,0,fee,credited,pending,disputed,
@@ -314,10 +334,10 @@ fn days_tx(
                    WHERE seller_id=?1 AND installation_id=source_id ORDER BY created_at DESC LIMIT 1
                ) ELSE coalesce(nullif(s.subdomain,''),nullif(s.share_name,'')) END
         FROM grouped LEFT JOIN shares s ON market IN ('share','token') AND s.share_id=source_id
-        ORDER BY day DESC,net DESC,market,kind,source_id",
+        ORDER BY day DESC,net DESC,market,kind,source_id", covers::INCOME),
     ).map_err(db_error("prepare income days"))?;
     let rows = stmt
-        .query_map(params![user, before, MATURITY_MS], |r| {
+        .query_map(params![user, before, MATURITY_MS, include_covers], |r| {
             let gross = r.get(5)?;
             let refunded = r.get(6)?;
             let pending: i64 = r.get(10)?;
@@ -420,7 +440,13 @@ fn queue_income_week_tx(
     at: &str,
 ) -> Result<(), AppError> {
     // One page covers both weeks even if every day earned income.
-    let days = days_tx(conn, seller, Some(&(start + Days::new(7)).to_string()))?;
+    // Keep the existing weekly notification based on service earnings.
+    let days = income_days_tx(
+        conn,
+        seller,
+        Some(&(start + Days::new(7)).to_string()),
+        false,
+    )?;
     let prior = (start - Days::new(7)).to_string();
     let start = start.to_string();
     let mut previous = 0;
@@ -541,8 +567,9 @@ fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, App
         ), frozen AS (
             SELECT 'share' AS market,k.id AS claim_id,s.share_id,NULL AS model,d.day,
                    coalesce(k.opened_ms,d.settled_ms) AS created_ms,
-                   d.fee_units-d.refund_units-d.commission_units AS amount
+                   d.fee_units-d.refund_units-d.commission_units+coalesce(x.cover_units,0) AS amount
             FROM share_daily_settlements d JOIN share_daily_lots l ON l.id=d.lot_id
+            LEFT JOIN share_daily_covers x ON x.lot_id=d.lot_id AND x.day=d.day AND x.status='pending'
             LEFT JOIN share_daily_subscriptions s ON s.id=d.subscription_id AND s.provider_user_id=?1
             LEFT JOIN share_daily_claims k ON k.subscription_id=s.id AND k.day=d.day AND k.resolved_ms IS NULL
             WHERE l.provider_user_id=?1 AND d.payout='disputed'
@@ -957,6 +984,39 @@ mod tests {
         );
         let new = finance_tx(&conn, "new").unwrap();
         assert!(!new.has_finance_activity && !new.show_start_selling);
+    }
+
+    #[test]
+    fn daily_cover_has_its_own_income_line_even_when_escrow_was_fully_refunded() {
+        let c = crate::test_support::database().unwrap();
+        let net = DAILY_FEE * 9 / 10;
+        for (lot, day, payout, status, back) in [
+            ("full", 20000, "none", "pending", DAILY_FEE),
+            ("partial", 20001, "credited", "credited", DAILY_FEE / 2),
+            ("lost", 20002, "refunded", "void", DAILY_FEE / 2),
+        ] {
+            seed_daily(&c, "seller", "a", lot, day, payout, back);
+            c.execute(
+                "INSERT INTO share_daily_covers SELECT lot_id,day,'seller',?2,43200,?3,settled_ms,
+                    CASE WHEN ?3='credited' THEN unlock_ms END FROM share_daily_settlements WHERE lot_id=?1",
+                params![lot,back*9/10,status],
+            ).unwrap();
+        }
+        let f = finance_tx(&c, "seller").unwrap();
+        assert_eq!(f.summary.net_earned_units, 2 * net);
+        assert_eq!(
+            (f.summary.credited_units, f.summary.pending_units),
+            (net, net)
+        );
+        assert_eq!(f.next.unwrap().amount_units, net);
+        let days = days_tx(&c, "seller", None).unwrap();
+        assert_eq!(days[0].net_units, 0);
+        assert_eq!(days[1].credited_units, net);
+        assert_eq!(days[1].items.len(), 2);
+        assert_eq!(days[2].pending_units, net);
+        assert_eq!(days[2].items[0].kind, "platform_cover");
+        assert_eq!(days[2].items[0].commission_units, 0);
+        assert!(days_tx(&c, "buyer", None).unwrap().is_empty());
     }
 
     #[test]

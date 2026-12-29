@@ -210,6 +210,8 @@ export default {
  "market.claim.end": "Ended with {reason}",
  "market.claim.day": "Claim for {date}",
  "market.claim.reviewNote": "The buyer will see the reason for dismissal.",
+ "market.platformCover": "Platform downtime payment",
+ "market.platformCoverHelp": "The platform covers refunds for its downtime. Your earnings stay the same.",
  "market.usage.both": "High reported input and output",
  "market.usage.hidden": "About {percent}% of output over 7 days is unseen, mostly reasoning",
  "market.usage.high": "{label} · {ratio}× Router estimate",

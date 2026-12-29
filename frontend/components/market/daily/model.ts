@@ -240,6 +240,7 @@ export type SettledDay = {
   day: number;
   feeUnits: string;
   refundUnits: string;
+  coverUnits?: string;
   downSeconds: number;
   quotaUsd: number;
   settledUsedPicos: string | null;
@@ -308,6 +309,7 @@ export type Offer = Offered &
     refundedUnits: string;
     creditedUnits: string;
     escrowUnits: string;
+    coverUnits?: string;
     advice?: ListingAdvice | null;
     load?: OfferLoad | null;
     contentImpact?: { changes: ServiceChange[]; buyers: number; exitAtMs: number | null; refundUnits: string } | null;

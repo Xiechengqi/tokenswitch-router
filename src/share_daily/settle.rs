@@ -42,7 +42,8 @@ pub(super) fn lot_days(c: &Connection, id: &str, ts: i64) -> Result<()> {
     let done = settled(c, id)?;
     // A failure streak is only recognised minutes after it began, and then
     // counts from its start. Wait that long before the day is final.
-    let known = outage::evaluated_ms(c, &s.share)? - policy(c)?.outage_minutes * MINUTE_MS;
+    let known = (outage::evaluated_ms(c, &s.share)? - policy(c)?.outage_minutes * MINUTE_MS)
+        .min(covers::known_until(c, ts)?);
     for day in l.first_day..(l.first_day + l.days).min(day_of(ts)) {
         let end = (day + 1) * DAY_MS;
         if done.contains(&day) || known < end {
@@ -91,7 +92,7 @@ pub(super) fn exit_cost(c: &Connection, s: &Sub, ts: i64) -> Result<i64> {
             }
             let d = amounts(c, s, &l, day, ts.max(day * DAY_MS), true, ts)?
                 .expect("an exit never waits for a statement");
-            total += d.back + d.cut - commission(l.fee(), l.commission_bps);
+            total += d.back + d.cut - commission(l.fee(), l.commission_bps) - d.cover;
         }
     }
     Ok(total)
@@ -174,6 +175,8 @@ struct Amounts {
     source: &'static str,
     back: i64,
     cut: i64,
+    platform: i64,
+    cover: i64,
 }
 
 /// `end` is when the service of that day ended. `now` settles without waiting
@@ -206,8 +209,15 @@ fn amounts(
         }
     };
     let fee = l.fee();
-    let back = refund(fee, service, down, used.unwrap_or(0), quota_picos(quota));
+    let refund_for = |seconds| refund(fee, service, seconds, used.unwrap_or(0), quota_picos(quota));
+    let back = refund_for(down);
     let cut = commission(fee - back, l.commission_bps);
+    let platform = if back > 0 && down > 0 {
+        covers::platform_seconds(c, &s.share, &spans, start, end)?
+    } else {
+        0
+    };
+    let cover = covers::amount(fee, l.commission_bps, back, refund_for(down - platform));
     Ok(Some(Amounts {
         service,
         down,
@@ -216,6 +226,8 @@ fn amounts(
         source,
         back,
         cut,
+        platform,
+        cover,
     }))
 }
 
@@ -236,6 +248,8 @@ fn settle_day(
         source,
         back,
         cut,
+        platform,
+        cover,
     }) = amounts(c, s, l, day, end, now, ts)?
     else {
         return Ok(());
@@ -265,6 +279,7 @@ fn settle_day(
     if back == 0 {
         return Ok(());
     }
+    covers::record(c, l, day, cover, platform, ts)?;
     market_wallet::credit_wallet_from_liability_tx(
         c,
         &s.buyer,
@@ -282,8 +297,8 @@ fn settle_day(
 pub(super) fn unlocked(c: &Connection, ts: i64) -> Result<Vec<(String, i64)>> {
     rows(
         c,
-        "SELECT lot_id,day FROM share_daily_settlements WHERE payout='pending' AND unlock_ms<=?1
-         AND (retry_ms IS NULL OR retry_ms<=?1) ORDER BY unlock_ms LIMIT 200",
+        &format!("SELECT lot_id,day,unlock_ms FROM share_daily_settlements WHERE payout='pending' AND unlock_ms<=?1
+         AND (retry_ms IS NULL OR retry_ms<=?1) UNION ALL {} ORDER BY unlock_ms LIMIT 200", covers::DUE),
         params![ts],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -291,18 +306,21 @@ pub(super) fn unlocked(c: &Connection, ts: i64) -> Result<Vec<(String, i64)>> {
 
 /// The seller's income after commission, once the escrow week has passed.
 pub(super) fn pay(c: &Connection, lot_id: &str, day: i64, ts: i64) -> Result<()> {
-    let row: Option<(i64, i64)> = c
+    let row: Option<(i64, i64, bool)> = c
         .query_row(
-            "SELECT fee_units-refund_units,commission_units FROM share_daily_settlements
-             WHERE lot_id=?1 AND day=?2 AND payout='pending' AND unlock_ms<=?3",
+            "SELECT fee_units-refund_units,commission_units,payout='pending' FROM share_daily_settlements
+             WHERE lot_id=?1 AND day=?2 AND payout IN ('pending','none','credited') AND unlock_ms<=?3",
             params![lot_id, day, ts],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((income, cut)) = row else {
+    let Some((income, cut, pending)) = row else {
         return Ok(());
     };
     require_sound(c, lot_id, ts)?;
+    if !pending {
+        return covers::pay(c, lot_id, day, ts);
+    }
     let l = lot(c, lot_id)?;
     let (source, at) = (format!("{lot_id}:{day}"), time(ts)?);
     if income > cut {
@@ -344,6 +362,7 @@ pub(super) fn pay(c: &Connection, lot_id: &str, day: i64, ts: i64) -> Result<()>
         "UPDATE share_daily_settlements SET payout='credited',paid_ms=?3 WHERE lot_id=?1 AND day=?2 AND payout='pending'",
         params![lot_id, day, ts],
     )?;
+    covers::pay(c, lot_id, day, ts)?;
     finish(c, lot_id, ts)
 }
 
@@ -370,6 +389,7 @@ pub(super) fn give_back(c: &Connection, s: &Sub, lot_id: &str, day: i64, ts: i64
         "UPDATE share_daily_settlements SET payout='refunded',paid_ms=?3 WHERE lot_id=?1 AND day=?2",
         params![lot_id, day, ts],
     )?;
+    covers::void(c, lot_id, day)?;
     finish(c, lot_id, ts)?;
     Ok(income)
 }
