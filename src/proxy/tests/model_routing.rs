@@ -6,6 +6,7 @@ mod agent_layers;
 mod answers;
 mod codex_catalog;
 mod daily_queue;
+mod model_lists;
 mod no_response;
 mod quota;
 mod request_body;
@@ -155,6 +156,9 @@ impl QueueFixture {
                     let declared = req.headers().contains_key("x-tokenswitch-agent");
                     seen.lock().unwrap().push((index, path, declared));
                     if req.method() == axum::http::Method::GET && req.uri().path() == "/v1/models" {
+                        if !req.uri().query().is_some_and(|q| q.contains("client_version")) {
+                            return axum::Json(serde_json::json!({"object":"list","data":[{"id":"fixture-only","ownedBy":"fixture"}]})).into_response();
+                        }
                         return ([("etag", "\"fixture\"")], CODEX_CATALOG_BODY).into_response();
                     }
                     if req.uri().path()==crate::ingress_context::WS_INTERRUPT {
@@ -2182,7 +2186,7 @@ async fn unified_key_is_touched_once_and_rechecked_after_selection() {
         1
     );
     let verified =
-        authenticate_user_model_request(&f.state, &headers, "127.0.0.1", "/v1/responses")
+        authenticate_user_model_request(&f.state, &headers, "127.0.0.1", "/v1/responses", false)
             .await
             .unwrap();
     f.state
