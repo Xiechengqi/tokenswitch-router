@@ -358,7 +358,8 @@ pub(super) fn summarize(
     let Some(hint) = r.extensions_mut().get_mut::<Hint>() else {
         return;
     };
-    if trace.len() < 2 {
+    // Keep the specific reset and increase link if every Share ran out.
+    if trace.len() < 2 || trace.iter().all(|a| a.reason == Some("quota")) {
         return;
     }
     for a in trace.iter().filter(|a| a.outcome != "budget_exhausted") {
@@ -427,6 +428,8 @@ async fn quota_reset(r: &mut Response) -> Option<Value> {
     )
     .await
     .ok()?;
+    // A routing hint can be read before we know which response will be returned.
+    *r.body_mut() = Body::from(bytes.clone());
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     for path in [
         "/details/resetsAt",
@@ -443,6 +446,18 @@ async fn quota_reset(r: &mut Response) -> Option<Value> {
     let at = text.split_once("resets at ")?.1.split_once('Z')?.0;
     DateTime::parse_from_rfc3339(&format!("{at}Z")).ok()?;
     Some(json!(format!("{at}Z")))
+}
+
+fn reset_ms(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        DateTime::parse_from_rfc3339(value.as_str()?)
+            .ok()
+            .map(|d| d.timestamp_millis())
+    })
+}
+
+pub(super) async fn quota_reset_ms(r: &mut Response) -> Option<i64> {
+    reset_ms(&quota_reset(r).await?)
 }
 
 pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Response) -> Response {
@@ -469,11 +484,7 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         if let Some(value) = reset {
             details["resetsAt"] = value;
         }
-        details["resetsAt"].as_i64().or_else(|| {
-            DateTime::parse_from_rfc3339(details["resetsAt"].as_str()?)
-                .ok()
-                .map(|d| d.timestamp_millis())
-        })
+        reset_ms(&details["resetsAt"])
     } else {
         if matches!(hint.cause, Cause::Tools) {
             // Drain it through the observers, as quota_reset does.

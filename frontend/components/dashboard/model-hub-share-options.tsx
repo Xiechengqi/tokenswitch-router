@@ -7,14 +7,14 @@ import { Check, Search, X } from "lucide-react";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { MAX_MODEL_ROUTE_TARGETS } from "@/lib/model-routing";
-import { fixedAnswerModel, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
+import { fixedAnswerModel, myQuotaMeter, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
 import type { ModelRoutingApp } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { cooldownText } from "./share-gateway-cooldown";
 import { targetReason, type QueueAction } from "./model-hub-share-queue";
 
 type T = (key: MessageKey, params?: Record<string, string | number>) => string;
-const RANK = { ready: 0, cooling: 1, offline: 2, unavailable: 3 } as const;
+const RANK = { ready: 0, cooling: 1, exhausted: 2, offline: 3, unavailable: 4 } as const;
 
 export function ModelHubShareOptions({ options, selected, app, model, disabled = false, keepLast = false, onAction, locale, t }: {
   /** Every Share that serves this API, with its live state for this rule. */
@@ -47,6 +47,7 @@ export function ModelHubShareOptions({ options, selected, app, model, disabled =
         {shown.map(option => {
           const on = selected.includes(option.shareId);
           const capability = shareCapability(option.share, app);
+          const daily = myQuotaMeter(option.share?.myQuota);
           const [meter] = quotaMeters(capability?.quota, locale).sort((a, b) => a.remaining - b.remaining);
           const fixed = fixedAnswerModel(option.share, app, model);
           const name = shareDisplayName(option.share, option.shareId);
@@ -66,9 +67,10 @@ export function ModelHubShareOptions({ options, selected, app, model, disabled =
                   {[capability?.providerName || option.share?.providerIdentity?.displayName, fixed && t("gateway.queue.fixedModel", { model: fixed })].filter(Boolean).join(" · ")}
                 </span>
               </span>
-              <span className={cn("whitespace-nowrap text-right text-xs tabular-nums", option.state === "cooling" ? "text-amber-700" : "text-slate-500")}>
+              <span className={cn("max-w-32 text-right text-xs tabular-nums", option.state === "cooling" || option.state === "exhausted" ? "text-amber-700" : "text-slate-500")}>
                 {option.state === "cooling" ? cooldownText(option.cooldown!, t) : option.state !== "ready" ? targetReason(option, t)
-                  : meter ? `${meter.label} ${t("gateway.queue.left", { percent: meter.remaining })}` : ""}
+                  : daily ? t("gateway.quota.left", { amount: daily.amount, limit: daily.limit })
+                    : meter ? `${meter.label} ${t("gateway.queue.left", { percent: meter.remaining })}` : ""}
               </span>
             </button>
           );

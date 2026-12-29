@@ -2,6 +2,8 @@
 // go now, which targets are held back, and how pending edits read as sentences.
 // Pure helpers only; nothing here changes a draft or calls the Router.
 import { normalizeCompactTierLabel, countdownStr } from "@/components/dashboard/share-dashboard-utils";
+import { dailyQuotaState, usageText } from "@/components/market/daily/model";
+import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quota";
 import type { AppLocale } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
@@ -28,7 +30,7 @@ export function shareCapability(share: UserModelRoutingShare | undefined, app: M
 // ---- Targets and the current outlet ----
 
 /** `unavailable`: revoked, deleted or no longer serving this protocol. */
-export type RouteTargetState = "ready" | "cooling" | "offline" | "unavailable";
+export type RouteTargetState = "ready" | "cooling" | "exhausted" | "offline" | "unavailable";
 export type RouteTargetView = {
   shareId: string; share?: UserModelRoutingShare; state: RouteTargetState; cooldown?: ModelRouteCooldown;
 };
@@ -50,6 +52,7 @@ export function routeTargetViews(profile: RoutingProfile | null, route: DraftMod
     if (!share) return { shareId, state: "unavailable" };
     if (!share.isOnline) return { shareId, share, state: "offline" };
     const cooldown = targetCooldown(profile, route.appType, route.clientId, shareId);
+    if ((!cooldown || cooldown.reason === "unfinished") && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
     return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
   });
   // Offline or cooling alternatives (and unsaved removals) can leave only
@@ -71,6 +74,7 @@ export type ProtocolOutlet = {
   /** Where a new session starts; the balanced strategy has no single answer. */
   current: RouteTargetView | null;
   ready: number;
+  allExhausted: boolean;
 };
 
 export function protocolOutlet(
@@ -88,6 +92,7 @@ export function protocolOutlet(
     inherited: layer !== DEFAULT_MODEL_ROUTING_LAYER && !own?.routes.some(route => route.appType === app),
     balanced: modelRouteStrategy(wildcard) === "balanced",
     current: ready[0] || null,
+    allExhausted: targets.length > 0 && targets.every(target => target.state === "exhausted"),
   };
 }
 
@@ -105,12 +110,29 @@ export function visibleLayerProtocols(draft: RoutingDraft, layer: ModelRoutingLa
 export type QuotaMeter = { label: string; remaining: number; resetsIn: string };
 const MAX_METERS = 3;
 
+export function myQuotaMeter(quota: UserModelRoutingShare["myQuota"]) {
+  if (!quota) return;
+  const state = dailyQuotaState(quota.usedPicos, quota.limitUsd);
+  const available = valueQuotaAvailability(quota.usedPicos, usdLimitToMicros(String(quota.limitUsd)));
+  // A refusal can precede the latest usage report.
+  const empty = quota.exhausted || state === "exhausted";
+  return {
+    remaining: empty ? 0 : 100 - (available?.basisPoints ?? 0) / 100,
+    amount: usageText(empty ? "0" : available?.remainingPicos ?? null),
+    limit: `$${quota.limitUsd.toLocaleString("en-US")}`,
+    low: empty || state === "low",
+  };
+}
+
+function quotaWindows(quota: UserModelRoutingShareCapability["quota"]) {
+  return (quota?.tiers || []).filter(tier => typeof tier.utilization === "number" && Number.isFinite(tier.utilization)
+    && !tier.buddyCreditBoundary && !/^credits?$/i.test(tier.unit?.trim() || ""));
+}
+
 /** Remaining percentage per quota window. Credit packages are counted in units,
  * not windows, and keep their text line instead. */
 export function quotaMeters(quota: UserModelRoutingShareCapability["quota"], locale: AppLocale, now = Date.now()): QuotaMeter[] {
-  const tiers = (quota?.tiers || []).filter(tier => typeof tier.utilization === "number" && Number.isFinite(tier.utilization)
-    && !tier.buddyCreditBoundary && !/^credits?$/i.test(tier.unit?.trim() || ""));
-  return tiers.slice(0, MAX_METERS).map(tier => ({
+  return quotaWindows(quota).slice(0, MAX_METERS).map(tier => ({
     label: normalizeCompactTierLabel(tier.label || tier.name, locale),
     remaining: Math.round(Math.min(100, Math.max(0, 100 - tier.utilization!))),
     resetsIn: countdownStr(tier.resetsAt, now),
@@ -133,16 +155,18 @@ export function suggestedRouteTargets(profile: RoutingProfile | null, app: Model
   const shares = sharesForProtocol(profile?.eligibleShares || [], app).filter(share => share.isOnline);
   const score = (share: UserModelRoutingShare) => {
     const capability = shareCapability(share, app);
-    const meters = quotaMeters(capability?.quota, "en");
+    const remaining = quotaWindows(capability?.quota).map(tier => Math.max(0, 100 - tier.utilization!));
+    const daily = myQuotaMeter(share.myQuota);
+    if (daily) remaining.push(daily.remaining);
     return {
       held: targetCooldown(profile, app, "", share.shareId) ? 1 : 0,
       fixed: capability?.modelPolicy?.mode === "single" ? 1 : 0,
       // Without quota data it ranks behind Shares known to have some left.
-      left: meters.length ? Math.min(...meters.map(meter => meter.remaining)) : 10,
+      left: remaining.length ? Math.min(100, ...remaining) : 10,
     };
   };
   return shares.map(share => ({ id: share.shareId, ...score(share) }))
-    .sort((a, b) => a.held - b.held || a.fixed - b.fixed || b.left - a.left)
+    .sort((a, b) => Number(!a.left) - Number(!b.left) || a.held - b.held || a.fixed - b.fixed || b.left - a.left)
     .slice(0, limit).map(item => item.id);
 }
 
@@ -252,8 +276,8 @@ export function requestTool(event: ModelRouteTrafficEvent): AgentKey | null {
   return info.conflict ? null : info.agentKey;
 }
 
-/** Ended badly, or needed more than one Share. */
+/** A quota switch is normal. A final 403 still counts as a failed request. */
 export function requestHadFailure(event: ModelRouteTrafficEvent) {
   const failed = event.answerEnd ? answerFailed(event) : event.phase === "interrupted" || trafficEnded(event) && !is2xx(event.statusCode);
-  return failed || event.attempts.some(attempt => attempt.outcome === "response" && !!attempt.statusCode && !is2xx(attempt.statusCode));
+  return failed || event.attempts.some(attempt => attempt.outcome === "response" && attempt.reason !== "quota" && !!attempt.statusCode && !is2xx(attempt.statusCode));
 }

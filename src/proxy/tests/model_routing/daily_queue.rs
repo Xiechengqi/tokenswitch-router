@@ -161,6 +161,9 @@ async fn adding_a_limit_while_waiting_blocks_wallet_fallback_on_both_hosts() {
             response.headers()["x-tokenswitch-error-code"],
             "value_quota_exhausted"
         );
+        if host == "api" {
+            assert_eq!(f.quota_attempts().await[0].reason, Some("quota"));
+        }
         assert_eq!(f.counts(), vec![0; 6]);
         tokio::time::resume();
     }

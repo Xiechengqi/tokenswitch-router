@@ -843,6 +843,7 @@ export type UserModelRoutingShareCapability = {
 };
 
 export type UserModelRoutingShare = {
+  myQuota?: { limitUsd: number; usedPicos: string; resetsAtMs: number; exhausted: boolean; subscriptionId: string };
   allowWebSearch?: boolean;
   providerIdentity?: PublicProviderIdentity;
   shareId: string;
@@ -946,6 +947,7 @@ export type ModelRoutingResolveResponse = {
 
 export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "timeout";
 export type ModelRouteAttempt = {
+  reason?: "quota";
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
     | "model_blocked" | "breaker_open" | "offline" | "response" | "ingress_rejected"
     /** The failover time limit ran out before this target was tried. */

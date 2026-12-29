@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
+import { formatQuotaTime } from "@/lib/share-value-quota";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
 import { protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
 import type { UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
@@ -58,6 +59,42 @@ for (const locale of ["en", "zh-CN"] as const) {
     const html = editor(rule, { targets });
     assert.ok(html.includes(t("gateway.queue.unfinished", { when: t("modelHub.cooldown.minutes", { n: 5 }) })));
     assert.ok(html.includes(t("gateway.queue.current")) && !html.includes(t("modelHub.cooldown.probe")));
+  });
+
+  const daily = { limitUsd: 20, usedPicos: "7700000000000", resetsAtMs: Date.UTC(2030, 0, 2), exhausted: false, subscriptionId: "sub/1" };
+  const queue = (items: UserModelRoutingShare[]) => {
+    const route = { ...rule, candidates: items.slice(1).map(s => s.shareId) };
+    const targets = routeTargetViews({ ...profile, eligibleShares: items, routeCooldowns: [] }, route);
+    return editor(route, { targets }).replaceAll("&#x27;", "'");
+  };
+
+  test(`${locale}: daily and official meters can appear together, alone or neither`, () => {
+    const amount = locale === "en" ? "$12.30 left of $20" : "剩 $12.30 / $20";
+    const official = t("gateway.queue.left", { percent: 10 });
+    for (const mine of [false, true]) for (const upstream of [false, true]) {
+      const html = queue([share("a", { myQuota: mine ? daily : undefined, appCapabilities: upstream ? shares[0].appCapabilities : undefined })]);
+      assert.equal(html.includes(t("gateway.quota.today")), mine);
+      assert.equal(html.includes(t("gateway.quota.hint")), mine);
+      assert.equal(html.includes(amount), mine);
+      assert.equal(html.includes(official), upstream);
+      assert.equal(html.includes(t("gateway.queue.noQuota")), !mine && !upstream);
+      if (mine && upstream) assert.ok(html.indexOf(amount) < html.indexOf(official));
+    }
+  });
+
+  test(`${locale}: even a lone exhausted Share shows local reset time and a link to its own subscription`, () => {
+    const empty = share("a", { myQuota: { ...daily, exhausted: true } });
+    const time = formatQuotaTime(daily.resetsAtMs, locale, "short");
+    for (const items of [[empty], [empty, shares[1]]]) {
+      const html = queue(items);
+      assert.ok(html.includes(t("gateway.quota.usedUntil", { time })));
+      assert.ok(html.includes(t("gateway.quota.reset", { time })));
+      assert.ok(html.includes(t("gateway.quota.left", { amount: "$0", limit: "$20" })));
+      assert.ok(html.includes('href="/share-market/?view=mine&amp;daily=sub%2F1"'));
+      assert.ok(html.includes(t("gateway.quota.increase")));
+      assert.equal(html.includes(t("gateway.queue.current")), items.length > 1);
+      if (items.length > 1) assert.ok(html.indexOf("b-share") < html.indexOf(t("gateway.queue.current")));
+    }
   });
 
   test(`${locale}: inherited rules show live state without any way to edit`, () => {

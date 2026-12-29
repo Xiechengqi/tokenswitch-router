@@ -1,4 +1,5 @@
-//! Bounded, process-local diagnostics. No credentials, response bodies or schema.
+//! Bounded, process-local routing state. No credentials, response bodies or schema.
+mod quota;
 use crate::models::ModelRouteRecentResult;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -24,6 +25,7 @@ struct Observation {
 #[derive(Debug, Default)]
 pub struct ModelRouteRuntime {
     pub(crate) answers: Arc<crate::route_answers::RouteAnswers>,
+    pub(crate) quotas: quota::RouteQuotas,
     sequence: AtomicU64,
     recent: Mutex<HashMap<String, Observation>>,
     last_error_warning: Mutex<Option<Instant>>,
@@ -103,6 +105,7 @@ impl ModelRouteRuntime {
     }
     pub fn sweep(&self) {
         self.answers.sweep();
+        self.quotas.sweep(chrono::Utc::now().timestamp_millis());
         Self::sweep_entries(
             &mut self.recent.lock().unwrap_or_else(|e| e.into_inner()),
             Instant::now(),

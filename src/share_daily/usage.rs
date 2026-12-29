@@ -7,6 +7,68 @@ use serde::Deserialize;
 
 const DAY_WINDOW: &str = "Day:";
 
+// The explicit live predicate lets SQLite seek the partial buyer index.
+const ROUTING_DAILY: &str = "s.buyer_user_id=?1 AND s.status!='ended' AND s.status='active'
+    AND s.kind='paid' AND s.whole=0 AND s.current_daily_usd>0
+    AND s.period_first_day<=?2 AND ?2<s.period_first_day+s.period_days";
+
+/// Only the subscription and its limit can invalidate a refusal. Never use
+/// the reported consumption to decide where to send a request.
+pub(crate) fn routing_limits(
+    c: &Connection,
+    buyer: &str,
+    ts: i64,
+    share: Option<&str>,
+) -> Result<std::collections::HashMap<String, (String, i64)>> {
+    Ok(rows(
+        c,
+        &format!(
+            "SELECT s.share_id,s.id,s.current_daily_usd
+        FROM share_daily_subscriptions s INDEXED BY uq_share_daily_live
+        WHERE {ROUTING_DAILY} AND (?3 IS NULL OR s.share_id=?3)"
+        ),
+        params![buyer, day_of(ts), share],
+        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
+    )?
+    .into_iter()
+    .collect())
+}
+
+/// The viewer's daily meters, including subscriptions with no report yet.
+pub(crate) fn routing_quotas(
+    c: &Connection,
+    buyer: &str,
+    ts: i64,
+) -> Result<std::collections::HashMap<String, crate::models::ModelRouteQuota>> {
+    let day = day_of(ts);
+    Ok(rows(
+        c,
+        &format!(
+            "SELECT s.share_id,s.id,s.current_daily_usd,COALESCE(u.used_picos,'0')
+        FROM share_daily_subscriptions s INDEXED BY uq_share_daily_live
+        LEFT JOIN share_daily_usage u ON u.subscription_id=s.id AND u.day=?2
+        WHERE {ROUTING_DAILY}"
+        ),
+        params![buyer, day],
+        |r| {
+            let limit_usd = r.get(2)?;
+            let used_picos: String = r.get(3)?;
+            Ok((
+                r.get(0)?,
+                crate::models::ModelRouteQuota {
+                    subscription_id: r.get(1)?,
+                    limit_usd,
+                    exhausted: used_picos.parse::<i128>().unwrap_or(0) >= quota_picos(limit_usd),
+                    used_picos,
+                    resets_at_ms: (day + 1) * DAY_MS,
+                },
+            ))
+        },
+    )?
+    .into_iter()
+    .collect())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reason {
     Quota,

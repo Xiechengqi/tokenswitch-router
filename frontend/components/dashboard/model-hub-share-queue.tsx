@@ -9,11 +9,13 @@ import { CSS } from "@dnd-kit/utilities";
 import { MotionConfig, motion } from "motion/react";
 import { GripVertical, X } from "lucide-react";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
+import { shareDailyHref } from "@/lib/dashboard-nav";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { modelRouteDragAnnouncements, modelRoutingShareAccountView } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
-import { fixedAnswerModel, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
-import type { ModelRoutingApp } from "@/lib/types";
+import { fixedAnswerModel, myQuotaMeter, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
+import { formatQuotaTime } from "@/lib/share-value-quota";
+import type { ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import { cooldownText } from "./share-gateway-cooldown";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { cn } from "@/lib/utils";
@@ -29,6 +31,7 @@ const LOW_QUOTA = 20;
 
 /** Why a target is passed over, as a clause: "account limited, retry in 9 min". */
 export function targetReason(target: RouteTargetView, t: T) {
+  if (target.state === "exhausted") return t("gateway.quota.used");
   if (target.cooldown) {
     const key = target.cooldown.reason === "unfinished" ? "gateway.reason.unfinished"
       : target.cooldown.scope === "account" ? "gateway.reason.account" : "gateway.reason.route";
@@ -37,25 +40,43 @@ export function targetReason(target: RouteTargetView, t: T) {
   return t(target.state === "offline" ? "gateway.reason.offline" : "gateway.reason.unavailable");
 }
 
+export function QuotaStatus({ quota, locale, t }: { quota: NonNullable<UserModelRoutingShare["myQuota"]>; locale?: AppLocale; t: T }) {
+  return <span className="text-amber-800">
+    {locale ? t("gateway.quota.usedUntil", { time: formatQuotaTime(quota.resetsAtMs, locale, "short") }) : t("gateway.quota.used")}
+    <a href={shareDailyHref("mine", quota.subscriptionId)}
+      className={cn("ml-1 inline-block rounded font-medium text-primary hover:underline", focusRing)}>{t("gateway.quota.increase")}</a>
+  </span>;
+}
+
+function Meter({ label, value, title, remaining, low }: { label: string; value: string; title: string; remaining: number; low: boolean }) {
+  return <span className="grid min-w-0 gap-1 text-[11px] text-slate-500" title={title}>
+    <span className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1.5">
+      <span className="truncate">{label}</span>
+      <span className={cn("font-medium tabular-nums", low ? "text-amber-700" : "text-slate-600")}>{value}</span>
+    </span>
+    <span aria-hidden className="h-1 overflow-hidden rounded-full bg-slate-200">
+      <span className={cn("block h-full rounded-full", low ? "bg-amber-500" : "bg-sky-400")} style={{ width: `${remaining}%` }} />
+    </span>
+  </span>;
+}
+
 export function ShareQuotaMeters({ target, app, locale, t }: { target: RouteTargetView; app: ModelRoutingApp; locale: AppLocale; t: T }) {
-  const quota = shareCapability(target.share, app)?.quota;
-  const meters = quotaMeters(quota, locale);
-  if (!meters.length) return <span className="text-[11px] text-slate-400">{t("gateway.queue.noQuota")}</span>;
+  const quota = target.share?.myQuota;
+  const daily = myQuotaMeter(quota);
+  const meters = quotaMeters(shareCapability(target.share, app)?.quota, locale);
+  if (!daily && !meters.length) return <span className="text-[11px] text-slate-400">{t("gateway.queue.noQuota")}</span>;
   return (
     <span className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(5.25rem,1fr))] gap-x-3.5 gap-y-1.5">
-      {meters.map((meter, index) => {
-        const low = meter.remaining < LOW_QUOTA;
-        return <span key={`${meter.label}:${index}`} className="grid min-w-0 gap-1 text-[11px] text-slate-500"
-          title={meter.resetsIn ? `${meter.label} · ${t("gateway.queue.resetsIn", { time: meter.resetsIn })}` : meter.label}>
-          <span className="flex min-w-0 items-baseline justify-between gap-1.5">
-            <span className="truncate">{meter.label}</span>
-            <span className={cn("shrink-0 font-medium tabular-nums", low ? "text-amber-700" : "text-slate-600")}>{t("gateway.queue.left", { percent: meter.remaining })}</span>
-          </span>
-          <span aria-hidden className="h-1 overflow-hidden rounded-full bg-slate-200">
-            <span className={cn("block h-full rounded-full", low ? "bg-amber-500" : "bg-sky-400")} style={{ width: `${meter.remaining}%` }} />
-          </span>
-        </span>;
-      })}
+      {daily && quota ? <span className="col-span-full grid min-w-0 gap-1">
+        <Meter label={t("gateway.quota.today")} title={t("gateway.quota.hint")} low={daily.low} remaining={daily.remaining}
+          value={t("gateway.quota.left", { amount: daily.amount, limit: daily.limit })} />
+        {quota.exhausted ? <span className="text-[11px] text-amber-700">
+          {t("gateway.quota.reset", { time: formatQuotaTime(quota.resetsAtMs, locale, "short") })}
+        </span> : null}
+      </span> : null}
+      {meters.map((meter, index) => <Meter key={`${meter.label}:${index}`} label={meter.label} remaining={meter.remaining} low={meter.remaining < LOW_QUOTA}
+        value={t("gateway.queue.left", { percent: meter.remaining })}
+        title={meter.resetsIn ? `${meter.label} · ${t("gateway.queue.resetsIn", { time: meter.resetsIn })}` : meter.label} />)}
     </span>
   );
 }
@@ -82,7 +103,8 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
   const tooltip = [name, view?.primaryLine, view?.identityLine, view?.modelsLine, [view?.healthLabel, view?.panelTitle].filter(Boolean).join(" — ")]
     .filter(line => line && line !== "-").join("\n");
   const unhealthy = state === "ready" && view?.healthState === "unavailable";
-  const status = state !== "ready" ? target.cooldown?.reason === "unfinished" ? t("gateway.queue.unfinished", { when: cooldownText(target.cooldown, t) })
+  const status = state === "exhausted" && share?.myQuota ? <QuotaStatus quota={share.myQuota} t={t} />
+    : state !== "ready" ? target.cooldown?.reason === "unfinished" ? t("gateway.queue.unfinished", { when: cooldownText(target.cooldown, t) })
     : target.cooldown ? cooldownText(target.cooldown, t) : targetReason(target, t)
     : answering ? t("gateway.queue.answering") : unhealthy ? t("gateway.queue.unhealthy")
       : current ? t("gateway.queue.current") : t("gateway.queue.ready");
@@ -92,7 +114,7 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
         ? "grid-cols-[minmax(0,1fr)_auto] pl-3.5 @2xl:grid-cols-[minmax(9.5rem,1.15fr)_minmax(0,1fr)_7rem_auto]"
         : "grid-cols-[2rem_1.75rem_minmax(0,1fr)_auto] pl-1 pointer-coarse:grid-cols-[2.75rem_1.75rem_minmax(0,1fr)_auto] @2xl:grid-cols-[2rem_1.75rem_minmax(9.5rem,1.15fr)_minmax(0,1fr)_7rem_auto]",
       state === "unavailable" ? "border-dashed border-rose-200 bg-rose-50/50"
-        : state === "cooling" ? "border-amber-300 bg-amber-50"
+        : state === "cooling" || state === "exhausted" ? "border-amber-300 bg-amber-50"
           : state === "offline" ? "border-slate-200 bg-slate-50"
             : current && !balanced ? "border-sky-300 bg-sky-50/50" : "border-slate-200 bg-white",
       dragging && "shadow-xl ring-1 ring-slate-300")}>
@@ -117,7 +139,7 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
       <span className={cn("row-start-3 flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-600 @2xl:col-auto @2xl:row-auto @2xl:grid", balanced ? "col-span-2" : "col-start-3 col-end-5")}>
         <span className="inline-flex min-w-0 items-center gap-1.5">
           <span aria-hidden className={cn("model-route-dot shrink-0", state === "unavailable" ? "bg-rose-500" : state === "offline" ? "bg-slate-300"
-            : state === "cooling" || unhealthy ? "bg-amber-500" : answering ? "bg-primary model-route-dot-live" : "bg-emerald-500")} />
+            : state === "cooling" || state === "exhausted" || unhealthy ? "bg-amber-500" : answering ? "bg-primary model-route-dot-live" : "bg-emerald-500")} />
           <span className="min-w-0">{status}</span>
         </span>
         {traffic?.forwarded ? <span className="text-[11px] tabular-nums text-slate-500">

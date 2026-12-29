@@ -3461,7 +3461,7 @@ async fn user_model_proxy_handler_inner(
 
 #[derive(Default)]
 struct DispatchProgress {
-    started: AtomicBool,
+    started: std::sync::OnceLock<Instant>,
     wait: std::sync::OnceLock<Duration>,
 }
 
@@ -3479,13 +3479,12 @@ struct ModelRouteDispatch {
 }
 impl ModelRouteDispatch {
     fn answer(self, status: StatusCode) -> Option<Arc<RouteAnswer>> {
-        (status.is_success() && self.progress.started.load(Ordering::Relaxed))
-            .then_some(self.answer)
+        (status.is_success() && self.progress.started.get().is_some()).then_some(self.answer)
     }
 
     fn start(&self, metrics: &MetricsRegistry, cancellation: &CancellationToken) {
         if !cancellation.is_cancelled()
-            && !self.progress.started.swap(true, Ordering::Relaxed)
+            && self.progress.started.set(Instant::now()).is_ok()
             && self.retry
         {
             metrics.record_model_route_failover();
@@ -3829,20 +3828,26 @@ async fn execute_resolved_model_route(
             queue.truncate(1);
         }
     }
-    state.store.model_route_runtime.answers.defer(
+    let runtime = &state.store.model_route_runtime;
+    let share = |i: usize| candidates[i].0.as_str();
+    let exhausted = runtime
+        .quotas
+        .deferred(
+            &state.store,
+            &resolution.user_id,
+            queue.iter().copied().map(share),
+        )
+        .await;
+    runtime.answers.defer(
         &resolution.route_id,
         &mut queue,
         &mut sticky,
-        |i| candidates[i].0.as_str(),
+        &exhausted,
+        share,
     );
     let maintenance = crate::share_daily::maintenance::snapshot();
     let dispatch_ms = Utc::now().timestamp_millis();
-    let deferred_for_maintenance = maintenance.defer(
-        &mut queue,
-        &mut sticky,
-        |i| candidates[i].0.as_str(),
-        dispatch_ms,
-    );
+    let deferred_for_maintenance = maintenance.defer(&mut queue, &mut sticky, share, dispatch_ms);
     let streaming = model_route_request_streams(parts.uri.path(), &body_bytes);
     let default_header_timeout =
         Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
@@ -3876,6 +3881,7 @@ async fn execute_resolved_model_route(
             target_share_id: target_share_id.clone(),
             position: *priority,
             outcome: "response",
+            reason: None,
             status_code: None,
             duration_ms: 0,
         };
@@ -4017,7 +4023,7 @@ async fn execute_resolved_model_route(
             has_next: !queue.is_empty(),
             header_timeout: (header_timeout < default_header_timeout).then_some(header_timeout),
         });
-        let response = forward_to_selected_share(
+        let mut response = forward_to_selected_share(
             state.clone(),
             peer,
             attempt_parts,
@@ -4066,7 +4072,8 @@ async fn execute_resolved_model_route(
             drop(guard);
             continue;
         }
-        let did_forward = dispatched.started.load(Ordering::Relaxed);
+        let sent = dispatched.started.get().copied();
+        let did_forward = sent.is_some();
         forwarded += u32::from(did_forward);
         previous_forward |= did_forward;
         // An offline or locally refused probe cost nothing, so it does not count.
@@ -4075,6 +4082,30 @@ async fn execute_resolved_model_route(
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = duration_ms;
         refusals::note(&mut reasons, target_share_id, &response);
+        // A quota continuation is tagged before Pending. An outage can also
+        // carry a purchase grant, but its refusal is still an outage.
+        let quota = overflow::refused(status, response.headers())
+            || matches!(reasons.get(target_share_id), Some(refusals::Cause::Quota));
+        if quota {
+            attempt.reason = Some("quota");
+            runtime
+                .quotas
+                .refused(
+                    &state.store,
+                    &resolution.user_id,
+                    target_share_id,
+                    refusals::quota_reset_ms(&mut response),
+                )
+                .await;
+        } else if status.is_success()
+            && !is_token_count_path(parts.uri.path())
+            && let Some(sent) = sent
+        {
+            // A token count spends nothing, so it proves nothing about the quota.
+            runtime
+                .quotas
+                .success(&resolution.user_id, target_share_id, sent);
+        }
         if response.extensions().get::<share_queue::Busy>().is_some() {
             // No seller attempt. A local wait cannot trip a breaker or turn a
             // different candidate's quota/outage refusal into a purchase.
@@ -4112,7 +4143,7 @@ async fn execute_resolved_model_route(
             && response.extensions().get::<RouterHeaderTimeout>().is_some();
         let transport = response.extensions().get::<TunnelFailure>().is_some();
         let tools = refusals::tools(status, response.headers());
-        let (target_outcome, route_outcome) = if transport || cut_short || tools {
+        let (target_outcome, route_outcome) = if transport || cut_short || tools || quota {
             (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
         } else {
             model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
@@ -4175,7 +4206,6 @@ async fn execute_resolved_model_route(
             last_response = Some((response, target_share_id.clone(), *priority));
             continue;
         }
-        let mut response = response;
         refusals::summarize(&mut response, &trace, &reasons);
         return ResolvedModelRouteExecution {
             response,
@@ -7145,7 +7175,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     if let Some(dispatch) = &model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
-        if dispatch.progress.started.load(Ordering::Relaxed)
+        if dispatch.progress.started.get().is_some()
             && let Some(guard) = share_llm_metrics_guard.as_mut()
         {
             guard.attempt = Some((dispatch.group.clone(), dispatch.number));
