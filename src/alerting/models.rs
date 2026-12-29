@@ -97,6 +97,7 @@ pub struct AlertChannelPolicy {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertIncident {
+    pub close_mode: &'static str,
     pub copy: crate::notification_compose::AlertCopy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_copy: Option<crate::notification_compose::AlertCopy>,

@@ -5,6 +5,7 @@ import {
   BellOff,
   BellRing,
   Check,
+  CheckCheck,
   CircleAlert,
   Clock3,
   Loader2,
@@ -18,6 +19,7 @@ import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   acknowledgeAlertIncident,
+  closeAlertIncident,
   resumeAlertIncident,
   retryAlertDelivery,
   silenceAlertIncident,
@@ -133,6 +135,8 @@ export function ClientsTab({
     </div>
   );
 }
+
+type IncidentAction = "acknowledge" | "close" | "silence" | "resume";
 
 export function AlertsTab({
   focusedId,
@@ -285,12 +289,13 @@ export function AlertsTab({
     </div>
   );
 
-  async function runIncidentAction(incident: AlertIncident, action: "acknowledge" | "silence" | "resume") {
+  async function runIncidentAction(incident: AlertIncident, action: IncidentAction) {
     setBusy(`incident:${incident.id}:${action}`);
     setError("");
     setSuccess("");
     try {
       if (action === "acknowledge") await acknowledgeAlertIncident(incident.id, note);
+      if (action === "close") await closeAlertIncident(incident.id, note);
       if (action === "silence") await silenceAlertIncident(incident.id, Number(silenceDuration), note);
       if (action === "resume") await resumeAlertIncident(incident.id, note);
       setSuccess(t(`metrics.alerts.action.${action}.success` as MessageKey));
@@ -393,16 +398,23 @@ function IncidentRow({
   incident: AlertIncident;
   busy: string;
   silenceDuration: number;
-  onAction: (action: "acknowledge" | "silence" | "resume") => void;
+  onAction: (action: IncidentAction) => void;
 }) {
   const { t, locale } = useLocaleText();
   const zh = locale.startsWith("zh");
   const summary = zh ? incident.copy?.summaryZh : incident.copy?.summaryEn;
   const trigger = zh ? incident.triggerCopy?.summaryZh : incident.triggerCopy?.summaryEn;
   const retired = incident.details.reason === "rule_replaced";
-  const { evaluation, recoveryMinutes } = incident.details;
+  const { closedBy, evaluation, recoveryMinutes } = incident.details;
   let stateNote = null;
-  if (evaluation === "recovering" && typeof recoveryMinutes === "number") {
+  if (incident.resolvedAt) {
+    if (closedBy === "settled") stateNote = t("metrics.alerts.settled");
+    if (closedBy === "owner") stateNote = t("metrics.alerts.closedByOwner");
+  } else if (incident.closeMode === "record") {
+    stateNote = t("metrics.alerts.record");
+  } else if (incident.scope === "client" && incident.closeMode === "auto") {
+    stateNote = t("metrics.alerts.autoClose");
+  } else if (evaluation === "recovering" && typeof recoveryMinutes === "number") {
     stateNote = t("metrics.alerts.recovering", { minutes: recoveryMinutes });
   } else if (evaluation === "unavailable") {
     stateNote = t("metrics.alerts.unavailable");
@@ -423,7 +435,7 @@ function IncidentRow({
           <span className="font-medium">{(zh ? incident.copy?.titleZh : incident.copy?.titleEn) || incident.title}</span>
         </div>
         <p className="mt-1 text-sm">{summary || incident.message}</p>
-        {stateNote && !incident.resolvedAt ? <p className="mt-1 text-xs text-muted-foreground">{stateNote}</p> : null}
+        {stateNote ? <p className="mt-1 text-xs text-muted-foreground">{stateNote}</p> : null}
         {trigger ? <p className="mt-1 text-xs text-muted-foreground">{t("metrics.llm.triggerEvidence", { summary: trigger })}</p> : null}
         {incident.resolvedAt ? <p className="mt-1 text-xs text-muted-foreground">{t("metrics.llm.closedAt", { time: formatDateTime(incident.resolvedAt * 1000) })}</p> : null}
         <p className="mt-1 text-xs text-muted-foreground">
@@ -455,6 +467,12 @@ function IncidentRow({
           <Button variant="outline" size="sm" onClick={() => onAction("resume")} isDisabled={isBusy}>
             {busy.endsWith(":resume") ? <Loader2 className="h-4 w-4 animate-spin" /> : <BellRing className="h-4 w-4" />}
             {t("metrics.alerts.resume")}
+          </Button>
+        ) : null}
+        {!incident.resolvedAt && incident.closeMode === "manual" ? (
+          <Button variant="outline" size="sm" className="h-9 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => onAction("close")} isDisabled={isBusy}>
+            {busy === `incident:${incident.id}:close` ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCheck className="h-4 w-4" />}
+            {t("metrics.alerts.close")}
           </Button>
         ) : null}
       </div>

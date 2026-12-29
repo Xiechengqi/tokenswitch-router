@@ -1384,6 +1384,16 @@ export async function acknowledgeAlertIncident(incidentId: string, note?: string
   );
 }
 
+export async function closeAlertIncident(incidentId: string, note?: string) {
+  return parseJson<AlertIncident>(
+    await authFetch(`/v1/admin/alerting/incidents/${encodeURIComponent(incidentId)}/close`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note: note || null }),
+    }),
+  );
+}
+
 export async function silenceAlertIncident(incidentId: string, durationSecs: number, note?: string) {
   return parseJson<AlertIncident>(
     await authFetch(`/v1/admin/alerting/incidents/${encodeURIComponent(incidentId)}/silence`, {

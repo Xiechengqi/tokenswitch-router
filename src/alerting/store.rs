@@ -1,4 +1,6 @@
 mod llm;
+#[cfg(test)]
+mod settled_tests;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use super::models::{
     AlertCondition, AlertConditions, AlertDelivery, AlertDeliveryClaim, AlertDeliveryPolicy,
     AlertIncident, AlertOverviewCounts, AlertTransition, OperatorAlertSignal, severity_rank,
 };
+use super::settled::{self, Rule};
 
 /// Fallback for kinds without a longer recovery window.
 const CONDITION_RECOVERY_GRACE_SECS: i64 = 60;
@@ -64,9 +67,20 @@ struct StoredIncident {
     silence_note: Option<String>,
 }
 
+impl StoredIncident {
+    fn close_rule(&self) -> Rule<'_> {
+        settled::rule(&self.scope, &self.kind, &self.entity_kind, &self.details)
+    }
+}
+
 impl From<StoredIncident> for AlertIncident {
     fn from(value: StoredIncident) -> Self {
         Self {
+            close_mode: match value.close_rule() {
+                Rule::Manual => "manual",
+                Rule::Record => "record",
+                _ => "auto",
+            },
             trigger_copy: value
                 .details
                 .get("trigger")
@@ -464,6 +478,48 @@ impl AlertStore {
         .map_err(|error| AppError::Internal(format!("alert signal task failed: {error}")))?
     }
 
+    pub(super) async fn close_settled(
+        &self,
+        app: &crate::store::AppStore,
+        now: i64,
+    ) -> Result<(), AppError> {
+        let store = self.clone();
+        let main = app.conn.clone();
+        spawn_blocking(move || {
+            let mut conn = store.open()?;
+            let mut ready = Vec::new();
+            for incident in load_active_incidents_for_scope_tx(&conn, "client")? {
+                let done = match incident.close_rule() {
+                    Rule::Manual | Rule::Signal => false,
+                    Rule::Record => now.saturating_sub(incident.last_seen_at) >= 86_400,
+                    rule => {
+                        let Some(id) = incident.entity_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+                            continue;
+                        };
+                        // Hold the business connection for one query only.
+                        let result = rule.check(&main.blocking_lock(), id, now);
+                        result.unwrap_or_else(|error| {
+                            tracing::warn!(%error, incident_id=%incident.id, "market alert check failed");
+                            false
+                        })
+                    }
+                };
+                if done {
+                    ready.push(incident);
+                }
+            }
+            if ready.is_empty() {
+                return Ok(());
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| AppError::Internal(format!("begin market alert closure: {e}")))?;
+            for checked in ready {
+                close_if_unchanged_tx(&tx, &checked, now)?;
+            }
+            tx.commit().map_err(|e| AppError::Internal(format!("commit market alert closure: {e}")))
+        }).await.map_err(|e| AppError::Internal(format!("market alert check task: {e}")))?
+    }
+
     pub async fn expire_silences(
         &self,
         now: i64,
@@ -615,6 +671,17 @@ impl AlertStore {
             .await
     }
 
+    pub async fn close(
+        &self,
+        incident_id: String,
+        actor_email: String,
+        note: Option<String>,
+        now: i64,
+    ) -> Result<AlertIncident, AppError> {
+        self.change_incident_state(incident_id, actor_email, note, now, "resolved", None)
+            .await
+    }
+
     pub async fn silence(
         &self,
         incident_id: String,
@@ -717,9 +784,7 @@ impl AlertStore {
             let incident = load_incident_by_id_tx(&tx, &incident_id)?
                 .ok_or_else(|| AppError::NotFound("alert incident not found".into()))?;
             if incident.resolved_at.is_some() {
-                return Err(AppError::Conflict(
-                    "resolved incident cannot be acknowledged or silenced".into(),
-                ));
+                return Err(AppError::Conflict("incident is already resolved".into()));
             }
             let normalized_note = note
                 .as_deref()
@@ -727,6 +792,18 @@ impl AlertStore {
                 .filter(|value| !value.is_empty())
                 .map(|value| value.chars().take(500).collect::<String>());
             match next_status {
+                "resolved" => {
+                    if !matches!(incident.close_rule(), Rule::Manual) {
+                        return Err(AppError::Conflict("incident closes automatically".into()));
+                    }
+                    close_incident_tx(
+                        &tx,
+                        &incident,
+                        now,
+                        Some(&actor_email),
+                        normalized_note.as_deref(),
+                    )?;
+                }
                 "acknowledged" => {
                     tx.execute(
                         "UPDATE alert_incidents
@@ -764,28 +841,25 @@ impl AlertStore {
                 }
                 _ => return Err(AppError::Internal("invalid alert state update".into())),
             }
-            insert_transition_tx(
-                &tx,
-                &incident,
-                None,
-                next_status,
-                if next_status == "silenced" {
-                    "Operator silenced this incident"
-                } else {
-                    "Operator acknowledged this incident"
-                },
-                serde_json::json!({ "silencedUntil": silenced_until }),
-                Some(&actor_email),
-                normalized_note.as_deref(),
-                now,
-                false,
-                &AlertDeliveryPolicy {
-                    enabled: false,
-                    dashboard_url: String::new(),
-                    region: String::new(),
-                    channels: Vec::new(),
-                },
-            )?;
+            if next_status != "resolved" {
+                insert_transition_tx(
+                    &tx,
+                    &incident,
+                    None,
+                    next_status,
+                    if next_status == "silenced" {
+                        "Operator silenced this incident"
+                    } else {
+                        "Operator acknowledged this incident"
+                    },
+                    serde_json::json!({ "silencedUntil": silenced_until }),
+                    Some(&actor_email),
+                    normalized_note.as_deref(),
+                    now,
+                    false,
+                    &AlertDeliveryPolicy::default(),
+                )?;
+            }
             let updated = load_incident_by_id_tx(&tx, &incident_id)?
                 .ok_or_else(|| AppError::Internal("updated incident disappeared".into()))?;
             tx.commit().map_err(|error| {
@@ -1945,6 +2019,62 @@ fn create_incident_tx(
     )
 }
 
+fn close_if_unchanged_tx(
+    tx: &Transaction<'_>,
+    checked: &StoredIncident,
+    now: i64,
+) -> Result<(), AppError> {
+    if let Some(current) = load_incident_by_id_tx(tx, &checked.id)?
+        && current.resolved_at.is_none()
+        && current.last_seen_at == checked.last_seen_at
+        && current.occurrence_count == checked.occurrence_count
+    {
+        close_incident_tx(tx, &current, now, None, None)?;
+    }
+    Ok(())
+}
+
+fn close_incident_tx(
+    tx: &Transaction<'_>,
+    incident: &StoredIncident,
+    now: i64,
+    actor: Option<&str>,
+    note: Option<&str>,
+) -> Result<(), AppError> {
+    let mut details = incident.details.clone();
+    if !details.is_object() {
+        details = serde_json::json!({"original": details});
+    }
+    // Not "reason": the alert text of a dispute quotes that field.
+    let is_record = matches!(incident.close_rule(), Rule::Record);
+    details["closedBy"] = match actor {
+        Some(_) => "owner",
+        None if is_record => "age",
+        None => "settled",
+    }
+    .into();
+    // An ordinary recovery supersedes pending deliveries. A disabled policy
+    // keeps this local closure from creating any new outbound messages.
+    let transition = resolve_incident_tx(
+        tx,
+        incident,
+        None,
+        &incident.message,
+        details,
+        now,
+        &AlertDeliveryPolicy::default(),
+    )?
+    .ok_or_else(|| AppError::Conflict("incident is already resolved".into()))?;
+    if actor.is_some() || is_record {
+        tx.execute(
+            "UPDATE alert_transitions SET actor_email=?2, note=?3, in_app_synced_at=?4 WHERE id=?1",
+            params![transition.id, actor, note, is_record.then_some(now)],
+        )
+        .map_err(|e| AppError::Internal(format!("record market alert closure: {e}")))?;
+    }
+    Ok(())
+}
+
 fn resolve_incident_tx(
     tx: &Transaction<'_>,
     incident: &StoredIncident,
@@ -2202,7 +2332,7 @@ fn load_incident_by_id_tx(
 }
 
 fn load_active_incidents_for_scope_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     scope: &str,
 ) -> Result<Vec<StoredIncident>, AppError> {
     let mut statement = tx

@@ -886,6 +886,10 @@ pub fn router(state: ServerState) -> Router {
             post(admin_alerting_incident_acknowledge),
         )
         .route(
+            "/v1/admin/alerting/incidents/:incident_id/close",
+            post(admin_alerting_incident_close),
+        )
+        .route(
             "/v1/admin/alerting/incidents/:incident_id/silence",
             post(admin_alerting_incident_silence),
         )
@@ -10971,6 +10975,36 @@ async fn admin_alerting_incident_acknowledge(
         addr,
         &session.email,
         "alerting.incident.acknowledge",
+        serde_json::json!({ "incidentId": incident_id }),
+    )
+    .await;
+    Ok(Json(incident))
+}
+
+async fn admin_alerting_incident_close(
+    State(state): State<ServerState>,
+    Path(incident_id): Path<String>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(input): Json<crate::alerting::models::AlertAcknowledgeRequest>,
+) -> Result<Json<crate::alerting::models::AlertIncident>, AppError> {
+    let session = require_admin_session(&state, &headers).await?;
+    let incident = state
+        .alerting
+        .store()
+        .close(
+            incident_id.clone(),
+            session.email.clone(),
+            input.note,
+            Utc::now().timestamp(),
+        )
+        .await?;
+    record_notification_admin_audit(
+        &state,
+        &headers,
+        addr,
+        &session.email,
+        "alerting.incident.close",
         serde_json::json!({ "incidentId": incident_id }),
     )
     .await;

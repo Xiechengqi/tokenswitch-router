@@ -1,5 +1,6 @@
 pub mod channels;
 pub mod models;
+mod settled;
 pub mod store;
 
 use std::collections::HashSet;
@@ -316,7 +317,12 @@ impl AlertingService {
             .collect())
     }
 
-    async fn process_cycle(&self, app_store: &AppStore, worker_id: &str) -> Result<(), AppError> {
+    async fn process_cycle(
+        &self,
+        app_store: &AppStore,
+        worker_id: &str,
+        last_check: &mut Option<Instant>,
+    ) -> Result<(), AppError> {
         let now = Utc::now().timestamp();
         let settings = self.settings().await;
         let policy = self.delivery_policy_sync(&settings);
@@ -361,6 +367,17 @@ impl AlertingService {
                         .await?;
                     warn!(source_event_id, error = %error, "operator alert signal deferred");
                 }
+            }
+        }
+
+        if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            *last_check = Some(Instant::now());
+            if let Err(error) = self
+                .store
+                .close_settled(app_store, Utc::now().timestamp())
+                .await
+            {
+                warn!(%error, "market alert check deferred");
             }
         }
 
@@ -467,9 +484,13 @@ pub async fn run_alerting_service(
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_prune = Instant::now();
+    let mut last_check = None;
     loop {
         interval.tick().await;
-        if let Err(error) = service.process_cycle(&app_store, &worker_id).await {
+        if let Err(error) = service
+            .process_cycle(&app_store, &worker_id, &mut last_check)
+            .await
+        {
             warn!(error = %error, "operator alert cycle failed");
         }
         if last_prune.elapsed() >= Duration::from_secs(60 * 60) {
