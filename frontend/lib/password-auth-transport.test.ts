@@ -465,6 +465,8 @@ test("the Client login page says why a signed-in account cannot open it", async 
   try {
     await withAuthEnvironment(async (setState) => {
       setState(testDevice());
+      // AuthProvider does this on the real page.
+      window.addEventListener("router-auth-changed", () => syncLoginRequests(readAuthState()));
       const requests: string[] = [];
       globalThis.fetch = async (url) => {
         requests.push(String(url));
