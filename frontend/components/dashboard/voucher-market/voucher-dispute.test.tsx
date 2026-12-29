@@ -42,6 +42,16 @@ for (const zh of [true, false]) {
     assert.equal(decisionWait({ ...opened, buyerDueAt: null }, t).text, "");
   });
 
+  test(`a closed dispute no longer waits for a silent party in ${zh ? "Chinese" : "English"}`, () => {
+    const silent = { ...opened, seller: null, buyer: entry("late", "paid") };
+    const ruled = render({ ...silent, decision: entry("returned", "finding") });
+    assert.match(ruled, zh ? />没有回应</ : />No reply</);
+    const confirmed = renderToStaticMarkup(<VoucherDispute t={t} order={{ role: "buyer", dispute: silent,
+      state: "cancelled", lateState: "closed", restricted: false, reopenedAs: "next" }} />);
+    assert.match(confirmed, zh ? /卖家已确认收款并交卡/ : /seller confirmed payment/);
+    assert.doesNotMatch(confirmed, /回应|No reply/);
+  });
+
   test(`each party sees what the handler waits for in ${zh ? "Chinese" : "English"}`, () => {
     const prompt = (dispute: VoucherDisputeDetail, role: Order["role"], state = "disputed", lateState: string | null = null) =>
       replyPrompt({ role, dispute, state, lateState, restricted: false }, t);
