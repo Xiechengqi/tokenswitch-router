@@ -2777,7 +2777,7 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct CapturedRequest {
         idempotency_key: String,
-        body: Vec<u8>,
+        pub(crate) body: Vec<u8>,
     }
 
     #[derive(Clone)]

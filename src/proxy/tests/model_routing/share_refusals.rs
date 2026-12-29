@@ -6,6 +6,125 @@ const ID: &str = "queue-0";
 const RESET: &str = "2030-01-01T08:23:00+08:00";
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
 
+#[test]
+fn service_counts_only_accept_text_inference_and_exclude_diagnostics() {
+    let parts = |path: &str| {
+        Request::post(path)
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0
+    };
+    for path in [
+        "/v1/images/generations",
+        "/v1/audio/transcriptions",
+        "/v1/videos",
+        "/v1/messages/count_tokens",
+        "/v1/responses/input_tokens",
+        "/v1beta/models/gemini:countTokens",
+        "/_share-router/health",
+        "/v1/models",
+    ] {
+        assert!(!service_request(&parts(path)), "{path}");
+    }
+    let mut p = parts("/v1/responses");
+    assert!(service_request(&p));
+    p.extensions
+        .insert(DashboardProbe("test@example.org".into()));
+    assert!(!service_request(&p));
+    p.extensions.remove::<DashboardProbe>();
+    p.headers
+        .insert(header::AUTHORIZATION, "Bearer tsdiag_test".parse().unwrap());
+    assert!(!service_request(&p));
+}
+
+#[tokio::test]
+async fn each_share_records_one_result_even_when_a_disconnected_request_fails_over() {
+    use crate::share_daily::{outage, service_counts};
+    let proxy = Arc::new(ProxyRegistry::default());
+    let state = proxy_test_state(&proxy_test_config("service-counts"), proxy.clone());
+    let parts = Request::post("/v1/responses")
+        .body(Body::empty())
+        .unwrap()
+        .into_parts()
+        .0;
+    let email = "Buyer@Example.Org";
+    for share in ["service-first", "service-next"] {
+        proxy
+            .set_route(
+                share.into(),
+                "127.0.0.1:1".into(),
+                None,
+                Some(share.into()),
+                None,
+                false,
+                -1,
+                None,
+            )
+            .await;
+        let route = proxy.route_by_share_id(share).await.unwrap();
+        let mut guard =
+            share_llm_proxy_metrics_guard(&state, &route, Some("one-call"), None, None, true, None)
+                .unwrap();
+        guard.caller_email = Some(email.into());
+        guard.count_service = service_request(&parts);
+        if share == "service-first" {
+            guard.status = 503;
+            guard.terminal = Some("transport_error");
+            overflow::observe_offline(Some(&mut guard), &parts, share, email);
+        } else {
+            guard.response_headers(StatusCode::OK, &HeaderMap::new());
+        }
+    }
+    overflow::observe_offline(None, &parts, "service-missing", email);
+    let observe = |status, terminal, code| {
+        outage::observe("service-limits", Some(email), status, terminal, code, true)
+    };
+    for _ in 0..97 {
+        observe(429, None, Some("VaLuE_QuOtA_BuSy"));
+    }
+    observe(429, None, Some("RATE_LIMITED"));
+    observe(502, None, None);
+    observe(200, Some("client_cancelled"), None);
+    observe(499, Some("interrupted"), Some("value_quota_busy"));
+    observe(400, None, None);
+    for code in [
+        "SHARE_CAPABILITY_DISABLED",
+        "share_capability_disabled",
+        "CONTENT_POLICY_VIOLATION",
+        "unsupported_feature",
+        "model_REJECTED",
+        "tokenswitch_invalid_request",
+        "tokenswitch_user_auth_failed",
+        "tokenswitch_share_concurrency_limit_exceeded",
+    ] {
+        observe(429, None, Some(code));
+    }
+    outage::observe("service-limits", None, 200, None, None, true);
+    outage::observe("service-limits", Some(email), 200, None, None, false);
+    let c = state.store.conn.lock().await;
+    let ts = Utc::now().timestamp_millis();
+    service_counts::flush(&c, ts);
+    let shares = json!({"service-first":email,"service-next":email,"service-missing":email,"service-limits":email});
+    let rows = service_counts::batch(&c, &shares.to_string(), true, ts, 86_400_000).unwrap();
+    for share in ["service-first", "service-missing"] {
+        assert_eq!((rows[share].samples(), rows[share].failed), (1, 1));
+    }
+    assert_eq!(
+        (rows["service-next"].samples(), rows["service-next"].served),
+        (1, 1)
+    );
+    assert_eq!(
+        rows["service-limits"],
+        service_counts::Counts {
+            served: 0,
+            limited: 1,
+            failed: 1,
+            skipped: 97
+        }
+    );
+}
+
 async fn payload(r: Response) -> Value {
     let raw = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
     serde_json::from_slice(&raw).unwrap()

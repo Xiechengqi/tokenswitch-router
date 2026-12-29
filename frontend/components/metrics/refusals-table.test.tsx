@@ -31,6 +31,16 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.doesNotMatch(html, />suspended</);
   });
 
+  test(`search refusals only count as buyer limits in ${locale}`, () => {
+    const html = render(locale, [{
+      ...row, model: "gpt-6.1-sol", unavailable: 0, busy: 0, limited: 3, admitted: 0,
+      reason: "token_market_search_unavailable",
+    }]);
+    assert.match(html, /gpt-6\.1-sol.*>0<.*>0<.*>3<.*>0</);
+    assert.ok(html.includes(zh ? "不能联网搜索" : "Web search is unavailable"));
+    assert.doesNotMatch(html, /token_market_search_unavailable/);
+  });
+
   test(`empty refusals show the range-specific message in ${locale}`, () => {
     const html = render(locale, []);
     assert.match(html, zh ? /这段时间没有被拒的请求。/ : /No requests were refused during this period\./);

@@ -11,13 +11,14 @@ import { closeMarketWalletTopup, type MarketWalletTopup } from "@/lib/market-wal
 import { formatCnyFen, formatMinorUsd, formatWalletUnits, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { decideTransferReturn, type AwaitingReturn } from "@/lib/wallet-transfer-returns";
+import { topupResult } from "@/lib/topup-report";
 import { chainReviewText } from "@/lib/dujiaopay-review";
 import { perpayStatus } from "@/lib/perpay-review";
 import { binancePaymentText, binanceReviewReason } from "@/lib/binance-pay-review";
 import { isOpenTopup } from "./use-wallet-data";
 
 const ROW = "flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3 first:pt-0 last:pb-0";
-const LINK_BUTTON = "inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-xl px-3 text-sm font-semibold text-accent transition-colors hover:bg-accent/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+const LINK_BUTTON = "inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-xl px-3 text-sm font-semibold text-accent transition-colors hover:bg-accent/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 
 /**
  * Only what needs the person now: an unpaid top-up, a top-up being confirmed,
@@ -106,7 +107,7 @@ export function WalletPendingActions({
                     </button>
                   ) : null}
                 </div>
-              ) : payment || review ? (
+              ) : payment || review || topupResult(order) ? (
                 <a className={LINK_BUTTON} href={walletTopupCheckoutHref(order.id)}>{t("walletPage.viewPayment")}<ArrowRight className="size-4" aria-hidden /></a>
               ) : reviewing && auditHref ? (
                 <a className={LINK_BUTTON} href={auditHref}>{t("walletPage.topupAudit")}<ArrowRight className="size-4" aria-hidden /></a>

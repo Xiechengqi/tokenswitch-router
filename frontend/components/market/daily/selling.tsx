@@ -533,7 +533,7 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           {offer.allowWebSearch
             ? ` · ${offer.webSearch?.pricePicos ? w("可联网搜索", "Web search") : w("联网搜索暂不可用", "Web search unavailable")}`
             : offer.webSearch?.pricePicos ? ` · ${w("没开联网搜索", "Web search off")}` : null}
-          <SpeedLine speed={offer.speed} showModel failures={offer.failures} />
+          <SpeedLine speed={offer.speed} showModel failures={offer.failures} ownLimits={offer.ownLimits} />
         </Who>
         {offer.status === "closed" ? null : (
           <div className="flex flex-wrap gap-2">

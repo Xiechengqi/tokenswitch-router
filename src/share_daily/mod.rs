@@ -47,6 +47,7 @@ pub(crate) mod renewal_plan;
 mod restart;
 mod routes;
 pub(crate) mod search;
+pub(crate) mod service_counts;
 mod settle;
 mod speed;
 pub(crate) mod supply;

@@ -9,6 +9,28 @@ import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
 import { cost, duration, HOUR, money, percent, WHOLE, type DailyAccess, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
+export function routerPerformance(speed: Offer["speed"], w: Words) {
+  if (speed?.successMilli == null || speed.samples < 20) return;
+  const rate = speed.successMilli / 10;
+  return w(`Router 统计：近 7 天 ${speed.samples} 次请求，成功 ${rate}%`,
+    `Router recorded ${speed.samples} requests in the last 7 days with ${rate}% success.`);
+}
+
+export function ownLimitText(n: number | undefined, personal: boolean, w: Words) {
+  if (!n) return;
+  return personal
+    ? w(`另有 ${n} 次因你自己的额度或并发已满，没有算进来`,
+      `${n} more ${n === 1 ? "request was" : "requests were"} excluded because you reached your quota or concurrency limit.`)
+    : w(`买家自己的额度用完 ${n} 次，不影响成功率`,
+      `Buyers reached their own limits ${n === 1 ? "once" : `${n} times`}. This does not affect the success rate.`);
+}
+
+export function serviceFailure({ code, count }: NonNullable<Offer["failures"]>[number], w: Words) {
+  return code === "429"
+    ? w(`429 上游限流 ${count} 次`, `429 upstream rate limits × ${count}`)
+    : w(`5xx 等服务错误 ${count} 次`, `Other service errors including 5xx × ${count}`);
+}
+
 export function renewalTopup(short: unknown) {
   if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
 }

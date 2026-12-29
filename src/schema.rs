@@ -690,7 +690,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
         227,
         include_str!("../schema/0227_online_client_price_changes.sql"),
     ),
-    (273, include_str!("../schema/0273_share_daily_covers.sql")),
+    (
+        228,
+        include_str!("../schema/0228_topup_payment_reports.sql"),
+    ),
+    (229, include_str!("../schema/0229_share_service_hours.sql")),
+    (230, include_str!("../schema/0230_share_daily_covers.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1868,7 +1873,9 @@ mod tests {
     // Migration 208 adds call-only key requests, daily use and older key aliases.
     // Migration 211 adds the shared seller response window.
     // Migration 224 adds the tenant move receipts.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 437;
+    // Migration 229 adds hourly Router outcomes by Share and caller.
+    // Migration 230 adds the platform's downtime payments to Share sellers.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 438;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -3932,13 +3939,15 @@ mod tests {
         assert_eq!(versions[40], (41, migration_checksum(MIGRATIONS[39].1)));
         assert_eq!(versions[225], (226, migration_checksum(MIGRATIONS[224].1)));
         assert_eq!(versions[226], (227, migration_checksum(MIGRATIONS[225].1)));
-        assert_eq!(versions[227], (273, migration_checksum(MIGRATIONS[226].1)));
+        assert_eq!(versions[227], (228, migration_checksum(MIGRATIONS[226].1)));
+        assert_eq!(versions[228], (229, migration_checksum(MIGRATIONS[227].1)));
+        assert_eq!(versions[229], (230, migration_checksum(MIGRATIONS[228].1)));
     }
 
     #[test]
     fn daily_covers_do_not_reopen_pre_upgrade_settlements() {
         let c = memory_connection();
-        install_schema_through(&c, 227);
+        install_schema_through(&c, 229);
         crate::market_provider_rank::tests::daily_listing(&c, "seller", "old");
         c.execute_batch(
             "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,

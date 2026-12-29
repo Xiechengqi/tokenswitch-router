@@ -11163,7 +11163,18 @@ impl AppStore {
         })
     }
 
-    pub async fn issue_lease(
+    pub fn issue_lease<'a>(
+        &'a self,
+        config: &'a Config,
+        proxy: &'a ProxyRegistry,
+        input: IssueLeaseRequest,
+        metadata: ClientMetadata,
+        current_user_email: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, Result<IssueLeaseResponse, AppError>> {
+        Box::pin(self.issue_lease_unboxed(config, proxy, input, metadata, current_user_email))
+    }
+
+    pub(crate) async fn issue_lease_unboxed(
         &self,
         config: &Config,
         proxy: &ProxyRegistry,
@@ -14118,14 +14129,14 @@ impl AppStore {
             .map(|log| log.share_id.trim().to_string())
             .filter(|share_id| !share_id.is_empty())
             .collect::<HashSet<_>>();
-        let owned_share_ids = if requested_share_ids.is_empty() {
-            HashSet::new()
+        let owned_shares = if requested_share_ids.is_empty() {
+            HashMap::new()
         } else {
             let placeholders = std::iter::repeat_n("?", requested_share_ids.len())
                 .collect::<Vec<_>>()
                 .join(", ");
             let sql = format!(
-                "SELECT share_id FROM shares
+                "SELECT share_id, subdomain FROM shares
                  WHERE installation_id = ? AND share_id IN ({placeholders})"
             );
             let values = std::iter::once(input.installation_id.clone())
@@ -14133,8 +14144,10 @@ impl AppStore {
             tx.prepare(&sql)
                 .and_then(|mut statement| {
                     statement
-                        .query_map(params_from_iter(values), |row| row.get::<_, String>(0))?
-                        .collect::<Result<HashSet<_>, _>>()
+                        .query_map(params_from_iter(values), |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                        })?
+                        .collect::<Result<HashMap<_, _>, _>>()
                 })
                 .map_err(|error| {
                     AppError::Internal(format!(
@@ -14142,7 +14155,7 @@ impl AppStore {
                     ))
                 })?
         };
-        if owned_share_ids.len() != requested_share_ids.len() {
+        if owned_shares.len() != requested_share_ids.len() {
             return Err(AppError::Unauthorized(
                 "only share installation can sync request logs".into(),
             ));
@@ -14152,11 +14165,11 @@ impl AppStore {
         #[cfg(test)]
         let mut accepted_logs = Vec::with_capacity(input.logs.len());
         for mut log in input.logs {
-            if !owned_share_ids.contains(log.share_id.trim()) {
+            let Some(subdomain) = owned_shares.get(log.share_id.trim()) else {
                 return Err(AppError::Unauthorized(
                     "only share installation can sync request logs".into(),
                 ));
-            }
+            };
             // A malformed optional extension must not block the signed usage batch.
             log.service_terminal = log.service_terminal.take().filter(|t| {
                 log.usage_state != "pending"
@@ -14206,7 +14219,7 @@ impl AppStore {
             }
             if share_keys::save_log(&tx, &input.installation_id, &log, &book)? {
                 if self.metrics_enabled
-                    && let Some(metric) = crate::metrics::share_metric(&log)
+                    && let Some(metric) = crate::metrics::share_metric(&log, subdomain.clone())
                 {
                     metrics_projection::enqueue(&tx, "share", metric)?;
                 }
@@ -15478,20 +15491,20 @@ impl AppStore {
         })?;
         // A share can change owners while the signed fetch is in flight.
         // Recheck ownership inside the same transaction as logs and cursor.
-        let current: bool = tx
+        let subdomain: Option<String> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM shares WHERE share_id=?1 AND installation_id=?2)",
+                "SELECT subdomain FROM shares WHERE share_id=?1 AND installation_id=?2",
                 params![share_id, installation_id],
                 |r| r.get(0),
             )
-            .map_err(|e| AppError::Internal(format!("check history owner failed: {e}")))?;
-        if !current || logs.iter().any(|log| log.share_id != share_id) {
-            return Err(AppError::Unauthorized("Share history owner changed".into()));
-        }
+            .optional()
+            .map_err(|e| AppError::Internal(format!("check history owner failed: {e}")))?
+            .filter(|_| logs.iter().all(|log| log.share_id == share_id))
+            .ok_or_else(|| AppError::Unauthorized("Share history owner changed".into()))?;
         for log in logs {
             if share_keys::save_log(&tx, installation_id, log, &book)?
                 && self.metrics_enabled
-                && let Some(metric) = crate::metrics::share_metric(log)
+                && let Some(metric) = crate::metrics::share_metric(log, subdomain.clone())
             {
                 metrics_projection::enqueue(&tx, "share", metric)?;
             }
@@ -16670,7 +16683,7 @@ impl AppStore {
                             gemini: row.get::<_, i64>(11)? != 0,
                         },
                         upstream_provider: gateway_upstream_provider,
-                        app_runtimes,
+                        app_runtimes: Box::new(app_runtimes),
                         model_health,
                         app_availability,
                         capacity_apps: BTreeMap::new(),
@@ -25666,7 +25679,7 @@ pub(crate) fn select_shares(
                     created_at: row.get(16)?,
                     expires_at: row.get(17)?,
                     upstream_provider: parse_upstream_provider(row.get(18)?)?,
-                    app_runtimes: parse_app_runtimes(row.get(19)?)?,
+                    app_runtimes: Box::new(parse_app_runtimes(row.get(19)?)?),
                     app_providers: parse_app_providers(row.get(20)?)?,
                     app_availability: ShareAppAvailability::default(),
                     model_health: ShareModelHealthSummary::default(),
@@ -31877,7 +31890,7 @@ async fn send_login_code_email(
     let from = resend_from_address(config)?;
     let ttl_minutes = (ttl_secs / 60).max(1);
     let body = format!(
-        "<p style=\"margin:0 0 18px;color:#475569;font-size:15px;line-height:1.6\">Use this code to finish signing in to <span translate=\"no\">TokenSwitch</span>.</p>\
+        "<p style=\"margin:0 0 18px;color:#475569;font-size:15px;line-height:1.6\">Use this code to sign in to <span translate=\"no\">TokenSwitch</span> or to change your password.</p>\
          {}\
          <p style=\"margin:0;color:#64748b;font-size:14px;line-height:1.6\">This code expires in {} minutes. If you did not request it, you can safely ignore this email.</p>",
         render_verification_code_block(code),
@@ -31885,7 +31898,7 @@ async fn send_login_code_email(
     );
     let html = render_email_layout(
         "Your verification code",
-        "Use this code to finish signing in.",
+        "Use this code to sign in to TokenSwitch or to change your password.",
         &body,
     );
     let mut message =
@@ -39627,7 +39640,7 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -40142,7 +40155,7 @@ pub(crate) mod tests {
         .expect("insert model health check");
     }
 
-    fn test_upstream_provider(model: &str) -> ShareUpstreamProvider {
+    pub(crate) fn test_upstream_provider(model: &str) -> ShareUpstreamProvider {
         ShareUpstreamProvider {
             kind: "test".into(),
             app: "codex".into(),
@@ -40951,7 +40964,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    fn test_share_descriptor(share_id: &str, subdomain: &str) -> ShareDescriptor {
+    pub(crate) fn test_share_descriptor(share_id: &str, subdomain: &str) -> ShareDescriptor {
         let subdomain = if subdomain.contains("--") {
             subdomain.to_string()
         } else {
@@ -40987,7 +41000,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -42649,6 +42662,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn share_metrics_keep_the_router_name_and_project_client_names_in_batches() {
+        let (store, cfg) = setup_store("metrics-share-names").await;
+        let metrics = crate::metrics::MetricsRegistry::new(cfg.metrics.clone());
+        let key = insert_signed_installation(&store, "inst").await;
+        insert_share(&store, "inst", "a", "a--node", "active").await;
+        insert_share(&store, "inst", "b", "b--node", "active").await;
+        let at = Utc::now().timestamp() - 10;
+        let logs = vec![
+            test_share_request_log_entry("req_client", "a", at),
+            test_share_request_log_entry("req_router", "b", at),
+        ];
+        let mut router = crate::metrics::share_metric(&logs[1], Some("original".into())).unwrap();
+        router.usage_state = None;
+        metrics.record_llm_request(router);
+        let mut cursor = None;
+        metrics.project_once(&store, &mut cursor).await.unwrap();
+
+        let timestamp_ms = Utc::now().timestamp_millis();
+        let nonce = Uuid::new_v4().to_string();
+        let signature = sign_test_payload(
+            &key,
+            "inst",
+            "share_request_logs_batch_sync",
+            &logs,
+            timestamp_ms,
+            &nonce,
+        );
+        store
+            .batch_sync_share_request_logs(
+                ShareRequestLogBatchSyncRequest {
+                    installation_id: "inst".into(),
+                    timestamp_ms,
+                    nonce,
+                    signature,
+                    logs,
+                },
+                ClientMetadata {
+                    ip: None,
+                    country_code: None,
+                },
+                "",
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let recovered = test_share_request_log_entry("req_recovered", "b", at);
+        store
+            .persist_share_request_log_recovery_page("inst", "b", 1, &[recovered])
+            .await
+            .unwrap();
+        metrics.project_once(&store, &mut cursor).await.unwrap();
+        let db = rusqlite::Connection::open(&cfg.metrics.db_path).unwrap();
+        let stored = |id: &str| {
+            db.query_row(
+                "SELECT subdomain FROM llm_request_metrics WHERE request_id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(stored("req_client"), "a--node");
+        assert_eq!(stored("req_router"), "original");
+        assert_eq!(stored("req_recovered"), "b--node");
+
+        store
+            .conn
+            .lock()
+            .await
+            .execute("DELETE FROM shares WHERE share_id='b'", [])
+            .unwrap();
+        let page = store.metric_page([i64::MAX, 0]).await.unwrap();
+        assert_eq!(page.depth, 0);
+        let names: HashMap<_, _> = page
+            .metrics
+            .into_iter()
+            .map(|m| (m.request_id.unwrap(), m.subdomain))
+            .collect();
+        assert_eq!(names["req_client"].as_deref(), Some("a--node"));
+        assert_eq!(names["req_router"], None);
+        assert_eq!(names["req_recovered"], None);
+    }
+
+    #[tokio::test]
     async fn metrics_projection_retries_signed_reports_and_recovery_after_restart() {
         let (store, cfg) = setup_store("metrics-replay").await;
         let metrics = crate::metrics::MetricsRegistry::new(cfg.metrics.clone());
@@ -42871,7 +42967,7 @@ pub(crate) mod tests {
         let mut log = test_share_request_log_entry("req_shapes", "share", 900);
         log.input_tokens = 0;
         log.output_tokens = 0;
-        let metric = |l: &ShareRequestLogEntry| crate::metrics::share_metric(l).unwrap();
+        let metric = |l: &ShareRequestLogEntry| crate::metrics::share_metric(l, None).unwrap();
         assert_eq!(metric(&log).total_tokens, Some(0));
         log.quota_tokens = Some(3000);
         let m = metric(&log);
@@ -42901,7 +42997,7 @@ pub(crate) mod tests {
         log.request_kind = "image".into();
         assert_eq!(metric(&log).total_tokens, None);
         log.is_health_check = true;
-        assert!(crate::metrics::share_metric(&log).is_none());
+        assert!(crate::metrics::share_metric(&log, None).is_none());
     }
 
     #[tokio::test]
@@ -48072,7 +48168,10 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    fn sign_issue_lease_request(signing_key: &SigningKey, request: &IssueLeaseRequest) -> String {
+    pub(crate) fn sign_issue_lease_request(
+        signing_key: &SigningKey,
+        request: &IssueLeaseRequest,
+    ) -> String {
         let payload = IssueLeaseSignaturePayload {
             protocol_epoch: &request.protocol_epoch,
             router_id: &request.router_id,
@@ -48485,10 +48584,10 @@ pub(crate) mod tests {
                 codex: true,
                 ..Default::default()
             },
-            app_runtimes: ShareAppRuntimes {
+            app_runtimes: Box::new(ShareAppRuntimes {
                 codex: Some(runtime),
                 ..Default::default()
-            },
+            }),
             app_providers: ShareAppProviders::default(),
             model_health: ShareModelHealthSummary::default(),
         };
@@ -56415,7 +56514,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57328,7 +57427,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57433,7 +57532,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57534,7 +57633,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57672,7 +57771,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -57953,7 +58052,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -58076,7 +58175,7 @@ pub(crate) mod tests {
             },
             configured_support: None,
             upstream_provider: None,
-            app_runtimes: ShareAppRuntimes::default(),
+            app_runtimes: Default::default(),
             app_providers: ShareAppProviders::default(),
             app_availability: ShareAppAvailability::default(),
             model_health: ShareModelHealthSummary::default(),
@@ -64326,10 +64425,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64406,10 +64505,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: Some(1_000_000),
                 tokens_used: Some(999_999),
@@ -64493,10 +64592,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64588,7 +64687,7 @@ pub(crate) mod tests {
                     codex: false,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64678,7 +64777,7 @@ pub(crate) mod tests {
                     codex: false,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64732,7 +64831,7 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: true,
                 },
-                app_runtimes: ShareAppRuntimes::default(),
+                app_runtimes: Default::default(),
                 app_providers: ShareAppProviders {
                     codex: vec![ShareAppProvider {
                         id: "provider-1".into(),
@@ -64842,10 +64941,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("gpt-5.5")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,
@@ -64872,10 +64971,10 @@ pub(crate) mod tests {
                     codex: true,
                     gemini: false,
                 },
-                app_runtimes: ShareAppRuntimes {
+                app_runtimes: Box::new(ShareAppRuntimes {
                     codex: Some(test_upstream_provider("codex")),
                     ..ShareAppRuntimes::default()
-                },
+                }),
                 app_providers: ShareAppProviders::default(),
                 token_limit: None,
                 tokens_used: None,

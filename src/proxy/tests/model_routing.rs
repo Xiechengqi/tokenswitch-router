@@ -11,7 +11,7 @@ mod last_resort;
 mod model_lists;
 mod no_model;
 mod no_response;
-mod quota;
+pub(crate) mod quota;
 mod request_body;
 mod responses;
 mod share_refusals;
@@ -54,10 +54,10 @@ async fn unified_codex_catalog_keeps_version_and_provider_bytes() {
 }
 
 /// Real proxy requests, but only to loopback fixtures; no model calls or UI.
-struct QueueFixture {
+pub(crate) struct QueueFixture {
     config: Config,
-    state: ServerState,
-    token: String,
+    pub(crate) state: ServerState,
+    pub(crate) token: String,
     route_id: String,
     hits: Vec<Arc<AtomicUsize>>,
     primary_status: Arc<std::sync::atomic::AtomicU16>,
@@ -69,7 +69,7 @@ struct QueueFixture {
 }
 
 impl QueueFixture {
-    async fn new(online: [bool; 6], statuses: [StatusCode; 6]) -> Self {
+    pub(crate) async fn new(online: [bool; 6], statuses: [StatusCode; 6]) -> Self {
         Self::with_primary_headers(online, statuses, HeaderMap::new()).await
     }
 
@@ -342,7 +342,7 @@ impl QueueFixture {
             .end_cooldown(&self.route_id, &format!("queue-{index}"));
     }
 
-    fn counts(&self) -> Vec<usize> {
+    pub(crate) fn counts(&self) -> Vec<usize> {
         self.hits
             .iter()
             .map(|count| count.load(AtomicOrdering::SeqCst))

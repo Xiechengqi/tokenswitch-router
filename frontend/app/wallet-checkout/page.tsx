@@ -12,6 +12,7 @@ import { ArrowLeft } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { BinancePayCashier, BinancePayCashierTitle } from "@/components/market/binance-pay-cashier";
 import { DirectTopupCheckoutPage } from "@/components/market/direct-topup-cashier";
+import { topupResult } from "@/lib/topup-report";
 import { isBinancePayTopup } from "@/lib/binance-pay-api";
 import {
   getMarketWalletTopup,
@@ -52,9 +53,8 @@ function CheckoutRedirect() {
           setBinanceOrder(true);
           return;
         }
-        if (order.orderMode === "direct" || order.status === "review_required" || order.status === "credited"
-          || order.correctionOrderId || order.refundReference || (order.perpay && order.buyerView?.state === "closed")) {
-          // A hosted payment in review uses the same read-only status and receipt.
+        if (order.orderMode === "direct" || topupResult(order) || (order.perpay && order.buyerView?.state === "closed")) {
+          // A hosted payment with a result uses the same read-only status and receipt.
           setDirectOrder(order);
           return;
         }
@@ -76,6 +76,13 @@ function CheckoutRedirect() {
           Number.isFinite(serverNow) ? serverNow : Date.now(),
         );
         if (!checkoutUrl) {
+          // Preflight can itself observe a terminal order.
+          const refreshed = await getMarketWalletTopup(topupId);
+          if (!active) return;
+          if (topupResult(refreshed)) {
+            setDirectOrder(refreshed);
+            return;
+          }
           setReason(gateway.payabilityReason === "payable"
             ? "checkout_unavailable"
             : gateway.payabilityReason ?? "gateway_unknown");
@@ -94,7 +101,7 @@ function CheckoutRedirect() {
     return () => { active = false; };
   }, [topupId]);
 
-  if (directOrder && topupId) return <DirectTopupCheckoutPage topupId={topupId} initialOrder={directOrder} backHref={walletHref(topupId)} />;
+  if (directOrder && topupId) return <DirectTopupCheckoutPage key={topupId} topupId={topupId} initialOrder={directOrder} backHref={walletHref(topupId)} />;
   if (binanceOrder && topupId) return <BinanceCheckout topupId={topupId} />;
 
   return <main className="mx-auto grid min-h-screen w-full max-w-lg content-center gap-4 px-5 py-12 text-center">

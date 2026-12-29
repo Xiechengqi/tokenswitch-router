@@ -118,7 +118,17 @@ export type BinanceBuyerPayment = {
   feeMinor?: number;
 };
 
+export type TopupPaymentReport = {
+  reference: string;
+  submittedAt: string;
+  count: number;
+  result?: "not_found" | "credited" | "refunded" | null;
+  chain?: string | null;
+};
+
 export type MarketWalletTopup = {
+  canReportPayment?: boolean;
+  paymentReport?: TopupPaymentReport;
   reversedMinor?: number;
   reversedCreditMinor?: number;
   correctsOrderId?: string;
@@ -408,6 +418,7 @@ export type MarketFinanceCase = {
 };
 
 export type MarketFinanceTopup = {
+  paymentReport?: TopupPaymentReport;
   gatewayKind?: MarketPaymentGatewayKind;
   reversedMinor?: number;
   refundRecorded?: boolean;
@@ -605,6 +616,18 @@ export async function getMarketWalletTopupGatewayStatus(id: string) {
   return parseJson<MarketTopupGatewayStatus>(
     await authFetch(`/v1/market-wallet/topups/${encodeURIComponent(id)}/gateway-status`, { cache: "no-store" }),
   );
+}
+
+export async function reportTopupPayment(id: string, reference: string) {
+  return parseJson<MarketWalletTopup>(await authFetch(`/v1/market-wallet/topups/${encodeURIComponent(id)}/payment-report`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reference }),
+  }));
+}
+
+export async function dismissTopupPayment(id: string, expectedCount: number) {
+  return parseJson<{ closed: boolean }>(await authFetch(`/v1/admin/market-finance/topups/${encodeURIComponent(id)}/payment-not-found`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expectedCount }),
+  }));
 }
 
 export async function recheckMarketWalletTopup(id: string) {
@@ -1008,7 +1031,7 @@ export async function reverseMarketFinanceTopup(id: string, input: {
 
 export const MARKET_NOTIFICATION_KINDS = [
   "topup_credited_received", "topup_refunded", "topup_duplicate_payment",
-  "topup_credited", "topup_closed_unpaid", "topup_review_required", "topup_reversed",
+  "topup_credited", "topup_closed_unpaid", "topup_review_required", "topup_payment_not_found", "topup_reversed",
   "wallet_low_runway", "renewal_upcoming_shortfall", "contract_suspended", "contract_resumed",
   "share_quota_low", "share_quota_exhausted",
   "share_daily_quota_low", "share_daily_quota_used",

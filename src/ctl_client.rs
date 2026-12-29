@@ -574,23 +574,41 @@ pub async fn verify_share_account_recovery(
     .await
 }
 
-/// Synchronously ask the installation behind `backend` (a `host:port` tunnel
-/// target) to apply `patch` to `share_id`, returning the descriptor the client
-/// actually wrote. `backend` comes from `RouteEntry::route_target()`.
-pub async fn apply_share_settings(
-    backend: &str,
-    installation_id: &str,
-    control_secret: &str,
-    share_id: &str,
-    patch: &ShareSettingsPatch,
-) -> Result<
+type AppliedSettings = Result<
     (
         ShareDescriptor,
         Option<crate::models::ShareSettingsReceipt>,
         QuotaConversionResult,
     ),
     CtlError,
-> {
+>;
+
+/// Synchronously ask the installation behind `backend` (a `host:port` tunnel
+/// target) to apply `patch` to `share_id`, returning the descriptor the client
+/// actually wrote. `backend` comes from `RouteEntry::route_target()`.
+pub fn apply_share_settings<'a>(
+    backend: &'a str,
+    installation_id: &'a str,
+    control_secret: &'a str,
+    share_id: &'a str,
+    patch: &'a ShareSettingsPatch,
+) -> futures_util::future::BoxFuture<'a, AppliedSettings> {
+    Box::pin(apply_share_settings_unboxed(
+        backend,
+        installation_id,
+        control_secret,
+        share_id,
+        patch,
+    ))
+}
+
+pub(crate) async fn apply_share_settings_unboxed(
+    backend: &str,
+    installation_id: &str,
+    control_secret: &str,
+    share_id: &str,
+    patch: &ShareSettingsPatch,
+) -> AppliedSettings {
     let body = serde_json::to_string(&ApplyShareSettingsBody { share_id, patch })
         .map_err(|e| CtlError::Malformed(format!("serialize control body failed: {e}")))?;
     let reply: ApplyShareSettingsReply = post_control(

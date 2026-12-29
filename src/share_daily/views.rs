@@ -313,7 +313,7 @@ fn summary(
     ts: i64,
     due: Option<&renewal_plan::Due>,
     week: Option<&load::Week>,
-    speed: Option<&speed::Speed>,
+    performance: Option<&speed::Summary>,
 ) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let outage = outage::current(c, &s.share)?;
@@ -439,7 +439,8 @@ fn summary(
             view["usage"] = week.usage();
         }
     } else {
-        view["speed"] = json!(speed);
+        view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
+        view["ownLimits"] = json!(performance.map_or(0, |row| row.own_limits));
         if s.status != "ended" {
             view["officialLimits"] = shown.limits.official;
             if outage
@@ -559,17 +560,7 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
     let speeds = speed::mine(c, &subs, ts)?;
     let mut items = subs
         .iter()
-        .map(|s| {
-            summary(
-                c,
-                s,
-                false,
-                ts,
-                plan.get(&s.id),
-                None,
-                speeds[&s.id].speed.as_ref(),
-            )
-        })
+        .map(|s| summary(c, s, false, ts, plan.get(&s.id), None, speeds.get(&s.id)))
         .collect::<Result<Vec<_>>>()?;
     attach_sellers(c, &buyer.id, &mut items, ts)?;
     Ok(json!({"items": items, "renewalSummary": plan.summary()}))
@@ -704,7 +695,7 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
         ts,
         plan.as_ref().and_then(|p| p.get(&s.id)),
         None,
-        speeds.as_ref().and_then(|book| book[&s.id].speed.as_ref()),
+        speeds.as_ref().and_then(|book| book.get(&s.id)),
     )?;
     view["lots"] = lots.into();
     view["days"] = days.into();
@@ -1029,6 +1020,7 @@ fn offer_view(
     let performance = speeds.get(&o.id);
     view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
     view["failures"] = json!(performance.map_or(&[][..], |row| row.failures.as_slice()));
+    view["ownLimits"] = json!(performance.map_or(0, |row| row.own_limits));
     Ok(view)
 }
 

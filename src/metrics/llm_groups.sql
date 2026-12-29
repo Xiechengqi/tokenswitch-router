@@ -2,18 +2,18 @@
 -- use separate indexes. Include groups with completions but no new starts.
 -- LIMIT -1 prevents older SQLite planners from flattening the materialized
 -- inputs and rescanning the service window for every aggregate.
-WITH starts AS (
+{with} starts AS (
     SELECT CAST({start_group} AS TEXT) AS k, COUNT(*) AS requests,
         COUNT(DISTINCT NULLIF(actual_model,'')) AS models,
         COUNT(DISTINCT NULLIF(share_id,'')) AS shares, MAX(timestamp) AS last_start
-    FROM llm_analytics
+    FROM llm_analytics {join}
     WHERE timestamp >= ?1 AND timestamp < ?2 {filter}
     GROUP BY 1
 ), observations AS MATERIALIZED (
     SELECT CAST({end_group} AS TEXT) AS k, service_time, service_reason, service_ok, coverage, limitation,
         latency_ms, ttft_ms, stream_started, stream_completed,
         total_tokens, input_tokens, output_tokens, cache_usage_observed, cache_read_tokens
-    FROM llm_analytics
+    FROM llm_analytics {join}
     WHERE service_time >= ?1 AND service_time < ?2 {filter} LIMIT -1
 ), completed AS MATERIALIZED (
     SELECT k, service_time, service_reason, service_ok, coverage, limitation,

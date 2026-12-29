@@ -54,11 +54,19 @@ impl Evidence {
     }
 }
 
+fn cancelled(terminal: Option<&str>) -> bool {
+    matches!(
+        terminal,
+        Some("client_cancelled" | "client_error" | "interrupted")
+    )
+}
+
 /// Some(true) served, Some(false) the seller's side failed, None says nothing
 /// about the Share: the buyer's own limits, a bad request, a hang-up.
 fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bool> {
     let code = code.unwrap_or_default().to_ascii_lowercase();
-    let buyers = code.starts_with("tokenswitch_user_")
+    let buyers = service_counts::buyer_limit(&code)
+        || code.starts_with("tokenswitch_user_")
         || code.starts_with("capability")
         || code.starts_with("share_capability")
         || code.contains("content_policy")
@@ -66,8 +74,6 @@ fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bo
         || matches!(
             code.as_str(),
             "tokenswitch_share_concurrency_limit_exceeded"
-                | "value_quota_exhausted"
-                | "value_quota_busy"
                 | "daily_model_not_priced"
                 | "market_price_unavailable"
                 | "price_unavailable"
@@ -78,12 +84,7 @@ fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bo
                 | "tokenswitch_forbidden"
                 | "tokenswitch_devin_model_access_denied"
         );
-    if buyers
-        || matches!(
-            terminal,
-            Some("client_cancelled" | "client_error" | "interrupted")
-        )
-    {
+    if buyers || cancelled(terminal) {
         return None;
     }
     if matches!(
@@ -112,7 +113,7 @@ pub(crate) fn account_refusal(status: u16, code: Option<&str>) -> bool {
 
 /// The account ran into one of its provider's limits, or the renter into the
 /// Share's own ceiling on concurrent requests.
-fn limited(status: u16, code: Option<&str>) -> bool {
+pub(super) fn limited(status: u16, code: Option<&str>) -> bool {
     let code = code.unwrap_or_default().to_ascii_lowercase();
     matches!(status, 402 | 429)
         || ["rate_limit", "usage_limit", "quota"]
@@ -122,16 +123,20 @@ fn limited(status: u16, code: Option<&str>) -> bool {
 
 static RULE: RwLock<(usize, i64)> = RwLock::new((3, 5 * MINUTE_MS));
 
-/// Called at the end of every model request. Costs one map lookup for
-/// requests nobody bought daily quota for.
+/// Count each Share's result before applying the paid-buyer outage rules.
 pub(crate) fn observe(
     share: &str,
     email: Option<&str>,
     status: u16,
     terminal: Option<&str>,
     code: Option<&str>,
+    count_service: bool,
 ) {
     let Some(email) = email else { return };
+    let worked = verdict(status, terminal, code);
+    if count_service && !cancelled(terminal) {
+        service_counts::record(share, email, worked, status, code);
+    }
     let whole = WATCHED.read().ok().and_then(|watched| {
         watched
             .get(share)
@@ -142,7 +147,7 @@ pub(crate) fn observe(
     if whole && limited(status, code) {
         return;
     }
-    let Some(worked) = verdict(status, terminal, code) else {
+    let Some(worked) = worked else {
         return;
     };
     let (needed, window) = RULE.read().map_or((3, 5 * MINUTE_MS), |rule| *rule);

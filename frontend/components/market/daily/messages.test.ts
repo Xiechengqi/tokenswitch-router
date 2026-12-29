@@ -1,12 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, messages } from "@/lib/i18n-all";
-import { accessMessage, buyerCause, changeText, continuationMessage, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, continuationMessage, limitWarning, listingAdvice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
 const active = { kind: "paid", status: "active", outage: true, outageSinceMs: 0, outageReason: "offline" } as Subscription;
+
+test("Router rates use the service sample and only private views explain excluded calls", () => {
+  const speed = { model: "a", firstMsP50: 500, tokensPerSecP50: null, slow: false, timingSamples: 30, samples: 204, successMilli: 931 };
+  assert.equal(routerPerformance(speed, zh), "Router 统计：近 7 天 204 次请求，成功 93.1%");
+  assert.equal(routerPerformance(speed, en), "Router recorded 204 requests in the last 7 days with 93.1% success.");
+  assert.equal(routerPerformance({ ...speed, samples: 19 }, zh), undefined);
+  assert.equal(routerPerformance({ ...speed, successMilli: null }, en), undefined);
+  assert.match(routerPerformance({ ...speed, samples: 20, successMilli: 0 }, zh)!, /20 次请求，成功 0%/);
+  assert.equal(ownLimitText(97, true, zh), "另有 97 次因你自己的额度或并发已满，没有算进来");
+  assert.match(ownLimitText(97, true, en)!, /97 more requests.*your quota or concurrency limit/);
+  assert.equal(ownLimitText(97, false, zh), "买家自己的额度用完 97 次，不影响成功率");
+  assert.match(ownLimitText(97, false, en)!, /Buyers.*97 times.*does not affect/);
+  for (const w of [zh, en]) {
+    assert.equal(ownLimitText(0, true, w), undefined);
+    assert.equal(ownLimitText(0, false, w), undefined);
+    assert.equal(ownLimitText(undefined, false, w), undefined);
+  }
+  assert.equal(serviceFailure({ code: "429", count: 10 }, zh), "429 上游限流 10 次");
+  assert.equal(serviceFailure({ code: "429", count: 10 }, en), "429 upstream rate limits × 10");
+  assert.match(serviceFailure({ code: "5xx", count: 4 }, zh), /5xx.*4 次/);
+});
 
 test("the renewal row shows the server total, first short date and full funding gap", () => {
   const units = (cents: number) => String(cents * 86_400);

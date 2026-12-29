@@ -5226,7 +5226,7 @@ pub(crate) fn median(samples: &mut [f64]) -> Option<f64> {
 /// Shared by seats and daily offers. Each list chooses its own sample window.
 #[derive(Deserialize)]
 pub(crate) struct PerformanceSample {
-    pub(crate) status_code: i64,
+    status_code: i64,
     latency_ms: i64,
     first_token_ms: Option<i64>,
     output_tokens: i64,
@@ -5236,15 +5236,13 @@ pub(crate) struct PerformanceSample {
 }
 
 impl PerformanceSample {
-    /// No outcome for metadata requests, user errors or unresolved routes.
-    pub(crate) fn outcome(&self) -> Option<bool> {
-        if self.status_code >= 500 || self.status_code == 429 {
-            return Some(false);
-        }
-        let streaming = self.is_streaming != 0;
-        ((200..300).contains(&self.status_code)
-            && (self.output_tokens > 0 || streaming && !self.stream_status.is_empty()))
-        .then(|| !streaming || self.stream_status.eq_ignore_ascii_case("completed"))
+    /// Keep the same population for selecting the most-used model.
+    pub(crate) fn model_sample(&self) -> bool {
+        self.status_code >= 500
+            || self.status_code == 429
+            || ((200..300).contains(&self.status_code)
+                && (self.output_tokens > 0
+                    || self.is_streaming != 0 && !self.stream_status.is_empty()))
     }
 
     /// First token in milliseconds, and output tokens per second of the whole
@@ -5253,7 +5251,8 @@ impl PerformanceSample {
     pub(crate) fn timing(&self) -> Option<(f64, Option<f64>)> {
         let first = self.first_token_ms?;
         if self.is_streaming == 0
-            || self.outcome() != Some(true)
+            || !(200..300).contains(&self.status_code)
+            || !self.stream_status.eq_ignore_ascii_case("completed")
             || first <= 0
             || self.latency_ms <= first
         {
@@ -5267,20 +5266,22 @@ impl PerformanceSample {
 
 fn share_market_performance(
     conn: &Connection,
-    share_ids: &[String],
+    shares: &[(&str, &str)],
 ) -> Result<HashMap<String, ShareMarketPerformance>, AppError> {
     let mut performance = HashMap::new();
-    for share_ids in share_ids.chunks(MARKET_AGGREGATE_BATCH_SIZE) {
-        performance.extend(share_market_performance_batch(conn, share_ids)?);
+    let ts = Utc::now().timestamp_millis();
+    for chunk in shares.chunks(MARKET_AGGREGATE_BATCH_SIZE) {
+        performance.extend(share_market_performance_batch(conn, chunk, ts)?);
     }
     Ok(performance)
 }
 
 fn share_market_performance_batch(
     conn: &Connection,
-    share_ids: &[String],
+    shares: &[(&str, &str)],
+    ts: i64,
 ) -> Result<HashMap<String, ShareMarketPerformance>, AppError> {
-    let placeholders = std::iter::repeat_n("?", share_ids.len())
+    let placeholders = std::iter::repeat_n("?", shares.len())
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -5299,13 +5300,12 @@ fn share_market_performance_batch(
          )
          WHERE row_num <= ?"
     );
-    let mut values = share_ids
+    let mut values = shares
         .iter()
-        .cloned()
-        .map(crate::db::types::Value::Text)
+        .map(|&(id, _)| crate::db::types::Value::Text(id.to_owned()))
         .collect::<Vec<_>>();
     values.push(crate::db::types::Value::Integer(
-        Utc::now().timestamp() - MARKET_PERFORMANCE_WINDOW_HOURS * 3_600,
+        ts / 1000 - MARKET_PERFORMANCE_WINDOW_HOURS * 3_600,
     ));
     values.push(crate::db::types::Value::Integer(
         MARKET_PERFORMANCE_MAX_SAMPLES,
@@ -5333,13 +5333,21 @@ fn share_market_performance_batch(
         })
         .map_err(map_db("read Share Market performance samples"))?;
     let mut accumulators = HashMap::<String, PerformanceAccumulator>::new();
+    let owners = shares.iter().copied().collect::<HashMap<_, _>>();
+    for (id, counts) in crate::share_daily::service_counts::batch(
+        conn,
+        &serde_json::json!(owners).to_string(),
+        false,
+        ts,
+        MARKET_PERFORMANCE_WINDOW_HOURS * 3_600_000,
+    )? {
+        let entry = accumulators.entry(id).or_default();
+        entry.outcome_count = u32::try_from(counts.samples()).unwrap_or(u32::MAX);
+        entry.success_count = u32::try_from(counts.served).unwrap_or(u32::MAX);
+    }
     for (share_id, sample, created_at) in rows {
         let entry = accumulators.entry(share_id).or_default();
         entry.recent_request_count += 1;
-        if let Some(success) = sample.outcome() {
-            entry.outcome_count += 1;
-            entry.success_count += u32::from(success);
-        }
         entry.latest_sample_at = Some(
             entry
                 .latest_sample_at
@@ -6035,17 +6043,21 @@ impl AppStore {
         drop(listings_statement);
 
         let active_subdomains = active_subdomains.iter().cloned().collect::<HashSet<_>>();
-        let catalog_share_ids = listing_rows
+        let catalog_shares = listing_rows
             .iter()
-            .map(|row| row.1.clone())
+            .map(|row| (row.1.as_str(), row.5.as_str()))
             .collect::<HashSet<_>>()
             .into_iter()
+            .collect::<Vec<_>>();
+        let catalog_share_ids = catalog_shares
+            .iter()
+            .map(|&(id, _)| id.to_owned())
             .collect::<Vec<_>>();
         let mut seats_by_listing =
             catalog_seats(&conn, viewer_user_id, scope, share_ids_json.as_deref())?;
         let subscription_records =
             catalog_subscription_records(&conn, viewer_user_id, scope, share_ids_json.as_deref())?;
-        let mut performance_by_share = share_market_performance(&conn, &catalog_share_ids)?;
+        let mut performance_by_share = share_market_performance(&conn, &catalog_shares)?;
         let summaries = crate::store::share_availability::load(
             &conn,
             &catalog_share_ids,
@@ -9935,7 +9947,7 @@ impl AppStore {
     }
 
     #[cfg(test)]
-    async fn rent_fixture_share(
+    pub(crate) async fn rent_fixture_share(
         &self,
         session: &AuthSession,
         seat_id: &str,
@@ -10778,7 +10790,7 @@ impl AppStore {
         Ok(subscription_id)
     }
 
-    async fn share_market_request_release(
+    pub(crate) async fn share_market_request_release(
         &self,
         session: &AuthSession,
         subscription_id: &str,
@@ -14379,7 +14391,14 @@ pub async fn terminate_for_billing(
     Ok(())
 }
 
-async fn try_apply_dispatched_edit_via_ctl(
+fn try_apply_dispatched_edit_via_ctl<'a>(
+    state: &'a ServerState,
+    event: &'a ShareEditAvailableEvent,
+) -> futures_util::future::BoxFuture<'a, Result<bool, AppError>> {
+    Box::pin(try_apply_dispatched_edit_via_ctl_unboxed(state, event))
+}
+
+pub(crate) async fn try_apply_dispatched_edit_via_ctl_unboxed(
     state: &ServerState,
     event: &ShareEditAvailableEvent,
 ) -> Result<bool, AppError> {
@@ -14457,7 +14476,11 @@ async fn try_apply_dispatched_edit_via_ctl(
     }
 }
 
-async fn run_once(state: &ServerState) -> Result<(), AppError> {
+fn run_once(state: &ServerState) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
+    Box::pin(run_once_unboxed(state))
+}
+
+pub(crate) async fn run_once_unboxed(state: &ServerState) -> Result<(), AppError> {
     let events = state
         .store
         .share_market_reconcile_and_dispatch(Utc::now())
@@ -14503,7 +14526,7 @@ pub async fn run_service(state: ServerState) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     mod account_identity_tests;
     mod client_entries_tests;
@@ -14724,7 +14747,7 @@ mod tests {
         assert_ne!(response.headers().get(header::ETAG), Some(&etag));
     }
 
-    fn session(user_id: &str, email: &str) -> AuthSession {
+    pub(crate) fn session(user_id: &str, email: &str) -> AuthSession {
         let now = Utc::now();
         AuthSession {
             financial_proof_id: None,
@@ -14742,7 +14765,7 @@ mod tests {
         }
     }
 
-    fn free_seat() -> SeatInput {
+    pub(crate) fn free_seat() -> SeatInput {
         SeatInput {
             plan: None,
             early_termination: None,
@@ -14786,7 +14809,7 @@ mod tests {
         }
     }
 
-    async fn insert_share(
+    pub(crate) async fn insert_share(
         store: &AppStore,
         share_id: &str,
         owner_email: &str,
@@ -14823,7 +14846,7 @@ mod tests {
             .expect("insert Share");
     }
 
-    async fn create_listing(
+    pub(crate) async fn create_listing(
         store: &AppStore,
         owner: &AuthSession,
         share_id: &str,
@@ -14992,7 +15015,11 @@ mod tests {
             .expect("clear managed grant descriptor");
     }
 
-    async fn activate_subscription(store: &AppStore, subscription_id: &str, now: DateTime<Utc>) {
+    pub(crate) async fn activate_subscription(
+        store: &AppStore,
+        subscription_id: &str,
+        now: DateTime<Utc>,
+    ) {
         let dispatched = store
             .share_market_reconcile_and_dispatch(now)
             .await
@@ -16071,11 +16098,15 @@ mod tests {
             false,
         );
 
-        let performance = share_market_performance(&conn, &[share_id.into()])
+        let performance = share_market_performance(&conn, &[(share_id, "seller@example.org")])
             .expect("aggregate performance")
             .remove(share_id)
             .expect("Share performance");
         assert_eq!(performance.recent_request_count, 10);
+        assert_eq!(
+            (performance.outcome_count, performance.success_count),
+            (0, 0)
+        );
         assert_eq!(performance.ttft_sample_count, 4);
         assert_eq!(performance.tps_sample_count, 2);
         assert_eq!(performance.average_ttft_ms, Some(650.0));
@@ -16100,6 +16131,27 @@ mod tests {
         };
         assert_eq!(sample(9_999).timing(), Some((9_999.0, Some(48.0))));
         assert_eq!(sample(500).timing(), Some((500.0, Some(48.0))));
+    }
+
+    #[test]
+    fn rental_rate_uses_router_hours_without_client_logs() {
+        let c = crate::test_support::database().unwrap();
+        let ts = 72 * 3_600_000_i64;
+        c.execute(
+            "INSERT INTO share_service_hours VALUES
+             ('a',?1,'buyer@example.org',19,1,1,97),
+             ('a',?1,'seller@example.org',99,0,0,0),
+             ('a',?2,'buyer@example.org',100,0,0,0)",
+            params![ts, ts - 24 * 3_600_000],
+        )
+        .unwrap();
+        let map = share_market_performance_batch(&c, &[("a", "SELLER@example.org")], ts).unwrap();
+        let performance = &map["a"];
+        assert_eq!(
+            (performance.success_count, performance.outcome_count),
+            (19, 21)
+        );
+        assert_eq!(performance.ttft_sample_count, 0);
     }
 
     #[test]
@@ -16188,8 +16240,12 @@ mod tests {
             .expect("insert batched reliability observation");
         }
 
+        let shares = share_ids
+            .iter()
+            .map(|id| (id.as_str(), "seller@example.org"))
+            .collect::<Vec<_>>();
         let performance =
-            share_market_performance(&conn, &share_ids).expect("aggregate batched performance");
+            share_market_performance(&conn, &shares).expect("aggregate batched performance");
         let reliability =
             share_market_reliability(&conn, &share_ids).expect("aggregate batched reliability");
         for share_id in [share_ids.first(), share_ids.last()].into_iter().flatten() {

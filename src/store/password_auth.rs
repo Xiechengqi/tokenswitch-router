@@ -23,8 +23,14 @@ pub(crate) static HASH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 #[serde(rename_all = "camelCase")]
 pub struct PasswordState {
     pub has_password: bool,
+    #[serde(default = "require_proof")]
+    pub proof_required: bool,
     pub version: i64,
     pub login_event_id: Option<String>,
+}
+
+fn require_proof() -> bool {
+    true
 }
 
 // Deliberately no Debug: request bodies contain credentials.
@@ -44,6 +50,19 @@ pub(crate) struct PasswordLoginRequest {
 pub(crate) struct PasswordUpdateRequest {
     pub new_password: Zeroizing<String>,
     pub expected_version: i64,
+    #[serde(default, deserialize_with = "provided")]
+    pub current_password: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "provided")]
+    pub email_code: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "provided")]
+    pub auth_device_id: Option<String>,
+}
+
+// Omitted proof is allowed for a recent email login. Explicit null is not proof.
+fn provided<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +83,35 @@ pub(crate) fn coded(status: StatusCode, code: &'static str, message: &str) -> Ap
         code,
         message: message.into(),
         details: serde_json::json!({}),
+    }
+}
+
+pub(crate) fn email_verification_error(error: AppError, status: StatusCode) -> AppError {
+    match &error {
+        AppError::Unauthorized(message) if message == "invalid verification code" => {
+            coded(status, "email_code_invalid", message)
+        }
+        AppError::Unauthorized(message)
+            if message == "verification code expired or not found"
+                || (status == StatusCode::FORBIDDEN
+                    && message == "authentication source not found") =>
+        {
+            coded(
+                status,
+                "email_code_expired",
+                "verification code expired or not found",
+            )
+        }
+        AppError::TooManyRequests(message)
+            if message == "too many invalid verification attempts" =>
+        {
+            coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                "email_code_attempts",
+                message,
+            )
+        }
+        _ => error,
     }
 }
 
@@ -197,19 +245,24 @@ pub(crate) fn inherit_login(conn: &Connection, from: &str, to: &str) -> Result<(
 }
 
 pub(crate) fn session_state(conn: &Connection, id: &str) -> Result<PasswordState, AppError> {
-    let (has, event, version): (bool, Option<String>, i64) = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM user_password_credentials p WHERE p.user_id=s.user_id),
-            s.login_event_id,s.auth_version FROM user_sessions s WHERE s.id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .map_err(|e| AppError::Internal(format!("read password session state failed: {e}")))?;
-    Ok(PasswordState {
-        has_password: has,
-        version,
-        login_event_id: event,
-    })
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_password_credentials p WHERE p.user_id=s.user_id),
+            s.login_event_id,s.auth_version,
+            CASE WHEN s.auth_method='email' AND julianday(s.email_authenticated_at)
+              BETWEEN julianday('now','-10 minutes') AND julianday('now','+5 seconds')
+              THEN 0 ELSE 1 END
+            FROM user_sessions s WHERE s.id=?1",
+        params![id],
+        |r| {
+            Ok(PasswordState {
+                has_password: r.get(0)?,
+                login_event_id: r.get(1)?,
+                version: r.get(2)?,
+                proof_required: r.get(3)?,
+            })
+        },
+    )
+    .map_err(|e| AppError::Internal(format!("read password session state failed: {e}")))
 }
 
 pub(crate) fn status(conn: &Connection, email: &str) -> Result<PasswordStatus, AppError> {
@@ -292,6 +345,22 @@ pub(crate) fn reserve_attempt(
     Ok(())
 }
 
+fn password_changed() -> AppError {
+    coded(
+        StatusCode::CONFLICT,
+        "password_changed",
+        "Password changed elsewhere. Reload and retry.",
+    )
+}
+
+fn missing_proof() -> AppError {
+    coded(
+        StatusCode::FORBIDDEN,
+        "password_proof_required",
+        "修改密码前要先验证旧密码或邮箱验证码，请刷新页面后重试。 Verify your current password or an email code first. Reload the page and try again.",
+    )
+}
+
 /// Caller owns an immediate transaction. Also used by the offline rescue CLI.
 pub(crate) fn replace_tx(
     conn: &Connection,
@@ -305,11 +374,7 @@ pub(crate) fn replace_tx(
 ) -> Result<PasswordStatus, AppError> {
     let user = status(conn, email)?;
     if user.version != expected {
-        return Err(coded(
-            StatusCode::CONFLICT,
-            "password_changed",
-            "Password changed elsewhere. Reload and retry.",
-        ));
+        return Err(password_changed());
     }
     let updated = conn
         .execute(
@@ -318,11 +383,7 @@ pub(crate) fn replace_tx(
         )
         .map_err(|e| AppError::Internal(format!("advance authentication version failed: {e}")))?;
     if updated != 1 {
-        return Err(coded(
-            StatusCode::CONFLICT,
-            "password_changed",
-            "Password changed elsewhere. Reload and retry.",
-        ));
+        return Err(password_changed());
     }
     conn.execute("INSERT INTO user_password_credentials(user_id,password_hash,updated_at) VALUES(?1,?2,?3)
         ON CONFLICT(user_id) DO UPDATE SET password_hash=excluded.password_hash,updated_at=excluded.updated_at",
@@ -524,23 +585,40 @@ impl AppStore {
         input: PasswordUpdateRequest,
         source_ip: &str,
     ) -> Result<VerifyEmailCodeResponse, AppError> {
-        let new_password = input.new_password;
+        let PasswordUpdateRequest {
+            new_password,
+            expected_version,
+            current_password,
+            email_code,
+            auth_device_id,
+        } = input;
         validate_password(&new_password)?;
+        if email_code.is_some() != auth_device_id.is_some()
+            || (email_code.is_some() && current_password.is_some())
         {
+            return Err(AppError::UnprocessableEntity(
+                "Provide a current password or an email code with its device ID.".into(),
+            ));
+        }
+        let no_proof = current_password.is_none() && email_code.is_none();
+        let active = |tx: &Connection| {
+            let now = Utc::now();
+            Ok::<_, AppError>(
+                get_session_by_access_hash(tx, &session.access_token_hash)?
+                    .filter(|s| s.access_expires_at > now && s.refresh_expires_at > now),
+            )
+        };
+        let (current, stored_hash) = {
             let conn = self.conn.lock().await;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| AppError::Internal(format!("begin password proof failed: {e}")))?;
-            let current = get_session_by_access_hash(&tx, &session.access_token_hash)?
-                .filter(|s| s.access_expires_at > Utc::now() && s.refresh_expires_at > Utc::now())
-                .ok_or_else(|| AppError::Unauthorized("login required".into()))?;
-            let user = status(&tx, &current.email)?;
-            if user.version != input.expected_version {
-                return Err(coded(
-                    StatusCode::CONFLICT,
-                    "password_changed",
-                    "Password changed elsewhere. Reload and retry.",
-                ));
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current =
+                active(&tx)?.ok_or_else(|| AppError::Unauthorized("login required".into()))?;
+            let state = session_state(&tx, &current.session_id)?;
+            if state.version != expected_version {
+                return Err(password_changed());
+            }
+            if no_proof && state.proof_required {
+                return Err(missing_proof());
             }
             reserve_attempt(
                 &tx,
@@ -549,51 +627,90 @@ impl AppStore {
                 &current.auth_source_id,
                 Utc::now(),
             )?;
-            tx.commit()
-                .map_err(|e| AppError::Internal(format!("commit password proof failed: {e}")))?;
+            let stored_hash = if current_password.is_some() {
+                tx.query_row(
+                    "SELECT password_hash FROM user_password_credentials WHERE user_id=?1",
+                    params![current.user_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            tx.commit()?;
+            (current, stored_hash)
+        };
+        // Both Argon2 jobs run without the database lock.
+        if let Some(password) = current_password {
+            if password.len() > MAX_PASSWORD_BYTES || !check_password(password, stored_hash).await?
+            {
+                return Err(coded(
+                    StatusCode::FORBIDDEN,
+                    "current_password_invalid",
+                    "Current password is incorrect.",
+                ));
+            }
         }
-        let hash = hash_password(new_password.clone()).await?;
-        let now = Utc::now();
+        let hash = hash_password(new_password).await?;
+        let complete = |tx: &Connection, email: &str, now: DateTime<Utc>| {
+            // Another change revokes this session as well as advancing its version.
+            let Some(session) = active(tx)?.filter(|s| s.email == email) else {
+                if status(tx, email)?.version != expected_version {
+                    return Err(password_changed());
+                }
+                return Err(AppError::Unauthorized("login required".into()));
+            };
+            if no_proof && session_state(tx, &session.session_id)?.proof_required {
+                return Err(missing_proof());
+            }
+            replace_tx(
+                tx,
+                email,
+                &hash,
+                expected_version,
+                "web",
+                &session.session_id,
+                &Uuid::new_v4().to_string(),
+                now,
+            )?;
+            let (replacement, mut response) = issue_session(
+                tx,
+                config,
+                AuthUser {
+                    id: session.user_id,
+                    email: session.email,
+                },
+                &session.auth_source_id,
+                now,
+            )?;
+            // An email code used here does not start a new email login window.
+            tx.execute(
+                "UPDATE user_sessions SET auth_source_kind=?2 WHERE id=?1",
+                params![replacement.session_id, session.auth_source_kind],
+            )?;
+            inherit_login(tx, &session.session_id, &replacement.session_id)?;
+            response.password = Some(session_state(tx, &replacement.session_id)?);
+            Ok(response)
+        };
+        if let Some((code, device)) = email_code.zip(auth_device_id) {
+            // The code is bound to the device that asked for it. That can differ
+            // from the session's device after the browser identity is replaced.
+            return self
+                .consume_email_challenge(
+                    config,
+                    &current.email,
+                    &code,
+                    AUTH_SOURCE_AUTH_DEVICE,
+                    &device,
+                    complete,
+                )
+                .await
+                .map_err(|e| email_verification_error(e, StatusCode::FORBIDDEN));
+        }
         let conn = self.conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| AppError::Internal(format!("begin password update failed: {e}")))?;
-        let current = get_session_by_access_hash(&tx, &session.access_token_hash)?
-            .filter(|s| s.access_expires_at > now && s.refresh_expires_at > now)
-            .ok_or_else(|| AppError::Unauthorized("login required".into()))?;
-        let event = Uuid::new_v4().to_string();
-        replace_tx(
-            &tx,
-            &current.email,
-            &hash,
-            input.expected_version,
-            "web",
-            &current.session_id,
-            &event,
-            now,
-        )?;
-        // The confirmation email no longer contains the password: the password
-        // now also confirms money, so it must not sit in a mailbox.
-        let (replacement, mut response) = issue_session(
-            &tx,
-            config,
-            AuthUser {
-                id: current.user_id,
-                email: current.email,
-            },
-            &current.auth_source_id,
-            now,
-        )?;
-        // A password change is not a new email verification.
-        tx.execute(
-            "UPDATE user_sessions SET auth_source_kind=?2 WHERE id=?1",
-            params![replacement.session_id, current.auth_source_kind],
-        )
-        .map_err(|e| AppError::Internal(format!("retain password session source failed: {e}")))?;
-        inherit_login(&tx, &current.session_id, &replacement.session_id)?;
-        response.password = Some(session_state(&tx, &replacement.session_id)?);
-        tx.commit()
-            .map_err(|e| AppError::Internal(format!("commit password update failed: {e}")))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let response = complete(&tx, &current.email, Utc::now())?;
+        tx.commit()?;
         Ok(response)
     }
 }
