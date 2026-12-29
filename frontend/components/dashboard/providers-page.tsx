@@ -28,7 +28,8 @@ import {
 } from "lucide-react";
 import { CountryFlag } from "@/components/common/country-flag";
 import { Discount, InterruptionTag, useWords } from "@/components/market/daily/common";
-import { percent } from "@/components/market/daily/model";
+import { forcedRefundText, percent } from "@/components/market/daily/model";
+import { SellerHistory } from "@/components/market/daily/seller-record";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
@@ -170,6 +171,7 @@ function ProviderRankRow({
   const nameOf = useProviderName();
   const ranked = isFormallyRanked(provider);
   const quality = rowQuality(provider, locale);
+  const refunds = forcedRefundText(provider.quality.forcedRefunds, t);
   return (
     <button
       type="button"
@@ -204,6 +206,7 @@ function ProviderRankRow({
             total: provider.quality.fulfillmentTotal,
           }) : <RankProgressChips provider={provider} generation={generation} />}
         </span>
+        {refunds ? <span className="min-w-0 wrap-anywhere font-medium tabular-nums text-amber-800">{refunds}</span> : null}
         <SupplySummary provider={provider} />
       </span>
       {ranked ? (
@@ -494,6 +497,7 @@ function ProviderDetailDialog({
 
             {detail ? (
               <div className="grid min-w-0 gap-3">
+                <SellerHistory record={detail.sellerRecord} />
                 {detail.dailySupply?.length ? (
                   <SupplyBlock title={t("providers.detail.shareSupply")}>
                     <ul className="min-w-0 divide-y divide-slate-200">
@@ -656,6 +660,7 @@ function RankingMethodDialog({
                 <li>{t("providers.method.explorationNote")}</li>
                 <li>{t("providers.method.filterNote")}</li>
                 <li>{t("providers.method.performanceNote")}</li>
+                <li>{t("providers.method.recordNote")}</li>
               </ul>
             </section>
 

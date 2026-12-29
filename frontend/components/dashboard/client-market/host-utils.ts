@@ -1,6 +1,6 @@
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import { validLeaseChange, type ClientLeaseChange } from "@/lib/client-lease-change";
-import type { ListingAvailability, OnlineListing } from "@/lib/online-client-market";
+import type { ListingAvailability, OnlineListing, OnlineSellerItem } from "@/lib/online-client-market";
 import type { DashboardClient } from "@/lib/types";
 
 export const CLIENT_MARKET_POLL_MS = 20_000;
@@ -160,6 +160,15 @@ export function onlineStatusKey(state: string) {
   if (known === "upgrade_required") return "clientMarket.shop.upgrade";
   if (known === "share_in_use") return "online.occupied";
   return known ? (`online.${known}` as const) : "online.unknown";
+}
+
+export function sellerStatusKey(
+  state: string,
+  { paused, hostSyncPending }: Pick<OnlineSellerItem, "paused" | "hostSyncPending"> = {},
+) {
+  if (state === "share_in_use") return "clientMarket.shop.shareInUse";
+  if (hostSyncPending) return "online.hostSyncPending";
+  return paused ? "online.paused" : onlineStatusKey(state);
 }
 
 export function aggregateOnlineShopCountries(listings: readonly OnlineShopListing[]): ShopCountryCard[] {

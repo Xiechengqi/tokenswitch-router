@@ -59,6 +59,9 @@ pub(crate) mod worker;
 
 use money::*;
 pub(crate) use money::{EXIT_MS, WEEK_MS, monthly_units_to_cents};
+#[cfg(test)]
+pub(crate) use record::assert_record_indexes;
+pub(crate) use record::{Record as SellerRecord, forced_refunds, provider_record};
 pub(crate) use renewal::{retire_installation_tx, retire_share_tx};
 pub(crate) use routes::router;
 
