@@ -41,6 +41,10 @@ export function ownerErrorText(t: Translate, cause: unknown) {
 /** Translate `${prefix}${code}` when a message exists; otherwise show the raw code. */
 export function codeLabel(t: Translate, prefix: string, code: string | null | undefined) {
   if (!code) return "";
+  if (prefix === "settings.marketFinance.case.") {
+    if (code === "client_cover_mismatch") return t("settings.marketFinance.case.earning_conversion_allocation_mismatch");
+    if (code === "client_cover_orphan_journal") return t("settings.marketFinance.case.earning_conversion_orphan_journal");
+  }
   const key = `${prefix}${code}`;
   return key in messages.en ? t(key as MessageKey) : code;
 }

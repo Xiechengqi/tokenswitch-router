@@ -41,6 +41,15 @@ export function incomeText(locale: string, t: Translate) {
     return { tone: "success", text: t("earningSettlement.credited") } as const;
   }
 
+  function source({ kind, market }: MarketProviderIncomeDayItem) {
+    if (kind === "platform_cover") return t("market.platformCover");
+    if (kind === "share_daily") return t("marketProviderFinance.shareDaily");
+    if (kind === "token_order") return t("marketProviderFinance.tokenOrder");
+    if (kind === "share_termination") return t("shareTermination.income");
+    if (kind === "client_termination") return t("clientTermination.compensationIncome");
+    return [market && markets[market], t("clientTermination.serviceIncome")].filter(Boolean).join(" · ");
+  }
+
   function holdText(hold: MarketProviderHold, now: number): { title: string; detail?: string; href?: string } {
     const { reasonKind, label, lots, claimId, market, day, deadlineMs } = hold;
     if (reasonKind === "claim" && market && claimId && day != null) {
@@ -79,13 +88,11 @@ export function incomeText(locale: string, t: Translate) {
         .map(key => `${markets[key]} ${roundWalletUnits(day[`${key}Units`], 2)}`);
       return { date: date.format(new Date(day.day)), parts: parts.join(" · "), ...state(day) };
     },
-    source({ kind, market }: MarketProviderIncomeDayItem) {
-      if (kind === "platform_cover") return t("market.platformCover");
-      if (kind === "share_daily") return t("marketProviderFinance.shareDaily");
-      if (kind === "token_order") return t("marketProviderFinance.tokenOrder");
-      if (kind === "share_termination") return t("shareTermination.income");
-      if (kind === "client_termination") return t("clientTermination.compensationIncome");
-      return [market && markets[market], t("clientTermination.serviceIncome")].filter(Boolean).join(" · ");
+    source,
+    headings(item: MarketProviderIncomeDayItem) {
+      const name = item.label || item.sourceId || t("marketProviderFinance.unknownSource");
+      const type = source(item);
+      return item.market === "client" && item.kind === "platform_cover" ? [type, name] : [name, type];
     },
     formula(item: MarketProviderIncomeDayItem, format: (raw: string) => string) {
       if (item.kind === "platform_cover") return `+${format(item.netUnits)}`;
