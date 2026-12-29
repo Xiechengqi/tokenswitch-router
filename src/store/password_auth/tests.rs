@@ -104,6 +104,59 @@ fn request(key: &SigningKey, email: &str, password: &str) -> PasswordLoginReques
     }
 }
 
+fn update(password: &str, version: i64) -> PasswordUpdateRequest {
+    PasswordUpdateRequest {
+        new_password: Zeroizing::new(password.to_owned()),
+        expected_version: version,
+        current_password: None,
+        email_code: None,
+        auth_device_id: None,
+    }
+}
+
+pub(crate) async fn browser_code(
+    store: &AppStore,
+    config: &Config,
+    email: &str,
+    device: &str,
+    code: &str,
+    issued_at: DateTime<Utc>,
+) {
+    let mut conn = store.conn.lock().await;
+    persist_sent_login_challenge(
+        &mut conn,
+        config,
+        email,
+        AUTH_SOURCE_AUTH_DEVICE,
+        device,
+        &hash_token(&format!("{email}:{code}")),
+        None,
+        &metadata(),
+        issued_at,
+    )
+    .unwrap();
+}
+
+pub(crate) fn attempts(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM auth_password_attempts", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+fn unchanged(conn: &Connection, session: &AuthSession, count: i64) {
+    let user = status(conn, &session.email).unwrap();
+    assert!(!user.has_password);
+    assert_eq!(user.version, 0);
+    assert_eq!(attempts(conn), count);
+    assert!(
+        get_session_by_access_hash(conn, &session.access_token_hash)
+            .unwrap()
+            .is_some()
+    );
+    assert_password_notices(conn, &[]);
+}
+
 fn metadata() -> ClientMetadata {
     ClientMetadata {
         ip: Some("192.0.2.1".into()),
@@ -151,15 +204,7 @@ async fn setup_login_change_cli_reset_and_refresh_revocation() {
     let (store, config, key) = fixture();
     let original = seed(&store, &key).await;
     let error = store
-        .update_password(
-            &config,
-            &original,
-            PasswordUpdateRequest {
-                new_password: Zeroizing::new("short".into()),
-                expected_version: 0,
-            },
-            "192.0.2.1",
-        )
+        .update_password(&config, &original, update("short", 0), "192.0.2.1")
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("password_policy"));
@@ -177,18 +222,11 @@ async fn setup_login_change_cli_reset_and_refresh_revocation() {
         assert_eq!(password.version, 0);
     }
     let setup = store
-        .update_password(
-            &config,
-            &original,
-            PasswordUpdateRequest {
-                new_password: Zeroizing::new("first6".into()),
-                expected_version: 0,
-            },
-            "192.0.2.1",
-        )
+        .update_password(&config, &original, update("first6", 0), "192.0.2.1")
         .await
         .unwrap();
     assert!(setup.password.as_ref().unwrap().has_password);
+    assert!(!setup.password.as_ref().unwrap().proof_required);
     assert_eq!(setup.password.as_ref().unwrap().version, 1);
     assert!(
         store
@@ -217,36 +255,54 @@ async fn setup_login_change_cli_reset_and_refresh_revocation() {
         .await
         .unwrap();
     assert_eq!(password_login.password.as_ref().unwrap().version, 1);
+    assert!(password_login.password.as_ref().unwrap().proof_required);
     let session = store
         .resolve_session_by_access_token(&password_login.access_token)
         .await
         .unwrap()
         .unwrap();
     let error = store
-        .update_password(
-            &config,
-            &session,
-            PasswordUpdateRequest {
-                new_password: Zeroizing::new("next06".into()),
-                expected_version: 0,
-            },
-            "192.0.2.1",
-        )
+        .update_password(&config, &session, update("next06", 0), "192.0.2.1")
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("password_changed"));
+    let error = store
+        .update_password(&config, &session, update("next06", 1), "192.0.2.1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("password_proof_required"));
+    assert_eq!(attempts(&*store.conn.lock().await), 2);
     let changed = store
         .update_password(
             &config,
             &session,
             PasswordUpdateRequest {
-                new_password: Zeroizing::new("next06".into()),
-                expected_version: 1,
+                current_password: Some(Zeroizing::new("first6".into())),
+                ..update("next06", 1)
             },
             "192.0.2.1",
         )
         .await
         .unwrap();
+    assert!(changed.password.as_ref().unwrap().proof_required);
+    assert_eq!(changed.password.as_ref().unwrap().version, 2);
+    for token in [&setup.access_token, &password_login.access_token] {
+        assert!(
+            store
+                .resolve_session_by_access_token(token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        store
+            .resolve_session_by_access_token(&changed.access_token)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_password_notices(&*store.conn.lock().await, &["web", "web"]);
     let rotated = store
         .refresh_session(
             &config,
@@ -339,6 +395,7 @@ async fn refresh_preserves_real_email_proof_and_does_not_renew_it() {
         .unwrap();
     let state = refreshed.password.unwrap();
     assert_eq!(state.login_event_id, event);
+    assert!(state.proof_required);
     {
         let conn = store.conn.lock().await;
         let proof: String = conn
@@ -355,19 +412,17 @@ async fn refresh_preserves_real_email_proof_and_does_not_renew_it() {
         .await
         .unwrap()
         .unwrap();
-    let changed = store
+    let error = store
         .update_password(
             &config,
             &session,
-            PasswordUpdateRequest {
-                new_password: Zeroizing::new("long enough password".into()),
-                expected_version: 0,
-            },
+            update("long enough password", 0),
             "192.0.2.1",
         )
         .await
-        .unwrap();
-    assert_eq!(changed.password.unwrap().version, 1);
+        .unwrap_err();
+    assert_eq!(error.code(), Some("password_proof_required"));
+    unchanged(&*store.conn.lock().await, &session, 0);
 }
 
 #[tokio::test]
@@ -580,6 +635,17 @@ async fn legacy_session_versions_are_authoritative() {
         )
         .unwrap();
     }
+    assert!(
+        session_state(&*store.conn.lock().await, &session.session_id)
+            .unwrap()
+            .proof_required
+    );
+    let error = store
+        .update_password(&config, &session, update("valid6", 0), "192.0.2.1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("password_proof_required"));
+    unchanged(&*store.conn.lock().await, &session, 0);
     {
         let conn = store.conn.lock().await;
         conn.execute(
@@ -1187,10 +1253,7 @@ async fn password_change_rejects_missing_or_expired_sessions_and_never_queues_th
     let mut session = seed(&store, &key).await;
     let actual_hash = session.access_token_hash.clone();
     session.access_token_hash = "not-a-real-session".into();
-    let input = || PasswordUpdateRequest {
-        new_password: Zeroizing::new("valid6".into()),
-        expected_version: 0,
-    };
+    let input = || update("valid6", 0);
     assert!(
         store
             .update_password(&config, &session, input(), "192.0.2.1")
@@ -1240,7 +1303,7 @@ async fn password_change_rejects_missing_or_expired_sessions_and_never_queues_th
 }
 
 #[test]
-fn password_update_contract_has_no_current_password_or_email_proof() {
+fn password_update_contract_accepts_optional_proof_and_defaults_to_requiring_it() {
     assert!(
         serde_json::from_value::<PasswordUpdateRequest>(serde_json::json!({
             "newPassword":"valid6", "expectedVersion":0,
@@ -1251,8 +1314,24 @@ fn password_update_contract_has_no_current_password_or_email_proof() {
         serde_json::from_value::<PasswordUpdateRequest>(serde_json::json!({
             "newPassword":"valid6", "expectedVersion":0, "currentPassword":"old password",
         }))
-        .is_err()
+        .is_ok()
     );
+    assert!(serde_json::from_value::<PasswordUpdateRequest>(json!({
+        "newPassword":"valid6", "expectedVersion":0, "emailCode":"123456", "authDeviceId":"browser",
+    })).is_ok());
+    for extra in [
+        json!({"email":"other@example.test"}),
+        json!({"currentPassword":null}),
+    ] {
+        let mut body = json!({"newPassword":"valid6", "expectedVersion":0});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<PasswordUpdateRequest>(body).is_err());
+    }
+    let legacy: PasswordState =
+        serde_json::from_value(json!({"hasPassword":false,"version":0})).unwrap();
+    assert!(legacy.proof_required);
 }
 
 #[test]
@@ -1287,4 +1366,325 @@ fn distributed_attempts_and_persistent_storage_have_bounded_budgets() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn recent_email_login_covers_setup_and_change_but_never_ignores_supplied_proof() {
+    let _hash = HASH_TEST_LOCK.lock().await;
+    let (store, config, key) = fixture();
+    let session = seed(&store, &key).await;
+    assert!(
+        !store
+            .session_status(Some("email-access"))
+            .await
+            .unwrap()
+            .password
+            .unwrap()
+            .proof_required
+    );
+    let setup = store
+        .update_password(&config, &session, update("first6", 0), "ip")
+        .await
+        .unwrap();
+    let session = store
+        .resolve_session_by_access_token(&setup.access_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let wrong = PasswordUpdateRequest {
+        current_password: Some(Zeroizing::new("wrong0".into())),
+        ..update("second", 1)
+    };
+    let error = store
+        .update_password(&config, &session, wrong, "ip")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("current_password_invalid"));
+    let error = store
+        .update_password(&config, &session, with_code("000000", 1), "ip")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("email_code_expired"));
+    let changed = store
+        .update_password(&config, &session, update("second", 1), "ip")
+        .await
+        .unwrap();
+    let state = changed.password.unwrap();
+    assert!(!state.proof_required);
+    assert_eq!(state.version, 2);
+    let session = store
+        .resolve_session_by_access_token(&changed.access_token)
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let conn = store.conn.lock().await;
+        for (offset, required) in [(4, false), (60, true), (-11 * 60, true)] {
+            conn.execute(
+                "UPDATE user_sessions SET email_authenticated_at=?1 WHERE id=?2",
+                params![
+                    (Utc::now() + Duration::seconds(offset)).to_rfc3339(),
+                    session.session_id
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                session_state(&conn, &session.session_id)
+                    .unwrap()
+                    .proof_required,
+                required
+            );
+        }
+    }
+    let error = store
+        .update_password(&config, &session, update("third6", 2), "ip")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("password_proof_required"));
+    let conn = store.conn.lock().await;
+    assert_eq!(attempts(&conn), 4);
+    assert_eq!(status(&conn, &session.email).unwrap().version, 2);
+    assert!(
+        get_session_by_access_hash(&conn, &session.access_token_hash)
+            .unwrap()
+            .is_some()
+    );
+    assert_password_notices(&conn, &["web", "web"]);
+}
+
+#[tokio::test]
+async fn wrong_current_password_costs_one_attempt_and_the_eleventh_is_limited() {
+    let _hash = HASH_TEST_LOCK.lock().await;
+    let (store, config, key) = fixture();
+    let session = seed(&store, &key).await;
+    let original = hash_password(Zeroizing::new("first6".into()))
+        .await
+        .unwrap();
+    {
+        let conn = store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO user_password_credentials VALUES(?1,?2,?3)",
+            params![session.user_id, original, Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    }
+    let wrong = || PasswordUpdateRequest {
+        current_password: Some(Zeroizing::new("incorrect".into())),
+        ..update("second", 0)
+    };
+    let error = store
+        .update_password(&config, &session, wrong(), "ip")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("current_password_invalid"));
+    assert!(matches!(
+        error,
+        AppError::Coded {
+            status: StatusCode::FORBIDDEN,
+            ..
+        }
+    ));
+    {
+        let conn = store.conn.lock().await;
+        assert_eq!(attempts(&conn), 1);
+        for _ in 1..10 {
+            reserve_attempt(
+                &conn,
+                &session.email,
+                "ip",
+                &session.auth_source_id,
+                Utc::now(),
+            )
+            .unwrap();
+        }
+    }
+    let error = store
+        .update_password(&config, &session, wrong(), "ip")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AppError::RateLimited {
+            retry_after_secs: 900,
+            ..
+        }
+    ));
+    let conn = store.conn.lock().await;
+    assert_eq!(attempts(&conn), 10);
+    assert_eq!(status(&conn, &session.email).unwrap().version, 0);
+    assert!(
+        get_session_by_access_hash(&conn, &session.access_token_hash)
+            .unwrap()
+            .is_some()
+    );
+    let same: bool = conn
+        .query_row(
+            "SELECT password_hash=?2 FROM user_password_credentials WHERE user_id=?1",
+            params![session.user_id, original],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(same);
+    assert_password_notices(&conn, &[]);
+}
+
+fn with_code(code: &str, version: i64) -> PasswordUpdateRequest {
+    PasswordUpdateRequest {
+        email_code: Some(Zeroizing::new(code.into())),
+        auth_device_id: Some("browser".into()),
+        ..update("second", version)
+    }
+}
+
+#[tokio::test]
+async fn password_code_is_bound_to_email_and_browser_and_expires() {
+    let _hash = HASH_TEST_LOCK.lock().await;
+    let (store, config, key) = fixture();
+    let session = seed(&store, &key).await;
+    let now = Utc::now();
+    browser_code(
+        &store,
+        &config,
+        "other@example.test",
+        "browser",
+        "123456",
+        now,
+    )
+    .await;
+    browser_code(&store, &config, &session.email, "other", "234567", now).await;
+    browser_code(
+        &store,
+        &config,
+        &session.email,
+        "browser",
+        "345678",
+        now - Duration::seconds(config.auth_code_ttl_secs + 1),
+    )
+    .await;
+    for (code, device) in [
+        ("123456", "browser"),
+        ("234567", "browser"),
+        ("123456", "other"),
+        ("345678", "browser"),
+    ] {
+        let mut input = with_code(code, 0);
+        input.auth_device_id = Some(device.into());
+        let error = store
+            .update_password(&config, &session, input, "ip")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some("email_code_expired"));
+    }
+    {
+        let conn = store.conn.lock().await;
+        unchanged(&conn, &session, 4);
+        conn.execute(
+            "INSERT INTO auth_devices(id,public_key,kind,platform,app_version,status,created_at,last_seen_at)
+             SELECT 'other',public_key||'-other',kind,platform,app_version,status,created_at,last_seen_at
+             FROM auth_devices WHERE id='browser'",
+            [],
+        )
+        .unwrap();
+    }
+    // A browser whose identity was replaced keeps its session, so the code it
+    // asked for with the new identity must still work.
+    let mut input = with_code("234567", 0);
+    input.auth_device_id = Some("other".into());
+    let changed = store
+        .update_password(&config, &session, input, "ip")
+        .await
+        .unwrap();
+    assert_eq!(changed.password.unwrap().version, 1);
+}
+
+#[tokio::test]
+async fn code_consumption_rolls_back_with_conflict_or_notice_then_succeeds_only_once() {
+    let _hash = HASH_TEST_LOCK.lock().await;
+    let (store, config, key) = fixture();
+    let session = seed(&store, &key).await;
+    let old = (Utc::now() - Duration::minutes(11)).to_rfc3339();
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE user_sessions SET email_authenticated_at=?1 WHERE id=?2",
+            params![old, session.session_id],
+        )
+        .unwrap();
+    browser_code(
+        &store,
+        &config,
+        &session.email,
+        "browser",
+        "123456",
+        Utc::now(),
+    )
+    .await;
+    for (attempt, trigger, expected) in [
+        (
+            1,
+            "AFTER UPDATE OF consumed_at ON email_login_challenges BEGIN UPDATE users SET auth_version=auth_version+1; END",
+            Some("password_changed"),
+        ),
+        (
+            2,
+            "BEFORE INSERT ON market_notification_outbox BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+            None,
+        ),
+    ] {
+        store
+            .conn
+            .lock()
+            .await
+            .execute_batch(&format!("CREATE TEMP TRIGGER fail_change {trigger};"))
+            .unwrap();
+        let error = store
+            .update_password(&config, &session, with_code("123456", 0), "ip")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected);
+        let conn = store.conn.lock().await;
+        conn.execute_batch("DROP TRIGGER fail_change").unwrap();
+        unchanged(&conn, &session, attempt);
+        assert!(
+            conn.query_row(
+                "SELECT consumed_at IS NULL FROM email_login_challenges",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+    }
+    let result = store
+        .update_password(&config, &session, with_code("123456", 0), "ip")
+        .await
+        .unwrap();
+    assert!(result.password.as_ref().unwrap().proof_required);
+    let replacement = store
+        .resolve_session_by_access_token(&result.access_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = store
+        .update_password(&config, &replacement, with_code("123456", 1), "ip")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("email_code_expired"));
+    let conn = store.conn.lock().await;
+    assert!(
+        get_session_by_access_hash(&conn, &session.access_token_hash)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(status(&conn, &replacement.email).unwrap().version, 1);
+    let proof: String = conn
+        .query_row(
+            "SELECT email_authenticated_at FROM user_sessions WHERE id=?1",
+            params![replacement.session_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(proof, old);
+    assert_password_notices(&conn, &["web"]);
 }

@@ -81,6 +81,7 @@ try {
   let actor = null;
   let state = {
     hasPassword: false,
+    proofRequired: true,
     version: 0,
     loginEventId: null,
   };
@@ -88,6 +89,7 @@ try {
   let token = 0;
   let otpEvents = 0;
   let codeRequests = 0;
+  let challenge = null;
   let passwordRequests = 0;
   let updates = 0;
   let busyNextSave = false;
@@ -144,6 +146,7 @@ try {
       proof(route, "switch", id);
       actor = saved.find((entry) => entry.id === id);
       assert.ok(actor && id !== expiredId);
+      state.proofRequired = true;
       revision += "s";
       return json(route, result());
     }
@@ -193,14 +196,23 @@ try {
       return json(route, { authDeviceId: "recovered-device" });
     }
     if (path === "/v1/auth/email/request-code") {
+      const { email, authDeviceId } = route.request().postDataJSON();
+      assert.equal(email, actor?.email ?? user.email);
+      assert.ok(authDeviceId);
+      challenge = { email, authDeviceId };
       codeRequests++;
       return json(route, { maskedDestination: "b***@example.test" });
     }
     if (path === "/v1/auth/email/verify-code") {
-      proof(route, "login", route.request().postDataJSON().email);
+      const { email, authDeviceId, code } = route.request().postDataJSON();
+      proof(route, "login", email);
+      assert.deepEqual(challenge, { email, authDeviceId });
+      assert.ok(code === "123456");
+      challenge = null;
       actor = user;
       state = {
         ...state,
+        proofRequired: false,
         loginEventId: `email-${++otpEvents}`,
       };
       return json(route, result());
@@ -243,6 +255,7 @@ try {
       }
       state = {
         ...state,
+        proofRequired: true,
         loginEventId: `password-${passwordRequests}`,
       };
       const response = result();
@@ -259,7 +272,21 @@ try {
       const body = route.request().postDataJSON();
       assert.match(route.request().headers().authorization, /^Bearer access-/);
       assert.equal(body.expectedVersion, state.version);
-      assert.deepEqual(Object.keys(body).sort(), ["expectedVersion", "newPassword"]);
+      assert.equal(route.request().method(), "PUT");
+      if ("currentPassword" in body) {
+        assert.deepEqual(Object.keys(body).sort(), ["currentPassword", "expectedVersion", "newPassword"]);
+        if (!state.hasPassword || body.currentPassword !== credential)
+          return json(route, { code: "current_password_invalid" }, 403);
+      } else if ("emailCode" in body) {
+        assert.deepEqual(Object.keys(body).sort(), ["authDeviceId", "emailCode", "expectedVersion", "newPassword"]);
+        if (!challenge || challenge.email !== actor.email || challenge.authDeviceId !== body.authDeviceId)
+          return json(route, { code: "email_code_expired" }, 403);
+        if (body.emailCode !== "123456")
+          return json(route, { code: "email_code_invalid" }, 403);
+      } else {
+        assert.deepEqual(Object.keys(body).sort(), ["expectedVersion", "newPassword"]);
+        if (state.proofRequired) return json(route, { code: "password_proof_required" }, 403);
+      }
       if (busyNextSave) {
         busyNextSave = false;
         return json(route, { code: "password_busy" }, 503);
@@ -283,6 +310,7 @@ try {
           );
         });
       }
+      if ("emailCode" in body) challenge = null;
       credential = body.newPassword;
       state = { ...state, hasPassword: true, version: state.version + 1 };
       return json(route, result());
@@ -316,6 +344,13 @@ try {
     await page.getByRole("button", { name: user.email }).click();
     await page.getByRole("menuitem", { name: label, exact: true }).click();
   };
+  const checkCodeWidth = async (input) => {
+    await input.fill("123");
+    assert.ok(await input.evaluate((field) => {
+      const body = field.closest(".modal__body");
+      return body && body.scrollWidth <= body.clientWidth && body.scrollLeft === 0;
+    }), "focusing the code at 390px must not cause horizontal scrolling");
+  };
   const verifyOtp = async (form = dialog()) => {
     await form
       .getByRole("textbox", { name: "Email", exact: true })
@@ -323,9 +358,9 @@ try {
     await form
       .getByRole("button", { name: "Send Code", exact: true })
       .click();
-    await form
-      .getByRole("textbox", { name: "Code", exact: true })
-      .fill("123456");
+    const input = form.getByRole("textbox", { name: "Code", exact: true });
+    if (page.viewportSize().width === 390) await checkCodeWidth(input);
+    await input.fill("123456");
   };
   const setNew = async (value) => {
     await dialog().getByLabel("New password", { exact: true }).fill(value);
@@ -439,14 +474,20 @@ try {
   await dialog().waitFor({ state: "hidden" });
   assert.equal(codeRequests, 2, "password login never sends an OTP email");
   await changeMenu("Change login password");
-  assert.equal(await dialog().getByLabel("Current password", { exact: true }).count(), 0);
-  // The notice email never contains the password; the password also confirms
-  // wallet payments.
+  const current = dialog().getByLabel("Current password", { exact: true });
+  assert.equal(await current.getAttribute("autocomplete"), "current-password");
   await dialog()
-    .getByText("the email does not contain it", { exact: false })
+    .getByText("the password is not included", { exact: false })
     .waitFor();
   assert.equal(await dialog().getByText("will include your new password", { exact: false }).count(), 0);
+  await current.fill("incorrect");
   await setNew("next06");
+  await dialog().getByRole("alert").filter({ hasText: "Current password is incorrect." }).waitFor();
+  assert.equal(await current.inputValue(), "");
+  assert.equal(await dialog().getByLabel("New password", { exact: true }).inputValue(), "next06");
+  assert.equal(updates, 2, "wrong password is sent once");
+  await current.fill(credential);
+  await dialog().getByRole("button", { name: "Save password", exact: true }).click();
   await page
     .getByRole("heading", { name: "Password saved", exact: true })
     .waitFor();
@@ -456,8 +497,33 @@ try {
     .click();
   await dialog().waitFor({ state: "hidden" });
   console.log(
-    "PASS signed password login, token rotation, stale-device recovery and two-field password change without old password or OTP",
+    "PASS signed password login, token rotation, stale-device recovery and current password verification",
   );
+
+  await changeMenu("Change login password");
+  await dialog().getByRole("button", { name: "Forgot it? Use an email code", exact: true }).click();
+  assert.equal(await current.count(), 0);
+  assert.equal(codeRequests, 2, "switching proof never sends a code");
+  await dialog().getByRole("button", { name: "Use current password", exact: true }).click();
+  assert.equal(await current.inputValue(), "");
+  await dialog().getByRole("button", { name: "Forgot it? Use an email code", exact: true }).click();
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await dialog().getByRole("button", { name: "Send Code", exact: true }).click();
+  const code = dialog().getByRole("textbox", { name: "Code", exact: true });
+  await dialog().getByLabel("New password", { exact: true }).fill("next07");
+  await dialog().getByLabel("Confirm new password", { exact: true }).fill("next07");
+  await checkCodeWidth(code);
+  await code.fill("123456");
+  assert.equal(updates, 3, "entering the code must not save the password");
+  await dialog().getByRole("button", { name: "Save password", exact: true }).click();
+  await dialog().getByRole("heading", { name: "Password saved", exact: true }).waitFor();
+  assert.equal(challenge, null);
+  assert.equal(state.proofRequired, true);
+  await dialog().getByRole("button", { name: "Close", exact: true }).last().click();
+  await dialog().waitFor({ state: "hidden" });
+  await page.setViewportSize(desktop);
+  console.log("PASS explicit email code request and password change on mobile");
 
   await changeMenu("Logout");
   await page.getByRole("link", { name: "Login", exact: true }).click();
@@ -465,7 +531,9 @@ try {
   await dialog()
     .getByRole("button", { name: "Forgot password?", exact: true })
     .click();
+  await page.setViewportSize({ width: 390, height: 844 });
   await verifyOtp();
+  await page.setViewportSize(desktop);
   await page
     .getByRole("heading", { name: "Change login password", exact: true })
     .waitFor();
@@ -490,8 +558,8 @@ try {
   await dialog().waitFor({ state: "hidden" });
   assert.equal(
     updates,
-    4,
-    "each save emits one mutation, including a failed busy check",
+    6,
+    "each save emits one mutation, including wrong password and busy responses",
   );
   console.log(
     "PASS forgotten-password email recovery and retryable change errors without adding a second verification step",
@@ -605,7 +673,8 @@ try {
     box && box.width <= 375 && box.x >= 0,
     "mobile password dialog fits the viewport",
   );
-  assert.equal(await dialog().getByLabel("当前密码", { exact: true }).count(), 0);
+  assert.equal(await dialog().getByLabel("当前密码", { exact: true }).count(), 1);
+  await dialog().getByRole("button", { name: "忘记了？用邮箱验证码", exact: true }).waitFor();
   assert.deepEqual(
     await dialog().locator('input[autocomplete="new-password"]').evaluateAll(
       (inputs) => inputs.map((input) => input.type),
@@ -614,7 +683,7 @@ try {
   );
   await dialog().getByText("使用 6–128 个字符", { exact: false }).waitFor();
   await dialog()
-    .getByText("通知邮件（不含密码）", { exact: false })
+    .getByText("通知（不含密码）", { exact: false })
     .waitFor();
   assert.equal(await dialog().getByText("新密码明文", { exact: false }).count(), 0);
   await dialog().getByRole("button", { name: "取消", exact: true }).click();
@@ -705,7 +774,7 @@ try {
   await avatar(page, user).waitFor();
   await changeMenu("Logout");
   await page.locator('header a[href="/login/"]').waitFor();
-  state = { hasPassword: false, version: 0, loginEventId: null };
+  state = { hasPassword: false, proofRequired: true, version: 0, loginEventId: null };
   await page.goto(base + "/login/");
   await verifyOtp(page.getByRole("main"));
   await dialog().getByRole("heading", { name: "Set login password", exact: true }).waitFor();
