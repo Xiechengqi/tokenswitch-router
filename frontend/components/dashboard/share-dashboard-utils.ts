@@ -62,7 +62,7 @@ export function shouldOpenRowDrawer(event: React.MouseEvent<HTMLElement>) {
 
 export const UNLIMITED_TOKEN_LIMIT = -1;
 export const UNLIMITED_PARALLEL_LIMIT = -1;
-export const DEFAULT_PARALLEL_LIMIT = 3;
+export const DEFAULT_PARALLEL_LIMIT = 8;
 export const DEFAULT_TOKEN_LIMIT = 100000;
 export const PERMANENT_EXPIRES_AT_ISO = "2099-12-31T23:59:59Z";
 export const CORE_SHARE_APPS = [

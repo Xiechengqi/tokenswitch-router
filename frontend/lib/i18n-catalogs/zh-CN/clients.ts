@@ -1350,6 +1350,7 @@ export default {
  "dashboard.userLimit.note.unknownServiceTier": "这些请求的服务档位无法识别，按标准档计价。",
  "dashboard.userLimit.note.usageStateNotFullyObserved": "部分请求上报的是估算值而非实测 Token 数。",
  "dashboard.userLimit.parallel": "并发",
+ "dashboard.userLimit.parallelCeiling": "Share 总并发为 {limit}，此用户实际最多同时 {limit} 个请求。",
  "dashboard.userLimit.parallelDefault": "留空默认 10",
  "dashboard.userLimit.parallelInvalid": "并发限制请输入 1 到 4,294,967,295 之间的整数。",
  "dashboard.userLimit.parallelScopeHint": "同一 Share 内，用户并发限制由 Claude、Codex 和 Gemini 请求共同占用。",

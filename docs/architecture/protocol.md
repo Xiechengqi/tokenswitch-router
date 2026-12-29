@@ -1361,7 +1361,9 @@ Server 的本地上限默认取 Router 允许的最大档位,使 Router settings
 - Router 必须剥离调用方提供的 `x-user-email` / `x-user-country*` 等旧身份头；Server 推理上下文只接受签名上下文重新注入的 `x-tokenswitch-user-*` 头。
 - Email grant 的 `parallelLimit` 由 Server 统一执行,并在同一 Share 下跨 Claude、Codex、Gemini Surface 共用。Router 的 email inflight 仅用于观测,不得成为第二套授权或限额权威。
 
-本地并发槽位冲突使用 `409 Conflict`,不复用 `429 Too Many Requests`。`429` 仅表示上游限流、RPM/TPM 或时间窗口配额。槽位释放时间未知,并发冲突不得发送虚假的 `Retry-After`。
+本地并发槽位冲突使用 `409 Conflict`,不复用 `429 Too Many Requests`。`429` 仅表示上游限流、RPM/TPM 或时间窗口配额。槽位释放时间未知,并发冲突不得发送虚假的 `Retry-After`。请求尚未发往上游,稍后重试即可成功,因此错误详情固定为 `retryable: true`,Anthropic 另带 `x-should-retry: true`。按日出售的排队超时是例外:等待时间已知,返回 `429` 与 `Retry-After: 5`。
+
+一个 Share 只绑定一个供应商,对外只有 Share 总并发与用户并发两层上限,同时生效,以较小的为准。供应商账号默认只计数不限流,只有平台强制(DeepSeek 网页账号为 2)或 Client 运营者手动配置时才会出现 `provider_account` 冲突。旧版 Client 仍对受管账号默认限 8。
 
 | 稳定错误码 | scope | 执行方 |
 |---|---|---|
@@ -1371,7 +1373,7 @@ Server 的本地上限默认取 Router 允许的最大档位,使 Router settings
 | `tokenswitch_free_share_ip_concurrency_limit_exceeded` | `free_share_ip` | Router 免费 Share IP 池 |
 | `tokenswitch_image_concurrency_limit_exceeded` | `image` | Router 图片任务池 |
 
-所有本地推理错误返回 `x-tokenswitch-error-code`、可用时返回 `x-tokenswitch-error-scope`，并同时返回 `x-tokenswitch-request-id` 与 `x-request-id`。OpenAI/Codex 使用 `error.message/type/code/param/details`；Anthropic 使用 `type=error`、`error.type/message/code/details` 和 `request_id`,本地并发错误附 `x-should-retry: false`；Gemini 使用 HTTP `409`、RPC `ABORTED` 与 `google.rpc.ErrorInfo`。并发详情只公开锁内捕获的 `current/limit`,不得包含用户邮箱。
+所有本地推理错误返回 `x-tokenswitch-error-code`、可用时返回 `x-tokenswitch-error-scope`，并同时返回 `x-tokenswitch-request-id` 与 `x-request-id`。OpenAI/Codex 使用 `error.message/type/code/param/details`；Anthropic 使用 `type=error`、`error.type/message/code/details` 和 `request_id`,本地并发错误附 `x-should-retry: true`；Gemini 使用 HTTP `409`、RPC `ABORTED` 与 `google.rpc.ErrorInfo`。并发详情只公开锁内捕获的 `current/limit`,不得包含用户邮箱。
 
 请求审核由 Router 在鉴权之后、占用并发槽和转发之前执行,覆盖 Share 直连、统一入口(每请求一次)、图片提交和 Gateway(`src/request_moderation/hook.rs`,迁移 0154)。命中时 Router 直接返回 `400`,不发给 Server,统一入口也不切换候选或计入熔断。响应带 `x-tokenswitch-error-code: tokenswitch_content_policy_blocked`、`x-tokenswitch-error-scope: router`、`x-share-router-error: true` 与 `Cache-Control: no-store`。正文按调用协议组织:Claude 与 OpenAI 为 `invalid_request_error`,Gemini 为 `INVALID_ARGUMENT` 加 `ErrorInfo`。`details` 含 `category`、`categoryName`、`requestId` 和 `upstreamSent: false`。规则见 [请求审核方案](../routing/router-request-moderation-plan.md)。
 
@@ -1748,5 +1750,5 @@ Client 只有能确认尚未发往上游时，才可用内部错误头报告 `to
 
 | 响应头 | 值与范围 |
 | --- | --- |
-| `x-tokenswitch-internal-market-load` | `当前占用/并发上限`，如 `7/8`。只报告有独立账号并发上限的受管来源，两个无符号整数，上限为正数。作用域来自本次尝试绑定的安装、池、Share 与配置版本。没有账号标识或上游凭据 |
+| `x-tokenswitch-internal-market-load` | `当前占用/并发上限`，如 `7/8`。两个无符号整数，上限为正数。只报告有独立账号并发上限的受管来源。新版 Client 默认没有此上限，不发送该头，Router 按 Share 总并发计算容量。作用域来自本次尝试绑定的安装、池、Share 与配置版本。没有账号标识或上游凭据 |
 | `x-tokenswitch-internal-market-error` | Client 本地生成的结构化推理错误码或入口容量拒绝码。用于区别授权、Share、账号、安装和模型过滤。Router 独立判断能否安全重试，不能仅凭上游错误正文或资源不足错误重放请求 |

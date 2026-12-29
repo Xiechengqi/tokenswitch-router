@@ -9612,18 +9612,24 @@ fn is_text_metric_request(method: &axum::http::Method, path: &str) -> bool {
         && !path.ends_with(":countTokens")
 }
 
+/// A full concurrency limit. Nothing was sent and a slot frees up on its own,
+/// so every caller may try again. `queued` marks a turn in the daily-quota
+/// queue: only that has a known wait, and only that answers 429. A plain full
+/// limit stays 409, which agents retry by themselves and which never looks
+/// like an upstream rate limit.
+#[allow(clippy::too_many_arguments)]
 fn llm_concurrency_response(
     app: &str,
     code: &'static str,
     scope: &'static str,
     exceeded: ConcurrencyLimitExceeded,
-    retryable: bool,
+    queued: bool,
     request_id: &str,
     message: String,
     capture: Option<&ShareErrorCapture>,
 ) -> Response {
     let ConcurrencyLimitExceeded { current, limit } = exceeded;
-    let status = if retryable {
+    let status = if queued {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         StatusCode::CONFLICT
@@ -9637,7 +9643,7 @@ fn llm_concurrency_response(
                 "code": code,
                 "param": Value::Null,
                 "details": {
-                    "retryable": retryable,
+                    "retryable": true,
                     "scope": scope,
                     "current": current,
                     "limit": limit,
@@ -9652,7 +9658,7 @@ fn llm_concurrency_response(
                 "message": message,
                 "code": code,
                 "details": {
-                    "retryable": retryable,
+                    "retryable": true,
                     "scope": scope,
                     "current": current,
                     "limit": limit,
@@ -9664,14 +9670,14 @@ fn llm_concurrency_response(
             "error": {
                 "code": status.as_u16(),
                 "message": message,
-                "status": if retryable { "RESOURCE_EXHAUSTED" } else { "ABORTED" },
+                "status": if queued { "RESOURCE_EXHAUSTED" } else { "ABORTED" },
                 "details": [{
                     "@type": "type.googleapis.com/google.rpc.ErrorInfo",
                     "reason": code.to_ascii_uppercase(),
                     "domain": "tokenswitch",
                     "metadata": {
                         "code": code,
-                        "retryable": retryable.to_string(),
+                        "retryable": "true",
                         "scope": scope,
                         "current": current.to_string(),
                         "limit": limit.to_string(),
@@ -9705,16 +9711,15 @@ fn llm_concurrency_response(
             .insert("x-tokenswitch-request-id", value.clone());
         response.headers_mut().insert("x-request-id", value);
     }
-    if retryable {
+    if queued {
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
     }
     if surface == InferenceSurface::Anthropic {
-        response.headers_mut().insert(
-            "x-should-retry",
-            HeaderValue::from_static(if retryable { "true" } else { "false" }),
-        );
+        response
+            .headers_mut()
+            .insert("x-should-retry", HeaderValue::from_static("true"));
     }
     response
 }
@@ -13612,7 +13617,7 @@ pub(crate) mod tests {
                         .headers()
                         .get("x-should-retry")
                         .and_then(|value| value.to_str().ok()),
-                    Some("false")
+                    Some("true")
                 );
             }
             let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -13623,6 +13628,9 @@ pub(crate) mod tests {
                 body.pointer(pointer).and_then(Value::as_str),
                 Some(expected)
             );
+            if app != "gemini" {
+                assert_eq!(body["error"]["details"]["retryable"], true);
+            }
         }
     }
 
