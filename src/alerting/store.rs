@@ -1675,6 +1675,10 @@ fn sustained(
 }
 
 fn recovery_secs(kind: &str) -> i64 {
+    // One confirmed acceptance is sufficient, even if there is no more traffic.
+    if kind == "platform_email_failing" {
+        return 0;
+    }
     match crate::notification_kinds::flap_suppress_secs_for(kind) {
         0 => CONDITION_RECOVERY_GRACE_SECS,
         seconds => seconds,

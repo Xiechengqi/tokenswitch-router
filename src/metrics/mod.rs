@@ -350,6 +350,7 @@ impl MetricsRegistry {
                     supply.as_deref(),
                     client_metrics_error.as_deref(),
                     &self.run_health.status(),
+                    app_store.platform_email.snapshot(),
                 );
                 alerting.reconcile_metrics(
                     conditions,
@@ -1319,6 +1320,7 @@ fn build_alert_conditions(
     supply: Option<&[market_routes::ModelRefusal]>,
     client_metrics_error: Option<&str>,
     run: &crate::run_health::RunStatus,
+    email: crate::email_health::EmailHealth,
 ) -> AlertConditions {
     let mut conditions = AlertConditions::default();
     // One incident per task: a stop that needs a restart must not stay hidden
@@ -1623,6 +1625,24 @@ fn build_alert_conditions(
             .unavailable
             .insert("token_model_unavailable:router:router".into());
     }
+    if email.firing {
+        push(
+            "platform_email_failing",
+            "critical",
+            "Platform email is failing",
+            "Resend has not accepted consecutive email submissions",
+            serde_json::json!({
+                "since": email.failing_since.map(|t| t.timestamp()),
+                "count": email.consecutive_failures,
+                "reason": email.reason,
+            }),
+        );
+    } else if email.last_accepted_at.is_none() {
+        // A restart (even with a few new failures) is not evidence of recovery.
+        conditions
+            .unavailable
+            .insert("platform_email_failing:router:router".into());
+    }
     if let Some(error) = client_metrics_error {
         push(
             "client_metrics_unavailable",
@@ -1765,6 +1785,7 @@ mod tests {
                 Some(&[]),
                 None,
                 &Default::default(),
+                Default::default(),
             )
         };
         for count in [None, Some(0), Some(19)] {
@@ -1853,6 +1874,7 @@ mod tests {
             Some(&[]),
             None,
             &Default::default(),
+            Default::default(),
         );
         let kinds = conditions
             .firing

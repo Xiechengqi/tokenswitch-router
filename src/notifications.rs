@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::config::{BarkSettings, ClientNotificationSettings, Config, TelegramBotSettings};
 use crate::dynamic_settings::DynamicSettings;
+use crate::email_health::{Outcome, PlatformEmail, Reason};
 use crate::error::AppError;
 use crate::notification_channels::NotificationChannelId;
 use crate::store::AppStore;
@@ -22,7 +23,6 @@ const PRESENCE_RECONCILE_INTERVAL_SECS: u64 = 20;
 const CLAIM_LEASE_SECS: i64 = 90;
 const MAX_BATCHES_PER_CYCLE: usize = 25;
 const MAX_DELIVERY_ATTEMPTS: u32 = 12;
-const RESEND_EMAILS_ENDPOINT: &str = "https://api.resend.com/emails";
 const MAX_DIGEST_CLIENTS: usize = 50;
 pub(crate) const BARK_PAYLOAD_VERSION: i64 = 1;
 pub(crate) const BARK_MAX_BODY_BYTES: usize = 3_000;
@@ -836,6 +836,7 @@ trait NotificationTransport: Send + Sync {
 }
 
 struct EmailNotificationTransport<'a> {
+    platform_email: &'a PlatformEmail,
     http: &'a reqwest::Client,
     api_key: Option<&'a str>,
 }
@@ -862,10 +863,11 @@ impl NotificationTransport for EmailNotificationTransport<'_> {
     }
 
     async fn send(&self, batch: &ClientNotificationBatch) -> Result<String, TransportSendFailure> {
-        send_resend_email(
+        send_resend_email_to(
             self.http,
             self.api_key.expect("validated email API key"),
             batch,
+            self.platform_email,
         )
         .await
         .map_err(TransportSendFailure::Delivery)
@@ -1124,6 +1126,7 @@ struct NotificationChannelRegistry<'a> {
 impl<'a> NotificationChannelRegistry<'a> {
     fn new(
         email_http: &'a reqwest::Client,
+        platform_email: &'a PlatformEmail,
         telegram_http: &'a reqwest::Client,
         bark_http: Option<&'a reqwest::Client>,
         resend_api_key: Option<&'a str>,
@@ -1133,6 +1136,7 @@ impl<'a> NotificationChannelRegistry<'a> {
     ) -> Self {
         let transports: Vec<Box<dyn NotificationTransport + 'a>> = vec![
             Box::new(EmailNotificationTransport {
+                platform_email,
                 http: email_http,
                 api_key: resend_api_key,
             }),
@@ -1257,6 +1261,7 @@ pub async fn run_client_notification_service(
             config.resend_api_key.as_deref(),
             telegram_token,
             &email_http,
+            &store.platform_email,
             &telegram_http,
             bark_http.as_ref(),
             bark_cipher.as_ref(),
@@ -1278,6 +1283,7 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
     resend_api_key: Option<&str>,
     telegram_bot_token: Option<&str>,
     email_http: &reqwest::Client,
+    platform_email: &PlatformEmail,
     telegram_http: &reqwest::Client,
     bark_http: Option<&reqwest::Client>,
     bark_cipher: Option<&crate::bark::CredentialCipher>,
@@ -1324,6 +1330,7 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
 
     let registry = NotificationChannelRegistry::new(
         email_http,
+        platform_email,
         telegram_http,
         bark_http,
         resend_api_key,
@@ -1687,19 +1694,11 @@ pub(crate) struct DeliveryFailure {
     pub failure_details: Option<serde_json::Value>,
 }
 
-async fn send_resend_email(
-    http: &reqwest::Client,
-    api_key: &str,
-    batch: &ClientNotificationBatch,
-) -> Result<String, DeliveryFailure> {
-    send_resend_email_to(http, api_key, batch, RESEND_EMAILS_ENDPOINT).await
-}
-
 async fn send_resend_email_to(
     http: &reqwest::Client,
     api_key: &str,
     batch: &ClientNotificationBatch,
-    endpoint: &str,
+    platform_email: &PlatformEmail,
 ) -> Result<String, DeliveryFailure> {
     send_resend_frozen_email_to(
         http,
@@ -1713,27 +1712,20 @@ async fn send_resend_email_to(
             reply_to: batch.reply_to.as_deref(),
             idempotency_key: &batch.idempotency_key,
         },
-        endpoint,
+        platform_email,
     )
     .await
-}
-
-pub(crate) async fn send_resend_frozen_email(
-    http: &reqwest::Client,
-    api_key: &str,
-    envelope: FrozenEmailEnvelope<'_>,
-) -> Result<String, DeliveryFailure> {
-    send_resend_frozen_email_to(http, api_key, envelope, RESEND_EMAILS_ENDPOINT).await
 }
 
 pub(crate) async fn send_resend_frozen_email_to(
     http: &reqwest::Client,
     api_key: &str,
     envelope: FrozenEmailEnvelope<'_>,
-    endpoint: &str,
+    platform_email: &PlatformEmail,
 ) -> Result<String, DeliveryFailure> {
+    let unreachable = || platform_email.record(Outcome::Failed(Reason::Unreachable));
     let response = http
-        .post(endpoint)
+        .post(platform_email.endpoint())
         .bearer_auth(api_key)
         .header("Idempotency-Key", envelope.idempotency_key)
         .json(&ResendEmailRequest {
@@ -1746,6 +1738,11 @@ pub(crate) async fn send_resend_frozen_email_to(
         })
         .send()
         .await
+        .inspect_err(|error| {
+            if !error.is_builder() {
+                unreachable();
+            }
+        })
         .map_err(|error| DeliveryFailure {
             retryable: error.is_timeout() || error.is_connect() || error.is_request(),
             retry_at: None,
@@ -1761,28 +1758,34 @@ pub(crate) async fn send_resend_frozen_email_to(
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, Utc::now()));
-    let body = response.text().await.map_err(|error| DeliveryFailure {
-        // A successful response may already represent an accepted email. The
-        // fixed idempotency key makes this retry safe.
-        retryable: true,
-        retry_at: None,
-        message: format!("read Resend response failed after HTTP {status}: {error}"),
-        failure_code: None,
-        failure_hint: None,
-        failure_details: None,
-    })?;
+    let body = response
+        .text()
+        .await
+        .inspect_err(|_| unreachable())
+        .map_err(|error| DeliveryFailure {
+            // A successful response may already represent an accepted email. The
+            // fixed idempotency key makes this retry safe.
+            retryable: true,
+            retry_at: None,
+            message: format!("read Resend response failed after HTTP {status}: {error}"),
+            failure_code: None,
+            failure_hint: None,
+            failure_details: None,
+        })?;
 
     if status.is_success() {
-        let value: serde_json::Value =
-            serde_json::from_str(&body).map_err(|error| DeliveryFailure {
+        let value: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
+            unreachable();
+            DeliveryFailure {
                 retryable: true,
                 retry_at: None,
                 message: format!("parse successful Resend response failed: {error}"),
                 failure_code: None,
                 failure_hint: None,
                 failure_details: None,
-            })?;
-        return value
+            }
+        })?;
+        let id = value
             .get("id")
             .and_then(serde_json::Value::as_str)
             .filter(|id| !id.trim().is_empty())
@@ -1795,6 +1798,12 @@ pub(crate) async fn send_resend_frozen_email_to(
                 failure_hint: None,
                 failure_details: None,
             });
+        platform_email.record(if id.is_ok() {
+            Outcome::Accepted
+        } else {
+            Outcome::Failed(Reason::Unreachable)
+        });
+        return id;
     }
 
     let error_name = serde_json::from_str::<serde_json::Value>(&body)
@@ -1804,8 +1813,12 @@ pub(crate) async fn send_resend_frozen_email_to(
                 .get("name")
                 .and_then(|name| name.as_str())
                 .map(str::to_string)
-        })
-        .map(|name| sanitize_delivery_error(&name));
+        });
+    platform_email.record(Outcome::rejected(
+        status.as_u16(),
+        error_name.as_deref().unwrap_or_default(),
+    ));
+    let error_name = error_name.map(|name| sanitize_delivery_error(&name));
     let retryable = status.as_u16() == 408
         || status.as_u16() == 425
         || status.as_u16() == 429
@@ -2691,7 +2704,7 @@ fn html_escape(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Arc;
@@ -2894,6 +2907,46 @@ mod tests {
         (format!("http://{address}/emails"), requests, task)
     }
 
+    pub(crate) async fn rejecting_resend() -> (Arc<PlatformEmail>, tokio::task::JoinHandle<()>) {
+        let (endpoint, _, server) = start_mock_resend(
+            StatusCode::FORBIDDEN,
+            r#"{"name":"suspended_api_key","message":"private@example.test re_secret provider_details"}"#,
+            None,
+        ).await;
+        (Arc::new(PlatformEmail::mock(&endpoint)), server)
+    }
+
+    #[tokio::test]
+    async fn client_notifications_record_one_submission_and_ignore_the_error_message() {
+        let (platform, server) = rejecting_resend().await;
+        let transport = EmailNotificationTransport {
+            http: &reqwest::Client::new(),
+            api_key: Some("re_test"),
+            platform_email: &platform,
+        };
+        assert!(transport.send(&test_batch()).await.is_err());
+        server.abort();
+        assert_eq!(platform.snapshot().consecutive_failures, 1);
+        assert_eq!(platform.snapshot().reason, Some(Reason::Credentials));
+    }
+
+    #[tokio::test]
+    async fn unreadable_acceptance_is_a_single_failure_without_recovery() {
+        for body in ["unreadable", r#"{"id":""}"#] {
+            let (endpoint, _, server) = start_mock_resend(StatusCode::OK, body, None).await;
+            let platform = PlatformEmail::mock(&endpoint);
+            let error =
+                send_resend_email_to(&reqwest::Client::new(), "re_test", &test_batch(), &platform)
+                    .await
+                    .unwrap_err();
+            server.abort();
+            assert!(error.retryable);
+            assert_eq!(platform.snapshot().consecutive_failures, 1);
+            assert_eq!(platform.snapshot().reason, Some(Reason::Unreachable));
+            assert!(platform.snapshot().last_accepted_at.is_none());
+        }
+    }
+
     async fn start_mock_bark() -> (
         String,
         Arc<Mutex<Vec<serde_json::Value>>>,
@@ -3015,6 +3068,7 @@ mod tests {
             None,
             None,
             &http,
+            &PlatformEmail::default(),
             &http,
             Some(&http),
             None,
@@ -3073,6 +3127,7 @@ mod tests {
             Some("resend-key"),
             Some("bot-token"),
             &http,
+            &PlatformEmail::default(),
             &http,
             Some(&http),
             None,
@@ -3125,6 +3180,7 @@ mod tests {
             Some("resend-key"),
             None,
             &http,
+            &PlatformEmail::default(),
             &http,
             Some(&http),
             None,
@@ -3803,10 +3859,14 @@ mod tests {
     async fn resend_success_returns_provider_message_id() {
         let (endpoint, requests, server) =
             start_mock_resend(StatusCode::OK, r#"{"id":"email_123"}"#, None).await;
-        let result =
-            send_resend_email_to(&reqwest::Client::new(), "re_test", &test_batch(), &endpoint)
-                .await
-                .unwrap();
+        let result = send_resend_email_to(
+            &reqwest::Client::new(),
+            "re_test",
+            &test_batch(),
+            &PlatformEmail::mock(&endpoint),
+        )
+        .await
+        .unwrap();
         server.abort();
         assert_eq!(result, "email_123");
         let requests = requests.lock().await;
@@ -3826,10 +3886,14 @@ mod tests {
         )
         .await;
         let before = Utc::now();
-        let failure =
-            send_resend_email_to(&reqwest::Client::new(), "re_test", &test_batch(), &endpoint)
-                .await
-                .unwrap_err();
+        let failure = send_resend_email_to(
+            &reqwest::Client::new(),
+            "re_test",
+            &test_batch(),
+            &PlatformEmail::mock(&endpoint),
+        )
+        .await
+        .unwrap_err();
         server.abort();
         assert!(failure.retryable);
         let retry_at = failure.retry_at.expect("Retry-After parsed");
@@ -3849,7 +3913,7 @@ mod tests {
             &reqwest::Client::new(),
             "re_test",
             &test_batch(),
-            &endpoint_500,
+            &PlatformEmail::mock(&endpoint_500),
         )
         .await
         .unwrap_err();
@@ -3866,7 +3930,7 @@ mod tests {
             &reqwest::Client::new(),
             "re_test",
             &test_batch(),
-            &endpoint_400,
+            &PlatformEmail::mock(&endpoint_400),
         )
         .await
         .unwrap_err();
@@ -3879,10 +3943,14 @@ mod tests {
         let body = r#"{"name":"validation_ops@example.com","message":"recipient ops@example.com rejected sender noreply@example.com; contact audit@vendor.test"}"#;
         let (endpoint, _requests, server) =
             start_mock_resend(StatusCode::BAD_REQUEST, body, None).await;
-        let failure =
-            send_resend_email_to(&reqwest::Client::new(), "re_test", &test_batch(), &endpoint)
-                .await
-                .unwrap_err();
+        let failure = send_resend_email_to(
+            &reqwest::Client::new(),
+            "re_test",
+            &test_batch(),
+            &PlatformEmail::mock(&endpoint),
+        )
+        .await
+        .unwrap_err();
         server.abort();
 
         for address in [
@@ -3913,13 +3981,15 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
         let batch = test_batch();
+        let platform = PlatformEmail::mock(&endpoint);
         for _ in 0..2 {
-            let failure = send_resend_email_to(&client, "re_test", &batch, &endpoint)
+            let failure = send_resend_email_to(&client, "re_test", &batch, &platform)
                 .await
                 .unwrap_err();
             assert!(failure.retryable);
         }
         server.abort();
+        assert_eq!(platform.snapshot().consecutive_failures, 2);
         let requests = requests.lock().await;
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0], requests[1]);

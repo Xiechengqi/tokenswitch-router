@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::notifications::{
     FrozenEmailEnvelope, NotificationTemplateContext, retry_delay_secs, sanitize_delivery_error,
-    send_resend_frozen_email,
+    send_resend_frozen_email_to,
 };
 use crate::store::AppStore;
 
@@ -181,7 +181,7 @@ pub async fn run_client_chat_email_service(store: AppStore, config: Config) -> a
     }
 }
 
-async fn run_chat_email_cycle(
+pub(crate) async fn run_chat_email_cycle(
     store: &AppStore,
     config: &Config,
     template: &NotificationTemplateContext,
@@ -240,7 +240,7 @@ async fn run_chat_email_cycle(
             reply_to: delivery.reply_to.as_deref(),
             idempotency_key: &delivery.idempotency_key,
         };
-        match send_resend_frozen_email(http, api_key, envelope).await {
+        match send_resend_frozen_email_to(http, api_key, envelope, &store.platform_email).await {
             Ok(provider_message_id) => {
                 store
                     .mark_client_chat_delivery_sent(

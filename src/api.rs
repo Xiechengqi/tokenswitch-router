@@ -11264,7 +11264,7 @@ async fn admin_user_notification_channel_test(
             },
             &session.email,
             &dashboard_url,
-            None,
+            &state.store.platform_email,
         )
         .await
     } else {

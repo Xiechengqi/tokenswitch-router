@@ -1590,6 +1590,8 @@ mod tests {
     }
 
     fn host_alerts(host: &HostMetricsStatus, average: Option<f64>) -> AlertConditions {
+        let mut email = crate::email_health::EmailHealth::default();
+        email.observe(crate::email_health::Outcome::Accepted, chrono::Utc::now());
         crate::metrics::build_alert_conditions(
             host,
             average,
@@ -1599,6 +1601,7 @@ mod tests {
             Some(&[]),
             None,
             &Default::default(),
+            email,
         )
     }
 
@@ -1616,6 +1619,7 @@ mod tests {
             Some(&[]),
             None,
             run,
+            Default::default(),
         );
         store
             .reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
@@ -1765,6 +1769,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn platform_email_stays_open_across_idle_time_and_restart_until_acceptance() {
+        use crate::email_health::{EmailHealth, Outcome, Reason};
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("email.db"));
+        let tick = |now, email| {
+            let conditions = crate::metrics::build_alert_conditions(
+                &host_sample(now, 0),
+                Some(25.0),
+                &Default::default(),
+                None,
+                &Default::default(),
+                Some(&[]),
+                None,
+                &Default::default(),
+                email,
+            );
+            store.reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
+        };
+        let at = |t| chrono::DateTime::from_timestamp(t, 0).unwrap();
+        let mut email = EmailHealth::default();
+        email.observe(Outcome::rejected(401, "validation_error"), at(90));
+        assert!(tick(90, email).await.unwrap().is_empty());
+        email.observe(Outcome::rejected(403, "suspended_api_key"), at(100));
+        let opened = tick(100, email).await.unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].transition, "firing");
+        assert_eq!(opened[0].details["since"], 90);
+        assert_eq!(opened[0].details["count"], 2);
+        let current = || store.incident(opened[0].incident_id.clone());
+        assert!(tick(700, email).await.unwrap().is_empty());
+        let active = current().await.unwrap().unwrap();
+        assert_eq!(active.fingerprint, "platform_email_failing:router:router");
+        assert_eq!(active.severity, "critical");
+        assert_eq!(active.status, "firing");
+        assert_eq!(active.details["reason"], "credentials");
+        assert!(active.details["evaluation"].is_null());
+
+        let mut restarted = EmailHealth::default();
+        for now in [710, 720, 780] {
+            if now > 710 {
+                restarted.observe(Outcome::Failed(Reason::Unreachable), at(now));
+            }
+            assert!(tick(now, restarted).await.unwrap().is_empty());
+            let active = current().await.unwrap().unwrap();
+            assert_eq!(active.status, "firing");
+            assert_eq!(active.details["evaluation"], "unavailable");
+        }
+        restarted.observe(Outcome::Failed(Reason::Unreachable), at(1020));
+        assert!(tick(1020, restarted).await.unwrap().is_empty());
+        let active = current().await.unwrap().unwrap();
+        assert_eq!(active.details["reason"], "unreachable");
+        assert_eq!(active.details["count"], 3);
+        assert!(active.details["evaluation"].is_null());
+        restarted.observe(Outcome::Accepted, at(1021));
+        let closed = tick(1030, restarted).await.unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].transition, "resolved");
+        assert_eq!(closed[0].incident_id, opened[0].incident_id);
+    }
+
+    #[tokio::test]
     async fn supply_has_one_warning_and_requires_five_observed_minutes_to_resolve() {
         use crate::metrics::market_routes::tests::decision;
         let dir = TestDirectory::new().unwrap();
@@ -1790,6 +1855,7 @@ mod tests {
                 rows,
                 None,
                 &Default::default(),
+                Default::default(),
             );
             store.reconcile_conditions("metrics".into(), conditions, now, 300, Default::default())
         };

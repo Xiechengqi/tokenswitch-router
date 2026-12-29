@@ -21,6 +21,7 @@ mod ctl_client;
 mod db;
 mod debug_capture;
 mod dynamic_settings;
+mod email_health;
 mod embed_usage;
 mod error;
 mod fd;

@@ -129,6 +129,11 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
             return;
         }
         "router_task_stopped" => return,
+        "platform_email_failing" => {
+            copy.summary_zh = "Resend 已重新接收平台邮件。".into();
+            copy.summary_en = "Resend is accepting platform email again.".into();
+            return;
+        }
         "token_model_unavailable" => {
             copy.summary_zh = "买家请求不再因为没有卖家被拒。".into();
             copy.summary_en = "Requests are no longer being refused for lack of a seller.".into();
@@ -282,7 +287,66 @@ fn exit_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
     }
 }
 
+// Only display our own descriptions, never a provider string from the facts.
+fn email_reason(
+    facts: &serde_json::Value,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    use crate::email_health::Reason;
+    match serde_json::from_value(facts["reason"].clone()) {
+        Ok(Reason::Credentials) => (
+            "发信密钥无效或权限不足。",
+            "The sending key is invalid or lacks permission.",
+            "请更换 Resend 密钥。",
+            "Replace the Resend API key.",
+        ),
+        Ok(Reason::Domain) => (
+            "发件域名未验证或发件地址无效。",
+            "The sending domain is unverified or the sender address is invalid.",
+            "请核对发件地址，在 Resend 验证发件域名。",
+            "Check the sender address and verify the domain in Resend.",
+        ),
+        Ok(Reason::Quota) => (
+            "发信额度已用完。",
+            "The email quota is exhausted.",
+            "请升级 Resend 套餐或等待额度重置。",
+            "Upgrade the Resend plan or wait for the quota to reset.",
+        ),
+        Ok(Reason::Unreachable) | Err(_) => (
+            "邮件服务暂时不可用。",
+            "The email service is unavailable.",
+            "请检查服务器网络和 Resend 状态页。",
+            "Check the server network and the Resend status page.",
+        ),
+    }
+}
+
+fn email_action(
+    entry: &notification_kinds::NoticeKind,
+    facts: &serde_json::Value,
+) -> (String, String) {
+    let (_, _, zh, en) = email_reason(facts);
+    (
+        format!("{zh}{}", entry.copy.action_zh.unwrap_or_default()),
+        format!("{en} {}", entry.copy.action_en.unwrap_or_default()),
+    )
+}
+
+// In-app views have only a summary. Outbound channels render the action separately.
 pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
+    let mut copy = alert_summary(kind, title, state, facts);
+    if kind == "platform_email_failing"
+        && state != "resolved"
+        && let Some(entry) = notification_kinds::describe(kind)
+    {
+        let (zh, en) = email_action(entry, facts);
+        copy.summary_zh.push_str(&zh);
+        copy.summary_en.push(' ');
+        copy.summary_en.push_str(&en);
+    }
+    copy
+}
+
+fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let resolved = state == "resolved";
     let kind = match kind {
         "client_offline" if resolved && facts["reason"] == "installation_removed" => {
@@ -342,6 +406,20 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
                     }
                 }
             }
+        }
+    } else if kind == "platform_email_failing" {
+        if let (Some(entry), Some(since), Some(count)) = (
+            entry,
+            facts["since"]
+                .as_i64()
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0)),
+            facts["count"].as_u64(),
+        ) {
+            let (zh, en, _, _) = email_reason(facts);
+            let mut data = serde_json::json!({"since":since.format("%Y-%m-%d %H:%M UTC").to_string(), "count":count, "reason":zh});
+            copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, &data);
+            data["reason"] = en.into();
+            copy.summary_en = notification_kinds::fill(entry.copy.summary_en, &data);
         }
     } else if kind == "token_model_unavailable"
         && let (Some(model), Some(count), Some(refused)) = (
@@ -517,7 +595,7 @@ impl ComposedNotice {
             title_en,
             summary_zh,
             summary_en,
-        } = alert_copy(kind, raw_title, state, facts);
+        } = alert_summary(kind, raw_title, state, facts);
         let actionable = registered.filter(|_| {
             state != "resolved"
                 && !(kind == "router_task_stopped"
@@ -525,6 +603,20 @@ impl ComposedNotice {
                         .as_str()
                         .is_some_and(crate::run_health::auto_restart))
         });
+        let (action_zh, action_en) =
+            if let Some(entry) = actionable.filter(|e| e.kind == "platform_email_failing") {
+                let (zh, en) = email_action(entry, facts);
+                (Some(zh), Some(en))
+            } else {
+                (
+                    actionable
+                        .and_then(|e| e.copy.action_zh)
+                        .map(str::to_string),
+                    actionable
+                        .and_then(|e| e.copy.action_en)
+                        .map(str::to_string),
+                )
+            };
         Self {
             level,
             kind: kind.to_string(),
@@ -533,15 +625,14 @@ impl ComposedNotice {
             title_en,
             summary_zh,
             summary_en,
-            action_zh: actionable
-                .and_then(|e| e.copy.action_zh)
-                .map(str::to_string),
-            action_en: actionable
-                .and_then(|e| e.copy.action_en)
-                .map(str::to_string),
+            action_zh,
+            action_en,
             facts: if matches!(
                 kind,
-                "token_model_unavailable" | "router_unexpected_exit" | "router_task_stopped"
+                "token_model_unavailable"
+                    | "platform_email_failing"
+                    | "router_unexpected_exit"
+                    | "router_task_stopped"
             ) {
                 Vec::new()
             } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
@@ -1024,6 +1115,71 @@ mod tests {
         assert_eq!(done.summary_zh, "充值对账已恢复。");
         assert_eq!(done.summary_en, "Top-up reconciliation is running again.");
         assert!(done.action_en.is_none() && done.action_zh.is_none());
+    }
+
+    #[test]
+    fn platform_email_alerts_are_bilingual_actionable_and_exclude_private_details() {
+        let kind = "platform_email_failing";
+        for (reason, zh, en) in [
+            (
+                "credentials",
+                "更换 Resend 密钥",
+                "Replace the Resend API key",
+            ),
+            ("domain", "验证发件域名", "verify the domain"),
+            ("quota", "等待额度重置", "quota to reset"),
+            ("unreachable", "Resend 状态页", "Resend status page"),
+        ] {
+            let facts = json!({"since": 1767225600, "count": 7, "reason": reason,
+                "recipient":"private@example.test","key":"re_secret","message":"provider_details"});
+            let notice = ComposedNotice::for_alert(
+                kind,
+                "",
+                "firing",
+                &facts,
+                String::new(),
+                0,
+                String::new(),
+                String::new(),
+            );
+            assert_eq!(notice.level, NoticeLevel::Action);
+            assert_eq!(notice.title_zh, "平台邮件发不出去");
+            assert_eq!(notice.title_en, "Platform email is failing");
+            assert!(notice.facts.is_empty());
+            assert!(
+                notice.summary_zh.contains("连续 7 次") && notice.summary_zh.contains("验证码登录")
+            );
+            assert!(
+                notice.summary_en.contains("All 7 send attempts")
+                    && notice.summary_en.contains("Sign-in codes")
+            );
+            let action_zh = notice.action_zh.as_deref().unwrap();
+            let action_en = notice.action_en.as_deref().unwrap();
+            assert!(action_zh.contains(zh) && action_zh.contains("测试邮件"));
+            assert!(action_en.contains(en) && action_en.contains("test email"));
+            let copy = alert_copy(kind, "", "firing", &facts);
+            assert!(copy.summary_zh.contains(action_zh));
+            assert!(copy.summary_en.contains(action_en));
+            for text in [&copy.summary_zh, &copy.summary_en] {
+                assert!(text.contains("2026-01-01 00:00 UTC"));
+            }
+            for text in [
+                &notice.title_zh,
+                &notice.title_en,
+                &copy.summary_zh,
+                &copy.summary_en,
+                &notice.bark_body(),
+                &notice.telegram_markdown(),
+            ] {
+                for forbidden in ["{", "null", "@", "re_secret", "provider_details", "。 "] {
+                    assert!(!text.contains(forbidden));
+                }
+            }
+        }
+        let resolved = resolved_notice(kind, json!({}));
+        assert!(resolved.summary_zh.contains("重新接收"));
+        assert!(resolved.summary_en.contains("accepting"));
+        assert!(resolved.action_zh.is_none() && resolved.action_en.is_none());
     }
 
     #[test]

@@ -830,7 +830,7 @@ async fn deliver_one_notice(
     };
     let envelope = &notice.envelope;
     let idempotency = format!("router-password-{}", notice.id);
-    let sent = crate::notifications::send_resend_frozen_email(
+    let sent = crate::notifications::send_resend_frozen_email_to(
         http,
         key,
         crate::notifications::FrozenEmailEnvelope {
@@ -842,6 +842,7 @@ async fn deliver_one_notice(
             reply_to: envelope.reply_to.as_deref(),
             idempotency_key: &idempotency,
         },
+        &store.platform_email,
     )
     .await;
     let conn = store.conn.lock().await;
