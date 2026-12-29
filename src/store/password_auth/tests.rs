@@ -786,6 +786,7 @@ async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
         &second,
         Err(crate::notifications::DeliveryFailure {
             retryable: true,
+            platform_rejected: false,
             retry_at: None,
             message: "sensitive transport diagnostics".into(),
             failure_code: None,
@@ -981,6 +982,7 @@ async fn password_notice_secrets_are_cleared_on_supersession_permanent_failure_a
                 &notice,
                 Err(crate::notifications::DeliveryFailure {
                     retryable: false,
+                    platform_rejected: false,
                     retry_at: None,
                     message: "provider echoed secret<&>".into(),
                     failure_code: None,
