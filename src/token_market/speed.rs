@@ -196,8 +196,8 @@ async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<Speed
     })
 }
 
-pub(super) fn start(store: AppStore) {
-    tokio::spawn(async move {
+pub(super) fn start(store: AppStore, health: &std::sync::Arc<crate::run_health::RunHealth>) {
+    health.spawn_loop("Token speed metrics", async move {
         loop {
             match collect(&store.conn, now()).await {
                 Ok(book) => {

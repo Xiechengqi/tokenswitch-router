@@ -78,8 +78,8 @@ fn check(event: &str, payload: Value) -> String {
 }
 
 #[test]
-fn all_22_market_events_share_bilingual_content_including_old_snapshots() {
-    let cases: [(&str, Value, &str); 22] = [
+fn market_events_share_bilingual_content_including_old_snapshots() {
+    let cases = [
         (
             "market_access_requested",
             json!({"buyerEmail":"buyer@example.org","productKind":"share","link":"/account/provider-settings/?tab=access#access-request-r"}),
@@ -124,6 +124,13 @@ fn all_22_market_events_share_bilingual_content_including_old_snapshots() {
             "market_alert_matched",
             json!({"market":"share","criteria":{"dailyUsd":30,"provider":"openai"},"lowestPrice":"$6.00","needsApproval":true,"link":"/share-market/?view=shop&dailyUsd=30"}),
             "最低价（30 天） / Lowest price (30 days): $6.00",
+        ),
+        (
+            "token_offer_changed",
+            json!({"items":[{"supplier":"router_verified","model":"astra","modelCount":1,
+                "fromPpm":500000,"toPpm":100000,"atMs":1800000000000_i64,"feeBps":1000,
+                "shares":["studio-pro"]}],"actor":"PRIVATE","explanation":"PRIVATE","privateNote":"PRIVATE"}),
+            "4.5 折变成 0.9 折",
         ),
         (
             "token_listing_stopped",

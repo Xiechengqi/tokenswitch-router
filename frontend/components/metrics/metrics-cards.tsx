@@ -312,8 +312,9 @@ function clockSourceName(url: string) {
   }
 }
 
-export function StatusChip({ status }: { status: MetricsHealth }) {
+export function StatusChip({ status }: { status: MetricsHealth | "loading" }) {
   const { t } = useLocaleText();
+  if (status === "loading") return <Chip size="sm" variant="soft">{t("common.loading")}</Chip>;
   if (status === "unavailable") return <Chip color="warning" size="sm" variant="soft">{t("metrics.unavailable")}</Chip>;
   const color = status === "critical" ? "danger" : status === "warning" ? "warning" : "success";
   const dot = status === "critical" ? "bg-red-500" : status === "warning" ? "bg-amber-500" : "bg-emerald-500";

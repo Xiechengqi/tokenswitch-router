@@ -444,8 +444,28 @@ async fn refused_tools_are_explained_and_never_count_against_a_healthy_share() {
     for _ in 0..4 {
         assert_eq!(f.request().await.status(), StatusCode::OK);
     }
+    assert_eq!(f.quota_attempts().await[0].reason, Some("tools"));
     assert_eq!(f.counts(), vec![5, 4, 0, 0, 0, 0]);
     assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+}
+
+#[test]
+fn only_known_capacity_codes_explain_a_busy_share() {
+    for code in [
+        "tokenswitch_share_concurrency_limit_exceeded",
+        "tokenswitch_provider_account_concurrency_limit_exceeded",
+        "tokenswitch_image_concurrency_limit_exceeded",
+        "tokenswitch_free_share_ip_concurrency_limit_exceeded",
+        "value_quota_busy",
+    ] {
+        assert_eq!(
+            model_route_attempt_reason(Some(code), false, false),
+            Some("busy")
+        );
+    }
+    for code in ["tokenswitch_share_client_banned", "unknown"] {
+        assert_eq!(model_route_attempt_reason(Some(code), false, false), None);
+    }
 }
 
 #[tokio::test]

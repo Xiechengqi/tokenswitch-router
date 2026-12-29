@@ -123,6 +123,17 @@ fn reminder_summary(copy: &mut AlertCopy, secs: u64, open_count: Option<u64>) {
 
 fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
     match kind {
+        "router_unexpected_exit" => {
+            copy.summary_zh = "Router 已稳定运行 10 分钟。".into();
+            copy.summary_en = "Router has been running steadily for 10 minutes.".into();
+            return;
+        }
+        "router_task_stopped" => return,
+        "platform_email_failing" => {
+            copy.summary_zh = "Resend 已重新接收平台邮件。".into();
+            copy.summary_en = "Resend is accepting platform email again.".into();
+            return;
+        }
         "token_model_unavailable" => {
             copy.summary_zh = "买家请求不再因为没有卖家被拒。".into();
             copy.summary_en = "Requests are no longer being refused for lack of a seller.".into();
@@ -165,7 +176,177 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
     }
 }
 
+/// Task identifiers come from the spawn sites, never from exception text.
+pub(crate) fn task_names(name: &str) -> (&str, &str) {
+    match name {
+        crate::run_health::METRICS => ("指标采集", "Metrics collection"),
+        crate::run_health::ALERTING => ("告警服务", "Alert service"),
+        "Market payments" => ("充值对账", "Top-up reconciliation"),
+        "Market notifications" => ("市场通知", "Market notifications"),
+        "Market notification tracking" => ("市场通知跟踪", "Market notification tracking"),
+        "PerPay reconciliation" => ("PerPay 对账", name),
+        "Binance Pay reconciliation" => ("币安支付对账", name),
+        "Payment sweeps" => ("充值漏单检查", "Missed payment checks"),
+        "Voucher maintenance" => ("卡密维护", name),
+        "Earnings settlement" => ("收益结算", name),
+        "Market wallet delivery" => ("市场钱包同步", name),
+        "USD/CNY market FX" => ("美元兑人民币汇率更新", "Exchange rate updates"),
+        "USD tariff delivery" => ("美元费率同步", name),
+        "Token usage comparison" => ("Token 用量比对", name),
+        "Token stop sync" => ("Token 市场停用同步", name),
+        "Token Market maintenance" => ("Token 市场维护", name),
+        "Token route writer" => ("Token 路由记录写入", name),
+        "Token settlement" => ("Token 结算与对账", "Token settlement and reconciliation"),
+        "Token price estimates" => ("Token 价格估算", name),
+        "Token speed metrics" => ("Token 速度统计", name),
+        "Daily quota maintenance" => ("每日额度维护", name),
+        "Market alert scanner" => ("市场到货提醒", "Market availability alerts"),
+        "Server log maintenance" => ("服务器日志维护", name),
+        "Client lifecycle recovery" => ("Client 操作恢复", name),
+        "Debug session cleanup" => ("调试会话清理", name),
+        "moderation event writer" => ("审核事件写入", "Moderation event writer"),
+        "Router federation" => ("Router 联邦同步", name),
+        "Router upgrade recovery" => ("Router 升级恢复", name),
+        "password security notifications" => ("密码安全通知", "Password security notifications"),
+        "local user administration" => ("本地用户管理", "Local user administration"),
+        "cleanup" => ("过期数据清理", "Expired data cleanup"),
+        "database sync" => ("数据库同步", "Database sync"),
+        "IP blacklist logger" => ("IP 黑名单日志", name),
+        "Share request watchdog" => ("Share 请求监控", name),
+        "Agent detection policy" => ("Agent 识别策略更新", "Agent detection policy updates"),
+        "Agent capture writer" => ("Agent 样本写入", name),
+        "Free Share protection" => ("免费 Share 保护", name),
+        "request moderation" => ("请求审核", "Request moderation"),
+        "route health probe" => ("路由健康检查", "Route health checks"),
+        "Share runtime refresh" => ("Share 状态更新", name),
+        "Share catalog refresh" => ("Share 目录更新", name),
+        "Share model health" => ("Share 模型健康检查", name),
+        "Share model health retention" => ("Share 模型健康记录清理", name),
+        "Share request log recovery" => ("Share 请求日志恢复", name),
+        "Share listing usage rollup" => ("Share 挂售用量汇总", name),
+        "Subscription usage" => ("订阅用量统计", name),
+        "Market Provider rank" => ("市场供应商排名", "Market provider ranking"),
+        "Resend usage refresh" => ("Resend 用量更新", name),
+        "clock health" => ("时钟检查", "Clock checks"),
+        "client notifications" => ("Client 通知", "Client notifications"),
+        "telegram bot" => ("Telegram 机器人", "Telegram bot"),
+        "chat email notifications" => ("聊天邮件通知", "Chat email notifications"),
+        "online Client Market" => ("在线 Client 市场", "Online Client Market"),
+        "Share Market" => ("Share 市场", name),
+        _ => (name, name),
+    }
+}
+
+fn task_summary(copy: &mut AlertCopy, name: &str, resolved: bool) {
+    let (zh, en) = task_names(name);
+    (copy.summary_zh, copy.summary_en) = if resolved {
+        (format!("{zh}已恢复。"), format!("{en} is running again."))
+    } else if crate::run_health::auto_restart(name) {
+        (
+            format!("{zh}中断过，已自动重新启动。"),
+            format!("{en} stopped and was restarted automatically."),
+        )
+    } else {
+        (
+            format!("{zh}已停止，需要重启 Router 才能恢复。"),
+            format!("{en} stopped. Restart Router to resume it."),
+        )
+    };
+}
+
+fn exit_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
+    let reboot = facts["hostRebooted"] == true;
+    if let Some(secs) = facts["downtimeSecs"].as_u64() {
+        let (zh, en) = if secs < 60 {
+            let unit = if secs == 1 { "second" } else { "seconds" };
+            (format!("{secs} 秒"), format!("{secs} {unit}"))
+        } else {
+            alert_duration(secs)
+        };
+        if reboot {
+            copy.summary_zh = format!("服务器重启过，Router 停了约 {zh}。");
+            copy.summary_en = format!("The server rebooted. Router was down for about {en}.");
+        } else {
+            copy.summary_zh = format!("Router 上次没有正常停止，停了约 {zh}后重新启动。");
+            copy.summary_en =
+                format!("Router did not shut down normally. It restarted after about {en}.");
+        }
+    } else if reboot {
+        copy.summary_zh = "服务器重启过，Router 已重新启动。".into();
+        copy.summary_en = "Router restarted after the server rebooted.".into();
+    } else {
+        copy.summary_zh = "Router 上次没有正常停止，现已重新启动。".into();
+        copy.summary_en = "Router restarted after an unclean shutdown.".into();
+    }
+    if let Some(count) = facts["count"].as_u64().filter(|n| *n > 1) {
+        copy.summary_zh
+            .push_str(&format!("30 分钟内第 {count} 次异常退出。"));
+        copy.summary_en.push_str(&format!(
+            " Router exited unexpectedly {count} times in 30 minutes."
+        ));
+    }
+}
+
+// Only display our own descriptions, never a provider string from the facts.
+fn email_reason(
+    facts: &serde_json::Value,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    use crate::email_health::Reason;
+    match serde_json::from_value(facts["reason"].clone()) {
+        Ok(Reason::Credentials) => (
+            "发信密钥无效或权限不足。",
+            "The sending key is invalid or lacks permission.",
+            "请更换 Resend 密钥。",
+            "Replace the Resend API key.",
+        ),
+        Ok(Reason::Domain) => (
+            "发件域名未验证或发件地址无效。",
+            "The sending domain is unverified or the sender address is invalid.",
+            "请核对发件地址，在 Resend 验证发件域名。",
+            "Check the sender address and verify the domain in Resend.",
+        ),
+        Ok(Reason::Quota) => (
+            "发信额度已用完。",
+            "The email quota is exhausted.",
+            "请升级 Resend 套餐或等待额度重置。",
+            "Upgrade the Resend plan or wait for the quota to reset.",
+        ),
+        Ok(Reason::Unreachable) | Err(_) => (
+            "邮件服务暂时不可用。",
+            "The email service is unavailable.",
+            "请检查服务器网络和 Resend 状态页。",
+            "Check the server network and the Resend status page.",
+        ),
+    }
+}
+
+fn email_action(
+    entry: &notification_kinds::NoticeKind,
+    facts: &serde_json::Value,
+) -> (String, String) {
+    let (_, _, zh, en) = email_reason(facts);
+    (
+        format!("{zh}{}", entry.copy.action_zh.unwrap_or_default()),
+        format!("{en} {}", entry.copy.action_en.unwrap_or_default()),
+    )
+}
+
+// In-app views have only a summary. Outbound channels render the action separately.
 pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
+    let mut copy = alert_summary(kind, title, state, facts);
+    if kind == "platform_email_failing"
+        && state != "resolved"
+        && let Some(entry) = notification_kinds::describe(kind)
+    {
+        let (zh, en) = email_action(entry, facts);
+        copy.summary_zh.push_str(&zh);
+        copy.summary_en.push(' ');
+        copy.summary_en.push_str(&en);
+    }
+    copy
+}
+
+fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let resolved = state == "resolved";
     let kind = match kind {
         "client_offline" if resolved && facts["reason"] == "installation_removed" => {
@@ -182,7 +363,13 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
         summary_zh: String::new(),
         summary_en: String::new(),
     };
-    if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
+    if kind == "router_unexpected_exit" {
+        exit_summary(&mut copy, facts);
+    } else if kind == "router_task_stopped"
+        && let Some(name) = facts["name"].as_str()
+    {
+        task_summary(&mut copy, name, resolved);
+    } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
         copy.title_zh = "LLM 服务失败率偏高".into();
         copy.title_en = "Elevated LLM service failure rate".into();
         let w = &facts["service"];
@@ -219,6 +406,20 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
                     }
                 }
             }
+        }
+    } else if kind == "platform_email_failing" {
+        if let (Some(entry), Some(since), Some(count)) = (
+            entry,
+            facts["since"]
+                .as_i64()
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0)),
+            facts["count"].as_u64(),
+        ) {
+            let (zh, en, _, _) = email_reason(facts);
+            let mut data = serde_json::json!({"since":since.format("%Y-%m-%d %H:%M UTC").to_string(), "count":count, "reason":zh});
+            copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, &data);
+            data["reason"] = en.into();
+            copy.summary_en = notification_kinds::fill(entry.copy.summary_en, &data);
         }
     } else if kind == "token_model_unavailable"
         && let (Some(model), Some(count), Some(refused)) = (
@@ -394,8 +595,28 @@ impl ComposedNotice {
             title_en,
             summary_zh,
             summary_en,
-        } = alert_copy(kind, raw_title, state, facts);
-        let actionable = registered.filter(|_| state != "resolved");
+        } = alert_summary(kind, raw_title, state, facts);
+        let actionable = registered.filter(|_| {
+            state != "resolved"
+                && !(kind == "router_task_stopped"
+                    && facts["name"]
+                        .as_str()
+                        .is_some_and(crate::run_health::auto_restart))
+        });
+        let (action_zh, action_en) =
+            if let Some(entry) = actionable.filter(|e| e.kind == "platform_email_failing") {
+                let (zh, en) = email_action(entry, facts);
+                (Some(zh), Some(en))
+            } else {
+                (
+                    actionable
+                        .and_then(|e| e.copy.action_zh)
+                        .map(str::to_string),
+                    actionable
+                        .and_then(|e| e.copy.action_en)
+                        .map(str::to_string),
+                )
+            };
         Self {
             level,
             kind: kind.to_string(),
@@ -404,13 +625,15 @@ impl ComposedNotice {
             title_en,
             summary_zh,
             summary_en,
-            action_zh: actionable
-                .and_then(|e| e.copy.action_zh)
-                .map(str::to_string),
-            action_en: actionable
-                .and_then(|e| e.copy.action_en)
-                .map(str::to_string),
-            facts: if kind == "token_model_unavailable" {
+            action_zh,
+            action_en,
+            facts: if matches!(
+                kind,
+                "token_model_unavailable"
+                    | "platform_email_failing"
+                    | "router_unexpected_exit"
+                    | "router_task_stopped"
+            ) {
                 Vec::new()
             } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
                 let service = &facts["service"];
@@ -801,6 +1024,162 @@ mod tests {
             "japan".into(),
             "router.example.com".into(),
         )
+    }
+
+    fn run_notice(kind: &str, state: &str, facts: serde_json::Value) -> ComposedNotice {
+        ComposedNotice::for_alert(
+            kind,
+            "",
+            state,
+            &facts,
+            String::new(),
+            100,
+            String::new(),
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn unexpected_exit_copy_distinguishes_downtime_reboots_and_recovery() {
+        let kind = "router_unexpected_exit";
+        let first = run_notice(kind, "firing", json!({"count":1,"downtimeSecs":7}));
+        assert_eq!(first.title_zh, "Router 异常退出后重新启动");
+        assert_eq!(first.title_en, "Router restarted after an unexpected exit");
+        assert_eq!(
+            first.summary_zh,
+            "Router 上次没有正常停止，停了约 7 秒后重新启动。"
+        );
+        assert!(first.summary_en.contains("about 7 seconds"));
+        assert!(first.action_zh.unwrap().contains("回滚"));
+        assert!(first.action_en.unwrap().contains("roll back"));
+        assert!(first.facts.is_empty());
+        let third = run_notice(kind, "escalated", json!({"count":3}));
+        assert_eq!(
+            third.summary_zh,
+            "Router 上次没有正常停止，现已重新启动。30 分钟内第 3 次异常退出。"
+        );
+        assert!(third.summary_en.contains("3 times in 30 minutes"));
+        assert!(!third.summary_en.contains("seconds"));
+        let reboot = run_notice(
+            kind,
+            "firing",
+            json!({"hostRebooted":true,"downtimeSecs":120}),
+        );
+        assert_eq!(reboot.summary_zh, "服务器重启过，Router 停了约 2 分钟。");
+        assert_eq!(
+            reboot.summary_en,
+            "The server rebooted. Router was down for about 2 minutes."
+        );
+        let resolved = run_notice(kind, "resolved", json!({"durationSecs":630}));
+        assert_eq!(resolved.summary_zh, "Router 已稳定运行 10 分钟。");
+        assert!(resolved.summary_en.contains("for 10 minutes"));
+        assert!(resolved.action_zh.is_none() && resolved.action_en.is_none());
+    }
+
+    #[test]
+    fn task_copy_names_the_task_and_separates_manual_and_automatic_restarts() {
+        let kind = "router_task_stopped";
+        let facts = |name: &str| json!({"name":name,"reason":"panic","stoppedAt":1,"error":"private /path"});
+        let manual = run_notice(kind, "firing", facts("Market payments"));
+        assert_eq!(manual.title_zh, "后台任务已停止");
+        assert_eq!(manual.title_en, "Background task stopped");
+        assert_eq!(
+            manual.summary_zh,
+            "充值对账已停止，需要重启 Router 才能恢复。"
+        );
+        assert_eq!(
+            manual.summary_en,
+            "Top-up reconciliation stopped. Restart Router to resume it."
+        );
+        assert!(manual.facts.is_empty());
+        assert!(!format!("{manual:?}").contains("private"));
+        assert!(manual.action_zh.unwrap().contains("运维 → 服务与版本"));
+        assert!(
+            manual
+                .action_en
+                .unwrap()
+                .contains("Operations → Service & Version")
+        );
+        let auto = run_notice(kind, "firing", facts("operator alerting"));
+        assert_eq!(auto.summary_zh, "告警服务中断过，已自动重新启动。");
+        assert_eq!(
+            auto.summary_en,
+            "Alert service stopped and was restarted automatically."
+        );
+        assert!(auto.action_en.is_none() && auto.action_zh.is_none());
+        let unknown = run_notice(kind, "firing", facts("custom"));
+        assert!(unknown.summary_zh.starts_with("custom已停止"));
+        let mut done = facts("Market payments");
+        done["durationSecs"] = 660.into();
+        let done = run_notice(kind, "resolved", done);
+        assert_eq!(done.summary_zh, "充值对账已恢复。");
+        assert_eq!(done.summary_en, "Top-up reconciliation is running again.");
+        assert!(done.action_en.is_none() && done.action_zh.is_none());
+    }
+
+    #[test]
+    fn platform_email_alerts_are_bilingual_actionable_and_exclude_private_details() {
+        let kind = "platform_email_failing";
+        for (reason, zh, en) in [
+            (
+                "credentials",
+                "更换 Resend 密钥",
+                "Replace the Resend API key",
+            ),
+            ("domain", "验证发件域名", "verify the domain"),
+            ("quota", "等待额度重置", "quota to reset"),
+            ("unreachable", "Resend 状态页", "Resend status page"),
+        ] {
+            let facts = json!({"since": 1767225600, "count": 7, "reason": reason,
+                "recipient":"private@example.test","key":"re_secret","message":"provider_details"});
+            let notice = ComposedNotice::for_alert(
+                kind,
+                "",
+                "firing",
+                &facts,
+                String::new(),
+                0,
+                String::new(),
+                String::new(),
+            );
+            assert_eq!(notice.level, NoticeLevel::Action);
+            assert_eq!(notice.title_zh, "平台邮件发不出去");
+            assert_eq!(notice.title_en, "Platform email is failing");
+            assert!(notice.facts.is_empty());
+            assert!(
+                notice.summary_zh.contains("连续 7 次") && notice.summary_zh.contains("验证码登录")
+            );
+            assert!(
+                notice.summary_en.contains("All 7 send attempts")
+                    && notice.summary_en.contains("Sign-in codes")
+            );
+            let action_zh = notice.action_zh.as_deref().unwrap();
+            let action_en = notice.action_en.as_deref().unwrap();
+            assert!(action_zh.contains(zh) && action_zh.contains("测试邮件"));
+            assert!(action_en.contains(en) && action_en.contains("test email"));
+            let copy = alert_copy(kind, "", "firing", &facts);
+            assert!(copy.summary_zh.contains(action_zh));
+            assert!(copy.summary_en.contains(action_en));
+            for text in [&copy.summary_zh, &copy.summary_en] {
+                assert!(text.contains("2026-01-01 00:00 UTC"));
+            }
+            for text in [
+                &notice.title_zh,
+                &notice.title_en,
+                &copy.summary_zh,
+                &copy.summary_en,
+                &notice.bark_body(),
+                &notice.telegram_markdown(),
+            ] {
+                for forbidden in ["{", "null", "@", "re_secret", "provider_details", "。 "] {
+                    assert!(!text.contains(forbidden));
+                }
+            }
+        }
+        let resolved = resolved_notice(kind, json!({}));
+        assert!(resolved.summary_zh.contains("重新接收"));
+        assert!(resolved.summary_en.contains("accepting"));
+        assert!(resolved.action_zh.is_none() && resolved.action_en.is_none());
     }
 
     #[test]

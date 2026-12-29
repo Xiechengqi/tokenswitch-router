@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useSearchParams } from "next/navigation";
 import { Alert, Button } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -8,7 +9,7 @@ import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { FinanceHoldNotice, useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
 import { publicPages } from "@/lib/public-pages";
 import { useLoginContextKey } from "@/lib/use-login-context";
-import { replaceCurrentSearch } from "@/lib/url-search";
+import { openingSearch, replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
 import { FirstCallGuide, useFirstCall } from "./first-call-guide";
@@ -56,8 +57,9 @@ export function TokenMarket() {
 function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const w = useWords();
   const { t } = useLocaleText();
-  const [params] = React.useState(
-    () => new URLSearchParams(typeof window === "undefined" ? "" : window.location.search),
+  const routed = useSearchParams().toString();
+  const [params] = React.useState(() =>
+    openingSearch("/token-market/", routed, typeof window === "undefined" ? undefined : window.location),
   );
   const [version, bump] = React.useReducer((n) => n + 1, 0);
   // Buying steps first: pick a model, get a key, watch the spending.

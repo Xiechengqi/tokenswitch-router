@@ -408,7 +408,9 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 
 ## 7. 后台任务
 
-`main.rs` 在监听器绑定后拉起以下 `tokio::spawn` 任务:
+Router 拿到进程锁后，`src/run_health.rs` 先读数据目录的 `router-run.json`，再用临时文件改名写入本次启动时间和可用的 Linux 主机启动编号。收到 SIGTERM 或 Ctrl-C 时立即写 `stoppedAt`，所以关停超时被 systemd 强制结束也不算异常退出。首次启动或记录损坏时不推断上次异常退出。读写失败只记日志。
+
+`main.rs` 在监听器绑定后启动下列任务。
 
 | 任务 | 周期 | 职责 |
 |---|---|---|
@@ -450,6 +452,10 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 | `Router upgrade recovery` | 启动后一次 | 自升级重启后确认新实例健康 |
 | `IP blacklist logger` | 600s | 黑名单统计落日志 |
 
+`spawn_background_task` 和独立启动的常驻循环共用任务登记。范围还包括 Token 市场的结算、估价、速度统计、用量比对、停用同步、路由写入及维护，支付服务的子任务，每日额度维护、市场到货提醒、Client 操作恢复、服务器日志维护和首次调试后启动的会话清理。任务在停止信号前返回错误或发生可捕获的 panic 时，登记任务名、时间和原因类别，原文只进日志。正常返回和关停期间的退出不登记。单轮报错后继续工作的任务沿用各自的处理方式。
+
+指标采集（含写入）和告警服务失败后每隔 10 秒重建一次，重建后连续运行 10 分钟就清除该任务的记录。其他任务不自动重跑，以免重复执行未完成的工作。进程重启会清空登记。指标快照的可选字段 `stoppedTasks` 供「指标 → Router」显示任务名和停止时间，无记录时省略。
+
 **关停**:收到 SIGTERM 或 Ctrl-C 后,先向全部后台任务广播停止信号,再停 HTTP 接入并排空最多 30 秒,然后关闭 SSH(最多 15 秒,其中转发任务排空 5 秒);超时的服务任务才会被 abort。随后所有后台任务共用 15 秒期限退出,只有超时者被 abort;Turso 模式最后再做一次 `sync_database()`。
 
 > **已知行为**:后台任务在关停开始时就于下一个 `.await` 处停止。store 方法在业务库锁内同步执行,单次 store 调用的事务不会被切开,但跨多个步骤的工作流仍可能在步骤之间中断,依赖各自的幂等对账在重启后补齐。
@@ -490,6 +496,11 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 `src/alerting/` 使用 metrics SQLite 保存 `alert_incidents`、`alert_transitions`、`alert_deliveries`、`alert_delivery_attempts`、`alert_channel_checks` 和 `alert_source_events`。Fingerprint 保证同一条件同时只有一个活跃事故；Metrics 条件按完整观测集 reconcile，Client presence 则通过业务库 `operator_alert_signal_outbox` 跨库传递，source event ID 同时在两侧去重。
 
 事故状态为 `firing`、`acknowledged`、`silenced`、`resolved`。指标和时钟告警用 `alert_condition_candidates` 持久化连续采样时间。warning 和 info 持续 30 秒才触发。主机 CPU 按最近 5 分钟平均使用率判断，至少覆盖 4 分钟，达到 75% 触发警告。磁盘和内存使用率达到 80% 为警告，分别达到 90% 和 92% 为严重。两者直接触发严重和从警告升级都需持续 30 秒。FD 达到 85% 立即触发严重。这三类连续 15 分钟低于严重线才降回警告，降级不发通知。LLM 服务失败率沿用独立的触发、恢复和重开规则。其余 critical 条件立即触发。
+
+启用指标后，`build_alert_conditions` 在 `metrics` 范围内检查两项运行状态。异常退出全站共用一个事故指纹，后台任务按任务名各开一个，条件消失后按现有规则连续确认 60 秒再关闭。
+
+- `router_unexpected_exit` 在上次记录有 `startedAt`、没有 `stoppedAt` 时触发。每次在新进程启动时计一次，保留最近 30 分钟内的最多 20 次。第 1、2 次为警告，候选时间可跨短暂重启累计。第 3 次起立即触发严重告警或升级同一事故。本次运行满 10 分钟后开始确认恢复。停机时长用本次启动时间减去指标库最后一条主机采样时间估算，缺失或为负时省略。两次主机启动编号都可用且不同时，通知说明服务器重启过。
+- `router_task_stopped` 在登记中有任务时立即触发，级别为 Action。每个任务单独一条，后停的任务不会被先停的盖住。触发详情只包含任务名、停止时间和 `error` 或 `panic`。通知区分自动重建和需要重启 Router 的任务。登记清空后开始确认恢复。任务卡住但未退出时不会触发。
 
 启用指标后，每次采样按模型汇总指标库 `token_route_decisions` 最近 10 分钟的记录。未建单且原因为 `model_temporarily_unavailable` 或 `market_busy` 的请求按 `requests` 累加。某模型在至少两个不同分钟内共被拒至少 3 次，次数不少于同一窗口的不同订单数，且最后一次拒绝晚于最后一次接单（或没有接单），即符合「有模型买不到」的条件。持续 30 秒后，全站只开一条 `metrics` 范围的 `token_model_unavailable:router:router` 警告。受影响的模型变化时只更新详情，按拒绝次数列出前 5 个模型和各自最近一次供应拒绝中最常见的候选原因。此警告不升级、不周期提醒。连续 5 分钟没有模型符合条件才关闭，查询失败会中断恢复计时。没有新请求也可能解除告警，因此恢复通知只说明不再观察到这类拒绝。
 

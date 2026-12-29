@@ -1048,7 +1048,8 @@ async fn reconcile(s: &ServerState, id: &str, op: &str) {
 }
 
 pub(crate) fn spawn_recovery(s: ServerState) {
-    tokio::spawn(async move {
+    let health = s.metrics.run_health.clone();
+    health.spawn_loop("Client lifecycle recovery", async move {
         let mut tick = tokio::time::interval(StdDuration::from_secs(30));
         loop {
             tick.tick().await;

@@ -908,6 +908,8 @@ Dashboard Share、Share 直达页和 Share Market listing 共用只读字段 `av
 - 至少 24 个已观测时段且覆盖率不低于 90% 时 `sufficientCoverage=true`。市场可用率排序优先当前健康且样本充分的 Share，再按已验证可用率与观测数降序排列。当前不可用排在末尾。该投影不参与路由、下架、签约或结算。
 - Share 的 `onlineRate24h` 和 listing 的 `reliability.onlineRate24h` 仍表示隧道在线率。含当前分钟在内的最近 1440 分钟按每分钟最后一次有效观测统计，忽略 unknown。没有观测时以 `observedMinutes24h=0` 识别，界面显示「—」。Client 的在线率口径保持不变。
 
+Dashboard Share 的 `outputTps10mByApp` 是 Share 总吞吐。按 App 汇总最近 10 分钟内完成的文本请求，用实测输出 Token 除以 600 秒，包含所有并发请求。进行中的请求完成后才计入，没有请求的 App 不出现。卡片上的 TTFT 和 TPS 则是最近 10 次请求中单个请求的中位数。
+
 Dashboard Share 与 Share Market listing 同时返回 Router 只读投影 `modelHealthStatus`，包含 `state`、可选的 `appType/model/healthFingerprint/checkedAt/staleAt/statusCode`、`reasonCode` 和最新优先的 `recentResults`。两处使用与自动调度相同的代表 App，不用 Share 主 App、信息最丰富的 App 或隧道在线状态代替模型检查。只读取匹配当前配置、当前资格 epoch、installation、容量池和模型的 v2 immutable observation：最近三次实际检查全失败为 `unavailable`（红），存在失败或 degraded 为 `degraded`（黄），已取得的最近检查全成功为 `healthy`（绿）。恢复时保留最近失败的黄色窗口，直到其退出最近三次；控制面 monitoring gap 与 pending 不算实际成功或失败。最新实际检查满 65 分钟、没有当前证据、配置已切换或不支持探针时为 `unknown`（灰），不得按缺失数据默认绿色。`checkedAt/staleAt` 为 Unix 秒；摘要不包含原始上游错误、账号或凭据。
 
 该监测投影与 Server 的调度容错分开：首个瞬态 429 可以暂时保留调度资格，但检查仍为 failed，不可改写为 success。Router 的 runtime 摘要不能覆盖固定槽已有的 canonical 检查，也不能因省略对应模型而删除其状态；历史上被错误 runtime 摘要覆盖的检查展示按 immutable observation 还原读取，不改写原始证据。模型降级或待验证仅为 service readiness 提示，三次确认失败仍为 `provider_unavailable` 阻断提示；不引入新的调度或限流策略，不修改资金结算。
@@ -1057,7 +1059,7 @@ Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imag
 - RPM 统计窗口内开始的文本推理尝试，TPM 统计窗口内完成的实测 Token。完成时刻优先取因果明确的代理终止时间或签名终态时间，旧日志以开始时间加耗时推算。边界桶按 `bucketSecs` 实际覆盖秒数折算。长流的 Token 一次记入完成桶，无法据此还原流内每秒生成量。
 - Share 仅计 `requestKind=text`、`usageState=observed` 且 `usageEstimated=false` 的实测用量。总量包含输入、输出、实测缓存读写。分项均为零且存在正的 `quotaTokens` 时保留实测总量，分项留空。缓存读写的兼容零值不进入缓存命中率。健康检查、非推理和媒体请求排除在文本统计之外。
 - `usage` 给出 `confirmed`、`pending`、`estimated`、`missing`、`unknown`、有分项的 `breakdown` 和已确认合计 `totalTokens`。无实测时 `tpm` 和 `totalTokens` 返回 `null`，明确零值返回 0。部分覆盖时仅计算已确认总量。无分项时 `inputTpm`、`outputTpm` 返回 `null`。
-- 错误率以可判定服务成功与失败为分母。流在 HTTP 200 后超时仍计服务失败。取消、策略拒绝、待定及未知单列。TTFT 仅统计成功完成的流，TPS 用实测输出除以首 Token 后的秒数。限流与本地并发拒绝互斥，趋势分别读取 `rateLimitPerMinute` 和 `concurrencyPerMinute`。
+- 错误率以可判定服务成功与失败为分母。流在 HTTP 200 后超时仍计服务失败。取消、策略拒绝、待定及未知单列。TTFT 仅统计成功完成的流，TPS 是单个请求的速度，用实测输出除以总耗时。上游可能攒好答案再一次发出，所以不按首 Token 之后的时间算。限流与本地并发拒绝互斥，趋势分别读取 `rateLimitPerMinute` 和 `concurrencyPerMinute`。
 - `substitutionSuccessRate` 按请求模型名与实际模型名的差异统计。`retriedRequests` 和 `failoverSuccessRate` 按统一入口实际转发的重试组及最后一次可判定的服务结果统计，包含同模型跨 Share 重试。旧记录没有尝试组时不推断重试。独立快照和总览的 `inflight` 都是当前推理在途数。
 
 **该命名空间对公网封闭**:`/_share-router/*` 的入站 GET 必须携带合法控制签名,否则返回 404(`authorize_internal_share_router_get`,`src/proxy.rs:8080`)。`/_ctl/*` 在 Gateway 与 Share/Client 入口一律 404,不经路由(`src/proxy.rs:2107, 4206`)。
@@ -1315,7 +1317,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 
 `GET /v1/me/model-routing/traffic?after=<cursor>&instance=<instanceId>`，Session 鉴权，`Cache-Control: no-store`，实现在 `src/model_route_traffic.rs`。
 
-**记录范围：** 返回当前用户经统一入口发出、且已解析出请求模型的推理请求；每次执行记一条事件。不记录直连 Share URL、模型列表、`/test` 诊断，也不记录认证、路径、请求体或缺少模型等更早的拒绝。规则解析阶段被拒的请求（未配置、首选不可用等）记为已结束的事件，带 `statusCode`/`errorCode`，没有 `routeId`。
+**记录范围：** 返回当前用户经统一入口发出、且已解析出请求模型的推理请求。每次执行记一条事件。不记录直连 Share URL、模型列表、`/test` 诊断，也不记录认证、路径、请求体或缺少模型等更早的拒绝。站点内容审核或规则解析阶段被拒的请求记为已结束的事件，带 `statusCode` 和 `errorCode`，没有 `routeId`。请求页按错误码区分审核未通过、没有匹配的规则、权限撤销、接口不支持和 Share 不可用。
 
 **存储与容量：** 只在进程内存中保存，按结束时间保留 15 分钟，仍在进行中的事件一直保留。每个用户最多 200 条；全局最多 20,000 条，满时淘汰事件最多那个用户的最早事件；最多 4,096 个用户，满时不再记录新用户，也不驱逐已有用户。重启后清空，多实例之间互不可见。
 
@@ -1325,13 +1327,18 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - 规则：`appType`、`requestedModel`、`routeId`、`revision`、`matchedWildcard`。
 - Agent：`agentKey`（识别出的 Agent，仅观察时也填写）、`variant`、`conflict`、`matchedLayer`（`agent` / `default`，未命中规则时为 null）、`inherited`、`ruleset`、`observed`（指纹识别出 Agent 但 Owner 模式不是 `route`，未参与选层）。旧 Router 不返回这些字段，客户端按缺省值（null / false / `none`）解析。
 - 进度：`startedAt`、`phase`，以及最终 `statusCode`、`errorCode`。
-- 可选的 `answerEnd` 说明收到 2xx 后的回答结果。`upstream_error` 表示回答到一半失败，`timeout` 表示等待内容超时，`connection_lost` 表示和 Share 的连接断开，`ended_early` 表示协议错误或缺少必要的结束事件。这四种都计入失败，保留原状态码。`client_left` 表示工具先断开（包括等响应头时），不算失败，也不计入成功率分母。答完时省略该字段。旧 Router 缺少该字段时，页面沿用原来的阶段和状态码判断。
+- 可选的 `answerEnd` 说明回答如何结束，保留原状态码。`upstream_error` 表示回答到一半失败，`timeout` 表示等待内容超时，`connection_lost` 表示和 Share 的连接断开，`ended_early` 表示协议错误或缺少必要的结束事件。这四种都算请求和 Share 失败。
+- 收到 2xx 后，`rejected` 表示回答里报错、请求被拒绝，只算请求失败。`too_long` 表示回答达到时长上限而中断，算请求和 Share 失败。两者都不增加或清除「没答完」记录。
+- `client_left` 表示工具先断开（包括等响应头时），不算失败，也不计入成功率分母。答完或无法判定是否答完时省略 `answerEnd`。`incomplete`、`interrupted`、`cancelled` 等流结束信号不生成该字段。缺少该字段时，页面沿用阶段和状态码判断。
 - 落点：`targetShareId`、`position`、`continuedSearch`，以及 `attempts`（与 `/test` saved_route 结构相同，最多 6 项）。
 - `attempts[].reason` 可选。Router 等待响应头超时为 `no_response`，保留 `statusCode: 504`，计入该 Share 的失败数。请求页按这一步的 `durationMs` 显示等待秒数。非流式请求和缩短等待的尝试也标明原因，Client 或上游返回的 504 不标记。
-- 因额度用完返回 403 时为 `quota`，保留 `statusCode: 403`。该次尝试不计入 Share 的失败数。仅因额度切换且最终答完的请求算成功，不进入失败筛选。最终返回 403 的请求仍算失败。缺少 `reason` 的旧记录沿用原判断。
+- `quota` 表示额度用完（403），`tools` 表示不提供请求里的内置工具，`rejected` 表示上游拒绝了请求本身，`own_limit` 表示用户同时发出的请求已达上限。这四种尝试和状态码为 400、413、422 的尝试均不计入 Share 失败数。原因不明时省略 `reason`，旧记录仍可按状态码判断。
+- `busy` 表示正忙、没有空位。收到正忙响应（`outcome: "response"`）算 Share 失败。排队后仍未发出（`outcome: "busy"`）可带 `own_limit` 或 `busy`，和其他跳过项一样，不计入 Share 的转发数和失败数。
 - 耗时：`headersMs`（到最终响应头）、`durationMs`（到正文结束）。
 
-事件不含正文、Key、IP、邮箱或上游错误内容。
+整条请求按最终结果计算成功率。最终失败仍计入成功率分母，并出现在「只看有失败的」里。仅因请求本身或额度问题换到下一份 Share 并成功的请求不进入失败筛选。
+
+新增原因仅供页面显示，不改变路由决策或工具收到的响应。事件不含正文、Key、IP、邮箱或上游错误内容。
 
 **阶段（`phase`）：**
 

@@ -21,7 +21,7 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
         | "share_daily_declined"
         | "share_daily_exit_available" => "查看订阅 / View subscription",
         "share_termination_updated" => "查看退租进度 / View rental termination",
-        "token_unlist_failed" => "查看挂售 / View listings",
+        "token_unlist_failed" | "token_offer_changed" => "查看挂售 / View listings",
         "token_restricted" | "token_released" | "token_dismissed" | "token_refunded"
         | "token_matured" => "查看订单 / View order",
         _ => return None,
@@ -221,6 +221,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             "整租账号已记录私用。请停止使用，买家可以退款退出。".into(),
             "Personal use of the rented account was recorded. Stop using it. The buyer can leave with a refund.".into()),
         "share_termination_updated" => termination(p),
+        "token_offer_changed" => crate::token_market::offer_changes::text(p),
         "token_unlist_failed" => (
             "已停止接新订单，但未能移除授权。请检查挂售并移除授权。".into(),
             "New orders have stopped, but access is still active. Check your listing and remove access.".into()),

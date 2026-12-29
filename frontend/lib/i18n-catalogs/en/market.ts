@@ -370,6 +370,7 @@ export default {
  "marketNotifications.kind.token_claim": "Token order claim",
  "marketNotifications.kind.token_price_blocked": "Token Market price exceeds your cap",
  "marketNotifications.kind.token_price_up": "You paid a higher Token Market price",
+ "marketNotifications.kind.token_offer_changed": "Your Token Market listings changed",
  "marketNotifications.kind.token_listing_resumed": "Share is taking Token Market orders again",
  "marketNotifications.kind.token_listing_stopped": "Share stopped taking Token Market orders",
  "marketNotifications.kind.token_matured": "Token Market claim closed at payout",

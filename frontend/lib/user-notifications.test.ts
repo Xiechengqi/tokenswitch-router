@@ -86,6 +86,18 @@ test("exposure notices use the masked summary and a local key management page", 
   assert.equal(notificationHref({ ...entry, payload: { tokenMarket: true } }), "/token-market/?view=keys");
 });
 
+test("seller price changes open only the selling page and use the localized service notice", () => {
+  const payload = { titleZh: "挂售价格有变化", title: "Listing price changed", summaryZh: "到手从 4.5 折变成 0.9 折。",
+    summaryEn: "Earnings fell from 45% to 9% of list.", href: "https://evil.example", shareId: "someone-else" };
+  const entry = { ...item, category: "service" as const, eventKind: "token_offer_changed", objectKind: "token_offer", payload };
+  assert.equal(notificationHref(entry), "/token-market/?view=selling");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+  for (const locale of ["zh-CN", "en"] as const) {
+    assert.equal(messages[locale][notificationKindKey(entry.eventKind)], messages[locale][notificationTypeKey(entry.eventKind)]);
+  }
+});
+
 test("price notices open the price cap or the matching subscription", () => {
   for (const eventKind of ["token_price_blocked", "token_price_up"]) {
     const entry = { ...item, eventKind, objectKind: "token_price", objectId: "k/1",
@@ -199,7 +211,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];
