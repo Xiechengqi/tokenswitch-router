@@ -57,6 +57,7 @@ pub(super) fn rule<'a>(scope: &str, kind: &str, entity: &str, details: &'a Value
         }
         (
             "market_payment_channel_auth_failed"
+            | "market_payment_channel_stopped"
             | "market_payment_secret_unreadable"
             | "market_topup_reconcile_failing",
             "payment_channel",
@@ -77,6 +78,8 @@ pub(super) fn rule<'a>(scope: &str, kind: &str, entity: &str, details: &'a Value
         // These producers already send a matching resolved signal. The Binance
         // signals only cover the account and transfer respectively.
         ("market_payment_channel_auth_failed", "binance_pay_account")
+        | ("market_payment_channel_failing", "payment_channel" | "binance_pay_account")
+        | ("market_payment_fx_stale", "payment_channel")
         | ("market_gateway_orphan_paid_order", "binance_pay_transfer")
         | (
             "client_offline"

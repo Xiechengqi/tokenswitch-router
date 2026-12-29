@@ -53,8 +53,12 @@ impl ApiError {
     /// Errors that mean this account cannot be used until the Owner acts:
     /// the egress region is blocked, the IP is banned or the key is refused.
     pub(super) fn is_fatal(&self) -> bool {
+        Self::fatal_code(self.code)
+    }
+
+    pub(super) fn fatal_code(code: &str) -> bool {
         matches!(
-            self.code,
+            code,
             "BINANCE_REGION_RESTRICTED"
                 | "BINANCE_IP_BANNED"
                 | "BINANCE_CREDENTIALS_REJECTED"

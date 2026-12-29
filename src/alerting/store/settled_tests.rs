@@ -21,6 +21,7 @@ const CHECKED: &[(&str, &str)] = &[
     ("market_gateway_orphan_paid_order", "payment_channel"),
     ("market_gateway_orphan_paid_order", "gateway_order"),
     ("market_payment_channel_auth_failed", "payment_channel"),
+    ("market_payment_channel_stopped", "payment_channel"),
     ("market_payment_secret_unreadable", "payment_channel"),
     ("market_topup_reconcile_failing", "payment_channel"),
     ("market_payment_secret_unreadable", "binance_pay_account"),
@@ -94,6 +95,9 @@ fn close_modes_cover_market_producers_and_default_to_manual() {
         ),
         ("market_client_cleanup_finalization_failed", "installation"),
         ("market_payment_channel_auth_failed", "binance_pay_account"),
+        ("market_payment_channel_failing", "binance_pay_account"),
+        ("market_payment_channel_failing", "payment_channel"),
+        ("market_payment_fx_stale", "payment_channel"),
         ("market_gateway_orphan_paid_order", "binance_pay_transfer"),
     ];
     let manual = [
@@ -806,4 +810,26 @@ async fn close_endpoint_requires_admin_and_only_accepts_active_manual_incidents(
             StatusCode::CONFLICT
         );
     }
+}
+
+#[tokio::test]
+async fn channel_health_reads_active_fingerprints_across_restarts() {
+    let dir = TestDirectory::new().unwrap();
+    let path = dir.path().join("metrics.db");
+    let mut event = signal("market_payment_channel_failing", "payment_channel", "ch");
+    event.fingerprint = "market:payment_channel_failing:payment_channel:ch".into();
+    let observed = "2026-12-29T09:00:00.123456+00:00";
+    event.details = json!({"observedAt":observed});
+    AlertStore::new(path.clone())
+        .ingest_signal(event.clone(), policy())
+        .await
+        .unwrap();
+    let restarted = AlertStore::new(path);
+    let open = restarted.open_payment_alerts().await.unwrap();
+    assert_eq!(open[&event.fingerprint], observed);
+    event.transition = "resolved".into();
+    event.source_event_id = Uuid::new_v4().to_string();
+    event.occurred_at += 60;
+    restarted.ingest_signal(event, policy()).await.unwrap();
+    assert!(restarted.open_payment_alerts().await.unwrap().is_empty());
 }
