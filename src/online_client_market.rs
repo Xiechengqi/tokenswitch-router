@@ -1307,9 +1307,14 @@ fn commit_quote(
         )?;
     }
     let until = if t.price > 0 && trial > 0 {
-        now.timestamp() + trial.max(86400)
+        now.timestamp() + trial.max(reconcile::TRIAL_GRANT_SECS)
     } else if t.price > 0 {
         crate::market_common::next_calendar_month_at(now, now.day())?.timestamp()
+            + if auto {
+                reconcile::RENEWAL_GRACE_SECS
+            } else {
+                0
+            }
     } else if let Some(seconds) = t.free_seconds_remaining {
         now.timestamp() + seconds
     } else {
@@ -1341,6 +1346,19 @@ fn commit_quote(
         json!({"operation":"begin","grant":Grant{buyer_id:Some(a.user_id.clone()),lease_id:lease.clone(),tenant_email:a.email.clone(),alias:t.host_label.unwrap_or(alias),expires_at:until}}),
     )?;
     Ok(json!({"leaseId":lease,"state":"starting"}))
+}
+
+pub(crate) fn end_paused_tx(c: &Connection, contract: &str, now: i64) -> Result<(), AppError> {
+    let (host, lease): (String, String) = c
+        .query_row(
+            "SELECT r.installation_id,r.id FROM online_client_leases r
+         JOIN market_platform_contracts c ON r.id=c.product_ref
+         WHERE c.id=?1 AND c.product_kind='client_host'",
+            params![contract],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .market()?;
+    reconcile::fence(c, &host, &lease, now)
 }
 
 async fn end(
@@ -1879,15 +1897,30 @@ const LEASE_TERM_COLUMNS: &str = "
          THEN coalesce(r.cutoff_at,r.released_at) END,
     CASE WHEN c.status IN ('pending_activation','trialing') AND c.paid_started_at IS NULL
           AND c.trial_seconds_remaining>0 THEN c.trial_seconds_remaining END";
+pub(crate) const SUSPENSION_SINCE: &str = "CASE WHEN c.status='suspended' AND c.paid_started_at IS NOT NULL
+    AND c.suspension_cause IS NULL AND c.renewal_policy='automatic'
+    AND r.state='active' AND r.cutoff_at IS NULL AND r.released_at IS NULL THEN unixepoch(c.suspended_at) END";
+
+pub(crate) fn read_suspension_end(
+    row: &crate::db::Row<'_>,
+    col: usize,
+) -> crate::db::Result<Option<i64>> {
+    Ok(row
+        .get::<_, Option<i64>>(col)?
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map(|since| wallet::suspension_deadline("client_host", since).timestamp()))
+}
+
 const LEASE_TERM_JOINS: &str = "
     LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
     LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence";
 /// [`LEASE_TERM_COLUMNS`] for rows that are not rentals.
-const NO_LEASE_TERM: &str = "NULL,NULL,NULL,NULL,NULL";
+const NO_LEASE_TERM: &str = "NULL,NULL,NULL,NULL,NULL,NULL";
 
 #[derive(Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LeaseTerm {
+    suspension_ends_at: Option<i64>,
     /// End of the paid month, once a period exists and the contract still runs.
     paid_through: Option<i64>,
     /// When the wallet is charged next: only a running rental set to renew.
@@ -1908,6 +1941,7 @@ impl LeaseTerm {
             term_ends_at: row.get(first + 2)?,
             ended_at: row.get(first + 3)?,
             trial_seconds_remaining: row.get(first + 4)?,
+            suspension_ends_at: read_suspension_end(row, first + 5)?,
         })
     }
 }
@@ -2075,7 +2109,7 @@ fn seller_items(
                 CASE WHEN r.released_at IS NULL AND r.activated_at IS NOT NULL
                      THEN coalesce(max(unixepoch(p.period_start),r.activated_at),r.activated_at) END,
                 c.id, l.seller_id=r.seller_id AND l.unlist_pending=1, 0, r.buyer_id,
-                {LEASE_TERM_COLUMNS},
+                {LEASE_TERM_COLUMNS}, {SUSPENSION_SINCE},
                 (SELECT t.change_waiver_json FROM client_market_terminations t WHERE t.installation_id=r.id)
            FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
            JOIN online_client_listings l ON l.installation_id=r.installation_id
@@ -2129,7 +2163,7 @@ fn seller_items(
                     interrupted: false,
                     change: None,
                     change_waiver: row
-                        .get::<_, Option<String>>(25)?
+                        .get::<_, Option<String>>(26)?
                         .and_then(|v| serde_json::from_str(&v).ok()),
                     term: LeaseTerm::read(row, 20)?,
                     billing_from: row.get(15)?,
@@ -2286,7 +2320,7 @@ fn buyer_leases(
         CASE WHEN r.reclaim_cancelled_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_reason END,
         (SELECT t.reason FROM client_market_terminations t WHERE t.installation_id=r.id)='provider_reclaim',
         coalesce(i.last_seen_ip!=l.egress_ip,0),
-        {LEASE_TERM_COLUMNS},
+        {LEASE_TERM_COLUMNS}, {SUSPENSION_SINCE},
         EXISTS(SELECT 1 FROM public_hosts p WHERE p.label=r.alias AND p.subject_id=r.id AND {WORKSPACE_ACCESS}),
         (SELECT json_group_array(share_id) FROM (
           SELECT b.share_id FROM online_client_share_bindings b JOIN shares s ON s.share_id=b.share_id
@@ -2321,7 +2355,7 @@ fn buyer_leases(
     let mut sellers = Vec::new();
     let mut rows = stmt
         .query_map(params![buyer_id, query.current, query.focus, query.lease_id, now - CONTACT_WINDOW.num_seconds()], |r| {
-            sellers.push(r.get::<_, Option<String>>(43)?);
+            sellers.push(r.get::<_, Option<String>>(44)?);
             let alias: String = r.get(2)?;
             let share: Option<String> = r.get(22)?;
             let mut lease = json!({
@@ -2348,25 +2382,24 @@ fn buyer_leases(
                 "reclaimNote": r.get::<_, Option<String>>(25)?,
                 "reclaimed": r.get::<_, Option<bool>>(27)?.unwrap_or(false),
                 "egressDiffers": r.get::<_, bool>(28)?,
-                "canOpen": r.get::<_,bool>(34)?,
-                "shareIds": serde_json::from_str::<Vec<String>>(&r.get::<_,String>(35)?).unwrap_or_default(),
-                "aiReach": ai_reach::public(&ai_reach::stored(r.get(36)?), stamp()),
-                "endingAt": r.get::<_,Option<i64>>(37)?,
+                "canOpen": r.get::<_,bool>(35)?,
+                "shareIds": serde_json::from_str::<Vec<String>>(&r.get::<_,String>(36)?).unwrap_or_default(),
+                "aiReach": ai_reach::public(&ai_reach::stored(r.get(37)?), stamp()),
+                "endingAt": r.get::<_,Option<i64>>(38)?,
                 "activationDeadline": r.get::<_, i64>(13)? + 600,
             });
-            if let Some(called) = r.get::<_,Option<bool>>(38)? {
-                if called && !r.get::<_,bool>(39)? {
+            if let Some(called) = r.get::<_,Option<bool>>(39)? {
+                if called && !r.get::<_,bool>(40)? {
                     first_calls.push(r.get::<_,String>(0)?);
                 }
-                let account = called || r.get::<_,bool>(40)?;
+                let account = called || r.get::<_,bool>(41)?;
                 lease["setup"] = json!({
                     "account": account,
-                    "connected": called || r.get::<_,bool>(41)?,
+                    "connected": called || r.get::<_,bool>(42)?,
                     "called": called,
-                    "pending": !account && r.get::<_,bool>(42)?,
+                    "pending": !account && r.get::<_,bool>(43)?,
                 });
             }
-            // paidThrough, nextChargeAt, termEndsAt, endedAt, trialSecondsRemaining.
             if let (Some(fields), Ok(Value::Object(term))) = (
                 lease.as_object_mut(),
                 serde_json::to_value(LeaseTerm::read(r, 29)?),
@@ -2424,9 +2457,10 @@ pub(crate) async fn alias(
     label: &str,
 ) -> Result<Option<(String, String, String, String)>, AppError> {
     let c = s.store.conn.lock().await;
-    c.query_row("SELECT r.id,r.installation_id,t.subdomain,CASE WHEN r.state='starting' THEN 'starting' WHEN r.state='active' AND r.grant_until>unixepoch() AND p.lifecycle='active' AND (r.management_version<2 OR l.exclusive_management) THEN 'active' ELSE 'ended' END
+    use crate::store::client_web_sessions::WORKSPACE_ACCESS;
+    c.query_row(&format!("SELECT r.id,r.installation_id,t.subdomain,CASE WHEN r.state='starting' THEN 'starting' WHEN {WORKSPACE_ACCESS} THEN 'active' ELSE 'ended' END
         FROM online_client_leases r JOIN online_client_listings l USING(installation_id) LEFT JOIN installation_client_tunnels t ON t.installation_id=r.installation_id
-        JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id WHERE r.alias=?1 AND r.host_label IS NULL",params![label],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,Option<String>>(2)?.unwrap_or_default(),r.get(3)?))).optional().market()
+        JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id WHERE r.alias=?1 AND r.host_label IS NULL"),params![label],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,Option<String>>(2)?.unwrap_or_default(),r.get(3)?))).optional().market()
 }
 
 #[cfg(test)]
@@ -3041,6 +3075,11 @@ mod inventory_tests {
             params![cutoff, period_end],
         )
         .unwrap();
+        conn.execute(
+            "UPDATE market_platform_contracts SET suspended_at=?1 WHERE id='suspended'",
+            params![PERIOD_END],
+        )
+        .unwrap();
         let grant = |lease: &str| -> i64 {
             conn.query_row(
                 "SELECT grant_until FROM online_client_leases WHERE id=?1",
@@ -3081,7 +3120,13 @@ mod inventory_tests {
                 },
             ),
             ("reclaim", paid(None)),
-            ("suspended", paid(None)),
+            (
+                "suspended",
+                LeaseTerm {
+                    suspension_ends_at: Some(period_end + 86400),
+                    ..paid(None)
+                },
+            ),
         ]
     }
 
@@ -3128,6 +3173,11 @@ mod inventory_tests {
             assert_eq!(row["paidThrough"], json!(term.paid_through), "{lease}");
             assert_eq!(row["nextChargeAt"], json!(term.next_charge_at), "{lease}");
             assert_eq!(row["termEndsAt"], json!(term.term_ends_at), "{lease}");
+            assert_eq!(
+                row["suspensionEndsAt"],
+                json!(term.suspension_ends_at),
+                "{lease}"
+            );
             assert_eq!(row["endedAt"], json!(term.ended_at), "{lease}");
             assert_eq!(
                 row["trialSecondsRemaining"],

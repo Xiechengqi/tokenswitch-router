@@ -154,7 +154,7 @@ pub(super) fn semantic_key(item: &Claimed, purpose: &str) -> String {
     if purpose == "funding_summary" {
         return format!("funding:{}", created.get(..10).unwrap_or(&item.id));
     }
-    if purpose == "service_recovery_summary" {
+    if purpose == "service_recovery_summary" && !item.payload["leaseId"].is_string() {
         let bucket = DateTime::parse_from_rfc3339(created)
             .map(|t| t.timestamp() / 300)
             .unwrap_or(0);
@@ -687,7 +687,9 @@ pub(super) async fn deliver(
             super::email::enrich_service_tx(&conn, &mut content)
                 .map_err(|e| failure(&e.to_string(), true, None))?;
         }
-        if matches!(purpose, "funding_summary" | "service_recovery_summary") {
+        if matches!(purpose, "funding_summary" | "service_recovery_summary")
+            && !item.payload["leaseId"].is_string()
+        {
             let count =
                 super::policy::related_count_tx(&conn, item, purpose, &crate::market_wallet::now())
                     .map_err(|e| failure(&e.to_string(), true, None))?;

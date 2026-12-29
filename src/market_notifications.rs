@@ -1931,6 +1931,7 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         | "client_price_changed"
         | "client_price_decision"
         | "client_termination_settled"
+        | "contract_suspended" | "contract_terminating_soon" | "contract_resumed"
         | "renewal_upcoming_shortfall" => client::copy(event, p),
         _ => renewal::copy(event, p).or_else(|| updates::copy(event, p)),
     }

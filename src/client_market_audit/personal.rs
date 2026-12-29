@@ -317,11 +317,13 @@ fn detail_tx(
     attach_violations(&mut record, provider.as_deref(), &violations);
     let ending_at = expiry::ending_at();
     let price_join = price_changes::PRICE_JOIN;
+    use crate::online_client_market::{SUSPENSION_SINCE, read_suspension_end};
+    use crate::store::client_web_sessions::LEASE_ACCESS;
     let rental = if record["group"] == "current" {
         conn.query_row(
             &format!("SELECT r.id,c.id,c.paid_started_at IS NOT NULL,EXISTS(SELECT 1 FROM market_service_disputes d WHERE d.contract_id=c.id AND d.status='open'),
                     r.created_at+600,r.grant_until,h.status,
-                    r.state='active' AND r.management_version=2 AND coalesce(l.exclusive_management,0) AND coalesce(i.upgrade_capable,1),
+                    {LEASE_ACCESS} AND r.management_version=2 AND coalesce(l.exclusive_management,0) AND coalesce(i.upgrade_capable,1),
                     r.management_version=1,
                     CASE WHEN r.state='active' AND r.cutoff_at IS NULL THEN l.egress_ip END,l.country_code,coalesce(i.last_seen_ip!=l.egress_ip,0),l.title,
                     CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL THEN r.reclaim_effective_at END,
@@ -330,7 +332,7 @@ fn detail_tx(
                     CASE WHEN r.activated_at IS NOT NULL THEN max(coalesce(unixepoch(p.period_start),r.activated_at),r.activated_at) END,
                     c.after_trial,c.status,
                     CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_note END,
-                    l.check_json,{ending_at},r.installation_id,coalesce(c.cycle_price_minor,q.cycle_price_minor),c.renewal_policy='automatic'
+                    l.check_json,{ending_at},r.installation_id,coalesce(c.cycle_price_minor,q.cycle_price_minor),c.renewal_policy='automatic',{SUSPENSION_SINCE}
                FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
                LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
                {price_join}
@@ -338,7 +340,7 @@ fn detail_tx(
                JOIN online_client_listings l ON l.installation_id=r.installation_id
                LEFT JOIN installations i ON i.id=r.installation_id
                LEFT JOIN market_wallet_holds h ON h.id=c.activation_hold_id
-              WHERE r.id=?1 AND r.buyer_id=?2 AND (r.state='starting' OR (r.state='active' AND r.grant_until>unixepoch()))"),
+              WHERE r.id=?1 AND r.buyer_id=?2 AND r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL"),
             params![record["installationId"].as_str(),actor.user_id],
             |r| Ok((r.get::<_,String>(22)?,json!({"leaseId":r.get::<_,String>(0)?,"contractId":r.get::<_,Option<String>>(1)?,
                 "canDispute":r.get::<_,bool>(2)?,"openDispute":r.get::<_,bool>(3)?,"activationDeadline":r.get::<_,i64>(4)?,
@@ -347,7 +349,7 @@ fn detail_tx(
                 // The tenant evaluates the egress IP themselves while the rental runs.
                 "egressIp":r.get::<_,Option<String>>(9)?,"country":r.get::<_,Option<String>>(10)?,
                 "aiReach":ai_reach::public(&ai_reach::stored(r.get(20)?), Utc::now().timestamp()),
-                "endingAt":r.get::<_,Option<i64>>(21)?,
+                "endingAt":r.get::<_,Option<i64>>(21)?,"suspensionEndsAt":read_suspension_end(r,25)?,
                 "cyclePriceMinor":r.get::<_,Option<i64>>(23)?,"autoRenew":r.get::<_,Option<bool>>(24)?.unwrap_or(false),
                 "egressDiffers":r.get::<_,bool>(11)?,"title":r.get::<_,Option<String>>(12)?,
                 "reclaimEffectiveAt":r.get::<_,Option<i64>>(13)?,"reclaimMode":r.get::<_,Option<String>>(14)?,

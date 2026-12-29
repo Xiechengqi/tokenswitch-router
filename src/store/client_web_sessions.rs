@@ -119,13 +119,25 @@ pub(crate) enum InstallationLease {
     Alias,
 }
 
-/// Shared by the buyer cards and ticket issuance. Requires the online lease
-/// (r), listing (l), and matching public host (p).
-pub(crate) const WORKSPACE_ACCESS: &str = "r.state='active' AND r.cutoff_at IS NULL
-    AND r.released_at IS NULL AND r.grant_until>unixepoch() AND p.lifecycle='active'
-    AND (r.management_version<2 OR l.exclusive_management)
-    AND NOT EXISTS(SELECT 1 FROM market_platform_contracts k WHERE k.product_kind='client_host'
-        AND k.product_ref=r.id AND k.status='suspended')";
+// The local grant can outlive the paid term. Gate every tenant entry point
+// on the same lease and wallet state, including legacy subdomains and Shares.
+macro_rules! lease_access {
+    () => {
+        "r.state='active' AND r.cutoff_at IS NULL AND r.released_at IS NULL AND r.grant_until>unixepoch()
+         AND NOT EXISTS(SELECT 1 FROM market_platform_contracts k
+             WHERE k.product_kind='client_host' AND k.product_ref=r.id
+               AND (k.status NOT IN ('active','trialing')
+                    OR (k.renewal_policy='manual' AND EXISTS(SELECT 1 FROM market_platform_periods m
+                        WHERE m.contract_id=k.id AND m.sequence=k.current_period_sequence AND unixepoch(m.period_end)<=unixepoch()))))"
+    };
+}
+
+pub(crate) const LEASE_ACCESS: &str = lease_access!();
+/// Requires the online lease (r), listing (l), and matching public host (p).
+pub(crate) const WORKSPACE_ACCESS: &str = concat!(
+    lease_access!(),
+    " AND p.lifecycle='active' AND (r.management_version<2 OR l.exclusive_management)"
+);
 
 impl AppStore {
     /// The Client's open lease, if any. A lease that rents the Client's own
@@ -138,16 +150,17 @@ impl AppStore {
     ) -> Result<Option<InstallationLease>, AppError> {
         let c = self.conn.lock().await;
         c.query_row(
-            "SELECT r.id, r.host_label,
+            &format!(
+                "SELECT r.id, r.host_label,
                     CASE WHEN r.state='starting' THEN 'starting'
-                         WHEN r.state='active' AND r.grant_until>unixepoch() AND p.lifecycle='active'
-                              AND (r.management_version<2 OR coalesce(l.exclusive_management,0)) THEN 'active'
+                         WHEN {WORKSPACE_ACCESS} THEN 'active'
                          ELSE 'ended' END
                FROM online_client_leases r
                LEFT JOIN online_client_listings l USING(installation_id)
                LEFT JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
               WHERE r.installation_id=?1 AND r.released_at IS NULL
-              ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1",
+              ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
+            ),
             params![id],
             |r| {
                 Ok(match r.get::<_, Option<String>>(1)? {
@@ -173,11 +186,13 @@ impl AppStore {
     ) -> Result<bool, AppError> {
         let c = self.conn.lock().await;
         c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM online_client_leases r
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM online_client_leases r
                  LEFT JOIN online_client_listings l USING(installation_id)
               WHERE r.installation_id=?1 AND r.released_at IS NULL AND r.buyer_id=?2
-                AND r.state='active' AND r.grant_until>unixepoch()
-                AND (r.management_version<2 OR coalesce(l.exclusive_management,0)))",
+                AND {LEASE_ACCESS}
+                AND (r.management_version<2 OR coalesce(l.exclusive_management,0)))"
+            ),
             params![id, viewer_id],
             |r| r.get(0),
         )
@@ -945,6 +960,44 @@ mod tests {
             .unwrap()
             .binding_epoch;
         assert!(store.validate_window(&grant).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn suspended_lease_blocks_tickets_tenant_access_and_share_traffic() {
+        let (store, _, _) = fixture().await;
+        {
+            let c = store.conn.lock().await;
+            crate::market_platform_contracts::tests::client_monthly_fixture(
+                &c,
+                &Utc::now().to_rfc3339(),
+                0,
+            );
+            c.execute_batch("INSERT INTO public_hosts(label,route_id,subject_id,installation_id,target_lane_id,kind,lifecycle,revision,created_at,updated_at)
+                SELECT 'installation-1','lease:installation-1','installation-1','host-1','client:host-1','client','active',revision,created_at,updated_at FROM public_hosts WHERE label='client-alpha';
+                INSERT INTO online_client_share_bindings(share_id,lease_id) VALUES('bound','installation-1');").unwrap();
+        }
+        for state in ["active", "suspended", "active"] {
+            let allowed = state == "active";
+            {
+                let c = store.conn.lock().await;
+                c.execute("UPDATE market_platform_contracts SET status=?1 WHERE product_ref='installation-1'",params![state]).unwrap();
+                assert_eq!(
+                    crate::online_client_market::allow_traffic(&c, "host-1", "bound").unwrap(),
+                    allowed
+                );
+            }
+            assert_eq!(
+                store.client_window_target("installation-1").await.is_ok(),
+                allowed
+            );
+            assert_eq!(
+                store
+                    .is_installation_tenant("host-1", "buyer")
+                    .await
+                    .unwrap(),
+                allowed
+            );
+        }
     }
 
     #[tokio::test]

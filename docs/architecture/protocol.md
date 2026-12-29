@@ -581,7 +581,7 @@ TOKENSWITCH_CLIENT_TEST_BIN=/path/to/target/debug/deps/tokenswitch_client-HASH \
 
 Client 在已绑定的供应商上发布 `modelPolicyScope`、`modelPolicySource` 和 `modelPolicy`。同一 Bundle 的全局规则适用于支持该模式的接口，独立规则按 App 生效。模板锁定透传的接口也可以配置名单。Router 的 Share 编辑器按签名绑定的 Bundle ID 分组。每个接口行显示 Owner 的开放选择和供应商的有效策略。全局共用在组内编辑一份策略，独立模式在接口行内编辑。只读及离线视图显示 Client 最近上报的值。每个 Bundle 复用一个 Client 表单，共用同一份供应商草稿、控制台票据和工作区权限。供应商按自身版本保存，再独立提交 Share 设置补丁。
 
-浏览器内嵌协议保留 `cc-share-model-policy-v1` 通道。Router 通过 `policyLayout=interfaces` 请求组合视图。支持该视图的 Client 发送 `requestInterfaces`，Router 回复 `interfaces`，其中 `apps` 按 App 提供已绑定的 `providerId`、Share 草稿选中值 `enabled`、开关锁定状态 `locked` 及 `providerDisabled`。Client 核对 Bundle 的接口身份后，通过 `state.layout=interfaces` 确认接管这组行的展示。Client 点击开放开关时只发送 `setInterface` 意图。Router 检查绑定、权限和整条 Share 至少保留一个接口，再更新草稿并回送状态。父子窗口核对消息来源窗口、origin、Share 与 Bundle，保存回执另绑定请求 ID。旧版 Client 回送普通 `state` 时由 Router 自行展示开关，旧版 Router 未请求组合视图时由 Client 仅展示策略字段。
+浏览器内嵌协议保留 `cc-share-model-policy-v1` 通道。Router 通过 `policyLayout=interfaces` 请求组合视图。支持该视图的 Client 发送 `requestInterfaces`，Router 回复 `interfaces`，其中 `apps` 按 App 提供已绑定的 `providerId`、Share 草稿选中值 `enabled`、开关锁定状态 `locked` 及 `providerDisabled`。Client 核对 Bundle 的接口身份后，通过 `state.layout=interfaces` 确认接管这组行的展示。Client 点击开放开关时只发送 `setInterface` 意图。Router 检查绑定、权限和整条 Share 至少保留一个接口，再更新草稿并回送状态。父子窗口核对消息来源窗口、origin、Share 与 Bundle，询问和保存的回执分别绑定各自的请求 ID。仅当 Client 声明 `state.review === true`，且该供应商模型有改动或分享有接口从开变关时，Router 才在授权用量确认和写入前并行发送 `{type:"review",requestId,closing}`，其中 `closing` 是本次关闭的 App 数组。Client 只读查询当前分享，回复 `{type:"review",requestId,notice?}`。可选的 `notice` 含标题 `title`、影响列表 `lines` 和补充说明列表 `details`，均为纯文字，每段最多 1000 字，两列表合计最多 20 行。Router 合并有效提醒供用户确认。未声明能力则跳过询问，读不到、出错或 10 秒未回复均视为无提醒，原 `save` 流程不变。旧版 Client 回送普通 `state` 时由 Router 自行展示开关，旧版 Router 未请求组合视图时由 Client 仅展示策略字段。
 
 透传可包含 `requestFilter`，例如 `{"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["gpt-5"]}}`。编辑时默认显示黑名单；两种名单留空都会省略规则，表示全透传。在线协议中，省略规则和空黑名单均允许所有 ID，显式白名单至少包含一个 ID。模型 ID 去除首尾空白、区分大小写、精确匹配，每个最多 256 字节，每份名单最多 100 个不同 ID，禁止通配符和控制字符。Gemini 的资源路径使用 `models/` 后的 ID。固定上游使用 `{"mode":"single","upstreamModel":"…"}`。名单在模型别名和上游映射之前执行。
 
@@ -1381,7 +1381,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
 | 409 | `user_model_route_app_unavailable` | 首选不再绑定或开启该 App，且所有备选也都失效 |
-| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效，或剩余可选目标都离线或限流且没有可返回的真实响应。没有可在 60 秒内重试的真实响应时，符合上述短冷却条件的 Share 也可触发此错误。仅有规则失败或账号登录失败冷却的在线目标仍会尝试。有熔断记录时附 `Retry-After`，`details` 提供 `reason=breaker_open`、`scope`、`cause`、`window`、`targetShareId` 与 `retryAfterSeconds`。按最早可重试的候选计算，最少 1 秒。 |
+| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效，或剩余可选目标都离线或限流且没有可返回的真实响应。没有可在 60 秒内重试的真实响应时，符合上述短冷却条件的 Share 也可触发此错误。仅有规则失败或账号登录失败冷却的在线目标仍会尝试。有熔断记录时附 `Retry-After`，`details` 提供 `reason=breaker_open`、`scope`、`cause`、`window`、`targetShareId` 与 `retryAfterSeconds`。按最早可重试的候选计算，最少 1 秒。车主和车主直接授权的人（不含市场买家）遇到官方限额用完而冷却的在线 Share 时，提示会写明限额用完和预计恢复时间，`details.resumesAt` 为该时间的 Unix 毫秒数。`Retry-After` 取恢复时间与冷却结束时间中较晚的一个，超过 60 秒时附 `x-should-retry: false`。恢复时间未知时只说明限额用完，等待时间仍按冷却计算。 |
 
 Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语义），`nested.api...`、后缀拼接域名或不同端口都不能进入该分支。该 host 不提供 Dashboard、Session 控制面、Share Web、Client Web、`/_ctl/*` 或 `/_share-router/*`；未知路径不得落回静态 UI/catch-all。
 

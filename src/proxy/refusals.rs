@@ -30,6 +30,7 @@ enum Refusal {
     Unknown,
     NoRoute(usize),
     Tools,
+    Limited(Option<i64>),
     Unavailable,
 }
 
@@ -96,7 +97,7 @@ impl Refusal {
             Self::Unknown => "share_address_unknown",
             Self::NoRoute(_) => UNCONFIGURED,
             Self::Tools => TOOLS,
-            Self::Unavailable => "user_model_route_target_unavailable",
+            Self::Limited(_) | Self::Unavailable => "user_model_route_target_unavailable",
         }
     }
 
@@ -109,6 +110,7 @@ impl Refusal {
             | Self::Unknown
             | Self::Tools
             | Self::Timeout(_)
+            | Self::Limited(_)
             | Self::Unavailable => MINE.into(),
             Self::Account(_) => match (&facts.subscription, facts.daily) {
                 (Some(id), Some(_)) => format!("{MINE}&daily={}&adjust=overflow", encoded(id)),
@@ -184,6 +186,18 @@ impl Refusal {
                         zh.push_str("。打开「按量继续」，程序就不会停");
                     }
                 }
+                (en, zh)
+            }
+            Self::Limited(at) => {
+                let mut en = format!("The account for {en} hit its official limit.");
+                let mut zh = format!("{zh} 的账号官方限额用完");
+                if let Some(at) = at.and_then(DateTime::from_timestamp_millis) {
+                    let time = at.format("%Y-%m-%d %H:%M UTC");
+                    en.push_str(&format!(" Service should resume at {time}."));
+                    zh.push_str(&format!("，预计 {time} 恢复"));
+                }
+                en.push_str(" Check its status.");
+                zh.push_str("。查看状态");
                 (en, zh)
             }
             Self::Timeout(wait) => {
@@ -320,6 +334,9 @@ pub(super) enum Cause {
     Access,
     Quota,
     Account(Account),
+    /// The official limit of the caller's own or invited Share, and when the
+    /// gateway can use that Share again, if known.
+    Limited(Option<i64>),
     Offline(bool),
     Timeout(Duration),
     Tools,
@@ -613,6 +630,37 @@ pub(super) fn note(reasons: &mut HashMap<String, Cause>, share: &str, r: &Respon
     }
 }
 
+/// Why rate-limited Shares are skipped, for people who use them without buying.
+/// `waits` holds online Shares only, with what is left of the gateway's pause.
+pub(super) async fn note_limits(
+    state: &ServerState,
+    parts: &Parts,
+    reasons: &mut HashMap<String, Cause>,
+    waits: &[(&str, u64)],
+) {
+    let Some(identity) = parts.extensions.get::<UnifiedIdentity>() else {
+        return;
+    };
+    if waits.is_empty() {
+        return;
+    }
+    let app = app(parts);
+    let now = Utc::now().timestamp_millis();
+    let c = state.store.conn.lock().await;
+    for &(id, secs) in waits {
+        match crate::share_daily::usage::unbought_limit_tx(&c, id, &identity.actor.email, &app, now)
+        {
+            Ok(Some(reset)) => {
+                // Until the pause ends too, the gateway would only refuse again.
+                let at = reset.map(|at| at.max(now + secs as i64 * 1000));
+                reasons.insert(id.into(), Cause::Limited(at));
+            }
+            Ok(None) => {}
+            Err(e) => warn!(error=%e, "Share account limit unavailable"),
+        }
+    }
+}
+
 pub(super) fn summarize(
     r: &mut Response,
     trace: &[crate::models::ModelRouteAttempt],
@@ -666,6 +714,7 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
                 ("seller's account unavailable", "卖家账号不可用")
             }
             Cause::Account(_) => ("account limit reached", "卖家账号限额用完"),
+            Cause::Limited(_) => ("account limit reached", "账号限额用完"),
             Cause::Offline(_) => Refusal::Offline(false).short(),
             Cause::Timeout(_) => ("no response", "没有回应"),
             Cause::Tools => Refusal::Tools.short(),
@@ -686,6 +735,14 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
     if hint.total > 3 {
         en.push_str(&format!(" ({} Shares in total)", hint.total));
         zh.push_str(&format!("等 {} 份", hint.total));
+    }
+    if let Cause::Limited(Some(at)) = hint.cause
+        && let Some(at) = DateTime::from_timestamp_millis(at)
+    {
+        let name = chosen.name.as_deref().unwrap_or("Share");
+        let time = at.format("%Y-%m-%d %H:%M UTC");
+        en.push_str(&format!(". {name} should resume at {time}"));
+        zh.push_str(&format!("。{name} 预计 {time} 恢复"));
     }
     (
         format!("{en}. Check your Shares."),
@@ -883,6 +940,7 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         Cause::Offline(subscribed) => &Refusal::Offline(subscribed || facts.subscription.is_some()),
         Cause::Timeout(wait) => &Refusal::Timeout(wait),
         Cause::Tools => &Refusal::Tools,
+        Cause::Limited(at) => &Refusal::Limited(at),
         _ => &Refusal::Unavailable,
     };
     let code = override_code.unwrap_or_else(|| refusal.code());

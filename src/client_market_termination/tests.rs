@@ -1411,6 +1411,34 @@ fn existing_periods_and_trials_never_gain_a_new_fee() {
     }
 }
 #[test]
+fn suspended_buyer_can_leave_immediately_without_compensation() {
+    let c = crate::test_support::database().unwrap();
+    let id = contracts::tests::client_monthly_fixture(&c, START, 0);
+    let end = "2026-02-01T00:00:00+00:00";
+    contracts::settle_monthly_segment_tx(&c, &id, "served", START, end, true, end).unwrap();
+    assert!(!contracts::renew_monthly_contract_tx(&c, &id, end).unwrap());
+    let lease = "installation-1";
+    let preview = preview_tx(&c, lease, "buyer", end).unwrap();
+    assert_eq!(preview.compensation_units, 0);
+    accept_tx(
+        &c,
+        lease,
+        Some("buyer"),
+        "client_release",
+        Some(&TerminationRequest {
+            preview_id: preview.preview_id,
+            reason: "voluntary".into(),
+            claim: String::new(),
+        }),
+        end,
+    )
+    .unwrap();
+    let exit = read_tx(&c, lease).unwrap().unwrap();
+    assert_eq!(exit.reason, "voluntary");
+    assert_eq!(exit.compensation_units, 0);
+}
+
+#[test]
 fn provider_reclaim_and_system_expiry_do_not_charge_a_buyer_penalty() {
     for actor in [Some("provider"), None] {
         let (conn, id) = fixture(10000, true, 0);

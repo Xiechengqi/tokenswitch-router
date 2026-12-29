@@ -32,6 +32,9 @@ const initial = {
 };
 window.closedCount = 0; window.savedCount = 0;
 window.shareFixture = initial;
+window.addEventListener("message", ({ data }) => {
+  if (data?.type === "fixturePolicyRequest") window.policyRequests.push(data.request);
+});
 function Harness() {
   const { t } = useLocaleText();
   const [share, setShare] = React.useState(initial);
@@ -70,6 +73,7 @@ function Harness() {
     appProviders: { claude: [{ id: "claude-provider", app: "claude", enabled: true, isCurrent: true }] },
   }); setFull(true); };
   window.policyDialog = (overrides = {}) => {
+    window.policyRequests = [];
     const policy = { mode: "passthrough", requestFilter: { mode: "denylist", models: ["retired"] } };
     const provider = app => ({ app, id: app, name: app === "claude" ? "account@example.test" : "Codex supplier", enabled: true, bundleId: "supply",
       modelPolicyScope: "global", modelPolicy: policy });
@@ -78,7 +82,8 @@ function Harness() {
     setFull(true);
   };
   if (full) return <ShareEditDialog share={share} onClose={onClose} onSaved={onSaved}
-    policyClient={share?.shareId === "filter-share" ? { clientId: "client", url: "http://localhost:" + location.port + "/policy-frame" } : undefined} />;
+    policyClient={share?.shareId === "filter-share" ? { clientId: "client", url: "http://localhost:" + location.port + "/policy-frame"
+      + (share.reviewFixture ? "?fixture=" + share.reviewFixture : "") } : undefined} />;
   if (!share || !form) return <div>Closed</div>;
   return <div data-editor>
     <ShareUserGrantsEditor value={form.draft.userGrants} ownerEmail={share.ownerEmail}
@@ -102,22 +107,41 @@ const bundle = await build({ stdin: { contents: source, loader: "tsx", resolveDi
 const server = createServer((request, response) => {
   response.setHeader("Content-Type", request.url === "/app.js" ? "text/javascript" : "text/html");
   if (request.url.startsWith("/policy-frame?")) {
-    return response.end(`<input aria-label="Model ID"><script>
+    return response.end(`<input aria-label="Model ID"><button hidden>Close Claude</button><script>
       const p = new URLSearchParams(location.search);
       const origin = p.get("routerOrigin"), channel = "cc-share-model-policy-v1";
       const shareId = p.get("policyShare"), bundleId = p.get("policyBundle");
       const send = msg => parent.postMessage({channel, shareId, bundleId, ...msg}, origin);
-      const state = () => send({ type: "state", dirty: !!document.querySelector("input").value, valid: true, height: 55 });
-      document.querySelector("input").oninput = state;
+      const fixture = p.get("fixture"), input = document.querySelector("input"), closeApp = document.querySelector("button");
+      const state = () => send({ type: "state", dirty: !!input.value, valid: true, height: 55,
+        ...(fixture && { review: true, layout: "interfaces" }) });
+      input.oninput = state;
       window.onmessage = e => {
-        if (e.source !== parent || e.origin !== origin || e.data.channel !== channel || e.data.type !== "save") return;
-        const input = document.querySelector("input");
+        if (e.source !== parent || e.origin !== origin || e.data.channel !== channel ||
+          e.data.shareId !== shareId || e.data.bundleId !== bundleId) return;
+        const { type, requestId, closing, apps } = e.data;
+        if (type === "interfaces") {
+          closeApp.hidden = false;
+          closeApp.disabled = apps.claude.locked;
+          closeApp.onclick = () => send({ type: "setInterface", app: "claude", providerId: apps.claude.providerId, enabled: false });
+          return;
+        }
+        if (type !== "review" && type !== "save") return;
+        send({ type: "fixturePolicyRequest", request: { type, requestId, closing } });
+        if (type === "review") {
+          if (fixture === "respond") send({ type, requestId, notice: {
+            title: "Review changes", lines: [closing.length ? "Closing " + closing.join(", ") : "Model " + input.value],
+            details: ["<b>Review detail</b>"],
+          } });
+          return;
+        }
         if (input.value === "reject") return send({type:"result", requestId:e.data.requestId, ok:false, message:"Provider revision conflict"});
         localStorage.setItem("savedPolicy", input.value);
         input.value = "";
         state();
         send({type:"result", requestId:e.data.requestId, ok:true});
       };
+      if (fixture) send({ type: "requestInterfaces" });
       state();
     </script>`);
   }
@@ -186,7 +210,7 @@ try {
       const input = request.postDataJSON(), operation = "tool.web_search";
       if (!input.subject) reviews++;
       return route.fulfill({ json: {
-        shareId: "share-1", configRevision: input.expectedConfigRevision, subject: input.subject,
+        shareId: new URL(request.url()).pathname.split("/").at(-2), configRevision: input.expectedConfigRevision, subject: input.subject,
         ready: true, unavailable: false, displayVersion: 3, previewCredential: "save-ticket",
         expiresAt: Date.now() + 900000,
         rows: [{operation,available:true,selected:false,needsReconfirm:false}],
@@ -396,19 +420,22 @@ try {
   assert.equal(await page.getByRole("dialog").count(), 0);
   assert.equal(await page.evaluate(() => window.closedCount), 4);
   console.log("PASS actual nested Share dialogs apply locally and close once on persistence");
+  const allowWebSearch = async () => {
+    await page.clock.runFor(1000);
+    assert.equal(await page.getByRole("switch", { name: "Web search" }).count(), 0);
+    const aliceRow = page.getByRole("row").filter({ hasText: "a@example.com" });
+    await aliceRow.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.clock.runFor(1000);
+    const search = page.getByRole("switch", { name: "Web search" });
+    await search.waitFor();
+    await search.focus();
+    await search.press("Space");
+    assert.equal(await search.isChecked(), true);
+    const child = page.getByRole("dialog").last();
+    await child.getByRole("button", { name: "Apply", exact: true }).click();
+  };
   await page.evaluate(() => window.capabilityDialog());
-  await page.clock.runFor(1000);
-  assert.equal(await page.getByRole("switch", { name: "Web search" }).count(), 0);
-  const aliceRow = page.getByRole("row").filter({ hasText: "a@example.com" });
-  await aliceRow.getByRole("button", { name: "Edit", exact: true }).click();
-  await page.clock.runFor(1000);
-  const search = page.getByRole("switch", { name: "Web search" });
-  await search.waitFor();
-  await search.focus();
-  await search.press("Space");
-  assert.equal(await search.isChecked(), true);
-  const child = page.getByRole("dialog").last();
-  await child.getByRole("button", { name: "Apply", exact: true }).click();
+  await allowWebSearch();
   const countBeforeCapabilities = writes.length;
   const reviewsBeforeCapabilities = reviews;
   mode = "lost-response";
@@ -508,6 +535,99 @@ try {
   await page.getByRole("button", { name: "Cancel", exact:true }).click();
   await policyInput.waitFor({state:"hidden"});
   console.log("PASS the inline model policy saves and resets with the Share form and keeps rejected drafts open");
+
+  const openPolicy = async (reviewFixture, grantCapabilityPolicy = false) => {
+    await page.evaluate(config => window.policyDialog(config), {
+      reviewFixture, grantCapabilityPolicy, configuredSupport: { claude: true, codex: true, gemini: false },
+    });
+    await policyInput.waitFor();
+  };
+  const policyRequests = () => page.evaluate(() => window.policyRequests);
+  const policyActions = async () => (await policyRequests()).map(({ type }) => type);
+  const savePolicy = page.getByRole("button", { name: "Save", exact: true });
+  const saveAnyway = confirm.getByRole("button", { name: "Save anyway", exact: true });
+  const beforePolicy = writes.length;
+  await openPolicy("respond", true);
+  await policyInput.fill("review-me");
+  await description.fill("Keep this draft");
+  await allowWebSearch();
+  const beforeReview = reviews;
+  await savePolicy.click();
+  await saveAnyway.waitFor();
+  assert.match(await confirm.innerText(), /Model review-me/);
+  assert.match(await confirm.innerText(), /<b>Review detail<\/b>/);
+  assert.equal(await page.locator('iframe[title^="Provider model policy"]').evaluate(el => el.inert), true);
+  assert.deepEqual(await policyActions(), ["review"]);
+  assert.equal(writes.length, beforePolicy);
+  assert.equal(reviews, beforeReview);
+  await confirm.getByRole("button", { name: "Keep editing", exact: true }).click();
+  await confirm.waitFor({ state: "hidden" });
+  assert.equal(await description.inputValue(), "Keep this draft");
+  assert.equal(await policyInput.inputValue(), "review-me");
+  assert.deepEqual(await policyActions(), ["review"]);
+  assert.equal(writes.length, beforePolicy);
+  assert.equal(reviews, beforeReview);
+  await savePolicy.click();
+  await saveAnyway.click();
+  const allowAndSave = confirm.getByRole("button", { name: "Allow and save", exact: true });
+  await allowAndSave.waitFor();
+  assert.equal(reviews, beforeReview + 1);
+  assert.deepEqual(await policyActions(), ["review", "review"]);
+  assert.equal(writes.length, beforePolicy);
+  await allowAndSave.click();
+  await policyInput.waitFor({ state: "hidden" });
+  assert.deepEqual(await policyActions(), ["review", "review", "save"]);
+  assert.equal(writes.length, beforePolicy + 1);
+  assert.equal(writes.at(-1).patch.description, "Keep this draft");
+  console.log("PASS policy review precedes grant confirmation and writes, preserves canceled drafts and saves each change once");
+
+  await openPolicy("respond");
+  await policyFrame.getByRole("button", { name: "Close Claude" }).click();
+  await savePolicy.click();
+  await saveAnyway.waitFor();
+  assert.match(await confirm.innerText(), /Closing claude/);
+  assert.deepEqual((await policyRequests())[0].closing, ["claude"]);
+  assert.equal(writes.length, beforePolicy + 1);
+  await saveAnyway.click();
+  await policyInput.waitFor({ state: "hidden" });
+  assert.deepEqual(await policyActions(), ["review"]);
+  assert.equal(writes.length, beforePolicy + 2);
+  assert.equal(writes.at(-1).patch.support.claude, false);
+  console.log("PASS closing an interface alone prompts before the Share write without saving the provider");
+
+  await openPolicy("respond");
+  await description.fill("Description only");
+  await savePolicy.click();
+  await policyInput.waitFor({ state: "hidden", timeout: 4000 });
+  assert.deepEqual(await policyActions(), []);
+  assert.equal(writes.length, beforePolicy + 3);
+  assert.deepEqual(writes.at(-1).patch, { description: "Description only" });
+  console.log("PASS description-only edits send no policy review or provider save");
+
+  await openPolicy(null);
+  await policyInput.fill("legacy-edit");
+  await savePolicy.click();
+  await policyInput.waitFor({ state: "hidden", timeout: 4000 });
+  assert.deepEqual(await policyActions(), ["save"]);
+  assert.equal(await confirm.count(), 0);
+  console.log("PASS a legacy policy frame saves directly without a prompt or review delay");
+
+  await openPolicy("silent");
+  await policyInput.fill("no-reply");
+  await savePolicy.click();
+  await page.waitForFunction(() => window.policyRequests.length === 1);
+  await page.clock.runFor(9000);
+  assert.deepEqual(await policyActions(), ["review"]);
+  assert.equal(await savePolicy.isDisabled(), true);
+  await page.clock.runFor(1000);
+  await policyInput.waitFor({ state: "hidden", timeout: 4000 });
+  const timed = await policyRequests();
+  assert.deepEqual(timed.map(({ type }) => type), ["review", "save"]);
+  assert.notEqual(timed[0].requestId, timed[1].requestId);
+  assert.equal(await confirm.count(), 0);
+  assert.equal(writes.length, beforePolicy + 3);
+  console.log("PASS an unanswered policy review falls through to save after ten seconds");
+
   const protection = {
     policy: {enabled:false,exemptGrants:true,moderation:"block",zero:"block",low:"observe",rate:"observe",volume:"off",strikes:1,consecutive:10,minInput:4096,minTotal:100000,hours:1,percent:60,samples:30,rpm:60,hourlyTokens:1000000},
     blocks:[],revision:0,users:[],events:[],

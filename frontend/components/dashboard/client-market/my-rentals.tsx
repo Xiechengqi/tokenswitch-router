@@ -195,11 +195,13 @@ function RentalCard({
   const reclaimAt = leaving ? null : lease.reclaimEffectiveAt ?? null;
   const trial = inTrial(lease);
   const trialOnly = trial && lease.afterTrial === "end";
-  const outage = active && lease.outage?.startedAt != null ? lease.outage : null;
+  const paused = lease.contractStatus === "suspended";
+  const outage = active && !paused && lease.outage?.startedAt != null ? lease.outage : null;
   const date = (sec: number | null | undefined) =>
     sec ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(sec * 1000)) : "";
   const status = lease.releasedAt != null
     ? t(lease.activatedAt ? "lease.ended" : "workspace.failed")
+    : paused ? t("lease.unavailable")
     : outage ? t(trial ? "clientMarket.outage.trial" : outage.continuousSeconds >= 3600 ? "clientMarket.outage.down" : "clientMarket.outage.recent", {
       duration: outageDuration(outage.continuousSeconds, locale),
     })
@@ -259,7 +261,7 @@ function RentalCard({
           {lease.cyclePriceMinor > 0 ? <span className="text-[11px] font-normal text-muted-foreground">{t("online.perMonth")}</span> : null}
         </strong>
       </header>
-      {move.panel}
+      {!paused && move.panel}
       {step && <WorkspaceSetup step={step} share={items[0]} connect={connect}
         add={move.actions(() => { onEnter?.(); openConsole(workspaceWindow(lease, true)); })} />}
       <MaintenanceLine plan={lease.maintenance} />
@@ -283,7 +285,7 @@ function RentalCard({
           })}
         </p>
       )}
-      {!move.blocked && (change || outage?.exitFree || reclaimAt) && <MoveHint />}
+      {!paused && !move.blocked && (change || outage?.exitFree || reclaimAt) && <MoveHint />}
       <LeaseExpiry key={lease.priceChange?.version} lease={lease} moved={move.blocked} hint={!change && !outage?.exitFree && !reclaimAt} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
       <ClientAiReachStatus reach={lease.aiReach} />
 

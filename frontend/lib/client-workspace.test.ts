@@ -6,6 +6,10 @@ import type { OnlineLease } from "./online-client-market";
 const lease = { state: "active", alias: "tenant", clientUrl: "https://tenant.example.org",
   leaseId: "rented", installationId: "physical", canOpen: true } as OnlineLease;
 
+test("a paused contract blocks the workspace while the local grant is still valid", () => {
+  assert.equal(canEnter({ ...lease, contractStatus: "suspended" }), false);
+});
+
 test("workspace navigation keeps lease identity separate from physical Client and Share", () => {
   const id = "rental/a&tab=all";
   assert.equal(workspaceIntent(new URL(workspaceHref(id), "https://router.test").search), id);

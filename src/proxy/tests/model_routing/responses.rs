@@ -311,14 +311,7 @@ async fn client_conflict_preserves_error_and_allows_full_retry_without_failover(
             .active_requests,
         0
     );
-    assert_eq!(
-        f.state
-            .proxy
-            .request_body_budget
-            .snapshot()
-            .memory_used_bytes,
-        0
-    );
+    request_body::body_memory_released(&f).await;
     for scope in [&f.route_id, &f.target_scope().await] {
         assert!(!f.state.store.route_breakers.needs_record(
             scope,

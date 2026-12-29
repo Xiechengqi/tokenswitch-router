@@ -329,7 +329,7 @@ export function SellerWorkspace({
         name={nameOf(item)}
         price={price(item.cyclePriceMinor)}
         status={status}
-        tone={change || item.interrupted || attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
+        tone={item.suspensionEndsAt || change || item.interrupted || attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
         detail={rented ? (
           <>
             <span>{item.tenantEmail ? t("clientMarket.shop.tenantLine", { email: item.tenantEmail }) : t("clientMarket.shop.rentedOut")}</span>
@@ -338,8 +338,12 @@ export function SellerWorkspace({
               {t(item.cyclePriceMinor && !item.trialSecondsRemaining ? "clientMarket.outage.seller" : "clientMarket.outage.sellerFree")}
             </span>}
             <ViolationBadge count={item.violations30d} />
-            {term ? <span>{term}</span> : null}
-            {pendingPrice && <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-slate-800">
+            {item.suspensionEndsAt ? (
+              <span role="status" className="min-w-0 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs leading-5 text-amber-950">
+                {t("clientMarket.seller.renewalPaused", { date: date(item.suspensionEndsAt) })}
+              </span>
+            ) : term ? <span>{term}</span> : null}
+            {pendingPrice && !item.suspensionEndsAt && <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-slate-800">
               <span>{priceLine("seller", item.cyclePriceMinor, pendingPrice, locale, t)}</span>
               <Button size="sm" variant="outline" className="h-9 text-xs" isDisabled={busy}
                 onPress={() => void action(async () => {

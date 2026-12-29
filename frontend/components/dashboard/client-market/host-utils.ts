@@ -346,6 +346,8 @@ export function endReasonKey(reason: string | null | undefined): MessageKey {
       return "clientMarket.endReason.trial_completed";
     case "workspace_expired":
       return "clientMarket.endReason.workspace_expired";
+    case "client_unreachable":
+      return "clientMarket.endReason.client_unreachable";
     case "insufficient_funds":
       return "clientMarket.endReason.insufficient_funds";
     default:
