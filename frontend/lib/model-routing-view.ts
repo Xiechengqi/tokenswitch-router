@@ -322,7 +322,7 @@ export function attemptReason(
   let note: string;
   if (reason === "quota") note = t(share?.myQuota ? "gateway.quota.used" : "gateway.why.quota");
   else if (reason === "no_response") note = t("gateway.why.noResponse", { n: Math.round(attempt.durationMs / 100) / 10 });
-  else if (reason === "tools" || reason === "rejected" || reason === "no_model" || reason === "own_limit") note = t(`gateway.why.${reason}`);
+  else if (reason === "tools" || reason === "rejected" || reason === "no_model" || reason === "history" || reason === "own_limit") note = t(`gateway.why.${reason}`);
   else if (reason === "busy") note = t("gateway.why.skip.busy");
   else if (!reason && outcome !== "response" && Object.hasOwn(SKIP_KEYS, outcome)) {
     note = t(SKIP_KEYS[outcome]);

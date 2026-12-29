@@ -3227,6 +3227,7 @@ export type MessageKey =
   | "gateway.why.failed"
   | "gateway.why.firstByte"
   | "gateway.why.fixedModel"
+  | "gateway.why.history"
   | "gateway.why.http.error"
   | "gateway.why.http.limited"
   | "gateway.why.http.notAccepted"

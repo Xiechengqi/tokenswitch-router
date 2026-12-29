@@ -193,10 +193,15 @@ impl QueueFixture {
                         if body["input"] == "uncertain" {
                             return StatusCode::BAD_GATEWAY.into_response();
                         }
-                        if body["input"] == "missing-model" && (index == 0 || body["previous_response_id"].is_string()) {
-                            return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({
-                                "error":{"code":"model_not_found"}
-                            }))).into_response();
+                        if index == 0 || body["previous_response_id"].is_string() {
+                            let refusal = match body["input"].as_str() {
+                                Some("missing-model") => Some((StatusCode::NOT_FOUND, "model_not_found")),
+                                Some("unreadable") => Some((StatusCode::BAD_REQUEST, "invalid_encrypted_content")),
+                                _ => None,
+                            };
+                            if let Some((status, code)) = refusal {
+                                return (status, axum::Json(serde_json::json!({"error":{"code":code}}))).into_response();
+                            }
                         }
                         if body["input"] == "hold" {
                             let chunks = async_stream::stream! {
@@ -1621,6 +1626,50 @@ async fn model_route_balanced_strategy_spreads_new_sessions() {
         StatusCode::OK
     );
     assert_eq!(f.counts(), vec![2, 1, 1, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn balanced_sessions_and_load_survive_a_gateway_restart() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.set_strategy(crate::models::ModelRouteStrategy::Balanced)
+        .await;
+    for session in ["a", "b", "c"] {
+        assert_eq!(f.request_in_session(Some(session)).await.status(), 200);
+    }
+    assert_eq!(f.counts(), [1, 1, 1, 0, 0, 0]);
+
+    let dir = crate::test_support::TestDirectory::new().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    stop.send(true).unwrap();
+    f.state
+        .store
+        .route_affinity
+        .clone()
+        .run_writer(dir.path().into(), stopped)
+        .await;
+    f.state.store.route_affinity = Default::default();
+    f.state.store.restore_gateway_sessions(dir.path()).await;
+
+    // A fresh counter starts at zero. Only the restored counts put d on Share 3.
+    for (session, target) in [("d", 3), ("c", 2), ("a", 0), ("b", 1)] {
+        assert_eq!(f.request_in_session(Some(session)).await.status(), 200);
+        assert_eq!(f.seen.lock().unwrap().last().unwrap().0, target);
+    }
+
+    // A restored pin is only a preference. Access is checked on every request.
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET owner_email='other@example.com' WHERE share_id='queue-1'",
+            [],
+        )
+        .unwrap();
+    let before = f.counts();
+    assert_eq!(f.request_in_session(Some("b")).await.status(), 200);
+    assert_eq!(f.counts()[1], before[1]);
 }
 
 #[tokio::test]
