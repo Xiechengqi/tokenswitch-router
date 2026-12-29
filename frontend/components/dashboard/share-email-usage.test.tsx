@@ -2,13 +2,41 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { ProviderCallerRow } from "./provider-usage-installations";
 import { ShareUsageEquivalent, ShareUsageTable, usageRowHitRate, visibleShareEmailUsage } from "./share-email-usage-table";
 import { buildClientInstallCommand } from "@/lib/client-install";
 import { interpolate, messages } from "@/lib/i18n-all";
-import type { ShareUsageByEmailResponse } from "@/lib/types";
+import { shareDisplayName } from "@/lib/share-display-name";
+import type { ShareUsageByEmailResponse, UsageCallerRow } from "@/lib/types";
 
 const t = (key: keyof typeof messages.en, values?: Record<string, string | number>) =>
   interpolate(messages.en[key], values);
+
+test("provider Share titles prefer the address, then the name, then the ID", () => {
+  const shareName = "seller@example.com";
+  assert.equal(shareDisplayName({ subdomain: "small--node", shareName }, "share-a"), "small--node");
+  assert.equal(shareDisplayName({ shareName }, "share-a"), shareName);
+  assert.equal(shareDisplayName({ shareName: "" }, "share-a"), "share-a");
+});
+
+test("provider callers hide the market address and identify the owner in both languages", () => {
+  for (const [locale, market, owner] of [
+    ["zh-CN", "Token 市场", "seller@example.com（自己）"],
+    ["en", "Token Market", "seller@example.com (you)"],
+  ] as const) {
+    const render = (email: string, kind?: UsageCallerRow["kind"]) => {
+      const row = { email, kind, inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 1 };
+      return renderToStaticMarkup(
+        <ProviderCallerRow row={row} t={(key, values) => interpolate(messages[locale][key], values)} />,
+      );
+    };
+    const marketRow = render("relay@internal.example", "tokenMarket");
+    assert.ok(marketRow.includes(market));
+    assert.doesNotMatch(marketRow, /relay@internal\.example/);
+    assert.ok(render("seller@example.com", "owner").includes(owner));
+    assert.ok(render("token@buyer.example").includes("token@buyer.example"));
+  }
+});
 
 test("email usage total keeps tokens first and official-price equivalent below", () => {
   const usage: ShareUsageByEmailResponse = {

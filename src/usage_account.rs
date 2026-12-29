@@ -865,7 +865,7 @@ impl AppStore {
             .prepare(
                 "SELECT s.share_id, COALESCE(s.share_name, ''), COALESCE(s.installation_id, ''),
                         COALESCE(i.platform, ''), COALESCE(i.app_version, ''),
-                        t.subdomain
+                        t.subdomain AS client_subdomain, NULLIF(trim(s.subdomain), '') AS share_subdomain
                  FROM shares s
                  LEFT JOIN installations i ON i.id = s.installation_id
                  LEFT JOIN installation_client_tunnels t ON t.installation_id = s.installation_id
@@ -880,6 +880,7 @@ impl AppStore {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
                     ))
                 })?;
                 mapped.collect::<Result<Vec<_>, _>>()
@@ -887,15 +888,13 @@ impl AppStore {
             .map_err(|e| AppError::Internal(format!("query owned shares failed: {e}")))?;
 
         let mut labels = BTreeMap::<String, String>::new();
-        for (_share_id, _share_name, installation_id, platform, app_version, subdomain) in
-            &owned_shares
-        {
+        for (_, _, installation_id, platform, app_version, client_subdomain, _) in &owned_shares {
             if installation_id.is_empty() {
                 continue;
             }
-            labels
-                .entry(installation_id.clone())
-                .or_insert_with(|| installation_label(platform, app_version, subdomain.as_deref()));
+            labels.entry(installation_id.clone()).or_insert_with(|| {
+                installation_label(platform, app_version, client_subdomain.as_deref())
+            });
         }
 
         // installation -> share -> (name, totals, models, callers)
@@ -913,16 +912,21 @@ impl AppStore {
         }
         let mut installations = BTreeMap::<String, InstAcc>::new();
 
-        for (share_id, share_name, installation_id, _, _, _) in &owned_shares {
+        // A historical log can carry a different installation ID for the same Share.
+        let mut share_subdomains = BTreeMap::new();
+        for (share_id, share_name, installation_id, .., share_subdomain) in owned_shares {
+            if let Some(subdomain) = share_subdomain {
+                share_subdomains.insert(share_id.clone(), subdomain);
+            }
             let inst_key = if installation_id.is_empty() {
                 "_unknown".to_string()
             } else {
-                installation_id.clone()
+                installation_id
             };
             let inst = installations.entry(inst_key).or_default();
-            let share = inst.shares.entry(share_id.clone()).or_default();
+            let share = inst.shares.entry(share_id).or_default();
             if share.name.is_empty() {
-                share.name = share_name.clone();
+                share.name = share_name;
             }
         }
 
@@ -954,6 +958,9 @@ impl AppStore {
                 share.name = share_name;
             }
             share.totals.add(input, output, cache_read, cache_creation);
+            if input == 0 && output == 0 && cache_read == 0 && cache_creation == 0 {
+                continue;
+            }
             share
                 .models
                 .entry(model)
@@ -969,6 +976,7 @@ impl AppStore {
             }
         }
 
+        let market_email = self.market_email.trim().to_ascii_lowercase();
         let mut installation_rows = installations
             .into_iter()
             .map(|(installation_id, inst)| {
@@ -979,8 +987,15 @@ impl AppStore {
                         let mut callers = share
                             .callers
                             .into_iter()
-                            .map(|(email, agg)| UsageCallerRow {
-                                email,
+                            .map(|(caller, agg)| UsageCallerRow {
+                                kind: if caller == market_email {
+                                    Some("tokenMarket".into())
+                                } else if caller == email {
+                                    Some("owner".into())
+                                } else {
+                                    None
+                                },
+                                email: caller,
                                 input_tokens: agg.input,
                                 output_tokens: agg.output,
                                 cache_read_tokens: agg.cache_read,
@@ -995,6 +1010,7 @@ impl AppStore {
                         });
                         callers.truncate(TOP_CALLERS_LIMIT);
                         ProviderShareUsage {
+                            subdomain: share_subdomains.get(&share_id).cloned(),
                             share_id,
                             share_name: share.name,
                             input_tokens: share.totals.input,
@@ -1113,6 +1129,8 @@ impl AppStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::{insert_installation, insert_share, test_share_request_log_entry};
+    use crate::store::upsert_share_request_log_tx;
 
     #[test]
     fn normalize_period_maps_aliases_to_canonical() {
@@ -1131,6 +1149,89 @@ mod tests {
         assert_eq!(p30.days, 30);
 
         assert!(normalize_account_usage_period("year").is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_distinguishes_idle_shares_with_the_same_owner_name() {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        insert_installation(&store, "inst-usage").await;
+        for (id, subdomain) in [("a", "small--node"), ("b", "large--node"), ("c", "")] {
+            insert_share(&store, "inst-usage", id, subdomain, "active").await;
+        }
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE shares SET share_name = owner_email WHERE installation_id = 'inst-usage'",
+                [],
+            )
+            .unwrap();
+
+        let usage = store
+            .usage_provider("owner@example.com", "7d")
+            .await
+            .unwrap();
+        let shares = &usage.installations[0].shares;
+        assert_eq!(shares.len(), 3);
+        assert!(
+            shares
+                .iter()
+                .all(|share| share.share_name == "owner@example.com")
+        );
+        let json = serde_json::to_value(shares).unwrap();
+        assert_eq!(json[0]["subdomain"], "small--node");
+        assert_eq!(json[1]["subdomain"], "large--node");
+        assert!(json[2].get("subdomain").is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_labels_callers_and_omits_zero_token_details() {
+        let mut store = AppStore::new_in_memory_for_tests().unwrap();
+        store.market_email = std::sync::Arc::new(" Relay@Example.com ".into());
+        insert_installation(&store, "inst-usage").await;
+        insert_share(&store, "inst-usage", "share-a", "small--node", "active").await;
+        {
+            let conn = store.conn.lock().await;
+            let now = Utc::now().timestamp();
+            for (id, email, tokens) in [
+                ("market", "relay@example.com", 30),
+                ("owner", " Owner@EXAMPLE.com ", 20),
+                ("buyer", "token@buyer.example", 10),
+                ("failed", "failed@example.com", 0),
+            ] {
+                let mut log = test_share_request_log_entry(id, "share-a", now);
+                log.user_email = Some(email.into());
+                log.input_tokens = tokens;
+                log.output_tokens = 0;
+                if tokens == 0 {
+                    log.status_code = 400;
+                    log.model.clear();
+                    log.actual_model.clear();
+                }
+                upsert_share_request_log_tx(&conn, "inst-usage", log).unwrap();
+            }
+        }
+
+        let usage = store
+            .usage_provider(" OWNER@example.com ", "7d")
+            .await
+            .unwrap();
+        assert_eq!(usage.total_tokens, 60);
+        assert_eq!(usage.installations[0].total_tokens, 60);
+        let share = &usage.installations[0].shares[0];
+        assert_eq!(share.total_tokens, 60);
+        assert_eq!(share.models.len(), 1);
+        assert_eq!(share.models[0].model, "gpt-5");
+        assert_eq!(share.models[0].total_tokens, 60);
+        assert_eq!(share.callers.len(), 3);
+        let callers = serde_json::to_value(&share.callers).unwrap();
+        assert_eq!(callers[0]["email"], "relay@example.com");
+        assert_eq!(callers[0]["kind"], "tokenMarket");
+        assert_eq!(callers[1]["email"], "owner@example.com");
+        assert_eq!(callers[1]["kind"], "owner");
+        assert_eq!(callers[2]["email"], "token@buyer.example");
+        assert!(callers[2].get("kind").is_none());
     }
 
     #[tokio::test]

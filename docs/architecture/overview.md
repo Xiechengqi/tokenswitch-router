@@ -372,7 +372,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 账户页提供双视角用量（只计 model + token，不算 cost）：
 
-- **Provider**：`owner_email` 下多 installation / share 的被消耗量 → `GET /v1/me/usage/provider`
+- **Provider**：`owner_email` 下多 installation / share 的被消耗量 → `GET /v1/me/usage/provider`。Share 有地址时返回 `subdomain`。调用方的可选字段 `kind` 标识 Token 市场（`tokenMarket`）或卖家本人（`owner`），其他调用方省略该字段。
 - **Consumer**：`user_email` 跨 share 的调用量 → `GET /v1/me/usage/consumer`
 - **用量卡片设置**：`GET/PATCH /v1/me/usage-card`；公开统计默认开启，卡片身份直接使用账号邮箱，公开 URL 使用稳定的用户 UUID
 - **Share 收藏**：`GET /v1/me/share-favorites`、`PUT/DELETE /v1/me/share-favorites/:share_id`；按会话邮箱存在 `user_share_favorites`（迁移 176），每个账户最多 500 个，已删除的 Share 读取时跳过。首页 Share 卡片星标和「收藏」范围页签使用它
