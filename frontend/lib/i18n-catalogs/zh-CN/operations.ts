@@ -891,6 +891,7 @@ export default {
  "version.backup.failure": "{time} 的{kind}备份失败。{reason}",
  "version.backup.guide": "恢复说明",
  "version.backup.keys": "还要一起复制这些密钥文件",
+ "version.backup.manual": "手动",
  "version.backup.no_space": "磁盘空间不足。",
  "version.backup.other": "请查看 Router 日志。",
  "version.backup.recover": "有升级前的备份。请先阅读",

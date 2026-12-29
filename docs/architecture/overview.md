@@ -324,7 +324,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 **数据库模式**:
 
 - `local` 使用独立的本地 libSQL 文件和 WAL。启动 10 分钟后开始按文件时间检查，相隔 24 小时保存一份每日备份。已有库需要升级时，`schema::apply_with_hook` 在校验通过、第一条待执行迁移之前同步备份一次。新库和无待执行项的启动跳过钩子。失败会记录原因并继续升级。
-- `database_backup` 在阻塞线程用单独的 SQLite 只读连接一次复制全部页面，不拿业务库连接锁。副本改用 DELETE 日志，通过快速检查和压缩解压校验后才发布到 `<data_dir>/backups/`。每日留 7 份，升级前留 3 份。只备份业务库，密钥需另存。离线恢复见[数据库备份与恢复](../operations/runbook-database-backup.md)。
+- `database_backup` 在阻塞线程用单独的 SQLite 只读连接一次复制全部页面，不拿业务库连接锁。副本改用 DELETE 日志，通过快速检查和压缩解压校验后才发布到 `<data_dir>/backups/`。每日留 7 份，手动和升级前各留 3 份。手动备份不影响每日备份的计数和时间。只备份业务库，密钥需另存。离线恢复见[数据库备份与恢复](../operations/runbook-database-backup.md)。
 - `turso`:Turso Cloud Embedded Replica,本地读、远端委派写,周期拉取远端 frame。未启用 offline writes,远端不可用时写操作失败并将健康状态置为 unavailable。
 - metrics 始终通过独立本地 `libsql-rusqlite` 文件存储,不进入 Turso。除采样表外,持久化事故、transition、投递 outbox/attempt、渠道测试和 source-event 去重也位于该文件；清空 metrics 采样不会清理这些事故表。
 - 开启 metrics 时，Share 签名推送、补拉和 Gateway 上报在各自的业务事务中把每个已接受版本的指标字段写入 `metrics_usage_outbox`。业务 ACK 代表日志与待同步记录已提交。后台每批最多读取 96 条，指标库事务提交后仅确认本批序号。失败时退避重试，进程重启可以继续。相同请求按 ID 幂等合并，后到的未定用量不能覆盖已确认用量。队列沿用业务日志保留期。
@@ -624,7 +624,7 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 
 ## 10. 自升级
 
-运维「服务与版本」的数据库备份格仅对管理员可见。`GET /v1/admin/database-backup` 返回最近文件、失败原因和需另存的密钥文件名。`POST` 立即启动一份每日备份，记入管理员审计，同时有备份在跑时返回 409。仅在进行中轮询，不提供下载。Turso 显示由平台备份。旧版无法打开当前数据库且存在升级前备份时，回滚格链接到[恢复说明](../operations/runbook-database-backup.md)。
+运维「服务与版本」的数据库备份格仅对管理员可见。`GET /v1/admin/database-backup` 返回最近文件、失败原因和需另存的密钥文件名。`POST` 立即启动一份手动备份，记入管理员审计，同时有备份在跑时返回 409。仅在进行中轮询，不提供下载。Turso 显示由平台备份。旧版无法打开当前数据库且存在升级前备份时，回滚格链接到[恢复说明](../operations/runbook-database-backup.md)。
 
 运维「服务与版本」的「最新版本」查询失败时显示简短提示。原始错误和 HTTP 状态码保留在默认收起的「详情」中。
 

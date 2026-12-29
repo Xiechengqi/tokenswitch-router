@@ -8404,6 +8404,7 @@ export type MessageKey =
   | "version.backup.failure"
   | "version.backup.guide"
   | "version.backup.keys"
+  | "version.backup.manual"
   | "version.backup.no_space"
   | "version.backup.other"
   | "version.backup.recover"

@@ -1,7 +1,13 @@
 import type { useLocaleText } from "@/components/i18n/locale-provider";
-import type { DatabaseBackup } from "@/lib/types";
+import type { BackupKind, DatabaseBackup } from "@/lib/types";
 import { formatBytes, formatDateTime } from "@/lib/utils";
 import { VersionDetails } from "./latest-binary-error";
+
+const KIND = {
+  daily: "version.backup.daily",
+  manual: "version.backup.manual",
+  "before-migration": "version.backup.upgrade",
+} as const;
 
 type Text = Pick<ReturnType<typeof useLocaleText>, "locale" | "t">;
 
@@ -19,8 +25,7 @@ export function backupState(data?: DatabaseBackup | null) {
 export function DatabaseBackupStatus({ data, locale, t }: Text & { data: DatabaseBackup }) {
   if (data.turso) return <span>{t("version.backup.turso")}</span>;
   const { files, failure } = data;
-  const kind = (value: "daily" | "before-migration") =>
-    t(value === "daily" ? "version.backup.daily" : "version.backup.upgrade");
+  const kind = (value: BackupKind) => t(KIND[value]);
   const describe = (file: DatabaseBackup["files"][number]) =>
     [kind(file.kind), formatDateTime(file.at * 1000, locale), formatBytes(file.bytes)].join(" · ");
   const details = [

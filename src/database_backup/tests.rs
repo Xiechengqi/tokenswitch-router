@@ -19,6 +19,7 @@ fn guard(b: &Backups) -> OwnedMutexGuard<()> {
 fn only_exact_utc_names_are_eligible() {
     for (name, kind) in [
         ("daily", Kind::Daily),
+        ("manual", Kind::Manual),
         ("before-migration", Kind::BeforeMigration),
     ] {
         assert_eq!(
@@ -31,7 +32,7 @@ fn only_exact_utc_names_are_eligible() {
         "19700101T000001Z-daily-1.db.zst",
         "19700101T000001Z-daily-+001.db.zst",
         "19700101T000001Z-daily-0000.db.zst",
-        "19700101T000001Z-manual-0001.db.zst",
+        "19700101T000001Z-weekly-0001.db.zst",
         "19700101T000001Z-daily-0001.db.zst.tmp",
         ".router-backup-123.db",
         "中文.db.zst",
@@ -251,6 +252,49 @@ fn a_repeated_failing_upgrade_keeps_the_copy_from_before_it_began() {
 }
 
 #[test]
+fn manual_copies_never_replace_or_delay_daily_ones() {
+    let (_dir, config) = fixture();
+    let _db = database_at(&config.database.path).unwrap();
+    let b = Backups::new(&config, 0);
+    b.directory(true).unwrap();
+    for day in 1..=7 {
+        let name = format!("1970010{day}T000000Z-daily-0001.db.zst");
+        fs::write(b.dir.join(name), "old").unwrap();
+    }
+    let last = 6 * 24 * HOUR;
+    for i in 1..=10 {
+        b.attempt(guard(&b), Kind::Manual, last + i);
+    }
+    let days = || -> Vec<_> {
+        let files = b.scan(None).unwrap();
+        let daily = files.iter().filter(|e| e.kind == Kind::Daily);
+        daily.map(|e| e.at / (24 * HOUR)).collect()
+    };
+    assert_eq!(days(), [6, 5, 4, 3, 2, 1, 0]);
+    let files = b.view().unwrap().files;
+    let manual = files.iter().filter(|e| e.kind == Kind::Manual);
+    assert_eq!(manual.map(|e| e.at - last).collect::<Vec<_>>(), [10, 9, 8]);
+    let due = last + 24 * HOUR;
+    b.attempt(guard(&b), Kind::Manual, due - 1);
+    assert!(!b.due(due - 1).unwrap());
+    assert!(b.due(due).unwrap());
+
+    // A manual failure neither puts off the daily copy nor brings it forward.
+    let fail = |kind, now| {
+        b.attempt_with(guard(&b), kind, now, |_| Ok(0), |_, _| unreachable!());
+    };
+    fail(Kind::Manual, due - 1);
+    assert!(!b.due(due - 1).unwrap());
+    assert!(b.due(due).unwrap());
+    fail(Kind::Daily, due);
+    assert!(!b.due(due + HOUR - 1).unwrap());
+    b.attempt(guard(&b), Kind::Daily, due + HOUR);
+    assert_eq!(days(), [7, 6, 5, 4, 3, 2, 1]);
+    fail(Kind::Manual, due + 2 * HOUR);
+    assert!(!b.due(due + 4 * HOUR).unwrap());
+}
+
+#[test]
 fn a_date_in_the_future_neither_stops_backups_nor_hides_the_warning() {
     let (_dir, config) = fixture();
     let b = Backups::new(&config, 0);
@@ -375,7 +419,8 @@ async fn both_handlers_require_admin_and_manual_start_reserves_the_same_gate() {
         StatusCode::ACCEPTED
     );
     let _done = b.gate.lock().await;
-    assert_eq!(b.scan(None).unwrap().len(), 1);
+    let files = b.scan(None).unwrap();
+    assert_eq!((files.len(), files[0].kind), (1, Kind::Manual));
     assert_eq!(
         state.store.list_admin_audit(1).await.unwrap()[0].action,
         "database_backup.start"
