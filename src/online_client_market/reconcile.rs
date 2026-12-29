@@ -701,11 +701,11 @@ async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
             .is_none();
     let c = s.store.conn.lock().await;
     let tx = c.transaction().market()?;
-    let latest: i64 = tx
+    let (latest, previous_error): (i64, Option<String>) = tx
         .query_row(
-            "SELECT sequence FROM online_client_listings WHERE installation_id=?1",
+            "SELECT sequence,probe_error FROM online_client_listings WHERE installation_id=?1",
             params![id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .market()?;
     if latest != seq {
@@ -737,11 +737,7 @@ async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
         Err(_) => (false, Some("control_unavailable")),
     };
     tx.execute_batch("RELEASE online_probe_result").market()?;
-    tx.execute(
-        "UPDATE online_client_listings SET probe_error=?2 WHERE installation_id=?1 AND sequence=?3",
-        params![id, reason, seq],
-    )
-    .market()?;
+    save_probe_error(&tx, &id, seq, previous_error.as_deref(), reason, now)?;
     tx.execute("UPDATE online_client_operations SET last_error=?2 WHERE installation_id=?1 AND sequence=?3",params![id,reason,seq]).market()?;
     let available = applied
         && st.as_ref().is_ok_and(|status| {
@@ -755,6 +751,76 @@ async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
     }
     Ok(())
 }
+
+/// Shortest time between two checks of an idle Client that just reconnected.
+const RECHECK_SECS: i64 = 30;
+
+fn save_probe_error(
+    c: &Connection,
+    id: &str,
+    seq: i64,
+    previous: Option<&str>,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<(), AppError> {
+    // Recording control_unavailable consumes the one retry after reconnect.
+    let retry = previous == Some("tunnel_offline") && reason == Some("control_unavailable");
+    c.execute(
+        "UPDATE online_client_listings SET probe_error=?2,
+             next_probe=CASE WHEN ?4 AND state='listed' AND paused_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM online_client_leases r
+                     WHERE r.installation_id=online_client_listings.installation_id AND r.released_at IS NULL)
+                 THEN ?5 ELSE next_probe END
+         WHERE installation_id=?1 AND sequence=?3",
+        params![id, reason, seq, retry, now + RECHECK_SECS],
+    )
+    .market()?;
+    Ok(())
+}
+
+fn wake_reconnected(c: &Connection, connected: &[String]) -> Result<(), AppError> {
+    if connected.is_empty() {
+        return Ok(());
+    }
+    let tx = c.transaction().market()?;
+    // Only a waiting operation may advance a leased Client's billing probe.
+    // The pause keeps a tunnel that drops again and again from being checked every tick.
+    let mut candidates = tx
+        .prepare(
+            "SELECT l.installation_id, o.waiting_reconnect IS 1
+             FROM online_client_listings l LEFT JOIN online_client_operations o USING(installation_id)
+             WHERE o.waiting_reconnect=1 OR (
+                 l.state='listed' AND l.paused_at IS NULL
+                 AND l.probe_error='tunnel_offline' AND l.next_probe>unixepoch()
+                 AND coalesce(l.observed_at,0)<=unixepoch()-?1
+                 AND NOT EXISTS (SELECT 1 FROM online_client_leases r
+                     WHERE r.installation_id=l.installation_id AND r.released_at IS NULL))",
+        )
+        .market()?
+        .query_map(params![RECHECK_SECS], |r| Ok((r.get(0)?, r.get(1)?)))
+        .market()?
+        .collect::<crate::db::Result<HashMap<String, bool>>>()
+        .market()?;
+    for id in connected {
+        let Some(waiting) = candidates.remove(id) else {
+            continue;
+        };
+        if waiting {
+            tx.execute(
+                "UPDATE online_client_operations SET waiting_reconnect=0,next_attempt=0 WHERE installation_id=?1",
+                params![id],
+            )
+            .market()?;
+        }
+        tx.execute(
+            "UPDATE online_client_listings SET next_probe=0 WHERE installation_id=?1",
+            params![id],
+        )
+        .market()?;
+    }
+    tx.commit().market()
+}
+
 pub(crate) async fn run(s: ServerState) -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(Delay::from_secs(3));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -763,21 +829,11 @@ pub(crate) async fn run(s: ServerState) -> anyhow::Result<()> {
     loop {
         let now = tick.tick().await;
         // Observe route activation without coupling SSH registration to SQL.
-        // Only dormant outboxes are woken; offline checks never count as sends.
         let connected = s.proxy.active_client_installation_ids().await;
         {
             let c = s.store.conn.lock().await;
-            let wake_result = (|| -> Result<(), AppError> {
-                for id in connected {
-                    let woke=c.execute("UPDATE online_client_operations SET waiting_reconnect=0,next_attempt=0 WHERE installation_id=?1 AND waiting_reconnect=1",params![id]).market()?;
-                    if woke > 0 {
-                        c.execute("UPDATE online_client_listings SET next_probe=0 WHERE installation_id=?1",params![id]).market()?;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = wake_result {
-                tracing::warn!(%error,"Client outbox reconnect wakeup deferred");
+            if let Err(error) = wake_reconnected(&c, &connected) {
+                tracing::warn!(%error,"Client reconnect wakeup deferred");
             }
         }
         moves::resume_due(&s).await;
@@ -1185,6 +1241,187 @@ mod tests {
             version: "test".into(),
             physical_host_lease: false,
         }
+    }
+
+    fn mark_offline(c: &Connection, next: i64) {
+        c.execute(
+            "UPDATE online_client_listings SET probe_error='tunnel_offline',next_probe=?1,observed_at=unixepoch()-?2",
+            params![next, RECHECK_SECS],
+        )
+        .unwrap();
+    }
+
+    fn next_probe(c: &Connection, id: &str) -> i64 {
+        c.query_row(
+            "SELECT next_probe FROM online_client_listings WHERE installation_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn total_changes(c: &Connection) -> i64 {
+        c.query_row("SELECT total_changes()", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn assert_single_probe(c: &Connection, lease: &str, at: i64, healthy: bool) {
+        let probe = c
+            .query_row(
+                "SELECT count(*),checked_at,healthy FROM online_client_probes WHERE lease_id=?1",
+                params![lease],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(probe, (1, at, healthy));
+    }
+
+    #[test]
+    fn unreleased_reconnect_only_wakes_a_waiting_operation() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        // Old enough that only the lease holds the check back.
+        let now = stamp() - 60;
+        let start = iso(now).unwrap();
+        crate::test_support::online_lease(&c, "lease", "physical", "owner", "buyer", &start);
+        mark_offline(&c, now + 300);
+        sample(&c, "physical", false, now).unwrap();
+        let seq = advance(&c, "physical").unwrap();
+        let command = json!({"operation":"extend","leaseId":"lease","expiresAt":now+3600});
+        queue(&c, "physical", seq, command).unwrap();
+        c.execute_batch(
+            "UPDATE online_client_operations SET next_attempt=unixepoch()+300,attempts=3",
+        )
+        .unwrap();
+        let connected = ["physical".to_owned()];
+        for state in ["starting", "active", "ending", "cleaning"] {
+            c.execute("UPDATE online_client_leases SET state=?1", params![state])
+                .unwrap();
+            let before = total_changes(&c);
+            wake_reconnected(&c, &connected).unwrap();
+            assert_eq!(total_changes(&c), before, "{state}");
+            assert_eq!(next_probe(&c, "physical"), now + 300);
+        }
+
+        c.execute_batch("UPDATE online_client_operations SET waiting_reconnect=1")
+            .unwrap();
+        wake_reconnected(&c, &connected).unwrap();
+        assert_eq!(next_probe(&c, "physical"), 0);
+        let operation = c.query_row("SELECT waiting_reconnect,next_attempt,attempts,delivery_attempts FROM online_client_operations", [],
+            |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?])).unwrap();
+        assert_eq!(operation, [0, 0, 3, 0]);
+        assert_single_probe(&c, "lease", now, false);
+    }
+
+    #[test]
+    fn reconnect_wakes_only_connected_idle_offline_listings_once() {
+        let c = crate::test_support::database().unwrap();
+        let connected = [
+            "back",
+            "online",
+            "paused",
+            "upgrading",
+            "control_unavailable",
+            "due",
+            "unlisted",
+            "flapping",
+        ]
+        .map(String::from);
+        for id in connected.iter().map(String::as_str).chain(["away"]) {
+            crate::test_support::online_listing(&c, id, "owner", "owner@example.org");
+        }
+        let later = stamp() + 300;
+        mark_offline(&c, later);
+        c.execute_batch(
+            "UPDATE online_client_listings SET probe_error=NULL WHERE installation_id='online';
+             UPDATE online_client_listings SET paused_at=unixepoch() WHERE installation_id='paused';
+             UPDATE online_client_listings SET probe_error=installation_id WHERE installation_id IN ('upgrading','control_unavailable');
+             UPDATE online_client_listings SET next_probe=1 WHERE installation_id='due';
+             UPDATE online_client_listings SET state='unlisted' WHERE installation_id='unlisted';
+             UPDATE online_client_listings SET observed_at=unixepoch() WHERE installation_id='flapping';",
+        ).unwrap();
+
+        let before = total_changes(&c);
+        wake_reconnected(&c, &connected).unwrap();
+        assert_eq!(next_probe(&c, "back"), 0);
+        assert_eq!(next_probe(&c, "away"), later);
+        assert_eq!(next_probe(&c, "flapping"), later);
+        assert_eq!(total_changes(&c), before + 1);
+        // Even an UPDATE matching zero rows would fail on the second pass.
+        c.execute_batch("PRAGMA query_only=ON").unwrap();
+        wake_reconnected(&c, &connected).unwrap();
+    }
+
+    #[test]
+    fn reconnect_success_replaces_the_failed_slot_and_restores_supply() {
+        let c = crate::test_support::database().unwrap();
+        crate::market_provider_rank::tests::insert_profile(&c, "mp_client", Some("owner"));
+        listed(&c);
+        let start = (stamp() - RECHECK_SECS) / 300 * 300;
+        mark_offline(&c, stamp() + 300);
+        sample(&c, "physical", false, start).unwrap();
+        let availability = || {
+            c.query_row("SELECT availability FROM online_client_supply", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(availability(), "offline");
+        wake_reconnected(&c, &["physical".into()]).unwrap();
+        assert_eq!(next_probe(&c, "physical"), 0);
+        let (seq, _, _) = take_work(&c, "physical").unwrap();
+        let now = start + 10;
+        assert!(apply_status(&c, "physical", seq, &status(seq, None), now).unwrap());
+        save_probe_error(&c, "physical", seq, Some("tunnel_offline"), None, now).unwrap();
+        sample(&c, "physical", true, now).unwrap();
+        assert_single_probe(&c, "", now, true);
+        assert_eq!(availability(), "available");
+        let supply =
+            crate::market_providers::live_supply(&c, Some("mp_client"), now * 1000, None).unwrap();
+        assert_eq!(supply["mp_client"].inventory.idle_host_total, 1);
+    }
+
+    #[test]
+    fn control_unavailable_gets_one_short_retry_only_while_idle() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        let now = stamp();
+        let fail = |at| {
+            let (seq, _, _) = take_work(&c, "physical").unwrap();
+            let scheduled = next_probe(&c, "physical");
+            let previous: Option<String> = c
+                .query_row("SELECT probe_error FROM online_client_listings", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            save_probe_error(
+                &c,
+                "physical",
+                seq,
+                previous.as_deref(),
+                Some("control_unavailable"),
+                at,
+            )
+            .unwrap();
+            scheduled
+        };
+        mark_offline(&c, now + 300);
+        fail(now);
+        assert_eq!(next_probe(&c, "physical"), now + 30);
+        let normal = fail(now + 30);
+        assert_eq!(next_probe(&c, "physical"), normal);
+
+        let start = iso(now).unwrap();
+        crate::test_support::online_lease(&c, "lease", "physical", "owner", "buyer", &start);
+        mark_offline(&c, now + 300);
+        let leased = fail(now);
+        assert_eq!(next_probe(&c, "physical"), leased);
     }
 
     #[test]
