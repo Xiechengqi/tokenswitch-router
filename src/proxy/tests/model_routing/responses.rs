@@ -201,11 +201,10 @@ async fn user_and_global_limits_release_on_close_and_disconnect() {
         let token = f
             .state
             .store
-            .get_default_api_token(&format!("user{n}@example.com"))
+            .reset_default_api_token(&format!("user{n}@example.com"))
             .await
             .unwrap()
-            .api_token
-            .unwrap();
+            .api_token;
         other.headers_mut().insert(
             header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),

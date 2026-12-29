@@ -5,12 +5,16 @@ import { cn } from "@/lib/utils";
 import { modelName } from "../token/model-groups";
 import { firstToken, outputRate, seconds } from "../token/speed";
 import { label, sub, useWords } from "./common";
-import type { Offer, Speed } from "./model";
+import type { Offer, Speed, Words } from "./model";
 
 export function Slow() {
   const w = useWords();
   return <span className="text-xs font-medium text-amber-800">{w("比同类慢", "Slower than peers")}</span>;
 }
+
+/** Enough calls for a success rate can still lack the streamed ones that time a first token. */
+const noSpeed = (speed: Speed | null | undefined, w: Words) =>
+  speed?.successMilli != null ? w("暂无速度", "No speed data yet") : w("调用还少，暂无速度", "Too few calls for speed data");
 
 type Props = { speed?: Speed | null; showModel?: boolean };
 
@@ -29,7 +33,7 @@ export function SpeedLine({ speed, showModel, shop, personal, failures }: Props 
   const text = [
     personal && w("我近 7 天", "My last 7 days"),
     success != null && w(`成功 ${success / 10}%`, `${success / 10}% success`),
-    first != null ? firstToken(t, first) : !personal && w("调用还少，暂无速度", "Too few calls for speed data"),
+    first != null ? firstToken(t, first) : !personal && noSpeed(speed, w),
     failures && speed?.tokensPerSecP50 != null && outputRate(t, speed.tokensPerSecP50),
   ].filter(Boolean).join(" · ");
   return (
@@ -59,7 +63,7 @@ export function SpeedDetails({ speed }: Props) {
       <h4 className={label}>{w("请求表现", "Request performance")}</h4>
       <p>{[
         speed?.model && w(`最常用模型 ${modelName(speed.model)}`, `Most used model ${modelName(speed.model)}`),
-        first == null ? w("调用还少，暂无速度", "Too few calls for speed data")
+        first == null ? noSpeed(speed, w)
           : w(`首字中位数 ${seconds(t, first)}`, `Median first token ${seconds(t, first)}`),
         rate != null && w(`输出速度中位数 ${outputRate(t, rate)}`, `Median output ${outputRate(t, rate)}`),
       ].filter(Boolean).join(" · ")}</p>

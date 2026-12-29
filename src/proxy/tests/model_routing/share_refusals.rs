@@ -428,7 +428,7 @@ async fn refused_tools_are_explained_and_never_count_against_a_healthy_share() {
     let mut statuses = [StatusCode::OK; 6];
     statuses[0] = StatusCode::FORBIDDEN;
     let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
-    setup(&f).await;
+    enable_outage(&f).await;
     let r = call_with_key(&f, ID, "/v1/responses", Some(&f.token)).await;
     assert_eq!(r.status(), 403);
     let v = payload(r).await;
