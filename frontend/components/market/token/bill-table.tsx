@@ -24,6 +24,7 @@ export function BillTable({
   const w = useWords();
   const labels = names(w);
   const bill = billOf(o);
+  const reported = o.evidence?.shadow ? o.usage : (o.evidence?.usage ?? o.usage);
   const search = searchText(w, o);
   const due = BigInt(o.dueUnits);
   const paid = BigInt(o.paidUnits);
@@ -131,8 +132,8 @@ export function BillTable({
         </div>
       ) : null}
       {o.status === "success" && (
-        <UsageLine estimate={o.routerEstimate} output={o.usage?.output ?? 0}
-          input={Object.entries(o.usage ?? {}).reduce((sum, [key, n]) => key === "output" ? sum : sum + n, 0)} />
+        <UsageLine estimate={o.routerEstimate} output={reported?.output ?? 0}
+          input={Object.entries(reported ?? {}).reduce((sum, [key, n]) => key === "output" ? sum : sum + n, 0)} />
       )}
       {bill?.long ? (
         <p className={muted}>

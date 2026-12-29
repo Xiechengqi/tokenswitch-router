@@ -186,7 +186,7 @@ async fn a_request_error_or_unmarked_chat_end_leaves_the_unfinished_streak_alone
             .await
             .unwrap()
             .unwrap();
-        let miss = || RouteAnswer::new(store, &route).record("upstream_error");
+        let miss = || RouteAnswer::new(store, &route, None).record("upstream_error");
         miss();
         let response = call_with_key(&f, "api", path, Some(&f.token)).await;
         assert_eq!(response.status(), 200);
@@ -218,7 +218,7 @@ async fn pump_distinguishes_explicit_limits_missing_terminals_and_neutral_stops(
         .await
         .unwrap()
         .unwrap();
-    let answer = || RouteAnswer::new(store, &route);
+    let answer = || RouteAnswer::new(store, &route, None);
     let deferred = || {
         !store
             .model_route_runtime

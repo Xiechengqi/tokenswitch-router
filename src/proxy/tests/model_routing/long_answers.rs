@@ -80,7 +80,7 @@ async fn fixture(status: StatusCode, body: &'static str) -> QueueFixture {
     QueueFixture::with_responses([true; 6], statuses, headers, body, Some(OK)).await
 }
 
-async fn protocols(f: &QueueFixture) {
+pub(super) async fn protocols(f: &QueueFixture) {
     f.state.store.conn.lock().await.execute_batch(
         r#"UPDATE shares SET enabled_claude=1,enabled_gemini=1 WHERE share_id='queue-0';
         INSERT INTO share_bindings(share_id,app_type,provider_id) VALUES('queue-0','claude','fixture-provider');
@@ -123,7 +123,10 @@ async fn long_primary_and_fast_failure_then_long_backup_both_get_the_extended_wa
         .write()
         .await;
         let mut r = commit(&f, target, f.request()).await;
-        assert!(f.quota_attempts().await.is_empty());
+        // The record already names the Share it is waiting for.
+        let attempts = f.quota_attempts().await;
+        assert_eq!(attempts.len(), target + 1);
+        assert_eq!(attempts[target].outcome, "waiting");
         assert!(
             f.state
                 .recent_traffic

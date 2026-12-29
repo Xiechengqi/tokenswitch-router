@@ -162,7 +162,20 @@ struct Entry {
     sequence: u64,
     version: u64,
     started: Instant,
+    waiting_since: Option<tokio::time::Instant>,
     ended: Option<Instant>,
+}
+
+impl Entry {
+    fn end_wait(&mut self, status: Option<u16>) {
+        if let Some(sent) = self.waiting_since.take()
+            && let Some(last) = self.event.attempts.last_mut()
+        {
+            last.outcome = "response";
+            last.status_code = status;
+            last.duration_ms = sent.elapsed().as_millis() as u64;
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -336,6 +349,7 @@ impl ModelRouteTraffic {
                 sequence,
                 version,
                 started: now,
+                waiting_since: None,
                 ended: ended.then_some(now),
             });
         state.total += 1;
@@ -381,9 +395,11 @@ impl ModelRouteTraffic {
         let now = Instant::now();
         self.insert(user, sequence, event, now, false)
             .then(|| ModelRouteTrafficGuard {
-                traffic: self.clone(),
-                user: user.to_string(),
-                sequence,
+                progress: Arc::new(ModelRouteTrafficProgress {
+                    traffic: self.clone(),
+                    user: user.to_string(),
+                    sequence,
+                }),
                 started: now,
                 answer: None,
                 done: false,
@@ -429,6 +445,7 @@ impl ModelRouteTraffic {
         event.position = headers.position;
         event.continued_search = headers.continued_search;
         event.attempts = headers.attempts;
+        entry.waiting_since = None;
         event.headers_ms = Some(elapsed.as_millis() as u64);
         entry.version = version;
         state.version = version;
@@ -453,6 +470,7 @@ impl ModelRouteTraffic {
         }
         entry.event.phase = phase;
         entry.event.answer_end = answer_end;
+        entry.end_wait(None);
         entry.event.duration_ms = Some(elapsed.as_millis() as u64);
         entry.ended = Some(Instant::now());
         entry.version = version;
@@ -493,12 +511,44 @@ impl ModelRouteTraffic {
     }
 }
 
-/// Owns one routed request's record from first candidate to body end.
+/// The send path can publish attempts, but only the guard ends the request.
 #[derive(Debug)]
-pub struct ModelRouteTrafficGuard {
+pub(crate) struct ModelRouteTrafficProgress {
     traffic: Arc<ModelRouteTraffic>,
     user: String,
     sequence: u64,
+}
+
+impl ModelRouteTrafficProgress {
+    fn update(&self, change: impl FnOnce(&mut Entry)) {
+        let mut state = self.traffic.lock();
+        let version = state.version + 1;
+        if let Some(entry) = state.find(&self.user, self.sequence)
+            && entry.event.phase == ModelRouteTrafficPhase::Routing
+        {
+            change(entry);
+            entry.version = version;
+            state.version = version;
+        }
+    }
+
+    pub(crate) fn waiting(&self, attempts: &[ModelRouteAttempt], sent: tokio::time::Instant) {
+        self.update(|entry| {
+            entry.event.attempts = attempts.to_vec();
+            entry.waiting_since = Some(sent);
+        });
+    }
+
+    // Don't leave the previous Share waiting while the next one queues.
+    pub(crate) fn responded(&self, status: u16) {
+        self.update(|entry| entry.end_wait(Some(status)));
+    }
+}
+
+/// Owns one routed request's record from first candidate to body end.
+#[derive(Debug)]
+pub struct ModelRouteTrafficGuard {
+    pub(crate) progress: Arc<ModelRouteTrafficProgress>,
     started: Instant,
     answer: Option<Arc<RouteAnswer>>,
     done: bool,
@@ -506,8 +556,9 @@ pub struct ModelRouteTrafficGuard {
 
 impl ModelRouteTrafficGuard {
     pub fn headers(&self, headers: ModelRouteTrafficHeaders) {
-        self.traffic
-            .headers(&self.user, self.sequence, headers, self.started.elapsed());
+        let p = &self.progress;
+        p.traffic
+            .headers(&p.user, p.sequence, headers, self.started.elapsed());
     }
 
     fn finish(mut self, mut phase: ModelRouteTrafficPhase) {
@@ -520,13 +571,9 @@ impl ModelRouteTrafficGuard {
         if finished {
             phase = ModelRouteTrafficPhase::Complete;
         }
-        self.traffic.finish(
-            &self.user,
-            self.sequence,
-            phase,
-            self.started.elapsed(),
-            end,
-        );
+        let p = &self.progress;
+        p.traffic
+            .finish(&p.user, p.sequence, phase, self.started.elapsed(), end);
     }
 
     /// Hands the guard to the response body so the record follows the stream.
@@ -557,9 +604,10 @@ impl ModelRouteTrafficGuard {
 impl Drop for ModelRouteTrafficGuard {
     fn drop(&mut self) {
         if !self.done {
-            self.traffic.finish(
-                &self.user,
-                self.sequence,
+            let p = &self.progress;
+            p.traffic.finish(
+                &p.user,
+                p.sequence,
                 ModelRouteTrafficPhase::Interrupted,
                 self.started.elapsed(),
                 Some(AnswerEnd::ClientLeft),

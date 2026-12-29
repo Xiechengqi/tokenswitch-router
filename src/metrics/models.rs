@@ -19,6 +19,8 @@ pub struct MetricsSnapshot {
     pub clock: ClockHealthStatus,
     pub host: Option<HostMetricsStatus>,
     pub router: RouterMetricsStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<[crate::entry_health::Entry; 3]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stopped_tasks: Vec<StoppedTaskView>,
     pub clients: Option<ClientMetricsSnapshot>,

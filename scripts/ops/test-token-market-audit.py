@@ -37,6 +37,9 @@ def verify(source):
                 SET stop_json=json_set(stop_json,'$.waived',-1) WHERE stop_json IS NOT NULL"""),
             ("decision", "token_market_contracts", """UPDATE token_market_contracts
                 SET decision_json=json_set(decision_json,'$.cutoffMs',0) WHERE decision_json IS NOT NULL"""),
+            ("decision", "token_market_contracts", """UPDATE token_market_contracts
+                SET decision_json=json_set(decision_json,'$.usage.output',json_extract(decision_json,'$.usage.output')+1)
+                WHERE json_type(decision_json,'$.usage.output')='integer'"""),
             ("unclosedFinalClaim", "token_market_orders", "UPDATE token_market_orders SET payout='credited' WHERE paid_units>0"),
             ("unprotectedException", "token_market_exceptions", """INSERT INTO token_market_exceptions(order_id,reason,created_ms)
                 SELECT id,'late_usage_conflict',0 FROM token_market_orders WHERE payout='pending' LIMIT 1"""),

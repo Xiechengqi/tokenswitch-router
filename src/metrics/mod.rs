@@ -130,6 +130,7 @@ impl AlertRouterBaselineState {
 #[derive(Debug)]
 pub struct MetricsRegistry {
     pub(crate) run_health: Arc<crate::run_health::RunHealth>,
+    pub(crate) entry_health: Option<Arc<crate::entry_health::EntryHealth>>,
     enabled: bool,
     sample_interval_secs: u64,
     store: MetricsStore,
@@ -193,10 +194,19 @@ pub struct MetricsRegistry {
 }
 
 impl MetricsRegistry {
+    #[cfg(test)]
     pub fn new(config: MetricsConfig) -> Arc<Self> {
+        Self::with_entries(config, None)
+    }
+
+    pub(crate) fn with_entries(
+        config: MetricsConfig,
+        entry_health: Option<Arc<crate::entry_health::EntryHealth>>,
+    ) -> Arc<Self> {
         let sample_interval_secs = config.sample_interval_secs.max(1);
         Arc::new(Self {
             run_health: Default::default(),
+            entry_health,
             enabled: config.enabled,
             sample_interval_secs,
             store: MetricsStore::new(config.db_path, config.retention_days),
@@ -366,7 +376,7 @@ impl MetricsRegistry {
                 )
             },
             |cpu_average| {
-                let conditions = build_alert_conditions(
+                let mut conditions = build_alert_conditions(
                     &host,
                     cpu_average,
                     &router,
@@ -377,6 +387,13 @@ impl MetricsRegistry {
                     &self.run_health.status(),
                     app_store.platform_email.snapshot(),
                 );
+                if let Some(entries) = &self.entry_health {
+                    entries.add_conditions(&mut conditions);
+                } else {
+                    conditions
+                        .unavailable_kinds
+                        .insert(crate::entry_health::KIND.into());
+                }
                 alerting.reconcile_metrics(
                     conditions,
                     host.timestamp,
@@ -490,6 +507,7 @@ impl MetricsRegistry {
         };
         let status = metrics_health(&incidents, !self.enabled || !unavailable.is_empty());
         Ok(MetricsSnapshot {
+            entries: self.entry_health.as_ref().map(|health| health.snapshot()),
             stopped_tasks: self
                 .run_health
                 .status()

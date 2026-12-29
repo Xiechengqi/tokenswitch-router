@@ -70,6 +70,7 @@ import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
 import { RefusalsTable } from "./refusals-table";
 import { UnservedTable } from "./unserved-table";
 import { StoppedTasks } from "./stopped-tasks";
+import { PublicEntries } from "./entry-health";
 import { AlertStatus, NeedsAttention } from "./incident-summary";
 import { replaceCurrentSearch } from "@/lib/url-search";
 
@@ -399,7 +400,9 @@ export function MetricsPage() {
             </span>
           ) : null}
           <div className="flex h-9 items-center gap-2 rounded-xl border bg-card px-3 text-xs text-muted-foreground">
-            <Switch isSelected={autoRefresh} onChange={setAutoRefresh} />
+            <Switch aria-label={t("metrics.autoRefresh")} isSelected={autoRefresh} onChange={setAutoRefresh}>
+              <Switch.Control><Switch.Thumb /></Switch.Control>
+            </Switch>
             {t("metrics.autoRefresh")}
           </div>
           <Button variant="outline" className="h-9" onClick={() => load()} isDisabled={!!busy}>
@@ -779,6 +782,7 @@ function RouterTab({
   return (
     <div className="grid animate-fade-in-up gap-5">
       <StoppedTasks stoppedTasks={snapshot?.stoppedTasks} locale={locale} t={t} />
+      <PublicEntries entries={snapshot?.entries} locale={locale} t={t} />
       <KpiGrid>
         <MetricKpiCard
           label={t("metrics.kpi.activeRoutes")}

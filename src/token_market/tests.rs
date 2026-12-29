@@ -831,29 +831,56 @@ fn reason(c: &Connection, id: &str) -> (String, String) {
     .unwrap()
 }
 
+fn request_bounds(limit: Option<u64>) -> Bounds {
+    let mut body = json!({"model":MODEL,"input":"hi"});
+    if let Some(n) = limit {
+        body["max_output_tokens"] = json!(n);
+    }
+    request::parse(&serde_json::to_vec(&body).unwrap())
+        .unwrap()
+        .bounds
+}
+
+fn assert_no_rejection(c: &Connection) {
+    for sql in [
+        "SELECT count(*) FROM token_market_blocks WHERE kind='share'",
+        "SELECT count(*) FROM token_market_audit WHERE action='usage_rejected'",
+        "SELECT count(*) FROM operator_alert_signal_outbox WHERE kind='market_token_usage_rejected'",
+    ] {
+        assert_eq!(
+            c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+            0,
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn impossible_usage_costs_nothing_and_stops_the_share() {
     let c = memory(1000);
     let t = terms(&c);
+    let small = request_bounds(Some(16));
+    let large = request_bounds(Some(request::MAX_OUTPUT));
+    assert!(large.output_cap > request::MAX_OUTPUT);
+    let over = request::MAX_OUTPUT + 1;
     let cases = [
-        ValueTokens {
-            fresh_input: BOUNDS.input_cap,
-            cache_read: 1,
-            ..Default::default()
-        },
-        ValueTokens {
-            output: BOUNDS.output_cap + 1,
-            ..Default::default()
-        },
-        ValueTokens {
-            fresh_input: u64::MAX,
-            cache_read: 1,
-            ..Default::default()
-        },
+        (request_bounds(None), 0, 0, over),
+        (small, 0, 0, over),
+        (large, 0, 0, large.output_cap + 1),
+        (small, small.input_cap, 1, 0),
+        (small, small.input_cap + 1, 0, 900),
+        (small, small.input_cap + 1, 0, over),
+        (small, u64::MAX, 1, 900),
     ];
-    for (i, usage) in cases.into_iter().enumerate() {
+    for (i, (bounds, fresh_input, cache_read, output)) in cases.into_iter().enumerate() {
+        let usage = ValueTokens {
+            fresh_input,
+            cache_read,
+            output,
+            ..Default::default()
+        };
         let share = format!("share-{i}");
-        let a = start(&c, &t, &[offer("p", &share)], T).unwrap();
+        let a = start_bounded(&c, "web", &t, &[offer("p", &share)], T, bounds).unwrap();
         atomic(&c, |c| {
             settle_tx(c, &a.order, Outcome::Complete(usage), T + 1)
         })
@@ -870,13 +897,15 @@ fn impossible_usage_costs_nothing_and_stops_the_share() {
             block.evidence(&c, &share, "s").unwrap(),
             Some(json!({
                 "atMs": T + 1, "model": MODEL, "output": usage.output.to_string(),
-                "outputCap": BOUNDS.output_cap.to_string()
+                "outputCap": bounds.output_cap.to_string()
             }))
         );
         assert!(block.evidence(&c, &share, "other").unwrap().is_none());
         for sql in [
             "SELECT count(*) FROM token_market_blocks WHERE kind='share' AND subject=?1",
             "SELECT count(*) FROM token_market_audit WHERE action='usage_rejected'
+                AND json_extract(details_json,'$.shareId')=?1",
+            "SELECT count(*) FROM operator_alert_signal_outbox WHERE kind='market_token_usage_rejected'
                 AND json_extract(details_json,'$.shareId')=?1",
         ] {
             assert_eq!(
@@ -895,6 +924,41 @@ fn impossible_usage_costs_nothing_and_stops_the_share() {
     assert_eq!(reason(&c, &a.order).0, "success");
     assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
     wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+
+#[test]
+fn historical_settlements_keep_their_original_bounds_and_outcomes() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let large = request_bounds(Some(request::MAX_OUTPUT));
+    let a = start_bounded(&c, "web", &t, &[offer("p", "a")], T, large).unwrap();
+    atomic(&c, |c| {
+        settle_tx(c, &a.order, complete(large.output_cap), T + 1)
+    })
+    .unwrap();
+    assert_eq!(reason(&c, &a.order).0, "success");
+    assert!(verified_tx(&c, &a.order).unwrap());
+
+    let a = start_bounded(
+        &c,
+        "web",
+        &t,
+        &[offer("p", "a")],
+        T,
+        request_bounds(Some(16)),
+    )
+    .unwrap();
+    atomic(&c, |c| {
+        settle_tx(
+            c,
+            &a.order,
+            Outcome::Interrupted("usage_out_of_range"),
+            T + 1,
+        )
+    })
+    .unwrap();
+    assert!(verified_tx(&c, &a.order).unwrap());
+    assert_eq!(billed(&c, &a.order), (0, 0, 0));
 }
 
 #[test]
@@ -2536,13 +2600,19 @@ fn independent_review_and_dismissal_are_atomic_and_replayable() {
 }
 
 pub(super) fn strict_attempt(c: &Connection) -> Attempt {
-    let a = start(c, &terms(c), &[offer("pool", "share")], T).unwrap();
+    strict_attempt_bounded(c, BOUNDS)
+}
+fn strict_attempt_bounded(c: &Connection, bounds: Bounds) -> Attempt {
+    let a = start_bounded(c, "web", &terms(c), &[offer("pool", "share")], T, bounds).unwrap();
     evidence::create(c, &a.order).unwrap();
     a
 }
 fn seal(c: &Connection, a: &Attempt) {
+    seal_output(c, a, 1000)
+}
+fn seal_output(c: &Connection, a: &Attempt, output: u64) {
     let mut obs = delivery::Observer::default();
-    assert!(obs.document(&serde_json::to_vec(&json!({"status":"completed","model":MODEL,"output":[{"type":"message","content":[{"text":"ok"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":1000}})).unwrap()));
+    assert!(obs.document(&serde_json::to_vec(&json!({"status":"completed","model":MODEL,"output":[{"type":"message","content":[{"text":"ok"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":output}})).unwrap()));
     c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
     evidence::deliver(c, a, &obs, T + 100).unwrap();
 }
@@ -2554,6 +2624,13 @@ fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
     )
     .unwrap();
 }
+fn client_entry(a: &Attempt) -> Value {
+    json!({"requestId":a.id,"operation":"responses","shareId":"share","shareName":"A",
+        "providerId":"p","providerName":"provider","appType":"codex","model":MODEL,"requestModel":MODEL,"requestAgent":"",
+        "requestedModel":MODEL,"actualModel":MODEL,"actualModelSource":"wire","statusCode":200,"latencyMs":5,
+        "inputTokens":2000,"outputTokens":1000,"cacheReadTokens":8000,"cacheCreationTokens":0,"marketObserved":7,
+        "userEmail":"token@test.net","usageState":"observed","isStreaming":false,"createdAt":T})
+}
 #[test]
 fn adapted_receipts_require_an_exact_model_and_real_counters() {
     let c = memory(500);
@@ -2563,11 +2640,7 @@ fn adapted_receipts_require_an_exact_model_and_real_counters() {
         params![a.id, r#"{"requireReceipt":true}"#],
     )
     .unwrap();
-    let entry = json!({"requestId":a.id,"operation":"responses","shareId":"share","shareName":"A",
-        "providerId":"p","providerName":"provider","appType":"codex","model":MODEL,"requestModel":MODEL,"requestAgent":"",
-        "requestedModel":MODEL,"actualModel":MODEL,"actualModelSource":"wire","statusCode":200,"latencyMs":5,
-        "inputTokens":2000,"outputTokens":1000,"cacheReadTokens":8000,"cacheCreationTokens":0,"marketObserved":7,
-        "userEmail":"token@test.net","usageState":"observed","isStreaming":false,"createdAt":T});
+    let entry = client_entry(&a);
     for (idx, (change, expected)) in [
         (json!({"usageEstimated":true}), "missing"),
         (json!({"actualModel":""}), "missing"),
@@ -2665,6 +2738,110 @@ fn strict_usage_is_order_independent_and_survives_sweeper_lag() {
         assert!(verified_tx(&c, &a.order).unwrap());
     }
 }
+#[test]
+fn capped_output_preserves_the_receipt_and_pays_the_verified_charge_at_maturity() {
+    let bounds = request_bounds(Some(16));
+    assert_eq!(bounds.output_cap, 81);
+    for output in [81, 900, request::MAX_OUTPUT] {
+        let c = memory(500);
+        let a = strict_attempt_bounded(&c, bounds);
+        seal_output(&c, &a, output);
+        receipt(&c, &a, 1, output as i64, T + 101);
+        receipt(&c, &a, 1, output as i64, T + 102);
+        let ts = T + 2100;
+        evidence::settle(&c, &a.order, ts).unwrap();
+        assert_eq!(reason(&c, &a.order), ("success".into(), "completed".into()));
+        let (usage, reported): (String, u64) = c
+            .query_row(
+                "SELECT o.usage_json,t.decision_json->>'$.usage.output' FROM token_market_orders o
+             JOIN token_market_contracts t ON t.order_id=o.id WHERE o.id=?1",
+                params![a.order],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let expected = ValueTokens {
+            fresh_input: 2000,
+            cache_read: 8000,
+            output: 81,
+            ..Default::default()
+        };
+        assert_eq!(decode::<ValueTokens>(&usage).unwrap(), expected);
+        assert_eq!(reported, output);
+        assert_eq!(
+            review::snapshot(&c, &a.order).unwrap()["reported"]["output"],
+            output
+        );
+        let (due, paid, fee) = billed(&c, &a.order);
+        assert_eq!(due, terms(&c).units(&expected, 0).unwrap().0);
+        assert_eq!(paid, due);
+        assert_no_rejection(&c);
+        assert!(verified_tx(&c, &a.order).unwrap());
+        if output == 900 {
+            for rev in [2, 2, 3] {
+                let mut entry = client_entry(&a);
+                entry["usageRevision"] = json!(rev);
+                entry["outputTokens"] = json!(900);
+                evidence::record_receipt(&c, "i", &serde_json::from_value(entry).unwrap()).unwrap();
+            }
+        }
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM token_market_exceptions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        atomic(&c, |c| {
+            payout_tx(
+                c,
+                &a.order,
+                "router",
+                "credited",
+                "matured",
+                ts + MATURITY_MS,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            wallet::wallet_snapshot_tx(&c, "s").unwrap().available_units,
+            paid - fee
+        );
+        assert!(verified_tx(&c, &a.order).unwrap());
+    }
+}
+
+#[test]
+fn capped_output_is_still_checked_against_the_raw_reports() {
+    for (at, output, expected) in [
+        (2099, 901, "conflicting_receipt"),
+        (2100, 80, "late_usage_conflict"),
+        (2100, 901, "late_usage_conflict"),
+    ] {
+        let c = memory(500);
+        let a = strict_attempt_bounded(&c, request_bounds(Some(16)));
+        seal_output(&c, &a, 900);
+        receipt(&c, &a, 1, 900, T + 101);
+        receipt(&c, &a, 2, output, T + at);
+        evidence::settle(&c, &a.order, T + 3000).unwrap();
+        let exception: String = c
+            .query_row(
+                "SELECT reason FROM token_market_exceptions WHERE order_id=?1",
+                params![a.order],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exception, expected);
+        assert_eq!(billed(&c, &a.order).1 > 0, at == 2100);
+        assert!(verified_tx(&c, &a.order).unwrap());
+        if at == 2100 {
+            // A different report with the same bill must not pass replay.
+            c.execute_batch("DROP TRIGGER token_market_preserve_decision")
+                .unwrap();
+            c.execute("UPDATE token_market_contracts SET decision_json=json_set(decision_json,'$.usage.output',902) WHERE order_id=?1",params![a.order]).unwrap();
+            assert!(!verified_tx(&c, &a.order).unwrap());
+        }
+    }
+}
+
 #[test]
 fn strict_revision_conflict_and_late_evidence_never_rebill() {
     let c = memory(500);

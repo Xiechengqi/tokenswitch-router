@@ -287,6 +287,56 @@ const NO_FLAP: i64 = 0;
 /// Resource metrics flap around thresholds; fold re-fires inside 15 minutes.
 const METRIC_FLAP_SECS: i64 = 15 * 60;
 
+/// Only fixed, public descriptions and advice may leave the Router.
+pub(crate) fn entry_reason(
+    reason: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match reason {
+        "dns" => (
+            "域名解析失败",
+            "The domain did not resolve",
+            "检查域名是否到期和 DNS 记录是否正确。",
+            "Check the domain expiry date and DNS records.",
+        ),
+        "tls" => (
+            "证书校验失败",
+            "Certificate validation failed",
+            "续期证书或检查证书是否包含这个域名。",
+            "Renew the certificate or check that it covers this domain.",
+        ),
+        "timeout" => (
+            "请求超时",
+            "The request timed out",
+            "检查 443 端口是否被防火墙拦住，以及服务器网络和反向代理是否正常。",
+            "Check whether a firewall blocks port 443, then the server network and reverse proxy.",
+        ),
+        "http" => (
+            "代理返回错误",
+            "The proxy returned an error",
+            "检查反向代理或 Cloudflare 的回源设置。",
+            "Check the reverse proxy or Cloudflare origin settings.",
+        ),
+        "wrong_server" => (
+            "无法确认回应来自这台 Router",
+            "The reply could not be verified as coming from this Router",
+            "检查 DNS 是否还指向旧服务器，或请求是否被 Cloudflare 拦下。",
+            "Check whether DNS points to an old server or Cloudflare blocked the request.",
+        ),
+        "router_busy" => (
+            "本机 Router 也没有回应",
+            "The local Router also failed to respond",
+            "先检查 Router 进程和服务器负载。",
+            "Check the Router process and server load first.",
+        ),
+        _ => (
+            "连不上",
+            "Connection failed",
+            "检查 Caddy 或 Nginx 是否在运行，443 端口是否放行。",
+            "Check that Caddy or Nginx is running and port 443 is open.",
+        ),
+    }
+}
+
 // Buyer receipts use the same wording in the bell, email and Telegram.
 // They are dispatched by the wallet outbox, never as operator incidents.
 pub(crate) const TOPUP_REVIEW: NoticeKind = record(
@@ -597,6 +647,17 @@ pub const KINDS: &[NoticeKind] = &[
         "最近 10 分钟，有 {refused} 次请求没有卖家可接。",
         Some("Open Token Market → Manage → Routes to see why each Share could not take orders."),
         Some("打开 Token 市场「管理 → 路由」，查看各 Share 为什么不能接单。"),
+    ),
+    action(
+        crate::entry_health::KIND,
+        NO_FLAP,
+        ROUTER,
+        "Public address unreachable",
+        "公网地址打不开",
+        "{address} has been unreachable since {since}. {reason}.",
+        "从 {since} 起，{address} 打不开。{reason}。",
+        None,
+        None,
     ),
     action(
         "platform_email_failing",
@@ -1332,6 +1393,7 @@ mod tests {
         for kind in [
             "router_unexpected_exit",
             "router_task_stopped",
+            "router_entry_unreachable",
             "fd_pressure",
             "host_cpu_pressure",
             "host_memory_pressure",

@@ -239,13 +239,14 @@ export type Order = {
   exception?: { reason: string; createdMs: number; closedMs?: number; disposition?: string };
   evidence?: {
     source: string;
+    usage?: Record<string, number> | null;
     cutoffMs: number;
     revision?: number;
     reason: string;
     shadow?: boolean;
     shadowDueUnits?: string;
     deltaUnits?: string;
-  };
+  } | null;
   evidenceDueMs?: number;
   stop?: { basis: string; limit: number; gross: number; waived: number; estimate: number; executed: boolean };
   id: string;
@@ -277,7 +278,7 @@ export type Order = {
     tier?: string;
     price: Price;
   };
-  usage?: Record<string, number>;
+  usage?: Record<string, number> | null;
   ceilingPpm?: number | null;
   lowestPpm?: number | null;
   trace?: {

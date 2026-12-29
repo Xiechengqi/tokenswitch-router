@@ -55,7 +55,7 @@ def valid_window(raw, permit, start, end):
         return False
 
 
-def price(terms, usage, carry):
+def price(terms, usage, carry, searches=0):
     """Derive wallet units directly from rates expressed in pico-dollars."""
     catalog = terms["price"]
     fresh, out, read, short, hour, unknown = (usage[name] for name in
@@ -73,6 +73,8 @@ def price(terms, usage, carry):
         names = {"fiveMinutesOnly": ["cacheWrite5m"], "oneHourOnly": ["cacheWrite1h"],
                  "both": ["cacheWrite5m", "cacheWrite1h"]}[rate["cacheWritePolicy"]]
         subtotal += unknown * max(int(rate[name]) for name in names)
+    if searches:
+        subtotal += searches * int(catalog["resources"]["tool.web_search"])
     # 8,640,000 wallet units per dollar. The database keeps carry in
     # reduced numerator units, dividing numerator and denominator by 320,000.
     numerator = subtotal * terms["coefficientPpm"] * 8_640_000 + carry * 320_000
@@ -351,13 +353,18 @@ def audit(c, now):
                 stats["shadowDeltaUnits"] += delta
                 stats["shadowDifferences"] += int(bool(delta))
             if row["status"] == "success":
-                amount, left = price(terms, usage, before)
+                searches = row["search_count"] if version >= 226 else 0
+                amount, left = price(terms, usage, before, searches)
                 failures["price"] += int(amount != due)
                 after = left if paid == due else before
                 if row["version"] == 2:
                     delivered = row["delivered_ms"]
+                    # Output above the order limit is billed at that limit. Nothing else may differ.
+                    billed = dict(verdict["usage"])
+                    if billed["output"] <= 131_072:
+                        billed["output"] = min(billed["output"], row["output_cap"])
                     failures["decision"] += int(
-                        verdict.get("usage") != usage or verdict.get("reason") != row["reason"]
+                        billed != usage or verdict.get("reason") != row["reason"]
                         or delivered is None or not
                         delivered + row["wait_ms"] <= verdict.get("cutoffMs", 0) <= delivered + 300000
                         or verdict.get("source") not in ("terminal", "client", "both"))

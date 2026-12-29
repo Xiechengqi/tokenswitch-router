@@ -426,6 +426,12 @@ impl AlertStore {
                     continue;
                 }
                 let mut details = serde_json::json!({ "reason": "condition_cleared" });
+                if let Some(recovered) = conditions.entry_recovered_at.get(&incident.fingerprint)
+                    && let Some(since) =
+                        incident.trigger.as_ref().unwrap_or(&incident.details)["since"].as_i64()
+                {
+                    details["outageSecs"] = recovered.saturating_sub(since).max(0).into();
+                }
                 // The recovery notice names the task that is running again.
                 if incident.kind == "router_task_stopped" {
                     details["name"] = incident.details["name"].clone();
@@ -1872,8 +1878,8 @@ fn open_ranked_tx(
 }
 
 fn recovery_secs(kind: &str) -> i64 {
-    // One confirmed acceptance is sufficient, even if there is no more traffic.
-    if kind == "platform_email_failing" {
+    // The producer already confirmed recovery with a delivery or two checks.
+    if matches!(kind, "platform_email_failing" | crate::entry_health::KIND) {
         return 0;
     }
     match crate::notification_kinds::flap_suppress_secs_for(kind) {
@@ -2099,6 +2105,10 @@ fn observe_condition_tx(
         return create_incident_tx(tx, &condition, None, now, policy).map(Some);
     };
 
+    // A restart can reset the in-memory streak during the same outage.
+    if condition.kind == crate::entry_health::KIND {
+        condition.details["since"] = incident.details["since"].clone();
+    }
     if condition_severity == "warning"
         && critical_pressure(&incident)
         && !downgrade_ready(tx, &incident, now, max_gap)?
@@ -2548,7 +2558,7 @@ fn supersede_stale_deliveries_tx(
     Ok(())
 }
 
-/// The page to act on while a market alert is open, else the alert itself.
+/// The page to act on for a public entry or an open market alert, else the alert itself.
 /// The text and the Bark tap target both use it.
 fn alert_path(
     incident: &str,
@@ -2558,6 +2568,9 @@ fn alert_path(
     id: Option<&str>,
     facts: &serde_json::Value,
 ) -> String {
+    if kind == crate::entry_health::KIND {
+        return "/metrics/?tab=router".into();
+    }
     crate::notification_kinds::market_alert_path(kind, transition, entity, id, facts)
         .unwrap_or_else(|| format!("/metrics/?tab=alerts&incident={incident}"))
 }
@@ -4251,28 +4264,33 @@ mod tests {
             }],
         };
         let order = "c".repeat(48);
-        let dispute = AlertCondition {
-            fingerprint: "market:voucher_dispute".into(),
-            kind: "market_voucher_dispute".into(),
-            entity_kind: "voucher_order".into(),
-            entity_id: Some(order.clone()),
-            details: serde_json::json!({"orderId": order, "action": "late"}),
-            ..condition()
-        };
         let mut paths = Vec::new();
-        for (conditions, at) in [(vec![dispute], 100), (vec![], 110), (vec![], 170)] {
-            store
-                .reconcile_conditions("metrics".into(), conditions, at, 300, policy.clone())
+        for (transition, at) in [("firing", 100), ("resolved", 110)] {
+            let signal = OperatorAlertSignal {
+                source_event_id: format!("voucher:{transition}"),
+                fingerprint: "market:voucher_dispute".into(),
+                transition: transition.into(),
+                kind: "market_voucher_dispute".into(),
+                entity_kind: "voucher_order".into(),
+                entity_id: Some(order.clone()),
+                severity: "warning".into(),
+                title: "Voucher dispute".into(),
+                message: "Voucher dispute".into(),
+                details: serde_json::json!({"orderId": order, "action": "late"}),
+                occurred_at: at,
+                attempts: 0,
+            };
+            store.ingest_signal(signal, policy.clone()).await.unwrap();
+            let claim = store
+                .claim_delivery("w".into(), at, 30)
                 .await
-                .unwrap();
-            if let Some(claim) = store.claim_delivery("w".into(), at, 30).await.unwrap() {
-                let url = crate::alerting::alert_url(&policy.dashboard_url, &claim.path);
-                assert!(claim.payload_text.contains(&url));
-                assert!(crate::alerting::alert_url(" ", &claim.path).is_empty());
-                paths.push((claim.path, claim.incident_id));
-            }
+                .unwrap()
+                .expect(transition);
+            let url = crate::alerting::alert_url(&policy.dashboard_url, &claim.path);
+            assert!(claim.payload_text.contains(&url));
+            assert!(crate::alerting::alert_url(" ", &claim.path).is_empty());
+            paths.push((claim.path, claim.incident_id));
         }
-        assert_eq!(paths.len(), 2);
         assert_eq!(
             paths[0].0,
             format!("/operations/?section=finance&view=vouchers&voucherOrder={order}")

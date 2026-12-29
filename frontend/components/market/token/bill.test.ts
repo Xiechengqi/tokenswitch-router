@@ -1,6 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { billOf, microsOf, microsText } from "./bill";
+import { billOf, microsOf, microsText, reportedOutputRow } from "./bill";
+import type { Words } from "./common";
+
+test("only output above the billed count adds a settlement row", () => {
+  const zh: Words = (s) => s;
+  const en: Words = (_, s) => s;
+  const evidence = { source: "both", cutoffMs: 1, reason: "completed", usage: { output: 900 } };
+  const usage = { output: 81 };
+  const status = "success";
+  assert.deepEqual(reportedOutputRow(zh, { status, evidence, usage }), [["上报输出", "900，超过本单上限，按 81 计费"]]);
+  assert.deepEqual(reportedOutputRow(en, { status, evidence, usage }), [
+    ["Reported output", "900, over the order limit. Billed as 81"],
+  ]);
+  assert.deepEqual(reportedOutputRow(en, { status, evidence: { ...evidence, usage: { output: 131072 } }, usage: { output: 1234 } }), [
+    ["Reported output", "131,072, over the order limit. Billed as 1,234"],
+  ]);
+  for (const w of [zh, en]) {
+    assert.deepEqual(reportedOutputRow(w, { status, evidence, usage: evidence.usage }), []);
+    assert.deepEqual(reportedOutputRow(w, { status, evidence, usage: { output: 901 } }), []);
+    assert.deepEqual(reportedOutputRow(w, { status, usage }), []);
+    assert.deepEqual(reportedOutputRow(w, { status: "buyer_cancelled", evidence, usage }), []);
+    assert.deepEqual(reportedOutputRow(w, { status, evidence, usage: null }), []);
+  }
+});
 
 const rates = {
   input: "4000000",
