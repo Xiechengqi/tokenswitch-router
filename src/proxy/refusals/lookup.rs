@@ -76,6 +76,8 @@ pub(super) struct Facts {
     pub listed: bool,
     pub subscription: Option<String>,
     pub daily: Option<i64>,
+    /// Web search is included, so a refused tool was another one.
+    pub search: bool,
     pub access: Refusal,
 }
 
@@ -132,6 +134,7 @@ pub(super) fn facts(
             };
             return Ok(facts);
         }
+        facts.search = matches!(cause, Cause::Tools) && crate::share_daily::search::usable(c, &id)?;
         facts.subscription = paid.then_some(id);
         facts.daily = quota;
     }

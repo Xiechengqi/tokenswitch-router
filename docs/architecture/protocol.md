@@ -1218,7 +1218,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 403 | `share_rented_whole` | Share 被整租，去市场选其他 Share。 |
 | 403 | `share_not_purchased` | 没有使用权。仅公开在售时链接到该 Share。未购买的私有 Share 只提示没有使用权。 |
 | 403 | `value_quota_exhausted` | 额度用完。保留原始 `resetsAt`，显示 UTC 重置时间和剩余时长。每天额度订阅可直接打开该订阅扩容。 |
-| 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。含联网搜索的每日额度可直接使用搜索，仍不含生图。未开放搜索时，Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
+| 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。含联网搜索的每日额度可直接使用搜索，仍不含生图。这时提示只说明其他工具不可用，不再让买家关掉搜索。未开放搜索时，Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
 | 503 或 403 | `share_offline` | 卖家设备断线。每天额度订阅显示按分钟退款说明和订阅链接。带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
 | 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |

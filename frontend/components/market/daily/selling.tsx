@@ -128,8 +128,8 @@ export function SearchField({ support, whole, checked, change }: {
 }) {
   const w = useWords();
   return (
-    <label className="flex items-start gap-2 text-sm">
-      <input type="checkbox" role="switch" className="mt-0.5 size-4 shrink-0" checked={checked}
+    <label className="flex w-fit items-start gap-2.5 text-sm text-slate-800">
+      <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-sky-700" checked={checked}
         disabled={!support?.pricePicos && !checked} onChange={event => change(event.target.checked)} />
       <span className="grid gap-1">
         {w("允许买家联网搜索", "Allow buyers to search the web")}

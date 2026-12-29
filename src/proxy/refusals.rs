@@ -153,6 +153,7 @@ impl Refusal {
             Self::Unknown => ("The address may be wrong or the seller may have deleted this Share. View your Shares.".into(),"这个地址没有对应的 Share，可能写错了，或卖家已删除。你的 Share".into()),
             Self::NoRoute(0) => (format!("You have no available {app} Share. Buy one."),format!("你没有可用的 {app} Share。购买")),
             Self::NoRoute(count) => (format!("No matching rule. Set up a gateway rule for your eligible Shares ({count}) at"),format!("没有匹配的规则。你有 {count} 份可用的 Share，请到统一网关配置规则")),
+            Self::Tools if facts.search => (format!("{en} includes web search but no image generation or other built-in tools. Turn those off. Check the setup instructions."),format!("{zh} 只提供联网搜索，不提供生图等其他内置工具。请关掉这些工具。查看接入方法")),
             Self::Tools => {
                 let (off,close) = if app == "Codex" {
                     (" Add web_search = \"disabled\" at the top of config.toml.","用 Codex 请在 config.toml 最上面加一行 web_search = \"disabled\"。")

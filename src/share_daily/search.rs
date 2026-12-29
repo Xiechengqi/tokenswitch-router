@@ -127,6 +127,15 @@ pub(super) fn offer_price(c: &Connection, o: &Offer) -> Result<Option<String>> {
     Ok(support(c, &o.share, daily::share_tx(c, &o.share)?.as_ref())?.price_picos)
 }
 
+/// Whether this buyer can search now: sold to them and still supported.
+pub(crate) fn usable(c: &Connection, subscription: &str) -> Result<bool> {
+    let s = super::sub(c, subscription)?;
+    Ok(s.allow_web_search
+        && support(c, &s.share, daily::share_tx(c, &s.share)?.as_ref())?
+            .price_picos
+            .is_some())
+}
+
 pub(super) fn included(c: &Connection, o: &Offer) -> Result<bool> {
     Ok(offer_price(c, o)?.is_some())
 }

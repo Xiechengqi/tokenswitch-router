@@ -130,12 +130,14 @@ fn renewal_keeps_search_while_the_seller_offers_it() {
     edit(&c, &o, true).unwrap();
     let id = subscribed(&c, &buyer("ann"), &o, 30, T);
     assert!(sub(&c, &id).unwrap().allow_web_search);
+    assert!(search::usable(&c, &id).unwrap());
     // The account cannot search at the moment the period turns.
     c.execute(
         "UPDATE share_daily_clients SET web_search_json=replace(web_search_json,'text-model','unknown')",
         [],
     )
     .unwrap();
+    assert!(!search::usable(&c, &id).unwrap());
     let info = views::detail(&c, &sub(&c, &id).unwrap(), false, T).unwrap();
     assert_eq!(info["webSearchPricePicos"], Value::Null);
     assert_eq!(info["renewal"]["allowWebSearch"], true);
