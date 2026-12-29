@@ -521,7 +521,7 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
     );
   }]);
   return (
-    <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-inset ring-sky-200")}>
+    <article ref={place} className={cn(card, "scroll-mt-36 lg:scroll-mt-24", focused && "ring-2 ring-inset ring-sky-200")}>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <Who
           offered={offer}

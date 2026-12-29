@@ -166,3 +166,21 @@ test("unfinished answers change only this rule's first choice and never remove i
   assert.equal(current(true, 0), "a");
   assert.equal(targetCooldown(data(true), "codex", "other", "a"), undefined);
 });
+
+test("no response moves the current Share for this rule only and still counts as a failed attempt", () => {
+  const draft = { routes: [rule("r", "*", "a", ["b"])], agentLayers: [] };
+  const data = (a = share("a"), b = share("b"), remainingSecs = 60) => profile([a, b], {
+    routeCooldowns: [{ routeId: "r", targetShareId: "a", scope: "route", reason: "no_response", remainingSecs }],
+  });
+  const outlet = (p: UserModelRoutingResponse) => protocolOutlet(p, draft, "default", "codex");
+  assert.equal(outlet(data()).current?.shareId, "b");
+  assert.equal(outlet(data(undefined, undefined, 0)).current?.shareId, "a");
+  assert.equal(outlet(data(undefined, share("b", { isOnline: false }))).current?.shareId, "a");
+  assert.equal(outlet(data(share("a", { isOnline: false }))).targets[0].state, "offline");
+  assert.equal(outlet(data(share("a", { myQuota: { ...daily, exhausted: true } }))).targets[0].state, "exhausted");
+  assert.equal(targetCooldown(data(), "codex", "other", "a"), undefined);
+  assert.ok(requestHadFailure(event({ attempts: [
+    { targetShareId: "a", position: 0, outcome: "response", reason: "no_response", statusCode: 504, durationMs: 120000 },
+    { targetShareId: "b", position: 1, outcome: "response", statusCode: 200, durationMs: 800 },
+  ] })));
+});

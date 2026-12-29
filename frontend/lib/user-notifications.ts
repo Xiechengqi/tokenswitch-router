@@ -144,13 +144,14 @@ export function localizedNotice(item: UserNotification, locale: string) {
 export function clientLeaseActions({ eventKind, payload }: UserNotification): { label: MessageKey; href: string }[] | null {
   if (typeof payload.leaseId !== "string" || !payload.leaseId) return null;
   const href = clientMarketTenantHref(`lease:${payload.leaseId}`);
+  const shop = { label: "workspace.move.shop", href: "/client-market/?view=catalog&scope=all" } as const;
   if (eventKind === "client_lease_expiring") {
     const backup = { label: "clientMarket.expiry.backup", href: href + "&leaseAction=backup" } as const;
-    if (payload.term !== "monthly" && payload.term !== "trial") return [backup];
+    if (payload.term !== "monthly" && payload.term !== "trial") return [backup, shop];
     return [{
       label: payload.term === "trial" ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew",
       href: href + "&leaseAction=renew",
-    }, backup];
+    }, backup, shop];
   }
   const manage = { label: "clientRentals.manage", href } as const;
   if (eventKind === "client_lease_changed" || eventKind === "client_lease_restored") {
@@ -161,7 +162,7 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
     if (eventKind === "client_lease_restored") return [manage];
   }
   if (eventKind === "client_lease_exit_free" || eventKind === "client_lease_changed") {
-    return [{ label: "online.end", href: href + "&leaseAction=end" }];
+    return [{ label: "online.end", href: href + "&leaseAction=end" }, shop];
   }
   if (eventKind === "client_lease_down" || eventKind === "client_lease_back" || eventKind === "renewal_upcoming_shortfall") return [manage];
   if (eventKind === "client_termination_settled" && payload.role === "buyer") {
@@ -174,6 +175,17 @@ export function hasQuotaFit({ eventKind, objectKind, payload }: UserNotification
   const fit = payload.fit;
   return objectKind === "share_daily" && eventKind === "share_daily_renewal" && payload.role === "buyer" &&
     !!fit && typeof fit === "object" && "dailyUsd" in fit && typeof fit.dailyUsd === "number" && fit.dailyUsd > 0;
+}
+
+export function shareTrialAction({ eventKind, objectKind, payload }: UserNotification) {
+  if (objectKind !== "share_daily" || eventKind !== "share_daily_ended" || payload.trial !== true) return null;
+  const { offerId, minDailyUsd } = payload;
+  if (typeof offerId !== "string" || !/^[ -~]{1,320}$/.test(offerId) ||
+      typeof minDailyUsd !== "number" || !Number.isSafeInteger(minDailyUsd) || minDailyUsd <= 0) {
+    return { href: "/share-market/", zh: "看看其他 Share", en: "Browse Shares" };
+  }
+  const params = new URLSearchParams({ offer: offerId, dailyUsd: String(minDailyUsd) });
+  return { href: `/share-market/?${params}`, zh: "查看并购买", en: "View and buy" };
 }
 
 /** Links are constructed locally; never follow a URL from notification payloads. */
@@ -200,16 +212,20 @@ export function notificationHref(item: UserNotification): string {
   if (item.objectKind === "share_termination" || item.eventKind === "share_termination_updated") {
     return shareTerminationHref(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId);
   }
-  if (["token_claim", "share_daily_claim"].includes(item.eventKind) && item.payload.role === "provider" &&
-      ["opened", "reminder"].includes(String(item.payload.stage)) && typeof item.payload.claimId === "string") {
-    const market = item.eventKind === "token_claim" ? "token" : "share";
-    return sellerClaimHref(market, item.payload.claimId);
+  if (["token_claim", "share_daily_claim"].includes(item.eventKind) && item.payload.role === "provider") {
+    if (item.payload.stage === "manual") return PROVIDER_INCOME_HREF;
+    if (["opened", "reminder"].includes(String(item.payload.stage)) && typeof item.payload.claimId === "string") {
+      const market = item.eventKind === "token_claim" ? "token" : "share";
+      return sellerClaimHref(market, item.payload.claimId);
+    }
   }
   if (item.objectKind === "token_order") {
     const view = item.payload.role === "provider" ? "selling" : "usage";
     return `/token-market/?view=${view}&order=${encodeURIComponent(item.objectId)}`;
   }
   if (item.objectKind === "share_daily") {
+    const trial = shareTrialAction(item);
+    if (trial) return trial.href;
     if (item.eventKind === "share_daily_listing_idle") return shareMarketHref({ workspace: "selling", shareId: item.objectId });
     if (Array.isArray(item.payload.items)) return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine");
     if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back" || item.eventKind === "share_daily_changed")) {

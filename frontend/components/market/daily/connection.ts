@@ -34,7 +34,7 @@ export function failureHint(cause: ReturnType<typeof failureCause>, w: Words) {
     auth: w("还没有获得授权。请核对账户和 API Key，刚开通可稍后再试。", "Access is not authorized yet. Check your account and API key. If you just subscribed, try again shortly."),
     busy: w("Share 繁忙或被限流，请减少并发，稍后再试。", "The Share is busy or rate limited. Send fewer requests at once and try again shortly."),
     timeout: w("连接超时，请检查网络后重试。", "The connection timed out. Check your network and try again."),
-    upstream: w("上游拒绝了请求，请核对模型，仍有问题可联系车主。", "The provider refused the request. Check the model and contact the seller if it continues."),
+    upstream: w("上游拒绝了请求，请核对模型。仍有问题，可在『我的订阅』里联系卖家。", "The upstream service rejected the request. Check the model. If the problem continues, contact the seller in My subscriptions."),
   }[cause];
 }
 

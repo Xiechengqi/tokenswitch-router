@@ -353,4 +353,5 @@ separate and is not versioned here.
 | 0221 | `0221_share_daily_access.sql` | Let buyers request access to daily quota and pool offers; keep existing requests and the pending scope. / 每日额度和拼团支持申请准入，保留原有申请和待审范围。 |
 | 0222 | `0222_share_daily_overflow_account.sql` | Store the buyer's separate consent to continue pay-as-you-go when the seller's account hits its official limit, off for existing subscriptions. / 单独记录买家是否同意在卖家账号的官方限额用完时按量继续，已有订阅默认关闭。 |
 | 0223 | `0223_binance_pay_outcomes.sql` | Record what happened to a Binance transfer that does not match its order, link a correction order to the original and keep the gateway cost rate per order. / 记录与订单不符的币安转账如何处理，更正订单关联原单，并按订单保存通道费率。 |
+| 0224 | `0224_online_client_moves.sql` | Record tenant workspace moves between Client leases: steps, fixed error codes and Share mappings, never credentials. / 记录租客在两份 Client 租约之间搬工作区的进度、固定错误码和 Share 对应关系，不含凭据。 |
 | 0225 | `0225_dujiaopay_outcomes.sql` | Record returned DujiaoPay payments and the confirmation count, and keep the quoted gateway cost per order. / 记录已退回的 DujiaoPay 付款和确认数，按订单保存报价时的通道费率。 |

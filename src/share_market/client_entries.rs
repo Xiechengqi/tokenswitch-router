@@ -483,20 +483,7 @@ impl AppStore {
                 records.push(record);
             }
         }
-        let profiles = provider_contacts(
-            &conn,
-            &records
-                .iter()
-                .map(|r| r.owner_user_id.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        let subscriptions = records
-            .into_iter()
-            .map(|r| {
-                let profile = profiles.get(&r.owner_user_id);
-                subscription_view(&conn, r, viewer, &active, profile)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let subscriptions = renter_subscriptions(&conn, records, viewer, &active)?;
         Ok(SeatContext {
             share_id: id.into(),
             resource_state: entry.resource_state,

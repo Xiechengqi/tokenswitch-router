@@ -27,6 +27,7 @@ import {
   clearMetrics,
   getAlertingOverview,
   getLlmMetricsFailover,
+  getLlmMetricsRefusals,
   getLlmMetricsTop,
   getLlmSnapshot,
   getMetricEvents,
@@ -40,6 +41,7 @@ import type { MessageKey } from "@/lib/i18n";
 import type {
   HostMetricsInfo,
   AlertingOverview,
+  LlmRefusalsResponse,
   LlmReliabilityResponse,
   LlmMetricsSnapshot,
   LlmTopResponse,
@@ -63,6 +65,7 @@ import {
 import { ClockOffsetChart, type ChartState, ResourceTrendChart } from "./metrics-charts";
 import { CountersTable, MetricEventsList, ModelSubstitutionPanel, SharePerformanceTable, TopConsumersTable } from "./metrics-tables";
 import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
+import { RefusalsTable } from "./refusals-table";
 
 type MetricsTab = "overview" | "host" | "router" | "clients" | "llm" | "alerts" | "events";
 
@@ -109,6 +112,7 @@ export function MetricsPage() {
   const [focusedIncident, setFocusedIncident] = React.useState<string | null>(null);
   const [top, setTop] = React.useState<LlmTopResponse | null>(null);
   const [failover, setFailover] = React.useState<LlmReliabilityResponse | null>(null);
+  const [refusals, setRefusals] = React.useState<LlmRefusalsResponse | null>(null);
   const [sharePerformance, setSharePerformance] = React.useState<LlmTopResponse | null>(null);
   const [alerting, setAlerting] = React.useState<AlertingOverview | null>(null);
   const [shareControl, setShareControl] = React.useState<ShareControlDeadLetterPage | null>(null);
@@ -158,6 +162,7 @@ export function MetricsPage() {
       panel(t("metrics.tab.llm"), getLlmSnapshot(range, end), setRangeLlm, null);
       panel("Top", getLlmMetricsTop(range, "tokens", 10, end), setTop, null);
       panel(t("metrics.panel.substitution"), getLlmMetricsFailover(range, 10, end), setFailover, null);
+      panel(t("metrics.refusals.title"), getLlmMetricsRefusals(range, end), setRefusals, null);
       panel("Share", getLlmMetricsTop(range, "share-performance", 50, end), setSharePerformance, null);
     }
     if (activeTab === "alerts") panel(t("metrics.tab.alerts"), getAlertingOverview(200, focusedIncident), setAlerting, null);
@@ -206,6 +211,7 @@ export function MetricsPage() {
     setTop(null);
     setSharePerformance(null);
     setFailover(null);
+    setRefusals(null);
     load().catch(console.error);
     return () => { ++latestLoad.current; };
   }, [load]);
@@ -341,7 +347,7 @@ export function MetricsPage() {
           {activeTab === "host" ? <HostTab snapshot={snapshot} series={series} hostInfo={hostInfo} state={chartState} /> : null}
           {activeTab === "router" ? <RouterTab snapshot={snapshot} series={series} state={chartState} shareControl={shareControl} shareControlBusy={shareControlBusy} onRequeueShareControl={requeueShareControl} onLoadMoreShareControl={loadMoreShareControl} /> : null}
           {activeTab === "clients" ? <ClientsTab clients={snapshot?.clients} series={series} state={chartState} /> : null}
-          {activeTab === "llm" ? <LlmTab snapshot={snapshot} llm={rangeLlm} series={series} top={top} failover={failover} sharePerformance={sharePerformance} state={chartState} /> : null}
+          {activeTab === "llm" ? <LlmTab snapshot={snapshot} llm={rangeLlm} series={series} top={top} failover={failover} refusals={refusals} sharePerformance={sharePerformance} state={chartState} /> : null}
           {activeTab === "alerts" ? <AlertsTab focusedId={focusedIncident} overview={alerting} onReload={() => load(true)} /> : null}
           {activeTab === "events" ? <EventsTab events={alertEvents} /> : null}
         </>
@@ -750,6 +756,7 @@ function LlmTab({
   series,
   top,
   failover,
+  refusals,
   sharePerformance,
   state,
 }: {
@@ -758,6 +765,7 @@ function LlmTab({
   series: MetricsSeriesResponse | null;
   top: LlmTopResponse | null;
   failover: LlmReliabilityResponse | null;
+  refusals: LlmRefusalsResponse | null;
   sharePerformance: LlmTopResponse | null;
   state: ChartState;
 }) {
@@ -770,7 +778,7 @@ function LlmTab({
   const failoverPct = llm?.failoverSuccessRate != null ? llm.failoverSuccessRate * 100 : null;
   const cachePct = llm?.cacheHitRate != null ? llm.cacheHitRate * 100 : null;
   return (
-    <div className="grid animate-fade-in-up gap-5">
+    <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-5">
       <Card className="rounded-2xl border border-border">
         <Card.Content className="grid gap-2 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -926,6 +934,16 @@ function LlmTab({
           timestamps={llmPts.map((point) => point.timestamp)}
         />
       </div>
+      {refusals ? (
+        <Card className="min-w-0 rounded-xl">
+          <Card.Header>
+            <Card.Title>{t("metrics.refusals.title")}</Card.Title>
+          </Card.Header>
+          <Card.Content className="min-w-0">
+            <RefusalsTable items={refusals.items} locale={locale} t={t} />
+          </Card.Content>
+        </Card>
+      ) : null}
       <SharePerformanceTable data={sharePerformance} />
       <div className="grid gap-5 xl:grid-cols-[1fr_1fr]">
         <ModelSubstitutionPanel data={failover} />

@@ -350,6 +350,7 @@ export default {
  "marketNotifications.kind.share_daily_back": "Share 订阅已恢复",
  "marketNotifications.kind.share_daily_changed": "Share 服务内容有变化",
  "marketNotifications.kind.share_daily_down": "Share 订阅停服",
+ "marketNotifications.kind.share_daily_ended": "Share 额度或试用已结束",
  "marketNotifications.kind.share_daily_listing_idle": "Share 挂满 3 天还没有人买",
  "marketNotifications.kind.share_daily_paused": "Share 续订已暂停",
  "marketNotifications.kind.share_daily_quota_low": "每日额度快用完",

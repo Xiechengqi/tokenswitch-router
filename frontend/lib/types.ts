@@ -803,10 +803,10 @@ export type UserModelRouteInput = {
 
 export type ModelRouteStrategy = "priority" | "balanced";
 
-/** A target the failover breaker is holding back on this Router process. */
+/** A target held back by a breaker or a rule's recent answers. */
 export type ModelRouteCooldown = {
   appType?: ModelRoutingApp;
-  reason?: "rate_limited" | "unauthorized" | "offline" | "failure" | "unfinished";
+  reason?: "rate_limited" | "unauthorized" | "offline" | "failure" | "unfinished" | "no_response";
   window?: "5h" | "7d" | "both";
   openedAtMs?: number;
   routeId: string;
@@ -814,7 +814,7 @@ export type ModelRouteCooldown = {
   /** Seconds left. Only breakers can wait for a probe at 0. */
   remainingSecs: number;
   /** `account`: the Share account is limited or signed out, for every rule.
-   * `route`: only this rule failed on it. */
+   * `route`: only this rule is affected. */
   scope: "account" | "route";
 };
 
@@ -947,7 +947,7 @@ export type ModelRoutingResolveResponse = {
 
 export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "timeout";
 export type ModelRouteAttempt = {
-  reason?: "quota";
+  reason?: "quota" | "no_response";
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
     | "model_blocked" | "breaker_open" | "offline" | "response" | "ingress_rejected"
     /** The failover time limit ran out before this target was tried. */
@@ -2805,6 +2805,19 @@ export type LlmTopResponse = {
   }>;
 };
 
+export type LlmRefusalsResponse = {
+  range: string;
+  items: Array<{
+    model: string;
+    unavailable: number;
+    busy: number;
+    limited: number;
+    admitted: number;
+    reason: string;
+    lastAtMs: number;
+  }>;
+};
+
 export type LlmReliabilityResponse = {
   range: string;
   totalRequests: number;
@@ -3797,7 +3810,6 @@ export type ShareMarketListing = {
   canReopen: boolean;
   reopenBlockedReason?: string;
   reopenableSeatCount: number;
-  contacts?: ProviderContact[];
 
   performance: ShareMarketPerformance;
   reliability: ShareMarketReliability;

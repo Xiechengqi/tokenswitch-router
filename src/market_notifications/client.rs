@@ -4,7 +4,7 @@ use crate::online_client_market::changes;
 
 // Snapshot of Intl.DisplayNames(type: region) for ISO 3166-1, XK and EU.
 // Mail has no browser locale, so use the same two display names as the catalog.
-fn region(code: &str, lang: usize) -> &str {
+pub(super) fn region(code: &str, lang: usize) -> &str {
     static NAMES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("../../assets/region-names.json")).unwrap()
     });
@@ -67,7 +67,9 @@ fn change_copy(p: &Value, label: &str, back: bool) -> Option<LocalizedCopy> {
         ("租客现在可以免费退租", "Your renter can now leave for free")
     } else {
         zh += "你可以免费退租，剩余租金会退回。";
+        zh += MOVE_ZH;
         en += "You can end the rental for free and get the unused rent back.";
+        en += MOVE_EN;
         ("你现在可以免费退租", "You can now end your rental for free")
     };
     Some(LocalizedCopy {
@@ -90,7 +92,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     }
     let entry = kind(event)?;
     let (mut title_zh, mut title_en) = (entry.subject_zh, entry.subject_en);
-    let (zh, en) = match event {
+    let (mut zh, mut en) = match event {
         "client_lease_down" => {
             let at = DateTime::from_timestamp(p["startedAt"].as_i64()?, 0)?
                 .format("%m-%d %H:%M UTC")
@@ -258,6 +260,14 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         }
         _ => return None,
     };
+    if matches!(event, "client_lease_exit_free" | "client_lease_expiring") {
+        zh += MOVE_ZH;
+        en += MOVE_EN;
+    }
+    if event == "client_termination_settled" && p["role"] == "buyer" {
+        zh += "有备份可以在新 Client 导入。";
+        en += " If you have a backup, you can import it on a new Client.";
+    }
     Some(LocalizedCopy {
         title_zh: title_zh.into(),
         title_en: title_en.into(),
@@ -290,10 +300,20 @@ pub(super) fn action(item: &Claimed) -> Option<&'static str> {
 pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)> {
     match item.event_kind.as_str() {
         "client_lease_expiring" => Some((BACKUP, format!("{}backup", link.strip_suffix("renew")?))),
-        "client_termination_settled" => Some((
-            "再租一台 / Rent another Client",
-            format!("{}?view=catalog&scope=all", link.split_once('?')?.0),
-        )),
+        "client_termination_settled" => Some(("再租一台 / Rent another Client", catalog(link)?)),
+        changes::CHANGED | "client_lease_exit_free" if item.payload["role"] != "provider" => {
+            Some(("选购 Client / Browse Clients", catalog(link)?))
+        }
         _ => None,
     }
+}
+
+const MOVE_ZH: &str = "可以先租一台新的，把账号搬过去。";
+const MOVE_EN: &str = " You can rent a new Client first and move your accounts there.";
+
+fn catalog(link: &str) -> Option<String> {
+    Some(format!(
+        "{}?view=catalog&scope=all",
+        link.split_once('?')?.0
+    ))
 }

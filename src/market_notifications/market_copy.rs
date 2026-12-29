@@ -1,0 +1,659 @@
+//! Shared outgoing market notices. The bell chooses its own copy via localized_copy.
+use super::{
+    Claimed, LocalizedCopy, client, dollars, email, kind, listing_copy, seller, voucher_alert_copy,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+pub(super) struct Notice {
+    pub title: String,
+    pub intro: String,
+    pub amount: Option<String>,
+    pub rows: Vec<(&'static str, String)>,
+    pub cta: &'static str,
+    pub url: Option<String>,
+    pub extra: Option<(&'static str, String)>,
+}
+
+impl Notice {
+    fn body(&mut self, zh: &str, en: &str) {
+        self.intro = format!("{zh}\n\n{en}");
+    }
+
+    fn localized(&mut self, copy: LocalizedCopy) {
+        self.title = format!("{} / {}", copy.title_zh, copy.title_en);
+        self.body(&copy.zh, &copy.en);
+    }
+
+    fn row(&mut self, label: &'static str, value: Option<String>) {
+        if let Some(value) = value.filter(|v| !v.trim().is_empty() && v.trim() != "null") {
+            self.rows.push((label, value));
+        }
+    }
+
+    pub(super) fn text(&self, primary_last: bool) -> String {
+        let facts = self
+            .rows
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut parts = vec![
+            self.title.as_str(),
+            self.amount.as_deref().unwrap_or_default(),
+            &self.intro,
+            &facts,
+        ];
+        let primary = self.url.as_ref().map(|url| format!("{}\n{url}", self.cta));
+        let extra = self
+            .extra
+            .as_ref()
+            .map(|(label, url)| format!("{label}\n{url}"));
+        // Keep the top-up link last in a Telegram balance reminder.
+        let mut actions = [primary, extra];
+        if primary_last {
+            actions.reverse();
+        }
+        parts.extend(actions.iter().filter_map(Option::as_deref));
+        parts.retain(|s| !s.is_empty());
+        parts.join("\n\n")
+    }
+}
+
+/// Validate the whole input before trimming or shortening it. An unsafe suffix
+/// must not turn into a safe-looking name.
+fn display(p: &Value, key: &str) -> Option<String> {
+    let raw = p.get(key)?.as_str()?;
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return None;
+    }
+    let s = raw.trim();
+    if s.is_empty() || s == "null" || (s.starts_with('{') && s.ends_with('}')) {
+        return None;
+    }
+    Some(if s.chars().nth(160).is_some() {
+        s.chars().take(159).chain(['…']).collect()
+    } else {
+        s.to_owned()
+    })
+}
+
+pub(super) fn update_share(item: &Claimed) -> Option<String> {
+    let p = &item.payload;
+    if !item.event_kind.starts_with("share_daily_")
+        || super::updates::action(&item.event_kind, p).is_none()
+        || p["share"].as_str()?.contains('@')
+    {
+        return None;
+    }
+    display(p, "share")
+}
+
+fn units(p: &Value, key: &str) -> Option<String> {
+    dollars(&json!({"amountUnits":email::field(p, key)?}))
+}
+
+fn reset(p: &Value) -> Option<String> {
+    let at = DateTime::from_timestamp_millis(p["resetsAtMs"].as_i64()?)?;
+    Some(at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+}
+
+fn access(n: &mut Notice, event: &str, p: &Value) {
+    match event {
+        "market_access_requested" => n.body(
+            "买家申请租用。请查看申请，批准后买家才能付款。",
+            "A buyer has asked to rent from you. Review the request. They can pay only after you approve.",
+        ),
+        "market_access_approved" if p["opened"] == true => n.body(
+            "卖家已开放租用，无需再申请。现在可以下单并预付租金。",
+            "The seller has opened rentals to everyone. You can rent now and pay up front.",
+        ),
+        "market_access_approved" => n.body(
+            "卖家已同意你的申请。现在可以下单并预付租金。",
+            "The seller approved your request. You can rent now and pay up front.",
+        ),
+        _ => n.body("卖家没有同意你的申请，未扣款。可以看看其他商品。",
+            "The seller declined your request. You were not charged. You can choose another listing."),
+    }
+    let market = match email::field(p, "productKind") {
+        Some("client_host") => Some("Client"),
+        Some("share") => Some("Share"),
+        _ => None,
+    };
+    n.row("市场 / Market", market.map(str::to_owned));
+    let (key, label) = if event == "market_access_requested" {
+        ("buyerEmail", "买家 / Buyer")
+    } else {
+        ("supplierEmail", "卖家 / Seller")
+    };
+    n.row(label, email::field(p, key).map(str::to_owned));
+    n.row(
+        "月租 / Price per month",
+        p["cyclePriceMinor"]
+            .as_i64()
+            .and_then(|price| dollars(&json!({"amountMinor":price}))),
+    );
+    if event == "market_access_rejected" {
+        n.row("拒绝理由 / Reason", display(p, "reason"));
+    }
+}
+
+fn criteria(market: &str, c: &Value) -> Option<String> {
+    Some(match market {
+        "token" => match display(c, "model") {
+            Some(model) => format!("模型 / Model {model}"),
+            None => "Token 市场的任意模型 / Any model in the Token Market".into(),
+        },
+        "share" => {
+            let mut what = if c["whole"] == true {
+                "整租 Share / A whole Share".to_owned()
+            } else if let Some(daily) = c["dailyUsd"].as_i64() {
+                format!("Share 每日额度 / Daily Share quota ${daily}")
+            } else {
+                "Share".to_owned()
+            };
+            if let Some(family) = display(c, "provider") {
+                what.push_str(&format!(
+                    " · {}",
+                    crate::market_alerts::provider_family_name(&family)
+                ));
+            }
+            what
+        }
+        "client" => {
+            let location = if let Some(country) = display(c, "country") {
+                let (zh, en) = (client::region(&country, 0), client::region(&country, 1));
+                if zh == en {
+                    country
+                } else {
+                    format!("{zh} / {en}")
+                }
+            } else {
+                match email::field(c, "continent") {
+                    Some("asia") => "亚洲 / Asia",
+                    Some("europe") => "欧洲 / Europe",
+                    Some("north_america") => "北美洲 / North America",
+                    Some("south_america") => "南美洲 / South America",
+                    Some("oceania") => "大洋洲 / Oceania",
+                    Some("africa") => "非洲 / Africa",
+                    Some("other") => "其他地区 / Other regions",
+                    _ => "不限地区 / Any region",
+                }
+                .to_owned()
+            };
+            format!("Client · {location}")
+        }
+        _ => return None,
+    })
+}
+
+fn stock(n: &mut Notice, p: &Value) {
+    let market = email::field(p, "market").unwrap_or_default();
+    if market == "voucher" {
+        let (title_zh, zh) = voucher_alert_copy(p, "zh");
+        let (title_en, en) = voucher_alert_copy(p, "en");
+        n.localized(LocalizedCopy {
+            title_zh,
+            title_en,
+            zh,
+            en,
+        });
+    } else {
+        n.body(
+            "你等的商品现在有货，打开市场即可查看。",
+            "The item you were waiting for is available. Open the market to see it.",
+        );
+        n.row(
+            "到货条件 / You were waiting for",
+            criteria(market, &p["criteria"]),
+        );
+        n.rows.push((
+            "预留 / Reservation",
+            "先到先得，不预留 / None. First come, first served.".into(),
+        ));
+    }
+    let label = if market == "client" {
+        "最低月租 / Lowest price per month"
+    } else {
+        "最低价（30 天） / Lowest price (30 days)"
+    };
+    n.row(label, email::field(p, "lowestPrice").map(str::to_owned));
+    if p["needsApproval"] == true {
+        n.rows.push((
+            "租用条件 / Access",
+            "需要卖家先同意 / Seller approval is required first.".into(),
+        ));
+    }
+}
+
+fn order(n: &mut Notice, p: &Value) -> &'static str {
+    let pay = email::payment_total(p, None).map(|v| v.replacen("USD ", "$", 1));
+    let due = email::field(p, "dueAt")
+        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+        .map(|at| {
+            at.with_timezone(&Utc)
+                .format("%Y-%m-%d %H:%M UTC")
+                .to_string()
+        });
+    let cards = p["quantity"]
+        .as_u64()
+        .zip(p["faceMinor"].as_u64())
+        .map(|(count, face)| format!("{count} x ${}", face / 100));
+    let minutes = p["minutes"].as_u64().map(|v| v.to_string());
+    // Keep amounts and timestamps in one fact row, only if a complete clause
+    // references them. In particular, a handler's decision never implies payment.
+    let mut render = |lang: &str| {
+        let (title, clauses) = email::voucher_order_copy(p, lang)?;
+        let zh = lang == "zh";
+        let title = if title.contains("{dueAt}") {
+            if due.is_some() {
+                "还没交卡，逾期转为争议"
+            } else {
+                "还没交卡"
+            }
+        } else {
+            title
+        };
+        let body = clauses
+            .iter()
+            .filter_map(|clause| {
+                let mut line = clause.as_str()?.to_owned();
+                if line == "{cards}" {
+                    if zh {
+                        n.row("卡密 / Vouchers", cards.clone());
+                    }
+                    return None;
+                }
+                if line.contains("{minutes}") {
+                    line = line.replace("{minutes}", minutes.as_ref()?);
+                }
+                if line.contains("{pay}") {
+                    pay.as_ref()?;
+                }
+                if line.contains("{dueAt}") {
+                    due.as_ref()?;
+                    if !zh {
+                        n.row("截止时间 / Deadline", due.clone());
+                    }
+                    line = if zh {
+                        line.replace("在 {dueAt} 前", "在截止时间前")
+                            .replace("{dueAt} ", "到期时")
+                    } else {
+                        line.replace("{dueAt}", "the deadline")
+                    };
+                }
+                if line.contains("{pay}") {
+                    if zh {
+                        n.row("订单金额 / Payment total", pay.clone());
+                        line = line
+                            .replace("应收 {pay}。", "")
+                            .replace(" {pay} 后", "订单款项后")
+                            .replace(" {pay}", "订单金额");
+                    } else {
+                        line = line.replace("{pay}", "the order total");
+                    }
+                }
+                Some(line)
+            })
+            .collect::<Vec<_>>()
+            .join(if zh { "，" } else { ". " });
+        Some((title, body))
+    };
+    if let (Some((title_zh, zh)), Some((title_en, en))) = (render("zh"), render("en")) {
+        n.title = format!("{title_zh} / {title_en}");
+        if !zh.is_empty() && !en.is_empty() {
+            n.body(&zh, &en);
+        }
+    } else {
+        n.row("订单金额 / Payment total", pay);
+    }
+    if n.intro.is_empty() {
+        n.body(
+            "请打开卡密订单查看详情。",
+            "Open the voucher order for details.",
+        );
+    }
+    n.row(
+        "订单 / Order",
+        email::field(p, "orderId").map(str::to_owned),
+    );
+    match (email::field(p, "action"), email::field(p, "role")) {
+        (Some("paid" | "reopened" | "reminder" | "late"), Some("seller")) => {
+            "核对收款 / Check the payment"
+        }
+        (Some("delivered"), Some("buyer")) => "立即兑换 / Redeem now",
+        _ => "查看订单 / View order",
+    }
+}
+
+fn sale(n: &mut Notice, event: &str, p: &Value) {
+    // The bell keeps its original labels. Clean only the outgoing snapshot.
+    let mut snapshot = p.clone();
+    for key in ["clientLabel", "share", "model", "bestLabel"] {
+        if p[key].is_string() {
+            snapshot[key] = json!(
+                display(p, key).filter(|_| !p[key].as_str().is_some_and(|s| s.contains('@')))
+            );
+        }
+    }
+    if event == "market_sold" && p["market"] == "client" {
+        let dated =
+            |key| email::field(p, key).is_some_and(|v| DateTime::parse_from_rfc3339(v).is_ok());
+        if !dated("trialUntil")
+            && (p["priceMinor"].as_i64().is_none() || p["priceMinor"] != 0 && !dated("paidUntil"))
+        {
+            n.body("你的 Client 已租出。租约期间工作区归租客使用。", "Your Client has been rented. The renter has exclusive use of the workspace during the lease.");
+            n.row("设备 / Client", display(&snapshot, "clientLabel"));
+            return;
+        }
+    } else if !p["netUnits"]
+        .as_str()
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|v| v >= 0)
+    {
+        if event == "seller_income_week" {
+            n.body(
+                "上周的收入已汇总，请查看明细。",
+                "Your income summary for last week is ready. Open it for details.",
+            );
+        } else {
+            n.body(
+                "你有一笔新订单，请查看挂售记录。",
+                "You made a sale. Open your listings for details.",
+            );
+            n.row("名称 / Share", display(&snapshot, "share"));
+        }
+        return;
+    }
+    let mut copy = seller::copy(event, &snapshot);
+    if event == "market_sold" && p["market"] == "client" && copy.zh.starts_with("US$") {
+        copy.zh.drain(..2);
+    }
+    if event == "seller_income_week"
+        && !copy
+            .zh
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
+        copy.zh.push_str("请查看上周收入明细。");
+        if !copy.en.is_empty() {
+            copy.en.push(' ');
+        }
+        copy.en.push_str("Review last week’s income details.");
+    }
+    n.localized(copy);
+}
+
+fn termination(n: &mut Notice, item: &Claimed) -> &'static str {
+    let p = &item.payload;
+    let seller = p["role"] == "provider";
+    if item.event_kind == "client_termination_claim" {
+        if p["action"] == "responded" {
+            n.body("卖家已正式回复。仍有争议的补偿会冻结到站长裁决或买家撤回申诉。聊天消息不影响结算。",
+                "The seller has responded. Disputed compensation stays on hold for an Owner decision unless the buyer withdraws the claim. Chat messages do not settle the claim.");
+        } else if seller {
+            n.body("买家申请减免退租补偿。请在 72 小时内减免补偿或申请站长裁决。逾期未回复，剩余补偿自动免除。",
+                "The buyer asked to reduce or waive the fee for ending the rental early. Reduce or waive it, or ask the site owner to decide, within 72 hours. Otherwise the remaining fee is waived.");
+        } else {
+            n.body("已收到你的申诉。仅冻结有争议的补偿，其他未用租金在清理确认后退回。卖家 72 小时内未回复，剩余补偿自动免除。你可以在退租记录中撤回申诉。",
+                "Your claim is open. Only disputed compensation is on hold. Other unused rent is returned after cleanup. If the seller does not respond within 72 hours, the remaining fee is waived. You can withdraw your claim in the rental record.");
+        }
+        n.row(
+            "卖家回复截止时间 / Seller response deadline",
+            email::field(p, "responseDeadline")
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|at| {
+                    at.with_timezone(&Utc)
+                        .to_rfc3339_opts(SecondsFormat::Secs, true)
+                }),
+        );
+    } else if p["role"] == "buyer"
+        && let Some(action) = client::action(item)
+        && let Some(copy) = client::copy(&item.event_kind, p)
+    {
+        n.localized(copy);
+        return action;
+    } else if seller {
+        n.body("Client 租约已结束。退租补偿不收服务费，结算 7 天后自动转入钱包。有争议的金额暂时冻结，请查看退租记录。",
+            "The Client rental has ended. Compensation goes to your wallet after 7 days with no service fee. Disputed amounts stay on hold. Open the termination record for details.");
+    } else if p["reason"] == "trial_completed" {
+        n.body(
+            "Client 试用已结束，未扣款。试用工作区已删除。",
+            "Your Client trial ended without a charge. The trial workspace was removed.",
+        );
+    } else if p["reason"] == "provider_reclaim" {
+        n.body("卖家已收回 Client。未用租金已全部退回钱包，免退租补偿。", "The seller reclaimed this Client. All unused rent went back to your wallet with no early termination fee.");
+    } else {
+        n.body("Client 租约已结束。请在退租记录中核对退回钱包的未用租金。",
+            "The Client rental has ended. Open the termination record to check the unused rent returned to your wallet.");
+    }
+    n.row("设备 / Client", display(p, "clientReference"));
+    let returned = units(p, "walletReturnUnits");
+    let compensation = units(p, "compensationUnits");
+    if returned.is_none() && compensation.is_none() {
+        n.amount = dollars(p);
+    }
+    n.row(
+        if seller {
+            "退给买家 / Total returned to buyer"
+        } else {
+            "退回钱包 / Total wallet return"
+        },
+        returned,
+    );
+    n.row("卖家补偿 / Total seller compensation", compensation);
+    "查看退租记录 / View termination"
+}
+
+fn quota(n: &mut Notice, item: &Claimed) {
+    let p = &item.payload;
+    let overflow = p["overflowLimitUsd"].as_i64().is_some_and(|v| v > 0);
+    if let Some(copy) = super::localized_copy(&item.event_kind, p) {
+        n.localized(copy);
+    } else if item.event_kind == "share_daily_quota_used" {
+        n.body("今日额度已用完，新请求会被拒绝直到重置。打开订阅可加额度，付款确认后马上生效。也可以到 Token 市场按量付费。",
+            "Today's quota is used up. New requests are refused until the reset. Add quota in your subscription to resume as soon as you pay, or pay as you go in the Token Market.");
+    } else {
+        n.body("今天的额度已用到 80% 或以上，用完后新请求会被拒绝。打开订阅可加额度，付款确认后马上生效。",
+            "You have used at least 80% of today's quota. New requests will stop when it runs out. Add quota in your subscription and it takes effect as soon as you pay.");
+    }
+    n.row("名称 / Share", display(p, "share"));
+    n.row(
+        "每日额度 / Daily quota",
+        p["dailyUsd"].as_i64().map(|v| format!("${v}")),
+    );
+    n.row(
+        "今日已用 / Used today",
+        email::field(p, "usedPicos")
+            .and_then(email::picos_usd)
+            .map(|v| v.replacen("USD ", "$", 1)),
+    );
+    n.row(
+        if overflow {
+            "额度重置 / Daily quota resets"
+        } else {
+            "恢复请求 / Requests resume"
+        },
+        reset(p),
+    );
+}
+
+fn balance(n: &mut Notice, event: &str, p: &Value) {
+    if event == "token_balance_low" {
+        n.body("余额按最近用量撑不到一天。用完后新请求会被拒绝。请及时充值。",
+            "At your highest recent daily use, your balance may run out within a day; new requests are refused when it is gone. Top up to keep going.");
+    } else {
+        n.body("余额不足 $0.10，新请求正在被拒绝。充值后自动恢复，Key 不用换。",
+            "Your balance is below $0.10 and new requests are being refused. Top up to resume automatically with the same API key.");
+    }
+    n.row("可用余额 / Available balance", units(p, "availableUnits"));
+    n.row(
+        "近期单日最高用量 / Highest recent daily use",
+        units(p, "perDayUnits"),
+    );
+    n.row(
+        "预计还能用多久 / Estimated time left",
+        p["hoursLeft"].as_i64().map(|hours| {
+            if hours < 1 {
+                "不到一小时 / Less than an hour".into()
+            } else {
+                format!("约 {hours} 小时 / About {hours} hours")
+            }
+        }),
+    );
+}
+
+fn key_limit(n: &mut Notice, event: &str, p: &Value) {
+    if event == "token_key_limit_low" {
+        n.body("这个 API Key 已用到额度的 80% 或以上。用完后新请求会被拒绝，可以提前提高额度。",
+            "This API key has used at least 80% of its limit. Raise it before it runs out to keep requests running.");
+    } else {
+        n.body("这个 API Key 的额度已用完，新请求正在被拒绝。提高额度可马上恢复。会定期重置的 Key 也可以等额度重置。",
+            "This API key has reached its limit. New requests are being refused. Raise the limit to resume now or wait for the next reset if the key has one.");
+    }
+    n.row("密钥名称 / API key", display(p, "label"));
+    n.row("额度 / Limit", units(p, "limitUnits"));
+    n.row("已用 / Used", units(p, "spentUnits"));
+    let period = match email::field(p, "limitPeriod") {
+        Some("day" | "daily") => Some("每天 / Daily"),
+        Some("week" | "weekly") => Some("每周 / Weekly"),
+        Some("month" | "monthly") => Some("每月 / Monthly"),
+        Some("total") => Some("总额度 / Total"),
+        _ => None,
+    };
+    n.row("额度周期 / Limit period", period.map(str::to_owned));
+    n.row("恢复请求 / Requests resume", reset(p));
+}
+
+pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
+    let event = item.event_kind.as_str();
+    let p = &item.payload;
+    let mut n = Notice::default();
+    n.cta = match event {
+        "market_access_requested" | "market_access_approved" | "market_access_rejected" => {
+            access(&mut n, event, p);
+            "查看申请 / View request"
+        }
+        "market_alert_matched" => {
+            stock(&mut n, p);
+            "查看商品 / See what is available"
+        }
+        "voucher_order_updated" => order(&mut n, p),
+        "voucher_card_redeemed" => {
+            n.body("另一个账户用卡密兑换了你的卡，金额已存入该账户的钱包。如果你没有分享卡密，请检查谁能看到导出的卡密。",
+                "Another account redeemed one of your voucher codes and received the credit. If you did not share it, check who could see your exported codes.");
+            n.amount = dollars(p);
+            "查看我的卡密 / View my vouchers"
+        }
+        "voucher_seller_changed" => {
+            match p["suspended"].as_bool() {
+                Some(true) => {
+                    n.title = "卡密出售已暂停 / Voucher selling suspended".into();
+                    n.body("你的挂售已隐藏，不能新建挂售。请继续处理进行中的订单，详情请联系站长。",
+                        "Your listings are hidden and you cannot list new vouchers. Please handle open orders and contact the site owner for details.");
+                }
+                Some(false) => {
+                    n.title = "卡密出售已恢复 / Voucher selling restored".into();
+                    n.body(
+                        "你的卡密出售权限已恢复，可以重新挂售。",
+                        "Your voucher selling access is restored. You can list vouchers again.",
+                    );
+                }
+                None => n.body(
+                    "请查看当前的卡密出售权限。",
+                    "Check your current voucher selling status.",
+                ),
+            }
+            "查看挂售 / View listings"
+        }
+        "market_sold" | "seller_income_week" => {
+            sale(&mut n, event, p);
+            if event == "market_sold" {
+                "查看挂售 / View listings"
+            } else {
+                "查看收入 / View income"
+            }
+        }
+        "token_listing_stopped"
+        | "token_listing_resumed"
+        | "token_source_verified"
+        | "token_source_declined" => {
+            match event {
+                "token_source_verified" => n.body("这个 Share 的自定义来源已通过核验。现在可以去 Token 市场挂售。",
+                    "The custom source for this Share has been verified. You can now list it in the Token Market."),
+                "token_source_declined" => n.body("这个 Share 的自定义来源未通过核验。请在挂售页查看原因，修改后再申请。",
+                    "The custom source for this Share was not approved. Check the reason in your listings, correct the source or request, and apply again when allowed."),
+                _ if !listing_copy(p, "zh").is_empty() => n.body(listing_copy(p, "zh"), listing_copy(p, "en")),
+                _ => n.body("请在挂售页查看各模型的接单状态。", "Open your listings to check which models can take orders."),
+            }
+            if !p["share"].as_str().is_some_and(|s| s.contains('@')) {
+                n.row("名称 / Share", display(p, "share"));
+            }
+            if event == "token_source_declined" {
+                n.row("拒绝理由 / Reason", display(p, "reason"));
+            }
+            "查看挂售 / View listings"
+        }
+        "token_balance_low" | "token_balance_out" => {
+            balance(&mut n, event, p);
+            "去充值 / Top up"
+        }
+        "token_key_limit_low" | "token_key_limit_used" => {
+            key_limit(&mut n, event, p);
+            "查看密钥 / Review key"
+        }
+        "share_daily_quota_low" | "share_daily_quota_used" => {
+            quota(&mut n, item);
+            "查看额度 / Review quota"
+        }
+        "client_ai_unreachable" => {
+            n.body("模型服务连续两次拒绝了这台 Client 的连接检查。请打开「管理租约」查看最新结果。检查不会使用你的账号。",
+                "An AI service rejected two consecutive checks from this Client. Open Manage rental for the latest results. These checks do not use your account.");
+            n.row("设备 / Client", display(p, "clientLabel"));
+            n.row("无法访问的服务 / Unavailable", display(p, "services"));
+            "管理租约 / Manage rental"
+        }
+        "client_termination_settled" | "client_termination_claim" => termination(&mut n, item),
+        _ => return None,
+    };
+    if n.title.is_empty() {
+        let entry = kind(event)?;
+        n.title = format!("{} / {}", entry.subject_zh, entry.subject_en);
+    }
+    n.row("服务名称 / Service name", display(p, "serviceName"));
+    n.row(
+        "记录时间 / Recorded",
+        email::field(p, "notificationTime")
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|at| {
+                at.with_timezone(&Utc)
+                    .format("%Y-%m-%d %H:%M:%S UTC")
+                    .to_string()
+            }),
+    );
+    n.url = email::destination(item, dashboard);
+    if let Some(url) = n.url.as_deref() {
+        n.extra = match event {
+            "client_termination_settled"
+                if p["role"] == "buyer" && client::action(item).is_some() =>
+            {
+                client::extra(item, url)
+            }
+            "share_daily_quota_used" => super::overflow_link(item, url)
+                .map(|url| ("以后自动按量继续 / Set up automatic pay-as-you-go", url)),
+            "token_balance_low" | "token_balance_out" => {
+                super::plan_advice(p, dashboard).map(|(zh, en, link)| {
+                    n.intro = n.intro.replacen("\n\n", &format!("{zh}\n\n"), 1);
+                    n.intro.push_str(&format!(" {en}"));
+                    ("看这份包月 / View plan", link)
+                })
+            }
+            _ => None,
+        }
+    }
+    Some(n)
+}

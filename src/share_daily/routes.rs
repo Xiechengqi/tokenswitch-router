@@ -24,8 +24,14 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/share-daily/quotes", post(quote))
         .route("/v1/share-daily/subscriptions", post(purchase))
         .route("/v1/share-daily/trials", post(trial))
-        .route("/v1/share-daily/me/subscriptions", get(mine))
-        .route("/v1/share-daily/me/subscriptions/:id", get(detail))
+        .route(
+            "/v1/share-daily/me/subscriptions",
+            get(mine).layer(axum::middleware::map_response(private)),
+        )
+        .route(
+            "/v1/share-daily/me/subscriptions/:id",
+            get(detail).layer(axum::middleware::map_response(private)),
+        )
         .route(
             "/v1/share-daily/me/subscriptions/:id/calls",
             get(calls).layer(axum::middleware::map_response(private)),
@@ -119,10 +125,9 @@ async fn write<T>(state: &ServerState, f: impl FnOnce(&Connection) -> Result<T>)
     Ok(value)
 }
 
-async fn subscription(state: &ServerState, id: &str) -> Answer {
+async fn subscription(state: &ServerState, user: &str, id: &str) -> Answer {
     let c = state.store.conn.lock().await;
-    let s = sub(&c, id)?;
-    Ok(Json(views::detail(&c, &s, false, now())?))
+    Ok(Json(views::buyer_detail(&c, user, id, now())?))
 }
 
 #[derive(Deserialize)]
@@ -213,7 +218,7 @@ async fn purchase(
         orders::purchase(c, &who, &input.quote_id, &input.request_key, now())
     })
     .await?;
-    subscription(&state, &id).await
+    subscription(&state, &who.id, &id).await
 }
 
 #[derive(Deserialize)]
@@ -229,7 +234,7 @@ async fn trial(
 ) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     let id = write(&state, |c| orders::trial(c, &who, &input.offer_id, now())).await?;
-    subscription(&state, &id).await
+    subscription(&state, &who.id, &id).await
 }
 
 async fn mine(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
@@ -244,9 +249,7 @@ async fn detail(
     Path(id): Path<String>,
 ) -> Answer {
     let who = session(&state, &headers).await?;
-    let c = state.store.conn.lock().await;
-    let s = views::buyer_sub(&c, &who.user_id, &id)?;
-    Ok(Json(views::detail(&c, &s, false, now())?))
+    subscription(&state, &who.user_id, &id).await
 }
 
 #[derive(Deserialize)]
@@ -348,7 +351,7 @@ async fn expand(
         )
     })
     .await?;
-    subscription(&state, &id).await
+    subscription(&state, &who.id, &id).await
 }
 
 #[derive(Deserialize)]
@@ -385,7 +388,7 @@ async fn overflow(
             ts,
         )
     })?;
-    Ok(Json(views::detail(&c, &sub(&c, &id)?, false, now())?))
+    Ok(Json(views::buyer_detail(&c, &who.user_id, &id, now())?))
 }
 
 async fn next(
@@ -407,7 +410,7 @@ async fn next(
         )
     })
     .await?;
-    subscription(&state, &id).await
+    subscription(&state, &who.id, &id).await
 }
 
 #[derive(Deserialize)]
@@ -439,7 +442,7 @@ async fn confirm(
         )
     })
     .await?;
-    subscription(&state, &id).await
+    subscription(&state, &who.id, &id).await
 }
 
 async fn exit(
@@ -449,7 +452,7 @@ async fn exit(
 ) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     write(&state, |c| settle::exit(c, &who, &id, now())).await?;
-    subscription(&state, &id).await
+    subscription(&state, &who.id, &id).await
 }
 
 #[derive(Deserialize)]
@@ -491,7 +494,7 @@ async fn switch(
         switch::order(c, &who, &id, &input.quote_id, &input.request_key, now())
     })
     .await?;
-    subscription(&state, &new).await
+    subscription(&state, &who.id, &new).await
 }
 
 #[derive(Deserialize)]
@@ -526,7 +529,7 @@ async fn claim(
             ts,
         )
     })?;
-    Ok(Json(views::detail(&c, &sub(&c, &id)?, false, now())?))
+    Ok(Json(views::buyer_detail(&c, &who.user_id, &id, now())?))
 }
 
 pub(super) fn seller(session: &AuthSession) -> offers::Seller {

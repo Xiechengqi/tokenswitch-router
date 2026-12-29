@@ -137,6 +137,8 @@ pub(crate) mod client_subdomain_change;
 pub(crate) mod client_web_sessions;
 pub(crate) mod model_filters;
 pub(crate) mod model_health;
+#[path = "online_client_market/move_targets.rs"]
+pub(crate) mod move_targets;
 pub(crate) mod password_auth;
 pub(crate) mod process_operations;
 pub(crate) mod request_health;
@@ -65144,8 +65146,8 @@ pub(crate) mod tests {
         assert_eq!(payload["billingEventType"], "payment_declared");
         assert_eq!(payload["supplierEmail"], "provider@example.com");
         assert_eq!(payload["paymentMethodKinds"], serde_json::json!(["crypto"]));
-        assert_eq!(payload["contacts"][0]["handle"], "provider-account");
         for private_field in [
+            "contacts",
             "buyerEmail",
             "amountMinor",
             "paymentReference",

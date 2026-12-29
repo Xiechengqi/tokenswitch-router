@@ -40,8 +40,8 @@
     "test:router-upgrade": "tsx --test lib/router-upgrade.test.ts",
     "test:request-moderation-browser": "node scripts/request-moderation-browser-test.mjs",
     "test:router-upgrade-browser": "node scripts/router-upgrade-browser-test.mjs",
-    "test:client-market": "tsx --test lib/client-workspace.test.ts lib/user-notifications.test.ts components/dashboard/client-market/host-utils.test.ts components/dashboard/client-market/online-shop.test.tsx components/dashboard/client-market/client-listing-terms.test.ts components/dashboard/client-market/client-next-trial-notice.test.tsx lib/client-checkout.test.ts lib/client-termination.test.ts lib/client-rental-audit.test.ts lib/client-rentals.test.ts lib/client-seller-summary.test.ts lib/share-rental-audit.test.ts lib/online-client-market.test.ts",
-    "test:providers": "tsx --test components/dashboard/providers-page-utils.test.ts lib/dashboard-nav.test.ts lib/home-entry.test.ts lib/url-search.test.ts lib/account-market-records.test.ts lib/account-market-contract.test.ts",
+    "test:client-market": "tsx --test lib/client-workspace.test.ts lib/user-notifications.test.ts components/dashboard/client-market/host-utils.test.ts components/dashboard/client-market/online-shop.test.tsx components/dashboard/client-market/workspace-move.test.tsx components/dashboard/client-market/client-listing-terms.test.ts components/dashboard/client-market/client-next-trial-notice.test.tsx lib/client-checkout.test.ts lib/client-termination.test.ts lib/client-rental-audit.test.ts lib/client-rentals.test.ts lib/client-seller-summary.test.ts lib/share-rental-audit.test.ts lib/online-client-market.test.ts",
+    "test:providers": "tsx --test components/dashboard/providers-page-utils.test.ts lib/dashboard-nav.test.ts lib/home-entry.test.ts lib/url-search.test.ts lib/account-market-records.test.ts lib/account-market-contract.test.ts lib/seller-contact.test.ts",
     "audit:settings-i18n": "node ../scripts/audit/audit-settings-i18n.mjs --check",
     "audit:settings-contract": "node ../scripts/audit/audit-settings-contract.mjs --check",
     "audit:market-billing-contract": "node ../scripts/audit/audit-market-billing-contract.mjs --check",
@@ -68,7 +68,7 @@
     "test:share-capabilities": "tsx --test lib/share-capabilities.test.ts",
     "test:share-capabilities-browser": "node scripts/share-capabilities-browser-test.mjs",
     "test:client-web-login-browser": "node scripts/client-web-login-browser-test.mjs",
-    "test:market-alerts": "tsx --test components/market/alerts/*.test.ts components/metrics/metrics-tables.test.tsx lib/dashboard-nav.test.ts lib/market-todos.test.ts",
+    "test:market-alerts": "tsx --test components/market/alerts/*.test.ts components/metrics/metrics-tables.test.tsx components/metrics/refusals-table.test.tsx lib/dashboard-nav.test.ts lib/market-todos.test.ts",
     "test:market-guide": "tsx --test components/market/*.test.ts components/market/guide/*.test.ts"
   },
   "dependencies": {

@@ -1,10 +1,10 @@
-//! English transactional receipts and bilingual Share alerts. The template admits structured facts,
+//! English wallet receipts and bilingual market notices. The template admits structured facts,
 //! never seller descriptions, notes, raw gateway errors or payment secrets.
 //! Hallmark · component: financial receipt · genre: modern-minimal
 //! theme: existing sign-in branding · hierarchy: outcome / amount / facts / link
 //! pre-emit critique: P5 H5 E4 S5 R5 V4
 use super::{AppError, Connection, OptionalExtension, db_error, params};
-use super::{Claimed, client, escape_html, kind, listing_copy, updates};
+use super::{Claimed, client, escape_html, market_copy, updates};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use serde_json::json;
@@ -43,14 +43,11 @@ pub(super) fn enrich_service_tx(conn: &Connection, item: &mut Claimed) -> Result
     Ok(())
 }
 
-fn field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
-    payload.get(key).and_then(Value::as_str).filter(|s| {
-        !s.is_empty() && s.len() <= 320 && s.is_ascii() && !s.chars().any(char::is_control)
-    })
+pub(super) fn field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload.get(key)?.as_str().and_then(clean_text)
 }
 
-/// The `field` rule for one string already in hand: user-influenced data that
-/// is not clean ASCII never reaches the email.
+/// Keep IDs, addresses, enums and URL parameters ASCII-only.
 pub(super) fn clean_text(raw: &str) -> Option<&str> {
     (!raw.is_empty() && raw.len() <= 320 && raw.is_ascii() && !raw.chars().any(char::is_control))
         .then_some(raw)
@@ -62,88 +59,36 @@ fn minor(amount: i64, currency: &str) -> String {
     format!("{sign}{currency} {}.{:02}", n / 100, n % 100)
 }
 
-fn payment_total(p: &Value, default_currency: Option<&str>) -> Option<String> {
+pub(super) fn payment_total(p: &Value, default_currency: Option<&str>) -> Option<String> {
     let currency = field(p, "currency")
         .filter(|c| matches!(*c, "USD" | "CNY"))
         .or(default_currency)?;
     Some(minor(p["payMinor"].as_i64()?, currency))
 }
 
-/// The bell shares these titles and clauses. Omit clauses whose facts were
-/// not recorded on older orders, especially unconfirmed seller receipts.
-pub(super) fn voucher_order_copy(p: &Value, lang: &str) -> (String, String) {
+/// Look up only the clauses for this recipient. A seller receives a payment
+/// confirmation only when they delivered the vouchers themselves.
+pub(super) fn voucher_order_copy(
+    p: &Value,
+    lang: &str,
+) -> Option<(&'static str, &'static [Value])> {
     static COPY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!(
             "../../frontend/lib/voucher-order-notices.json"
         ))
         .expect("voucher order notices")
     });
-    let zh = lang == "zh";
     let action = field(p, "action").unwrap_or_default();
     let mut role = field(p, "role");
     if action == "delivered" && role == Some("seller") {
         role = field(p, "deliveredBy");
     }
     let copy = &COPY[action];
-    let Some((title, clauses)) = copy[role.unwrap_or_default()][lang]
+    let (title, clauses) = copy[role.unwrap_or_default()][lang]
         .as_array()
         .or_else(|| copy["default"][lang].as_array())
-        .and_then(|lines| lines.split_first())
-    else {
-        let generic = kind("voucher_order_updated").unwrap();
-        return (
-            (if zh {
-                generic.subject_zh
-            } else {
-                generic.subject_en
-            })
-            .into(),
-            String::new(),
-        );
-    };
-    let cards = p["quantity"]
-        .as_u64()
-        .zip(p["faceMinor"].as_u64())
-        .map(|(n, face)| {
-            let dollars = face / 100;
-            if zh {
-                format!("{n} 张 ${dollars} 卡密")
-            } else {
-                let noun = if n == 1 { "voucher" } else { "vouchers" };
-                format!("{n} x ${dollars} {noun}")
-            }
-        });
-    let due = field(p, "dueAt")
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|at| {
-            at.with_timezone(&Utc)
-                .format("%Y-%m-%d %H:%M UTC")
-                .to_string()
-        });
-    let title = title
-        .as_str()
-        .unwrap()
-        .replace("{dueAt}", due.as_deref().unwrap_or("到期时"));
-    let facts = [
-        ("{cards}", cards),
-        ("{pay}", payment_total(p, None)),
-        ("{minutes}", p["minutes"].as_u64().map(|n| n.to_string())),
-        ("{dueAt}", due),
-    ];
-    let detail = clauses
-        .iter()
-        .filter_map(|clause| {
-            let mut line = clause.as_str()?.to_owned();
-            for (token, value) in &facts {
-                if line.contains(token) {
-                    line = line.replace(token, value.as_ref()?);
-                }
-            }
-            Some(line)
-        })
-        .collect::<Vec<_>>()
-        .join(if zh { "，" } else { ". " });
-    (title, detail)
+        .and_then(|lines| lines.split_first())?;
+    Some((title.as_str()?, clauses))
 }
 
 pub(super) fn picos_usd(raw: &str) -> Option<String> {
@@ -281,7 +226,8 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("focus", field(&item.payload, "listingId")?);
         return Some(url.to_string());
     }
-    let rental = client::action(item).is_some();
+    let rental = client::action(item).is_some()
+        && (item.event_kind != "client_termination_settled" || item.payload["role"] == "buyer");
     if rental || item.event_kind == "client_ai_unreachable" {
         let record = if rental {
             format!("lease:{}", field(&item.payload, "leaseId")?)
@@ -339,10 +285,16 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
-    if matches!(
+    let seller_claim = matches!(
         item.event_kind.as_str(),
         "share_daily_claim" | "token_claim"
-    ) && field(&item.payload, "role") == Some("provider")
+    ) && field(&item.payload, "role") == Some("provider");
+    if seller_claim && item.payload["stage"] == "manual" {
+        url.set_path("/account/provider-settings/");
+        url.query_pairs_mut().append_pair("tab", "income");
+        return Some(url.to_string());
+    }
+    if seller_claim
         && matches!(field(&item.payload, "stage"), Some("opened" | "reminder"))
         && let Some(id) = field(&item.payload, "claimId")
     {
@@ -406,41 +358,50 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
-    // Stock alerts carry the server-built deep link for their condition.
-    if item.event_kind == "market_alert_matched"
-        && let Some(link) = field(&item.payload, "link")
-    {
-        match link.split_once('?') {
-            Some((path, query)) => {
-                url.set_path(path);
-                url.set_query(Some(query));
-            }
-            None => url.set_path(link),
-        }
-        return Some(url.to_string());
-    }
-    if item.event_kind.starts_with("market_access_")
-        && let Some(link) = field(&item.payload, "link")
-    {
-        let link = if let Some((path, anchor)) = link.split_once('#') {
-            url.set_fragment(Some(anchor));
-            path
-        } else {
-            link
+    // Only use market paths on this dashboard. Older snapshots may lack a deep link.
+    if item.event_kind == "market_alert_matched" || item.event_kind.starts_with("market_access_") {
+        let p = &item.payload;
+        let link = field(p, "link").filter(|link| {
+            matches!(
+                link.split(['?', '#']).next(),
+                Some(
+                    "/share-market/"
+                        | "/client-market/"
+                        | "/token-market/"
+                        | "/vouchers/"
+                        | "/account/provider-settings/"
+                )
+            )
+        });
+        let link = match link {
+            Some(link) => link,
+            None if item.event_kind == "market_alert_matched" => match field(p, "market")? {
+                "share" => "/share-market/",
+                "client" => "/client-market/",
+                "token" => "/token-market/",
+                "voucher" => "/vouchers/?view=shop",
+                _ => return None,
+            },
+            None => match (field(p, "productKind")?, item.event_kind.as_str()) {
+                ("client_host", "market_access_requested") => "/client-market/?view=selling",
+                ("client_host", _) => "/client-market/",
+                ("share", "market_access_requested") => "/account/provider-settings/?tab=access",
+                ("share", _) => "/share-market/",
+                _ => return None,
+            },
         };
-        match link.split_once('?') {
-            Some((path, query)) => {
-                url.set_path(path);
-                url.set_query(Some(query));
-            }
-            None => url.set_path(link),
-        }
-        return Some(url.to_string());
+        return url.join(link).ok().map(Into::into);
     }
     // Daily quota: sellers land on their offers, buyers on the subscription itself.
     if item.event_kind.starts_with("share_daily_") {
         url.set_path("/share-market/");
-        if field(&item.payload, "role") == Some("provider") {
+        if item.event_kind == "share_daily_ended" && item.payload["trial"] == true {
+            if let Some((offer, daily)) = updates::trial_offer(&item.payload) {
+                url.query_pairs_mut()
+                    .append_pair("offer", offer)
+                    .append_pair("dailyUsd", &daily.to_string());
+            }
+        } else if field(&item.payload, "role") == Some("provider") {
             url.query_pairs_mut().append_pair("view", "selling");
             if let Some(share) = field(&item.payload, "shareId") {
                 url.query_pairs_mut().append_pair("focus", share);
@@ -551,14 +512,21 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
 }
 
 pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String) {
+    if let Some(notice) = market_copy::notice(item, dashboard) {
+        let footer = "请登录 TokenSwitch 查看最新详情。请勿分享登录验证码或付款凭证。 / Sign in to TokenSwitch for the latest details. Never share sign-in codes or payment credentials.";
+        let text = format!("TokenSwitch\n\n{}\n\n{footer}", notice.text(false));
+        return (
+            format!("TokenSwitch: {}", notice.title),
+            layout(&notice, footer),
+            text,
+        );
+    }
     let p = &item.payload;
     let role = field(p, "role").unwrap_or("");
-    let action = field(p, "action").unwrap_or("");
     let client_action = client::action(item);
     let update_action = updates::action(&item.event_kind, p);
     let refund = item.event_kind == "share_daily_refunded" && p["items"].is_array();
     let daily;
-    let voucher;
     let (title, intro) = match item.event_kind.as_str() {
         _ if client_action.is_some()
             || update_action.is_some()
@@ -575,65 +543,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             daily = super::bilingual(item).unwrap_or_default();
             (daily.0.as_str(), daily.1.as_str())
         }
-        "market_sold" | "seller_income_week" => {
-            let copy = super::seller::copy(&item.event_kind, p, true);
-            daily = (copy.title_en, copy.en);
-            (daily.0.as_str(), daily.1.as_str())
-        }
-        "token_listing_stopped" | "token_listing_resumed" => (
-            kind(&item.event_kind).unwrap().subject_en,
-            listing_copy(p, "en"),
-        ),
-        "client_ai_unreachable" => (
-            "Your rented Client cannot reach an AI service",
-            "The service rejected two consecutive checks from this Client. Open Manage rental to see the latest results. These checks do not use your account.",
-        ),
-        "client_termination_claim" => (
-            "Client termination compensation claim",
-            if action == "responded" {
-                "The Provider has formally responded. Any remaining contested compensation stays held for an Owner decision, unless the buyer voluntarily ends the claim. Chat messages alone do not decide the financial outcome."
-            } else if role == "provider" {
-                "The buyer has requested a compensation waiver. Respond by reducing or waiving compensation, or formally request an Owner decision before the response deadline. If you do not respond within 72 hours, the remaining compensation is automatically waived. Open the Client chat from the termination record to discuss the issue."
-            } else {
-                "Your compensation claim is open. Only the contested compensation is held; other unused rent returns after verified cleanup. If the Provider does not formally respond within 72 hours, the remaining compensation is waived. You may discuss the issue in the Client chat or voluntarily end your claim from the termination record."
-            },
-        ),
-        "client_termination_settled" => (
-            "Client rental termination settlement",
-            if field(p, "reason") == Some("trial_completed") && role != "provider" {
-                "Your trial-only Client rental ended with its trial. You were not charged, and the tenant workspace was removed."
-            } else if field(p, "reason") == Some("provider_reclaim") && role != "provider" {
-                "The seller reclaimed this Client. All unused rent was returned as platform credit, with no early-termination charge."
-            } else if role == "provider" {
-                "The Client rental has ended. Any termination compensation is separate from service income, carries no service commission and moves to your wallet automatically after its seven-day settlement window. Disputed amounts remain held for review."
-            } else {
-                "The Client rental has ended. The amount shown is the total unused rent returned as platform credit for this termination, not a new top-up or an external cash refund. Open the termination record to review the settlement."
-            },
-        ),
-        "token_source_verified" => (
-            "Custom source verified",
-            "The custom source for your Share has been verified. It can now be listed for Token Market orders.",
-        ),
-        "token_source_declined" => (
-            "Custom source review declined",
-            "The custom source for your Share was not approved. Review the reason in your selling view, correct the source or the request, and ask again when allowed.",
-        ),
-        "token_balance_low" => (
-            "Token Market balance is running low",
-            "At your highest recent daily Token Market usage, your available balance may run out in less than one day. Top up to keep requests running.",
-        ),
-        "token_balance_out" => (
-            "Token Market requests stopped",
-            "Your available balance is below the minimum needed to start a Token Market request, so new requests are being refused. Top up and retry; your API key stays the same.",
-        ),
-        "token_key_limit_low" => (
-            "API key limit is almost reached",
-            "One of your Token Market API keys has used at least 80% of its spending limit. Raise the limit if you want uninterrupted access.",
-        ),
-        "token_key_limit_used" => (
-            "API key limit reached",
-            "One of your Token Market API keys cannot accept new requests because its spending limit has been reached. Raise the limit to continue immediately; keys with a reset period also resume when that period resets.",
-        ),
         "topup_credited" => (
             "Top-up credited",
             "Your top-up has been credited to your platform wallet and is ready to use.",
@@ -691,27 +600,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Transfer withdrawn",
             "The scheduled transfer to the recipient below did not credit. The amount is back in your available balance.",
         ),
-        "voucher_order_updated" => {
-            voucher = voucher_order_copy(p, "en");
-            (voucher.0.as_str(), voucher.1.as_str())
-        }
-        "voucher_card_redeemed" => (
-            "Voucher redeemed by another account",
-            "Another account redeemed one of your vouchers with its code, and its value went to that account's wallet. If you did not share this code, review who could see your exported codes.",
-        ),
-        "voucher_seller_changed" => {
-            if p.get("suspended").and_then(Value::as_bool) == Some(false) {
-                (
-                    "Voucher selling restored",
-                    "Your voucher selling access is restored. You can list vouchers again.",
-                )
-            } else {
-                (
-                    "Voucher selling suspended",
-                    "An administrator suspended your voucher selling. Your listings are hidden and new listings are blocked. Open orders still need handling. Contact your Router administrator for details.",
-                )
-            }
-        }
         "commission_policy_changed" => (
             "Provider service fee updated",
             "The rate below applies to new service periods from the effective time. Committed periods stay unchanged. Automatic income credit has no additional service fee.",
@@ -720,44 +608,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "earnings_held" => (
             "Provider earnings on hold",
             "Affected earnings are held while the related issue is reviewed. Review your income records for details.",
-        ),
-        "market_access_requested" => (
-            "New market access request",
-            if field(p, "productKind") == Some("client_host") {
-                "A buyer asked to rent your Client. No payment has been taken; the buyer can pay only after you approve."
-            } else {
-                "A buyer asked for access to your Share. No payment has been taken; the buyer can pay only after you approve."
-            },
-        ),
-        "market_access_approved" => (
-            "Market access approved",
-            if p.get("opened").and_then(Value::as_bool) == Some(true) {
-                if field(p, "productKind") == Some("client_host") {
-                    "The seller opened this Client to everyone. You can rent it now and pay up front."
-                } else {
-                    "The seller opened this Share to everyone. You can rent it now and pay up front."
-                }
-            } else if field(p, "productKind") == Some("client_host") {
-                "The seller approved your request. You can now rent the Client and pay up front."
-            } else {
-                "The seller approved your request. You can now rent the Share and pay up front."
-            },
-        ),
-        "market_access_rejected" => (
-            "Market access rejected",
-            if field(p, "productKind") == Some("client_host") {
-                "The seller did not approve your request for this Client. You were not charged."
-            } else {
-                "The seller did not approve your request for this Share. You were not charged."
-            },
-        ),
-        "market_alert_matched" if field(p, "market") == Some("voucher") => {
-            voucher = super::voucher_alert_copy(p, "en");
-            (voucher.0.as_str(), voucher.1.as_str())
-        }
-        "market_alert_matched" => (
-            "Now available: what you were waiting for",
-            "What you asked to be notified about is available now. Nothing is reserved for you: it is first come, first served. Follow the link below to buy it before it is gone.",
         ),
         "share_daily_started" => (
             "Daily quota is active",
@@ -786,21 +636,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "share_daily_refunded" => (
             "Unavailable daily quota refunded",
             "Quota you could not use because the Share was unavailable was refunded to your wallet.",
-        ),
-        "share_daily_quota_low" | "share_daily_quota_used"
-            if p["overflowLimitUsd"].as_i64().is_some_and(|n| n > 0) =>
-        {
-            let copy = super::localized_copy(&item.event_kind, p).unwrap();
-            daily = (copy.title_en, copy.en);
-            (daily.0.as_str(), daily.1.as_str())
-        }
-        "share_daily_quota_low" => (
-            "Daily quota is running low",
-            "At least 80% of today's quota has been used. When it is gone, new requests are refused until the daily reset. You can add quota; after you confirm payment, the increase starts right away.",
-        ),
-        "share_daily_quota_used" => (
-            "Daily quota is used up",
-            "Today's quota is used up, so new requests are being refused until the daily reset. You can add quota; after you confirm payment, the increase starts right away. The Token Market is also available pay-as-you-go.",
         ),
         "earnings_released" => (
             "Provider earnings hold released",
@@ -856,34 +691,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Review the latest wallet activity after signing in.",
         ),
     };
-    let plan = super::plan_advice(p, dashboard);
-    let intro = match &plan {
-        Some((zh, en, _)) => format!("{intro}\n\n{zh}\n\n{en}"),
-        None => intro.to_owned(),
-    };
     let mut rows: Vec<(&str, String)> = Vec::new();
-    if item.event_kind.starts_with("token_listing_")
-        && let Some(share) = field(p, "share").filter(|s| !s.contains('@'))
-    {
-        rows.push(("Share", share.into()));
-    }
-    if item.event_kind.starts_with("token_source_") {
-        if let Some(share) = field(p, "share").filter(|s| !s.contains('@')) {
-            rows.push(("Share", share.into()));
-        }
-        if item.event_kind == "token_source_declined"
-            && let Some(reason) = field(p, "reason")
-        {
-            rows.push(("Reason", reason.into()));
-        }
-    }
-    if item.event_kind == "client_ai_unreachable" {
-        for (key, label) in [("clientLabel", "Client"), ("services", "Unavailable")] {
-            if let Some(value) = field(p, key) {
-                rows.push((label, value.into()));
-            }
-        }
-    }
     if matches!(
         item.event_kind.as_str(),
         "share_daily_started" | "share_daily_sold"
@@ -891,78 +699,13 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     {
         rows.push(("Days paid", days.to_string()));
     }
-    if (item.event_kind.starts_with("share_quota_")
-        || matches!(
-            item.event_kind.as_str(),
-            "share_daily_quota_low" | "share_daily_quota_used"
-        ))
+    if item.event_kind.starts_with("share_quota_")
         && let Some(share) = field(p, "share")
     {
         rows.push(("Share", share.into()));
     }
-    if matches!(
-        item.event_kind.as_str(),
-        "share_daily_quota_low" | "share_daily_quota_used"
-    ) {
-        if let Some(daily) = p.get("dailyUsd").and_then(Value::as_i64) {
-            rows.push(("Daily quota", format!("USD {daily}")));
-        }
-        if let Some(used) = field(p, "usedPicos").and_then(picos_usd) {
-            rows.push(("Used today", used));
-        }
-        if let Some(ms) = p.get("resetsAtMs").and_then(Value::as_i64)
-            && let Some(at) = DateTime::from_timestamp_millis(ms)
-        {
-            rows.push((
-                if p["overflowLimitUsd"].as_i64().is_some_and(|n| n > 0) {
-                    "Daily quota resets"
-                } else {
-                    "Requests resume"
-                },
-                at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-            ));
-        }
-    }
-    if item.event_kind.starts_with("token_key_limit_") {
-        if let Some(label) = field(p, "label") {
-            rows.push(("API key", label.into()));
-        }
-        for (key, label) in [("limitUnits", "Limit"), ("spentUnits", "Used")] {
-            if let Some(value) = field(p, key).and_then(|raw| amount(&json!({"amountUnits":raw}))) {
-                rows.push((label, value));
-            }
-        }
-        if let Some(period) = field(p, "limitPeriod") {
-            rows.push(("Limit period", period.into()));
-        }
-        if let Some(ms) = p.get("resetsAtMs").and_then(Value::as_i64)
-            && let Some(at) = DateTime::from_timestamp_millis(ms)
-        {
-            rows.push((
-                "Requests resume",
-                at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-            ));
-        }
-    }
-    if item.event_kind.starts_with("token_balance_") {
-        for (key, label) in [
-            ("availableUnits", "Available balance"),
-            ("perDayUnits", "Highest recent daily use"),
-        ] {
-            if let Some(value) = field(p, key).and_then(|raw| amount(&json!({"amountUnits":raw}))) {
-                rows.push((label, value));
-            }
-        }
-        if let Some(hours) = p.get("hoursLeft").and_then(Value::as_i64) {
-            rows.push((
-                "Estimated time left",
-                if hours < 1 {
-                    "Less than 1 hour".into()
-                } else {
-                    format!("About {hours} hours")
-                },
-            ));
-        }
+    if let Some(share) = market_copy::update_share(item) {
+        rows.push(("名称 / Share", share));
     }
     if let Some(name) = field(p, "serviceName") {
         rows.push(("Service name", name.chars().take(160).collect()));
@@ -1004,10 +747,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     if let Some(n) = p.get("feeMinor").and_then(Value::as_i64) {
         rows.push(("Maintenance fee", minor(n, "USD")));
     }
-    // A voucher order names its amount in the intro, unless its action is unknown.
-    if (item.event_kind != "voucher_order_updated" || title == "Voucher order updated")
-        && let Some(total) = payment_total(p, Some("USD"))
-    {
+    if let Some(total) = payment_total(p, Some("USD")) {
         rows.push(("Payment total", total));
     }
     for (key, label) in [
@@ -1080,148 +820,17 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             ));
         }
     }
-    if client_action.is_none()
-        && matches!(
-            item.event_kind.as_str(),
-            "client_termination_settled" | "client_termination_claim"
-        )
-    {
-        if let Some(reference) = field(p, "clientReference") {
-            rows.push(("Client", reference.into()));
-        }
-        if let Some(deadline) = field(p, "responseDeadline") {
-            rows.push(("Provider response deadline (72 hours)", deadline.into()));
-        }
-        for (key, label) in [
-            ("walletReturnUnits", "Total wallet return"),
-            ("compensationUnits", "Total Provider compensation"),
-        ] {
-            if let Some(raw) = field(p, key)
-                && let Some(value) = amount(&json!({"amountUnits":raw}))
-            {
-                rows.push((label, value));
-            }
-        }
-    }
-    if item.event_kind.starts_with("market_access_") {
-        rows.push((
-            "Market",
-            if field(p, "productKind") == Some("client_host") {
-                "Client".into()
-            } else {
-                "Share".into()
-            },
-        ));
-        if item.event_kind == "market_access_requested" {
-            if let Some(email) = field(p, "buyerEmail") {
-                rows.push(("Buyer", email.into()));
-            }
-        } else if let Some(email) = field(p, "supplierEmail") {
-            rows.push(("Seller", email.into()));
-        }
-        if let Some(price) = p.get("cyclePriceMinor").and_then(Value::as_i64) {
-            rows.push(("Price per month", minor(price, "USD")));
-        }
-        if item.event_kind == "market_access_rejected"
-            && let Some(reason) = field(p, "reason")
-        {
-            rows.push(("Reason", reason.into()));
-        }
-    }
-    if item.event_kind == "market_alert_matched" {
-        let criteria = &p["criteria"];
-        // Criteria text is user-influenced data: like `field`, anything
-        // non-ASCII or control-tainted is dropped so the email stays ASCII.
-        let what = match field(p, "market") {
-            Some("token") => match criteria["model"].as_str().and_then(clean_text) {
-                Some(model) if model.len() <= 120 => format!("Model {model}"),
-                _ => "Any model in the Token Market".to_owned(),
-            },
-            Some("share") => {
-                let provider = criteria["provider"]
-                    .as_str()
-                    .and_then(clean_text)
-                    .unwrap_or("");
-                let base = if criteria["whole"].as_bool() == Some(true) {
-                    "A whole Share".to_owned()
-                } else {
-                    format!(
-                        "${} a day of Share quota",
-                        criteria["dailyUsd"].as_i64().unwrap_or(0)
-                    )
-                };
-                if provider.is_empty() {
-                    base
-                } else {
-                    format!(
-                        "{base} from {}",
-                        crate::market_alerts::provider_family_name(provider)
-                    )
-                }
-            }
-            Some("voucher") => match criteria["amountUsd"].as_i64() {
-                Some(amount) => format!("Vouchers for ${amount} or more"),
-                None => "Any voucher card".to_owned(),
-            },
-            Some("client") => match criteria["country"].as_str().and_then(clean_text) {
-                Some(country) => format!("A Client in {country}"),
-                None => match criteria["continent"].as_str() {
-                    // The stored key is internal; the email reads in English.
-                    Some(continent) => format!(
-                        "A Client in {}",
-                        match continent {
-                            "asia" => "Asia",
-                            "europe" => "Europe",
-                            "north_america" => "North America",
-                            "south_america" => "South America",
-                            "oceania" => "Oceania",
-                            "africa" => "Africa",
-                            "other" => "other regions",
-                            _ => "other regions",
-                        }
-                    ),
-                    None => "A Client anywhere".to_owned(),
-                },
-            },
-            _ => "The item you were waiting for".to_owned(),
-        };
-        rows.push(("You were waiting for", what));
-        if let Some(price) = field(p, "lowestPrice") {
-            // Clients bill per calendar month; daily quota is quoted for 30 days.
-            let label = if field(p, "market") == Some("client") {
-                "Lowest price per month"
-            } else {
-                "Lowest price (30 days)"
-            };
-            rows.push((label, price.to_owned()));
-        }
-        if p.get("needsApproval").and_then(Value::as_bool) == Some(true) {
-            rows.push(("Access", "Seller approval is required first.".into()));
-        }
-        rows.push(("Reservation", "None. First come, first served.".into()));
-    }
     let amount = if client_action.is_some() || refund {
         None
     } else {
         amount(p)
     };
-    let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
-    let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
     let cta = if let Some(action) = client_action
         .or(update_action)
         .or_else(|| super::daily_action(item))
     {
         action
-    } else if item.event_kind == "market_alert_matched" {
-        "See what is available"
-    } else if item.event_kind.starts_with("market_access_") {
-        "View request"
-    } else if item.event_kind == "market_sold"
-        || item.event_kind.starts_with("token_listing_")
-        || item.event_kind.starts_with("token_source_")
-    {
-        "View listings"
     } else if item.event_kind == "usage_high" {
         if p["role"] == "buyer" {
             "Compare usage"
@@ -1232,7 +841,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         item.event_kind.as_str(),
         "token_claim" | "share_daily_claim"
     ) {
-        "View claim"
+        if p["stage"] == "manual" {
+            "查看收入 / View earnings"
+        } else {
+            "View claim"
+        }
     } else if item.event_kind == "secret_exposed" {
         "Review keys"
     } else if item.event_kind.starts_with("token_price_") {
@@ -1241,14 +854,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         } else {
             "Review price cap"
         }
-    } else if item.event_kind.starts_with("token_key_limit_") {
-        "Review key"
-    } else if item.event_kind.starts_with("token_balance_") {
-        "Top up"
     } else if item.event_kind == "market_maintenance" && url.is_some() {
         "查看详情 / View details"
-    } else if item.event_kind == "client_ai_unreachable" {
-        "Manage rental"
     } else if item.event_kind.starts_with("share_quota_") {
         "View rental"
     } else if refund
@@ -1271,19 +878,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         }
     } else if matches!(
         item.event_kind.as_str(),
-        "share_daily_quota_low" | "share_daily_quota_used"
-    ) {
-        "Review quota"
-    } else if item.event_kind.starts_with("client_termination_") {
-        "View termination"
-    } else if item.event_kind == "voucher_order_updated" {
-        match (action, role) {
-            ("paid" | "reopened" | "reminder" | "late", "seller") => "Check the payment",
-            ("delivered", "buyer") => "Redeem now",
-            _ => "View order",
-        }
-    } else if matches!(
-        item.event_kind.as_str(),
         "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
     ) {
         "查看充值单 / View top-up"
@@ -1292,41 +886,25 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     } else if item.event_kind == "earnings_converted" {
         "How to sell your balance"
     } else if item.event_kind.starts_with("earnings_")
-        || item.event_kind == "seller_income_week"
         || item.event_kind == "commission_policy_changed"
-        || matches!(
-            item.event_kind.as_str(),
-            "client_termination_settled" | "client_termination_claim"
-        ) && role == "provider"
     {
         "View provider income"
     } else {
         "View wallet"
     };
-    let link_html=url.as_ref().map(|url|format!("<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:12px 20px;border-radius:8px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap\">{cta}</a>",escape_html(url))).unwrap_or_default();
     let extra = url.as_deref().and_then(|url| {
         if client_action.is_some() {
             return client::extra(item, url);
         }
-        super::renewal::topup(item, url)
-            .map(|u| ("去充值 / Top up", u))
-            .or_else(|| {
-                super::overflow_link(item, url).map(|u| ("Set up automatic pay-as-you-go", u))
-            })
-            .or_else(|| plan.map(|(_, _, link)| ("看这份包月 / View plan", link)))
+        super::renewal::topup(item, url).map(|u| ("去充值 / Top up", u))
     });
-    let extra_html = extra.as_ref().map(|(label,u)| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">{label}</a>", escape_html(u))).unwrap_or_default();
-    let body = format!(
-        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;overflow-wrap:anywhere\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
-        escape_html(&intro).replace("\n\n", "<br><br>")
-    );
     let outgoing = item.event_kind == "wallet_transfer_sent";
     let footer = if outgoing {
         "If you did not authorize this transfer, secure your account and contact your Router administrator immediately."
     } else {
         "TokenSwitch account notification. Sign in to review the latest details. Never share your sign-in codes or payment credentials."
     };
-    let html = crate::store::render_email_layout_with_footer(title, &intro, &body, footer);
+
     let facts = rows
         .iter()
         .map(|(k, v)| format!("{k}: {v}"))
@@ -1334,11 +912,46 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         .join("\n");
     let text = format!(
         "TokenSwitch\n\n{title}\n\n{}\n\n{intro}\n\n{facts}\n\n{cta}: {}{}\n\n{footer}",
-        amount.unwrap_or_default(),
+        amount.as_deref().unwrap_or_default(),
         url.as_deref().unwrap_or("Sign in to your Router account"),
         extra
+            .as_ref()
             .map(|(label, u)| format!("\n\n{label}\n{u}"))
             .unwrap_or_default()
     );
-    (format!("TokenSwitch: {title}"), html, text)
+    let notice = market_copy::Notice {
+        title: title.into(),
+        intro: intro.into(),
+        amount,
+        rows,
+        cta,
+        url,
+        extra,
+    };
+    (
+        format!("TokenSwitch: {title}"),
+        layout(&notice, footer),
+        text,
+    )
+}
+
+fn layout(notice: &market_copy::Notice, footer: &str) -> String {
+    let market_copy::Notice {
+        title,
+        intro,
+        amount,
+        rows,
+        cta,
+        url,
+        extra,
+    } = notice;
+    let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
+    let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;overflow-wrap:anywhere;word-break:break-word\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
+    let link_html=url.as_ref().map(|url|format!("<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:12px 20px;border-radius:8px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap\">{cta}</a>",escape_html(url))).unwrap_or_default();
+    let extra_html = extra.as_ref().map(|(label,u)| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">{label}</a>", escape_html(u))).unwrap_or_default();
+    let body = format!(
+        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;overflow-wrap:anywhere\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
+        escape_html(intro).replace("\n\n", "<br><br>")
+    );
+    crate::store::render_email_layout_with_footer(title, intro, &body, footer)
 }

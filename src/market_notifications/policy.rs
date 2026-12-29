@@ -214,6 +214,11 @@ pub(super) fn notice_current_tx(
                 params![field("poolId"), now.timestamp_millis()], |r| r.get(0),
             )?)
         }
+        "share_daily_ended" if item.payload["trial"] == true => Ok(conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM share_daily_subscriptions
+             WHERE buyer_user_id=?1 AND share_id=?2 AND kind='paid' AND status!='ended')",
+            params![item.recipient_user_id, field("shareId")], |r| r.get(0),
+        )?),
         "share_daily_exit_available" => Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions
              WHERE id=?1 AND buyer_user_id=?2 AND status='active' AND exit_notice_ms IS NOT NULL)",

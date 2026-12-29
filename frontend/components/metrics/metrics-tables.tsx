@@ -1,50 +1,12 @@
 "use client";
 
 import { Card, ScrollShadow } from "@heroui/react";
-import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { LlmReliabilityResponse, LlmTopResponse, MetricEvent, MetricsSnapshot } from "@/lib/types";
+import { SimpleTable } from "./simple-table";
 import { MetricEventRow } from "./metric-event-row";
 import { compactTokens, fixed, formatNumber, percent, eventKey } from "./metrics-utils";
 import { formatDateTime } from "@/lib/utils";
-
-export function SimpleTable({ headers, rows }: { headers: string[]; rows: React.ReactNode[][] }) {
-  const { t } = useLocaleText();
-  return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-left text-sm">
-        <thead className="text-xs text-muted-foreground">
-          <tr>
-            {headers.map((h) => (
-              <th key={h} className="border-b px-2.5 py-1.5 font-medium">
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.length === 0 ? (
-            <tr>
-              <td className="px-2.5 py-3 text-muted-foreground" colSpan={headers.length}>
-                {t("metrics.table.noData")}
-              </td>
-            </tr>
-          ) : (
-            rows.map((row, i) => (
-              <tr key={i}>
-                {row.map((cell, j) => (
-                  <td key={j} className="border-b px-2.5 py-1.5">
-                    {cell}
-                  </td>
-                ))}
-              </tr>
-            ))
-          )}
-        </tbody>
-      </table>
-    </div>
-  );
-}
 
 export function CountersTable({ router }: { router?: MetricsSnapshot["router"] }) {
   const { t } = useLocaleText();
@@ -109,6 +71,7 @@ export function CountersTable({ router }: { router?: MetricsSnapshot["router"] }
       </Card.Header>
       <Card.Content>
         <SimpleTable
+          empty={t("metrics.table.noData")}
           headers={[t("metrics.header.metric"), t("metrics.header.value")]}
           rows={rows.map(([a, b]) => [a, formatNumber(b)])}
         />
@@ -127,6 +90,7 @@ export function TopConsumersTable({ top }: { top: LlmTopResponse | null }) {
       </Card.Header>
       <Card.Content>
         <SimpleTable
+          empty={t("metrics.table.noData")}
           headers={[
             t("metrics.header.key"),
             t("metrics.header.requests"),
@@ -167,6 +131,7 @@ export function SharePerformanceTable({ data }: { data: LlmTopResponse | null })
       </Card.Header>
       <Card.Content>
         <SimpleTable
+          empty={t("metrics.table.noData")}
           headers={[
             t("metrics.header.share"),
             t("metrics.header.requests"),
@@ -223,6 +188,7 @@ export function ModelSubstitutionPanel({ data }: { data: LlmReliabilityResponse 
           </div>
         </div>
         <SimpleTable
+          empty={t("metrics.table.noData")}
           headers={[
             t("metrics.header.requested"),
             t("metrics.header.actual"),
