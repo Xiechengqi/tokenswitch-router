@@ -650,6 +650,7 @@ export type ShareView = {
   codexImageTestModel?: string;
   /** Only sent to the Share's owner and Router admins. */
   subscriptionUsage?: import("@/lib/subscription-usage").SubscriptionUsage[];
+  affectedBuyers?: number;
   modelHealth?: ShareModelHealthSummary;
   modelHealthStatus?: ShareModelHealthStatus;
   liveModelHealthStatus?: ShareModelHealthStatus;

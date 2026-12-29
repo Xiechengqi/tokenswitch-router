@@ -78,6 +78,21 @@ fn rollout_preserves_old_offline_rows_and_every_column_of_settled_days() {
 }
 
 #[test]
+fn specific_share_limits_keep_the_same_outage_refund_and_seller_income() {
+    let settled = |reason| {
+        let (c, lot) = first_day(reason);
+        let refund = total(&c, "SELECT refund_units FROM share_daily_settlements");
+        pay(&c, &lot, UNLOCK).unwrap();
+        assert_eq!(refund, FEE / 4);
+        assert_eq!(wallet_of(&c, "seller").0, net(&lot, refund));
+        (refund, wallet_of(&c, "ann").0, wallet_of(&c, "seller").0)
+    };
+    let before = settled("share_inactive");
+    assert_eq!(settled("share_tokens_exhausted"), before);
+    assert_eq!(settled("share_expired"), before);
+}
+
+#[test]
 fn identical_buyer_refunds_only_platform_outages_restore_the_sellers_net() {
     for reason in outage::PLATFORM_REASONS
         .into_iter()

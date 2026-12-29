@@ -734,6 +734,63 @@ fn installation_sales_are_private_and_count_paid_buyers_before_an_outage() {
     assert_eq!(sale()["daily"]["blockedReason"], "DAILY_SALES_DISABLED");
 }
 
+#[tokio::test]
+async fn dashboard_paid_counts_exclude_trials_and_ended_orders_and_are_private() {
+    use crate::store::tests::{insert_installation, insert_share, test_config};
+
+    let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+    let config = test_config("dashboard-paid-counts");
+    insert_installation(&store, "client-a").await;
+    for id in [SHARE, "plain"] {
+        insert_share(&store, "client-a", id, id, "active").await;
+    }
+    {
+        let c = store.conn.lock().await;
+        c.execute(
+            "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+             app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+             VALUES('offer',?1,'client-a','seller','owner@example.com','codex','openai',100,5,1,'closed',1,1)",
+            params![SHARE],
+        ).unwrap();
+        for (id, kind, status, installation) in [
+            ("ann", "paid", "active", "client-a"),
+            ("bob", "paid", "renewing", "client-a"),
+            ("cat", "trial", "active", "client-a"),
+            ("dan", "paid", "ended", "client-a"),
+            ("eve", "paid", "active", "former-client"),
+        ] {
+            c.execute(
+                "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+                 buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
+                 VALUES(?1,?2,'offer',?3,?4,?1,?5,'seller',?1,?6,1,1)",
+                params![id, kind, SHARE, installation, format!("{id}@example.com"), status],
+            ).unwrap();
+        }
+    }
+    let geo = crate::ServerGeo {
+        lat: None,
+        lon: None,
+    };
+    let proxy = crate::proxy::ProxyRegistry::default();
+    for (email, admin, visible) in [
+        (Some("owner@example.com"), false, true),
+        (Some("admin@example.com"), true, true),
+        (Some("ann@example.com"), false, false),
+        (Some("visitor@example.com"), false, false),
+        (None, false, false),
+    ] {
+        let page = store
+            .dashboard_snapshot_for_viewer(&config, &geo, &proxy, email, None, admin)
+            .await
+            .unwrap();
+        for (id, count) in [(SHARE, 2), ("plain", 0)] {
+            let view = page.shares.iter().find(|s| s.share_id == id).unwrap();
+            let wire = serde_json::to_value(view).unwrap();
+            assert_eq!(wire.get("affectedBuyers"), visible.then_some(&json!(count)));
+        }
+    }
+}
+
 #[test]
 fn the_last_quota_is_sold_once_and_no_unsellable_remainder_is_left() {
     let (c, offer) = market();
