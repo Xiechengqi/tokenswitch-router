@@ -6,6 +6,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useWords } from "@/components/market/token/common";
 import { discountText } from "./share";
+import { InterruptionTag, Tag } from "./tag";
 import { ApiError, parseJson } from "@/lib/api";
 import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
@@ -14,6 +15,7 @@ import { explain } from "./messages";
 import { percent, planName, STEP, type Offered, type Policy, type Subscription, type Words } from "./model";
 
 export { discountText, useWords };
+export { InterruptionTag, Tag };
 /** The checkout receipt and subscription list share the buyer's live quota snapshot. */
 export const DailyBuyer = React.createContext<{ items?: Subscription[]; policy?: Policy }>({});
 export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
@@ -160,24 +162,6 @@ export function FixedModel({ model }: { model: string | null | undefined }) {
       {w(`不管工具请求哪个模型，都由 ${name} 回答，并按它的价格扣额度。`, `Whichever model a tool asks for, ${name} answers and its price is what your quota pays.`)}
     </p>
   );
-}
-
-export function Tag({ tone = "sky", children }: { tone?: "sky" | "ok" | "warn" | "danger" | "idle"; children: React.ReactNode }) {
-  const tones = {
-    sky: "bg-sky-100 text-sky-800",
-    ok: "bg-emerald-50 text-emerald-800",
-    warn: "bg-amber-100 text-amber-900",
-    danger: "bg-rose-50 text-rose-800",
-    idle: "bg-slate-100 text-slate-700",
-  };
-  return (
-    <span className={cn("inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 text-[11px] font-semibold leading-5 tabular-nums", tones[tone])}>
-      {children}
-    </span>
-  );
-}
-export function InterruptionTag({ steady, w }: { steady: boolean; w: Words }) {
-  return steady === false ? <Tag tone="warn">{w("常中断", "Often down")}</Tag> : null;
 }
 
 /** 28 reads "0.28 折" in Chinese and "97.2% off" in English. */

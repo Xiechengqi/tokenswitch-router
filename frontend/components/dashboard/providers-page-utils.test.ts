@@ -5,8 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError } from "@/lib/api";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { MarketProvider, MarketProviderDailySupply } from "@/lib/types";
-import { InterruptionTag } from "@/components/market/daily/common";
 import { percent, type Words } from "@/components/market/daily/model";
+import { InterruptionTag } from "@/components/market/daily/tag";
 import { isSeatLink, marketTarget } from "@/components/market/daily/route";
 import {
   actorBoundValue,
