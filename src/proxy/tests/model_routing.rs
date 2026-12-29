@@ -15,6 +15,7 @@ mod no_response;
 pub(crate) mod quota;
 mod request_body;
 mod responses;
+mod restart;
 mod share_refusals;
 mod token_counts;
 

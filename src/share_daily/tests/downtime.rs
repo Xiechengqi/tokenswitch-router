@@ -388,3 +388,61 @@ fn the_audit_detects_an_orphan_a_wrong_amount_and_a_missing_journal() {
         drop(tx);
     }
 }
+
+#[test]
+fn one_online_seller_recovers_in_forty_seconds_and_keeps_the_same_buyer_refund() {
+    let run = |eligible: bool, seconds: i64| {
+        let (c, offer) = market();
+        let id = subscribed(&c, &buyer("ann"), &offer, 30, START);
+        let start = T + HOUR_MS;
+        let stop = start - 600_000;
+        outage::judge_for_test(&c, SHARE, None, None, 0, stop);
+        if eligible {
+            c.execute("INSERT OR REPLACE INTO installation_notification_state
+              (installation_id,last_heartbeat_at,created_at,updated_at) VALUES('client-a',?1,?1,?1)",
+              params![time(stop-60_000).unwrap()]).unwrap();
+        }
+        let recovery = Recovery::load(&c, start).unwrap();
+        let mut tracker = restart::Tracker::new(start);
+        tracker.recovery = Some(std::sync::Arc::new(recovery));
+        tracker.before_evaluation(&c, start).unwrap();
+        outage(&c, SHARE, outage::OFFLINE, start, start + seconds * 1000);
+        // A replacement worker reads the original eligibility, not current heartbeats.
+        restart::Tracker::new(start + 1000)
+            .after_evaluation(&c, start + 5 * MINUTE_MS)
+            .unwrap();
+        let reason: String = c
+            .query_row(
+                "SELECT reason FROM share_daily_outages WHERE started_ms=?1",
+                params![start],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            reason,
+            if eligible && seconds <= 90 {
+                outage::ROUTER_RESTART
+            } else {
+                outage::OFFLINE
+            }
+        );
+        used(&c, &id, day_of(START), 0, true);
+        pass(&c, AT);
+        let lot = lots(&c, &id).remove(0);
+        let back = total(&c, "SELECT refund_units FROM share_daily_settlements");
+        let cover = total(
+            &c,
+            "SELECT coalesce(sum(cover_units),0) FROM share_daily_covers",
+        );
+        pay(&c, &lot, UNLOCK).unwrap();
+        assert_eq!(wallet_of(&c, "seller").0, net(&lot, back) + cover);
+        assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH + back);
+        sound(&c);
+        (back, cover)
+    };
+    let (refund, cover) = run(true, 40);
+    assert!(refund > 0 && cover > 0);
+    assert_eq!(run(false, 40), (refund, 0));
+    assert_eq!(run(true, 100).1, 0);
+    assert!(run(true, 90).1 > 0);
+}
