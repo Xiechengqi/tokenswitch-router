@@ -106,6 +106,8 @@ export default {
  "settings.alertChannels.diagnostic.title": "Connection diagnosis",
  "settings.alertChannels.diagnostic.tls_handshake_failed": "TCP connected, but TLS negotiation failed. Check the system clock, CA certificates, and TLS interception.",
  "settings.alertChannels.diagnostic.transport_error": "The Telegram network transport failed. Check the Router host network and retry.",
+ "settings.alertChannels.emailDown": "Platform email is failing, so urgent alerts are only visible on the site. Fix email, or turn on Telegram or Bark.",
+ "settings.alertChannels.emailDownWithPush": "Platform email is failing. If Telegram and Bark do not deliver, urgent alerts are only visible on the site.",
  "settings.alertChannels.empty": "No verification status is available for this channel yet.",
  "settings.alertChannels.lastSuccess": "Last successful delivery: {time}",
  "settings.alertChannels.neverSucceeded": "No successful delivery recorded.",

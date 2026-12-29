@@ -89,7 +89,7 @@ export function AccountNotificationsPanel() {
 
   const [settings, setSettings] = React.useState<NotificationSettings | null>(null);
   const [emailTestSent, setEmailTestSent] = React.useState(false);
-  const watchEmail = tab === "channels" && !!settings?.emailIssue;
+  const watchEmail = tab === "channels" && !!(settings?.emailIssue || settings?.emailDown);
   const [bindLink, setBindLink] = React.useState<TelegramBindLink | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [busyAction, setBusyAction] = React.useState("");
@@ -355,6 +355,10 @@ export function AccountNotificationsPanel() {
       {tab === "channels" && settings ? <>
       <EmailIssueNotice
         issue={settings.emailIssue}
+        emailDown={settings.emailDown}
+        isAdmin={session?.isAdmin === true}
+        botReady={botReady}
+        telegramSelected={preferred === "telegram" && bound}
         showBindLink={offered.telegram && !bound}
         sent={emailTestSent}
         testButton={
@@ -426,7 +430,7 @@ export function AccountNotificationsPanel() {
         {fallbackActive ? (
           <p className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-950">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-            {t("account.notifications.channel.fallbackNotice")}
+            {t(settings.emailDown ? "account.notifications.channel.fallbackEmailDown" : "account.notifications.channel.fallbackNotice")}
           </p>
         ) : null}
         <p className="text-xs text-muted-foreground">

@@ -61,6 +61,8 @@ pub(crate) struct EmailHealth {
     last_failed_at: Option<DateTime<Utc>>,
     #[serde(skip)]
     pub firing: bool,
+    #[serde(skip)]
+    resumed: bool,
 }
 
 impl EmailHealth {
@@ -90,11 +92,19 @@ impl EmailHealth {
 #[derive(Default)]
 pub(crate) struct PlatformEmail {
     health: Mutex<EmailHealth>,
+    unconfigured: bool,
     #[cfg(test)]
     mock_endpoint: Option<String>,
 }
 
 impl PlatformEmail {
+    pub(crate) fn new(configured: bool) -> Self {
+        Self {
+            unconfigured: !configured,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record(&self, outcome: Outcome) {
         if let Ok(mut health) = self.health.lock() {
             health.observe(outcome, Utc::now());
@@ -128,7 +138,16 @@ impl PlatformEmail {
             health.failing_since = Some(since);
             health.consecutive_failures = count;
             health.reason = Some(reason);
+            health.resumed = true;
         }
+    }
+
+    /// After a restart the notice stays until an email is accepted: one new
+    /// failure may not be enough for `firing`, but it is no recovery either.
+    /// An old incident can outlive the sender configuration.
+    pub(crate) fn down(&self) -> bool {
+        let health = self.snapshot();
+        !self.unconfigured && (health.firing || health.resumed)
     }
 
     pub(crate) fn snapshot(&self) -> EmailHealth {
@@ -158,6 +177,51 @@ mod tests {
     use super::*;
     use Outcome::{Accepted, Failed, Ignored};
     use Reason::*;
+
+    #[test]
+    fn down_tracks_confirmed_failures_until_acceptance() {
+        let email = PlatformEmail::default();
+        let at = DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+        let observe = |outcome| email.health.lock().unwrap().observe(outcome, at);
+        assert!(!email.down());
+        observe(Failed(Credentials));
+        assert!(!email.down());
+        observe(Failed(Credentials));
+        assert!(email.down());
+        observe(Ignored);
+        assert!(email.down());
+        observe(Accepted);
+        assert!(!email.down());
+    }
+
+    #[test]
+    fn resumed_notice_waits_for_evidence_without_firing_or_changing_health_json() {
+        let at = DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+        let details =
+            serde_json::json!({"since":at.timestamp(), "count":2, "reason":"credentials"});
+        let email = PlatformEmail::default();
+        email.resume(&details);
+        assert!(email.down());
+        assert!(!email.snapshot().firing);
+        assert_eq!(
+            serde_json::json!(email.snapshot()),
+            serde_json::json!({"failingSince":at, "consecutiveFailures":2,
+                "lastAcceptedAt":null, "reason":"credentials"})
+        );
+        email.health.lock().unwrap().observe(Ignored, at);
+        assert!(email.down());
+        email.health.lock().unwrap().observe(Failed(Unreachable), at);
+        assert!(email.down() && !email.snapshot().firing);
+        email.health.lock().unwrap().observe(Accepted, at);
+        assert!(!email.down());
+        email.resume(&details);
+        assert!(!email.down());
+
+        let disabled = PlatformEmail::new(false);
+        disabled.resume(&details);
+        assert!(!disabled.down());
+        assert_eq!(disabled.snapshot().consecutive_failures, 2);
+    }
 
     #[test]
     fn only_platform_errors_count_and_ignored_results_never_recover() {

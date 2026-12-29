@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { OwnerAlertEmail } from "@/lib/alerting";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { RouterEntry } from "@/lib/types";
 import { formatDateTime } from "@/lib/utils";
@@ -38,6 +39,23 @@ for (const locale of ["zh-CN", "en"] as const) {
     }
   });
 
+  test(`off-site alerts distinguish a working, failing or unavailable email fallback in ${locale}`, () => {
+    const channels = [{ channel: "telegram", enabled: false }, { channel: "bark", enabled: false }];
+    const mail = { enabled: true, configured: true, down: true, count: 1, first: "o***@example.com", issues: [] };
+    const render = (changes: Partial<OwnerAlertEmail>) => renderToStaticMarkup(
+      <OffsiteAlertNotice channels={channels} email={{ ...mail, ...changes }} t={t} />,
+    );
+    assert.ok(render({ down: false }).includes(t("metrics.alerts.offsiteEmail")));
+    const failing = render({});
+    assert.ok(failing.includes(zh
+      ? "Telegram 和 Bark 没开，平台邮件也发不出去。严重告警只能进站看到。"
+      : "Telegram and Bark are off and platform email is failing. Urgent alerts are only visible on the site."));
+    assert.ok(!failing.includes(t("metrics.alerts.offsiteEmail")));
+    for (const change of [{ enabled: false }, { configured: false }, { count: 0, first: null }, { issues: [mail.first] }]) {
+      assert.ok(render(change).includes(t("metrics.alerts.offsiteDisabled")));
+    }
+  });
+
   test(`off-site warning links to each channel only when both are off in ${locale}`, () => {
     const render = (telegram: boolean, bark: boolean) => renderToStaticMarkup(
       <OffsiteAlertNotice channels={[{ channel: "telegram", enabled: telegram }, { channel: "bark", enabled: bark }]} t={t} />,
@@ -49,7 +67,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(render(true, false), "");
     assert.equal(render(false, true), "");
     const off = [{ channel: "telegram", enabled: false }, { channel: "bark", enabled: false }];
-    const mail = { enabled: true, configured: true, count: 1, first: "o***@example.com", issues: [] };
+    const mail = { enabled: true, configured: true, down: false, count: 1, first: "o***@example.com", issues: [] };
     const emailed = zh ? /没开，严重告警会晚约 10 分钟发到邮箱。/ : /Urgent alerts are emailed about 10 minutes later/;
     assert.match(renderToStaticMarkup(<OffsiteAlertNotice channels={off} email={mail} t={t} />), emailed);
     for (const change of [{ enabled: false }, { configured: false }, { count: 0, first: null }, { issues: ["o***@example.com"] }]) {

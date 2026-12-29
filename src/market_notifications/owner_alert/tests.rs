@@ -36,6 +36,36 @@ async fn fixture() -> (TestDirectory, ServerState) {
     (dir, state)
 }
 
+#[tokio::test]
+async fn only_a_boolean_reports_platform_email_failure_in_notification_settings() {
+    let (_dir, s) = fixture().await;
+    let user = "member@example.test";
+    let mut expected = json!(s.store.get_notification_settings(user).await.unwrap());
+    assert_eq!(expected["emailDown"], false);
+    s.store
+        .platform_email
+        .resume(&json!({"since":START, "count":2, "reason":"credentials"}));
+    let settings = json!(s.store.get_notification_settings(user).await.unwrap());
+    expected["emailDown"] = json!(true);
+    assert!(settings == expected);
+    let body = settings.to_string().to_lowercase();
+    for private in ["reason", "count", "credentials", "resend", "emailhealth"] {
+        assert!(!body.contains(private));
+    }
+
+    let conn = s.store.conn.lock().await;
+    let status = status_tx(
+        &conn,
+        &OwnerMail::new(&s.config),
+        true,
+        s.store.platform_email.down(),
+        &s.config.admin_emails,
+        &time(1),
+    )
+    .unwrap();
+    assert_eq!(status["down"], true);
+}
+
 async fn signal(
     state: &ServerState,
     kind: &str,
@@ -490,7 +520,15 @@ async fn recipients_are_verified_independent_and_handler_claims_are_not_duplicat
         assert_eq!(r.telegram_chat.is_some(), i.recipient_user_id == "owner");
         assert!(!r.opted_out && !i.payload.to_string().contains('@'));
     }
-    let status = status_tx(&c, &OwnerMail::new(&s.config), true, &admins, &time(602)).unwrap();
+    let status = status_tx(
+        &c,
+        &OwnerMail::new(&s.config),
+        true,
+        false,
+        &admins,
+        &time(602),
+    )
+    .unwrap();
     assert!(
         status["count"] == 2
             && status["first"] == "b***@example.test"
@@ -679,6 +717,7 @@ async fn delayed_digests_keep_an_hour_between_emails_and_show_only_masked_recent
             &c,
             &OwnerMail::new(&s.config),
             true,
+            false,
             &s.config.admin_emails,
             &time(at),
         )

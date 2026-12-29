@@ -47,7 +47,7 @@ test("only active email failures show localized guidance", () => {
 });
 
 test("operator mail guidance never exposes full recipient or rejected addresses", () => {
-  const mail = { enabled: true, configured: true, count: 2, first: "operator@example.test", issues: [] };
+  const mail = { enabled: true, configured: true, down: false, count: 2, first: "operator@example.test", issues: [] };
   for (const locale of ["zh-CN", "en"] as const) {
     for (const [state, address] of [
       [mail, "o***@example.test"],
