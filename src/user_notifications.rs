@@ -564,8 +564,8 @@ pub(crate) fn client_event_tx(
     Ok(())
 }
 
-/// Cross-database alert mirroring is at-least-once. The transition ID is the
-/// idempotency key; only the firing/escalated/resolved transitions are exported.
+/// Cross-database alert mirroring is at-least-once. Replayed transitions must
+/// preserve reads made after the original export.
 pub(crate) async fn store_owner_alerts(
     store: &crate::store::AppStore,
     alerts: &[crate::alerting::models::InAppAlertEvent],
@@ -637,7 +637,7 @@ pub(crate) async fn store_owner_alerts(
         } else {
             "operator_alert_firing"
         };
-        tx.execute(
+        let changed = tx.execute(
             "INSERT INTO user_notification_events
             (id, scope, category, event_kind, object_kind, object_id, payload_json, created_at_ms)
             VALUES (?1, 'owner', 'system', ?2, 'incident', ?3, ?4, ?5)
@@ -657,6 +657,13 @@ pub(crate) async fn store_owner_alerts(
             ],
         )
         .map_err(db_error("enqueue Owner in-app notification"))?;
+        if changed > 0 && matches!(alert.transition.as_str(), "escalated" | "reopened") {
+            tx.execute(
+                "DELETE FROM user_notification_reads WHERE notification_id = ?1",
+                params![row_id],
+            )
+            .map_err(db_error("reset Owner notification read state"))?;
+        }
     }
     tx.commit()
         .map_err(db_error("commit Owner notification batch"))
@@ -1123,6 +1130,7 @@ mod tests {
         let conn = store.conn.lock().await;
         let feed = feed_tx(&conn, &owner(), None).unwrap();
         assert_eq!(feed.items.len(), 1, "firing + resolved fold into one entry");
+        assert_eq!(feed.unread, 1);
         assert_eq!(feed.items[0].event_kind, "operator_alert_resolved");
         assert_eq!(feed.items[0].payload["level"], "attention");
         assert!(
@@ -1132,6 +1140,163 @@ mod tests {
                 .contains("32%"),
             "summary renders translated facts"
         );
+    }
+
+    fn owner_transition(sequence: i64, state: &str) -> crate::alerting::models::InAppAlertEvent {
+        crate::alerting::models::InAppAlertEvent {
+            sequence,
+            id: format!("t{sequence}"),
+            incident_id: "incident".into(),
+            transition: state.into(),
+            severity: if state == "escalated" {
+                "critical"
+            } else {
+                "warning"
+            }
+            .into(),
+            title: "LLM request error rate".into(),
+            kind: "llm_error_rate".into(),
+            entity_kind: "router".into(),
+            entity_id: None,
+            details: json!({"ruleVersion": 2}),
+            occurred_at: 1_793_145_600 + sequence * 60,
+            related_user_event_id: None,
+        }
+    }
+
+    fn read_event(c: &Connection, user: &str, id: &str, at: &str) {
+        c.execute(
+            "INSERT INTO user_notification_reads(user_id, notification_id, read_at) VALUES (?1, ?2, ?3)",
+            params![user, id, at],
+        ).unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_alert_escalation_resets_all_readers_only_on_a_new_sequence() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let owners = [
+            owner(),
+            Viewer {
+                user_id: "backup",
+                email: "backup@example.com",
+                owner: true,
+            },
+        ];
+        let id = "alert-incident:incident";
+        store_owner_alerts(&store, &[owner_transition(1, "firing")])
+            .await
+            .unwrap();
+        {
+            let c = store.conn.lock().await;
+            for viewer in &owners {
+                read_event(&c, viewer.user_id, id, "2026-10-28T00:01:05Z");
+                assert_eq!(unread_tx(&c, viewer).unwrap(), 0);
+            }
+        }
+        let escalation = owner_transition(3, "escalated");
+        store_owner_alerts(&store, std::slice::from_ref(&escalation))
+            .await
+            .unwrap();
+        let read_at = "2026-10-28T00:03:05Z";
+        {
+            let c = store.conn.lock().await;
+            for viewer in &owners {
+                let page = feed_tx(&c, viewer, None).unwrap();
+                assert_eq!(page.items.len(), 1);
+                assert_eq!(page.unread, 1);
+                let item = &page.items[0];
+                assert_eq!(item.id, id);
+                assert!(item.read_at.is_none());
+                assert_eq!(item.payload["severity"], "critical");
+                assert_eq!(item.occurred_at, escalation.occurred_at);
+                read_event(&c, viewer.user_id, id, read_at);
+            }
+        }
+        let mut older = owner_transition(2, "escalated");
+        older.occurred_at = escalation.occurred_at + 60;
+        for replay in [escalation, older] {
+            store_owner_alerts(&store, &[replay]).await.unwrap();
+            let c = store.conn.lock().await;
+            for viewer in &owners {
+                let page = feed_tx(&c, viewer, None).unwrap();
+                assert_eq!(page.unread, 0);
+                assert_eq!(page.items[0].read_at.as_deref(), Some(read_at));
+                assert_eq!(page.items[0].payload["sequence"], 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_alert_reopening_resets_only_the_resolved_incident() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let id = "alert-incident:incident";
+        let read_at = "2026-10-28T00:01:05Z";
+        store_owner_alerts(&store, &[owner_transition(1, "firing")])
+            .await
+            .unwrap();
+        {
+            let c = store.conn.lock().await;
+            owner_event(&c, "alert-incident:other", 1_793_145_600_000);
+            personal(&c, "client:mine", owner().email, 1_793_145_600_000);
+            for event in [id, "alert-incident:other", "client:mine"] {
+                read_event(&c, owner().user_id, event, read_at);
+            }
+        }
+        store_owner_alerts(&store, &[owner_transition(2, "resolved")])
+            .await
+            .unwrap();
+        {
+            let c = store.conn.lock().await;
+            let page = feed_tx(&c, &owner(), None).unwrap();
+            assert_eq!(page.unread, 0);
+            assert_eq!(page.items[0].event_kind, "operator_alert_resolved");
+            assert_eq!(page.items[0].read_at.as_deref(), Some(read_at));
+        }
+        store_owner_alerts(&store, &[owner_transition(3, "reopened")])
+            .await
+            .unwrap();
+        let c = store.conn.lock().await;
+        let page = feed_tx(&c, &owner(), None).unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.unread, 1);
+        assert_eq!(page.items[0].id, id);
+        assert_eq!(page.items[0].payload["state"], "reopened");
+        assert!(page.items[0].read_at.is_none());
+        assert!(
+            page.items[1..]
+                .iter()
+                .all(|i| i.read_at.as_deref() == Some(read_at))
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_owner_batch_rolls_back_escalation_and_reads_together() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let firing = owner_transition(1, "firing");
+        store_owner_alerts(&store, std::slice::from_ref(&firing))
+            .await
+            .unwrap();
+        let read_at = "2026-10-28T00:01:05Z";
+        {
+            let c = store.conn.lock().await;
+            read_event(&c, owner().user_id, "alert-incident:incident", read_at);
+            c.execute_batch("CREATE TRIGGER reject_next_alert BEFORE INSERT ON user_notification_events
+                WHEN NEW.id = 'alert-incident:other' BEGIN SELECT RAISE(ABORT, 'test batch failure'); END;").unwrap();
+        }
+        let mut other = owner_transition(3, "firing");
+        other.incident_id = "other".into();
+        assert!(
+            store_owner_alerts(&store, &[owner_transition(2, "escalated"), other])
+                .await
+                .is_err()
+        );
+        let c = store.conn.lock().await;
+        let page = feed_tx(&c, &owner(), None).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.unread, 0);
+        assert_eq!(page.items[0].read_at.as_deref(), Some(read_at));
+        assert_eq!(page.items[0].payload["severity"], "warning");
+        assert_eq!(page.items[0].occurred_at, firing.occurred_at);
     }
 
     #[test]
