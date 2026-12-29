@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod audit;
 mod cards;
+mod dispute;
 mod http;
 mod listings;
 mod orders;
@@ -221,6 +222,12 @@ enum AdminAction {
         version: i64,
         decision: orders::Decision,
         reason: String,
+    },
+    Ask {
+        order_id: String,
+        version: i64,
+        target: dispute::Target,
+        question: String,
     },
     /// Grant or revoke an independent dispute handler (another administrator).
     Handler {

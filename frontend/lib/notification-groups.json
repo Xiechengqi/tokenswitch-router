@@ -1,0 +1,60 @@
+[
+  {
+    "id": "outage",
+    "bell": false,
+    "kinds": [
+      "share_daily_down", "share_daily_back", "share_daily_refunded",
+      "client_lease_down", "client_lease_back", "client_lease_exit_free", "market_maintenance"
+    ]
+  },
+  {
+    "id": "sales",
+    "bell": false,
+    "kinds": ["market_sold", "seller_income_week", "share_daily_listing_idle"]
+  },
+  {
+    "id": "usage",
+    "bell": true,
+    "kinds": ["share_daily_quota_low", "share_daily_quota_used", "share_quota_low", "share_quota_exhausted"]
+  },
+  {
+    "id": "balance",
+    "bell": true,
+    "kinds": [
+      "wallet_low_runway", "renewal_upcoming_shortfall", "token_balance_low",
+      "token_balance_out", "token_key_limit_low", "token_key_limit_used"
+    ]
+  },
+  {
+    "id": "subscriptions",
+    "bell": true,
+    "kinds": [
+      "share_daily_failed", "share_daily_renewal", "share_daily_paused", "share_daily_ended",
+      "share_daily_declined", "share_daily_exit_available", "share_pool_reached",
+      "share_pool_bound", "share_pool_failed"
+    ]
+  },
+  {
+    "id": "client",
+    "bell": true,
+    "kinds": ["client_lease_changed", "client_price_changed", "client_ai_unreachable"]
+  },
+  {
+    "id": "token_price",
+    "bell": true,
+    "kinds": ["token_price_blocked", "token_price_up"]
+  },
+  {
+    "id": "listing",
+    "bell": true,
+    "kinds": [
+      "token_listing_stopped", "token_listing_resumed", "token_offer_changed",
+      "token_source_expiring", "token_source_verified", "token_source_declined", "share_daily_self_use"
+    ]
+  },
+  {
+    "id": "requests",
+    "bell": true,
+    "kinds": ["market_access_requested", "market_access_approved", "market_access_rejected", "market_alert_matched"]
+  }
+]

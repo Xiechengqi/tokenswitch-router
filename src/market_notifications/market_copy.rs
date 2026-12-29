@@ -281,6 +281,7 @@ fn order(n: &mut Notice, p: &Value) -> &'static str {
                     }
                     line = if zh {
                         line.replace("在 {dueAt} 前", "在截止时间前")
+                            .replace("{dueAt} 后", "截止时间后")
                             .replace("{dueAt} ", "到期时")
                     } else {
                         line.replace("{dueAt}", "the deadline")
@@ -301,7 +302,13 @@ fn order(n: &mut Notice, p: &Value) -> &'static str {
                 Some(line)
             })
             .collect::<Vec<_>>()
-            .join(if zh { "，" } else { ". " });
+            .join(if !zh {
+                ". "
+            } else if p["action"] == "disputed" {
+                "。"
+            } else {
+                "，"
+            });
         Some((title, body))
     };
     if let (Some((title_zh, zh)), Some((title_en, en))) = (render("zh"), render("en")) {
