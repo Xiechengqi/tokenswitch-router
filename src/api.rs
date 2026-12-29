@@ -4277,29 +4277,9 @@ async fn request_client_web_email_code(
     ))
 }
 
-// Only login endpoints expose these codes. Other uses of the same challenge
-// (such as proving ownership of a connection) keep their existing errors.
+// Login keeps 401. A failed password proof must never trigger a session refresh.
 fn map_email_verification_error(error: AppError) -> AppError {
-    use crate::store::password_auth::coded;
-
-    match &error {
-        AppError::Unauthorized(message) if message == "invalid verification code" => {
-            coded(StatusCode::UNAUTHORIZED, "email_code_invalid", message)
-        }
-        AppError::Unauthorized(message) if message == "verification code expired or not found" => {
-            coded(StatusCode::UNAUTHORIZED, "email_code_expired", message)
-        }
-        AppError::TooManyRequests(message)
-            if message == "too many invalid verification attempts" =>
-        {
-            coded(
-                StatusCode::TOO_MANY_REQUESTS,
-                "email_code_attempts",
-                message,
-            )
-        }
-        _ => error,
-    }
+    crate::store::password_auth::email_verification_error(error, StatusCode::UNAUTHORIZED)
 }
 
 async fn verify_email_code(

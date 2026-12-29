@@ -31879,7 +31879,7 @@ async fn send_login_code_email(
     let from = resend_from_address(config)?;
     let ttl_minutes = (ttl_secs / 60).max(1);
     let body = format!(
-        "<p style=\"margin:0 0 18px;color:#475569;font-size:15px;line-height:1.6\">Use this code to finish signing in to <span translate=\"no\">TokenSwitch</span>.</p>\
+        "<p style=\"margin:0 0 18px;color:#475569;font-size:15px;line-height:1.6\">Use this code to sign in to <span translate=\"no\">TokenSwitch</span> or to change your password.</p>\
          {}\
          <p style=\"margin:0;color:#64748b;font-size:14px;line-height:1.6\">This code expires in {} minutes. If you did not request it, you can safely ignore this email.</p>",
         render_verification_code_block(code),
@@ -31887,7 +31887,7 @@ async fn send_login_code_email(
     );
     let html = render_email_layout(
         "Your verification code",
-        "Use this code to finish signing in.",
+        "Use this code to sign in to TokenSwitch or to change your password.",
         &body,
     );
     let mut message =
