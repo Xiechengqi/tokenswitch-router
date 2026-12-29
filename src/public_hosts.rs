@@ -509,7 +509,7 @@ pub fn list_non_tombstoned(
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
-fn get_live_by_subject(
+pub(crate) fn get_live_by_subject(
     conn: &Connection,
     kind: PublicHostKind,
     subject_id: &str,

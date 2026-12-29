@@ -534,6 +534,7 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 - Router 宣告 `shareFreeAccessIntentV1` 后，Client 为已有 Share 开启公开免费前调用 `POST /v1/shares/free-access-intent`。签名 action 为 `share_free_access_intent_v1`，payload 只含 `shareId`。Router 在同一事务检查在售挂售和未结束租约，成功后返回 `intentId` 和 `expiresAt`。预留有效十分钟，在此期间市场无法为该 Share 发布车位，只有 Client 落盘后的描述同步才会公开免费设置。放弃保存时可调用 `POST /v1/shares/free-access-intent/cancel`，用 action `share_free_access_intent_cancel_v1` 签名，payload 按 `shareId`、`intentId` 顺序序列化。重复取消成功，较新的预留照常生效。
 - 已有 Router 记录时，公开免费预留附带 `currentShare`，包含 `configRevision`、`descriptorGeneration` 和 `freeAccess`。Client 用该快照核对从旧备份恢复的公开设置，并重新同步获准恢复的配置。
 - Router 宣告 `shareSubdomainIntentV1` 后，Client 修改已有 Share 地址前调用 `POST /v1/shares/subdomain-intent`。签名 action 为 `share_subdomain_intent_v1`，payload 按 `shareId`、`subdomain` 顺序序列化，其中 `subdomain` 是包含 Client 后缀的完整地址标签。Router 预留新地址十分钟，原地址继续有效。Client 落盘后的描述同步与地址切换在同一事务提交。放弃保存时用 `POST /v1/shares/subdomain-intent/cancel`、action `share_subdomain_intent_cancel_v1` 和同样的取消 payload 释放预留。
+  - 申请的地址与当前地址不同时，若这份分享还有租客，Router 返回 HTTP 409 和 `SHARE_SUBDOMAIN_HAS_TENANTS`，`details.tenants` 为租客数。按天订阅（含试用、待生效和整租）除 `ended` 外都计入，旧车位订阅除 `released`、`grant_failed` 外都计入。只挂售或只有 Token 市场买家不影响改名。拒绝时不预留新地址，原地址继续有效。此检查只在预约时执行。
 
 旧 Server 不识别新的设置补丁时会明确拒绝。已有不带 `editContext` 的普通历史编辑仍按原契约处理。含 App 选择的历史编辑等支持独立 App 设置的 Client 领取。
 
