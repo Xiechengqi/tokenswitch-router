@@ -1,11 +1,61 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n-all";
+import { historyReasonKey, historyStatusKeys } from "./notification-history";
 import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import sellerNotices from "./seller-notices.test.json";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
+
+test("delivery history has five status labels in both languages", () => {
+  const labels = Object.entries(historyStatusKeys).map(([status, key]) => [status, messages["zh-CN"][key], messages.en[key]]);
+  assert.deepEqual(labels, [
+    ["sent", "已发送", "Sent"],
+    ["pending", "处理中", "Processing"],
+    ["failed", "失败", "Failed"],
+    ["unconfirmed", "未确认", "Unconfirmed"],
+    ["suppressed", "未发送", "Not sent"],
+  ]);
+});
+
+test("delivery history translates market and legacy reasons without displaying unknown codes", () => {
+  const reasons = [
+    ["failed", "emailBounced", ["email_bounced"]],
+    ["failed", "emailRejected", ["email_rejected"]],
+    ["failed", "sendFailed", ["send_failed"]],
+    ["failed", "channelUnavailable", ["channel_unavailable", "email_sender_missing", "email_provider_unavailable",
+      "telegram_bot_unavailable", "bark_provider_disabled", "bark_provider_unavailable"]],
+    ["failed", "config", ["config"]],
+    ["failed", "unreachable", ["endpoint_unreachable"]],
+    ["failed", "invalidCredential", ["invalid_share_client_credential"]],
+    ["pending", "rateLimit", ["rate_limit"]],
+    ["pending", "backoff", ["provider_backoff"]],
+    ["unconfirmed", "unconfirmed", ["unconfirmed"]],
+    ["suppressed", "outdated", ["outdated"]],
+    ["suppressed", "merged", ["merged"]],
+    ["suppressed", "recipientChanged", ["recipient_changed"]],
+    ["suppressed", "channelChanged", ["channel_changed"]],
+  ] as const;
+  for (const [status, reason, codes] of reasons) {
+    for (const failureCode of codes) {
+      const key = historyReasonKey({ status, failureCode });
+      assert.ok(key);
+      assert.equal(key, `account.notifications.historyReason.${reason}`);
+      assert.match(messages["zh-CN"][key], /[\u4e00-\u9fff]/);
+      assert.match(messages.en[key], /[A-Za-z]/);
+    }
+  }
+  for (const failureCode of ["private_error", "constructor", null]) {
+    const failed = historyReasonKey({ status: "failed", failureCode });
+    const skipped = historyReasonKey({ status: "suppressed", failureCode });
+    assert.ok(failed && skipped);
+    assert.deepEqual([messages["zh-CN"][failed], messages.en[failed]], ["发送没有成功。", "Sending failed."]);
+    assert.deepEqual([messages["zh-CN"][skipped], messages.en[skipped]], ["没有发送。", "This notification wasn’t sent."]);
+  }
+  assert.equal(historyReasonKey({ status: "sent" }), null);
+  assert.equal(historyReasonKey({ status: "pending" }), null);
+});
 
 test("exposure notices use the masked summary and a local key management page", () => {
   const entry = { ...item, eventKind: "secret_exposed", objectKind: "secret_exposure",

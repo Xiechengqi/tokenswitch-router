@@ -397,12 +397,33 @@ fn quota_copy_explains_the_cause_and_only_promises_a_return_when_applicable() {
         let copy = localized_copy("share_daily_exit_available", &json!({"reason":reason})).unwrap();
         assert!(copy.zh.contains(zh) && copy.en.contains(en) && copy.en.contains("refund"));
     }
-    for (declined, zh, en) in [
-        (true, "下期不扣款", "not be charged"),
-        (false, "恢复续订", "allows renewal"),
+    for (at, declined, zh, en) in [
+        (
+            json!(1_798_617_600_000_i64),
+            true,
+            "下期不扣款",
+            "another period",
+        ),
+        (
+            Value::Null,
+            true,
+            "第一期照常开通和扣款",
+            "charged as planned",
+        ),
+        (
+            json!(1_798_617_600_000_i64),
+            false,
+            "恢复续订",
+            "allows renewal",
+        ),
     ] {
-        let copy = localized_copy("share_daily_declined", &json!({"declined":declined})).unwrap();
+        let copy = localized_copy(
+            "share_daily_declined",
+            &json!({"declined":declined,"atMs":at}),
+        )
+        .unwrap();
         assert!(copy.zh.contains(zh) && copy.en.contains(en));
+        assert!(!copy.zh.contains("） "));
     }
 }
 

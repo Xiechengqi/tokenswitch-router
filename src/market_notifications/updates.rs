@@ -73,16 +73,16 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 } else {
                     ("拼团已成团，请上线 Share", "Group buy ready, bring your Share online")
                 };
-                (format!("拼团已成团，请在 {zh} 前上线 Share。没按时上线，买家全额退款，你 7 天内不能再发起拼团。"),
+                (format!("拼团已成团，请在 {zh}前上线 Share。没按时上线，买家全额退款，你 7 天内不能再发起拼团。"),
                  format!("Bring your Share online by {en}. If you miss the deadline, buyers get a full refund and you cannot start another group buy for 7 days."))
             } else {
-                (format!("人数够了，卖家要在 {zh} 前上线 Share。没按时上线就全额退回，不收费。"),
+                (format!("人数够了，卖家要在 {zh}前上线 Share。没按时上线就全额退回，不收费。"),
                  format!("Enough buyers joined. The seller must bring the Share online by {en}. Otherwise all reserved funds are released without charge."))
             }
         }
         "share_pool_bound" => {
             let (zh, en) = utc(&p["startsMs"]).unwrap_or_else(|| ("下次每日重置时".into(), "the next daily reset".into()));
-            (format!("Share 已上线，额度从 {zh} 开始使用，到时才扣款。"),
+            (format!("Share 已上线，额度从 {zh}开始使用，到时才扣款。"),
              format!("The Share is online. Your quota starts on {en}. You will only be charged then."))
         }
         "share_pool_failed" => {
@@ -124,13 +124,18 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             (format!("{zh}这份订阅不会再扣续订费。"), format!("{en} There will be no further renewal charges."))
         }
         "share_daily_declined" => {
-            let (zh, en) = utc(&p["atMs"]).unwrap_or_else(|| ("本期结束时".into(), "the end of this period".into()));
-            if p["declined"] == true {
-                (format!("卖家不再续订，额度到 {zh} 结束。本期不受影响，下期不扣款。"),
+            let end = utc(&p["atMs"]);
+            if p["declined"] != true {
+                let (zh, en) = end.unwrap_or_else(|| ("本期结束".into(), "the end of this period".into()));
+                (format!("卖家已恢复续订。请在 {zh}前查看续订设置和余额。"),
+                 format!("The seller allows renewal again. Check your renewal settings and balance before {en}."))
+            } else if let Some((zh, en)) = end {
+                (format!("卖家不再续订，额度到 {zh}结束。本期不受影响，下期不扣款。"),
                  format!("The seller declined renewal. Your quota continues until {en}. You will not be charged for another period."))
             } else {
-                (format!("卖家已恢复续订。请在 {zh} 前查看续订设置和余额。"),
-                 format!("The seller allows renewal again. Check your renewal settings and balance before {en}."))
+                // Closed before the first period starts: that period still runs and is charged.
+                ("卖家不再续订。第一期照常开通和扣款，期满后结束，不会再扣费。".into(),
+                 "The seller declined renewal. Your first period starts and is charged as planned. It then ends and you will not be charged again.".into())
             }
         }
         "share_daily_exit_available" => {
@@ -209,7 +214,7 @@ fn termination(p: &Value) -> (String, String) {
         && let Some((zh, en)) = utc(&p["deadlineMs"])
     {
         return (
-            format!("买家申请退租并提出申诉。请在 {zh} 前回应，逾期将免除补偿。"),
+            format!("买家申请退租并提出申诉。请在 {zh}前回应，逾期将免除补偿。"),
             format!(
                 "The buyer requested termination and disputed compensation. Respond by {en} or compensation will be waived."
             ),

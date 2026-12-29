@@ -3664,6 +3664,14 @@ struct UserNotificationHistoryCursor {
     id: String,
 }
 
+fn notification_history_status_filter(status: Option<&str>) -> Result<Option<&str>, AppError> {
+    match status {
+        None | Some("all") => Ok(None),
+        Some("sent" | "pending" | "failed" | "suppressed" | "unconfirmed") => Ok(status),
+        _ => Err(AppError::BadRequest("invalid notification status".into())),
+    }
+}
+
 async fn get_my_notification_history(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -3681,10 +3689,7 @@ async fn get_my_notification_history(
     if channel.is_some_and(|value| !matches!(value, "email" | "telegram" | "bark")) {
         return Err(AppError::BadRequest("invalid notification channel".into()));
     }
-    let status = query.status.as_deref().filter(|value| *value != "all");
-    if status.is_some_and(|value| !matches!(value, "sent" | "pending" | "failed" | "suppressed")) {
-        return Err(AppError::BadRequest("invalid notification status".into()));
-    }
+    let status = notification_history_status_filter(query.status.as_deref())?;
     let cursor = query
         .cursor
         .as_deref()
@@ -5675,6 +5680,24 @@ mod tests {
             explicit.get(MASTER_KEY).and_then(|value| value.as_deref()),
             Some("operator-key")
         );
+    }
+
+    #[test]
+    fn notification_history_status_filter_accepts_only_public_statuses() {
+        for status in ["sent", "pending", "failed", "suppressed", "unconfirmed"] {
+            assert_eq!(
+                notification_history_status_filter(Some(status)).unwrap(),
+                Some(status)
+            );
+        }
+        assert_eq!(
+            notification_history_status_filter(Some("all")).unwrap(),
+            None
+        );
+        assert!(matches!(
+            notification_history_status_filter(Some("uncertain")),
+            Err(AppError::BadRequest(_))
+        ));
     }
 
     #[test]

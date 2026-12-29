@@ -167,23 +167,6 @@ const CLIENT_NOTIFICATION_AUDIT_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const CLIENT_NOTIFICATION_REGISTRATION_PENDING_TTL_SECS: i64 = 60 * 60;
 const PERMANENT_SHARE_EXPIRY_SENTINEL_MS: i64 = 4_102_444_799_000;
 
-fn user_notification_history_status(status: &str) -> &'static str {
-    match status {
-        "sent" => "sent",
-        "pending" | "claimed" | "retry" | "sending" => "pending",
-        "dead_letter" | "blocked_config" => "failed",
-        value
-            if value == "cancelled"
-                || value.starts_with("suppressed_")
-                || value.starts_with("cancelled_") =>
-        {
-            "suppressed"
-        }
-        "superseded" => "suppressed",
-        _ => "pending",
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum CapacityScope<'a> {
     // `router_gateways.owner_email` is self-reported audit metadata and must
@@ -6370,36 +6353,75 @@ impl AppStore {
         let email = normalize_email(email)?;
         let (cursor_created_at, cursor_id) = cursor.unzip();
         let conn = self.conn.lock().await;
+        // Keep legacy cursor IDs intact. Page by the displayed status and the
+        // combined (created_at, id) before reading bodies or aggregating events.
         let mut statement = conn
             .prepare(
-                "SELECT b.id, b.channel, b.delivery_kind,
-                    COALESCE(GROUP_CONCAT(DISTINCT e.kind), ''),
-                    COALESCE(SUM(CASE WHEN e.id IS NULL THEN 0 ELSE 1 END), 0),
-                    b.subject, b.text_body, b.recipient, b.channel_target,
-                    b.status, b.attempts, b.created_at, b.sent_at,
-                    b.next_attempt_at, b.failure_kind, b.blocked_reason_code
-             FROM notification_deliveries b
-             LEFT JOIN notification_delivery_items bi ON bi.batch_id = b.id
-             LEFT JOIN client_notification_events e ON e.id = bi.event_id
-             WHERE (
-                 b.recipient_user_id = (
-                     SELECT id FROM users WHERE email_normalized = ?1 LIMIT 1
+                "WITH account AS (SELECT id FROM users WHERE email_normalized = ?1 LIMIT 1),
+                 market AS (
+                    SELECT d.id, d.created_at, d.channel, n.event_kind,
+                       CASE
+                         WHEN d.status = 'sent' AND d.provider_status = 'bounced' THEN 'email_bounced'
+                         WHEN d.status = 'sent' AND d.provider_status IN ('failed','suppressed') THEN 'email_rejected'
+                         WHEN d.status = 'sent' THEN 'sent'
+                         WHEN d.status = 'claimed' OR (d.status = 'queued' AND n.status IN ('queued','claimed')) THEN 'pending'
+                         WHEN d.status = 'uncertain' OR (d.status = 'queued' AND d.first_attempt_at IS NOT NULL) THEN 'unconfirmed'
+                         WHEN d.status = 'failed' THEN 'send_failed'
+                         WHEN d.status = 'blocked_config' THEN 'channel_unavailable'
+                         WHEN d.status = 'suppressed' AND d.suppression_reason IN (
+                            'service_pause_cooldown','service_pause_daily_budget',
+                            'service_notice_user_budget','service_notice_email_circuit'
+                         ) THEN 'merged'
+                         WHEN d.status = 'suppressed' AND (d.suppression_reason = 'recipient_changed'
+                            OR d.last_error = 'verified recipient changed') THEN 'recipient_changed'
+                         ELSE 'outdated'
+                       END AS outcome
+                    FROM market_notification_deliveries d
+                    JOIN market_notification_outbox n ON n.id = d.event_id AND n.recipient_user_id = d.recipient_user_id
+                    WHERE d.recipient_user_id = (SELECT id FROM account)
+                      AND julianday(d.created_at) >= julianday('now','-30 days')
+                 ), history AS (
+                    SELECT id, created_at, channel, NULL AS market_id, NULL AS event_kind,
+                       CASE WHEN status = 'sent' THEN 'sent'
+                            WHEN status IN ('dead_letter','blocked_config') THEN 'failed'
+                            WHEN status IN ('cancelled','superseded') OR status GLOB 'suppressed_*'
+                                 OR status GLOB 'cancelled_*' THEN 'suppressed'
+                            ELSE 'pending' END AS status,
+                       COALESCE(blocked_reason_code, failure_kind) AS failure_code
+                    FROM notification_deliveries
+                    WHERE recipient_user_id = (SELECT id FROM account)
+                       OR (recipient_user_id IS NULL AND LOWER(recipient) = ?1)
+                    UNION ALL
+                    SELECT 'market:' || id, created_at, channel, id, event_kind,
+                       CASE WHEN outcome IN ('sent','pending','unconfirmed') THEN outcome
+                            WHEN outcome IN ('merged','recipient_changed','outdated') THEN 'suppressed'
+                            ELSE 'failed' END,
+                       CASE WHEN outcome NOT IN ('sent','pending') THEN outcome END
+                    FROM market
+                 ), page AS (
+                    SELECT * FROM history
+                    WHERE (?2 IS NULL OR channel = ?2) AND (?3 IS NULL OR status = ?3)
+                      AND (?4 IS NULL OR created_at < ?4 OR (created_at = ?4 AND id < ?5))
+                    ORDER BY created_at DESC, id DESC LIMIT ?6
                  )
-                 OR (b.recipient_user_id IS NULL AND LOWER(b.recipient) = ?1)
-             )
-               AND (?2 IS NULL OR b.channel = ?2)
-               AND (?3 IS NULL OR
-                    (?3 = 'sent' AND b.status = 'sent') OR
-                    (?3 = 'pending' AND b.status IN ('pending', 'claimed', 'retry', 'sending')) OR
-                    (?3 = 'failed' AND b.status IN ('dead_letter', 'blocked_config')) OR
-                    (?3 = 'suppressed' AND (
-                        b.status = 'cancelled' OR b.status LIKE 'suppressed_%' OR b.status LIKE 'cancelled_%'
-                        OR b.status = 'superseded'
-                    )))
-               AND (?4 IS NULL OR b.created_at < ?4 OR (b.created_at = ?4 AND b.id < ?5))
-             GROUP BY b.id
-             ORDER BY b.created_at DESC, b.id DESC
-             LIMIT ?6",
+                 SELECT p.id, p.channel, COALESCE(b.delivery_kind, 'market'),
+                    COALESCE(p.event_kind, GROUP_CONCAT(DISTINCT e.kind), ''),
+                    CASE WHEN p.market_id IS NULL THEN COUNT(e.id) ELSE 1 END,
+                    COALESCE(b.subject, json_extract(d.envelope_json, '$.subject'), ''),
+                    COALESCE(b.text_body, json_extract(d.envelope_json, '$.text'), ''),
+                    COALESCE(CASE WHEN b.channel = 'email' THEN b.recipient ELSE b.channel_target END,
+                             CAST(json_extract(d.envelope_json, '$.target') AS TEXT), ''),
+                    p.status, COALESCE(b.attempts, d.attempts), p.created_at,
+                    CASE WHEN p.status = 'sent' THEN COALESCE(b.sent_at, d.sent_at) END,
+                    CASE WHEN p.status = 'pending' THEN COALESCE(b.next_attempt_at, d.next_attempt_at) END,
+                    p.failure_code
+                 FROM page p
+                 LEFT JOIN notification_deliveries b ON p.market_id IS NULL AND b.id = p.id
+                 LEFT JOIN notification_delivery_items bi ON bi.batch_id = b.id
+                 LEFT JOIN client_notification_events e ON e.id = bi.event_id
+                 LEFT JOIN market_notification_deliveries d ON d.id = p.market_id
+                 GROUP BY p.id
+                 ORDER BY p.created_at DESC, p.id DESC",
             )
             .map_err(|error| {
                 AppError::Internal(format!("prepare user notification history failed: {error}"))
@@ -6416,28 +6438,29 @@ impl AppStore {
                 ],
                 |row| {
                     let channel: String = row.get(1)?;
-                    let recipient: String = row.get(7)?;
-                    let channel_target: Option<String> = row.get(8)?;
-                    let raw_status: String = row.get(9)?;
+                    let delivery_kind: String = row.get(2)?;
+                    let body: String = row.get::<_, String>(6)?.chars().take(20_000).collect();
+                    let target: String = row.get(7)?;
+                    let title = if delivery_kind == "market" && channel == "telegram" {
+                        body.lines().next().unwrap_or_default().to_owned()
+                    } else {
+                        row.get(5)?
+                    };
                     Ok(crate::notifications::UserNotificationHistoryItem {
                         id: row.get(0)?,
-                        channel: channel.clone(),
-                        delivery_kind: row.get(2)?,
+                        target_label: mask_notification_target(&channel, &target, Some(&target)),
+                        channel,
+                        delivery_kind,
                         event_kind: row.get(3)?,
                         event_count: row.get::<_, i64>(4)?.max(0) as u64,
-                        title: row.get(5)?,
-                        body: row.get::<_, String>(6)?.chars().take(20_000).collect(),
-                        target_label: mask_notification_target(
-                            &channel,
-                            &recipient,
-                            channel_target.as_deref(),
-                        ),
-                        status: user_notification_history_status(&raw_status).into(),
-                        attempts: row.get::<_, i64>(10)?.max(0) as u32,
-                        created_at: row.get(11)?,
-                        sent_at: row.get(12)?,
-                        next_attempt_at: row.get(13)?,
-                        failure_code: row.get::<_, Option<String>>(15)?.or(row.get(14)?),
+                        title,
+                        body,
+                        status: row.get(8)?,
+                        attempts: row.get::<_, i64>(9)?.max(0) as u32,
+                        created_at: row.get(10)?,
+                        sent_at: row.get(11)?,
+                        next_attempt_at: row.get(12)?,
+                        failure_code: row.get(13)?,
                     })
                 },
             )
@@ -55296,6 +55319,193 @@ pub(crate) mod tests {
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].status, "failed");
         assert_eq!(failed[0].body, "visible body");
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    fn insert_market_history_delivery(
+        conn: &Connection,
+        id: &str,
+        event: &str,
+        user: &str,
+        channel: &str,
+        at: DateTime<Utc>,
+    ) {
+        let at = at.to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO market_notification_outbox
+             (id, audience, recipient_user_id, event_kind, object_kind, object_id, dedupe_key,
+              status, next_attempt_at, created_at)
+             VALUES (?1, 'buyer', ?2, 'topup_credited', 'topup', ?1, ?1, 'sent', ?3, ?3)",
+            params![event, user, at],
+        )
+        .unwrap();
+        let mut envelope = serde_json::json!({
+            "target": "alice@example.com", "subject": "Receipt", "text": "Credited\nDetails",
+            "html": "<p>private</p>", "credentialFingerprint": "secret-fingerprint",
+            "from": "sender@example.com", "replyTo": "reply@example.com"
+        });
+        if channel == "telegram" {
+            envelope = serde_json::json!({"target": "987654321", "text": "Credited\nDetails"});
+        }
+        conn.execute(
+            "INSERT INTO market_notification_deliveries
+             (id, event_id, recipient_user_id, channel, purpose, semantic_key, status, envelope_json,
+              idempotency_key, next_attempt_at, created_at, sent_at, last_error)
+             VALUES (?1, ?2, ?3, ?4, 'receipt', ?1, 'sent', ?5, ?1, ?6, ?6, ?6, 'https://private.invalid')",
+            params![id, event, user, channel, envelope.to_string(), at],
+        ).unwrap();
+    }
+
+    #[tokio::test]
+    async fn market_history_filters_by_displayed_status_and_returns_only_safe_reasons() {
+        let (store, config) = setup_store("market-history-status").await;
+        insert_chat_user(&store, "alice", "alice@example.com").await;
+        let now = Utc::now();
+        // Delivery, receipt, outbox, attempted, suppression, displayed status, reason.
+        #[rustfmt::skip]
+        let cases = [
+            ("sent", "bounced", "sent", true, "", "failed", "email_bounced"),
+            ("sent", "failed", "sent", true, "", "failed", "email_rejected"),
+            ("sent", "suppressed", "sent", true, "", "failed", "email_rejected"),
+            ("sent", "complained", "sent", true, "", "sent", ""),
+            ("sent", "delayed", "sent", true, "", "sent", ""),
+            ("sent", "delivered", "sent", true, "", "sent", ""),
+            ("claimed", "", "claimed", true, "", "pending", ""),
+            ("queued", "", "queued", false, "", "pending", ""),
+            ("queued", "", "claimed", true, "", "pending", ""),
+            ("queued", "", "suppressed", true, "", "unconfirmed", "unconfirmed"),
+            ("queued", "", "suppressed", false, "", "suppressed", "outdated"),
+            ("uncertain", "", "failed", true, "", "unconfirmed", "unconfirmed"),
+            ("failed", "", "failed", true, "", "failed", "send_failed"),
+            ("blocked_config", "", "sent", false, "", "failed", "channel_unavailable"),
+            ("suppressed", "", "sent", false, "service_pause_cooldown", "suppressed", "merged"),
+            ("suppressed", "", "sent", false, "service_pause_daily_budget", "suppressed", "merged"),
+            ("suppressed", "", "sent", false, "service_notice_user_budget", "suppressed", "merged"),
+            ("suppressed", "", "sent", false, "service_notice_email_circuit", "suppressed", "merged"),
+            ("suppressed", "", "sent", false, "service_notice_expired", "suppressed", "outdated"),
+            ("suppressed", "", "sent", true, "recipient_changed", "suppressed", "recipient_changed"),
+            ("suppressed", "", "sent", true, "", "suppressed", "recipient_changed"),
+        ];
+        {
+            let conn = store.conn.lock().await;
+            for (i, &(raw, receipt, outbox, tried, reason, _, _)) in cases.iter().enumerate() {
+                let id = i.to_string();
+                insert_market_history_delivery(&conn, &id, &id, "alice", "email", now);
+                conn.execute(
+                    "UPDATE market_notification_outbox SET status=?2 WHERE id=?1",
+                    params![id, outbox],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE market_notification_deliveries SET status=?2, provider_status=NULLIF(?3,''),
+                     first_attempt_at=CASE WHEN ?4 THEN created_at END, suppression_reason=NULLIF(?5,''),
+                     last_error=CASE WHEN ?2='suppressed' AND ?5='' THEN 'verified recipient changed'
+                                     ELSE last_error END WHERE id=?1",
+                    params![id, raw, receipt, tried, reason],
+                ).unwrap();
+            }
+        }
+        for filter in ["sent", "pending", "failed", "suppressed", "unconfirmed"] {
+            let (items, more) = store
+                .list_user_notification_history(
+                    "alice@example.com",
+                    Some("email"),
+                    Some(filter),
+                    None,
+                    30,
+                )
+                .await
+                .unwrap();
+            assert!(!more);
+            let expected = cases
+                .iter()
+                .enumerate()
+                .filter(|(_, case)| case.5 == filter);
+            assert_eq!(items.len(), expected.clone().count());
+            for (i, &(.., code)) in expected {
+                let id = format!("market:{i}");
+                let item = items.iter().find(|item| item.id == id).unwrap();
+                assert_eq!(item.status, filter);
+                assert_eq!(item.failure_code.as_deref().unwrap_or_default(), code);
+                assert_eq!(item.sent_at.is_some(), filter == "sent");
+                assert_eq!(item.next_attempt_at.is_some(), filter == "pending");
+            }
+            assert!(
+                !serde_json::to_string(&items)
+                    .unwrap()
+                    .contains("private.invalid")
+            );
+        }
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn notification_history_pages_both_sources_without_exposing_targets_or_other_users() {
+        let (store, config) = setup_store("market-history-pages").await;
+        let email = "alice@example.com";
+        insert_chat_user(&store, "alice", email).await;
+        insert_chat_user(&store, "bob", "bob@example.com").await;
+        let now = Utc::now();
+        let tied = now - Duration::hours(1);
+        {
+            let conn = store.conn.lock().await;
+            for (id, at) in [("newest", now), ("mail", tied)] {
+                insert_test_notification_batch(&conn, id, email, "sent", at, None, None, Some(at));
+            }
+            for (id, event, user, channel, at) in [
+                ("mail", "one", "alice", "email", tied),
+                ("tg", "one", "alice", "telegram", tied),
+                ("older", "two", "alice", "email", now - Duration::days(29)),
+                ("old", "three", "alice", "email", now - Duration::days(31)),
+                ("other", "four", "bob", "email", now),
+            ] {
+                insert_market_history_delivery(&conn, id, event, user, channel, at);
+            }
+        }
+        let mut all = Vec::<crate::notifications::UserNotificationHistoryItem>::new();
+        for expected_more in [true, true, false] {
+            let cursor = all
+                .last()
+                .map(|item| (item.created_at.as_str(), item.id.as_str()));
+            let (items, more) = store
+                .list_user_notification_history(email, None, None, cursor, 2)
+                .await
+                .unwrap();
+            assert_eq!(more, expected_more);
+            all.extend(items);
+        }
+        assert_eq!(
+            all.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["newest", "market:tg", "market:mail", "mail", "market:older"]
+        );
+        for item in &all[1..=2] {
+            assert_eq!(item.delivery_kind, "market");
+            assert_eq!(item.event_kind, "topup_credited");
+            assert_eq!(item.event_count, 1);
+            assert_eq!(item.body, "Credited\nDetails");
+        }
+        assert_eq!(all[1].title, "Credited");
+        assert_eq!(all[1].target_label, "***4321");
+        assert_eq!(all[2].title, "Receipt");
+        assert_eq!(all[2].target_label, "a***@example.com");
+        let json = serde_json::to_string(&all).unwrap();
+        for secret in [
+            email,
+            "987654321",
+            "private.invalid",
+            "<p>private</p>",
+            "secret-fingerprint",
+            "sender@example.com",
+            "reply@example.com",
+        ] {
+            assert!(!json.contains(secret));
+        }
+        let (telegram, more) = store
+            .list_user_notification_history(email, Some("telegram"), Some("sent"), None, 1)
+            .await
+            .unwrap();
+        assert!(!more);
+        assert_eq!(telegram, all[1..2]);
         let _ = std::fs::remove_file(&config.database.path);
     }
 
