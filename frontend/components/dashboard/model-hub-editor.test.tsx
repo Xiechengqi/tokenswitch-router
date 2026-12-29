@@ -5,10 +5,12 @@ import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
 import { formatQuotaTime } from "@/lib/share-value-quota";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
 import { protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
-import type { UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
+import type { ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
+import { OutletSentence } from "./model-hub-panel";
 import { ModelHubRuleEditor } from "./model-hub-rule-editor";
 import { ModelHubShareOptions } from "./model-hub-share-options";
-import { ModelHubToolList } from "./model-hub-tool-list";
+import { ResolveResult } from "./model-hub-test-drawer";
+import { ModelHubToolList, toolSummary } from "./model-hub-tool-list";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 
 // Static markup only: no browser, screenshots or UI automation.
@@ -34,6 +36,26 @@ const never = () => { throw new Error("static render must not mutate"); };
 
 for (const locale of ["en", "zh-CN"] as const) {
   const t = translator(locale);
+  test(`${locale}: a cooling Share is still named in the heading, tool list and preview`, () => {
+    const draft = { routes: [{ ...rule, candidates: [] }], agentLayers: [] };
+    for (const [scope, reason] of [["route", "failure"], ["account", "unauthorized"]] as const) {
+      const routeCooldowns = [{ routeId: "r", targetShareId: "a", remainingSecs: 60, scope, reason }];
+      const outlet = protocolOutlet({ ...profile, routeCooldowns }, draft, "default", "codex");
+      const text = renderToStaticMarkup(<OutletSentence outlet={outlet} t={t} />).replace(/<[^>]+>/g, "");
+      assert.equal(text, t(scope === "route" ? "gateway.now.lastResortRoute" : "gateway.now.lastResortAccount", { name: "a-share" }));
+      assert.doesNotMatch(text, /没有可用|No Share/i);
+      assert.deepEqual(toolSummary("default", [outlet], t), { tone: "warn", text: locale === "en" ? "Failed recently, still trying" : "最近失败过，仍会试" });
+    }
+    const result: ModelRoutingResolveResponse = {
+      appType: "codex", agentKey: null, model: "m", revision: 1, strict: false, matched: true,
+      matchedLayer: "default", inherited: false, routeId: "r", ruleModel: "*", matchedWildcard: true, error: null,
+      candidates: [{ position: 0, targetShareId: "off", status: "offline" }, { position: 1, targetShareId: "a", status: "last_resort" }],
+    };
+    const html = renderToStaticMarkup(<ResolveResult result={result} protocol="OpenAI" name={id => `${id}-share`} t={t} />);
+    assert.ok(html.includes(t("gateway.test.goes", { name: "a-share" })));
+    assert.ok(html.includes(locale === "en" ? "Failed recently, still tried when nothing else is available" : "最近失败过，没有别的可用时仍会试"));
+  });
+
   const editor = (route: DraftModelRoute, props: Partial<Parameters<typeof ModelHubRuleEditor>[0]> = {}) => renderToStaticMarkup(
     <ModelHubRuleEditor route={route} fallback={route.requestedModel === "*"} appLabel="OpenAI" targets={routeTargetViews(profile, route)} open onToggle={never}
       onAction={never} onStrategy={never} onModel={never} onRemove={never} locale={locale} t={t} {...props} />);

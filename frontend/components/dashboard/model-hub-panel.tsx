@@ -299,8 +299,8 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
             return <button key={item} type="button" role="tab" aria-selected={on} className={chip(on)} onClick={() => setSavedProtocol(item)}>
               <ShareAppLogo app={item} size={14} />{protocolLabel(item)}
               {agentKey && !state.inherited ? <span className={cn("text-[11px] font-normal", on ? "text-sky-700" : "text-slate-500")}>{t("gateway.protocol.own")}</span> : null}
-              {bad ? <span className={cn("model-route-dot", state.allExhausted ? "bg-amber-500" : "bg-rose-500")}>
-                <span className="sr-only">{t(state.allExhausted ? "gateway.quota.used" : "gateway.tools.noneReady")}</span>
+              {bad ? <span className={cn("model-route-dot", state.allExhausted || state.lastResort ? "bg-amber-500" : "bg-rose-500")}>
+                <span className="sr-only">{t(state.lastResort ? "gateway.tools.lastResort" : state.allExhausted ? "gateway.quota.used" : "gateway.tools.noneReady")}</span>
               </span> : null}
             </button>;
           })}
@@ -417,17 +417,20 @@ function LinkButton({ href, quiet = false, children }: { href: string; quiet?: b
 }
 
 /** Where requests go right now, as one sentence with the Share name in bold. */
-function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: T }) {
+export function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: T }) {
   const { rules, wildcard, targets, current, balanced, ready } = outlet;
   if (!rules.length) return t("gateway.now.noRules");
   if (!wildcard) return t("gateway.now.exactOnly");
-  if (!current) return t(outlet.allExhausted ? "gateway.quota.used" : "gateway.now.noneReady");
+  const target = current ?? outlet.lastResort;
+  if (!target) return t(outlet.allExhausted ? "gateway.quota.used" : "gateway.now.noneReady");
   if (balanced && ready > 1) return t("gateway.now.balanced", { count: ready });
   const first = targets[0];
   const mark = "\u0000";
-  const text = current !== first
+  const text = !current
+    ? t(target.cooldown?.scope === "account" ? "gateway.now.lastResortAccount" : "gateway.now.lastResortRoute", { name: mark })
+    : current !== first
     ? t("gateway.now.fallback", { name: mark, first: shareDisplayName(first.share, first.shareId), reason: targetReason(first, t) })
     : t(targets.length > 1 ? "gateway.now.withBackup" : "gateway.now.single", { name: mark });
   const [before, after] = text.split(mark);
-  return <>{before}<strong className="font-mono font-semibold text-slate-900">{shareDisplayName(current.share, current.shareId)}</strong>{after}</>;
+  return <>{before}<strong className="font-mono font-semibold text-slate-900">{shareDisplayName(target.share, target.shareId)}</strong>{after}</>;
 }

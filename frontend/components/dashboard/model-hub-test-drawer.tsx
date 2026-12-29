@@ -151,6 +151,7 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
 
 const CANDIDATE_STATUS_KEYS: Record<ModelRoutingResolveResponse["candidates"][number]["status"], MessageKey> = {
   eligible: "modelHub.agent.resolve.status.eligible",
+  last_resort: "modelHub.agent.resolve.status.last_resort",
   offline: "modelHub.agent.resolve.status.offline",
   circuit_open: "modelHub.agent.resolve.status.circuit_open",
   missing: "modelHub.agent.resolve.status.missing",
@@ -159,11 +160,12 @@ const CANDIDATE_STATUS_KEYS: Record<ModelRoutingResolveResponse["candidates"][nu
 };
 
 /** The saved configuration's answer, with no request sent. */
-function ResolveResult({ result, protocol, name, t }: { result: ModelRoutingResolveResponse; protocol: string; name: (id: string) => string; t: Translate }) {
+export function ResolveResult({ result, protocol, name, t }: { result: ModelRoutingResolveResponse; protocol: string; name: (id: string) => string; t: Translate }) {
   const layer = modelHubLayerName(result.matchedLayer === "agent" && result.agentKey ? result.agentKey : DEFAULT_MODEL_ROUTING_LAYER, t);
   const rule = result.matchedWildcard || result.ruleModel === "*" ? t("gateway.rule.others") : result.ruleModel || result.model;
   const errorKey = result.error ? modelRoutingErrorMessageKey(result.error.code, result.error.details) : null;
-  const first = result.candidates.find(candidate => candidate.status === "eligible");
+  const first = result.candidates.find(candidate => candidate.status === "eligible")
+    ?? result.candidates.find(candidate => candidate.status === "last_resort");
   return (
     <div className="grid min-w-0 gap-2.5 rounded-lg border border-slate-300 p-3.5" role="status">
       <p className="font-semibold text-slate-900 [overflow-wrap:anywhere]">

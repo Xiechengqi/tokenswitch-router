@@ -920,7 +920,7 @@ export type ModelRoutingResolveRequest = {
 };
 
 export type ModelRoutingResolveCandidateStatus =
-  | "eligible" | "offline" | "circuit_open" | "missing" | "app_unavailable" | "unauthorized";
+  | "eligible" | "last_resort" | "offline" | "circuit_open" | "missing" | "app_unavailable" | "unauthorized";
 
 export type ModelRoutingResolveCandidate = {
   targetShareId: string;
