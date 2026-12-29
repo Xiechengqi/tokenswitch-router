@@ -19,9 +19,7 @@ import type {
 export type RoutingDraft = { routes: DraftModelRoute[]; agentLayers: DraftAgentLayer[] | null };
 type RoutingProfile = Pick<UserModelRoutingResponse, "eligibleShares" | "routes" | "agentLayers" | "routeCooldowns">;
 
-export function shareDisplayName(share: UserModelRoutingShare | undefined, shareId: string) {
-  return share?.subdomain || share?.shareName || shareId;
-}
+export { shareDisplayName } from "@/lib/share-display-name";
 
 export function shareCapability(share: UserModelRoutingShare | undefined, app: ModelRoutingApp): UserModelRoutingShareCapability | undefined {
   return share?.apps.includes(app) ? share.appCapabilities?.find(item => item.app === app) : undefined;

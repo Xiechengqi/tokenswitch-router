@@ -536,6 +536,7 @@ impl MetricsRegistry {
         let status = metrics_health(&incidents, !self.enabled || !unavailable.is_empty());
         Ok(MetricsSnapshot {
             database,
+            database_lock: app_store.conn.snapshot(),
             entries: self.entry_health.as_ref().map(|health| health.snapshot()),
             stopped_tasks: self
                 .run_health

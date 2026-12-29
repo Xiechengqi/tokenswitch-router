@@ -249,8 +249,9 @@ fn collect(
     } else {
         None
     };
+    let limited = account.filter(|a| a.reason == limits::AccountReason::Limit);
     let quota_down = kind == DOWN && run.reason == "quota_blocked";
-    let reset = if let Some(limit) = &account {
+    let reset = if let Some(limit) = limited {
         limit.reset
     } else if quota_down {
         limits::quota_reset_tx(c, share, ts)?
@@ -269,7 +270,7 @@ fn collect(
         // The outbox is the in-app feed. A new subscriber, a different
         // seller or someone who opted out never inherits a recovery.
         let mut p = json!({"share": label, "role": role, "outageSinceMs": run.latest.from});
-        if quota_down || (role == "buyer" && account.is_some()) {
+        if quota_down || (role == "buyer" && limited.is_some()) {
             p["outageResetMs"] = json!(reset);
         }
         if kind == DOWN
@@ -304,7 +305,7 @@ fn collect(
             p["endedMs"] = json!(end);
             p["downMs"] = json!(run.down);
         } else if role == "buyer" {
-            let reason = if account.is_some() {
+            let reason = if limited.is_some() {
                 "quota"
             } else {
                 outage::buyer_reason(&run.reason)

@@ -267,7 +267,7 @@ async fn comparisons_follow_the_request_once_without_changing_daily_debits() {
     log(&c, "old", T + 31, "Actual", 1_000_000);
     snapshot(&c, &sub, 123_000_000, T + 32, 1);
     let before = wallet_of(&c, "ann");
-    let conn = tokio::sync::Mutex::new(c);
+    let conn = crate::database_lock::DatabaseLock::new(c);
     let read = |c: &Connection| {
         public(c, "share", SHARE, None, Some("seller"))
             .unwrap()

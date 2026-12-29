@@ -1314,7 +1314,11 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 收到 2xx 或不可切换的响应（如普通 400）就直接返回。尚未发出保活响应时，普通队列、延后探测和冷却中的尝试都走完后，只要有一份并发名额已满或排队超时，就返回其中最后一份的响应，不转按量付费。后面的 502、限流、打不开对话或没有模型等可切换失败都不能盖掉它。并发 409 的状态码、响应头和正文原样保留。排队超时沿用原有的 429、`Retry-After: 5` 和拒绝汇总。
 
-没有并发名额已满或排队超时时，普通队列走完后保留最后一次真实响应。冷却中转发若得到可切换的失败，已有其他 Share 的真实响应就保留前一个，否则保留这一次。冷却中转发失败后，离线或限流的 Share 仍按原条件考虑按量继续。多份失败沿用原有拒绝汇总。没有真实响应且仍有未禁用目标离线或限流时返回 503，只有模型禁用及资格失效时返回模型禁用 403，全部资格失效时保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
+没有并发名额已满或排队超时时，已同意的按量继续仍按原条件优先处理，购买失败保留原来的拒绝提示。普通队列默认返回最后一次真实响应。冷却中转发得到可切换的失败时，默认保留已有的真实响应。若默认响应允许在 60 秒内重试，就保留它。否则优先原样返回最近一份允许在 60 秒内重试的真实响应，包括冷却中转发得到的响应。请求记录的 Share 和位置随响应一起选取，`attempts` 和拒绝汇总仍按实际尝试顺序记录。
+
+真实响应须来自上游，状态码为 408、429、500、502、503、504、520–524 或 529，没有 `x-should-retry: false`，且 `Retry-After` 缺省或不超过 60 秒。卖家登录失效、账号限额重置时间未知或超过 60 秒、断线、隧道中断和 Router 等待超时均不算。若没有这样的响应，但有在线 Share 因冷却跳过，剩余冷却不超过 60 秒且本次未发现卖家账号限额或登录失效，则按其中最短的等待返回冷却 503，记录中的 Share 和位置留空。两者都没有时沿用默认响应。以上选择不增加转发、等待或按量购买。
+
+没有真实响应且仍有未禁用目标离线或限流时返回 503，只有模型禁用及资格失效时返回模型禁用 403，全部资格失效时保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
 
 实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。计数表示可切换失败后实际开始的下一次上游转发。并发名额已满和排队超时不算失败，换下一份不计入；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
 
@@ -1377,7 +1381,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
 | 409 | `user_model_route_app_unavailable` | 首选不再绑定或开启该 App，且所有备选也都失效 |
-| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效，或剩余可选目标都离线或限流且没有可返回的真实响应。仅有规则失败或账号登录失败冷却的在线目标仍会尝试。有熔断记录时附 `Retry-After`，`details` 提供 `reason=breaker_open`、`scope`、`cause`、`window`、`targetShareId` 与 `retryAfterSeconds`。按最早可重试的候选计算，最少 1 秒。 |
+| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效，或剩余可选目标都离线或限流且没有可返回的真实响应。没有可在 60 秒内重试的真实响应时，符合上述短冷却条件的 Share 也可触发此错误。仅有规则失败或账号登录失败冷却的在线目标仍会尝试。有熔断记录时附 `Retry-After`，`details` 提供 `reason=breaker_open`、`scope`、`cause`、`window`、`targetShareId` 与 `retryAfterSeconds`。按最早可重试的候选计算，最少 1 秒。 |
 
 Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语义），`nested.api...`、后缀拼接域名或不同端口都不能进入该分支。该 host 不提供 Dashboard、Session 控制面、Share Web、Client Web、`/_ctl/*` 或 `/_share-router/*`；未知路径不得落回静态 UI/catch-all。
 
@@ -1402,11 +1406,12 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 403 | `share_not_purchased` | 没有使用权。仅公开在售时链接到该 Share。未购买的私有 Share 只提示没有使用权。 |
 | 403 | `value_quota_exhausted` | 额度用完。保留原始 `resetsAt`，显示 UTC 重置时间和剩余时长。每天额度订阅可直接打开该订阅扩容。 |
 | 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。含联网搜索的每日额度可直接使用搜索，仍不含生图。这时提示只说明其他工具不可用，不再让买家关掉搜索。未开放搜索时，Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
+| 503 | `share_account_unavailable` | 买家已通过鉴权，卖家账号暂时不可用且未接上按量继续。中断成立前带 `Retry-After: 5`，成立后带 `x-should-retry: false`。仅付费按日订阅显示退款和接续设置链接。 |
 | 503 或 403 | `share_offline` | 重启重连超时或等待已满返回 503。平时卖家设备断线，每天额度订阅显示按分钟退款说明和订阅链接，带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
 | 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
 
-尚未发出保活响应时，这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线和等待响应头超时外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。全部尝试都因额度用完而失败时，沿用最后一份的额度提示、重置时间和可用的扩容链接。其他多份 Share 均失败的情况最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。只有明确在上游发送前拒绝的额度错误和 `SHARE_CAPABILITY_DISABLED` 会改写卖家 Client 的响应，其他上游错误在保活前原样返回。保活后保留符合该协议的错误 JSON，纯文本等其他格式改为该协议的错误提示。卖家错误记录保留原文。
+尚未发出保活响应时，这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线、卖家账号暂时不可用和等待响应头超时外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。全部尝试都因额度用完而失败时，沿用最后一份的额度提示、重置时间和可用的扩容链接。其他多份 Share 均失败的情况最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。除额度错误和 `SHARE_CAPABILITY_DISABLED` 外，有效订阅买家遇到卖家侧 401 或 Client 同时报告账号认证失败的 403 时，Router 也会改写响应，不转发上游原文和响应头。买家 Key 错误、身份要求、滥用拦截、入口签名错误、模型限制、内容审核、工具权限和买家额度仍按原规则处理。其他上游错误在保活前原样返回。保活后保留符合该协议的错误 JSON，纯文本等其他格式改为该协议的错误提示。卖家错误记录保留原文。
 
 ### 9.4 模型路由测试与最近结果
 

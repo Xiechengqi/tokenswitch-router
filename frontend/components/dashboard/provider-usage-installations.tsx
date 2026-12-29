@@ -4,12 +4,33 @@ import * as React from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { UsageModelTable } from "@/components/dashboard/account-usage-shared";
-import type { ProviderInstallationUsage, ProviderShareUsage } from "@/lib/types";
+import { shareDisplayName } from "@/lib/share-display-name";
+import type { ProviderInstallationUsage, ProviderShareUsage, UsageCallerRow } from "@/lib/types";
 import { compactTokens } from "@/lib/utils";
+
+export function ProviderCallerRow({ row, t }: {
+  row: UsageCallerRow;
+  t: ReturnType<typeof useLocaleText>["t"];
+}) {
+  const label = row.kind === "tokenMarket"
+    ? t("account.providerUsage.tokenMarket")
+    : row.kind === "owner"
+      ? t("account.providerUsage.owner", { email: row.email })
+      : row.email || "-";
+  return (
+    <tr className="border-t">
+      <td className="break-words px-1.5 py-2">{label}</td>
+      <td className="overflow-hidden px-1.5 py-2 text-right font-mono font-semibold tabular-nums">
+        {compactTokens(row.totalTokens)}
+      </td>
+    </tr>
+  );
+}
 
 function ShareBlock({ share }: { share: ProviderShareUsage }) {
   const { t } = useLocaleText();
   const [open, setOpen] = React.useState(false);
+  const name = shareDisplayName(share, share.shareId);
   const sortedModels = React.useMemo(() => {
     const rows = [...(share.models || [])];
     rows.sort((a, b) => b.totalTokens - a.totalTokens);
@@ -17,7 +38,7 @@ function ShareBlock({ share }: { share: ProviderShareUsage }) {
   }, [share.models]);
 
   return (
-    <div className="rounded-lg border border-border bg-background">
+    <div className="min-w-0 rounded-lg border border-border bg-background">
       <button
         type="button"
         aria-expanded={open}
@@ -29,10 +50,10 @@ function ShareBlock({ share }: { share: ProviderShareUsage }) {
         ) : (
           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         )}
-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
-          {share.shareName || share.shareId}
+        <span title={name} className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+          {name}
         </span>
-        {share.shareName ? (
+        {name !== share.shareId ? (
           <span className="hidden max-w-[140px] truncate font-mono text-[10px] text-muted-foreground sm:inline">
             {share.shareId}
           </span>
@@ -68,12 +89,7 @@ function ShareBlock({ share }: { share: ProviderShareUsage }) {
                   </thead>
                   <tbody>
                     {(share.callers || []).map((row) => (
-                      <tr key={row.email} className="border-t">
-                        <td className="overflow-hidden px-1.5 py-2">{row.email || "-"}</td>
-                        <td className="overflow-hidden px-1.5 py-2 text-right font-mono font-semibold tabular-nums">
-                          {compactTokens(row.totalTokens)}
-                        </td>
-                      </tr>
+                      <ProviderCallerRow key={row.email} row={row} t={t} />
                     ))}
                   </tbody>
                 </table>

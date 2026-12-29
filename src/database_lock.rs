@@ -1,0 +1,431 @@
+//! Observation only. Tokio owns the queue, wakeups and cancellation.
+use std::collections::HashMap;
+use std::future::poll_fn;
+use std::ops::{Deref, DerefMut};
+use std::panic::Location;
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use hashlink::LinkedHashMap;
+use serde::Serialize;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncGuard, TryLockError};
+use tokio::time::Instant;
+
+use crate::db::Connection;
+
+type Site = (&'static str, u32);
+const MINUTES: u64 = 60;
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn site(here: &Location<'static>) -> Site {
+    (here.file(), here.line())
+}
+
+pub(crate) struct DatabaseLock {
+    inner: AsyncMutex<Connection>,
+    origin: Instant,
+    started_at: i64,
+    stats: Mutex<Stats>,
+}
+
+impl std::fmt::Debug for DatabaseLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseLock").finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct DatabaseGuard<'a> {
+    inner: Option<AsyncGuard<'a, Connection>>,
+    db: &'a DatabaseLock,
+    id: u64,
+}
+
+impl Deref for DatabaseGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.inner.as_deref().unwrap()
+    }
+}
+
+impl DerefMut for DatabaseGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.inner.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for DatabaseGuard<'_> {
+    fn drop(&mut self) {
+        let end = self.db.origin.elapsed();
+        drop(self.inner.take());
+        let warning = self.db.stats().finish(self.id, end);
+        if let Some(((file, line), sample, suppressed)) = warning {
+            tracing::warn!(
+                location = %format_args!("{file}:{line}"),
+                held_ms = sample.held.as_millis() as u64,
+                waited_ms = sample.waited.as_millis() as u64,
+                suppressed,
+                "slow main database lock"
+            );
+        }
+    }
+}
+
+// Exists only after Pending. Dropping a select! branch or a timed-out future
+// removes exactly its own registration, even after the permit was handed off.
+struct Waiter<'a> {
+    db: &'a DatabaseLock,
+    id: u64,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let mut stats = self.db.stats();
+            let now = self.db.origin.elapsed();
+            stats.leave(self.id, now);
+            stats.queue_changed(now);
+        }
+    }
+}
+
+impl DatabaseLock {
+    pub(crate) fn new(conn: Connection) -> Self {
+        Self {
+            inner: AsyncMutex::new(conn),
+            origin: Instant::now(),
+            started_at: chrono::Utc::now().timestamp(),
+            stats: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> Connection {
+        self.inner.into_inner()
+    }
+
+    fn stats(&self) -> MutexGuard<'_, Stats> {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[track_caller]
+    pub(crate) fn lock(&self) -> impl Future<Output = DatabaseGuard<'_>> + Send {
+        let here = Location::caller();
+        async move {
+            let mut waiter = None;
+            let mut lock = pin!(self.inner.lock());
+            let guard = poll_fn(|cx| {
+                let poll = lock.as_mut().poll(cx);
+                if poll.is_pending() && waiter.is_none() {
+                    waiter = Some(self.enqueue(site(here)));
+                }
+                poll
+            })
+            .await;
+            self.acquired(guard, site(here), waiter)
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn try_lock(&self) -> Result<DatabaseGuard<'_>, TryLockError> {
+        Ok(self.acquired(self.inner.try_lock()?, site(Location::caller()), None))
+    }
+
+    #[track_caller]
+    pub(crate) fn blocking_lock(&self) -> DatabaseGuard<'_> {
+        // Tokio's blocking_lock also blocks on lock(). Reuse our observed
+        // future on blocking workers, retaining the panic in async contexts.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return handle.block_on(self.lock());
+        }
+        // Plain threads have no executor. An uncontended take is never queued.
+        if let Ok(guard) = self.try_lock() {
+            return guard;
+        }
+        let site = site(Location::caller());
+        let waiter = self.enqueue(site);
+        self.acquired(self.inner.blocking_lock(), site, Some(waiter))
+    }
+
+    fn enqueue(&self, site: Site) -> Waiter<'_> {
+        let mut stats = self.stats();
+        let since = self.origin.elapsed();
+        stats.next_waiter = stats.next_waiter.wrapping_add(1).max(1);
+        let id = stats.next_waiter;
+        stats.waiters.insert(id, Entry { site, since });
+        stats.queue_changed(since);
+        Waiter { db: self, id }
+    }
+
+    fn acquired<'a>(
+        &'a self,
+        guard: AsyncGuard<'a, Connection>,
+        site: Site,
+        waiter: Option<Waiter<'_>>,
+    ) -> DatabaseGuard<'a> {
+        let since = self.origin.elapsed();
+        let mut stats = self.stats();
+        if let Some(mut waiter) = waiter {
+            stats.leave(std::mem::take(&mut waiter.id), since);
+        }
+        stats.current = stats.current.wrapping_add(1);
+        let id = stats.current;
+        let queued = stats.waiters.len() as u32;
+        stats.holds.insert(
+            id,
+            Hold {
+                entry: Entry { site, since },
+                changed: since,
+                queued,
+                waited: Duration::ZERO,
+            },
+        );
+        DatabaseGuard {
+            inner: Some(guard),
+            db: self,
+            id,
+        }
+    }
+
+    pub(crate) fn blocker(&self, probe: Site) -> Option<Blocker> {
+        let stats = self.stats();
+        let (entry, state) = match stats.holds.get(&stats.current) {
+            Some(hold) => (hold.entry, "holding"),
+            None => (
+                *stats.waiters.values().find(|w| w.site != probe)?,
+                "waiting",
+            ),
+        };
+        if !source_file(entry.site.0) {
+            return None;
+        }
+        Some(Blocker {
+            site: entry.site,
+            state,
+            secs: self.origin.elapsed().saturating_sub(entry.since).as_secs(),
+        })
+    }
+}
+
+pub(crate) fn source_file(file: &str) -> bool {
+    file.strip_prefix("src/")
+        .and_then(|p| p.strip_suffix(".rs"))
+        .is_some_and(|path| {
+            path.split('/').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Blocker {
+    pub site: Site,
+    pub state: &'static str,
+    pub secs: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    site: Site,
+    since: Duration,
+}
+
+struct Hold {
+    entry: Entry,
+    changed: Duration,
+    queued: u32,
+    waited: Duration,
+}
+
+impl Hold {
+    fn settle(&mut self, now: Duration) {
+        let elapsed = now.saturating_sub(self.changed);
+        self.waited = self
+            .waited
+            .saturating_add(elapsed.saturating_mul(self.queued));
+        self.changed = now;
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    next_waiter: u64,
+    waiters: LinkedHashMap<u64, Entry>,
+    // A woken task can acquire the lock before the old guard finishes Drop.
+    // Only the newest hold sees queue changes. Drop bills its own id.
+    current: u64,
+    holds: HashMap<u64, Hold>,
+    // Shared with readers, so a snapshot never copies the hour under the lock.
+    minutes: HashMap<u64, Arc<Minute>>,
+    warnings: HashMap<Site, (Duration, u64)>,
+}
+
+#[derive(Clone, Default)]
+struct Minute {
+    sites: HashMap<Site, Totals>,
+    longest_wait: Duration,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    count: u64,
+    held: Duration,
+    waited: Duration,
+    longest: Duration,
+    longest_at: Duration,
+}
+
+impl Totals {
+    fn add(&mut self, other: Self) {
+        if self.count == 0 || other.longest > self.longest {
+            self.longest = other.longest;
+            self.longest_at = other.longest_at;
+        }
+        self.count = self.count.saturating_add(other.count);
+        self.held = self.held.saturating_add(other.held);
+        self.waited = self.waited.saturating_add(other.waited);
+    }
+}
+
+impl Stats {
+    fn minute(&mut self, now: Duration) -> &mut Minute {
+        let minute = now.as_secs() / 60;
+        if !self.minutes.contains_key(&minute) {
+            self.minutes
+                .retain(|&m, _| minute.saturating_sub(m) < MINUTES);
+        }
+        Arc::make_mut(self.minutes.entry(minute).or_default())
+    }
+
+    /// A wait that was given up counts too. Its caller lost that time.
+    fn leave(&mut self, id: u64, now: Duration) {
+        if let Some(waiter) = self.waiters.remove(&id) {
+            let waited = now.saturating_sub(waiter.since);
+            let minute = self.minute(now);
+            minute.longest_wait = minute.longest_wait.max(waited);
+        }
+    }
+
+    fn queue_changed(&mut self, now: Duration) {
+        if let Some(hold) = self.holds.get_mut(&self.current) {
+            hold.settle(now);
+            hold.queued = self.waiters.len() as u32;
+        }
+    }
+
+    fn finish(&mut self, id: u64, end: Duration) -> Option<(Site, Totals, u64)> {
+        let mut hold = self.holds.remove(&id)?;
+        hold.settle(end);
+        let Entry { site, since } = hold.entry;
+        let held = end.saturating_sub(since);
+        let sample = Totals {
+            count: 1,
+            held,
+            waited: hold.waited,
+            longest: held,
+            longest_at: since,
+        };
+        self.minute(end).sites.entry(site).or_default().add(sample);
+        if held < Duration::from_secs(1) {
+            return None;
+        }
+        let mut suppressed = 0;
+        if let Some(&(last, count)) = self.warnings.get(&site) {
+            if end.saturating_sub(last) < Duration::from_secs(60) {
+                self.warnings.insert(site, (last, count.saturating_add(1)));
+                return None;
+            }
+            suppressed = count;
+        }
+        self.warnings.insert(site, (end, 0));
+        Some((site, sample, suppressed))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    since: i64,
+    window_secs: u64,
+    busy_ratio: f64,
+    held_ms: u64,
+    waited_ms: u64,
+    top: Vec<Row>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Row {
+    location: String,
+    count: u64,
+    held_ms: u64,
+    max_ms: u64,
+    max_at: i64,
+    waited_ms: u64,
+}
+
+impl DatabaseLock {
+    fn last_hour(&self, now: Duration) -> Vec<Arc<Minute>> {
+        let minute = now.as_secs() / 60;
+        self.stats()
+            .minutes
+            .iter()
+            .filter(|(m, _)| minute.saturating_sub(**m) < MINUTES)
+            .map(|(_, bucket)| bucket.clone())
+            .collect()
+    }
+
+    /// The longest any caller queued in the past hour.
+    pub(crate) fn longest_wait(&self) -> Duration {
+        self.last_hour(self.origin.elapsed())
+            .iter()
+            .map(|minute| minute.longest_wait)
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<Snapshot> {
+        let now = self.origin.elapsed();
+        let mut sites = HashMap::<Site, Totals>::new();
+        let mut total = Totals::default();
+        for minute in self.last_hour(now) {
+            for (&site, &sample) in &minute.sites {
+                total.add(sample);
+                sites.entry(site).or_default().add(sample);
+            }
+        }
+        if sites.is_empty() {
+            return None;
+        }
+        let mut sites: Vec<_> = sites.into_iter().collect();
+        sites.sort_unstable_by_key(|(site, t)| (std::cmp::Reverse((t.waited, t.held)), *site));
+        let top = sites
+            .into_iter()
+            .take(10)
+            .map(|((file, line), t)| Row {
+                location: format!("{file}:{line}"),
+                count: t.count,
+                held_ms: t.held.as_millis() as u64,
+                max_ms: t.longest.as_millis() as u64,
+                max_at: self.started_at + t.longest_at.as_secs() as i64,
+                waited_ms: t.waited.as_millis() as u64,
+            })
+            .collect();
+        let window = now.min(HOUR);
+        Some(Snapshot {
+            since: self.started_at + (now - window).as_secs() as i64,
+            window_secs: window.as_secs(),
+            busy_ratio: total.held.min(window).as_secs_f64() / window.as_secs_f64().max(1e-9),
+            held_ms: total.held.as_millis() as u64,
+            waited_ms: total.waited.as_millis() as u64,
+            top,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -287,6 +287,37 @@ const NO_FLAP: i64 = 0;
 /// Resource metrics flap around thresholds; fold re-fires inside 15 minutes.
 const METRIC_FLAP_SECS: i64 = 15 * 60;
 
+pub(crate) fn database_blocker(facts: &serde_json::Value) -> Option<(String, String)> {
+    let blocker = &facts["blocker"];
+    let location = blocker["location"].as_str()?;
+    let (file, line) = location.rsplit_once(':')?;
+    if !crate::database_lock::source_file(file)
+        || !line.bytes().all(|b| b.is_ascii_digit())
+        || line.parse::<u32>().ok()? == 0
+    {
+        return None;
+    }
+    let secs = blocker["secs"].as_u64()?;
+    let unit = if secs == 1 { "second" } else { "seconds" };
+    match blocker["state"].as_str()? {
+        "holding" => Some((
+            format!("发给开发者：{location} 占着主数据库，已 {secs} 秒。"),
+            format!(
+                "Tell the developer that {location} has held the main database for {secs} {unit}."
+            ),
+        )),
+        "waiting" => Some((
+            format!(
+                "发给开发者：没有代码占着主数据库，排在最前面的是 {location}，已等 {secs} 秒。"
+            ),
+            format!(
+                "Tell the developer that no code holds the main database. {location} is first in line and has waited {secs} {unit}."
+            ),
+        )),
+        _ => None,
+    }
+}
+
 /// Only fixed, public descriptions and advice may leave the Router.
 pub(crate) fn entry_reason(
     reason: &str,
