@@ -125,7 +125,11 @@ pub(super) fn amount(payload: &Value) -> Option<String> {
 fn review_receipt(item: &Claimed) -> bool {
     matches!(
         item.event_kind.as_str(),
-        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+        "topup_credited_received"
+            | "topup_refunded"
+            | "topup_duplicate_payment"
+            | "topup_review_required"
+            | "topup_payment_not_found"
     ) || (item.event_kind == "topup_closed_unpaid" && item.payload["channel"] == "perpay")
         || (item.event_kind == "topup_reversed" && item.payload["fromWalletMinor"].is_i64())
 }

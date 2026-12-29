@@ -227,7 +227,7 @@ function statusLineText(t: Translate, locale: string, view: CheckoutView) {
   if (pollState === "checking") return t("marketCheckout.poll.checking");
   if (pollState === "rate_limited") return t("marketCheckout.poll.rateLimited");
   if (pollState === "error") return t("marketCheckout.poll.error");
-  if (closed && reportState(view.order) !== "pending") return t("marketCheckout.poll.stopped");
+  if (closed && reportState(view.order) !== "pending" && !view.order.perpay?.review) return t("marketCheckout.poll.stopped");
   return lastCheckedAt
     ? t("marketCheckout.poll.live", { time: new Intl.DateTimeFormat(locale, { timeStyle: "medium" }).format(lastCheckedAt) })
     : t("marketCheckout.poll.checking");
