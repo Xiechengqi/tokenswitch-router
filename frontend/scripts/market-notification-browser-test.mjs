@@ -206,8 +206,61 @@ try {
     if (path.endsWith("inbox-summary")) return json(route, { pendingRequests: 0 });
     return json(route, {});
   });
+  {
+    actor = "link-reader";
+    const posts = [];
+    let releaseRead;
+    const heldRead = new Promise(resolve => { releaseRead = resolve; });
+    const readRoute = "**/v1/notifications/*/read";
+    await inbox.route("**/v1/market-todos", route => json(route, { items: [], total: 0 }));
+    await inbox.route(readRoute, async route => {
+      const request = route.request();
+      posts.push([request.method(), decodeURIComponent(new URL(request.url()).pathname), request.postDataJSON()]);
+      await heldRead;
+      return json(route, { unread: 3, readAt: at });
+    });
+    await inbox.goto(`${base}/settings/`);
+    const counts = n => inbox.getByRole("button", { name: `Notifications, 0 to do, ${n} unread`, exact: true });
+    const dot = counts(4).locator("span.bg-sky-600");
+    const panel = inbox.getByRole("region", { name: "Notification center", exact: true });
+    await dot.waitFor();
+    await counts(4).click();
+    await dot.waitFor({ state: "hidden" });
+    await counts(4).waitFor();
+    assert.equal(await panel.getByRole("button", { name: "Mark as read", exact: true }).count(), 3);
+    assert.equal(await panel.getByRole("button", { name: "Mark all read" }).isEnabled(), true);
+    await inbox.reload();
+    await counts(4).waitFor();
+    assert.equal(await dot.count(), 0);
+    assert.deepEqual(posts, []);
+    assert.deepEqual(centerWrites, []);
+    console.log("PASS opening the bell clears only the dot and preserves unread counts across reload");
+
+    await counts(4).click();
+    await panel.getByRole("button", { name: "Reload", disabled: false }).waitFor();
+    const details = panel.locator("li").filter({ hasText: "Wallet & trading" }).getByRole("link", { name: "View details" });
+    await details.dispatchEvent("auxclick", { button: 2 });
+    assert.equal(await counts(4).isVisible(), true);
+    assert.deepEqual(posts, []);
+    const response = inbox.waitForResponse(readRoute);
+    // Both native navigations must finish while the single read receipt is still pending.
+    for (const options of [{ modifiers: ["ControlOrMeta"] }, { button: "middle" }]) {
+      const [tab] = await Promise.all([inbox.waitForEvent("popup"), details.click(options)]);
+      await tab.waitForURL(`${base}/account/wallet/`);
+      await tab.close();
+      await counts(3).waitFor();
+    }
+    releaseRead();
+    await response;
+    assert.deepEqual(posts, [["POST", "/v1/notifications/market:wallet/read", {}]]);
+    assert.deepEqual(centerWrites, []);
+    console.log("PASS opening notification links does not wait for or duplicate the single read request");
+    await inbox.unroute(readRoute);
+    await inbox.unroute("**/v1/market-todos");
+    actor = "buyer";
+  }
   await inbox.goto(`${base}/settings/`);
-  const bell = () => inbox.getByRole("button", { name: /^Notifications(?:, \d+ unread)?$/ });
+  const bell = () => inbox.getByRole("button", { name: /^Notifications, \d+ to do, \d+ unread$/ });
   await bell().click();
   const center = inbox.getByRole("region", { name: "Notification center", exact: true });
   await center.getByText(/^Client is offline/).waitFor();
@@ -224,7 +277,8 @@ try {
       return rect.left >= 15 && rect.right <= innerWidth - 15;
     });
   }
-  const list = center.locator("ul");
+  // The panel scrolls as a whole; the list is inside it.
+  const list = center.locator("ul").locator("..");
   await list.evaluate((node) => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event("scroll")); });
   await center.getByText("older-client", { exact: true }).waitFor();
   assert.ok(feedRequests.includes("?cursor=older-page"));

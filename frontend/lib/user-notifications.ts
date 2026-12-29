@@ -52,12 +52,39 @@ export async function getNotifications(cursor?: string) {
   )));
 }
 
-export async function markNotificationRead(id: string, through?: string) {
-  return parseJson<{ unread: number; readAt: string }>(await authFetch(
+export function canMarkNotificationRead(item: UserNotification, pending: ReadonlySet<string>) {
+  return !item.readAt && !pending.has(item.id);
+}
+
+/** After concurrent reads, keep the loaded tail if the fresh first page still joins it. */
+export function reconcileNotificationPage(current: NotificationFeed, page: NotificationFeed): NotificationFeed {
+  const last = page.items.at(-1)?.id;
+  const end = page.nextCursor ? current.items.findIndex(item => item.id === last) : -1;
+  if (end < 0) return page;
+  const older = current.items.slice(end + 1).filter(item => !page.items.some(row => row.id === item.id));
+  return { ...page, items: page.items.concat(older), nextCursor: current.nextCursor };
+}
+
+/** Optimistic change, confirmation or rollback of one row, preserving other in-flight reads. */
+export function updateNotificationRead(feed: NotificationFeed, id: string, readAt: string | null, unread?: number): NotificationFeed {
+  const item = feed.items.find(row => row.id === id);
+  if (!item) return feed;
+  const delta = Number(!readAt) - Number(!item.readAt);
+  return {
+    ...feed,
+    items: feed.items.map(row => row.id === id ? { ...row, readAt } : row),
+    unread: unread ?? Math.max(0, feed.unread + delta),
+  };
+}
+
+export async function markNotificationRead(id: string, through?: string, keepalive = false) {
+  const result = await parseJson<{ unread: number; readAt: string }>(await authFetch(
     `/v1/notifications/${encodeURIComponent(id)}/read`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ through }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ through }), keepalive,
     },
   ));
+  if (!Number.isSafeInteger(result?.unread) || result.unread < 0 || !result.readAt) throw new Error("Invalid notification receipt");
+  return result;
 }
 
 /** Settings name a type; the bell's own titles may hold values from one notice. */

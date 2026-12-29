@@ -3,7 +3,7 @@ import test from "node:test";
 import { messages } from "./i18n-all";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, shareTrialAction, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { canMarkNotificationRead, clientLeaseActions, localizedNotice, markNotificationRead, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import sellerNotices from "./seller-notices.test.json";
 
@@ -292,6 +292,57 @@ test("notification center validates the envelope and isolates malformed events",
   for (const value of [null, {}, { items: {}, unread: 0 }, { items: [], unread: -1 }, { items: [], unread: "2" }]) {
     assert.throws(() => notificationFeed(value), /Invalid notification feed/);
   }
+});
+
+test("only a new unread ID starts a keepalive POST and the receipt supplies the count", async context => {
+  const now = "2026-10-28T00:01:00Z";
+  const readAt = "2026-10-28T00:01:01Z";
+  const post = context.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "/v1/notifications/market%3A1/read");
+    assert.equal(init.method, "POST");
+    assert.equal(init.keepalive, true);
+    assert.equal(init.body, "{}");
+    return Response.json({ readAt, unread: 5 });
+  });
+  const pending = new Set(["market:other"]);
+  assert.equal(canMarkNotificationRead({ ...item, readAt }, pending), false);
+  assert.equal(canMarkNotificationRead(item, pending), true);
+  pending.add(item.id);
+  const request = markNotificationRead(item.id, undefined, true);
+  assert.equal(canMarkNotificationRead(item, pending), false);
+  const optimistic = updateNotificationRead(notificationFeed({ items: [item], unread: 4 }), item.id, now);
+  assert.equal(optimistic.items[0].readAt, now);
+  assert.equal(optimistic.unread, 3);
+  const result = await request;
+  assert.equal(post.mock.callCount(), 1);
+  const confirmed = updateNotificationRead(optimistic, item.id, result.readAt, result.unread);
+  assert.equal(confirmed.unread, 5);
+  assert.equal(confirmed.items[0].readAt, readAt);
+  assert.equal(canMarkNotificationRead(confirmed.items[0], new Set()), false);
+});
+
+test("a failed link read restores only that row while another read succeeds", async context => {
+  const now = "2026-10-28T00:01:00Z";
+  const other = { ...item, id: "market:2" };
+  const page = notificationFeed({ items: [item, other], unread: 2, nextCursor: "older", readThrough: "snapshot" });
+  context.mock.method(globalThis, "fetch", async () => Response.json({}, { status: 503 }));
+  const first = updateNotificationRead(page, item.id, now);
+  const both = updateNotificationRead(first, other.id, now);
+  assert.equal(both.unread, 0);
+  await assert.rejects(markNotificationRead(item.id, undefined, true));
+  const restored = updateNotificationRead(both, item.id, null);
+  assert.deepEqual(restored, { ...page, items: [item, { ...other, readAt: now }], unread: 1 });
+  assert.equal(canMarkNotificationRead(restored.items[0], new Set()), true);
+  assert.equal(updateNotificationRead(restored, other.id, now).unread, 1);
+});
+
+test("reconciling overlapping reads keeps paged rows and uses the fresh count and boundary", () => {
+  const old = { ...item, id: "market:older", createdAt: "2026-10-27T00:00:00Z" };
+  const recent = { ...item, id: "market:newer", createdAt: "2026-10-29T00:00:00Z" };
+  const current = notificationFeed({ items: [item, old], unread: 4, nextCursor: "older", readThrough: "first" });
+  const read = { ...item, readAt: "2026-10-29T01:00:00Z" };
+  const page = notificationFeed({ items: [recent, read], unread: 3, nextCursor: "middle", readThrough: "second" });
+  assert.deepEqual(reconcileNotificationPage(current, page), { ...page, items: [recent, read, old], nextCursor: "older" });
 });
 
 test("notification center labels cover every category and known new kind in both locales", () => {

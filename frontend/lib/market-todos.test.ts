@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { consequence, notificationBadge, todoHref } from "./market-todos";
+import { consequence, latestNotificationTime, notificationBadge, notificationSeenAt, todoHref } from "./market-todos";
 import { financeDeskHref, financeDeskLocation } from "./finance-navigation";
 import { notificationHref, type UserNotification } from "./user-notifications";
 
@@ -40,6 +40,42 @@ test("the badge counts work even after marking everything read", () => {
   assert.equal(notificationBadge(100, 0), "99+");
   assert.equal(notificationBadge(0, 85), "dot");
   assert.equal(notificationBadge(0, 0), null);
+});
+
+test("the dot needs an unread notice strictly newer than the last open, behind any tasks", () => {
+  const old = { createdAt: "2026-12-01T09:00:00Z", readAt: null };
+  const recent = { createdAt: "2026-12-01T09:00:00.001Z", readAt: null };
+  const seen = Date.parse(old.createdAt);
+  assert.equal(notificationBadge(0, 0, [old]), null);
+  assert.equal(notificationBadge(0, 1, [old]), "dot");
+  assert.equal(notificationBadge(0, 1, [old], seen), null);
+  assert.equal(notificationBadge(0, 2, [old, recent], seen), "dot");
+  assert.equal(notificationBadge(0, 1, [{ ...recent, readAt: recent.createdAt }, old], seen), null);
+  assert.equal(notificationBadge(4, 2, [recent, old], seen), "4");
+  assert.equal(notificationBadge(4, 1, [old], seen), "4");
+  assert.equal(latestNotificationTime(seen, [old, recent]), seen + 1);
+  assert.equal(latestNotificationTime(seen + 1, [old]), seen + 1);
+  assert.equal(latestNotificationTime(seen, []), seen);
+});
+
+test("the bell saves the newest creation time per account and survives blocked storage", () => {
+  const recent = { createdAt: "2026-12-03T00:00:00Z", readAt: "2026-12-04T00:00:00Z" };
+  const old = { createdAt: "2026-12-01T00:00:00Z", readAt: null };
+  const latest = Date.parse(recent.createdAt);
+  const values = new Map<string, string>();
+  const store = () => ({
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+  });
+  assert.equal(notificationSeenAt("first", [old, recent], store), latest);
+  assert.equal(notificationSeenAt("second", [], store), 0);
+  assert.equal(notificationSeenAt("first", [old], store), latest);
+  assert.deepEqual([...values.values()], [String(latest)]);
+  const blocked = () => { throw new Error("Storage unavailable"); };
+  const full = () => ({ ...store(), setItem: blocked });
+  assert.equal(notificationSeenAt("third", [old], blocked), Date.parse(old.createdAt));
+  assert.equal(notificationSeenAt("third", [recent], full), latest);
+  assert.equal(notificationSeenAt("third", [], blocked), latest);
 });
 
 test("the bell links to the acting party's workspace and encodes object IDs", () => {
