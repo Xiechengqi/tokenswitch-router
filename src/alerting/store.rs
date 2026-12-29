@@ -4264,28 +4264,33 @@ mod tests {
             }],
         };
         let order = "c".repeat(48);
-        let dispute = AlertCondition {
-            fingerprint: "market:voucher_dispute".into(),
-            kind: "market_voucher_dispute".into(),
-            entity_kind: "voucher_order".into(),
-            entity_id: Some(order.clone()),
-            details: serde_json::json!({"orderId": order, "action": "late"}),
-            ..condition()
-        };
         let mut paths = Vec::new();
-        for (conditions, at) in [(vec![dispute], 100), (vec![], 110), (vec![], 170)] {
-            store
-                .reconcile_conditions("metrics".into(), conditions, at, 300, policy.clone())
+        for (transition, at) in [("firing", 100), ("resolved", 110)] {
+            let signal = OperatorAlertSignal {
+                source_event_id: format!("voucher:{transition}"),
+                fingerprint: "market:voucher_dispute".into(),
+                transition: transition.into(),
+                kind: "market_voucher_dispute".into(),
+                entity_kind: "voucher_order".into(),
+                entity_id: Some(order.clone()),
+                severity: "warning".into(),
+                title: "Voucher dispute".into(),
+                message: "Voucher dispute".into(),
+                details: serde_json::json!({"orderId": order, "action": "late"}),
+                occurred_at: at,
+                attempts: 0,
+            };
+            store.ingest_signal(signal, policy.clone()).await.unwrap();
+            let claim = store
+                .claim_delivery("w".into(), at, 30)
                 .await
-                .unwrap();
-            if let Some(claim) = store.claim_delivery("w".into(), at, 30).await.unwrap() {
-                let url = crate::alerting::alert_url(&policy.dashboard_url, &claim.path);
-                assert!(claim.payload_text.contains(&url));
-                assert!(crate::alerting::alert_url(" ", &claim.path).is_empty());
-                paths.push((claim.path, claim.incident_id));
-            }
+                .unwrap()
+                .expect(transition);
+            let url = crate::alerting::alert_url(&policy.dashboard_url, &claim.path);
+            assert!(claim.payload_text.contains(&url));
+            assert!(crate::alerting::alert_url(" ", &claim.path).is_empty());
+            paths.push((claim.path, claim.incident_id));
         }
-        assert_eq!(paths.len(), 2);
         assert_eq!(
             paths[0].0,
             format!("/operations/?section=finance&view=vouchers&voucherOrder={order}")
