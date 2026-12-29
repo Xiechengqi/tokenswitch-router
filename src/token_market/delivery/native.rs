@@ -126,7 +126,10 @@ impl Observer {
             | (Api::Messages, Some("end_turn" | "tool_use" | "stop_sequence"))
             | (Api::Gemini, Some("STOP")) => {}
             (Api::Chat, Some("length"))
-            | (Api::Messages, Some("max_tokens" | "model_context_window_exceeded"))
+            | (
+                Api::Messages,
+                Some("max_tokens" | "model_context_window_exceeded" | "pause_turn"),
+            )
             | (Api::Gemini, Some("MAX_TOKENS")) => self.truncated = true,
             (
                 _,
@@ -155,7 +158,13 @@ impl Observer {
             Some("thinking" | "thinking_delta") => {
                 self.reasoning += v["thinking"].as_str().map_or(0, weigh)
             }
-            Some("signature_delta" | "redacted_thinking") => {}
+            Some("server_tool_use") if v["name"] == "web_search" => {}
+            Some(
+                "web_search_tool_result"
+                | "citations_delta"
+                | "signature_delta"
+                | "redacted_thinking",
+            ) => {}
             _ => self.failed = true,
         }
     }

@@ -148,6 +148,7 @@ export function Models({
         <ModelCard
           key={group.model}
           group={group}
+          searchable={group.offers.some((m) => selectedApi ? m.searchPicos : (m.endpoints ?? [m]).some((v) => v.searchPicos))}
           others={(everything.find((g) => g.model === group.model)?.offers ?? []).filter(
             (m) => m.supplier !== group.offers[0].supplier,
           )}
@@ -331,7 +332,7 @@ export function Models({
 }
 
 /** The offer a request would use. The drawer compares the rest. */
-function ModelCard({ group, others, choose, remind }: { group: ModelGroup; others: Model[]; choose: (offer: Model) => void; remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> } }) {
+function ModelCard({ group, searchable, others, choose, remind }: { group: ModelGroup; searchable: boolean; others: Model[]; choose: (offer: Model) => void; remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> } }) {
   const w = useWords();
   const { t } = useLocaleText();
   const names = useStatusNames();
@@ -363,7 +364,14 @@ function ModelCard({ group, others, choose, remind }: { group: ModelGroup; other
             {names[group.status]}
           </span>
         </div>
-        <CopyId id={group.model} />
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <CopyId id={group.model} />
+          {searchable && (
+            <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-xs font-medium text-emerald-800">
+              {w("可联网搜索", "Web search")}
+            </span>
+          )}
+        </div>
       </header>
       {base ? (
         <div className="grid gap-1">

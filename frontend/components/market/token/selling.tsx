@@ -21,6 +21,8 @@ import {
   supplyState,
   targetId,
 } from "./supply-state";
+import { searchReason } from "./search";
+import { SearchToggle } from "./search-toggle";
 import { apiIds, apiNames } from "./endpoints";
 import { firstToken, seconds } from "./speed";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -354,6 +356,7 @@ type Send = (
   choices?: Selection[],
   draft?: Draft,
   revision?: number,
+  allowWebSearch?: boolean,
 ) => void;
 
 /** Logo and name of a Share. The link opens its card. */
@@ -656,9 +659,9 @@ function ListedRow({
             )}
             {hint.after}
             {fix && <UsageEvidence s={s} />}
-            {fix && <SourceReview s={s} suggestions={suggestions} done={reload} />}
           </div>
         ) : null}
+        <SourceReview s={s} suggestions={suggestions} done={reload} />
         <div
           className={
             "flex items-center justify-end max-lg:-mr-11 max-lg:mt-2 max-lg:empty:hidden" +
@@ -933,7 +936,7 @@ export function Selling({
   const prices = (priced.length ? priced : catalog.models)
     .map((m) => m.coefficientPpm)
     .sort((a, b) => a - b);
-  const send: Send = (s, remove, policy, scheduleEdit, choices, draft, revision) =>
+  const send: Send = (s, remove, policy, scheduleEdit, choices, draft, revision, allowWebSearch) =>
     submit.run(async () => {
       if (!remove && !catalog.email) throw Error(w("请先刷新市场报价。", "Refresh the catalog first."));
       if (!remove && (!s.schedule || (!policy && !scheduleEdit)))
@@ -949,6 +952,7 @@ export function Selling({
         choices,
         draft,
         revision,
+        allowWebSearch,
       ]);
       let conversion, initialization;
       if (
@@ -978,7 +982,7 @@ export function Selling({
           grantRevision: s.grantRevision,
           operationId: pendingId.current.id,
           ...(policy
-            ? { revision, ...(choices ? { selected: choices } : { preserveScope: true }), conversion, initialization }
+            ? { revision, ...(choices ? { selected: choices, allowWebSearch } : { preserveScope: true }), conversion, initialization }
             : {}),
           policy,
           scheduleEdit,
@@ -1221,8 +1225,8 @@ export function Selling({
             <li>{w("美元额度按官方价扣减。", "Dollar limits count list price.")}</li>
             <li>
               {w(
-                "只转发文本、图片、PDF 和买家自己执行的工具，不会用你的账号联网搜索或生成图片。",
-                "Only text, images, PDFs and tools the buyer runs are forwarded. Your account never searches the web or creates images.",
+                "你可以为每个挂售开启联网搜索。只收成功搜索的费用，不会用你的账号生成图片。",
+                "You can allow web search for each listing. Only successful searches are billed. Buyers cannot generate images with your account.",
               )}
             </li>
             <li>
@@ -1298,7 +1302,13 @@ function Limits({
   const initial = (!s.authorized || (renew && !sold.length) ? offers : sold).map(targetId);
   const [chosen, choose] = React.useState(initial);
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
-  const { choices, changed } = listingSelection(offers, initial, chosen, follow);
+  const { choices, changed: scopeChanged } = listingSelection(offers, initial, chosen, follow);
+  const reason = searchReason(w, offers.filter((r) => chosen.includes(targetId(r))));
+  const previous = s.schedule?.allowWebSearch === true;
+  const [search, setSearch] = React.useState(() => previous || (!s.authorized && !s.needsConsent && !s.stopped && !reason));
+  // An existing consent survives a temporary price outage. It can still be switched off.
+  const allowWebSearch = search && (!reason || previous);
+  const changed = scopeChanged || allowWebSearch !== previous;
   const preserve = !!s.schedule?.confirmed && s.authorized && !s.needsConsent && !changed;
   const omitted =
     s.schedule?.listedScope?.filter(
@@ -1344,6 +1354,7 @@ function Limits({
               preserve ? undefined : choices,
               draft,
               version,
+              allowWebSearch,
             )
           }
         >
@@ -1462,6 +1473,16 @@ function Limits({
             </p>
           ) : null}
           {offers.length ? <p className={"-mt-2 " + muted}>{offerNote(w, offers)}</p> : null}
+          <SearchToggle
+            label={w("允许买家联网搜索", "Allow buyers to search the web")}
+            hint={choices.length ? reason || w(
+              "用你的账号搜索，每次按官方价 × 折扣收费。",
+              "Searches use your account. Each costs the list price after your discount.",
+            ) : w("请先选择模型。", "Select a model first.")}
+            on={allowWebSearch}
+            disabled={busy || (!!reason && !allowWebSearch)}
+            change={setSearch}
+          />
           <DetailRows>
             <DetailDisclosure
               group={LISTING_ROWS}

@@ -7,6 +7,7 @@ mod answers;
 mod codex_catalog;
 mod daily_queue;
 mod model_lists;
+mod no_model;
 mod no_response;
 mod quota;
 mod request_body;
@@ -195,6 +196,11 @@ impl QueueFixture {
                         }
                         if body["input"] == "uncertain" {
                             return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        if body["input"] == "missing-model" && (index == 0 || body["previous_response_id"].is_string()) {
+                            return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({
+                                "error":{"code":"model_not_found"}
+                            }))).into_response();
                         }
                         if body["input"] == "hold" {
                             let chunks = async_stream::stream! {

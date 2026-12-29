@@ -255,7 +255,7 @@ impl AlertStore {
         .await
     }
 
-    pub(super) async fn reconcile_samples(
+    pub(crate) async fn reconcile_samples(
         &self,
         scope: String,
         mut conditions: AlertConditions,
@@ -282,6 +282,7 @@ impl AlertStore {
                 },
                 |s| s.max_gap_secs(),
             );
+            let mut target = None;
             for condition in conditions.firing {
                 if condition.scope != scope {
                     return Err(AppError::Internal(format!(
@@ -290,6 +291,11 @@ impl AlertStore {
                     )));
                 }
                 observed.insert(condition.fingerprint.clone());
+                // The site-wide rule may fire on this very sample. Evaluate it first.
+                if condition.kind == "llm_target_failing" {
+                    target = Some(condition);
+                    continue;
+                }
                 if let Some(transition) = observe_condition_tx(
                     &tx,
                     condition,
@@ -314,6 +320,21 @@ impl AlertStore {
                     transitions.push(transition);
                 }
                 observed.insert(llm::FINGERPRINT.into());
+            }
+            if let Some(condition) = target
+                && (load_active_incident_by_fingerprint_tx(&tx, llm::FINGERPRINT)?.is_none()
+                    || load_active_incident_by_fingerprint_tx(&tx, &condition.fingerprint)?
+                        .is_some())
+                && let Some(transition) = observe_condition_tx(
+                    &tx,
+                    condition,
+                    now,
+                    max_gap,
+                    repeat_interval_secs,
+                    &delivery_policy,
+                )?
+            {
+                transitions.push(transition);
             }
 
             let unresolved = load_active_incidents_for_scope_tx(&tx, &scope)?;

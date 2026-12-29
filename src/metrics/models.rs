@@ -228,6 +228,9 @@ pub struct ClientMetricsItem {
 #[serde(rename_all = "camelCase")]
 pub struct LlmMetricsSnapshot {
     pub service: ServiceWindow,
+    /// Only the sampler needs the per-target alert evidence.
+    #[serde(skip)]
+    pub(crate) targets: Option<super::llm_targets::Targets>,
     pub usage: UsageCoverage,
     pub rpm: f64,
     pub tpm: Option<f64>,

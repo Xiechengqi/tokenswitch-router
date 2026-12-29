@@ -5,7 +5,7 @@ import type { Supply, Words } from "./common";
 import type { Schedule } from "./schedule";
 import {
   availableText, busyHint, byAvailableRequests, byRequests, demandDetail, isListed, lead, listingHint,
-  listingChanges, listingMessage, listingParallel, listingSelection, offerNote, offerText, recentOffers, supplyGroups, supplyState, targetId,
+  listingChanges, listingMessage, listingParallel, listingSelection, offerNote, offerText, recentOffers, renewalPrompt, supplyGroups, supplyState, targetId,
 } from "./supply-state";
 
 const zh = (text: string) => text;
@@ -204,6 +204,28 @@ test("an unselected model cannot hide a stop, but one selected model can take or
   } })]).reason, "listing_ended");
 });
 
+test("renewal text follows the server flag without changing the selling status", () => {
+  const createdMs = Date.UTC(2026, 11, 29);
+  const verification = { expiring: true, listed: true, expiresMs: Date.UTC(2027, 0, 24, 6, 30), models: ["astra", "sol"], explanation: "OK" };
+  const s = row("ready", { verification, serverNowMs: createdMs, customModels: ["not-verified"] });
+  assert.deepEqual(renewalPrompt(zh, s), { text: "来源核验 1月24日到期，到期停止接单", action: "申请续期", models: verification.models });
+  assert.equal(renewalPrompt(en, s)?.text, "Source verification expires on Jan 24. Orders will stop then.");
+  assert.equal(renewalPrompt(en, s)?.action, "Request renewal");
+  assert.deepEqual(supplyState(zh, s.reason, s), { tone: "ok", label: "接单中" });
+  s.review = { state: "open", createdMs };
+  assert.equal(renewalPrompt(zh, s)?.text, "已于 12月29日 申请续期，结果会通知你");
+  assert.match(renewalPrompt(en, s)!.text, /Renewal requested on Dec 29.*notify/);
+  s.review = { state: "declined", createdMs, reason: "请补充说明。" };
+  assert.equal(renewalPrompt(zh, s)?.text, "续期未通过：请补充说明。1月24日前照常接单");
+  s.review.reason = "More details needed";
+  assert.equal(renewalPrompt(en, s)?.text, "Renewal declined: More details needed. Orders continue until Jan 24.");
+  for (const w of [zh, en]) {
+    assert.equal(renewalPrompt(w, { ...s, verification: { ...verification, expiring: false } }), undefined);
+    assert.equal(renewalPrompt(w, { ...s, verification: { ...verification, listed: false } }), undefined);
+    assert.equal(renewalPrompt(w, { ...s, stopped: true }), undefined);
+  }
+});
+
 test("custom-source review actions and states are written in both languages", () => {
   assert.match(listingMessage(zh, "verification_expired")!, /申请核验」提交给站长/);
   assert.match(listingMessage(en, "verification_expired")!, /Ask for review/);
@@ -212,7 +234,7 @@ test("custom-source review actions and states are written in both languages", ()
   const seller = readFileSync(new URL("./source-review.tsx", import.meta.url), "utf8");
   for (const text of [
     "申请核验", "Ask for review", "已于 ", "Asked on ",
-    " 申请核验，结果会通知你", " for review; you will be told the result", "撤回", "Withdraw", "未通过：", "Declined: ",
+    " 申请核验，结果会通知你", " for review. We’ll notify you of the result.", "撤回", "Withdraw", "未通过：", "Declined: ",
     "写明上游是谁、怎么证明模型是真的。不要填 API Key。",
     "Say who the upstream is and how the model can be checked. Never enter an API key.",
     "提交申请", "Submit request",

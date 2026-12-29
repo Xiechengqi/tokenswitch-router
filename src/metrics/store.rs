@@ -1573,13 +1573,16 @@ fn load_events(
 
 #[cfg(test)]
 mod tests {
+    mod target_alerts;
+
     use super::*;
     use crate::alerting::{
         models::{AlertChannelPolicy, AlertConditions, AlertDeliveryPolicy},
         store::AlertStore,
     };
     use crate::metrics::models::{
-        ClientMetricsSnapshot, DiskUsage, NetworkMetricsStatus, ProcessMetricsStatus,
+        ClientMetricsSnapshot, DiskUsage, LlmMetricsSnapshot, NetworkMetricsStatus,
+        ProcessMetricsStatus,
     };
     use crate::run_health::{RunHealth, RunRecord, RunStatus};
     use crate::test_support::TestDirectory;
@@ -1597,7 +1600,10 @@ mod tests {
             average,
             &Default::default(),
             None,
-            &Default::default(),
+            &LlmMetricsSnapshot {
+                targets: Some(Default::default()),
+                ..Default::default()
+            },
             Some(&[]),
             None,
             &Default::default(),

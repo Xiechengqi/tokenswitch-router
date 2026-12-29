@@ -8,7 +8,8 @@ import { ClaimRecord } from "../claims";
 import { ChevronRight } from "lucide-react";
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
-import { replaceCurrentSearch } from "@/lib/url-search";
+import { useSearchParams } from "next/navigation";
+import { openingSearch, replaceCurrentSearch } from "@/lib/url-search";
 import { date, Empty, heading, modelName, money2, money4, muted, tab, useData, useWords, type Ledger } from "./common";
 import { names } from "./order-text";
 import { Details, OperationDialog, Orders, type Operation } from "./orders";
@@ -20,8 +21,8 @@ type Section = (typeof SECTIONS)[number];
 const SECTION_KEY = "tokenswitch_token_market_manage_tab_v1";
 
 /** A link to one section wins; otherwise the one this browser showed last. */
-function firstSection(): Section {
-  const linked = new URLSearchParams(window.location.search).get("tab");
+function firstSection(routed: string): Section {
+  const linked = openingSearch("/token-market/", routed, window.location).get("tab");
   if (linked === "admission") return "settings";
   let last: string | null = null;
   try {
@@ -44,7 +45,8 @@ export function Manage({
   refresh: () => void;
 }) {
   const w = useWords();
-  const [section, setSection] = React.useState<Section>(firstSection);
+  const routed = useSearchParams();
+  const [section, setSection] = React.useState<Section>(() => firstSection(routed.toString()));
   const [pages, setPages] = React.useState<string[]>([]);
   const [category, setCategory] = React.useState(() => window.location.hash === "#tm-claims" ? "claim" : "all");
   const risk = useData<Ledger>(

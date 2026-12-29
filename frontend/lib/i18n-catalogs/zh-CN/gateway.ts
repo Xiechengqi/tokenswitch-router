@@ -263,6 +263,7 @@ export default {
  "gateway.why.next": "{reason}，换下一个",
  "gateway.why.noAccess": "规则里的 Share 已没有使用权",
  "gateway.why.noResponse": "等了 {n} 秒没有回应",
+ "gateway.why.no_model": "没有这个模型",
  "gateway.why.notRecognized": "没认出是哪个工具，用默认规则",
  "gateway.why.observed": "认出是 {agent}，但自动识别目前只观察，用默认规则",
  "gateway.why.openRule": "打开规则",

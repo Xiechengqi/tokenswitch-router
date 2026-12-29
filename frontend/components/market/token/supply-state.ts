@@ -82,13 +82,33 @@ export function recentOffers(s: Supply) {
   );
 }
 
+export const shortDay = (w: Words, ms: number) =>
+  new Date(ms).toLocaleDateString(w("zh-CN", "en-US"), { month: "short", day: "numeric", timeZone: "UTC" });
+
+export function renewalPrompt(w: Words, s: Supply) {
+  const v = s.verification;
+  if (!v?.expiring || !v.listed || s.stopped) return;
+  const end = shortDay(w, v.expiresMs);
+  const r = s.review;
+  let text = w(`来源核验 ${end}到期，到期停止接单`, `Source verification expires on ${end}. Orders will stop then.`);
+  if (r?.state === "open") {
+    const day = shortDay(w, r.createdMs);
+    text = w(`已于 ${day} 申请续期，结果会通知你`, `Renewal requested on ${day}. We’ll notify you of the result.`);
+  } else if (r?.state === "declined") {
+    const reason = r.reason?.trim() ?? "";
+    text = w(
+      `续期未通过：${reason}${/[。！？]$/.test(reason) ? "" : "。"}${end}前照常接单`,
+      `Renewal declined: ${reason}${/[.!?]$/.test(reason) ? "" : "."} Orders continue until ${end}.`,
+    );
+  }
+  return { text, action: w("申请续期", "Request renewal"), models: v.models };
+}
+
 export function offerPrice(w: Words, ppm: number, fee: number, change?: OfferChange) {
   const price = w("到手 ", "") + sellerPrice(ppm, fee, w);
   if (!change || change.toPpm !== ppm || change.fromPpm === ppm) return price;
   const before = sellerPrice(change.fromPpm, change.feeBps, w);
-  const day = new Date(change.atMs).toLocaleDateString(w("zh-CN", "en-US"), {
-    month: "short", day: "numeric", timeZone: "UTC",
-  });
+  const day = shortDay(w, change.atMs);
   return price + w(`（${day}前 ${before}）`, ` (${before} before ${day})`);
 }
 

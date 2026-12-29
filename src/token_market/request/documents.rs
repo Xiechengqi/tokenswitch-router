@@ -552,8 +552,8 @@ mod tests {
     }
 
     #[test]
-    fn forced_hosted_search_is_refused_by_name() {
-        let error = read(
+    fn forced_hosted_search_requires_a_search_seller() {
+        let request = read(
             "/messages",
             json!({"model":"m","max_tokens":100,
                 "messages":[{"role":"user","content":"find it"}],
@@ -561,8 +561,8 @@ mod tests {
                 "tool_choice":{"type":"tool","name":"web_search"}
             }),
         )
-        .unwrap_err();
-        assert_eq!(error.code(), Some("token_market_search_unavailable"));
+        .unwrap();
+        assert!(request.search.unwrap().required);
     }
 
     #[test]

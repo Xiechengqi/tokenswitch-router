@@ -5,10 +5,10 @@ import { samplePath, sampleRequest } from "./endpoints";
 
 export function marketSearchText(w: Words) {
   return {
-    notice: w("暂不支持联网搜索。", "Web search is currently unavailable."),
+    notice: w("这个 Key 没有开启联网搜索。可在 Key 设置中打开。", "Web search is off. Turn it on in the key settings."),
     details: w(
-      "暂不支持联网搜索，只为搜索的请求会被拒绝，不收费。其他请求照常执行，搜索、图片生成等托管工具会被移除。",
-      "Web search is not available: requests that only search are refused at no charge. Everything else runs as usual, without hosted tools such as search and image generation.",
+      "Messages 和 Responses 支持联网搜索，需 Key 和卖家都开启。按成功次数收费，Token 另计。不能搜索时，只为搜索的请求会被拒绝，不收费。其他请求照常执行。生成图片、网页抓取和代码执行等工具会被移除。",
+      "Messages and Responses support web search when both the key and seller allow it. Successful searches cost extra. If unavailable, search-only requests are declined at no charge. Other requests proceed without search. Image generation, web fetch and code execution are removed.",
     ),
   };
 }
@@ -104,7 +104,7 @@ export function setupSteps(
       const keyName = share ? AGENT_ACCESS_API_KEY_ENV : "TOKEN_MARKET_KEY";
       const provider = share ? codexAccessConfig(baseUrl + "/v1", responsesWebsocket, allowWebSearch) : [
         'model_provider = "tokenswitch"',
-        'web_search = "disabled"',
+        ...(allowWebSearch ? [] : ['web_search = "disabled"']),
         "",
         "[model_providers.tokenswitch]",
         'name = "TokenSwitch"',

@@ -33,6 +33,7 @@ import { apiNames } from "./endpoints";
 import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
 import { estimate100M, priceBadge } from "./pricing";
 import { firstToken, outputRate, seconds } from "./speed";
+import { searchRate } from "./search";
 import { marketSearchText } from "./setup";
 import { SetupGuide } from "./setup-guide";
 import { TrialPane } from "./trial";
@@ -474,6 +475,7 @@ export function ModelDrawer({
                         <span className="flex flex-wrap items-center gap-x-1.5 text-[11px] leading-4 text-slate-600">
                           <StatusDot status={status} />
                           {names[status]}
+                          <span>{v.searchPicos ? w("可联网搜索", "Web search") : w("不支持联网搜索", "No web search")}</span>
                           <span className="tabular-nums sm:hidden">· 24h {readyPercent(v)}</span>
                           {first != null && <span className="basis-full tabular-nums sm:hidden">{firstToken(t, first)}</span>}
                         </span>
@@ -508,6 +510,19 @@ export function ModelDrawer({
               <div role="tabpanel" aria-label={w("价格", "Pricing")} className="grid min-w-0 gap-5">
                 {apis}
                 <Tariff price={m.price} ppm={m.coefficientPpm} compare />
+                <div className="flex flex-wrap items-baseline gap-2 text-sm text-slate-800">
+                  {m.searchPicos ? (
+                    <>
+                      <span>{w("联网搜索", "Web search")}</span>
+                      <span className="ml-auto font-medium tabular-nums">
+                        {searchRate(m.searchPicos, m.coefficientPpm)}{w("/次", " per search")}
+                      </span>
+                      {m.coefficientPpm !== 1_000_000 && (
+                        <s className="text-xs tabular-nums text-slate-500">{searchRate(m.searchPicos, 1_000_000)}</s>
+                      )}
+                    </>
+                  ) : w("不支持联网搜索", "Web search is unavailable")}
+                </div>
                 <div className="grid gap-1 border-t border-slate-200 pt-4">
                   <Availability m={m} />
                   <p className={"flex justify-between " + muted}>
@@ -565,6 +580,7 @@ export function ModelDrawer({
                   <SetupGuide
                     baseUrl={catalog.baseUrl}
                     model={m.model}
+                    allowWebSearch={!!m.searchPicos}
                     apis={endpoints.map((v) => v.api ?? "responses")}
                     api={m.api ?? "responses"}
                     setApi={setApi}

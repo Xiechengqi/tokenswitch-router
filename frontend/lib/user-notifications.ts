@@ -123,10 +123,11 @@ export function localizedNotice(item: UserNotification, locale: string) {
     return { title: copy[notificationKindKey(eventKind)], summary };
   }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
-  if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
+  // A renewal asked for before the custom source check ran out names its deadline.
+  if (category !== "system" && typeof payload.validUntilMs !== "number" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
-    "share_daily_claim", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
+    "share_daily_claim", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
     "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
@@ -270,7 +271,7 @@ export function notificationHref(item: UserNotification): string {
     if (item.payload.tokenMarket === true) return "/token-market/?view=keys";
     return item.payload.shareKey === true ? "/account/security/#api-token-title" : "/account/security/#secret-protection";
   }
-  if (item.eventKind === "token_offer_changed") return "/token-market/?view=selling";
+  if (item.eventKind === "token_offer_changed" || item.eventKind === "token_source_expiring") return "/token-market/?view=selling";
   if (item.objectKind === "token_price") {
     const sub = item.payload.subscriptionId;
     return typeof sub === "string" && sub

@@ -195,11 +195,12 @@ mod tests {
             app.clone().oneshot(request()).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
-        let sent = delivery::deliver(&state, &state.proxy_http, &item)
+        // A refused key keeps the email queued for a later resend.
+        let retry = delivery::deliver(&state, &state.proxy_http, &item)
             .await
-            .unwrap();
+            .unwrap_err();
         server.abort();
-        assert_eq!(sent, "email:failed");
+        assert!(retry.retryable && retry.retry_at.is_some());
         state
             .dynamic
             .write()
@@ -218,7 +219,8 @@ mod tests {
         assert_eq!(health["consecutiveFailures"], 1);
         assert_eq!(health.get("lastAcceptedAt"), Some(&Value::Null));
         assert_eq!(health["reason"], "credentials");
-        assert_eq!(result["overview"]["submissions"]["failed"], 1);
+        assert_eq!(result["overview"]["submissions"]["queued"], 1);
+        assert!(result["overview"]["submissions"]["failed"].is_null());
         // The list keeps the masked reason of each delivery for the administrator.
         assert!(
             result["items"][0]["submissionError"]

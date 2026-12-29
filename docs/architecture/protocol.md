@@ -367,6 +367,7 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 - 批量水位扩展 `valueQuotaWatermarkBatchV1`：heartbeat 声明后 Server 可用 `POST /v1/shares/value-quota-watermarks`（签名 action `share_value_quota_watermarks`，载荷 `{items:[{shareId,status}]}`，1–64 项，Server 同时将序列化 payload 控制在 192 KiB 内以适配 256 KiB 控制入口）一次上报多个授权的 `ValueQuotaStatus`。每项按单项 `share_value_quota_watermark` 的同一规则校验并在独立 savepoint 中应用，单项失败不影响其他项；响应 `{items:[{shareId,email,ok,usageWatermark?|error?}]}`，成功项与单项 ACK 等价。未声明该能力的 Router 继续使用单项端点；Server 在用量提交／守卫结算后约 5 秒合并推送变化投影，心跳负责保活与旧 Router；整轮网络预算 5 秒，按游标轮转。逐项校验唯一 ACK，只有本地持久化成功才抑制再次发送；失败项继续重试。
 - 按日额度扩展 `dailyQuotaV1`：双方协商后，Server 在 `supportedTariffPolicies` 中附带该名称，Router 才允许其 Share 按日出售。Router 可在市场授权中下发 `policy.dailyQuota=true`，并在价目应答（包括 `unchanged`）中返回 `ownerPricedModels`。Server 用 `POST /v1/shares/daily-statements`（签名 action `share_daily_statements`，载荷 `{items:[{shareId,entitlementId,day,usedPicos,usageWatermark,unpricedRequests}]}`，1–64 项）上报已结束 UTC 日的最终用量；响应 `{items:[{entitlementId,day,ok,retry,error}]}`，只有 `ok` 或 `retry=false` 才停止重发。Server 还会每小时用 `POST /v1/shares/daily-capacity`（签名 action `share_daily_capacity`，载荷 `{items:[{shareId,windowDays,usedMilli,meteredPicos,observedMs}]}`，1–64 项）上报账号容量参考，只给卖家看；失败不重发，等下一小时。未协商时双方都不出现这些字段。规则见[按每日美元额度出售 Share](../share-market/daily-quota.md)。
 - 每日额度联网搜索扩展 `dailyWebSearchV1`。Router 在心跳中声明。支持每日额度与资源价目 v2 的 Client 在签名 fetch 的 `supportedTariffPolicies` 中声明此能力，另附 `dailyWebSearchShares`。键是 Share ID，值为当前能搜索的 `{app,providerId,model,codexBinding}`，后两项可为空。旧 Router 拒绝新字段时，Client 去掉该字段重签重试。未声明或未附列表的 Client 只收到原有授权，不会收到搜索权限。
+- Token 市场联网搜索扩展 `tokenMarketSearchV1`。Router 在心跳中声明。支持市场挂售和资源价目 v2 的 Client 在签名 fetch 的 `supportedTariffPolicies` 中声明，附带 `tokenMarketSearchShares`。其中 `revision` 是本地价目版本，`shares` 按 Share ID 和入口（`messages` 或 `responses`）给出 `binding`，Codex 订阅另给 `codexBinding` 供核对次数限制。缺入口表示不支持，值为 `null` 表示缺价。Router 按签名时间更新，核对激活版本、模型单价与当前绑定。新版 Client 遇旧 Router 返回 400 时先去掉该列表并重新签名，必要时再按已有流程去掉每日额度搜索列表。旧 Client 没有声明就不派搜索。
 - 独立展示扩展 `buddyQuotaPresentationV1`：heartbeat 显式声明且 reader≥7 时，Server 才为 `codebuddy_oauth` / `workbuddy_oauth` 在 quota 写出 `providerUsage`、在 `tiers[]` 写出可选 RFC3339 `expiresAt`。不提高普通 descriptor、reader 上限或市场最低版本；能力绑定 Router URL/installation，300 秒失效。所有 descriptor/claim/lease/runtime 出口对旧 peer 省略新字段，能力变化强制补发已 ACK 的 Share。资源包保留官方 `label`，`resetsAt` 是周期结束，`expiresAt` 是权益失效，两者不能互相替代。
 - Buddy `providerUsage` 是账号级、只读的官方逐请求 credit 汇总：必填 `status=complete|unavailable`、`source=buddy_official_request_usage`、`scope=account`、`timezone=UTC|Asia/Shanghai`、UTC 毫秒 `collectedAt`。complete 必须有 `rangeStart/rangeEnd`（ISO 自然日，含首尾至多 31 日）、非负有限的 `usageToday/usage7Days/usageThisMonth/usageTotal` 和非负整数 `requestCount`；unavailable 省略这些值，不能填零。请求数对应整个采集范围，不是今日次数。严格拒绝未知字段，禁止请求/模型明细、prompt、账号标识及原始错误。公开 Share Market DTO 仅保留校验通过的官方用量摘要。
 - 资源包 `queriedAt` 和官方明细 `collectedAt` 分别记录各自采集时间；用量刷新只更新动态快照并强制完整 descriptor 同步，失败沿用既有错误重试，不提升 configRevision/静态 generation/fingerprint。官方明细沿用 30 分钟成功缓存；手动强制刷新绕过缓存。两套账本包含该账号其他 Share/客户端的活动，资源包周期与自然日不同，金额不要求相等。一类失败不能隐藏另一类的可用证据；新增字段不参与调度、限流、容量评分或本地 Token/USD 计量。CodeBuddy 和 WorkBuddy 账号卡片合并同一账号仍有余额、未过期且未跨期的积分，显示已用/总额及最近一次 `20d12h` 形式的倒计时，随后以 ` · ` 接今日/本月官方 credits，不固定换行。真实失效读取 `expiresAt`。CodeBuddy 月度基础包有独立的本期展示提示，按最早事件显示。有金额时省略重复百分比，不展开完整期限、采集时间、7 日用量、请求范围和重复说明，完整线格式及校验保持。
@@ -530,7 +531,7 @@ Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POS
 
 当前安装的健康检查成功且只返回一个 `x-tokenswitch-internal-responses-session: v1` 时，才向该物理隧道发送可选的 `responsesSession`。V2 的签名覆盖连接号、路由代次、递增轮号及可选的 `interruptRequest`，沿用原来的身份、目标、时效、请求号和正文摘要。未协商时省略整个字段。外部请求不能用头部授予能力。旧服务器仍可处理完整请求。要升级现有安装，先升级 Client，再升级 Router 并完成隧道协商。
 
-直连和统一入口都在每轮复核授权。使用上轮 ID 的增量只允许原 Share、安装和路由代次。统一入口在新连接的首轮无法确认旧 ID 归属，直接返回 409。直连可以向握手时已确定的 Share 请求校验。其他 ID、模型变更或目标消失时返回 409，调用者应去掉父 ID，发送完整历史。未携带父 ID 的新链可以重新选路。已经派发的 WebSocket 轮次即使首事件之前遇到 502、超时或断线，也不自动转投另一 Share。上游可能已经产生用量，先核对请求记录。
+直连和统一入口都在每轮复核授权。使用上轮 ID 的增量只允许原 Share、安装和路由代次。统一入口在新连接的首轮无法确认旧 ID 归属，直接返回 409。直连可以向握手时已确定的 Share 请求校验。其他 ID、模型变更或目标消失时返回 409，调用者应去掉父 ID，发送完整历史。未携带父 ID 的新链可以重新选路。统一入口派发一轮后，只有无上文且 Client 在开始回答前用 HTTP 明确拒绝该模型时，才可换同一队列的下一份 Share（见 9.2「没有这个模型」）。带上文的续接始终留在原目标。首事件之前遇到 502、超时或断线，以及流中报错，都不换目标、不重放。上游可能已经产生用量，先核对请求记录。
 
 `response.cancel` 可省略 ID，携带时必须匹配活动响应。`response.interrupt` 只接受该响应 ID 和 `mode=discard_partial_items`。Router 通过签名的 `POST /_share-router/responses/interrupt` 在原 Client 上定位同一轮。请求正文只包含 `response_id`，控制操作使用新的请求号，`interruptRequest` 指向生成请求号。控制通道只转发真实确认，生成终态仍从原 SSE 传递。不支持时返回 `interrupt_not_supported`，确认丢失返回 `interrupt_acknowledgement_missing`。不能据此认定上游停止或免费。当前仍为单流，不开放 steer。
 
@@ -1167,7 +1168,18 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 无论命中哪一级，转发给 Share 的模型名**恒等于**客户端请求的模型名——Router 不改写请求体中的 `model`，由目标 Share 自行决定固定上游或继续透传。除用户显式写入的 `*` 记录外，绝不做模型改写、系统推断的默认 Share、按在线状态选 Share、前缀/后缀/正则/大小写不敏感匹配。`*` 命中的请求与精确命中走完全相同的 Share 存在性、App 开启状态、用户 ACL 与活动路由校验，同样 fail closed。找到映射后仍在当前数据库快照中对队列里每个目标重新检查 Share 存在性、App 开启状态和用户 ACL，转发前再确认该目标 Share ID 的活动内存路由，最后把请求交给既有 `proxy_handler`（队列语义见下文“候选切换”）。后者会再次执行 Share edge ACL、并发、请求体限制、IngressContext、流式生命周期和响应清洗。
 
-**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。
+**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。2xx 正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。
+
+**没有这个模型**——统一网关实际转发推理请求后，只有 HTTP 400、403、404、422 且符合以下任一条件，才判为这份 Share 没有请求的模型。审核等请求级拒绝、额度用完和内置工具被拒仍按原规则处理。
+
+- `error.code`、顶层 `code`、`error.subreason` 或 `x-tokenswitch-error-code` 等于 `invalid_model`、`model_not_found`、`model_not_supported`、`model_access_denied`、`model_not_in_accessible_catalog` 之一，且 `error.param` 缺省、为 `null` 或为 `model`。
+- 400 的 `detail` 以 `model is not supported when using Codex with a ChatGPT account.` 结尾。
+- 404 的 `error.type` 为 `not_found_error`，且 `error.message` 以 `model:` 开头。
+- 404 的 `error.status` 为 `NOT_FOUND`，且 `error.message` 以 `models/` 开头并包含 `is not found for API version`。
+
+只读取没有 `Content-Encoding` 的 JSON 正文，最多 64 KiB，最多等 1 秒。超限、超时或读取出错时放弃判断，保留已读内容、错误和剩余流。其他文字不参与匹配。未命中时沿用原处理，普通 400、404、422 不换，普通 403 仍可换。
+
+命中后只在当前精确规则或「其余模型」规则的队列里继续，沿用切换时限和候选检查。即使是 403，账号和规则两级熔断也都记中性，不因此排后。会话照常固定到接手成功的 Share。没有可用备选时，最后一次实际响应的状态码、响应头和正文原样返回。
 
 **额度用完**——HTTP 403 只有一个 `x-tokenswitch-error-code` 且值为 `value_quota_exhausted`，同时 `x-tokenswitch-upstream-sent` 缺省或为 `0` 时，照常尝试下一份 Share，账号和规则两级熔断均记中性。其他 403、429 和账号限额仍按原规则处理。仅当其他 Share 都未能接手时才尝试已获授权的按量继续。
 
@@ -1189,7 +1201,7 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 - **到期试一次**只用于没有回应。到期后第一个实际发给该 Share 的请求占用试用机会，时长等于该次响应头等待时间，其间其他请求先用别的。占用到时自动失效，取消或断开无须释放。收到任何响应头就清除记录，之后的 2xx 正文按没答完的规则重新计算。计算 Token 数的请求既不占用试用机会，也不清除记录。超时前发出的请求即使迟到成功也不能清除记录。再次等满仍没有回应就重新排后。WebSocket 发出后不重发，新一轮按新顺序选，带上文的续接留在原目标。
 - 两种原因首次排后均为 5 分钟，期间迟到的失败不续时。到期后再次发生，依次排后 10、20、30 分钟，最长 30 分钟。到期后一小时内没有新的结果就忘记这次退避。状态仅在当前进程保存，最多 16384 项，定期清理，重启清空。保存规则时同步移除已删除的规则和目标。`saved_route` 测试沿用同一流程。
 
-**切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。收到不可继续切换的响应头（包括 2xx）即锁定目标，不等待首个正文 byte；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
+**切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。除上述判断模型拒绝所需的有限读取外，收到不可切换的响应头（包括 2xx）即锁定目标，不等待首个正文字节；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
 实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
@@ -1340,6 +1352,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - 落点：`targetShareId`、`position`、`continuedSearch`，以及 `attempts`（与 `/test` saved_route 结构相同，最多 6 项）。
 - `attempts[].reason` 可选。Router 等待响应头超时为 `no_response`，保留 `statusCode: 504`，计入该 Share 的失败数。请求页按这一步的 `durationMs` 显示等待秒数。非流式请求和缩短等待的尝试也标明原因，Client 或上游返回的 504 不标记。
 - `quota` 表示额度用完（403），`tools` 表示不提供请求里的内置工具，`rejected` 表示上游拒绝了请求本身，`own_limit` 表示用户同时发出的请求已达上限。这四种尝试和状态码为 400、413、422 的尝试均不计入 Share 失败数。原因不明时省略 `reason`，旧记录仍可按状态码判断。
+- `no_model` 表示没有这个模型，最后一次尝试也标明。请求页和测试抽屉仅在后面还有尝试时加「，换下一个」。这次尝试不计入 Share 失败数。仅因此切换后成功的请求不出现在「只看有失败的」中，整条请求最终失败时仍显示。
 - `busy` 表示正忙、没有空位。收到正忙响应（`outcome: "response"`）算 Share 失败。排队后仍未发出（`outcome: "busy"`）可带 `own_limit` 或 `busy`，和其他跳过项一样，不计入 Share 的转发数和失败数。
 - 耗时：`headersMs`（到最终响应头）、`durationMs`（到正文结束）。
 
@@ -1815,11 +1828,13 @@ def file_search_key(share_id, email, store_id, transport="http"):
 
 新交易在 Share v16 上协商 `tokenMarketV2`、`tokenMarketSourceV1`、`tokenMarketListingV1` 和 `shareGrantCapabilitiesV1`。v15 的市场角色或旧版来源声明无法单独证明挂售。普通 Share 授权表只读展示市场身份，Client 本地编辑和普通 Router 编辑禁止写入。卖家在市场勾选商品后，由 Router 在专用操作的 `editContext` 中传入 `tokenMarketEmail` 和 `marketTargets`。每项限定供应商、API、模型、绑定及是否跟随该入口的后续模型。Router 收到匹配的 Client 授权和操作回执后才激活挂售。
 
+卖家单独同意联网搜索时，挂售操作的 `editContext.marketWebSearch` 为 `true`。Client 保存到本地 `TokenMarketConsent.allowWebSearch`，缺省关闭。`marketTargets` 的格式不变。保留范围的编辑沿用原许可。换号、撤销或下架后旧许可失效。Client 根据已签名正文判断搜索意图，发出前再次核对本地授权、实际绑定和工具字段，只放行一个有次数限制的原生搜索工具。
+
 Client 在已签名静态描述中提供 `marketSource.version=2`。首个 App 和 `interfaces` 中的其他 App 分别声明实际 profile、driver、protocol、provider 和绑定摘要。`listing` 识别本次市场操作，`consent` 对应这次安装上的授权生命周期。运行时展示更新不能覆盖静态来源。摘要不包含原始凭据。身份、安装、所有权或账号池变化需要重新确认。
 
 订单使用签名 IngressContext v2，`tokenMarket.executionVersion=3`。外层 `requestId` 为尝试 ID，`userEmail` 为市场授权邮箱。签名绑定 Share、安装、方法、路径、正文摘要、时间和完整市场上下文。`tokenMarket` 记录 `orderId`、`buyerScope`、`model`、`providerId`、`providerType`、`app`、`pool`、`configRevision`、`grantRevision` 和 `expiresAtMs`。`tokenMarket.admission` 指定供应商、绑定、授权及适用的核验编号和截止时间。Client 根据签名路径确定买家 API，普通调用省略市场对象。
 
-Responses 和 Chat Completions 各自使用 Codex 绑定，Messages 使用 Claude，Gemini 使用 Gemini。Router 保持请求协议，Client 可以复用现有适配。Client 在入口和出站前分别核对 API、绑定、授权范围、模型和截止时间。只支持已验收的文本生成、内联图片输入及调用方执行的函数工具。计量回执按原尝试、App、API 和模型核对。具体限制见[站内 Token 市场](token-market.md)。
+Responses 和 Chat Completions 各自使用 Codex 绑定，Messages 使用 Claude，Gemini 使用 Gemini。Router 保持请求协议，Client 可以复用现有适配。Client 在入口和出站前分别核对 API、绑定、授权范围、模型和截止时间。支持已验收的文本生成、内联图片和 PDF 输入、调用方执行的函数工具，以及单独授权的 Messages 和 Responses 联网搜索。计量回执按原尝试、App、API 和模型核对。具体限制见[站内 Token 市场](token-market.md)。
 
 时段挂售复用 v16 的签名字段。Router 保存私有时区和规则，Client 只收到每次尝试的 `tokenMarket.expiresAtMs`，取原订单截止与本次连续有效窗口结束的较早者。Router 在发送许可事务中复核版本和窗口。Client 在入口和实际向上游发送前都检查，等于截止点即拒绝。签发时刻加本次接收后经过的单调时间构成校时下界。该期限不改变响应读取、用量核验、审核和入账期限。
 

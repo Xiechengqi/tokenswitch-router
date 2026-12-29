@@ -3870,6 +3870,7 @@ impl AppStore {
                 "tokenMarketSourceV1".into(),
                 "tokenMarketListingV1".into(),
                 "tokenMarketExecutionV1".into(),
+                crate::token_market::search::CAPABILITY.into(),
                 "shareTerminationV1".into(),
                 "providerIdentityV1".into(),
                 "geminiIngressV1".into(),
@@ -13128,6 +13129,7 @@ impl AppStore {
                 active.revision, active.status
             )));
         }
+        let mut market_web_search = None;
         let mut targets = Vec::new();
         let consent_tx = if market_email.is_some() {
             let intent = schedule
@@ -13163,7 +13165,8 @@ impl AppStore {
             if expires.grant.is_some_and(|t| t <= now.timestamp_millis()) {
                 return Err(AppError::BadRequest("listing expired".into()));
             }
-            targets = crate::token_market::listing::stage(&tx, self, share_id, &id, intent)?;
+            (targets, market_web_search) =
+                crate::token_market::listing::stage(&tx, self, share_id, &id, intent)?;
             if let Some(draft) = intent.hours.clone() {
                 let user = intent.user;
                 let request = crate::token_market::schedule::Update::new(
@@ -13202,6 +13205,7 @@ impl AppStore {
             requires_configured_support: patch.support.as_ref().map(|_| true),
             token_market_email: market_email,
             market_targets: targets,
+            market_web_search,
         });
         let patch_json = serde_json::to_string(&patch).map_err(|e| {
             AppError::Internal(format!("serialize share settings patch failed: {e}"))

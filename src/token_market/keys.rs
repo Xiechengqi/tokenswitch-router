@@ -83,6 +83,8 @@ impl Scope {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Rules {
     pub label: String,
+    #[serde(default)]
+    pub allow_web_search: Option<bool>,
     /// `None` allows every current and future supplier and model.
     pub scope: Option<Scope>,
     // An old editor can omit this field. Only an explicit null clears
@@ -171,7 +173,7 @@ struct Key {
 fn load_tx(c: &Connection, buyer: Option<&str>, id: &str) -> Result<Key> {
     let row = c
         .query_row(
-            "SELECT label,scope_json,limit_units,limit_period,expires_ms,paused,revision,max_coefficient_ppm FROM token_market_keys
+            "SELECT label,scope_json,limit_units,limit_period,expires_ms,paused,revision,max_coefficient_ppm,allow_web_search FROM token_market_keys
             WHERE id=?1 AND (?2 IS NULL OR buyer=?2) AND revoked_ms IS NULL",
             params![id, buyer],
             |r| {
@@ -183,18 +185,28 @@ fn load_tx(c: &Connection, buyer: Option<&str>, id: &str) -> Result<Key> {
                     r.get::<_, Option<i64>>(4)?,
                     r.get::<_, bool>(5)?,
                     r.get::<_, i64>(6)?,
-                    r.get::<_,Option<i64>>(7)?,
+                    r.get::<_,Option<i64>>(7)?,r.get::<_,bool>(8)?,
                 ))
             },
         )
         .optional()?
         .ok_or_else(|| AppError::NotFound("API key not found".into()))?;
-    let (label, scope, limit_units, period, expires_ms, paused, revision, max_coefficient_ppm) =
-        row;
+    let (
+        label,
+        scope,
+        limit_units,
+        period,
+        expires_ms,
+        paused,
+        revision,
+        max_coefficient_ppm,
+        allow_web_search,
+    ) = row;
     Ok(Key {
         rules: Rules {
             label,
             max_coefficient_ppm: Some(max_coefficient_ppm),
+            allow_web_search: Some(allow_web_search),
             scope: scope.as_deref().map(decode).transpose()?,
             limit_units,
             limit_period: match period.as_str() {
@@ -483,7 +495,7 @@ pub(super) fn rows(
                 "active"
             };
             let mut row = json!({"id":id,"suffix":suffix,"createdMs":created,"lastUsedMs":used,"state":state,
-                "subscriptionId":subscription,"label":r.label,"maxCoefficientPpm":r.cap(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
+                "subscriptionId":subscription,"allowWebSearch":r.allow_web_search,"label":r.label,"maxCoefficientPpm":r.cap(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
                 "limitPeriod":r.limit_period,"expiresMs":r.expires_ms,"paused":key.paused,"revision":key.revision,
                 "spentUnits":spent.to_string(),"heldUnits":held_tx(c,buyer,&id,None)?.to_string(),
                 "monthUnits":spent_tx(c,&id,month(now,0))?.to_string(),
@@ -542,8 +554,8 @@ pub(super) fn create_tx(
     let key = secret();
     let changed = c.execute(
         "INSERT INTO token_market_keys(id,buyer,key_hash,label,suffix,auth_version,created_ms,
-            scope_json,limit_units,limit_period,expires_ms,max_coefficient_ppm)
-        SELECT ?1,id,?3,?4,?5,auth_version,?6,?7,?8,?9,?10,?12 FROM users u
+            scope_json,limit_units,limit_period,expires_ms,max_coefficient_ppm,allow_web_search)
+        SELECT ?1,id,?3,?4,?5,auth_version,?6,?7,?8,?9,?10,?12,?13 FROM users u
         WHERE id=?2 AND status='active' AND email_verified_at IS NOT NULL
         AND (SELECT count(*) FROM token_market_keys k WHERE k.buyer=u.id AND k.revoked_ms IS NULL)<?11",
         params![
@@ -557,7 +569,7 @@ pub(super) fn create_tx(
             rules.limit_units,
             rules.limit_period.name(),
             rules.expires_ms,
-            MAX_KEYS, rules.cap()
+            MAX_KEYS, rules.cap(),rules.allow_web_search.unwrap_or(true)
         ],
     )?;
     if changed != 1 {
@@ -619,7 +631,7 @@ pub(super) fn update_tx(
     let r = &edit.rules;
     c.execute(
         "UPDATE token_market_keys SET label=?2,scope_json=?3,limit_units=?4,limit_period=?5,
-            expires_ms=?6,paused=?7,max_coefficient_ppm=?8,revision=revision+1 WHERE id=?1",
+            expires_ms=?6,paused=?7,max_coefficient_ppm=?8,allow_web_search=coalesce(?9,allow_web_search),revision=revision+1 WHERE id=?1",
         params![
             id,
             r.label,
@@ -628,7 +640,7 @@ pub(super) fn update_tx(
             r.limit_period.name(),
             r.expires_ms,
             edit.paused,
-            r.cap()
+            r.cap(),r.allow_web_search
         ],
     )?;
     audit(

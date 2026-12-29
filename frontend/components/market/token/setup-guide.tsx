@@ -16,6 +16,7 @@ export function SetupGuide({
   api,
   setApi,
   secret: suppliedKey,
+  allowWebSearch,
   statusOf,
   share,
 }: {
@@ -26,6 +27,7 @@ export function SetupGuide({
   setApi: (api: Api) => void;
   /** The buyer's key. Shown masked, copied in full. */
   secret?: string;
+  allowWebSearch?: boolean;
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
   share?: { loading: boolean; onCopied?: () => void; responsesWebsocket?: boolean; allowWebSearch?: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
@@ -44,7 +46,7 @@ export function SetupGuide({
   const connection = share?.keyFor(tool === "other" ? w("其他工具", "Other clients") : toolNames[tool]);
   const secret = connection?.secret ?? suppliedKey;
   const steps = pasteSteps(tool, {
-    baseUrl, model, key: secret || "", api, share: !!share, responsesWebsocket: share?.responsesWebsocket, allowWebSearch: share?.allowWebSearch, sampleModel: share?.sampleModel, powershell,
+    baseUrl, model, key: secret || "", api, share: !!share, responsesWebsocket: share?.responsesWebsocket, allowWebSearch: share ? share.allowWebSearch : allowWebSearch, sampleModel: share?.sampleModel, powershell,
   }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
   return (
     <div className="grid min-w-0 gap-3">
@@ -69,7 +71,9 @@ export function SetupGuide({
           );
         })}
       </div>
-      {!share && <p className={muted}>{marketSearchText(w).notice}</p>}
+      {!share && !allowWebSearch && (
+        <p className={muted}>{suppliedKey ? marketSearchText(w).notice : w("此入口当前不支持联网搜索。", "Web search is unavailable on this API.")}</p>
+      )}
       {connection?.field}
       {tool === "curl" && apis.length > 1 ? (
         <div role="group" aria-label="API" className="flex flex-wrap gap-1">
@@ -109,8 +113,10 @@ export function SetupGuide({
       ) : (
         <>
           {tool === "codex" && <p className={muted}>
-            {!share
+            {!share && !allowWebSearch
               ? w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置。把 model、model_provider 和 web_search 放在文件开头，替换同名项。", "In an existing config.toml, remove old TokenSwitch settings. Put model, model_provider and web_search at the top, replacing any existing entries.")
+              : !share
+                ? w('把 model 和 model_provider 放在 config.toml 开头。删除旧的 TokenSwitch 配置和禁用搜索的 web_search 设置。', 'Put model and model_provider at the top of config.toml. Remove old TokenSwitch settings and any web_search setting that disables search.')
               : model
                 ? w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model 和 model_provider 两行放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model and model_provider at the very top.")
                 : w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model_provider 放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model_provider at the very top.")}

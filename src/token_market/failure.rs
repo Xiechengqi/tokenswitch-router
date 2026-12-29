@@ -55,11 +55,7 @@ pub(super) fn provider(
         | "account_disabled"
         | "tokenswitch_rate_limited"
         | "tokenswitch_auth_error" => (Effect::Account, "account_unavailable"),
-        "invalid_model"
-        | "model_not_found"
-        | "model_not_supported"
-        | "model_access_denied"
-        | "model_not_in_accessible_catalog" => (Effect::Denied, "model_denied"),
+        _ if crate::models::is_model_denied_code(code) => (Effect::Denied, "model_denied"),
         "context_length_exceeded"
         | "unsupported_feature"
         | "invalid_prompt"

@@ -426,6 +426,14 @@ fn join_error(error: tokio::task::JoinError) -> AppError {
     AppError::Internal(format!("derive owner-price tariff failed: {error}"))
 }
 
+pub(crate) fn market_resources(
+    conn: &Connection,
+) -> Result<Option<Arc<PricingSnapshot>>, AppError> {
+    GlobalBase::read(conn, RESOURCE)?
+        .map(|b| b.snapshot())
+        .transpose()
+}
+
 /// Use the price actually activated by the installation, including any overlay.
 pub(crate) fn active_resources(
     conn: &Connection,
