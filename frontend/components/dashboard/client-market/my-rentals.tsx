@@ -205,7 +205,7 @@ function RentalCard({
     })
     : move.moved ? t("clientMarket.mine.status.active")
     : disconnected && active ? t("workspace.offline")
-    : active && !ready ? t("lease.unavailable")
+    : active && !ready && !move.blocked ? t("lease.unavailable")
     : reclaimAt
     ? t("clientMarket.mine.status.reclaim", { date: date(reclaimAt) })
     : starting
@@ -218,7 +218,7 @@ function RentalCard({
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
   const change = leaseChangeText(lease.change, locale, t, "buyer", lease.outage?.exitFree);
-  const tone = change || outage || reclaimAt || leaving || (active && (!ready || disconnected)) ? "attention" : starting ? "pending" : "good";
+  const tone = change || outage || reclaimAt || leaving || (active && ((!ready && !move.blocked) || disconnected)) ? "attention" : starting ? "pending" : "good";
   // The status line already shows the trial time left and that a rental is ending.
   const leaseTerm = clientLeaseTerm(lease);
   const term = leaseTerm?.labelKey === "clientMarket.term.trial" || leaseTerm?.labelKey === "clientMarket.term.ending"
