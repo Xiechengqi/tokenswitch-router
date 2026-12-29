@@ -96,8 +96,9 @@ export async function saveGateway(profile: Profile, app: ModelRoutingApp, ids: s
 }
 
 export function subscriptionQuota(s: Subscription, now: number) {
-  return s.status === "active" && !s.whole && !s.outage && s.resetsAtMs > now
-    ? dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) : "normal";
+  if (s.status !== "active" || s.whole || !(s.resetsAtMs > now)) return "normal";
+  const quota = dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd);
+  return !s.outage || (s.overflow?.accountLimited && quota === "exhausted") ? quota : "normal";
 }
 
 export function needsAttention(s: Subscription, now: number) {

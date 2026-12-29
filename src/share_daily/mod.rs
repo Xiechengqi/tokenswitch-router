@@ -318,6 +318,7 @@ struct Sub {
     whole: bool,
     overflow_key: Option<String>,
     overflow_outage: bool,
+    overflow_account: bool,
     sold: Option<String>,
     content_state: Option<String>,
     confirmed_changes: Option<String>,
@@ -332,7 +333,7 @@ const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_
     period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
     exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id,overflow_outage,\
     sold_json,content_state_json,confirmed_changes_json,period_days,next_period_days,\
-    EXISTS(SELECT 1 FROM share_daily_pool_members m WHERE m.subscription_id=share_daily_subscriptions.id),allow_web_search";
+    EXISTS(SELECT 1 FROM share_daily_pool_members m WHERE m.subscription_id=share_daily_subscriptions.id),allow_web_search,overflow_account";
 
 fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
     Ok(Sub {
@@ -371,6 +372,7 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
         next_days: r.get(32)?,
         pooled: r.get(33)?,
         allow_web_search: r.get(34)?,
+        overflow_account: r.get(35)?,
     })
 }
 

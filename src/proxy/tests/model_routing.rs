@@ -1,6 +1,7 @@
 use super::*;
 use crate::models::UserModelRouteInput;
 
+mod account;
 mod agent_layers;
 mod answers;
 mod codex_catalog;

@@ -67,6 +67,7 @@
   "buyer": {
     "account": { "zh": "车主的账号暂时不可用", "en": "The seller's account is temporarily unavailable" },
     "quota": { "zh": "账号额度用完", "en": "The seller's account is out of quota" },
+    "official": { "zh": "卖家账号的官方限额用完", "en": "The seller's account hit its official limit" },
     "offline": { "zh": "车主的设备离线", "en": "The seller's device is offline" }
   },
   "quotaRecovery": { "zh": "，预计 {at} 恢复", "en": ". Service should resume at {at}" },
@@ -85,6 +86,18 @@
   "buyerOffline": {
     "zh": ["{share} 卖家设备离线", "{action}。停服期间按分钟自动退款，当天结束后结算。"],
     "en": ["{share} seller offline", "{action} Downtime is refunded by the minute at the end of each UTC day."]
+  },
+  "buyerLimit": {
+    "zh": ["{share} 卖家账号的限额用完", "{reason}。{action}。停用期间按时长自动退款，当天结束后结算。"],
+    "en": ["The seller's account for {share} hit its official limit", "{reason}. {action} Downtime refunds settle at the end of each UTC day."]
+  },
+  "continueLimit": {
+    "zh": "已自动按量继续，今天最多 ${limit}，恢复后自动用回包月",
+    "en": "Pay-as-you-go started automatically with a ${limit} limit today. Your subscription resumes when the limit resets."
+  },
+  "enableLimit": {
+    "zh": "打开按量继续，程序不停",
+    "en": "Turn on pay-as-you-go to keep your program running."
   },
   "continue": {
     "zh": "已自动按量继续，今天最多 ${limit}，恢复后自动用回包月",
