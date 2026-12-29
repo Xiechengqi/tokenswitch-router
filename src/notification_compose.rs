@@ -139,6 +139,18 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
             return;
         }
         "router_task_stopped" => return,
+        crate::entry_health::KIND => {
+            let (zh, en) = entry_address(trigger);
+            copy.summary_zh = format!("{zh} 已恢复。");
+            copy.summary_en = format!("{en} is reachable again.");
+            if let Some(secs) = facts["outageSecs"].as_u64().or(duration) {
+                let (zh, en) = alert_duration(secs);
+                copy.summary_zh.push_str(&format!("中断了{zh}。"));
+                copy.summary_en
+                    .push_str(&format!(" The outage lasted {en}."));
+            }
+            return;
+        }
         "platform_email_failing" => {
             copy.summary_zh = "Resend 已重新接收平台邮件。".into();
             copy.summary_en = "Resend is accepting platform email again.".into();
@@ -292,6 +304,7 @@ pub(crate) fn task_names(name: &str) -> (&str, &str) {
         "Free Share protection" => ("免费 Share 保护", name),
         "request moderation" => ("请求审核", "Request moderation"),
         "route health probe" => ("路由健康检查", "Route health checks"),
+        "public entry probe" => ("公网访问检查", "Public address checks"),
         "Share runtime refresh" => ("Share 状态更新", name),
         "Share catalog refresh" => ("Share 目录更新", name),
         "Share model health" => ("Share 模型健康检查", name),
@@ -361,6 +374,21 @@ fn exit_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
     }
 }
 
+fn entry_address(facts: &serde_json::Value) -> (String, String) {
+    let (zh, en) = match facts["entry"].as_str() {
+        Some("web") => ("主站", "Main site"),
+        Some("api") => ("API", "API"),
+        Some("share") => ("Share", "Share"),
+        _ => ("公网地址", "Public address"),
+    };
+    if let Some(address) = facts["address"].as_str()
+        && crate::metrics::alert_label(address.trim_start_matches("*.")).is_some()
+    {
+        return (format!("{zh} {address}"), format!("{en} {address}"));
+    }
+    (zh.into(), en.into())
+}
+
 // Only display our own descriptions, never a provider string from the facts.
 fn email_reason(
     facts: &serde_json::Value,
@@ -425,17 +453,22 @@ fn alert_action(
         let (zh, en) = email_action(entry, facts);
         return (Some(zh), Some(en));
     }
+    if entry.kind == crate::entry_health::KIND {
+        let (_, _, zh, en) =
+            notification_kinds::entry_reason(facts["reason"].as_str().unwrap_or_default());
+        return (Some(zh.into()), Some(en.into()));
+    }
     (
         entry.copy.action_zh.map(str::to_owned),
         entry.copy.action_en.map(str::to_owned),
     )
 }
 
-// The bell and event history have only a summary. Preserve their inline email advice.
+// The bell and event history have only a summary. Keep essential advice inline.
 pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let mut copy = incident_copy(kind, title, state, facts);
     let actions = (copy.action_zh.take(), copy.action_en.take());
-    if kind == "platform_email_failing"
+    if matches!(kind, "platform_email_failing" | crate::entry_health::KIND)
         && let (Some(zh), Some(en)) = actions
     {
         copy.summary_zh.push_str(&zh);
@@ -870,6 +903,27 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
                 append_worst(&mut copy, &facts["worst"], failed);
             }
         }
+    } else if kind == crate::entry_health::KIND {
+        if let (Some(entry), Some(since)) = (
+            entry,
+            facts["since"]
+                .as_i64()
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0)),
+        ) {
+            let (address_zh, address_en) = entry_address(facts);
+            let reason = facts["reason"].as_str().unwrap_or_default();
+            let (zh, en, _, _) = notification_kinds::entry_reason(reason);
+            let status = facts["httpStatus"]
+                .as_u64()
+                .filter(|s| reason == "http" && (100..=599).contains(s))
+                .map(|s| format!(" (HTTP {s})"))
+                .unwrap_or_default();
+            let mut data = serde_json::json!({"address":address_zh, "since":since.format("%Y-%m-%d %H:%M UTC").to_string(), "reason":format!("{zh}{status}")});
+            copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, &data);
+            data["address"] = address_en.into();
+            data["reason"] = format!("{en}{status}").into();
+            copy.summary_en = notification_kinds::fill(entry.copy.summary_en, &data);
+        }
     } else if kind == "platform_email_failing" {
         if let (Some(entry), Some(since), Some(count)) = (
             entry,
@@ -1122,6 +1176,7 @@ impl ComposedNotice {
                     "llm_target_failing"
                         | "token_model_unavailable"
                         | "platform_email_failing"
+                        | crate::entry_health::KIND
                         | "router_unexpected_exit"
                         | "router_task_stopped"
                 ) {
@@ -1904,6 +1959,60 @@ mod tests {
         assert_eq!(done.summary_zh, "充值对账已恢复。");
         assert_eq!(done.summary_en, "Top-up reconciliation is running again.");
         assert!(done.action_en.is_none() && done.action_zh.is_none());
+    }
+
+    #[test]
+    fn entry_notices_name_the_address_and_give_safe_advice_in_both_languages() {
+        let kind = crate::entry_health::KIND;
+        for (reason, zh, en) in [
+            ("dns", "域名是否到期", "domain expiry"),
+            ("tls", "续期证书", "Renew the certificate"),
+            ("connect", "443 端口", "port 443"),
+            ("timeout", "443 端口", "port 443"),
+            ("http", "回源设置", "origin settings"),
+            ("wrong_server", "旧服务器", "old server"),
+            ("router_busy", "服务器负载", "server load"),
+        ] {
+            let facts = json!({"entry":"api","address":"api.example:8443","since":1767225600,
+                "reason":reason,"httpStatus":502,"error":"raw_network_failure","nonce":"private_value"});
+            let notice = run_notice(kind, "firing", facts.clone());
+            assert_eq!(notice.level, NoticeLevel::Action);
+            assert!(notice.facts.is_empty());
+            assert!(notice.action_zh.unwrap().contains(zh));
+            assert!(notice.action_en.unwrap().contains(en));
+            let copy = alert_copy(kind, "", "firing", &facts);
+            assert!(copy.summary_zh.contains(zh));
+            assert!(copy.summary_en.contains(en));
+            for text in [copy.summary_zh, copy.summary_en] {
+                assert!(text.contains("API api.example:8443"));
+                assert!(text.contains("2026-01-01 00:00 UTC"));
+                assert_eq!(text.contains("HTTP 502"), reason == "http");
+                for private in [
+                    kind,
+                    "raw_network_failure",
+                    "private_value",
+                    "wrong_server",
+                    "router_busy",
+                    "httpStatus",
+                ] {
+                    assert!(!text.contains(private));
+                }
+            }
+        }
+        let resolved = run_notice(
+            kind,
+            "resolved",
+            json!({
+                "outageSecs":180, "durationSecs":150, "trigger":{"entry":"share","address":"*.example.com"}
+            }),
+        );
+        assert!(
+            resolved
+                .summary_zh
+                .contains("Share *.example.com 已恢复。中断了3 分钟")
+        );
+        assert!(resolved.summary_en.contains("The outage lasted 3 minutes."));
+        assert!(resolved.action_en.is_none() && resolved.action_zh.is_none());
     }
 
     #[test]

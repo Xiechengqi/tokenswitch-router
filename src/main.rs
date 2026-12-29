@@ -23,6 +23,7 @@ mod debug_capture;
 mod dynamic_settings;
 mod email_health;
 mod embed_usage;
+mod entry_health;
 mod error;
 mod fd;
 mod federation;
@@ -215,7 +216,8 @@ async fn run() -> Result<()> {
     }
     let _process_lock = crate::process_lock::ProcessLock::acquire(&config.data_dir)?;
     let _log_worker = log_queue.start(&config.data_dir);
-    let metrics = MetricsRegistry::new(config.metrics.clone());
+    let entries = entry_health::EntryHealth::new(&config);
+    let metrics = MetricsRegistry::with_entries(config.metrics.clone(), entries.clone());
     let background_task_health = metrics.run_health.clone();
     let run = background_task_health
         .start(&config.data_dir, metrics.store())
@@ -744,6 +746,17 @@ async fn run() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         },
     );
+    let entry_task = entries.map(|entries| {
+        spawn_background_task(
+            "public entry probe",
+            background_task_health.clone(),
+            entries.run(
+                config.web_origin(),
+                config.tunnel_url("api"),
+                config.api_addr,
+            ),
+        )
+    });
     let probe_task = spawn_background_task(
         "route health probe",
         background_task_health.clone(),
@@ -1233,6 +1246,9 @@ async fn run() -> Result<()> {
     if let Some(task) = database_sync_task {
         background_tasks.push(("database sync", task));
     }
+    if let Some(task) = entry_task {
+        background_tasks.push(("public entry probe", task));
+    }
     if let Some(task) = ssh {
         background_tasks.push(("ssh", task));
     }
@@ -1427,34 +1443,45 @@ async fn run_route_health_probe_cycle(
     reconnect_grace: Duration,
     router_epoch: &str,
 ) -> Result<()> {
-    stream::iter(store.list_share_route_targets().await?.into_iter().map(|target| async move {
-        let (status, reason) = match proxy
-            .route_availability(&target.subdomain, reconnect_grace)
-            .await
-            .map(|snapshot| snapshot.state)
-        {
-            Some(RouteAvailability::Active) => {
-                let Some(result) = share_route_probe::observe(store, proxy, config, &target).await else {
-                    return; // The target rotated while this check was in flight.
-                };
-                result
+    let reasons = stream::iter(store.list_share_route_targets().await?.into_iter().map(
+        |target| async move {
+            let (status, reason) = match proxy
+                .route_availability(&target.subdomain, reconnect_grace)
+                .await
+                .map(|snapshot| snapshot.state)
+            {
+                Some(RouteAvailability::Active) => {
+                    let Some(result) =
+                        share_route_probe::observe(store, proxy, config, &target).await
+                    else {
+                        return None; // The target rotated while this check was in flight.
+                    };
+                    result
+                }
+                Some(RouteAvailability::Reconnecting) => {
+                    (RouteHealthStatus::Unknown, "route_reconnecting")
+                }
+                Some(RouteAvailability::Offline) => (RouteHealthStatus::Unhealthy, "route_offline"),
+                None => (RouteHealthStatus::Unknown, "route_not_hydrated"),
+            };
+            if let Err(err) = store
+                .record_share_route_health(&target.share_id, status, reason, router_epoch)
+                .await
+            {
+                tracing::warn!(share_id = %target.share_id, "record route health failed: {err}");
             }
-            Some(RouteAvailability::Reconnecting) => {
-                (RouteHealthStatus::Unknown, "route_reconnecting")
-            }
-            Some(RouteAvailability::Offline) => (RouteHealthStatus::Unhealthy, "route_offline"),
-            None => (RouteHealthStatus::Unknown, "route_not_hydrated"),
-        };
-        if let Err(err) = store
-            .record_share_route_health(&target.share_id, status, reason, router_epoch)
-            .await
-        {
-            tracing::warn!(share_id = %target.share_id, "record route health failed: {err}");
-        }
-    }))
+            Some(reason)
+        },
+    ))
     .buffer_unordered(ROUTE_HEALTH_PROBE_CONCURRENCY)
     .collect::<Vec<_>>()
     .await;
+    if let Some(entries) = &metrics.entry_health {
+        entries.record_shares(
+            reasons.into_iter().flatten(),
+            chrono::Utc::now().timestamp(),
+        );
+    }
     let client_targets = store.list_client_tunnel_route_targets().await?;
     stream::iter(client_targets.into_iter().map(|target| async move {
         let (status, reason) = match proxy

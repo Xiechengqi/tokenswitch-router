@@ -8,17 +8,17 @@ use std::time::Duration;
 
 /// Never follow redirects with installation credentials. Direct checks
 /// must reach the local listener even on a host with an HTTP proxy set.
+pub(crate) fn http_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .user_agent("tokenswitch-router/0.1 route-probe")
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+}
+
 pub(crate) fn http() -> Result<&'static Client, crate::error::AppError> {
     static CLIENT: std::sync::OnceLock<Result<Client, reqwest::Error>> = std::sync::OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .user_agent("tokenswitch-router/0.1 route-probe")
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .timeout(Duration::from_secs(5))
-                .build()
-        })
+        .get_or_init(|| http_builder().timeout(Duration::from_secs(5)).build())
         .as_ref()
         .map_err(|_| {
             crate::error::AppError::ServiceUnavailable(
