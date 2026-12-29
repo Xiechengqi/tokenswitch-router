@@ -20,6 +20,7 @@ import { chainReviewText } from "@/lib/dujiaopay-review";
 import { perpayStatus } from "@/lib/perpay-review";
 import { binanceStatus } from "@/lib/binance-pay-review";
 import { topupReversalText } from "@/lib/topup-reversal";
+import { isUncreatedTopup } from "@/lib/wallet-view";
 import { cn } from "@/lib/utils";
 
 export type { LedgerFilter } from "@/lib/wallet-ledger";
@@ -283,7 +284,7 @@ export function WalletLedger({
                         href={walletTopupCheckoutHref(order.id)}>
                         <span className="line-clamp-3 min-w-0 break-words">{review ?? (status && t(status))}</span><ArrowUpRight className="size-4 shrink-0" aria-hidden />
                       </a>
-                    ) : <WalletBadge tone={order.perpay?.review ? "warning" : STATE_TONE[state]}>{order.perpay?.review ? t("perpay.review") : t(`walletPage.topupState.${state}`)}</WalletBadge>}
+                    ) : <WalletBadge tone={order.perpay?.review ? "warning" : STATE_TONE[state]}>{order.perpay?.review ? t("perpay.review") : t(`walletPage.topupState.${isUncreatedTopup(order) ? "uncreated" : state}`)}</WalletBadge>}
                   </li>
                 );
               })
