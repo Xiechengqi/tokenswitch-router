@@ -1378,6 +1378,8 @@ mod tests {
         let first = ts / 86_400_000 - 7;
         insert_profile(&c, "mp_shop", Some("private-seller"));
         daily_listing(&c, "private-seller", "shop");
+        c.execute("UPDATE shares SET subdomain=share_id", [])
+            .unwrap();
         c.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
             .unwrap();
         for buyer in ["private-a", "private-b"] {
