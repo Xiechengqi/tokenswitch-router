@@ -15,6 +15,7 @@ import { topupResult } from "@/lib/topup-report";
 import { chainReviewText } from "@/lib/dujiaopay-review";
 import { perpayStatus } from "@/lib/perpay-review";
 import { binancePaymentText, binanceReviewReason } from "@/lib/binance-pay-review";
+import { isUncreatedTopup } from "@/lib/wallet-view";
 import { isOpenTopup } from "./use-wallet-data";
 
 const ROW = "flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3 first:pt-0 last:pb-0";
@@ -78,6 +79,7 @@ export function WalletPendingActions({
           const awaiting = order.buyerView ? order.buyerView.state === "awaiting_payment" : order.status === "pending";
           const canPay = order.buyerView?.canPay ?? awaiting;
           const canClose = order.buyerView?.canClose ?? awaiting;
+          const uncreated = isUncreatedTopup(order);
           const until = order.buyerView?.payUntil ?? order.autoCloseAt;
           const payment = order.binancePayments?.find(p => p.state === "review");
           const review = perpayStatus(order, t) ?? chainReviewText(order, t);
@@ -87,14 +89,14 @@ export function WalletPendingActions({
               <div className="grid min-w-0 gap-0.5">
                 <p className="flex items-center gap-2 text-sm font-semibold tabular-nums">
                   {awaiting ? <span aria-hidden className="size-2 rounded-full bg-accent pulse-dot" /> : <Clock3 className="size-4 text-muted-foreground" aria-hidden />}
-                  {t(awaiting ? "walletPage.topupAwaiting" : reviewing ? "walletPage.topupReviewing" : "walletPage.topupConfirming", { amount })}
+                  {t(awaiting ? "walletPage.topupAwaiting" : reviewing ? "walletPage.topupReviewing" : uncreated ? "walletPage.topupUncreated" : "walletPage.topupConfirming", { amount })}
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {payment ? [t(binanceReviewReason(payment.reason)), binancePaymentText(payment, t)].join(" · ")
-                    : review ? review : awaiting && until ? t("walletPage.topupAwaitingUntil", { time: time(until) }) : t(reviewing ? "walletPage.topupReviewingNote" : "walletPage.topupConfirmingNote")}
+                    : review ? review : awaiting && until ? t("walletPage.topupAwaitingUntil", { time: time(until) }) : t(reviewing ? "walletPage.topupReviewingNote" : uncreated ? "walletPage.topupUncreatedNote" : "walletPage.topupConfirmingNote")}
                 </p>
               </div>
-              {awaiting ? (
+              {awaiting || (uncreated && !review && !reviewing) ? (
                 <div className="flex flex-wrap gap-1">
                   {canPay ? (
                     <a className={LINK_BUTTON} href={walletTopupCheckoutHref(order.id)} target="_blank" rel="noopener noreferrer">
@@ -143,7 +145,7 @@ export function WalletPendingActions({
       <ConfirmAlertDialog
         open={!!closing}
         title={t("walletPage.closeTitle")}
-        description={t("walletPage.closeBody")}
+        description={t(closing && isUncreatedTopup(closing) ? "walletPage.closeUncreatedBody" : "walletPage.closeBody")}
         confirmLabel={t("walletPage.closeTopup")}
         cancelLabel={t("common.cancel")}
         tone="warning"

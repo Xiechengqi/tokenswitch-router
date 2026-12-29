@@ -8,6 +8,11 @@ export function isOpenTopup(order: MarketWalletTopup) {
   return !["credited", "expired", "cancelled"].includes(order.status) && !order.buyerAbandonedAt;
 }
 
+/** The gateway never confirmed this top-up, so there is no address to pay yet. */
+export function isUncreatedTopup(order: Pick<MarketWalletTopup, "status">) {
+  return order.status === "create_unknown";
+}
+
 /** Dollars and cents from ledger units (86,400 per cent), for an amount field. */
 export function unitsToDollarInput(raw: string) {
   let units = 0n;

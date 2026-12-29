@@ -543,7 +543,7 @@ export default {
  "marketWallet.payability.payment_processing": "付款可能正在处理，请勿再次支付此订单。",
  "marketWallet.paymentMethod": "支付方式",
  "marketWallet.paymentTabBlocked": "浏览器拦截了支付新标签页。",
- "marketWallet.pendingLimit": "已有 3 笔充值正在进行。请先查看下方状态，再发起新充值。",
+ "marketWallet.pendingLimit": "已有 3 笔充值正在进行。请先付完或关掉其中一笔，再发起新充值。",
  "marketWallet.quotingTotal": "计算中",
  "marketWallet.renewal.auto": "从钱包自动续费",
  "marketWallet.renewal.chargeOn": "{date} 自动扣 {price}",
