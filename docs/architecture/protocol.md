@@ -1646,7 +1646,7 @@ Router 每 15 秒重试执行价目发布失败，并检查目录内未来价格
 
 额度 `limitUsdMicros` 必须大于零且最多 `1000000000000000`。累计量使用整数 picos 字符串，`1 USD=10^12 picos`；每分类贡献直接为 `tokens × rateMicrosPer1m`，不先截断成美分。cache write 只有合并量时使用已证明的两档最高价并标记 `conservative`；没有可信上界则不可用。
 
-Server 在真正发上游前以 IMMEDIATE SQLite 事务校验并写入风险占用。`spent + pendingRisk >= limit` 拒绝新请求，已准入请求自然结束，可超过额度，是请求级软上限而非绝对硬上限。每个请求的风险预占有界（不再预占全部剩余额度）；普通授权的 Token 和 USD 等值额度共用可选的用户并发上限 `parallelLimit`。编辑器留空保存为 10，勾选「无限制」时省略字段。API 缺省仍表示无限制。USD 账本按实际有限值检查窗口内在途请求，超出时返回 `value_quota_busy`。市场托管 USD 车位继续执行 §7.1 的并发规则。
+Server 在发给上游前用 SQLite IMMEDIATE 事务检查额度。已用达到额度时拒绝新请求。若仅因 `spent + pendingRisk >= limit` 被挡住，返回可重试的 `value_quota_busy`。文字预占参考同一买家、授权和模型近期用量，按次费用全额预占。已放行的请求可以跑完，超出部分由卖家承担。普通授权的 Token 和 USD 模式共用可选的 `parallelLimit`。编辑器留空保存为 10，选「无限制」时省略字段，API 缺省为无限制。USD 只数当前窗口仍在跑的请求。请求结束即还名额，等回执时剩余预占最多保留 60 秒。完整收到无用量、无输出的 4xx 或 529 时立即释放预占。市场托管 USD 车位沿用 §7.1 的并发规则。
 
 **单位无关事实**：所有生成持久记录不含正文的模型、tier、Token 分类、资源与结果事实。Token 模式有价时可选冻结金额，缺价不影响 Token 请求；缺历史不能按零处理。v12 转换后的 Token grant 保留 `quotaConversionId/valueMetering`，计量起点只能向历史扩展。旧无 marker 的非 USD binding 仍按旧规则丢弃。USD 及保留的转换 binding 继续校验价目 ACK，丢失时返回 409 `value_pricing_ack_missing`，Server 重 ACK 后只重试一次。
 
@@ -1666,7 +1666,7 @@ Server 在真正发上游前以 IMMEDIATE SQLite 事务校验并写入风险占�
 | code | HTTP | 含义 |
 | --- | --- | --- |
 | `value_quota_exhausted` | 403 | 已用达到额度，带 `resetsAt`（lifetime 无） |
-| `value_quota_busy` | 429 | 金额模式并发或剩余可预占金额已满，带 `Retry-After` |
+| `value_quota_busy` | 429 | 名额满、剩余额度被预占或多次中断后用量未确认。可重试，`Retry-After` 等在跑请求时为 10 秒，等预占释放或计数回落时为 2 至 60 秒 |
 | `price_unavailable` | 503 | 当前执行模型／档位无有效价目 |
 | `quota_unavailable` | 503 | 存储、覆盖、ACK 或计量能力不可用 |
 
