@@ -48,6 +48,7 @@ import {
   type Actions,
 } from "./voucher-controls";
 import { readOrderRedeemable, redeemVoucherCardsQuietly } from "./voucher-redeem";
+import { canAppeal, decisionWait, VoucherDispute } from "./voucher-dispute";
 
 export { voucherWaiting, type VoucherWaiting };
 
@@ -220,6 +221,9 @@ export function VoucherOrders({
             needsMe(o) ? "font-medium text-amber-700" : "text-slate-600",
           )}>
             <span className="line-clamp-2" title={label}>{label}</span>
+            {admin && o.appealPending && (
+              <span className="block text-xs font-semibold text-amber-700">{t("Buyer appeal", "买家申诉")}</span>
+            )}
             {!admin && (o.sellerOverdue ?? o.stage === "seller_overdue") ? (
               <span className="block text-xs font-semibold text-rose-700">
                 {t("Overdue", "已逾期")}
@@ -553,7 +557,9 @@ function OrderView({
   const errorText = useVoucherErrorText();
   const [showHistory, setShowHistory] = React.useState(false);
   const [withdrawVersion, setWithdrawVersion] = React.useState<number | null>(null);
-  const hintId = React.useId(), checkId = React.useId();
+  const hintId = React.useId(), checkId = React.useId(), waitId = React.useId();
+  const [target, setTarget] = React.useState<"buyer" | "seller" | "both">("both");
+  const [question, setQuestion] = React.useState("");
   const [note, setNote] = React.useState(""),
     [checkedVersion, setCheckedVersion] = React.useState<number | null>(null),
     [clock, setClock] = React.useState(voucherNow);
@@ -569,7 +575,8 @@ function OrderView({
     const receipt = await work.run(
       command,
       (result) => {
-        setNote("");
+        if (command.action === "ask") setQuestion("");
+        else setNote("");
         setCheckedVersion(null);
         if (command.action === "order") {
           if (result.id !== id) onSelect(result.id);
@@ -657,6 +664,10 @@ function OrderView({
   const reviewable = ["paid", "disputed"].includes(order.state);
   const late = order.lateState === "open";
   const independent = admin && order.role === "handler";
+  const openCase = independent && (order.state === "disputed" || late);
+  const mayAppeal = !admin && canAppeal(order);
+  const wait = decisionWait(order.dispute, t);
+  const history = independent && order.history;
   const next = !admin && voucherOrderNext(order, voucherSellerWait(order, translate), t);
   const withdrawal = !admin && voucherWithdrawal(order, clock, t);
   const hint = voucherEvidenceHint(buyer, t);
@@ -696,6 +707,7 @@ function OrderView({
           </dd>
         </div>
       </dl>
+      <VoucherDispute order={order} t={t} />
       {next && (
         <p className="text-sm leading-5 tabular-nums text-slate-700">
           <strong className="me-2 font-semibold">{t("Next", "接下来")}</strong>{next}
@@ -716,12 +728,21 @@ function OrderView({
         </p>
       )}
       {admin && order.parties && (
-        <dl className="grid gap-1 text-sm text-slate-700">
+        <dl className="grid min-w-0 gap-1 text-sm text-slate-700 wrap-anywhere">
           <div>
             {t("Buyer", "买家")} · {order.parties.buyer}
+            {history && <dd className="text-xs leading-5 tabular-nums text-slate-600">
+              {t(`90 days: ${history.bought} purchases · 24 hours: ${history.unpaid} unpaid · Prior false payments: ${history.falsePayments}`,
+                `近 90 天成交 ${history.bought} 笔 · 近 24 小时未付款 ${history.unpaid} 次 · 以往虚假付款 ${history.falsePayments} 次`)}
+            </dd>}
           </div>
           <div>
             {t("Seller", "卖家")} · {order.parties.seller}
+            {history && <dd className="text-xs leading-5 tabular-nums text-slate-600">
+              {t(`90 days: ${history.sold} sales`, `近 90 天成交 ${history.sold} 笔`)}
+              {history.onTimePercent != null && t(` · On time: ${Math.round(history.onTimePercent)}%`, ` · 按时交卡率 ${Math.round(history.onTimePercent)}%`)}
+              {t(` · Prior awards to buyers: ${history.awardsToBuyer}`, ` · 以往判给买家 ${history.awardsToBuyer} 次`)}
+            </dd>}
           </div>
         </dl>
       )}
@@ -873,14 +894,36 @@ function OrderView({
           </p>
         </section>
       )}
-      {(reviewable ||
-        late ||
-        (independent && order.restricted)) && (
+      {openCase && (
+        <div className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">
+          <label className="grid min-w-0 gap-1.5 font-medium">
+            {t("Question for the parties", "向当事人提问")}
+            <textarea className={cn(field, "font-normal")} rows={2} maxLength={800} value={question}
+              onChange={e => setQuestion(e.target.value)} />
+          </label>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <select className={cn(field, "h-9 w-auto max-w-full")} aria-label={t("Ask", "提问对象")} value={target}
+              onChange={e => setTarget(e.target.value as typeof target)}>
+              <option value="both">{t("Both parties", "双方")}</option>
+              <option value="buyer">{t("Buyer", "买家")}</option>
+              <option value="seller">{t("Seller", "卖家")}</option>
+            </select>
+            <Button size="sm" variant="outline" className={actionButton}
+              isDisabled={work.busy || !question.trim() || (order.dispute?.questionCount ?? 0) >= 10}
+              onPress={() => void write({ action: "ask", orderId: id, version: order.version, target, question: question.trim() })}>
+              {t("Send question", "发送提问")}
+            </Button>
+            <span className="text-xs tabular-nums text-slate-600">{t("Questions sent", "已提问")} {order.dispute?.questionCount ?? 0}/10</span>
+          </div>
+        </div>
+      )}
+      {((!admin && (reviewable || late || mayAppeal)) || openCase || (independent && order.restricted)) && (
         <label className="grid min-w-0 gap-1.5 text-sm font-medium text-slate-700">
-          {t("Evidence or explanation", "凭据或说明")}
+          {mayAppeal ? t("Appeal reason (one submission only)", "申诉理由（只能提交一次）")
+            : admin ? t("Reason for the decision", "处理理由") : t("Evidence or explanation", "凭据或说明")}
           <textarea
             maxLength={800}
-            placeholder={admin ? undefined : hint.field}
+            placeholder={admin || mayAppeal ? undefined : hint.field}
             rows={3}
             className={cn(field, "py-2 font-normal")}
             value={note}
@@ -946,7 +989,16 @@ function OrderView({
           )}
         </div>
       )}
+      {openCase && wait.text && (
+        <p id={waitId} className="text-sm leading-5 tabular-nums text-amber-800">{wait.text}</p>
+      )}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {mayAppeal && (
+          <Button size="sm" variant="outline" className={actionButton} isDisabled={work.busy || !note.trim()}
+            onPress={() => handle("appeal")}>
+            {t("Appeal purchase restriction", "申诉购买限制")}
+          </Button>
+        )}
         {!admin && buyer && awaiting && (
           <>
             <Button
@@ -1022,7 +1074,8 @@ function OrderView({
               size="sm"
               variant="outline"
               className={actionButton}
-              isDisabled={!confirmed || !note.trim()}
+              isDisabled={!confirmed || !note.trim() || !!wait.seller}
+              aria-describedby={wait.seller ? waitId : undefined}
               onPress={() => resolve("deliver")}
             >
               {t("Award cards to buyer", "裁决交付买家")}
@@ -1031,7 +1084,8 @@ function OrderView({
               size="sm"
               variant="outline"
               className={actionButton}
-              isDisabled={!confirmed || !note.trim()}
+              isDisabled={!confirmed || !note.trim() || !!wait.buyer}
+              aria-describedby={wait.buyer ? waitId : undefined}
               onPress={() => resolve("return")}
             >
               {t("Return cards to seller", "裁决归还卖家")}
@@ -1040,7 +1094,8 @@ function OrderView({
               size="sm"
               variant="outline"
               className={actionButton}
-              isDisabled={!confirmed || !note.trim()}
+              isDisabled={!confirmed || !note.trim() || !!wait.buyer}
+              aria-describedby={wait.buyer ? waitId : undefined}
               onPress={() => resolve("falsePayment")}
             >
               {t(
@@ -1070,6 +1125,12 @@ function OrderView({
             onPress={() => resolve("clearRestriction")}
           >
             {t("Correct buyer restriction", "更正买家限制")}
+          </Button>
+        )}
+        {independent && order.restricted && order.appealPending && (
+          <Button size="sm" variant="outline" className={actionButton} isDisabled={!confirmed || !note.trim()}
+            onPress={() => resolve("uphold")}>
+            {t("Uphold decision", "维持原判")}
           </Button>
         )}
       </div>

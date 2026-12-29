@@ -5,6 +5,7 @@ import { Check, Copy, Loader2, Minus, Plus } from "lucide-react";
 import { Button, toast } from "@heroui/react";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ApiError } from "@/lib/api";
 import {
   faceLabel,
   money,
@@ -70,6 +71,7 @@ const orderDone: Record<string, [string, string]> = {
   withdraw: ["Payment report withdrawn", "已撤回付款声明"],
   deliver: ["Cards delivered", "卡密已交付"],
   dispute: ["Dispute opened", "已发起争议"],
+  appeal: ["Appeal submitted", "已提交申诉"],
   note: ["Evidence added", "已补充说明"],
   late: ["Late payment reported", "已报告迟到付款"],
 };
@@ -85,6 +87,8 @@ function successText(
       `已将 ${money(receipt.creditedMinor)} 兑入平台余额`,
     );
   switch (command.action) {
+    case "ask":
+      return t("Question sent", "已发送提问");
     case "issue":
       return command.listMultiplierBps
         ? t(
@@ -143,10 +147,12 @@ export function useVoucherActions(actor: string, admin = false) {
   const alive = React.useRef(true);
   const [busy, setBusy] = React.useState(false);
   const [error, setErrorText] = React.useState("");
+  const [refusedOrder, setRefusedOrder] = React.useState<string>();
   /** Where the error belongs: "" on the page, or a `scope` passed to `run`
    * (an order shows its own failure beside it). */
   const [errorScope, setErrorScope] = React.useState("");
   const setError = React.useCallback((message: string) => {
+    setRefusedOrder(undefined);
     setErrorText(message);
     setErrorScope("");
   }, []);
@@ -192,6 +198,9 @@ export function useVoucherActions(actor: string, admin = false) {
       if (alive.current) {
         setErrorText(errorText(e));
         setErrorScope(options?.scope ?? "");
+        if (e instanceof ApiError && e.code === "VOUCHER_BUYER_RESTRICTED"
+          && e.details?.reason === "falsePayment" && typeof e.details.orderId === "string")
+          setRefusedOrder(e.details.orderId);
       }
     } finally {
       lock.current = false;
@@ -218,6 +227,7 @@ export function useVoucherActions(actor: string, admin = false) {
     busy,
     error,
     errorScope,
+    refusedOrder,
     revision,
     pulse,
     beat,
@@ -658,6 +668,11 @@ const statuses: Record<string, [string, string]> = {
   late: ["Late payment reported", "已报告迟到付款"],
   lateClosed: ["Late payment case closed", "迟付案件已结案"],
   clearRestriction: ["Restriction cleared", "已解除限制"],
+  askedBuyer: ["Question for the buyer", "向买家提问"],
+  askedSeller: ["Question for the seller", "向卖家提问"],
+  askedBoth: ["Question for both parties", "向双方提问"],
+  appealed: ["Buyer appeal", "买家申诉"],
+  upheld: ["Decision upheld", "维持原判"],
   falsePayment: ["False payment confirmed", "已核实虚假付款"],
   escalated: ["Overdue payment escalated", "逾期付款已转入争议"],
 };

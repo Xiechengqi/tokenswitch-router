@@ -2,7 +2,7 @@ import { ApiError } from "@/lib/api";
 import { messages, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { formatMinorUsd, topupBounds } from "@/lib/market-wallet-money";
 import { passwordLimitText, retrySeconds } from "@/lib/password-limit";
-import { faceLabel, money, voucherReopenReason } from "@/lib/voucher-text";
+import { faceLabel, money, voucherDecisionWait, voucherReopenReason } from "@/lib/voucher-text";
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
 
@@ -161,6 +161,13 @@ function codedErrorText(
   e: ApiError,
   t: (en: string, zh: string) => string,
 ): string | undefined {
+  if (e.code === "VOUCHER_QUESTION_LIMIT") return t("This order already has 10 questions.", "这笔订单已提问 10 次。");
+  if (e.code === "VOUCHER_DECISION_TOO_EARLY") {
+    const { role, dueAt } = e.details ?? {};
+    return (role === "buyer" || role === "seller") && typeof dueAt === "string" && Number.isFinite(Date.parse(dueAt))
+      ? voucherDecisionWait(role, dueAt, t)
+      : t("Wait for a reply or the deadline before deciding.", "请等对方回应或期限届满后再裁决。");
+  }
   if (e.code === "VOUCHER_REOPEN_BLOCKED") return voucherReopenReason(e.details?.reason, t);
   if (e.code === "VOUCHER_REOPEN_STOCK") {
     const n = e.details?.missingCards, face = e.details?.faceMinor;

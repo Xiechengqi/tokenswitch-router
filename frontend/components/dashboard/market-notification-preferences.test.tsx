@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { interpolate, type AppLocale } from "@/lib/i18n";
 import { messages } from "@/lib/i18n-all";
-import { MarketNotificationPreferenceRows } from "./market-notification-preferences";
+import type { MarketNotificationPreference as Preference } from "@/lib/market-wallet-api";
+import { groupPreferences, groupState, preferenceUpdates, savePreferences } from "@/lib/notification-preferences";
+import { MarketNotificationPreferencePanel, MarketNotificationPreferenceRows } from "./market-notification-preferences";
 import { EmailIssueNotice, TelegramBindingNotice } from "./notification-channel-notices";
 import type { MessageKey } from "@/lib/i18n";
 
@@ -90,5 +93,176 @@ test("in-app-only preferences have a label and no switch in either language", ()
     }
     assert.match(row("share_daily_failed", false), /role="switch"/);
     assert.match(row("share_daily_private_use", false, true), /disabled/);
+  }
+});
+
+function preference(eventKind: string, enabled = true): Preference {
+  return { eventKind, enabled, mandatory: false, inAppOnly: false };
+}
+
+// The preferences response at b2fda1e1, independent of the UI's group definitions.
+const optional = [
+  "market_access_requested", "market_access_approved", "market_access_rejected", "market_alert_matched",
+  "market_sold", "seller_income_week", "market_maintenance", "share_daily_listing_idle",
+  "share_daily_failed", "share_daily_renewal", "share_daily_paused", "share_daily_ended",
+  "share_daily_declined", "share_daily_exit_available", "share_daily_refunded", "share_daily_down",
+  "share_daily_back", "share_daily_quota_low", "share_daily_quota_used", "share_daily_self_use",
+  "share_pool_reached", "share_pool_bound", "share_pool_failed", "client_lease_down",
+  "client_lease_back", "client_lease_exit_free", "client_lease_changed", "client_price_changed",
+  "client_ai_unreachable", "wallet_low_runway", "share_quota_low", "share_quota_exhausted",
+  "renewal_upcoming_shortfall", "token_offer_changed", "token_listing_stopped", "token_listing_resumed",
+  "token_source_expiring", "token_source_verified", "token_source_declined", "token_balance_low",
+  "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_price_blocked", "token_price_up",
+].map((kind) => preference(kind));
+const mandatory = [
+  "token_claim", "token_restricted", "token_released", "token_dismissed",
+  "token_refunded", "token_matured", "token_unlist_failed", "share_daily_changed",
+  "share_daily_renewal_short", "share_daily_claim", "share_daily_private_use", "voucher_order_updated",
+  "voucher_card_redeemed", "voucher_seller_changed", "wallet_transfer_return_requested", "wallet_transfer_return_resolved",
+  "wallet_passkey_registered", "wallet_passkey_recovery", "share_termination_updated", "client_price_increase",
+  "client_lease_expiring", "client_termination_claim", "client_termination_settled", "commission_policy_changed",
+  "finance_hold", "wallet_transfer_sent", "wallet_transfer_received", "wallet_transfer_pending",
+  "wallet_transfer_cancelled", "topup_credited_received", "topup_refunded", "topup_duplicate_payment",
+  "topup_credited", "topup_review_required", "topup_payment_not_found", "topup_reversed",
+  "contract_suspended", "service_status_summary", "contract_resumed", "contract_terminating_soon",
+  "contract_terminated", "dispute_resolved", "earnings_held", "earnings_released",
+  "usage_high", "secret_exposed", "login_password_changed",
+].map((kind) => ({ ...preference(kind), mandatory: true }));
+const inAppOnly = ["share_daily_started", "share_daily_sold"].map((kind) => ({ ...preference(kind), inAppOnly: true }));
+const all = [...inAppOnly, ...optional, ...mandatory];
+
+test("the nine groups contain all 45 switches once and keep locked rows separate", () => {
+  const { groups, always } = groupPreferences(all);
+  assert.deepEqual(groups.map(({ id, items }) => [id, items.length]), [
+    ["outage", 7], ["sales", 3], ["usage", 4], ["balance", 6], ["subscriptions", 9],
+    ["client", 3], ["token_price", 2], ["listing", 7], ["requests", 4],
+  ]);
+  const kinds = (items: Preference[]) => items.map((item) => item.eventKind).sort();
+  assert.deepEqual(kinds(groups.flatMap((g) => g.items)), kinds(optional));
+  assert.deepEqual(groups.filter((g) => !g.bell).map((g) => g.id), ["outage", "sales"]);
+  assert.deepEqual(always, [...mandatory, ...inAppOnly]);
+  assert.deepEqual(preferenceUpdates(always), []);
+});
+
+test("only returned switches appear and unknown switches come last", () => {
+  const unseen = preference("future_notice");
+  const price = preference("token_price_up");
+  const locked = { ...preference("share_daily_down"), mandatory: true };
+  const { groups, always } = groupPreferences([unseen, locked, price]);
+  assert.deepEqual(groups.map(({ id, items }) => [id, items]), [["token_price", [price]], ["other", [unseen]]]);
+  assert.deepEqual(always, [locked]);
+});
+
+test("a partially enabled group is on and only enabled entries need to change", () => {
+  const first = "token_price_blocked";
+  const second = "token_price_up";
+  const on = [preference(first), preference(second)];
+  const mixed = [preference(first, false), preference(second)];
+  const off = [preference(first, false), preference(second, false)];
+  assert.deepEqual(groupState(on), { enabled: true, off: 0 });
+  assert.deepEqual(groupState(mixed), { enabled: true, off: 1 });
+  assert.deepEqual(groupState(off), { enabled: false, off: 2 });
+  assert.deepEqual(preferenceUpdates(on), [first, second].map((eventKind) => ({ eventKind, enabled: false })));
+  assert.deepEqual(preferenceUpdates(mixed), [{ eventKind: second, enabled: false }]);
+  assert.deepEqual(preferenceUpdates(off), [first, second].map((eventKind) => ({ eventKind, enabled: true })));
+});
+
+test("one failed batch restores the mixed group and a single switch uses the full server response", async () => {
+  const group = [preference("market_sold"), preference("seller_income_week", false), preference("share_daily_listing_idle")];
+  const other = preference("token_price_up");
+  const before = [...group, other];
+  let current = before;
+  const show = (items: Preference[]) => { current = items; };
+  let calls = 0;
+  await assert.rejects(savePreferences(before, group, show, async (updates) => {
+    calls++;
+    assert.deepEqual(updates, [
+      { eventKind: "market_sold", enabled: false },
+      { eventKind: "share_daily_listing_idle", enabled: false },
+    ]);
+    assert.deepEqual(current.map((item) => item.enabled), [false, false, false, true]);
+    throw new Error("Save failed");
+  }), /Save failed/);
+  assert.equal(calls, 1);
+  assert.deepEqual(current.map((item) => item.enabled), [true, false, true, true]);
+  const saved = [...group.map((item) => ({ ...item, enabled: true })), { ...other, enabled: false }];
+  await savePreferences(current, [group[1]], show, async (updates) => {
+    assert.deepEqual(updates, [{ eventKind: "seller_income_week", enabled: true }]);
+    return saved;
+  });
+  assert.deepEqual(current, saved);
+});
+
+function renderPanel(locale: AppLocale, items: Preference[], savingKind: string | null = null, error = "") {
+  return renderToStaticMarkup(
+    <MarketNotificationPreferencePanel
+      items={items} savingKind={savingKind} error={error} status=""
+      t={(key, values) => interpolate(messages[locale][key], values)}
+      toggle={() => assert.fail("Unexpected preference change")}
+    />,
+  );
+}
+
+test("both locales explain the two bell behaviors and show every preference under collapsed headings", () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    const zh = locale === "zh-CN";
+    const html = renderPanel(locale, all);
+    assert.equal(html.match(/aria-expanded="false"/g)?.length, 10);
+    assert.equal(html.match(/role="switch"/g)?.length, 9 + 45);
+    for (const button of html.match(/<button[^>]*>.*?<\/button>/g) ?? []) {
+      assert.doesNotMatch(button, /<input/);
+      const id = button.match(/aria-controls="([^"]+)"/)?.[1];
+      assert.ok(id && html.includes(`id="${id}" hidden=""`));
+    }
+    for (const { eventKind } of optional) assert.ok(html.includes(`id="market-notification-pref-${eventKind}"`));
+    assert.ok(html.includes(zh ? "关闭后不再发邮件和 Telegram，铃铛里还会有。" : "Turning one off stops email and Telegram. It still appears in the bell."));
+    const exception = zh ? "关闭后铃铛里也没有。" : "Turning it off removes it from the bell too.";
+    assert.equal(html.split(exception).length - 1, 2);
+    for (const id of ["outage", "sales"] as const) {
+      const description = messages[locale][`marketNotifications.group.${id}.description`];
+      assert.ok(html.includes(description + (zh ? "" : " ") + exception));
+    }
+    const outage = html.split('id="market-notification-group-outage"')[1].split("<ul")[0];
+    assert.ok(outage.includes(zh ? "关掉停服，就收不到对应的恢复；计划维护里也不再列出它。"
+      : "Turning off an outage notice also stops its recovery notice, and planned maintenance no longer lists it."));
+    assert.ok(html.replace(/<[^>]+>/g, "").includes(zh ? "始终会收到49" : "Always on49"));
+    const locked = html.split('id="market-notification-group-always"')[1];
+    assert.ok(locked.split("<ul")[0].includes(messages[locale]["marketNotifications.mandatoryNote"]));
+    assert.doesNotMatch(locked, /role="switch"/);
+    const rows = locked.match(/<li\b.*?<\/li>/g) ?? [];
+    assert.equal(rows.length, 49);
+    mandatory.forEach(({ eventKind }, index) => {
+      assert.ok(rows[index].includes(`id="market-notification-pref-${eventKind}"`));
+      assert.match(rows[index], /disabled/);
+    });
+    assert.ok(locked.includes(zh ? "付款已退回" : "Payment returned"));
+    assert.ok(rows[47].includes(zh ? "Share 额度已开通" : "Share quota is ready"));
+    assert.ok(rows[48].includes(zh ? "卖出一份 Share 额度" : "Share quota sold"));
+    for (const row of rows.slice(47)) assert.ok(row.includes(zh ? "只在站内" : "In the bell only"));
+  }
+});
+
+test("group controls reflect mixed, all-on, all-off and saving states in both languages", () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    const zh = locale === "zh-CN";
+    const price = zh ? "Token 价格" : "Token prices";
+    const partial = zh ? "已关 1 种，共 2 种" : "1 of 2 off";
+    for (const [a, b] of [[true, true], [true, false], [false, false]]) {
+      const items = [preference("token_price_blocked", a), preference("token_price_up", b)];
+      const html = renderPanel(locale, items);
+      const control = html.match(/<input[^>]+>/g)?.find((tag) => tag.includes(`aria-label="${price}"`));
+      assert.ok(control?.includes(`aria-checked="${a || b}"`));
+      assert.equal(html.includes(partial), a !== b);
+    }
+    const extra = renderPanel(locale, [preference("future_notice")]);
+    assert.ok(extra.includes(zh ? 'aria-label="其他"' : 'aria-label="Other"'));
+    assert.ok(extra.includes('id="market-notification-pref-future_notice"'));
+    const saving = renderPanel(locale, optional, "token_price_up");
+    const switches = saving.match(/<input\b[^>]*>/g) ?? [];
+    assert.equal(switches.length, 9 + 45);
+    for (const control of switches) assert.match(control, /aria-disabled="true"/);
+    // A natively disabled control would lose keyboard focus in the middle of a save.
+    assert.doesNotMatch(saving, / disabled=""/);
+    assert.match(renderPanel(locale, optional, null, "Save failed"), /role="alert"[^>]*>Save failed/);
   }
 });

@@ -310,6 +310,19 @@ async fn user_write(
     )
     .await
 }
+/// The order's own state and parties are checked by `orders`, which can say
+/// that the case moved on.
+pub(super) fn require_handler(
+    c: &Connection,
+    a: &AuthSession,
+    owner: bool,
+) -> Result<(), AppError> {
+    if !owner && !trust::dispute_handler_tx(c, &a.user_id)? {
+        return Err(AppError::Forbidden("Dispute-handler grant required".into()));
+    }
+    Ok(())
+}
+
 async fn admin_write(
     State(s): State<ServerState>,
     h: HeaderMap,
@@ -321,7 +334,7 @@ async fn admin_write(
     }
     let input = request.command;
     let owner = crate::api::is_finance_owner(&s.config, &a.email);
-    if !owner && !matches!(input, AdminAction::Resolve { .. }) {
+    if !owner && !matches!(input, AdminAction::Resolve { .. } | AdminAction::Ask { .. }) {
         return Err(AppError::Forbidden("Finance owner required".into()));
     }
     // Admin membership lives in dynamic config, so check it before the transaction.
@@ -378,10 +391,12 @@ async fn admin_write(
                 Ok(json!({"id": card_id}))
             }
             AdminAction::Resolve { order_id, version, decision, reason } => {
-                if !owner && !trust::dispute_handler_tx(conn, &a.user_id)? {
-                    return Err(AppError::Forbidden("Dispute-handler grant required".into()));
-                }
+                require_handler(conn, &a, owner)?;
                 orders::resolve(conn, &a, order_id, *version, *decision, reason, time)
+            }
+            AdminAction::Ask { order_id, version, target, question } => {
+                require_handler(conn, &a, owner)?;
+                orders::ask(conn, &a, order_id, *version, *target, question, time)
             }
             AdminAction::Handler { email, version, enabled } => trust::set_dispute_handler_tx(
                 conn, &a.user_id, &email.trim().to_ascii_lowercase(), *version, *enabled, time,

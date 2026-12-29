@@ -5,11 +5,11 @@ use orders::{
 };
 use recovery::sound;
 
-fn at(minutes: i64) -> String {
+pub(super) fn at(minutes: i64) -> String {
     after(AT, minutes).unwrap()
 }
 
-fn step(
+pub(super) fn step(
     c: &Connection,
     party: &AuthSession,
     order: &str,
@@ -31,7 +31,7 @@ fn step(
     })
 }
 
-fn paid(c: &Connection, seller: &AuthSession, buyer: &AuthSession) -> String {
+pub(super) fn paid(c: &Connection, seller: &AuthSession, buyer: &AuthSession) -> String {
     let item = listing(c, seller, &issue(c, seller, 1000));
     let order = buy(c, buyer, &item);
     step(c, buyer, &order, 1, Paid, 0).unwrap();
@@ -551,11 +551,12 @@ fn clearing_false_payment_restores_only_the_ordinary_slot() {
     let handler = actor(&c, "handler");
     let id = paid(&c, &s, &b);
     step(&c, &s, &id, 2, Dispute, 2).unwrap();
+    step(&c, &b, &id, 3, Note, 3).unwrap();
     orders::resolve(
         &c,
         &handler,
         &id,
-        3,
+        4,
         Decision::FalsePayment,
         "no transfer",
         &at(3),
@@ -572,7 +573,7 @@ fn clearing_false_payment_restores_only_the_ordinary_slot() {
         &c,
         &handler,
         &id,
-        4,
+        5,
         Decision::ClearRestriction,
         "corrected",
         &at(5),

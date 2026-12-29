@@ -210,14 +210,16 @@ pub(super) const UNPAID_COOLDOWN_HOURS: i64 = 3;
 pub(super) const FREE_CANCEL_MINUTES: i64 = 5;
 
 pub(super) enum Restriction {
-    FalsePayment,
+    FalsePayment { order_id: Option<String> },
     Unpaid { until: String },
 }
 impl Restriction {
     /// The refusal `check_buyer_tx` returns, and its details for the policy view.
     fn details(&self) -> Value {
         match self {
-            Self::FalsePayment => json!({ "reason": "falsePayment" }),
+            Self::FalsePayment { order_id } => {
+                json!({ "reason": "falsePayment", "orderId": order_id })
+            }
             Self::Unpaid { until } => {
                 json!({ "reason": "unpaid", "limit": UNPAID_LIMIT, "until": until })
             }
@@ -225,28 +227,38 @@ impl Restriction {
     }
     fn error(&self) -> AppError {
         let message = match self {
-            Self::FalsePayment => "New purchases are restricted after a verified false payment",
+            Self::FalsePayment { .. } => {
+                "New purchases are restricted after a verified false payment"
+            }
             Self::Unpaid { .. } => "New purchases are paused after too many unpaid orders",
         };
         AppError::coded_conflict("VOUCHER_BUYER_RESTRICTED", message, self.details())
     }
 }
 
-pub(super) fn false_payment_tx(c: &Connection, user: &str) -> Result<bool, AppError> {
+// A legacy strike still blocks purchases but has no voucher order to open.
+pub(super) fn false_payment_tx(
+    c: &Connection,
+    user: &str,
+) -> Result<Option<Restriction>, AppError> {
     c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM market_financial_risk_events e WHERE e.kind=?2 AND e.subject_id=?1
-                AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r WHERE r.kind=?3 AND r.subject_id=e.subject_id AND r.object_id=e.id))",
+            "SELECT o.id FROM market_financial_risk_events e
+             LEFT JOIN market_voucher_orders o ON o.id=e.object_id AND o.buyer=e.subject_id
+             WHERE e.kind=?2 AND e.subject_id=?1
+                AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r WHERE r.kind=?3 AND r.subject_id=e.subject_id AND r.object_id=e.id)
+             ORDER BY e.created_at DESC LIMIT 1",
             params![user, FALSE_PAYMENT, FALSE_PAYMENT_CLEARED],
-            |r| r.get(0),
+            |r| Ok(Restriction::FalsePayment { order_id: r.get(0)? }),
         )
+        .optional()
         .storage()
 }
 
 /// A reopened payment excuses the original strike only until the cards are
 /// returned. Exclude it both as a cooldown start and from the rolling count.
 fn restricted_tx(c: &Connection, user: &str, time: &str) -> Result<Option<Restriction>, AppError> {
-    if false_payment_tx(c, user)? {
-        return Ok(Some(Restriction::FalsePayment));
+    if let Some(restriction) = false_payment_tx(c, user)? {
+        return Ok(Some(restriction));
     }
     let latest: Option<String> = c
         .query_row(

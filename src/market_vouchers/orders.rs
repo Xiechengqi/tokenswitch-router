@@ -16,6 +16,7 @@ pub(super) enum Operation {
     Deliver,
     Dispute,
     Note,
+    Appeal,
     Late,
 }
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -26,6 +27,7 @@ pub(super) enum Decision {
     FalsePayment,
     CloseLate,
     ClearRestriction,
+    Uphold,
 }
 pub(super) struct Order {
     pub(super) id: String,
@@ -77,12 +79,24 @@ fn notice(
     actor: Option<&str>,
     time: &str,
 ) -> Result<(), AppError> {
+    let action = match event {
+        "askedBuyer" | "askedSeller" | "askedBoth" => "asked",
+        _ => event,
+    };
     let mut payload = json!({
-        "orderId":o.id, "action":event, "status":o.state, "version":o.version,
+        "orderId":o.id, "action":action, "status":o.state, "version":o.version,
         "faceMinor":o.face_minor, "quantity":o.quantity, "payMinor":o.pay_minor, "currency":o.currency,
     });
     match event {
         "ordered" => payload["dueAt"] = json!(o.deadline),
+        "disputed" => {
+            let role = if actor == Some(&o.buyer) {
+                "seller"
+            } else {
+                "buyer"
+            };
+            payload["dueAt"] = json!(dispute::due_at(role, o.paid_at.as_deref(), time)?);
+        }
         "paymentReminder" => {
             payload["dueAt"] = json!(o.deadline);
             payload["minutes"] = json!(payment_minutes_left(&o.deadline, time)?);
@@ -124,7 +138,9 @@ fn notice(
     };
     for (user, role) in [(&o.buyer, "buyer"), (&o.seller, "seller")] {
         let skip = match event {
-            "paymentReminder" => role != "buyer",
+            "paymentReminder" | "askedBuyer" | "upheld" => role != "buyer",
+            "askedSeller" => role != "seller",
+            "appealed" => true,
             "ordered" | "paid" | "reopened" | "cancelled" | "withdrawn" | "late" | "reminder" => {
                 role == "buyer"
             }
@@ -135,7 +151,7 @@ fn notice(
             send(user, role)?;
         }
     }
-    let opened = matches!(event, "disputed" | "late" | "escalated");
+    let opened = matches!(event, "disputed" | "late" | "escalated" | "appealed");
     if opened {
         for user in trust::independent_handlers_tx(c, &o.buyer, &o.seller)? {
             send(&user, "handler")?;
@@ -143,7 +159,17 @@ fn notice(
     }
     let closes_case=matches!(event,"delivered"|"returned"|"falsePayment"|"lateClosed") &&
         c.query_row("SELECT EXISTS(SELECT 1 FROM market_voucher_events WHERE object_kind='order' AND object_id=?1 AND action IN('disputed','escalated','late'))",params![o.id],|r|r.get::<_,bool>(0)).storage()?;
-    if opened || closes_case {
+    let closes_appeal = matches!(event, "upheld" | "clearRestriction")
+        && c.query_row(
+            "SELECT action='appealed' FROM market_voucher_events WHERE object_kind='order'
+         AND object_id=?1 ORDER BY id DESC LIMIT 1 OFFSET 1",
+            params![o.id],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .storage()?
+        .unwrap_or(false);
+    if opened || closes_case || closes_appeal {
         case_signal(c, o, event, time, !opened)?;
     }
     Ok(())
@@ -309,7 +335,7 @@ fn reopen_plan(
         if parse_time(time)? > parse_time(&o.deadline)? + Duration::hours(24) {
             return Ok(Reopen::Blocked("tooLate"));
         }
-        if trust::false_payment_tx(c, &o.buyer)? {
+        if trust::false_payment_tx(c, &o.buyer)?.is_some() {
             return Ok(Reopen::Blocked("falsePayment"));
         }
         if c.query_row(
@@ -513,8 +539,11 @@ pub(super) fn act(
     if version != o.version {
         return Err(conflict("Order changed; review the current state"));
     }
-    let text = if matches!(op, Operation::Note | Operation::Dispute | Operation::Late)
-        || (op == Operation::Paid && matches!(o.state.as_str(), "expired" | "cancelled"))
+    let text = if matches!(
+        op,
+        Operation::Note | Operation::Dispute | Operation::Late | Operation::Appeal
+    ) || (op == Operation::Paid
+        && matches!(o.state.as_str(), "expired" | "cancelled"))
     {
         bounded(note.unwrap_or_default(), 800)?
     } else {
@@ -614,20 +643,74 @@ pub(super) fn act(
             }
             return Ok(receipt);
         }
-        Operation::Note
-            if matches!(o.state.as_str(), "paid" | "disputed")
-                || o.late.as_deref() == Some("open") =>
+        Operation::Appeal
+            if buyer
+                && o.state == "returned"
+                && restriction(c, id)?.is_some()
+                && dispute::summary(c, id, time)?.is_some_and(|case| case.can_appeal()) =>
         {
-            c.execute(
-                "UPDATE market_voucher_orders SET version=version+1 WHERE id=?1",
-                params![id],
-            )
-            .storage()?;
+            bump(c, &o)?;
+            "appealed"
+        }
+        Operation::Note if o.state == "paid" || o.open_case() => {
+            bump(c, &o)?;
+            if o.open_case() {
+                notify_answer(c, &o, resolvers, time)?;
+            }
             "note"
         }
         _ => return Err(conflict("This action is unavailable for the current order")),
     };
     updated(c, id, event, Some(a), &text, time)
+}
+impl Order {
+    fn open_case(&self) -> bool {
+        self.state == "disputed" || self.late.as_deref() == Some("open")
+    }
+}
+fn bump(c: &Connection, o: &Order) -> Result<(), AppError> {
+    changed(
+        c.execute(
+            "UPDATE market_voucher_orders SET version=version+1 WHERE id=?1 AND version=?2",
+            params![o.id, o.version],
+        )
+        .storage()?,
+        1,
+    )
+}
+
+/// Notes have no external delivery purpose. Check the last asker here so an
+/// owner without a delegated grant can still get the bell notification.
+fn notify_answer(
+    c: &Connection,
+    o: &Order,
+    resolvers: &trust::Resolvers<'_>,
+    time: &str,
+) -> Result<(), AppError> {
+    let user: Option<String> = c.query_row(
+        "SELECT u.id FROM users u WHERE u.id=(SELECT actor FROM market_voucher_events
+           WHERE object_kind='order' AND object_id=?1 AND action IN ('askedBuyer','askedSeller','askedBoth')
+           ORDER BY id DESC LIMIT 1)
+         AND u.id NOT IN (?2,?3) AND u.status='active' AND u.email_verified_at IS NOT NULL
+         AND u.email_normalized IN (SELECT value FROM json_each(?4))
+         AND (u.email_normalized=?5 OR EXISTS(SELECT 1 FROM market_voucher_dispute_handlers h WHERE h.user_id=u.id AND h.enabled=1))",
+        params![o.id,o.buyer,o.seller,resolvers.admins_json,resolvers.owner], |r| r.get(0)
+    ).optional().storage()?;
+    if let Some(user) = user {
+        let version = o.version + 1;
+        enqueue_user_notification_tx(
+            c,
+            "buyer",
+            &user,
+            "voucher_order_updated",
+            "voucher_order",
+            &o.id,
+            &format!("voucher:{}:{version}:handler:{user}", o.id),
+            json!({"orderId":o.id,"action":"note","role":"handler","version":version,"status":o.state}),
+            time,
+        )?;
+    }
+    Ok(())
 }
 fn strike(
     c: &Connection,
@@ -643,15 +726,12 @@ fn strike(
 pub(super) fn restriction(c: &Connection, order: &str) -> Result<Option<String>, AppError> {
     c.query_row("SELECT e.id FROM market_financial_risk_events e WHERE e.kind=?2 AND e.object_id=?1 AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r WHERE r.kind=?3 AND r.object_id=e.id)",params![order,trust::FALSE_PAYMENT,trust::FALSE_PAYMENT_CLEARED],|r|r.get(0)).optional().storage()
 }
-pub(super) fn resolve(
+fn independent_order(
     c: &Connection,
     a: &AuthSession,
     id: &str,
     version: i64,
-    decision: Decision,
-    reason: &str,
-    time: &str,
-) -> Result<Value, AppError> {
+) -> Result<Order, AppError> {
     let o = order(c, id)?;
     if o.buyer == a.user_id || o.seller == a.user_id {
         return Err(AppError::Forbidden(
@@ -661,6 +741,52 @@ pub(super) fn resolve(
     if o.version != version {
         return Err(conflict("Order changed; review the evidence"));
     }
+    Ok(o)
+}
+
+pub(super) fn ask(
+    c: &Connection,
+    a: &AuthSession,
+    id: &str,
+    version: i64,
+    target: dispute::Target,
+    question: &str,
+    time: &str,
+) -> Result<Value, AppError> {
+    let o = independent_order(c, a, id, version)?;
+    if !o.open_case() {
+        return Err(conflict("This action is unavailable for the current order"));
+    }
+    let question = bounded(question, 800)?;
+    let count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM market_voucher_events WHERE object_kind='order' AND object_id=?1
+         AND action IN ('askedBuyer','askedSeller','askedBoth')",
+            params![id],
+            |r| r.get(0),
+        )
+        .storage()?;
+    if count >= 10 {
+        return Err(AppError::coded_conflict(
+            "VOUCHER_QUESTION_LIMIT",
+            "This order already has 10 questions",
+            json!({}),
+        ));
+    }
+    bump(c, &o)?;
+    updated(c, id, target.event(), Some(a), &question, time)
+}
+
+pub(super) fn resolve(
+    c: &Connection,
+    a: &AuthSession,
+    id: &str,
+    version: i64,
+    decision: Decision,
+    reason: &str,
+    time: &str,
+) -> Result<Value, AppError> {
+    let o = independent_order(c, a, id, version)?;
     let reason = bounded(reason, 800)?;
     let event = if decision == Decision::CloseLate && o.late.as_deref() == Some("open") {
         c.execute(
@@ -673,18 +799,24 @@ pub(super) fn resolve(
         let original = restriction(c, id)?
             .ok_or_else(|| conflict("There is no active restriction for this order"))?;
         c.execute("INSERT INTO market_financial_risk_events(id,kind,subject_id,object_id,details_json,created_at) VALUES(?1,?6,?2,?3,?4,?5)",params![super::id(),o.buyer,original,json!({"actor":a.user_id,"orderId":id,"evidence":reason,"proofId":a.financial_proof_id}).to_string(),time,trust::FALSE_PAYMENT_CLEARED]).storage()?;
-        c.execute(
-            "UPDATE market_voucher_orders SET version=version+1 WHERE id=?1",
-            params![id],
-        )
-        .storage()?;
+        bump(c, &o)?;
         "clearRestriction"
+    } else if decision == Decision::Uphold
+        && o.state == "returned"
+        && restriction(c, id)?.is_some()
+        && dispute::summary(c, id, time)?.is_some_and(|case| case.pending())
+    {
+        bump(c, &o)?;
+        "upheld"
     } else if o.state == "disputed"
         && matches!(
             decision,
             Decision::Deliver | Decision::Return | Decision::FalsePayment
         )
     {
+        dispute::summary(c, id, time)?
+            .ok_or_else(missing)?
+            .check_decision(decision)?;
         let next = if decision == Decision::Deliver {
             "delivered"
         } else {
