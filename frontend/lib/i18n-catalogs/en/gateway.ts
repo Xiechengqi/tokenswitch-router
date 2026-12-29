@@ -97,6 +97,7 @@ export default {
  "gateway.now.lastResortRoute": "Nothing else is available, so requests still try {name}. It failed recently.",
  "gateway.now.noRules": "No rules yet. Requests to this API will fail.",
  "gateway.now.noneReady": "No Share in the queue is available right now. Requests may fail.",
+ "gateway.now.retryDue": "Nothing else is available. The next request retries {name}.",
  "gateway.now.single": "Using {name}. There is no backup.",
  "gateway.now.withBackup": "Using {name}. If it fails, the next one takes over.",
  "gateway.protocol.own": "own",

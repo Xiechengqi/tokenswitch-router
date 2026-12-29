@@ -390,6 +390,41 @@ async fn only_a_parentless_turn_can_move_after_an_explicit_http_refusal() {
 }
 
 #[tokio::test]
+async fn a_full_share_can_only_hand_off_a_turn_without_a_parent() {
+    let code = "tokenswitch_user_concurrency_limit_exceeded";
+    let mut headers = HeaderMap::new();
+    headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+    let mut f = QueueFixture::with_responses(
+        [true; 6],
+        [StatusCode::OK; 6],
+        headers,
+        r#"{"error":{"code":"tokenswitch_user_concurrency_limit_exceeded"}}"#,
+        None,
+    )
+    .await;
+    let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    complete(&mut ws).await;
+    f.primary_status.store(409, AtomicOrdering::SeqCst);
+    send(&mut ws, json!({"type":"response.create","model":"test","input":"next","previous_response_id":"resp_ok"})).await;
+    let error = event(&mut ws).await;
+    assert_eq!(error["status"], 409);
+    assert_eq!(error["error"]["code"], code);
+    assert_eq!(f.counts(), [2, 0, 0, 0, 0, 0]);
+
+    complete(&mut ws).await;
+    assert_eq!(f.counts(), [3, 1, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn a_parentless_turn_can_also_move_after_router_admission_refuses_it() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let _running = f.occupy_share("queue-0", "other@example.com").await;
+    let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    complete(&mut ws).await;
+    assert_eq!(f.counts(), [0, 1, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn websocket_ambiguous_failure_is_not_replayed() {
     let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let (mut ws, upgrade) = connect_async(endpoint(&mut f, true).await).await.unwrap();

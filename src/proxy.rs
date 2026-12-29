@@ -3547,7 +3547,20 @@ fn model_route_attempt_reason(
     }
 }
 
-/// Statuses that move a request on to the next target.
+/// Use the reason from model_route_attempt_reason, but exclude quota holds
+/// and ambiguous headers. Other 409s can belong to a specific conversation.
+fn model_route_concurrency_conflict(response: &Response, reason: Option<&str>) -> bool {
+    if response.status() != StatusCode::CONFLICT || !matches!(reason, Some("busy" | "own_limit")) {
+        return false;
+    }
+    let mut codes = response
+        .headers()
+        .get_all("x-tokenswitch-error-code")
+        .iter();
+    codes.next().is_some_and(|code| code != "value_quota_busy") && codes.next().is_none()
+}
+
+/// Statuses that can move a request on without a specific error code.
 fn model_route_status_is_failoverable(status: StatusCode) -> bool {
     matches!(
         status.as_u16(),
@@ -3717,6 +3730,8 @@ fn model_route_queue_order(
 /// Shares held back by failures or sign-in errors without claiming a probe.
 /// Both passes share the failover deadline and replace each retried target's
 /// earlier `breaker_open` entry with its actual result at the end.
+/// A full Share (409 or daily queue timeout) starts no deadline. Keep the
+/// last such response ahead of retryable failures and any purchase.
 async fn execute_resolved_model_route(
     state: &ServerState,
     peer: SocketAddr,
@@ -4058,7 +4073,6 @@ async fn execute_resolved_model_route(
         let sent = dispatched.started.get().copied();
         let did_forward = sent.is_some();
         forwarded += u32::from(did_forward);
-        previous_forward |= did_forward;
         // An offline or locally refused probe cost nothing, so it does not count.
         probed |= probing && did_forward;
         let status = response.status();
@@ -4112,11 +4126,18 @@ async fn execute_resolved_model_route(
             attempt.reason = model_route_attempt_reason(code, tools, request_rejected);
         }
         let has_next = !queue.is_empty() || !last_resorts.is_empty();
-        if response.extensions().get::<share_queue::Busy>().is_some() {
-            // No seller attempt. A local wait cannot trip a breaker or turn a
-            // different candidate's quota/outage refusal into a purchase.
+        let queued = response.extensions().get::<share_queue::Busy>().is_some();
+        let full = queued || model_route_concurrency_conflict(&response, attempt.reason);
+        // Moving on from a full Share is not a failure, so it must not feed
+        // the Owner's failover count and alert.
+        previous_forward |= did_forward && !full;
+        if full {
+            // Neither Router nor Client sent this upstream. Even a WS turn
+            // can move here. A turn with a parent has only its pinned Share.
             drop(guard);
-            attempt.outcome = "busy";
+            if queued {
+                attempt.outcome = "busy";
+            }
             trace.push(attempt);
             busy = Some((response, target_share_id.clone(), *priority));
             continued_search |= has_next;
@@ -4133,8 +4154,8 @@ async fn execute_resolved_model_route(
         attempt.reason = attempt.reason.or(refusal);
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
-        // Only an explicit HTTP model or history refusal can move a dispatched
-        // WS turn. A parent still belongs to the original upstream.
+        // Beyond capacity refusals, only an explicit HTTP model or history
+        // refusal can move a dispatched WS turn without a parent.
         let failoverable = if refusal.is_some() {
             socket_turn.is_none_or(|turn| !turn.parent)
         } else {
@@ -4228,7 +4249,7 @@ async fn execute_resolved_model_route(
         }
         // The last pass still owes an offline or rate-limited Share its
         // purchase check, as if the cooling Share had been skipped.
-        if failoverable && (has_next || pending.is_some() || last_pass) {
+        if failoverable && (has_next || busy.is_some() || pending.is_some() || last_pass) {
             if did_forward {
                 failover_started.get_or_insert_with(Instant::now);
             }
@@ -9806,11 +9827,9 @@ fn is_text_metric_request(method: &axum::http::Method, path: &str) -> bool {
         && !path.ends_with(":countTokens")
 }
 
-/// A full concurrency limit. Nothing was sent and a slot frees up on its own,
-/// so every caller may try again. `queued` marks a turn in the daily-quota
-/// queue: only that has a known wait, and only that answers 429. A plain full
-/// limit stays 409, which agents retry by themselves and which never looks
-/// like an upstream rate limit.
+/// No request reached the upstream. Only the daily queue has a known wait
+/// and returns 429 with Retry-After. A full slot otherwise returns 409.
+/// The unified gateway tries the next Share before returning this refusal.
 #[allow(clippy::too_many_arguments)]
 fn llm_concurrency_response(
     app: &str,

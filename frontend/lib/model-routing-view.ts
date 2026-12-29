@@ -40,6 +40,11 @@ export function isAnswerDeferred(item?: ModelRouteCooldown): item is ModelRouteC
   return item?.reason === "unfinished" || item?.reason === "no_response";
 }
 
+/** The wait is over and nothing is testing the target, so the next request goes there. */
+export function isRetryDue(item?: ModelRouteCooldown) {
+  return !!item && !isAnswerDeferred(item) && item.remainingSecs <= 0 && !item.probing;
+}
+
 /** What holds `shareId` back for this rule. An account-level cooldown
  * covers every rule of the protocol, so an unsaved rule sees it too. */
 export function targetCooldown(profile: RoutingProfile | null, app: ModelRoutingApp, routeId: string, shareId: string) {
@@ -78,7 +83,7 @@ export type ProtocolOutlet = {
   balanced: boolean;
   /** Where a new session starts; the balanced strategy has no single answer. */
   current: RouteTargetView | null;
-  /** First cooling Share to try when none are ready. */
+  /** The cooling Share to try when none are ready: a finished wait goes first. */
   lastResort: RouteTargetView | null;
   ready: number;
   allExhausted: boolean;
@@ -94,15 +99,15 @@ export function protocolOutlet(
   const wildcard = rules.find(route => isWildcardModel(route.requestedModel)) || null;
   const targets = wildcard ? routeTargetViews(profile, wildcard) : [];
   const ready = targets.filter(target => target.state === "ready");
+  const cooling = ready.length ? [] : targets.filter(({ state, share }) => state === "cooling" && !share?.myQuota?.exhausted);
   return {
     app, rules, wildcard, targets, ready: ready.length,
     inherited: layer !== DEFAULT_MODEL_ROUTING_LAYER && !own?.routes.some(route => route.appType === app),
     balanced: modelRouteStrategy(wildcard) === "balanced",
     current: ready[0] || null,
-    lastResort: ready.length ? null : targets.find(({ state, share, cooldown }) =>
-      state === "cooling" && !share?.myQuota?.exhausted &&
-      ((cooldown?.scope === "route" && cooldown.reason === "failure") ||
-       (cooldown?.scope === "account" && cooldown.reason === "unauthorized"))) ?? null,
+    lastResort: cooling.find(({ cooldown }) => isRetryDue(cooldown)) ?? cooling.find(({ cooldown }) =>
+      (cooldown?.scope === "route" && cooldown.reason === "failure") ||
+      (cooldown?.scope === "account" && cooldown.reason === "unauthorized")) ?? null,
     allExhausted: targets.length > 0 && targets.every(target => target.state === "exhausted"),
   };
 }

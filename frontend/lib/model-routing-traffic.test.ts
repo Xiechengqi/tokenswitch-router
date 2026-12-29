@@ -119,6 +119,7 @@ test("quota counts as a try, only the final answer determines the request succes
 test("request problems cost a try, but only Share failures count toward a recovery", () => {
   for (const [statusCode, reason, failed] of [
     [403, "tools", 0], [403, "rejected", 0], [429, "own_limit", 0],
+    [409, "busy", 1], [409, "own_limit", 0],
     [400, "history", 0], [403, "no_model", 0], [404, "no_model", 0], [404, undefined, 1],
     [400, undefined, 0], [413, undefined, 0], [422, undefined, 0],
     [429, "busy", 1], [429, undefined, 1], [403, undefined, 1],

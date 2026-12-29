@@ -531,7 +531,9 @@ Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POS
 
 当前安装的健康检查成功且只返回一个 `x-tokenswitch-internal-responses-session: v1` 时，才向该物理隧道发送可选的 `responsesSession`。V2 的签名覆盖连接号、路由代次、递增轮号及可选的 `interruptRequest`，沿用原来的身份、目标、时效、请求号和正文摘要。未协商时省略整个字段。外部请求不能用头部授予能力。旧服务器仍可处理完整请求。要升级现有安装，先升级 Client，再升级 Router 并完成隧道协商。
 
-直连和统一入口都在每轮复核授权。使用上轮 ID 的增量只允许原 Share、安装和路由代次。统一入口在新连接的首轮无法确认旧 ID 归属，直接返回 409。直连可以向握手时已确定的 Share 请求校验。其他 ID、模型变更或目标消失时返回 409，调用者应去掉父 ID，发送完整历史。未携带父 ID 的新链可以重新选路。统一入口派发一轮后，只有未带上文 ID 且 Client 在开始回答前用 HTTP 明确表示没有这个模型或打不开这段对话，才可换同一队列的下一份 Share（见 9.2）。带上文的续接始终留在原目标。首事件之前遇到 502、超时或断线，以及流中报错，都不换目标、不重放。上游可能已经产生用量，先核对请求记录。
+直连和统一入口都在每轮复核授权。使用上轮 ID 的增量只允许原 Share、安装和路由代次。统一入口在新连接的首轮无法确认旧 ID 归属，直接返回 409。直连可以向握手时已确定的 Share 请求校验。其他 ID、模型变更或目标消失时返回 409，调用者应去掉父 ID，发送完整历史。带上文 ID 的续接始终留在原目标，名额满时返回原来的 409。
+
+未带上文 ID 时，Router 或 Client 在发往上游前拒绝并发请求，统一入口可以换下一份 Share（见 9.2）。Client 在开始回答前用 HTTP 明确表示没有这个模型或打不开这段对话时也可以换。发给 Client 后遇到 502、超时或断线，即使还没收到首个事件也不重放。收到首个事件后不再切换。上游可能已经产生用量，先核对请求记录。
 
 `response.cancel` 可省略 ID，携带时必须匹配活动响应。`response.interrupt` 只接受该响应 ID 和 `mode=discard_partial_items`。Router 通过签名的 `POST /_share-router/responses/interrupt` 在原 Client 上定位同一轮。请求正文只包含 `response_id`，控制操作使用新的请求号，`interruptRequest` 指向生成请求号。控制通道只转发真实确认，生成终态仍从原 SSE 传递。不支持时返回 `interrupt_not_supported`，确认丢失返回 `interrupt_acknowledgement_missing`。不能据此认定上游停止或免费。当前仍为单流，不开放 steer。
 
@@ -1112,7 +1114,7 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 | `agentLayers[]` | 固定 6 项、按 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi` 排序的 Agent 层：`{agentKey, routes[]}`。顶层 `routes[]` 始终只是默认层；旧客户端忽略此字段即保持原语义 |
 | `agentDetection` | `{mode, ruleset}`：Owner 全局识别模式（`off` / `observe` / `route`）与当前指纹规则集版本 |
 | `agentCapture` | 仅当 Owner 采集会话覆盖当前用户时出现，`{until}` 为采集结束时间（见 9.6） |
-| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，两级同时冷却时优先显示仍在拒绝的限流或离线。其余情况先看是否仍在拒绝，再取剩余时间较长的一层，同等条件取账号级。熔断的 `reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`，`remainingSecs` 为 0 表示等待或正在进行半开探测。规则内的排后记录用 `scope: "route"`，`reason` 为 `unfinished`（最近没答完）或 `no_response`（最近没有回应）。排后期间仍可用，剩余秒数向上取整，到期不再展示。到期后正在试用的 `no_response` 显示本次等待的剩余秒数。同一目标有熔断时只返回熔断，页面优先显示离线。单个目标或全部排后时省略排后记录。数据来自当前 Router 进程，列表为空时省略。 |
+| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，两级同时冷却时优先显示仍在拒绝的限流或离线。其余情况先看是否仍在拒绝，再取剩余时间较长的一层，同等条件取账号级。熔断的 `reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`，`remainingSecs` 为 0 表示冷却已到期，下一个请求会重试，`probing: true` 表示正有请求在试，其他请求仍被拒绝。只在正试时返回 `probing`。规则内的排后记录用 `scope: "route"`，`reason` 为 `unfinished`（最近没答完）或 `no_response`（最近没有回应）。排后期间仍可用，剩余秒数向上取整，到期不再展示。到期后正在试用的 `no_response` 显示本次等待的剩余秒数。同一目标有熔断时只返回熔断，页面优先显示离线。单个目标或全部排后时省略排后记录。数据来自当前 Router 进程，列表为空时省略。 |
 
 `eligibleShares[]` 顶层的 `modelHealthStatus`、`liveModelHealthStatus` 与「全部」Share 卡片投影同一份 Share 级健康证据，路由中 Claude/Codex/Gemini 的账号背景统一采用该状态（live 优先，canonical 回退），状态文字标明 Share，详情保留实际观测 App、来源和时间；这不代表各协议均独立测试成功。`appCapabilities[]` 仍按协议投影账号信息，兼容字段 `healthFingerprint`、`modelHealthStatus`、`liveModelHealthStatus` 只包含与该 capability 的 App 和当前执行指纹匹配的证据，不跨协议伪造观测。未观察、指纹不匹配、过期时显示灰色；旧 Router 无 Share 级字段时，仅使用严格匹配的本协议证据。读此接口不启动探测，不修改探测记录，不扩大 Share 访问权限。
 
@@ -1184,6 +1186,8 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 **候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。2xx 正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。
 
+**并发名额已满**——只有 HTTP 409 且唯一的 `x-tokenswitch-error-code` 是 10.2 表中的五个并发错误码之一，才换下一份 Share。Router 和 Client 都在发往上游前拒绝，不启动切换计时。只看响应头，不读正文。缺少错误码或其他 409 直接返回。非流式和流式生图也在向工具发送响应头前切换。接手成功后，会话留在接手的 Share。
+
 **没有这个模型**——统一网关实际转发推理请求后，只有 HTTP 400、403、404、422 且符合以下任一条件，才判为这份 Share 没有请求的模型。审核等请求级拒绝、额度用完和内置工具被拒仍按原规则处理。
 
 - `error.code`、顶层 `code`、`error.subreason` 或 `x-tokenswitch-error-code` 等于 `invalid_model`、`model_not_found`、`model_not_supported`、`model_access_denied`、`model_not_in_accessible_catalog` 之一，且 `error.param` 缺省、为 `null` 或为 `model`。
@@ -1197,7 +1201,7 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 命中后只在当前精确规则或「其余模型」规则的队列里继续，沿用切换时限和候选检查。即使是 403，账号和规则两级熔断也都记中性，不因此排后。会话照常固定到接手成功的 Share。没有可用备选时按下文的队列结束规则返回响应。`invalid_encrypted_content` 仍提示用户新开一段对话，其他响应沿用原处理。直连单份 Share、按量继续和 Token 市场不受影响。
 
-**额度用完**——HTTP 403 只有一个 `x-tokenswitch-error-code` 且值为 `value_quota_exhausted`，同时 `x-tokenswitch-upstream-sent` 缺省或为 `0` 时，照常尝试下一份 Share，账号和规则两级熔断均记中性。其他 403、429 和账号限额仍按原规则处理。仅当其他 Share 都未能接手时才尝试已获授权的按量继续。
+**额度用完**——HTTP 403 只有一个 `x-tokenswitch-error-code` 且值为 `value_quota_exhausted`，同时 `x-tokenswitch-upstream-sent` 缺省或为 `0` 时，照常尝试下一份 Share，账号和规则两级熔断均记中性。其他 403、429 和账号限额仍按原规则处理。只有其他 Share 都未能接手且没有一份并发名额已满或排队超时，才尝试已获授权的按量继续。
 
 Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已有的提前额度拒绝和因额度等待按量继续的尝试。断线引起的按量继续不记。记录只影响顺序，不能据此拒绝请求，也不按上报用量预判。记录最多 16384 条，定期清理，重启清空。
 
@@ -1225,7 +1229,7 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 - **到期试一次**只用于没有回应。到期后第一个实际发给该 Share 的请求占用试用机会，时长等于该次响应头等待时间，其间其他请求先用别的。占用到时自动失效，取消或断开无须释放。收到任何响应头就清除记录，之后的 2xx 正文按没答完的规则重新计算。计算 Token 数的请求既不占用试用机会，也不清除记录。超时前发出的请求即使迟到成功也不能清除记录。再次等满仍没有回应就重新排后。WebSocket 发出后没有回应时不重发，新一轮按新顺序选，带上文的续接留在原目标。
 - 两种原因首次排后均为 5 分钟，期间迟到的失败不续时。到期后再次发生，依次排后 10、20、30 分钟，最长 30 分钟。到期后一小时内没有新的结果就忘记这次退避。状态仅在当前进程保存，最多 16384 项，定期清理，重启清空。保存规则时同步移除已删除的规则和目标。`saved_route` 测试沿用同一流程。
 
-**切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。除上述判断模型拒绝所需的有限读取外，收到不可切换的响应头（包括 2xx）即锁定目标，不等待首个正文字节；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
+**切换时限**——并发名额已满和排队超时都不启动计时。其他实际转发的回应首次触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。除上述判断模型拒绝所需的有限读取外，收到不可切换的响应头（包括 2xx）即锁定目标，不等待首个正文字节；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
 实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
@@ -1233,7 +1237,7 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 熔断分两级。账号级按用户、协议和 Share ID 记录，同一用户同协议的所有规则共享。401 立即开启登录失败冷却（`unauthorized`）。账号级 429 带 `Retry-After` 时立即限流（`rate_limited`），不带时连续 3 次才开启。持续离线或路由已消失连续 3 次开启离线冷却（`offline`）。规则级按路由 ID 和 Share ID 记录，未列为中性的 403、408 和 5xx 连续 3 次开启失败冷却（`failure`），普通请求收到这些响应视为账号可达。普通成功响应两级都记成功。
 
-未实际转发的本地拒绝、除 401/403/408/429 外的请求侧 4xx，以及实际转发后标为 `busy` 或 `own_limit` 的名额或额度占用，两级都记中性。即使 `value_quota_busy` 带 `Retry-After` 也不触发账号限流。原状态码、等待提示、正文、切换及按量继续条件不变，409 仍不切换。模型禁用在队列层跳过，底层再次检查。隧道已登记且重连未满 30 秒时跳过并保留探测机会。
+未实际转发的本地拒绝、除 401/403/408/429 外的请求侧 4xx，以及实际转发后标为 `busy` 或 `own_limit` 的名额或额度占用，两级都记中性。并发名额已满的 409 和排队超时的 429 释放探测许可，继续尝试下一份。其他 409 不切换。额度暂被占用的 429（`value_quota_busy`）即使带 `Retry-After` 也不触发账号限流，切换、返回和按量继续条件不变。模型禁用在队列层跳过，底层再次检查。隧道已登记且重连未满 30 秒时跳过并保留探测机会。
 
 普通转发先检查账号级再检查规则级。任一级拒绝时先跳过，规则级仍拒绝时放回账号级探测许可。默认冷却 60 秒，`Retry-After` 支持秒数或 HTTP 日期，最长 1800 秒。到期只放一个半开探测，探测失败立即重新开启，按连续失败探测次数翻倍，最长 30 分钟，成功后清零。取消、超时或中性结果释放该次许可。会话已有健康粘性目标时不探测其他目标，粘性目标冷却中时按新会话重新分配。一个请求实际探测一份后，其他到期探测延至队尾，期间不占许可。离线或本地拒绝未实际发出，不占这一次。普通结果写入时在同一把锁内核对配置。规则级要求规则版本与目标仍然匹配，账号级要求该用户仍有规则列出该目标。保存规则不清除账号级状态。
 
@@ -1251,9 +1255,11 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 队列最多 6 个目标，每个目标每次请求最多实际转发一次，普通转发和图像流式提交都在发送点记账。`testCapabilities.maxAttempts` 为 6。`attempts` 按实际执行顺序记录，每份 Share 只留一项。延后探测或冷却中转发时，移除原来的 `breaker_open`，在末尾记录 `response` 和真实状态码。时间不足时剩余目标记 `budget_exhausted`。
 
-收到 2xx 或不可切换的响应就直接返回。普通队列走完时保留最后一次真实响应。冷却中转发若得到可切换的失败，已有其他 Share 的真实响应就保留前一个，否则保留这一次。冷却中转发失败后，离线或限流的 Share 仍按原条件考虑按量继续。多份失败沿用原有拒绝汇总。没有真实响应且仍有未禁用目标离线或限流时返回 503，只有模型禁用及资格失效时返回模型禁用 403，全部资格失效时保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
+收到 2xx 或不可切换的响应（如普通 400）就直接返回。普通队列、延后探测和冷却中的尝试都走完后，只要有一份并发名额已满或排队超时，就返回其中最后一份的响应，不转按量付费。后面的 502、限流、打不开对话或没有模型等可切换失败都不能盖掉它。并发 409 的状态码、响应头和正文原样保留。排队超时沿用原有的 429、`Retry-After: 5` 和拒绝汇总。
 
-实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。计数表示可切换失败后实际开始的下一次上游转发；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
+没有并发名额已满或排队超时时，普通队列走完后保留最后一次真实响应。冷却中转发若得到可切换的失败，已有其他 Share 的真实响应就保留前一个，否则保留这一次。冷却中转发失败后，离线或限流的 Share 仍按原条件考虑按量继续。多份失败沿用原有拒绝汇总。没有真实响应且仍有未禁用目标离线或限流时返回 503，只有模型禁用及资格失效时返回模型禁用 403，全部资格失效时保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
+
+实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。计数表示可切换失败后实际开始的下一次上游转发。并发名额已满和排队超时不算失败，换下一份不计入；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
 
 模型列表分两种模式，取决于该用户在该 App 下的路由配置形态。这里的“配置形态”指该请求所属 Agent 的**有效规则集**：该 Agent 层在此 App 下有任意规则时只含本层规则；否则（含未识别 Agent）为默认层该 App 下的全部规则。
 
@@ -1489,7 +1495,7 @@ Server 的本地上限默认取 Router 允许的最大档位,使 Router settings
 - Router 必须剥离调用方提供的 `x-user-email` / `x-user-country*` 等旧身份头；Server 推理上下文只接受签名上下文重新注入的 `x-tokenswitch-user-*` 头。
 - Email grant 的 `parallelLimit` 由 Server 统一执行,并在同一 Share 下跨 Claude、Codex、Gemini Surface 共用。Router 的 email inflight 仅用于观测,不得成为第二套授权或限额权威。
 
-本地并发槽位冲突使用 `409 Conflict`,不复用 `429 Too Many Requests`。`429` 仅表示上游限流、RPM/TPM 或时间窗口配额。槽位释放时间未知,并发冲突不得发送虚假的 `Retry-After`。请求尚未发往上游,稍后重试即可成功,因此错误详情固定为 `retryable: true`,Anthropic 另带 `x-should-retry: true`。按日出售的排队超时是例外:等待时间已知,返回 `429` 与 `Retry-After: 5`。
+本地并发名额已满时返回 `409 Conflict`。统一入口有备选时会先换下一份 Share（见 9.2）。单份 Share 和直连保留原响应。名额何时空出无法预知，不添加 `Retry-After`。请求尚未发往上游，错误详情固定为 `retryable: true`，Anthropic 另带 `x-should-retry: true`。`429` 通常表示上游限流、RPM/TPM 或时间窗口配额。按日包月排队超时是例外，等待时间已知，返回 `429` 与 `Retry-After: 5`。
 
 一个 Share 只绑定一个供应商,对外只有 Share 总并发与用户并发两层上限,同时生效,以较小的为准。供应商账号默认只计数不限流,只有平台强制(DeepSeek 网页账号为 2)或 Client 运营者手动配置时才会出现 `provider_account` 冲突。旧版 Client 仍对受管账号默认限 8。
 

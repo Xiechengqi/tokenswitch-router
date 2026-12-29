@@ -67,6 +67,17 @@ test("only a live Share held by a route failure or sign-in failure is a last res
   for (const reason of ["rate_limited", "offline", "failure", undefined] as const) {
     assert.equal(outlet({ ...failure, scope: "account", reason }).lastResort, null);
   }
+  // A finished wait is retried by the next request, unless one is testing it now.
+  for (const reason of ["rate_limited", "offline"] as const) {
+    const due = { ...failure, scope: "account", reason, remainingSecs: 0 } as const;
+    assert.equal(outlet(due).lastResort?.shareId, "a");
+    assert.equal(outlet({ ...due, probing: true }).lastResort, null);
+    assert.equal(outlet(due, share("a", { isOnline: false })).lastResort, null);
+  }
+  const both = protocolOutlet(profile([share("a"), share("b")], { routeCooldowns: [failure,
+    { ...failure, targetShareId: "b", scope: "account", reason: "rate_limited", remainingSecs: 0 }] }),
+    { routes: [rule("r", "*", "a", ["b"])], agentLayers: [] }, "default", "codex");
+  assert.equal(both.lastResort?.shareId, "b", "the finished wait goes before a running one, as in the preview");
   assert.equal(outlet(failure, share("a", { isOnline: false })).lastResort, null);
   assert.equal(outlet(failure, share("a", { myQuota: { ...daily, exhausted: true } })).lastResort, null);
   const withBackup = outlet(failure, share("a"), true);
@@ -170,7 +181,7 @@ test("the failure filter ignores request-specific switches but keeps final error
   const quota = { targetShareId: "a", position: 0, outcome: "response", statusCode: 403, reason: "quota", durationMs: 1 } as const;
   const ok = { ...quota, targetShareId: "b", position: 1, reason: undefined, statusCode: 200 };
   for (const [statusCode, reason] of [
-    [403, "quota"], [403, "tools"], [403, "rejected"], [429, "own_limit"],
+    [403, "quota"], [403, "tools"], [403, "rejected"], [429, "own_limit"], [409, "own_limit"],
     [400, "history"], [403, "no_model"], [404, "no_model"],
     [400, undefined], [413, undefined], [422, undefined],
   ] as const) {
@@ -179,6 +190,7 @@ test("the failure filter ignores request-specific switches but keeps final error
     assert.equal(requestHadFailure(event({ attempts: [attempt], statusCode })), true);
   }
   const busy = { ...quota, reason: "busy", statusCode: 429 } as const;
+  assert.equal(requestHadFailure(event({ attempts: [{ ...busy, statusCode: 409 }, ok] })), true);
   assert.equal(requestHadFailure(event({ attempts: [busy, ok] })), true);
   assert.equal(requestHadFailure(event({ attempts: [{ ...busy, outcome: "busy" }, ok] })), false);
   assert.equal(requestHadFailure(event({ attempts: [{ ...busy, outcome: "busy" }], statusCode: 429 })), true);

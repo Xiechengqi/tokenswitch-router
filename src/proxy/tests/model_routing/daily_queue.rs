@@ -3,16 +3,21 @@ use super::*;
 const SHARE: &str = "queue-0";
 
 async fn occupied(backup: bool) -> (QueueFixture, ShareConcurrencyPermit) {
-    occupied_by(backup, "other@example.com").await
+    occupied_by(backup.then_some(StatusCode::OK), "other@example.com").await
 }
 
-async fn occupied_by(backup: bool, email: &str) -> (QueueFixture, ShareConcurrencyPermit) {
+async fn occupied_by(
+    backup: Option<StatusCode>,
+    email: &str,
+) -> (QueueFixture, ShareConcurrencyPermit) {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[1] = backup.unwrap_or(StatusCode::OK);
     let f = QueueFixture::new(
-        [true, backup, false, false, false, false],
-        [StatusCode::OK; 6],
+        [true, backup.is_some(), false, false, false, false],
+        statuses,
     )
     .await;
-    let installation = enable_outage(&f).await;
+    enable_outage(&f).await;
     let grant = |email: &str, id: &str| {
         serde_json::json!({
             "email":email, "role":"shareto", "manager":"routerShareMarket", "entitlementId":id,
@@ -27,26 +32,7 @@ async fn occupied_by(backup: bool, email: &str) -> (QueueFixture, ShareConcurren
     f.state.store.conn.lock().await.execute(
         "UPDATE shares SET owner_email='seller@example.org',user_grants_json=?1,parallel_limit=1 WHERE share_id='queue-0'",
         crate::db::params![grants.to_string()]).unwrap();
-    let proxy = &f.state.proxy;
-    let backend = proxy.route_by_share_id(SHARE).await.unwrap().backend;
-    proxy
-        .set_route_with_kind(
-            SHARE.into(),
-            backend,
-            RouteKind::Share,
-            Some(installation),
-            None,
-            Some(SHARE.into()),
-            None,
-            false,
-            1,
-            None,
-        )
-        .await;
-    let permit = proxy
-        .try_acquire_share_permit("running", SHARE, Some("codex"), 1, Some(email))
-        .await
-        .unwrap();
+    let permit = f.occupy_share(SHARE, email).await;
     tokio::time::pause();
     (f, permit)
 }
@@ -75,7 +61,7 @@ async fn gateway_gives_a_busy_share_two_seconds_without_opening_either_breaker()
         ("other@example.com", "busy"),
         ("owner@example.com", "own_limit"),
     ] {
-        let (f, _running) = occupied_by(true, email).await;
+        let (f, _running) = occupied_by(Some(StatusCode::OK), email).await;
         let mut call = queued(&f, f.request()).await;
         tokio::time::advance(Duration::from_millis(1999)).await;
         assert!(futures_util::poll!(&mut call).is_pending());
@@ -93,6 +79,22 @@ async fn gateway_gives_a_busy_share_two_seconds_without_opening_either_breaker()
                 .is_open(&f.target_scope().await, SHARE)
         );
     }
+}
+
+#[tokio::test]
+async fn a_final_502_keeps_the_daily_queue_timeout_and_retry_after() {
+    let (f, _running) = occupied_by(Some(StatusCode::BAD_GATEWAY), "other@example.com").await;
+    f.save_rules(1, vec![quota::rule("*", true)]).await;
+    let call = queued(&f, f.request()).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let r = call.await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+    assert_eq!(f.counts(), [0, 1, 0, 0, 0, 0]);
+    let attempts = f.quota_attempts().await;
+    assert_eq!(attempts[0].outcome, "busy");
+    assert_eq!(attempts[1].status_code, Some(502));
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 import type { useLocaleText } from "@/components/i18n/locale-provider";
 import type { MessageKey } from "@/lib/i18n";
 import { DEFAULT_MODEL_ROUTING_LAYER, modelRoutingErrorMessageKey } from "@/lib/model-routing";
-import { shareDisplayName, type ProtocolOutlet } from "@/lib/model-routing-view";
+import { isRetryDue, shareDisplayName, type ProtocolOutlet } from "@/lib/model-routing-view";
 import type { ModelRoutingResolveResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { targetReason } from "./model-hub-share-queue";
@@ -22,7 +22,7 @@ export function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: Trans
   const first = targets[0];
   const mark = "\u0000";
   const text = !current
-    ? t(target.cooldown?.scope === "account" ? "gateway.now.lastResortAccount" : "gateway.now.lastResortRoute", { name: mark })
+    ? t(isRetryDue(target.cooldown) ? "gateway.now.retryDue" : target.cooldown?.scope === "account" ? "gateway.now.lastResortAccount" : "gateway.now.lastResortRoute", { name: mark })
     : current !== first
     ? t("gateway.now.fallback", { name: mark, first: shareDisplayName(first.share, first.shareId), reason: targetReason(first, t) })
     : t(targets.length > 1 ? "gateway.now.withBackup" : "gateway.now.single", { name: mark });

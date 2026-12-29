@@ -45,6 +45,9 @@ for (const locale of ["en", "zh-CN"] as const) {
       assert.doesNotMatch(text, /没有可用|No Share/i);
       assert.deepEqual(toolSummary("default", [outlet], t), { tone: "warn", text: locale === "en" ? "Failed recently, still trying" : "最近失败过，仍会试" });
     }
+    const due = protocolOutlet({ ...profile, routeCooldowns: [{ routeId: "r", targetShareId: "a", remainingSecs: 0, scope: "account", reason: "rate_limited" }] }, draft, "default", "codex");
+    assert.equal(renderToStaticMarkup(<OutletSentence outlet={due} t={t} />).replace(/<[^>]+>/g, ""), locale === "en"
+      ? "Nothing else is available. The next request retries a-share." : "没有别的可用，下次请求会重试 a-share。");
     const result: ModelRoutingResolveResponse = {
       appType: "codex", agentKey: null, model: "m", revision: 1, strict: false, matched: true,
       matchedLayer: "default", inherited: false, routeId: "r", ruleModel: "*", matchedWildcard: true, error: null,

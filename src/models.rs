@@ -585,6 +585,10 @@ pub struct ModelRouteCooldown {
     pub target_share_id: String,
     /// Seconds until the target is tried again; 0 while it waits for a probe.
     pub remaining_secs: u64,
+    /// The wait is over, but a request is testing the target right now and
+    /// others are still turned away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probing: bool,
     /// `account` when the Share account itself is limited or signed out (it
     /// covers every rule of the user), `route` when only this rule failed.
     pub scope: &'static str,
