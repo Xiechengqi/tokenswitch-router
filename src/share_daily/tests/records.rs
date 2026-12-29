@@ -224,7 +224,7 @@ fn seller_contacts_are_only_in_the_buyers_own_subscription() {
     let ann = buyer("ann");
     let bob = buyer("bob");
     let id = buy(&c, &ann, &offer_id, 30, T).unwrap();
-    let card = |who: &Buyer| views::mine(&c, who, T).unwrap()["items"][0].take();
+    let card = |who: &Buyer| views::mine(&c, who, T).unwrap()["items"][0].clone();
     let empty = json!({"installationId":"client-a","contacts":[]});
     assert_eq!(card(&ann)["seller"], empty);
     crate::market_provider_contacts::seed_contacts(&c, "seller");
