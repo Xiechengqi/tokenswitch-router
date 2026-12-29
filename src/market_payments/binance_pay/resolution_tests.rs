@@ -516,3 +516,83 @@ fn a_transfer_ignored_before_outcomes_does_not_trap_the_order() {
     expire_orders_tx(&c, Utc::now() + chrono::Duration::days(1)).unwrap();
     assert_eq!(read_topup(&c, "o", "buyer").unwrap().status, "expired");
 }
+
+#[test]
+fn pay_history_network_auth_switch_and_recovery_use_distinct_persistent_signals() {
+    let c = fixture();
+    c.execute(
+        "UPDATE market_payment_channel_revisions SET verified_at=?1",
+        params![now()],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE market_payment_channels SET rollout_state='live'",
+        [],
+    )
+    .unwrap();
+    let fail = |code| {
+        record_failure_tx(&c, "a", "buyer@example.test", &ApiError::new(code), &now()).unwrap()
+    };
+    let edges = || {
+        c.prepare("SELECT kind,transition FROM operator_alert_signal_outbox WHERE entity_kind='binance_pay_account' ORDER BY rowid")
+        .unwrap().query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap().collect::<crate::db::Result<Vec<_>>>().unwrap()
+    };
+    let tick = || channel_health::sync_tx(&c, HashMap::new(), Utc::now()).unwrap();
+    let recover = || {
+        c.execute("UPDATE market_binance_pay_accounts SET health='healthy',last_error_code=NULL,consecutive_failures=0",[]).unwrap();
+        tick();
+    };
+    fail("BINANCE_NETWORK_ERROR");
+    fail("BINANCE_RATE_LIMITED");
+    assert!(edges().is_empty());
+    fail("BINANCE_NETWORK_ERROR");
+    fail("BINANCE_NETWORK_ERROR");
+    tick();
+    assert_eq!(edges().len(), 1);
+    let buyer = buyer_channel_views(&c, false).unwrap();
+    assert_eq!(buyer[0].availability, channel_health::Availability::Down);
+    let raw = serde_json::to_string(&buyer).unwrap();
+    assert!(
+        !raw.contains("uid") && !raw.contains("BINANCE_NETWORK_ERROR") && !raw.contains("account")
+    );
+    fail("BINANCE_CREDENTIALS_REJECTED");
+    tick();
+    recover();
+    recover();
+    let network = "market_payment_channel_failing";
+    let auth = "market_payment_channel_auth_failed";
+    assert_eq!(
+        edges(),
+        vec![
+            (network.into(), "firing".into()),
+            (network.into(), "resolved".into()),
+            (auth.into(), "firing".into()),
+            (auth.into(), "resolved".into())
+        ]
+    );
+    for (code, kind) in [
+        ("BINANCE_REGION_RESTRICTED", network),
+        ("BINANCE_IP_BANNED", network),
+        ("READ_PERMISSION_REQUIRED", auth),
+        ("DANGEROUS_PERMISSION_ENABLED", auth),
+    ] {
+        fail(code);
+        assert_eq!(edges().last().unwrap().0, kind);
+        recover();
+        assert_eq!(edges().last().unwrap().1, "resolved");
+    }
+    enqueue_owner_signal_tx(
+        &c,
+        "payment_channel_auth_failed",
+        "binance_pay_account",
+        "a",
+        serde_json::json!({}),
+        &now(),
+    )
+    .unwrap();
+    tick();
+    assert_eq!(edges().last().unwrap(), &(auth.into(), "resolved".into()));
+    let leaked:i64=c.query_row("SELECT count(*) FROM operator_alert_signal_outbox
+        WHERE instr(details_json,'@') OR instr(details_json,'BINANCE_') OR instr(details_json,'socks5')",[],|r|r.get(0)).unwrap();
+    assert_eq!(leaked, 0);
+}

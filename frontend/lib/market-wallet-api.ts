@@ -1,9 +1,11 @@
 import { authBearerHeaders, authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
+import type { TopupMethod, TopupHealth } from "./topup-methods";
 import type { Problem } from "@/components/market/claims";
 
 export type MarketFinanceReadiness = {
-  topupAvailability: "disabled" | "paused" | "circuit_open" | "approval_required" | "no_channel" | "owner_only" | "public";
+  topupAvailability: "disabled" | "paused" | "circuit_open" | "approval_required" | "no_channel" | "owner_only" | "public" | "public_down";
+  unavailableMethods?: TopupMethod[];
   mode: "disabled" | "shadow" | "enabled";
   version: number;
   newOrdersPaused: boolean;
@@ -27,6 +29,7 @@ export type MarketWallet = {
   version: number;
   mode: "disabled" | "shadow" | "enabled";
   canTopup: boolean;
+  topupChannelsMissing?: boolean;
   hasWalletActivity: boolean;
   pendingVoucherOrders?: number;
   /** `earningsOnly`: only the seller side is held; paying still works. */
@@ -246,7 +249,8 @@ export type MarketPaymentChannelSettingsInput = {
   expectedVersion: number;
 };
 
-export type MarketPaymentChannel = {
+export type MarketPaymentChannel = TopupHealth & {
+  stoppedAt?: string | null;
   id: string;
   displayName: string;
   enabled: boolean;
@@ -277,7 +281,7 @@ export type MarketWalletPaymentMethod = {
   minConfirmations: number;
 };
 
-export type MarketWalletChannel = Pick<MarketPaymentChannel, "id" | "displayName" | "gatewayKind"> & {
+export type MarketWalletChannel = TopupHealth & Pick<MarketPaymentChannel, "id" | "displayName" | "gatewayKind"> & {
   /** Buyer-facing category supplied by Router; never infer it from a merchant name. */
   methodCategory: "crypto" | "binance_pay" | "alipay";
   orderMode?: MarketTopupOrderMode;

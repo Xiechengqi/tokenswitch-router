@@ -11,7 +11,6 @@ import Link from "next/link";
 import Image from "next/image";
 import { Button } from "@heroui/react";
 import { ArrowRight, CheckCircle2, Coins, CreditCard, Loader2, Ticket, Wallet } from "lucide-react";
-import { CompactSelect } from "@/components/common/compact-select";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { BinancePayCashierDialog, BinancePayCurrencyPicker } from "@/components/market/binance-pay-cashier";
@@ -50,7 +49,7 @@ import {
   walletTopupCheckoutHref,
 } from "@/lib/market-wallet-money";
 import { voucherMarketHref, WALLET_SELL_HREF } from "@/lib/dashboard-nav";
-import { topupMethodOptions, type TopupMethod } from "@/lib/topup-methods";
+import { canContinueTopup, emptyTopupKey, selectTopupChannel, topupHintKey, topupMethodOptions, type TopupMethod } from "@/lib/topup-methods";
 import { quoteWalletTopup, type TopupQuote } from "@/lib/wallet-policy-api";
 import { walletErrorText } from "@/lib/wallet-errors";
 
@@ -169,7 +168,7 @@ export function WalletActionButton({
       disabled={disabled || phase === "loading"}
       data-phase={phase}
       data-preview={previewState}
-      className={`${WALLET_PRIMARY_BUTTON} h-12 w-full text-base data-[phase=error]:from-destructive data-[phase=error]:to-destructive data-[preview=hover]:-translate-y-0.5 data-[preview=focus]:outline-2 data-[preview=focus]:outline-offset-2 data-[preview=focus]:outline-ring data-[preview=active]:scale-[0.98]`}
+      className={`${WALLET_PRIMARY_BUTTON} h-9 w-full text-sm data-[phase=error]:from-destructive data-[phase=error]:to-destructive data-[preview=hover]:-translate-y-0.5 data-[preview=focus]:outline-2 data-[preview=focus]:outline-offset-[-2px] data-[preview=focus]:outline-ring data-[preview=active]:scale-[0.98]`}
     >
       {phase === "loading" ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
         : phase === "success" ? <CheckCircle2 className="size-4" aria-hidden="true" />
@@ -262,7 +261,7 @@ export function WalletTopupForm({
   voucherLink?: boolean;
 }) {
   const { t, locale } = useLocaleText();
-  const [channels, setChannels] = React.useState<MarketWalletChannel[]>([]);
+  const [channels, setChannels] = React.useState<MarketWalletChannel[] | null>(null);
   const [channelId, setChannelId] = React.useState("");
   const [tokenId, setTokenId] = React.useState("");
   const [amount, setAmount] = React.useState("");
@@ -305,7 +304,8 @@ export function WalletTopupForm({
     };
   }, []);
 
-  const methodOptions = React.useMemo(() => topupMethodOptions(channels), [channels]);
+  const methodOptions = React.useMemo(() => topupMethodOptions(channels ?? []), [channels]);
+  const emptyKey = channels && emptyTopupKey(methodOptions);
   const selectedChannel = methodOptions.find((option) => option.channel.id === channelId)?.channel ?? null;
   const directChannel = selectedChannel?.orderMode === "direct";
   const channelMethods = React.useMemo(() => directChannel ? selectedChannel?.methods ?? [] : [], [directChannel, selectedChannel]);
@@ -327,10 +327,9 @@ export function WalletTopupForm({
   const payReady = methodReady && binanceReady && !retrySeconds;
   // Shown on every channel: after a refresh the form starts on the first
   // channel, and the unpaid order must still be one tap away.
-  const pendingBinance = topups.find((order) => isBinancePayTopup(order) && order.status === "pending"
-    && !order.buyerAbandonedAt && order.buyerView?.canPay !== false) ?? null;
-  const pendingDirect = pendingBinance ? null : topups.find((order) => isOpenDirectTopup(order)
-    && order.status === "pending" && order.buyerView?.canPay !== false) ?? null;
+  const pendingBinance = topups.find((order) => isBinancePayTopup(order) && canContinueTopup(order));
+  const pendingDirect = topups.find((order) => isOpenDirectTopup(order) && canContinueTopup(order));
+  const pendingHosted = topups.find((order) => canContinueTopup(order) && (order.checkoutUrl || order.perpay) && order.buyerView?.canPay);
   const quoteFingerprint = `${channelId}:${parsedAmount}:${directChannel ? tokenId : ""}:${selectedChannel?.policyVersion}:${selectedChannel?.maintenanceFeeBps}:${selectedChannel?.channelRevision}:${selectedChannel?.channelSettingsVersion}:${bounds?.min}:${bounds?.max}`;
   const activeQuote = quote?.fingerprint === quoteFingerprint && Date.parse(quote.value.expiresAt) > nowMs ? quote.value : null;
   const quoteExpired = quote?.fingerprint === quoteFingerprint && Date.parse(quote.value.expiresAt) <= nowMs;
@@ -339,7 +338,7 @@ export function WalletTopupForm({
   // order can still be paid or matched; the id is taken out of storage first,
   // so a second form on the same page does not open it too.
   React.useEffect(() => {
-    if (!active || !wallet.canTopup) return;
+    if (!active) return;
     const orderId = takeOpenCashierId();
     if (!orderId) return;
     void (async () => {
@@ -355,7 +354,7 @@ export function WalletTopupForm({
     });
     // showCashier / showDirectCashier only touch state setters and a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, wallet.canTopup]);
+  }, [active]);
   // Within the app (not on a refresh) a closed host takes its cashier along;
   // it should not pop up again on the next page.
   React.useEffect(() => () => {
@@ -395,31 +394,29 @@ export function WalletTopupForm({
       && (CLOSED_TOPUP_STATUS.has(order.status) || !!order.buyerAbandonedAt)) ? null : current);
   }, [topups]);
 
-  const refreshChannels = React.useCallback(async () => {
+  const refreshChannels = React.useCallback(async (returning = false) => {
     const version = ++channelReloadVersionRef.current;
     const nextChannels = await getMarketWalletChannels();
     if (version !== channelReloadVersionRef.current) return;
     const options = topupMethodOptions(nextChannels);
     setChannels(nextChannels);
-    setChannelId((current) => {
-      if (options.some((option) => option.channel.id === current)) return current;
-      const saved = options.find((option) => option.method === remembered(TOPUP_KIND_KEY));
-      return (saved ?? options[0])?.channel.id || "";
-    });
+    setChannelId((current) => selectTopupChannel(options, returning ? "" : current, remembered(TOPUP_KIND_KEY)));
   }, []);
 
   React.useEffect(() => {
     if (!wallet.canTopup || !active) return;
-    void refreshChannels().catch((cause) => setQuoteError(errorText(cause)));
+    void refreshChannels(true).catch((cause) => setQuoteError(errorText(cause)));
     // Limits can change even with no pending order. Revalidate when returning
     // from another tab and at a bounded cadence while the form is visible.
     const refresh = () => { if (document.visibilityState === "visible") void refreshChannels().catch(() => {}); };
     const timer = window.setInterval(refresh, 30_000);
     window.addEventListener("focus", refresh);
+    window.addEventListener("pageshow", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
+      window.removeEventListener("pageshow", refresh);
       document.removeEventListener("visibilitychange", refresh);
       channelReloadVersionRef.current++;
     };
@@ -456,7 +453,7 @@ export function WalletTopupForm({
           setQuoteError(cause instanceof ApiError && cause.code === "MARKET_TOPUP_AMOUNT_OUT_OF_RANGE"
             ? range ? t("marketWallet.error.amountOutOfRange", { min: formatMinorUsd(range.min), max: formatMinorUsd(range.max) }) : t("marketWallet.amountRangeUnavailable")
             : cause instanceof ApiError && cause.code === "PERPAY_FX_STALE" ? t("perpay.fxStale") : errorText(cause));
-          if (cause instanceof ApiError && ["MARKET_TOPUP_AMOUNT_OUT_OF_RANGE", "MARKET_TOPUP_QUOTE_CHANGED"].includes(cause.code ?? "")) void refreshChannels().catch(() => {});
+          if (cause instanceof ApiError && ["MARKET_TOPUP_AMOUNT_OUT_OF_RANGE", "MARKET_TOPUP_QUOTE_CHANGED", "PERPAY_FX_STALE"].includes(cause.code ?? "")) void refreshChannels().catch(() => {});
         } });
     }, 450);
     return () => { current = false; window.clearTimeout(timer); };
@@ -577,6 +574,7 @@ export function WalletTopupForm({
         if (order.status !== "pending" && order.status !== "credited" && !order.buyerAbandonedAt) {
           closePaymentWindow(paymentWindow);
           setNotice(t(order.perpay.review ? "perpay.reviewHelp" : "perpay.creating"));
+          void refreshChannels().catch(() => {});
           void onReload().catch(() => {});
           return;
         }
@@ -610,12 +608,12 @@ export function WalletTopupForm({
     } catch (cause) {
       closePaymentWindow(paymentWindow);
       if (!mountedRef.current) return;
+      void refreshChannels().catch(() => {});
       if (cause instanceof ApiError && cause.code === "MARKET_TOPUP_QUOTE_CHANGED") {
         idempotencyRef.current = null;
         setQuote(null);
         setQuoteRefresh((value) => value + 1);
         setTopupError(t("walletPolicy.quoteExpired"));
-        void refreshChannels().catch(() => {});
         return;
       }
       if (cause instanceof ApiError && cause.code?.startsWith("PERPAY_")) {
@@ -661,12 +659,12 @@ export function WalletTopupForm({
       else showCashier(created);
     } catch (cause) {
       if (!mountedRef.current) return;
+      void refreshChannels().catch(() => {});
       if (cause instanceof ApiError && cause.code === "MARKET_TOPUP_QUOTE_CHANGED") {
         idempotencyRef.current = null;
         setQuote(null);
         setQuoteRefresh((value) => value + 1);
         setTopupError(t("walletPolicy.quoteExpired"));
-        void refreshChannels().catch(() => {});
         return;
       }
       if (cause instanceof ApiError && cause.code === "MARKET_BINANCE_PAY_SLOT_BUSY") {
@@ -749,14 +747,6 @@ export function WalletTopupForm({
     void (binanceChannel ? startBinanceTopup() : startTopup());
   };
 
-  if (!wallet.canTopup)
-    return (
-      <div className="grid min-w-0 gap-3">
-        {wallet.mode === "shadow" ? <p className="text-sm text-muted-foreground">{t("marketWallet.shadow")}</p> : null}
-        <VoucherBuyPanel amount={returnPath ? suggestedAmount : null} onNavigate={onNavigate} />
-      </div>
-    );
-
   const fee = activeQuote?.feeMinor ?? 0;
   const pendingCurrency = pendingBinance ? binanceCurrencyOf(pendingBinance) : null;
   const pendingBanner = pendingBinance && pendingCurrency ? {
@@ -767,41 +757,54 @@ export function WalletTopupForm({
     text: t("marketCheckout.form.active", { amount: formatMinorUsd(pendingDirect.amountMinor) }),
     action: t("marketCheckout.form.continue"),
     open: () => showDirectCashier(pendingDirect),
+  } : pendingHosted ? {
+    text: t("marketCheckout.form.active", { amount: formatMinorUsd(pendingHosted.amountMinor) }),
+    action: t("marketCheckout.form.continue"),
+    open: () => window.location.assign(walletTopupCheckoutHref(pendingHosted.id)),
   } : null;
   return (
     <>
     <form className="grid min-w-0 content-start gap-4" data-topup-channel={channelId} onSubmit={submitTopup}>
       {wallet.mode === "shadow" ? <p className="text-sm text-muted-foreground">{t("marketWallet.shadow")}</p> : null}
-      {methodOptions.length > 1 ? <div className="grid min-w-0 gap-1.5 text-sm">
-        <span className="font-medium text-slate-700">{t("marketWallet.topupMethod")}</span>
-        <CompactSelect
-          ariaLabel={t("marketWallet.topupMethod")} className="w-full" triggerClassName="min-h-14 rounded-xl py-2 pl-2.5"
-          value={channelId}
-          onChange={(value) => {
-            setTopupError("");
-            setChannelId(value);
-            const method = methodOptions.find((option) => option.channel.id === value)?.method;
-            if (method) remember(TOPUP_KIND_KEY, method);
-            idempotencyRef.current = null;
-          }}
-          disabled={disabled}
-          options={methodOptions.map((option) => {
-            const label = t(`marketWallet.topupMethod.${option.method}`);
-            const { icon: Icon, className } = TOPUP_KIND_ICON[option.method];
-            const hint = topupMethodHint(option.method, option.channel.methods ?? [], t);
-            return {
-              value: option.channel.id, label,
-              content: <span className="flex min-w-0 items-center gap-3">
-                <span className={`grid size-9 shrink-0 place-items-center rounded-lg ring-1 ring-inset ${className}`} aria-hidden="true">{option.method === "alipay" ? <Image src="/payment-icons/alipay.svg" width={21} height={21} alt="" /> : <Icon className="size-[18px]" />}</span>
-                <span className="grid min-w-0 gap-0.5">
-                  <span className="truncate text-sm font-semibold text-slate-900">{label}</span>
-                  <span className="truncate text-xs font-normal text-slate-500">{hint}</span>
+      {!wallet.canTopup ? <>
+        {wallet.topupChannelsMissing ? <p className="text-sm text-muted-foreground">{t("marketWallet.noChannelHelp")}</p> : null}
+        <VoucherBuyPanel amount={returnPath ? suggestedAmount : null} onNavigate={onNavigate} />
+      </> : null}
+      {wallet.canTopup && (methodOptions.length > 1 || methodOptions.some(({ channel }) => topupHintKey(channel))) ? (
+        <fieldset className="grid min-w-0 gap-2 text-sm">
+          <legend className="mb-1 font-medium text-slate-700">{t("marketWallet.topupMethod")}</legend>
+          {methodOptions.map(({ method, channel }) => {
+            const down = channel.availability === "down";
+            const hint = topupHintKey(channel);
+            const hintId = `${idPrefix}-${method}-hint`;
+            const { icon: Icon, className } = TOPUP_KIND_ICON[method];
+            return <div key={method} className="grid min-w-0 gap-1">
+              <label className={`flex h-9 min-w-0 items-center gap-2 rounded-lg border border-input px-2.5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring ${down
+                ? "cursor-not-allowed bg-slate-100 text-slate-600"
+                : "cursor-pointer bg-white text-slate-900 hover:border-slate-400 has-[:checked]:border-sky-600 has-[:checked]:bg-sky-100"}`}>
+                <input type="radio" name={`${idPrefix}-channel`} value={channel.id} checked={channel.id === channelId}
+                  disabled={disabled || down} aria-describedby={hintId} className="size-4 shrink-0 accent-primary"
+                  onChange={() => {
+                    setTopupError("");
+                    setChannelId(channel.id);
+                    remember(TOPUP_KIND_KEY, method);
+                    idempotencyRef.current = null;
+                  }} />
+                <span className={`grid size-6 shrink-0 place-items-center rounded-md ring-1 ring-inset ${className} ${down ? "grayscale" : ""}`} aria-hidden>
+                  {method === "alipay" ? <Image src="/payment-icons/alipay.svg" width={17} height={17} alt="" /> : <Icon className="size-4" />}
                 </span>
-              </span>,
-            };
+                <span className="font-medium">{t(`marketWallet.topupMethod.${method}`)}</span>
+              </label>
+              <span id={hintId} className={`break-words px-1 text-xs ${channel.availability === "unstable" ? "text-amber-800" : "text-slate-600"}`}>
+                {hint ? t(hint) : topupMethodHint(method, channel.methods ?? [], t)}
+              </span>
+            </div>;
           })}
-        />
-      </div> : null}
+        </fieldset>
+      ) : null}
+      {wallet.canTopup && !channels && !quoteError ? <p role="status" className="text-sm text-slate-600">{t("common.loading")}</p> : null}
+      {wallet.canTopup && emptyKey ? <p role="status" className="text-sm text-slate-700">{t(emptyKey)}</p> : null}
+      {wallet.canTopup && selectedChannel ? <>
       {selectedChannel?.canary ? <span className="flex items-center gap-1 text-xs"><WalletBadge tone="warning" pulse>{t("marketWallet.canaryBadge")}</WalletBadge><InfoHint>{t("marketWallet.canaryHelp")}</InfoHint></span> : null}
       <fieldset className="grid min-w-0 gap-2 text-sm" aria-describedby={amountHelpId}>
         <legend className="sr-only">{t("marketWallet.amount")}</legend>
@@ -813,9 +816,9 @@ export function WalletTopupForm({
               key={minor} type="button" aria-pressed={pressed}
               disabled={!allowed || disabled}
               onClick={() => { setTopupError(""); setAmount((minor / 100).toFixed(2)); rememberAmount(String(minor / 100)); setAmountTouched(true); idempotencyRef.current = null; }}
-              className={`min-h-12 rounded-xl border text-base font-semibold tabular-nums transition-all duration-200 ease-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none ${pressed
-                ? "border-accent bg-accent/5 text-accent shadow-[0_4px_14px_rgba(0,82,255,0.18)]"
-                : "border-border bg-card hover:-translate-y-0.5 hover:border-accent/30 hover:shadow-sm motion-reduce:hover:translate-y-0"}`}
+              className={`h-9 rounded-lg border text-sm font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-40 ${pressed
+                ? "border-sky-600 bg-sky-100 text-sky-800"
+                : "border-input bg-white hover:border-slate-400 hover:bg-slate-50"}`}
             >
               ${minor / 100}
             </button>;
@@ -830,12 +833,12 @@ export function WalletTopupForm({
             onChange={(event) => { setTopupError(""); setAmount(event.target.value); rememberAmount(event.target.value); idempotencyRef.current = null; }}
             onBlur={() => setAmountTouched(true)}
             aria-invalid={!!amountError} aria-describedby={amountHelpId}
-            className="h-12 min-w-0 rounded-xl border border-input bg-background pl-7 pr-3 text-base tabular-nums outline-2 outline-transparent focus-visible:outline-ring aria-invalid:border-destructive disabled:cursor-not-allowed disabled:opacity-50"
+            className="h-9 min-w-0 rounded-lg border border-input bg-background pl-7 pr-3 text-base tabular-nums outline-2 outline-transparent focus-visible:outline-ring aria-invalid:border-destructive disabled:cursor-not-allowed disabled:opacity-50"
             placeholder={t("marketWallet.customAmount")} disabled={!bounds || disabled}
           />
         </label>
         <span id={amountHelpId} className={`min-h-[1lh] text-xs ${amountError || binanceWholeError ? "text-destructive" : "text-muted-foreground"}`}>
-          {!bounds ? t(selectedChannel ? "marketWallet.amountRangeUnavailable" : "marketWallet.noChannelHelp")
+          {!bounds ? t("marketWallet.amountRangeUnavailable")
             : amountError ? t("marketWallet.amountRangeError", { min: formatMinorUsd(bounds.min), max: formatMinorUsd(bounds.max) })
               : binanceWholeError ? t("binancePay.form.wholeOnly")
               // Alipay displays its locked CNY amount separately from the USD fee.
@@ -862,7 +865,7 @@ export function WalletTopupForm({
         <legend className="mb-1">{t("marketWallet.paymentMethod")}</legend>
         <div role="radiogroup" aria-label={t("marketWallet.paymentMethod")} className="grid gap-2 sm:grid-cols-2">
           {channelMethods.map((method) => (
-            <label key={method.tokenId} className="flex min-h-11 cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3 py-2 transition-colors hover:border-accent/30 has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-ring has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50">
+            <label key={method.tokenId} className="flex h-9 cursor-pointer items-center gap-3 rounded-lg border border-input bg-card px-3 transition-colors hover:border-accent/30 has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-[-2px] has-[:focus-visible]:outline-ring has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50">
               <input
                 type="radio" name={`${idPrefix}-method`} value={method.tokenId}
                 checked={tokenId === method.tokenId} disabled={disabled}
@@ -889,6 +892,7 @@ export function WalletTopupForm({
           onChange={(currency) => { setBinanceCurrency(currency); idempotencyRef.current = null; }}
         />
       ) : null}
+      </> : null}
       {pendingBanner ? (
         <div role="status" className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
           <span className="min-w-0">{pendingBanner.text}</span>
@@ -899,8 +903,12 @@ export function WalletTopupForm({
         </div>
       ) : null}
       {directChannel && !channelMethods.length ? <p className="text-xs text-muted-foreground">{t("marketWallet.noPaymentMethods")}</p> : null}
-      {quoteError ? <div className="flex flex-wrap items-center gap-2"><p role="alert" className="text-sm text-destructive">{quoteError}</p><Button size="sm" variant="outline" onPress={() => setQuoteRefresh((value) => value + 1)}>{t("common.retry")}</Button></div> : null}
-      <WalletActionButton
+      {quoteError ? <div className="flex flex-wrap items-center gap-2"><p role="alert" className="text-sm text-destructive">{quoteError}</p><Button size="sm" className="h-9" variant="outline" onPress={() => {
+        // Without the channel list there is nothing to quote yet.
+        if (channels) setQuoteRefresh((value) => value + 1);
+        else { setQuoteError(""); void refreshChannels(true).catch((cause) => setQuoteError(errorText(cause))); }
+      }}>{t("common.retry")}</Button></div> : null}
+      {wallet.canTopup && selectedChannel ? <WalletActionButton
         label={busy ? t("marketWallet.creating")
           : retrySeconds ? t("perpay.retry", { seconds: String(retrySeconds) })
           : alipay && activeQuote?.cnyAmountFen ? t("perpay.pay", { amount: formatCnyFen(activeQuote.cnyAmountFen) })
@@ -909,15 +917,14 @@ export function WalletTopupForm({
               : parsedAmount != null && methodReady ? t("marketWallet.quotingTotal") : t("marketWallet.pay")}
         phase={busy ? "loading" : topupError ? "error" : "default"}
         disabled={!ready || !methodOptions.length || parsedAmount == null || !payReady || !activeQuote || disabled}
-      />
+      /> : null}
       {topupError ? <p role="alert" className="text-sm text-destructive">{topupError}</p> : null}
       {notice ? <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800">{notice}</p> : null}
       {checkoutFallback ? <p role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
         {t("marketWallet.paymentTabBlocked")} <a href={checkoutFallback.url} target="_blank" rel="noopener noreferrer" className="font-semibold underline underline-offset-2">{t("marketWallet.openPaymentTab")}</a>
       </p> : null}
-      {!methodOptions.length ? <p className="text-xs text-muted-foreground">{t("marketWallet.noChannelHelp")}</p> : null}
-      {voucherLink && !busy && !externalBusy ? (
-        <Link href={voucherMarketHref({ view: "shop" })} onClick={onNavigate} className="group inline-flex min-h-11 items-center gap-1 justify-self-start text-sm font-medium text-accent underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+      {wallet.canTopup && voucherLink && !busy && !externalBusy ? (
+        <Link href={voucherMarketHref({ view: "shop" })} onClick={onNavigate} className="group inline-flex h-9 items-center gap-1 justify-self-start text-sm font-medium text-accent underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
           <Ticket className="size-4" aria-hidden />{t("walletVoucher.alt")}
           <ArrowRight className="size-4 transition-transform duration-200 group-hover:translate-x-1 motion-reduce:transition-none" aria-hidden />
         </Link>

@@ -1,5 +1,6 @@
 import type { useLocaleText } from "@/components/i18n/locale-provider";
 import type { AlertChannelState, RouterEntry } from "@/lib/types";
+import { ownerAlertEmailWorks, type OwnerAlertEmail } from "@/lib/alerting";
 import { formatDateTime } from "@/lib/utils";
 
 type Text = Pick<ReturnType<typeof useLocaleText>, "locale" | "t">;
@@ -43,14 +44,17 @@ export function PublicEntries({ entries, locale, t }: Text & { entries?: RouterE
   );
 }
 
-export function OffsiteAlertNotice({ channels, t }: Pick<Text, "t"> & {
+export function OffsiteAlertNotice({ channels, email, t }: Pick<Text, "t"> & {
+  email?: OwnerAlertEmail | null;
   channels?: Pick<AlertChannelState, "channel" | "enabled">[];
 }) {
   if (!channels || channels.some(({ channel, enabled }) => enabled && (channel === "telegram" || channel === "bark"))) return null;
   const link = "inline-flex h-9 items-center rounded-md font-medium text-accent hover:underline focus-visible:outline-offset-[-2px]";
+  const emailed = ownerAlertEmailWorks(email);
+  const tone = emailed ? "border-slate-300 bg-slate-50 text-slate-700" : "border-amber-300 bg-amber-50 text-amber-900";
   return (
-    <aside className="flex min-w-0 flex-wrap items-center gap-x-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-900">
-      <span>{t("metrics.alerts.offsiteDisabled")}</span>
+    <aside className={`flex min-w-0 flex-wrap items-center gap-x-4 rounded-xl border px-4 py-2 text-sm ${tone}`}>
+      <span>{t(emailed ? "metrics.alerts.offsiteEmail" : "metrics.alerts.offsiteDisabled")}</span>
       <a className={link} href="/settings/?section=telegram">{t("metrics.alerts.telegramSettings")}</a>
       <a className={link} href="/settings/?section=bark">{t("metrics.alerts.barkSettings")}</a>
     </aside>

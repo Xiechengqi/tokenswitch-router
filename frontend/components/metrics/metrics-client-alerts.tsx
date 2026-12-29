@@ -20,11 +20,12 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   acknowledgeAlertIncident,
   closeAlertIncident,
+  getOwnerAlertEmail,
   resumeAlertIncident,
   retryAlertDelivery,
   silenceAlertIncident,
 } from "@/lib/api";
-import { alertChannelLabel } from "@/lib/alerting";
+import { alertChannelLabel, type OwnerAlertEmail } from "@/lib/alerting";
 import type { MessageKey } from "@/lib/i18n";
 import type {
   AlertChannelState,
@@ -157,6 +158,13 @@ export function AlertsTab({
   const [busy, setBusy] = React.useState("");
   const [error, setError] = React.useState("");
   const [success, setSuccess] = React.useState("");
+  // Undefined while loading, so the notice never flashes the wrong sentence.
+  const [email, setEmail] = React.useState<OwnerAlertEmail | null>();
+  React.useEffect(() => {
+    let active = true;
+    getOwnerAlertEmail().catch(() => null).then((value) => { if (active) setEmail(value); });
+    return () => { active = false; };
+  }, []);
   const focused = overview?.incidents.find((row) => row.id === focusedId);
   const others = (overview?.incidents || []).filter((row) => row.id !== focusedId);
   const active = others.filter((row) => !row.resolvedAt);
@@ -167,7 +175,7 @@ export function AlertsTab({
 
   return (
     <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-3 sm:gap-5">
-      <OffsiteAlertNotice channels={overview?.channels} t={t} />
+      <OffsiteAlertNotice channels={email === undefined ? undefined : overview?.channels} email={email} t={t} />
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {success ? <Alert status="success" className="!text-slate-900">{success}</Alert> : null}
       {focusedId && overview ? <Card className="rounded-xl">

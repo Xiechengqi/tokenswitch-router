@@ -65,6 +65,7 @@ export type VoucherCheckout = {
   reason: VoucherOrderLimitReason;
   restriction: VoucherBuyerRestriction | null;
   openOrders: { id: string; listingId: string; state: string }[];
+  exemptOrderId?: string;
 };
 export type VoucherCardState = "held" | "listed" | "locked" | "redeemed" | "exported";
 export type Card = {
@@ -170,6 +171,9 @@ export type Order = {
   createdAt: string;
   version: number;
   lateState: string | null;
+  checkDueAt?: string | null;
+  escalatesAt?: string | null;
+  freeCancelUntil?: string;
   reopenedFrom?: string | null;
   reopenedAs?: string | null;
   reference: string;
@@ -197,6 +201,8 @@ export type VoucherOrderStage =
   | "handler"
   | "late_review";
 export type OrderDetail = Order & {
+  otherOverdue?: boolean;
+  canBuyElsewhere?: boolean;
   restricted: boolean;
   instructions: string | null;
   qr: string | null;
@@ -267,7 +273,7 @@ export type VoucherCommand =
       action: "order";
       orderId: string;
       version: number;
-      operation: "paid" | "cancel" | "deliver" | "dispute" | "note" | "late";
+      operation: "paid" | "cancel" | "withdraw" | "deliver" | "dispute" | "note" | "late";
       note?: string;
     }
   | ({ action: "policy" } & VoucherPolicy)
@@ -312,8 +318,10 @@ export type VoucherSeller = {
 const clock = new ServerClock();
 export const voucherNow = () => clock.now();
 const voucherId = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{48}$/.test(v);
-export function validVoucherOrderLinks(order: Pick<Order, "id" | "reopenedFrom" | "reopenedAs">) {
-  return !!order && !(order.reopenedFrom && order.reopenedAs)
+export function validVoucherOrderLinks(order: Pick<Order, "id" | "reopenedFrom" | "reopenedAs"> & { state?: string }) {
+  // A withdrawn recovery can itself be delivered after a late payment report.
+  return !!order && (!order.reopenedFrom || !order.reopenedAs ||
+    (order.state === "cancelled" && order.reopenedFrom !== order.reopenedAs))
     && [order.reopenedFrom, order.reopenedAs].every(id => id == null || (voucherId(id) && id !== order.id));
 }
 function validReceipt(value: Receipt, command?: VoucherCommand) {
@@ -626,6 +634,70 @@ export function voucherSellerWait(order: Pick<Order, "role" | "stage" | "sellerO
 
 type VoucherText = (en: string, zh: string) => string;
 
+export function voucherOrderNext(
+  order: Pick<OrderDetail, "role" | "stage" | "checkDueAt" | "escalatesAt" | "otherOverdue" | "canBuyElsewhere" | "sellerOverdue">,
+  wait: string | null, t: VoucherText,
+) {
+  if (order.role === "handler") return null;
+  const buyer = order.role === "buyer";
+  const resume = order.otherOverdue
+    ? t("Your listings are paused until you handle all overdue orders.", "你的挂售已暂停接新单，处理完逾期订单后恢复。")
+    : t("Your listings are paused until this order is resolved.", "你的挂售已暂停接新单，处理这一单后恢复。");
+  const more = buyer && order.canBuyElsewhere
+    ? t(" This order doesn’t use your slot. You can buy from another seller.", "这一单不占名额，你可以先找别的卖家买。") : "";
+  if (order.stage === "handler") {
+    return [
+      !buyer && order.sellerOverdue && resume,
+      t("An independent handler is reviewing the order. You’ll be notified of the decision.", "独立处理人正在核对，结果会通知你。"),
+      buyer && t("The vouchers stay locked and the seller can’t take them back.", "卡密在裁决前一直锁住，卖家拿不走。"),
+      t("You can add evidence.", "需要时可以补充凭据。"),
+    ].filter(Boolean).join(t(" ", "")) + more;
+  }
+  if (order.stage === "seller_overdue" && order.escalatesAt) {
+    if (!buyer) return resume;
+    const at = new Date(order.escalatesAt).toLocaleString();
+    return t(`The seller missed the deadline and can’t take new orders. Open a dispute now for independent review, or the order will go to a handler automatically at ${at}.`,
+      `卖家超时没处理，已暂停接新单。可以现在发起争议，由独立处理人核对。不操作的话，${at} 自动转交。`) + more;
+  }
+  if (order.stage !== "seller_check" || !order.checkDueAt) return null;
+  const by = new Date(order.checkDueAt).toLocaleString();
+  return buyer
+    ? t(`The seller should check the payment by ${by}. Your vouchers are locked.`, `等卖家核对收款，${by} 前应处理。卡密已锁住。`) + (wait ? t(" ", "") + wait : "")
+    : t(`Check the payment by ${by} or your listings will stop taking orders.`, `请在 ${by} 前处理，否则你的挂售会暂停接新单。`);
+}
+
+/** What to write before opening a dispute: inside the field, and beside the button it unlocks. */
+export function voucherEvidenceHint(buyer: boolean, t: VoucherText) {
+  return buyer
+    ? {
+        field: t("Payment time and last digits of the transaction ID", "付款时间和流水尾号"),
+        button: t("Enter the payment time and last digits of the transaction ID above first.", "先在上面写付款时间和流水尾号"),
+      }
+    : {
+        field: t("For example, the payment hasn’t arrived or the amount is wrong", "例如没收到款，或金额不对"),
+        button: t("Describe the problem above first.", "先在上面写明情况"),
+      };
+}
+
+export function voucherWithdrawal(
+  order: Pick<Order, "role" | "state" | "reopenedFrom" | "checkDueAt" | "freeCancelUntil">,
+  now: number, t: VoucherText,
+) {
+  if (order.role !== "buyer" || order.state !== "paid" || !order.checkDueAt || !order.freeCancelUntil) return null;
+  const counts = now > Date.parse(order.freeCancelUntil) && now < Date.parse(order.checkDueAt);
+  return {
+    trigger: t("I didn’t pay or I got a refund", "没转账，或卖家已退款"),
+    confirm: t("Withdraw payment report", "撤回付款声明"),
+    warning: t("Only withdraw if you never sent the money or the refund is already in your account. This ends the order and returns the vouchers to the seller. It won’t refund your payment.",
+      "只有没转账，或钱已经退回到你账上，才撤回。撤回后卡密还给卖家，这一单结束。撤回不会退款。"),
+    recorded: counts || Boolean(order.reopenedFrom),
+    record: order.reopenedFrom
+      ? t("Only the original unpaid order will count again.", "只重新计算原单的未付款记录，不会多记一次。")
+      : counts ? t("This counts as one unpaid order.", "这次会记一次未付款。")
+        : t("This won’t count as an unpaid order.", "这次不记未付款。"),
+  };
+}
+
 export function voucherReopenReason(reason: unknown, t: VoucherText) {
   switch (reason) {
     case "cancelled": return t("Cancelled orders need a payment review.", "订单已取消，需要核对付款。");
@@ -773,6 +845,25 @@ export function downloadText(name: string, text: string, type = "text/plain") {
  * - `restricted`: buying is paused (`VoucherBuyerAllowance.restriction`).
  */
 export type VoucherBuyLimitReason = "batch" | "stock" | "checking" | VoucherOrderLimitReason;
+export function voucherCheckoutOrders(checkout: VoucherCheckout | null, listingId: string, max: number, t: VoucherText) {
+  const blocked = checkout?.reason === "openOrders" && max < 1;
+  const orders = checkout?.openOrders ?? [];
+  const links = blocked
+    ? [...orders].sort((a, b) => Number(b.state === "paid") - Number(a.state === "paid"))
+    : orders.filter(o => o.listingId === listingId);
+  const cause = blocked ? links.find(o => o.id !== checkout.exemptOrderId)?.state : null;
+  const reason = cause === "paid"
+    ? t("An order is waiting for the seller to deliver. You can buy again when it ends.", "有一笔订单在等卖家交卡，结束前不能再买。")
+    : cause === "disputed"
+      ? t("An order is with an independent handler. You can buy again when it ends.", "有一笔订单在等独立处理人，结束前不能再买。")
+      : t("Your open orders already use your purchase limit. Pay or cancel an order to buy more.", "未完成的订单已占满购入额度。付款完成或取消订单后可再买。");
+  return { reason, links: links.slice(0, 3).map(o => ({
+    id: o.id,
+    label: blocked ? t("View order", "查看订单")
+      : o.state === "awaiting_payment" ? t("Open unpaid order", "查看本挂售的待付款订单")
+        : t("Open existing order", "查看本挂售的进行中订单"),
+  })) };
+}
 /**
  * The most cards one order may take after the listing's allowance is known.
  */

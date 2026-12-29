@@ -564,6 +564,9 @@ pub(super) fn password_notice(item: &Claimed, dashboard: &str) -> market_copy::N
 }
 
 pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String) {
+    if item.event_kind == "owner_alert" {
+        return super::owner_alert::render(item, dashboard);
+    }
     if item.event_kind == "login_password_changed" {
         let notice = password_notice(item, dashboard);
         let html = layout(&notice, "Never share your sign-in codes or password.");

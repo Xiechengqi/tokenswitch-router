@@ -31,6 +31,22 @@
       "en": ["Payment reported", "Waiting for the seller to check the payment and deliver"]
     }
   },
+  "overdue": {
+    "buyer": {
+      "zh": ["卖家超过 1 小时没处理", "可以打开订单发起争议。不操作的话，{dueAt} 自动转给独立处理人。"],
+      "en": ["The seller hasn’t responded in an hour", "Open the order to start a dispute. Otherwise, an independent handler takes over at {dueAt}."]
+    },
+    "seller": {
+      "zh": ["你的挂售已暂停接新单", "有一笔 {pay} 的付款等你核对，处理后恢复。{dueAt} 转为争议。"],
+      "en": ["Your listings are paused", "Check the payment of {pay} to resume taking orders. This order goes into dispute at {dueAt}."]
+    }
+  },
+  "withdrawn": {
+    "seller": {
+      "zh": ["买家撤回了付款声明", "订单已结束，卡密还是你的。如果收到过这笔款，请退给买家。"],
+      "en": ["The buyer withdrew their payment report", "The order has ended and the vouchers are still yours. If you received the payment, refund the buyer."]
+    }
+  },
   "reminder": {
     "default": {
       "zh": ["还没交卡，{dueAt} 转为争议", "查收 {pay} 后交卡，没收到就发起争议；处理前你的商品不接新单"],
