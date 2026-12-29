@@ -13,7 +13,7 @@ import {
   DEFAULT_MODEL_ROUTING_LAYER, buildUnifiedModelCurl, isWildcardModel, modelRoutingErrorMessageKey, type ModelRoutingLayer,
 } from "@/lib/model-routing";
 import { ModelRoutingTestSession } from "@/lib/model-routing-test-session";
-import { shareDisplayName } from "@/lib/model-routing-view";
+import { attemptReason, shareDisplayName } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRoutingApp, ModelRoutingResolveResponse, UserModelRoutingResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { ModelHubLayerLogo, modelHubLayerName } from "./model-hub-tool-list";
@@ -75,7 +75,8 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
     void session.run(profile, app, model, mode, agentKey).then(onComplete);
   };
   const curl = buildUnifiedModelCurl(profile?.apiBaseUrl || "https://api.example.test", "", { appType: app, requestedModel: model }, agentKey);
-  const name = (id: string) => shareDisplayName(profile?.eligibleShares.find(share => share.shareId === id), id);
+  const shareById = (id: string) => profile?.eligibleShares.find(share => share.shareId === id);
+  const name = (id: string) => shareDisplayName(shareById(id), id);
   const result = state.result;
   return (
     <Drawer.Backdrop isOpen={open} onOpenChange={onOpenChange}>
@@ -126,10 +127,11 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
               {t("gateway.test.usedRules", { layer: modelHubLayerName(result.matchedLayer === "agent" && result.agentKey ? result.agentKey : DEFAULT_MODEL_ROUTING_LAYER, t) })}
             </p> : null}
             {result.bodyState && result.bodyState !== "complete" ? <p className="text-xs text-amber-700">{t(`modelHub.test.body.${result.bodyState}`)}</p> : null}
-            {result.attempts?.length ? <ol className="grid gap-1.5" aria-label={t("gateway.why.tried")}>{result.attempts.map((attempt, index) =>
+            {result.attempts?.length ? <ol className="grid gap-1.5" aria-label={t("gateway.why.tried")}>{result.attempts.map((attempt, index, attempts) =>
               <li key={index} className="flex min-w-0 flex-wrap items-baseline gap-x-2 [overflow-wrap:anywhere]">
                 <span className="font-mono text-[13px] text-slate-900">{name(attempt.targetShareId)}</span>
-                <span className="text-xs text-slate-500">{attempt.outcome === "response" ? `HTTP ${attempt.statusCode ?? "—"}` : t(`gateway.why.skip.${attempt.outcome}`)}</span>
+                {attempt.statusCode ? <span className="text-xs text-slate-500">HTTP {attempt.statusCode}</span> : null}
+                <span className="min-w-0 text-xs text-slate-500">{attemptReason(attempt, index === attempts.length - 1, shareById(attempt.targetShareId), t)}</span>
               </li>)}</ol> : null}
             {result.response ? <details className="min-w-0"><summary className={summaryClass}>{t("modelHub.test.response")}</summary>
               <pre className={preClass}>{result.response.bodyText}</pre></details> : null}

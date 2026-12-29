@@ -671,6 +671,7 @@ async fn devin_request_rejections_stay_on_the_original_share_without_opening_the
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()["x-tokenswitch-error-code"], code);
         }
+        assert_eq!(f.quota_attempts().await[0].reason, Some("rejected"));
         assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
         f.primary_status
             .store(StatusCode::OK.as_u16(), AtomicOrdering::SeqCst);
@@ -715,6 +716,7 @@ async fn policy_feedback_stops_replay_and_only_pauses_the_rejected_session() {
         );
     }
     assert_eq!(f.counts(), vec![3, 0, 0, 0, 0, 0]);
+    assert_eq!(f.quota_attempts().await[0].reason, Some("rejected"));
     assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
     stop.send(true).unwrap();
     writer.await.unwrap().unwrap();
@@ -806,8 +808,11 @@ async fn other_forbidden_responses_still_fail_over_and_open_the_route_breaker() 
                 .is_some_and(crate::models::is_devin_request_rejection)
         );
         let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
-        for _ in 0..3 {
+        for i in 0..3 {
             assert_eq!(f.request().await.status(), StatusCode::OK);
+            if i == 0 {
+                assert_eq!(f.quota_attempts().await[0].reason, None, "{code}");
+            }
         }
         if status == StatusCode::UNAUTHORIZED {
             // A revoked credential is an account fact: the first 401 opens the

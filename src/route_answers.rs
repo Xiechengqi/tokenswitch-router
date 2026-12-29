@@ -188,6 +188,8 @@ pub enum AnswerEnd {
     Timeout,
     ConnectionLost,
     EndedEarly,
+    Rejected,
+    TooLong,
     ClientLeft,
 }
 
@@ -284,6 +286,8 @@ impl RouteAnswer {
                 "timeout" => Some(Timeout),
                 "transport_error" => Some(ConnectionLost),
                 "protocol_error" | "missing_terminal" => Some(EndedEarly),
+                "client_error" => return (false, Some(Rejected)),
+                "hard_lifetime" => return (false, Some(TooLong)),
                 "client_cancelled" => return (false, Some(ClientLeft)),
                 "completed" | "output_limit" => None,
                 _ => return (false, None),

@@ -138,7 +138,7 @@ test("requests are filed under a tool only when exactly one matched", () => {
 
 test("failure filters and the warning dot use answerEnd before the transport phase", () => {
   for (const phase of ["complete", "interrupted"] as const) {
-    for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early"] as const) {
+    for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early", "rejected", "too_long"] as const) {
       assert.equal(requestHadFailure(event({ phase, answerEnd })), true);
     }
     assert.equal(requestHadFailure(event({ phase, answerEnd: "client_left" })), false);
@@ -146,10 +146,21 @@ test("failure filters and the warning dot use answerEnd before the transport pha
   }
 });
 
-test("the failure filter ignores a quota switch but keeps final errors and legacy 403s", () => {
+test("the failure filter ignores request-specific switches but keeps final errors and legacy 403s", () => {
   const quota = { targetShareId: "a", position: 0, outcome: "response", statusCode: 403, reason: "quota", durationMs: 1 } as const;
   const ok = { ...quota, targetShareId: "b", position: 1, reason: undefined, statusCode: 200 };
-  assert.equal(requestHadFailure(event({ attempts: [quota, ok] })), false);
+  for (const [statusCode, reason] of [
+    [403, "quota"], [403, "tools"], [403, "rejected"], [429, "own_limit"],
+    [400, undefined], [413, undefined], [422, undefined],
+  ] as const) {
+    const attempt = { ...quota, statusCode, reason };
+    assert.equal(requestHadFailure(event({ attempts: [attempt, ok] })), false);
+    assert.equal(requestHadFailure(event({ attempts: [attempt], statusCode })), true);
+  }
+  const busy = { ...quota, reason: "busy", statusCode: 429 } as const;
+  assert.equal(requestHadFailure(event({ attempts: [busy, ok] })), true);
+  assert.equal(requestHadFailure(event({ attempts: [{ ...busy, outcome: "busy" }, ok] })), false);
+  assert.equal(requestHadFailure(event({ attempts: [{ ...busy, outcome: "busy" }], statusCode: 429 })), true);
   assert.equal(requestHadFailure(event({ attempts: [quota, ok], answerEnd: "timeout" })), true);
   assert.equal(requestHadFailure(event({ attempts: [quota, { ...quota, targetShareId: "b" }], statusCode: 403 })), true);
   assert.equal(requestHadFailure(event({ attempts: [{ ...quota, reason: undefined }, ok] })), true);

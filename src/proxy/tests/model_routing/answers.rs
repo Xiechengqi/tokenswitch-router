@@ -169,6 +169,45 @@ async fn balanced_first_pick_is_also_deferred() {
 }
 
 #[tokio::test]
+async fn a_request_error_or_unmarked_chat_end_leaves_the_unfinished_streak_alone() {
+    let rejected = "event: response.failed\ndata: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\"}}}\n\n";
+    for (path, body, end) in [
+        ("/v1/responses", rejected, Some(AnswerEnd::Rejected)),
+        ("/v1/chat/completions", "data: {}\n\n", None),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+        let f =
+            QueueFixture::with_responses([true; 6], [StatusCode::OK; 6], headers, body, None).await;
+        let store = &f.state.store;
+        let user = store.ensure_user_by_email(OWNER).await.unwrap();
+        let route = store
+            .resolve_user_model_route(&user.id, OWNER, "codex", "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let miss = || RouteAnswer::new(store, &route).record("upstream_error");
+        miss();
+        let response = call_with_key(&f, "api", path, Some(&f.token)).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+            body
+        );
+        let traffic = store
+            .get_user_model_routing_traffic(OWNER, None, None)
+            .await
+            .unwrap();
+        assert_eq!(traffic.events[0].answer_end, end);
+        assert!(f.cooldowns().await.is_empty());
+        miss();
+        assert_eq!(f.cooldowns().await[0].reason, "unfinished");
+    }
+}
+
+#[tokio::test]
 async fn pump_distinguishes_explicit_limits_missing_terminals_and_neutral_stops() {
     use ProxyStreamProtocol::{AnthropicMessages, OpenAiChat, OpenAiResponses};
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
@@ -270,9 +309,14 @@ async fn pump_distinguishes_explicit_limits_missing_terminals_and_neutral_stops(
         "event: response.cancelled\ndata: {}\n\n",
     ] {
         drain(frame(OpenAiResponses, s)).await;
-        assert!(last().get("answerEnd").is_none());
+        if s.starts_with("event: response.cancelled") {
+            assert!(last().get("answerEnd").is_none());
+        } else {
+            assert_eq!(last()["answerEnd"], "rejected");
+        }
     }
     drain(pump(Some(OpenAiResponses), vec![], true, true)).await;
+    assert_eq!(last()["answerEnd"], "too_long");
     drain(frame(OpenAiChat, "data: {}\n\n")).await;
     assert!(!deferred());
     drain(frame(AnthropicMessages, "data: {}\n\n")).await;
