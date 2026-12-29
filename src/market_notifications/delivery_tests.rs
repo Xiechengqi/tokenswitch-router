@@ -2389,3 +2389,25 @@ fn binance_receipts_are_mandatory_bilingual_and_link_to_the_exact_order() {
         }
     }
 }
+
+#[test]
+fn dujiaopay_outcomes_are_bilingual_without_binance_wording() {
+    for (event, zh, en) in [
+        ("topup_credited_received", "已入账 $4.90", "credited $4.90"),
+        ("topup_refunded", "退款编号为 R_1", "Refund reference R_1"),
+    ] {
+        let i = item(
+            event,
+            json!({"channel":"dujiaopay","orderId":"order/a","received":"5 USDT",
+            "creditMinor":490,"feeMinor":10,"reference":"R_1"}),
+        );
+        let (subject, html, text) = render_email(&i, "https://router.example");
+        let (_, telegram) = render(&i, "https://router.example");
+        assert!(!subject.contains("币安") && !subject.contains("Binance"));
+        for output in [html, text, telegram] {
+            assert!(output.contains(zh) && output.contains(en) && output.contains("DujiaoPay"));
+            assert!(!output.contains("币安") && !output.contains("Binance"));
+            assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
+        }
+    }
+}

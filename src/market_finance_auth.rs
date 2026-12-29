@@ -107,12 +107,17 @@ pub(crate) async fn write_owner_session(
     headers: &HeaderMap,
 ) -> Result<AuthSession, AppError> {
     let session = write_session(state, headers).await?;
-    if !crate::api::is_finance_owner(&state.config, &session.email) {
+    require_owner(&state.config, &session.email)?;
+    Ok(session)
+}
+
+fn require_owner(config: &crate::config::Config, email: &str) -> Result<(), AppError> {
+    if !crate::api::is_finance_owner(config, email) {
         return Err(AppError::Forbidden(
             "Router owner privilege required".into(),
         ));
     }
-    Ok(session)
+    Ok(())
 }
 
 pub(crate) async fn write_admin_session(
@@ -226,6 +231,17 @@ pub(crate) fn test_session(conn: &Connection, user: &str) -> AuthSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_finance_owner_can_preview_or_commit_payment_decisions() {
+        let mut config = crate::store::tests::test_config("payment-owner");
+        config.router_owner_email = Some("owner@example.test".into());
+        assert!(matches!(
+            require_owner(&config, "admin@example.test"),
+            Err(AppError::Forbidden(_))
+        ));
+        require_owner(&config, "owner@example.test").unwrap();
+    }
 
     #[test]
     fn revocation_and_auth_version_changes_fence_an_already_resolved_financial_session() {
