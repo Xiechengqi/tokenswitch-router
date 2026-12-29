@@ -5417,12 +5417,15 @@ mod tests {
         store.init().await.unwrap();
         let c = rusqlite::Connection::open(store.path()).unwrap();
         let add = |at: i64, name: &str, model: &str, requested: &str, code: &str| {
-            c.execute("INSERT INTO llm_request_metrics
+            c.execute(
+                "INSERT INTO llm_request_metrics
                 (timestamp,service_ended_at,route_type,status,http_status,share_id,subdomain,
                  actual_model,requested_model,failure_code,gateway_id,error_kind)
                 VALUES (1,?1,'direct','error',403,COALESCE(NULLIF(?2,''),'fallback'),?2,?3,?4,?5,
                         'private@example.test','raw message')",
-                rusqlite::params![at,name,model,requested,code]).unwrap();
+                rusqlite::params![at, name, model, requested, code],
+            )
+            .unwrap();
         };
         for at in [end - 901, end - 900, end - 1, end] {
             add(at, "public", "actual", "alias", "upstream_auth");
