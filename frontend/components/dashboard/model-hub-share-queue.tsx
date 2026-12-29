@@ -13,7 +13,7 @@ import { shareDailyHref } from "@/lib/dashboard-nav";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { modelRouteDragAnnouncements, modelRoutingShareAccountView } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
-import { fixedAnswerModel, myQuotaMeter, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
+import { fixedAnswerModel, isAnswerDeferred, myQuotaMeter, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
 import { formatQuotaTime } from "@/lib/share-value-quota";
 import type { ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import { cooldownText } from "./share-gateway-cooldown";
@@ -33,7 +33,7 @@ const LOW_QUOTA = 20;
 export function targetReason(target: RouteTargetView, t: T) {
   if (target.state === "exhausted") return t("gateway.quota.used");
   if (target.cooldown) {
-    const key = target.cooldown.reason === "unfinished" ? "gateway.reason.unfinished"
+    const key: MessageKey = isAnswerDeferred(target.cooldown) ? `gateway.reason.${target.cooldown.reason}`
       : target.cooldown.scope === "account" ? "gateway.reason.account" : "gateway.reason.route";
     return t(key, { when: cooldownText(target.cooldown, t) });
   }
@@ -104,7 +104,7 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
     .filter(line => line && line !== "-").join("\n");
   const unhealthy = state === "ready" && view?.healthState === "unavailable";
   const status = state === "exhausted" && share?.myQuota ? <QuotaStatus quota={share.myQuota} t={t} />
-    : state !== "ready" ? target.cooldown?.reason === "unfinished" ? t("gateway.queue.unfinished", { when: cooldownText(target.cooldown, t) })
+    : state !== "ready" ? isAnswerDeferred(target.cooldown) ? t(`gateway.queue.${target.cooldown.reason}`, { when: cooldownText(target.cooldown, t) })
     : target.cooldown ? cooldownText(target.cooldown, t) : targetReason(target, t)
     : answering ? t("gateway.queue.answering") : unhealthy ? t("gateway.queue.unhealthy")
       : current ? t("gateway.queue.current") : t("gateway.queue.ready");
