@@ -369,6 +369,18 @@ pub const KINDS: &[NoticeKind] = &[
         Some("检查上游供应商状态与最近的 Share 运行时上报。"),
     ),
     attention(
+        "llm_target_failing",
+        5 * 60,
+        "Repeated model failures on a Share",
+        "Share 上的模型连续失败",
+        "A model keeps failing on a Share.",
+        "一个 Share 上的模型连续失败。",
+        Some(
+            "Check the failure reasons for this Share in Metrics → LLM, then ask the seller to check the account.",
+        ),
+        Some("在「指标 → LLM」看这个 Share 的失败原因，再联系卖家检查账号。"),
+    ),
+    attention(
         "token_model_unavailable",
         5 * 60,
         "A model has no available seller",
@@ -975,6 +987,7 @@ mod tests {
             "share_request_watchdog_release",
             "proxy_downstream_stall",
             "llm_error_rate",
+            "llm_target_failing",
             "token_model_unavailable",
             "platform_email_failing",
             "llm_rate_limit",
