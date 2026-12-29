@@ -161,6 +161,41 @@ fn seller_record(c: &Connection, seller: &str, time: &str) -> Result<SellerRecor
     ).storage()
 }
 
+/// Only for the handler opening a single order. Start with the parties'
+/// indexed sales and risk records. A legacy risk row is not a voucher trade.
+fn party_history(c: &Connection, id: &str, time: &str) -> Result<Value, AppError> {
+    let (seller, bought, unpaid, false_payments, awards) = c.query_row(
+        "SELECT o.seller,
+            (SELECT count(*) FROM market_voucher_orders b
+             WHERE b.buyer=o.buyer AND b.state='delivered' AND b.delivered_at>=date(?2,'-90 days')
+               AND julianday(b.delivered_at) BETWEEN julianday(?2)-90 AND julianday(?2)),
+            (SELECT count(*) FROM market_financial_risk_events e
+             JOIN market_voucher_orders b ON b.id=e.object_id AND b.buyer=e.subject_id
+             WHERE e.subject_id=o.buyer AND e.kind=?3 AND e.created_at>=date(?2,'-1 day')
+               AND julianday(e.created_at)>julianday(?2)-1 AND julianday(e.created_at)<=julianday(?2)
+               AND NOT EXISTS(SELECT 1 FROM market_voucher_orders r WHERE r.reopened_from=b.id
+                   AND r.state IN ('paid','disputed','delivered'))),
+            (SELECT count(*) FROM market_financial_risk_events e
+             JOIN market_voucher_orders b ON b.id=e.object_id AND b.buyer=e.subject_id
+             WHERE e.subject_id=o.buyer AND e.kind=?4 AND b.id<>o.id
+               AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r WHERE r.kind=?5 AND r.object_id=e.id)),
+            (SELECT count(*) FROM market_voucher_orders s
+             WHERE s.seller=o.seller AND s.state='delivered' AND s.id<>o.id
+               AND EXISTS(SELECT 1 FROM market_voucher_events e WHERE e.object_kind='order' AND e.object_id=s.id
+                   AND e.action='delivered' AND e.actor NOT IN (s.buyer,s.seller)))
+         FROM market_voucher_orders o WHERE o.id=?1",
+        params![id,time,trust::UNPAID_STRIKE,trust::FALSE_PAYMENT,trust::FALSE_PAYMENT_CLEARED],
+        |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?, r.get::<_,i64>(3)?, r.get::<_,i64>(4)?)),
+    ).storage()?;
+    let record = seller_record(c, &seller, time)?;
+    let mut history = json!({"bought":bought,"unpaid":unpaid,"falsePayments":false_payments,
+        "sold":record.sold,"awardsToBuyer":awards});
+    if let Some(rate) = record.on_time_percent {
+        history["onTimePercent"] = json!(rate);
+    }
+    Ok(history)
+}
+
 /// The JSON fields of one order; `time` and `owner` are the SQL placeholders
 /// holding the current time and the Owner's email (NULL when none is set).
 /// `stage` says who an open order waits on: the buyer's payment
@@ -707,11 +742,17 @@ pub(super) fn get(
             } else {
                 access
             };
+            let mut fields = order_fields("?5", "?6", "?7");
+            if admin {
+                fields.push_str(",'appealPending',json(CASE WHEN o.state='returned' AND
+                    (SELECT action FROM market_voucher_events WHERE object_kind='order' AND object_id=o.id
+                     ORDER BY id DESC LIMIT 1)='appealed' THEN 'true' ELSE 'false' END)");
+            }
             Ok(page(json_rows(
                 c,
                 &format!(
                     "SELECT json_object({}) FROM market_voucher_orders o WHERE {access} AND o.id<?2 AND (?3='' OR o.id=?3 OR o.listing_id=?3 OR {REFERENCE}=upper(?3) OR EXISTS(SELECT 1 FROM market_voucher_order_items i WHERE i.order_id=o.id AND i.card_id=?3)) AND (?4='' OR (?4='buyer' AND o.buyer=?1) OR (?4='seller' AND o.seller=?1)) ORDER BY o.id DESC LIMIT 51",
-                    order_fields("?5", "?6", "?7")
+                    fields
                 ),
                 params![user, before, q.search, q.role, time, resolvers.owner, resolvers.admins_json],
             )?))
@@ -737,9 +778,13 @@ pub(super) fn get(
                 }
             }
             value["restricted"] = json!(orders::restriction(c, &q.id)?.is_some());
-            if admin {
+            let case = dispute::summary(c, &q.id, time)?;
+            if admin && value["role"] == "handler" {
+                value["appealPending"] = json!(case.as_ref().is_some_and(dispute::Dispute::pending));
+                value["history"] = party_history(c, &q.id, time)?;
                 value["parties"]=json_rows(c,"SELECT json_object('buyer',b.email_normalized,'seller',s.email_normalized) FROM market_voucher_orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller WHERE o.id=?1",params![q.id])?.into_iter().next().ok_or_else(missing)?;
             }
+            value["dispute"] = json!(case);
             Ok(value)
         }
         "events" => {

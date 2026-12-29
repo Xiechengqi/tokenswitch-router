@@ -49,6 +49,19 @@ fn a_platform_outage_cannot_make_the_owners_plan_overdue() {
 }
 
 #[test]
+fn maintenance_opt_out_skips_the_bell_even_with_outage_notices_enabled() {
+    let (c, ts) = super::super::tests::maintenance_market();
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('cat','market_maintenance',0,?1)",
+        params![time(ts).unwrap()],
+    )
+    .unwrap();
+    create(&c, &seller(), request(ts + 4 * DAY_MS, 60), ts).unwrap();
+    assert_eq!(count(&c, "cat", "scheduled"), 0);
+    assert_eq!(count(&c, "renter", "scheduled"), 1);
+}
+
+#[test]
 fn combine_paid_shares_seats_and_leases_respect_preferences_and_limit_edits() {
     let (c, ts) = super::super::tests::maintenance_market();
     let at = time(ts).unwrap();

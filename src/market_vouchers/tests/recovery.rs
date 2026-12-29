@@ -214,6 +214,11 @@ fn another_tier_supplies_the_cards_and_takes_them_back_after_escalation() {
     let day = after(EXPIRED, 1440).unwrap();
     orders::expire_orders(&c, &day).unwrap();
     assert_eq!(detail(1440)["state"], "disputed");
+    assert!(detail(1440)["dispute"]["buyer"].is_null());
+    assert_eq!(
+        detail(1440)["dispute"]["buyerDueAt"],
+        after(&day, 1440).unwrap()
+    );
     sound(&c);
     orders::resolve(
         &c,
@@ -222,7 +227,7 @@ fn another_tier_supplies_the_cards_and_takes_them_back_after_escalation() {
         2,
         Decision::Return,
         "No matching payment",
-        &day,
+        &after(&day, 1440).unwrap(),
     )
     .unwrap();
     assert_eq!(state(&c, &card), "listed");
@@ -494,13 +499,14 @@ fn one_active_recovery_and_unpaid_cooldown_follow_the_dispute_outcome() {
         );
         sound(&c);
         orders::act(&c, &b, &r, new, 1, Dispute, Some("Still waiting"), EXPIRED).unwrap();
+        orders::act(&c, &s, &r, new, 2, Note, Some("Checking payment"), EXPIRED).unwrap();
         assert!(restriction().is_none());
         sound(&c);
         orders::resolve(
             &c,
             &actor(&c, "operator"),
             new,
-            2,
+            3,
             decision,
             "Payment reviewed",
             EXPIRED,
@@ -513,7 +519,7 @@ fn one_active_recovery_and_unpaid_cooldown_follow_the_dispute_outcome() {
             )),
             Decision::FalsePayment => assert!(matches!(
                 restriction(),
-                Some(trust::Restriction::FalsePayment)
+                Some(trust::Restriction::FalsePayment { .. })
             )),
             _ => assert!(restriction().is_none()),
         }

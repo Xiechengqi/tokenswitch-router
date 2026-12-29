@@ -2,6 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 
+mod disputes;
 mod payments;
 mod recovery;
 
@@ -210,7 +211,14 @@ fn order_notices(c: &Connection, id: &str, action: &str, expected: &[&str]) -> V
     }).unwrap().map(Result::unwrap).unzip();
     assert_eq!(roles, expected, "{action}");
     for (role, p) in roles.iter().zip(&payloads) {
-        assert_eq!(p["role"], role.as_str());
+        assert_eq!(
+            p["role"],
+            if role == "owner" {
+                "handler"
+            } else {
+                role.as_str()
+            }
+        );
         assert!(p.as_object().unwrap().keys().all(|k| matches!(
             k.as_str(),
             "orderId"
@@ -858,12 +866,23 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
         AT,
     )
     .unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &oid,
+        3,
+        orders::Operation::Note,
+        Some("Checking transfer"),
+        AT,
+    )
+    .unwrap();
     let handler = actor(&c, "operator");
     orders::resolve(
         &c,
         &handler,
         &oid,
-        3,
+        4,
         orders::Decision::FalsePayment,
         "Payment statement reviewed",
         AT,
@@ -890,7 +909,7 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
             &c,
             &buyer,
             &oid,
-            4,
+            5,
             orders::Decision::ClearRestriction,
             "Correction",
             AT
@@ -901,7 +920,7 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
         &c,
         &handler,
         &oid,
-        4,
+        5,
         orders::Decision::ClearRestriction,
         "New evidence reverses the decision",
         AT,
@@ -911,6 +930,19 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
     order_notices(&c, &oid, "falsePayment", &["buyer", "seller"]);
     order_notices(&c, &oid, "clearRestriction", &["buyer", "seller"]);
     assert!(orders::restriction(&c, &oid).unwrap().is_none());
+    assert!(
+        orders::act(
+            &c,
+            &buyer,
+            &resolvers(OWNER),
+            &oid,
+            6,
+            orders::Operation::Appeal,
+            Some("already corrected"),
+            AT
+        )
+        .is_err()
+    );
     assert!(!read::handler_can_read(&c, &handler.user_id, &oid).unwrap());
     assert_eq!(balance(&c, &buyer), 0);
     assert_ne!(buy(&c, &buyer, &item), oid);
@@ -1933,7 +1965,7 @@ fn the_buyer_allowance_matches_what_an_order_may_take() {
     };
     assert_eq!(two.available_minor(), 20_000);
     let restricted = trust::Allowance {
-        restriction: Some(trust::Restriction::FalsePayment),
+        restriction: Some(trust::Restriction::FalsePayment { order_id: None }),
         open_count: 0,
         open_minor: 0,
         ..two
