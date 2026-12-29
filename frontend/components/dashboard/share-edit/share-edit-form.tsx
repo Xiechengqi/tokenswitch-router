@@ -653,6 +653,7 @@ export function ShareEditFormBody({
         users={
           <ShareProtection share={displayShare}>
           <ShareUserGrantsEditor grantCapabilities={displayShare.grantCapabilityPolicy} shareTokenLimit={draft.tokenLimitUnlimited ? -1 : millionsInputToTokens(draft.tokenLimitInput) ?? 0}
+            shareParallelLimit={defaultUserPolicy.parallelLimit}
             value={draft.userGrants}
             ownerEmail={displayShare.ownerEmail || ""}
             defaultPolicy={defaultUserPolicy}

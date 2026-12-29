@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { ShareUserGrant, ShareView } from "@/lib/types";
-import { parseUserParallelLimit, toggleUserParallelUnlimited, updateUserParallelInput, userParallelDraft } from "./share-user-policy-batch";
+import { parseUserParallelLimit, shareParallelCeiling, toggleUserParallelUnlimited, updateUserParallelInput, userParallelDraft } from "./share-user-policy-batch";
 import { buildShareEditDraft, buildShareEditPatch } from "./share-edit-draft";
 
 function grant(
@@ -188,6 +188,12 @@ test("user concurrency defaults to 10, preserves unlimited, and restores the las
   assert.equal(parseUserParallelLimit(finite), 10);
   assert.equal(parseUserParallelLimit(userParallelDraft()), undefined);
   assert.equal(parseUserParallelLimit(userParallelDraft(18)), 18);
+  // The Share total is named only when it is the lower limit.
+  assert.equal(shareParallelCeiling(finite, 8), 8);
+  assert.equal(shareParallelCeiling(userParallelDraft(), 8), 8);
+  assert.equal(shareParallelCeiling(userParallelDraft(8), 8), undefined);
+  assert.equal(shareParallelCeiling(userParallelDraft(50), undefined), undefined);
+  assert.equal(shareParallelCeiling(userParallelDraft(50), Number.NaN), undefined);
   const entered = updateUserParallelInput(finite, "19");
   const invalid = updateUserParallelInput(entered, "1.5");
   const unlimited = toggleUserParallelUnlimited(invalid, true);

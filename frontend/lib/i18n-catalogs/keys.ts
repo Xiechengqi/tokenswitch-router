@@ -2648,6 +2648,7 @@ export type MessageKey =
   | "dashboard.userLimit.note.unknownServiceTier"
   | "dashboard.userLimit.note.usageStateNotFullyObserved"
   | "dashboard.userLimit.parallel"
+  | "dashboard.userLimit.parallelCeiling"
   | "dashboard.userLimit.parallelDefault"
   | "dashboard.userLimit.parallelInvalid"
   | "dashboard.userLimit.parallelScopeHint"
