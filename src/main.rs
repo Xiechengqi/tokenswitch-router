@@ -328,7 +328,7 @@ async fn run() -> Result<()> {
         &config,
         federation.clone(),
     )?;
-    let store = AppStore::new(&config)?;
+    let store = AppStore::new(&config)?.with_presence_checks(&metrics);
     store.restore_gateway_sessions(&config.data_dir).await;
     match alerting.store().open_email_failure().await {
         Ok(Some(details)) => store.platform_email.resume(&details),
