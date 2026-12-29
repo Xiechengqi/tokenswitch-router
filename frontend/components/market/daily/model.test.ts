@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, continuationReason, cost, currentQuota, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, listedOffers, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextQuota, nextReset, offerStatus, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, paidBuyers, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, quotaSize, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, continuationReason, cost, coversOutage, currentQuota, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, listedOffers, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextQuota, nextReset, offerStatus, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, paidBuyers, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, quotaSize, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 test("web search terms show the actual price, exclusions and disabled reason in both languages", () => {
   const zh = (text: string) => text;
@@ -519,4 +519,20 @@ test("whole-share amounts stay private, only unfinished paid buyers are shown", 
   assert.equal(nextQuota(paid, true, zh).text, "整租");
   assert.equal(nextQuota(closing, true, zh).text, "不续订");
   assert.equal(nextQuota({ ...paid, nextDailyUsd: 0 }, false, zh).text, "不续订");
+});
+
+test("only the explicit account-unavailable flag enables the seller account continuation", () => {
+  const overflow = { revision: 2, limitUsd: 5, outage: false, account: true, accountUnavailable: true };
+  const s = { kind: "paid", status: "active", outage: true, outageReason: "account", overflow } as Subscription;
+  assert.equal(continuationReason(s), "account");
+  assert.equal(outageContinuation(s, null), "running");
+  for (const reason of ["limit", "balance", "unsold"] as const) assert.equal(outageContinuation(s, reason), reason);
+  s.overflow = { ...overflow, account: false };
+  assert.equal(outageContinuation(s, null), "off");
+  assert.deepEqual(enableContinuation(s), { account: true, outage: false });
+  // requests_failing after a 5xx and model_unavailable both have this public reason.
+  s.overflow = { ...overflow, outage: true, accountUnavailable: false };
+  assert.equal(continuationReason(s), undefined);
+  assert.equal(coversOutage(s), false);
+  assert.equal(outageContinuation(s, null), undefined);
 });

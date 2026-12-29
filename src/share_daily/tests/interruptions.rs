@@ -973,3 +973,125 @@ fn an_already_announced_interruption_gets_a_single_overrun_notice() {
     sweep(&c, T + 8 * WAIT);
     assert_eq!(note_count(&c, "ann", BACK), 1);
 }
+
+fn report_auth_failure(c: &Connection) {
+    let runtime = json!({"codex":{"app":"codex","kind":"official",
+        "health":{"healthy":false,"requests":1,"successes":0,"failures":1,
+        "reason":"authentication_failed"}}});
+    c.execute(
+        "UPDATE shares SET app_runtimes_json=?1",
+        params![runtime.to_string()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn login_needs_a_fresh_refusal_or_matching_outage_evidence() {
+    use limits::{AccountCheck::*, AccountReason};
+    let (c, _) = market();
+    // Use a unique Share for the process-local observations.
+    let id = "account-evidence";
+    share(&c, id);
+    let check = |source| limits::account_tx(&c, id, T, source).unwrap();
+    let first = check(Refusal(401)).unwrap();
+    assert_eq!(first.reason, AccountReason::Login);
+    assert!(!first.interrupted && first.reset.is_none());
+    assert!(check(Refusal(403)).is_none());
+    c.execute(
+        "INSERT INTO share_daily_outages VALUES(?1,1,NULL,'requests_failing')",
+        params![id],
+    )
+    .unwrap();
+    // A surviving interval alone says nothing about the status after restart.
+    assert!(check(Current).is_none() && check(UnauthorizedCooldown).is_none());
+    outage::watch_test_buyer(id, "buyer");
+    let see = |status| outage::observe(id, Some("buyer"), status, None, None, false);
+    for _ in 0..3 {
+        see(502);
+    }
+    assert!(check(Current).is_none());
+    see(401);
+    assert!(check(Current).unwrap().interrupted);
+    assert!(check(UnauthorizedCooldown).unwrap().interrupted);
+    assert!(check(Refusal(403)).is_none());
+    assert!(check(Refusal(429)).is_none());
+    // The interval keeps its first reason after the seller comes back online.
+    c.execute("UPDATE share_daily_outages SET reason='share_offline'", [])
+        .unwrap();
+    for source in [Refusal(401), UnauthorizedCooldown, Current] {
+        assert!(check(source).unwrap().interrupted);
+    }
+    see(503);
+    assert!(check(Current).is_none() && check(UnauthorizedCooldown).is_none());
+    see(401);
+    see(200);
+    assert!(check(Current).is_none() && check(UnauthorizedCooldown).is_none());
+    report_auth_failure(&c);
+    see(403);
+    assert_eq!(check(Refusal(403)).unwrap().reason, AccountReason::Login);
+    assert!(check(UnauthorizedCooldown).is_none());
+    c.execute(
+        "UPDATE share_daily_outages SET reason='model_unavailable'",
+        [],
+    )
+    .unwrap();
+    assert!(check(Current).is_none());
+    c.execute(
+        "UPDATE share_daily_outages SET reason='authentication_failed'",
+        [],
+    )
+    .unwrap();
+    assert!(check(Current).unwrap().interrupted);
+    c.execute("UPDATE shares SET app_runtimes_json='{}'", [])
+        .unwrap();
+    assert!(check(Refusal(403)).is_none() && check(Current).is_none());
+}
+
+#[test]
+fn buyer_views_and_down_notices_require_positive_account_evidence() {
+    use crate::token_market::{KeyVault, overflow};
+    for cause in [
+        "authentication_failed",
+        "model_unavailable",
+        "requests_failing",
+    ] {
+        let (c, offer) = market();
+        c.execute("UPDATE token_market_settings SET enabled=1", [])
+            .unwrap();
+        for who in ["ann", "bob"] {
+            let id = subscribed(&c, &buyer(who), &offer, 30, T);
+            let setting = serde_json::from_value(json!({"limitUsd":5,"revision":0,
+                "acceptPaidThirdParty":true,"account":who=="ann","outage":who!="ann"}))
+            .unwrap();
+            overflow::configure_tx(&c, &KeyVault::for_test(), who, &id, None, setting, T).unwrap();
+        }
+        if cause == "authentication_failed" {
+            report_auth_failure(&c);
+        }
+        stop(&c, T, cause);
+        sweep(&c, T + WAIT);
+        for who in ["ann", "bob"] {
+            let v = &views::mine(&c, &buyer(who), T + WAIT).unwrap()["items"][0];
+            let p = payload(&c, who, DOWN);
+            assert_eq!(v["outageReason"], "account");
+            assert_eq!(
+                v["overflow"]["accountUnavailable"],
+                cause == "authentication_failed"
+            );
+            assert_eq!(v["overflow"]["accountLimited"], false);
+            assert_eq!(p["reason"], "account");
+            if cause == "authentication_failed" {
+                assert_eq!(p["overflowLimitUsd"], if who == "ann" { 5 } else { 0 });
+            } else {
+                assert!(p.get("overflowLimitUsd").is_none());
+            }
+            for value in [v, &p] {
+                assert!(value.get("outageResetMs").is_none());
+                assert!(!value.to_string().contains("authentication_failed"));
+            }
+        }
+        let seller = payload(&c, "seller", DOWN);
+        assert_eq!(seller["reason"], cause);
+        assert!(seller.get("overflowLimitUsd").is_none());
+    }
+}

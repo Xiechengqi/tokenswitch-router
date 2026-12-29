@@ -196,3 +196,9 @@ test("both Share Market catalogs name the queue position and actual replacement"
   assert.equal(zh["shareMarket.gateway.batch"], "合用一个地址");
   assert.equal(en["shareMarket.gateway.batch"], "Use one address");
 });
+
+test("known account downtime preserves the buyer's own exhausted quota priority", () => {
+  const s = sub("a", { outage: true, outageReason: "account", overflow: { revision: 1, accountUnavailable: true }, usedTodayPicos: "10000000000000" });
+  assert.equal(subscriptionQuota(s, 0), "exhausted");
+  assert.equal(subscriptionQuota({ ...s, overflow: { revision: 1, accountUnavailable: false } }, 0), "normal");
+});

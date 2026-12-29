@@ -172,7 +172,7 @@ export type RenewalSummary = {
   pausedUnits?: string;
   shortfallUnits: string;
 };
-type Overflow = { revision: number; outage?: boolean; account?: boolean; accountLimited?: boolean; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
+type Overflow = { revision: number; outage?: boolean; account?: boolean; accountLimited?: boolean; accountUnavailable?: boolean; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
 type RecentUsage = { days: number; peakPicos: string; usedPicos: string[] };
 type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
@@ -514,7 +514,7 @@ export function outageDefault(saved: Overflow, reason: "outage" | "account" = "o
 }
 
 export function continuationReason(s: Subscription) {
-  if (s.overflow?.accountLimited) return "account";
+  if (s.overflow?.accountLimited || s.overflow?.accountUnavailable) return "account";
   if (s.outage && s.outageReason === "offline") return "outage";
 }
 

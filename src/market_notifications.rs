@@ -1320,6 +1320,9 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
         (false, false) if p["overflowLimitUsd"].is_number() && p["reason"] == "quota" => {
             "buyerLimit"
         }
+        (false, false) if p["overflowLimitUsd"].is_number() && p["reason"] == "account" => {
+            "buyerAccount"
+        }
         (false, false) if p["overflowLimitUsd"].is_number() && p["reason"] == "offline" => {
             "buyerOffline"
         }
@@ -1361,7 +1364,8 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
             let limit = item["overflowLimitUsd"].as_i64()?;
             let key = match (item["reason"].as_str()?, limit > 0) {
                 ("quota", true) => "continueLimit",
-                ("quota", false) => "enableLimit",
+                ("account", true) => "continueAccount",
+                ("quota" | "account", false) => "enableLimit",
                 ("offline", true) => "continue",
                 ("offline", false) => "enable",
                 _ => return None,
@@ -1435,10 +1439,10 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 {
                     let mut text = share.to_owned();
                     if mixed {
-                        let cause = if v["reason"] == "quota" {
-                            "official"
-                        } else {
-                            "offline"
+                        let cause = match v["reason"].as_str() {
+                            Some("quota") => "official",
+                            Some("account") => "account",
+                            _ => "offline",
                         };
                         text.push_str(" · ");
                         text.push_str(COPY["buyer"][cause][lang].as_str().unwrap());

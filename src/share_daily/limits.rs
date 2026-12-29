@@ -11,29 +11,82 @@ pub(super) struct Limits {
     expired: bool,
 }
 
-pub(super) struct AccountLimit {
-    pub reset: Option<i64>,
-    pub interrupted: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountReason {
+    Limit,
+    Login,
 }
 
-/// A refusal can explain a block immediately. Paying also requires the
-/// worker's open interval, regardless of what first opened it.
-pub(super) fn account_limit_tx(
+#[derive(Clone, Copy)]
+pub(crate) enum AccountCheck {
+    Current,
+    Refusal(u16),
+    UnauthorizedCooldown,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Account {
+    pub reason: AccountReason,
+    pub reset: Option<i64>,
+    pub interrupted: bool,
+    pub offer: bool,
+}
+
+pub(super) fn account_limit_tx(c: &Connection, share: &str, ts: i64) -> Result<Option<Account>> {
+    account_tx(c, share, ts, AccountCheck::Current)
+}
+
+/// A fresh refusal can explain a block immediately. Without one, neither a
+/// generic failing streak nor an old breaker can identify an account failure.
+/// Paying also requires the worker's open interval, regardless of what first
+/// opened it: a seller may come back online with a signed-out account.
+pub(super) fn account_tx(
     c: &Connection,
     share: &str,
     ts: i64,
-) -> Result<Option<AccountLimit>> {
-    let Some(s) = daily::share_tx(c, share)?.filter(|s| s.quota_blocked && !s.tokens_exhausted)
-    else {
+    check: AccountCheck,
+) -> Result<Option<Account>> {
+    use AccountCheck::*;
+    let Some(s) = daily::share_tx(c, share)? else {
         return Ok(None);
     };
+    let outage = outage::current(c, share)?;
+    let cause = outage.as_ref().map(|(_, reason)| reason.as_str());
+    let last = outage::last_failure(share);
+    let login = match check {
+        Refusal(401) => true,
+        Refusal(403) if s.authentication_failed => true,
+        Refusal(402 | 429) => false,
+        Refusal(_) => return Ok(None),
+        UnauthorizedCooldown => last == Some(401),
+        Current => {
+            !s.quota_blocked
+                && (last == Some(401)
+                    || cause == Some("authentication_failed")
+                        && s.authentication_failed
+                        && matches!(last, None | Some(403)))
+        }
+    };
+    if login {
+        return Ok(Some(Account {
+            reason: AccountReason::Login,
+            reset: None,
+            interrupted: outage.is_some(),
+            offer: false,
+        }));
+    }
+    if !s.quota_blocked || s.tokens_exhausted {
+        return Ok(None);
+    }
     let limits = view(&s, ts);
     if limits.expired {
         return Ok(None);
     }
-    Ok(Some(AccountLimit {
+    Ok(Some(Account {
+        reason: AccountReason::Limit,
         reset: limits.reset,
-        interrupted: outage::open(c, share)?,
+        interrupted: outage.is_some(),
+        offer: false,
     }))
 }
 

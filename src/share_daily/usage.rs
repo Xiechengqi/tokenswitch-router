@@ -2,6 +2,7 @@
 //!
 //! The Client reports a running figure while the day lasts and one final
 //! statement once every request of the day is accounted for.
+pub(crate) use super::limits::{Account, AccountCheck, AccountReason};
 use super::*;
 use serde::Deserialize;
 
@@ -76,13 +77,6 @@ pub(crate) enum Reason {
     Account,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Account {
-    pub reset: Option<i64>,
-    /// Turning on pay-as-you-go would have kept this request running.
-    pub offer: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct Continuation {
     pub subscribed: bool,
@@ -144,6 +138,18 @@ pub(crate) fn overflow_tx(
     reason: Reason,
     ts: i64,
 ) -> Result<Continuation> {
+    continuation_tx(c, share, buyer, email, reason, AccountCheck::Current, ts)
+}
+
+pub(crate) fn continuation_tx(
+    c: &Connection,
+    share: &str,
+    buyer: &str,
+    email: &str,
+    reason: Reason,
+    check: AccountCheck,
+    ts: i64,
+) -> Result<Continuation> {
     let Some(s) = c
         .query_row(
             &format!(
@@ -176,13 +182,11 @@ pub(crate) fn overflow_tx(
         if !result.subscribed {
             return Ok(result);
         }
-        let Some(limit) = limits::account_limit_tx(c, share, ts)? else {
+        let Some(mut limit) = limits::account_tx(c, share, ts, check)? else {
             return Ok(result);
         };
-        result.account = Some(Account {
-            reset: limit.reset,
-            offer: !s.overflow_account,
-        });
+        limit.offer = !s.overflow_account;
+        result.account = Some(limit);
         if !limit.interrupted || !s.overflow_account {
             return Ok(result);
         }
