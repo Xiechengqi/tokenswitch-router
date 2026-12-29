@@ -108,6 +108,39 @@ fn paid_buyers_and_one_seller_get_one_pair_across_restarts_and_short_gaps() {
 }
 
 #[test]
+fn a_later_blip_never_hides_the_recovery_of_an_announced_outage() {
+    let (c, offer) = market();
+    subscribed(&c, &buyer("ann"), &offer, 30, T);
+    stop(&c, T, "requests_failing");
+    sweep(&c, T + WAIT);
+    recover(&c, T + 2 * WAIT);
+    // The Router itself was away when the recovery notice came due.
+    stop(&c, T + 3 * WAIT - 1, "router_gap");
+    recover(&c, T + 4 * WAIT);
+    let blip = T + 4 * WAIT + MINUTE_MS;
+    stop(&c, blip, "requests_failing");
+    recover(&c, blip + MINUTE_MS);
+    sweep(&c, blip + WAIT);
+    assert_eq!(note_count(&c, "ann", BACK), 0);
+    for _ in 0..2 {
+        sweep(&c, blip + MINUTE_MS + WAIT);
+    }
+    for who in ["ann", "seller"] {
+        assert_eq!(note_count(&c, who, DOWN), 1);
+        assert_eq!(note_count(&c, who, BACK), 1);
+    }
+    assert_eq!(payload(&c, "ann", BACK)["downMs"], 2 * WAIT + MINUTE_MS);
+    // The next one is a new incident with its own pair.
+    let next = blip + 4 * WAIT;
+    stop(&c, next, "requests_failing");
+    sweep(&c, next + WAIT);
+    recover(&c, next + 2 * WAIT);
+    sweep(&c, next + 3 * WAIT);
+    assert_eq!(note_count(&c, "ann", DOWN), 2);
+    assert_eq!(note_count(&c, "ann", BACK), 2);
+}
+
+#[test]
 fn limit_counts_incidents_and_a_skipped_one_stays_quiet_after_the_window_moves() {
     let (c, offer) = market();
     subscribed(&c, &buyer("ann"), &offer, 30, T);

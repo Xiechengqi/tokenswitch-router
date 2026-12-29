@@ -75,9 +75,21 @@ fn incident(c: &Connection, share: &str, ts: i64) -> Result<Option<Incident>> {
         params![format!("outage:{share}"), BACK],
         |r| r.get(0),
     )?;
+    // Buyers who were told it is down must hear that it is back. A later
+    // outage that arrives first joins the announced one instead of hiding it.
+    let pending: Option<i64> = c
+        .query_row(
+            "SELECT CASE WHEN kind=?2 THEN detail_json->>'sinceMs' END FROM share_daily_events
+             WHERE subject=?1 ORDER BY seq DESC LIMIT 1",
+            params![format!("outage:{share}"), DOWN],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
     while let Some((span, _)) = previous(run.since)? {
         let end = span.to.unwrap_or(ts);
-        if run.since - end >= WAIT || end + WAIT <= announced {
+        let told = pending.is_some_and(|since| run.since > since);
+        if !told && (run.since - end >= WAIT || end + WAIT <= announced) {
             break;
         }
         run.since = span.from;
