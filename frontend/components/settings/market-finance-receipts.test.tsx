@@ -63,10 +63,10 @@ test("losses stand out only beyond the downtime payments", () => {
 
 for (const locale of ["zh-CN", "en"] as const) {
   const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
-  test(`Client cover discrepancies use existing finance labels in ${locale}`, () => {
+  test(`Client downtime payment cases have their own labels in ${locale}`, () => {
     const label = (code: string) => codeLabel(t, "settings.marketFinance.case.", code);
-    assert.equal(label("client_cover_mismatch"), t("settings.marketFinance.case.earning_conversion_allocation_mismatch"));
-    assert.equal(label("client_cover_orphan_journal"), t("settings.marketFinance.case.earning_conversion_orphan_journal"));
+    assert.equal(label("client_cover_mismatch"), t("settings.marketFinance.case.client_cover_mismatch"));
+    assert.equal(label("client_cover_orphan_journal"), t("settings.marketFinance.case.client_cover_orphan_journal"));
   });
   test(`pending receipts precede daily amounts and totals contain only USD in ${locale}`, () => {
     const render = (report: Receipts) => renderToStaticMarkup(<ReceiptSummary data={report} period={period} t={t} owner />);
