@@ -1381,7 +1381,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
 | 409 | `user_model_route_app_unavailable` | 首选不再绑定或开启该 App，且所有备选也都失效 |
-| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效，或剩余可选目标都离线或限流且没有可返回的真实响应。没有可在 60 秒内重试的真实响应时，符合上述短冷却条件的 Share 也可触发此错误。仅有规则失败或账号登录失败冷却的在线目标仍会尝试。有熔断记录时附 `Retry-After`，`details` 提供 `reason=breaker_open`、`scope`、`cause`、`window`、`targetShareId` 与 `retryAfterSeconds`。按最早可重试的候选计算，最少 1 秒。 |
+| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效，或剩余可选目标都离线或限流且没有可返回的真实响应。没有可在 60 秒内重试的真实响应时，符合上述短冷却条件的 Share 也可触发此错误。仅有规则失败或账号登录失败冷却的在线目标仍会尝试。有熔断记录时附 `Retry-After`，`details` 提供 `reason=breaker_open`、`scope`、`cause`、`window`、`targetShareId` 与 `retryAfterSeconds`。按最早可重试的候选计算，最少 1 秒。车主和车主直接授权的人（不含市场买家）遇到官方限额用完而冷却的在线 Share 时，提示会写明限额用完和预计恢复时间，`details.resumesAt` 为该时间的 Unix 毫秒数。`Retry-After` 取恢复时间与冷却结束时间中较晚的一个，超过 60 秒时附 `x-should-retry: false`。恢复时间未知时只说明限额用完，等待时间仍按冷却计算。 |
 
 Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语义），`nested.api...`、后缀拼接域名或不同端口都不能进入该分支。该 host 不提供 Dashboard、Session 控制面、Share Web、Client Web、`/_ctl/*` 或 `/_share-router/*`；未知路径不得落回静态 UI/catch-all。
 
