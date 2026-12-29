@@ -15,6 +15,11 @@ export type OwnerAlertEmail = {
   issues: readonly string[];
 };
 
+/** Whether at least one administrator can receive the fallback email. */
+export function ownerAlertEmailWorks(mail?: OwnerAlertEmail | null) {
+  return !!mail && mail.enabled && mail.configured && mail.count > mail.issues.length;
+}
+
 function maskedAddress(address: string) {
   const parts = address.split("@");
   return parts.length === 2 && parts[0] && parts[1] ? `${parts[0][0]}***@${parts[1]}` : "***";

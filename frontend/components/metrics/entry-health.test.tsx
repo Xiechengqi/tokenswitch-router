@@ -48,5 +48,12 @@ for (const locale of ["zh-CN", "en"] as const) {
     for (const channel of ["telegram", "bark"]) assert.ok(html.includes(`href="/settings/?section=${channel}"`));
     assert.equal(render(true, false), "");
     assert.equal(render(false, true), "");
+    const off = [{ channel: "telegram", enabled: false }, { channel: "bark", enabled: false }];
+    const mail = { enabled: true, configured: true, count: 1, first: "o***@example.com", issues: [] };
+    const emailed = zh ? /没开，严重告警会晚约 10 分钟发到邮箱。/ : /Urgent alerts are emailed about 10 minutes later/;
+    assert.match(renderToStaticMarkup(<OffsiteAlertNotice channels={off} email={mail} t={t} />), emailed);
+    for (const change of [{ enabled: false }, { configured: false }, { count: 0, first: null }, { issues: ["o***@example.com"] }]) {
+      assert.doesNotMatch(renderToStaticMarkup(<OffsiteAlertNotice channels={off} email={{ ...mail, ...change }} t={t} />), emailed);
+    }
   });
 }
