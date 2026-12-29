@@ -18,7 +18,7 @@ import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { MarketWalletRenewalCard } from "@/components/dashboard/market-wallet-renewal-card";
 import { MarketServiceDisputeControl } from "@/components/dashboard/market-service-dispute-control";
 import { ApiError } from "@/lib/api";
-import { getOnlineLease, type OnlineLease } from "@/lib/online-client-market";
+import { clientReclaimBannerKey, getOnlineLease, type OnlineLease } from "@/lib/online-client-market";
 import { leaseSeller } from "@/lib/seller-contact";
 import { outageDuration } from "@/lib/client-checkout";
 import { clientRentalLabel, getClientRentalDetail, CLIENT_RENTAL_MONEY_FIELDS,
@@ -165,7 +165,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
             <div role="status" className="flex gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950">
               <TriangleAlert aria-hidden className="mt-1 size-4 shrink-0 text-amber-600" />
               <p className="min-w-0">
-                {t("clientMarket.mine.reclaimBanner", { date: date(new Date(rental.reclaimEffectiveAt * 1000).toISOString()) })}
+                {t(clientReclaimBannerKey(rental.reclaimEffectiveAt, row.periodEnd ? Date.parse(row.periodEnd) / 1000 : null), { date: date(new Date(rental.reclaimEffectiveAt * 1000).toISOString()) })}
                 {rental.reclaimReason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${rental.reclaimReason}`) })}` : ""}
                 {rental.reclaimNote ? <span className="mt-1 block whitespace-pre-wrap break-words text-amber-900">{t("clientMarket.mine.reclaimNote", { note: rental.reclaimNote })}</span> : null}
               </p>

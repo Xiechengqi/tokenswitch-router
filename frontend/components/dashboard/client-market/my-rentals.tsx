@@ -24,7 +24,7 @@ import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "@/component
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { outageDuration, trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
-import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
+import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, clientReclaimBannerKey, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
 import { CLIENT_MARKET_POLL_MS, leaseChangeText } from "./host-utils";
@@ -291,7 +291,7 @@ function RentalCard({
         <div role="status" className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] leading-5 text-amber-950">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-amber-600" aria-hidden />
           <p className="min-w-0">
-            {reclaimAt ? t("clientMarket.mine.reclaimBanner", { date: date(reclaimAt) }) : t("clientMarket.mine.reclaimedBanner")}
+            {reclaimAt ? t(clientReclaimBannerKey(reclaimAt, lease.paidThrough), { date: date(reclaimAt) }) : t("clientMarket.mine.reclaimedBanner")}
             {lease.reclaimReason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${lease.reclaimReason}`) })}` : ""}
             {lease.reclaimNote ? (
               <span className="mt-1 block whitespace-pre-wrap break-words text-amber-900">{t("clientMarket.mine.reclaimNote", { note: lease.reclaimNote })}</span>
