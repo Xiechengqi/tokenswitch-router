@@ -1,6 +1,21 @@
 //! One order's immutable events, in signing order even when timestamps tie.
 use super::*;
 
+pub(super) const OPENING: &str = "SELECT id FROM market_voucher_events
+    WHERE object_kind='order' AND object_id=?1
+    AND action IN ('disputed','escalated','late','reversed') ORDER BY id DESC LIMIT 1";
+
+/// The limit is per order even if a second case opens after delivery.
+pub(super) fn question_count(c: &Connection, id: &str) -> Result<i64, AppError> {
+    c.query_row(
+        "SELECT count(*) FROM market_voucher_events WHERE object_kind='order' AND object_id=?1
+         AND action IN ('askedBuyer','askedSeller','askedBoth')",
+        params![id],
+        |r| r.get(0),
+    )
+    .storage()
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Target {
@@ -35,7 +50,7 @@ pub(super) struct Dispute {
     buyer: Option<Entry>,
     seller: Option<Entry>,
     question: Option<Entry>,
-    pub question_count: usize,
+    question_count: i64,
     decision: Option<Entry>,
     appeal: Option<Entry>,
     review: Option<Entry>,
@@ -51,10 +66,14 @@ impl Dispute {
             ("buyer", &self.buyer_due_at)
         };
         if let Some(due) = due {
+            let mut details = json!({"role":role,"dueAt":due});
+            if self.kind == "reversed" {
+                details["reversal"] = json!(true);
+            }
             return Err(AppError::coded_conflict(
                 "VOUCHER_DECISION_TOO_EARLY",
                 "Wait for the other party to respond or for the deadline",
-                json!({"role":role,"dueAt":due}),
+                details,
             ));
         }
         Ok(())
@@ -63,7 +82,7 @@ impl Dispute {
     pub(super) fn can_appeal(&self) -> bool {
         self.decision
             .as_ref()
-            .is_some_and(|e| e.action == "falsePayment")
+            .is_some_and(|e| matches!(e.action.as_str(), "falsePayment" | "reversalConfirmed"))
             && self.appeal.is_none()
             && self.review.is_none()
     }
@@ -92,16 +111,16 @@ pub(super) fn due_at(
 /// the original buyer's evidence on 'paid', before any new dispute.
 pub(super) fn summary(c: &Connection, id: &str, time: &str) -> Result<Option<Dispute>, AppError> {
     let mut stmt = c
-        .prepare(
+        .prepare(&format!(
             "SELECT e.action,e.created_at,e.note,
            CASE WHEN e.actor=o.buyer THEN 'buyer' WHEN e.actor=o.seller THEN 'seller'
-                WHEN e.actor IS NULL THEN 'system' ELSE 'handler' END,o.paid_at,o.state
+                WHEN e.actor IS NULL THEN 'system' ELSE 'handler' END,o.paid_at,
+           o.state='disputed' OR (o.state='delivered' AND {} IS NOT NULL)
          FROM market_voucher_orders o JOIN market_voucher_events e ON e.object_id=o.id
-         WHERE o.id=?1 AND e.object_kind='order' AND e.id>=(
-             SELECT id FROM market_voucher_events WHERE object_kind='order' AND object_id=?1
-             AND action IN ('disputed','escalated','late') ORDER BY id DESC LIMIT 1)
+         WHERE o.id=?1 AND e.object_kind='order' AND e.id>=({OPENING})
          ORDER BY e.id",
-        )
+            open_reversal_sql("?1")
+        ))
         .storage()?;
     let mut rows = stmt
         .query_map(params![id], |r| {
@@ -113,11 +132,11 @@ pub(super) fn summary(c: &Connection, id: &str, time: &str) -> Result<Option<Dis
                 },
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<_, bool>(5)?,
             ))
         })
         .storage()?;
-    let Some((first, role, paid_at, state)) = rows.next().transpose().storage()? else {
+    let Some((first, role, paid_at, waits)) = rows.next().transpose().storage()? else {
         return Ok(None);
     };
     let mut case = Dispute {
@@ -131,7 +150,7 @@ pub(super) fn summary(c: &Connection, id: &str, time: &str) -> Result<Option<Dis
     for row in std::iter::once(Ok((first, role))).chain(rest) {
         let (entry, role) = row.storage()?;
         match entry.action.as_str() {
-            "disputed" | "late" | "note"
+            "disputed" | "late" | "reversed" | "note"
                 if !entry.note.trim().is_empty() && parse_time(&entry.at)? >= opened =>
             {
                 match role.as_str() {
@@ -144,7 +163,11 @@ pub(super) fn summary(c: &Connection, id: &str, time: &str) -> Result<Option<Dis
                 case.question = Some(entry);
                 case.question_count += 1;
             }
-            "delivered" | "returned" | "falsePayment" | "lateClosed" if role == "handler" => {
+            "reversalSettled" if role == "seller" => case.decision = Some(entry),
+            "delivered" | "returned" | "falsePayment" | "lateClosed" | "reversalConfirmed"
+            | "reversalDismissed"
+                if role == "handler" =>
+            {
                 case.decision = Some(entry)
             }
             "appealed" if role == "buyer" => case.appeal = Some(entry),
@@ -152,7 +175,10 @@ pub(super) fn summary(c: &Connection, id: &str, time: &str) -> Result<Option<Dis
             _ => {}
         }
     }
-    if state == "disputed" {
+    if case.kind == "reversed" {
+        case.question_count = question_count(c, id)?;
+    }
+    if waits {
         let now = parse_time(time)?;
         let wait = |role| {
             let due = due_at(role, paid_at.as_deref(), &case.opened_at)?;
@@ -161,7 +187,7 @@ pub(super) fn summary(c: &Connection, id: &str, time: &str) -> Result<Option<Dis
         if case.buyer.is_none() {
             case.buyer_due_at = wait("buyer")?;
         }
-        if case.seller.is_none() && case.kind != "escalated" {
+        if case.seller.is_none() && case.kind == "disputed" {
             case.seller_due_at = wait("seller")?;
         }
     }

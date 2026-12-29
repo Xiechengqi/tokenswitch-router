@@ -3,7 +3,10 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Order, VoucherDisputeDetail } from "@/lib/market-vouchers";
 import type { VoucherText } from "@/lib/voucher-text";
-import { canAppeal, decisionWait, replyPrompt, VoucherDispute } from "./voucher-dispute";
+import { runOrderWrite } from "./voucher-controls";
+import {
+  BuyerRecord, canAppeal, canReportReversal, decisionWait, replyPrompt, ReversalActions, ReversalReport, VoucherDispute,
+} from "./voucher-dispute";
 
 const at = "2026-12-28T14:00:00Z";
 const due = "2026-12-29T14:00:00Z";
@@ -19,6 +22,99 @@ for (const zh of [true, false]) {
   const render = (dispute: VoucherDisputeDetail | null, role: Order["role"] = "buyer") =>
     renderToStaticMarkup(<VoucherDispute t={t} order={{ role, dispute,
       state: dispute?.decision ? "returned" : "disputed", lateState: null, restricted: true }} />);
+
+  test(`seller reversal report and stale order draft in ${zh ? "Chinese" : "English"}`, async () => {
+    const now = Date.parse(at);
+    const order = { role: "seller", state: "delivered", reversalDeadline: due } as const;
+    assert.ok(canReportReversal(order, now));
+    assert.equal(canReportReversal(order, Date.parse(due)), false);
+    assert.equal(canReportReversal({ ...order, reversalDeadline: null }, now), false);
+    assert.equal(canReportReversal({ ...order, state: "paid" }, now), false);
+    for (const role of ["buyer", "handler"] as const) {
+      assert.equal(canReportReversal({ ...order, role }, now), false);
+    }
+    const record = (openReversals: number) => renderToStaticMarkup(
+      <BuyerRecord record={{ ageDays: 14, bought: 2, openReversals }} t={t} />,
+    );
+    assert.match(record(0), zh ? /注册 14 天，近 90 天成交 2 笔/ : /14 days ago.*90 days.*2/);
+    assert.doesNotMatch(record(0), /text-amber/);
+    assert.match(record(1), zh ? /text-amber-800.*1 笔付款撤回正在核对/ : /text-amber-800.*1 payment reversal under review/);
+
+    let draft = "   ";
+    const setNote = (note: string) => { draft = note; };
+    const form = () => renderToStaticMarkup(
+      <ReversalReport note={draft} setNote={setNote} t={t} busy={false} submit={() => {}} />,
+    );
+    assert.match(form(), /<details[^>]*><summary/);
+    assert.doesNotMatch(form(), /<details[^>]* open/);
+    assert.match(form(), zh ? /付款被撤回了？.*提交给处理人.*余额追不回来/ : /Was the payment reversed.*Submit for review.*can’t be recovered/);
+    assert.match(form(), /<button[^>]*disabled=/);
+    setNote("bank reversed the payment");
+    const command = { action: "order", orderId: "o", operation: "reversed", note: draft, version: 3 } as const;
+    let refreshed = false;
+    await runOrderWrite(async (request, _done, options) => {
+      assert.deepEqual(request, command);
+      assert.equal(options?.scope, "order:o");
+      return undefined; // work.run handles a 409 and returns no receipt.
+    }, command, setNote, () => assert.fail("A rejected order must not complete"), () => { refreshed = true; });
+    assert.ok(refreshed);
+    assert.match(form(), /bank reversed the payment/);
+    assert.doesNotMatch(form(), /<button[^>]*disabled=/);
+    await runOrderWrite(async (_request, done) => {
+      const receipt = { id: "o" };
+      done?.(receipt);
+      return receipt;
+    }, { ...command, version: 4 }, setNote, () => {}, assert.fail);
+    assert.equal(draft, "");
+  });
+
+  test(`reversal review, outcomes and appeal in ${zh ? "Chinese" : "English"}`, () => {
+    const current: VoucherDisputeDetail = {
+      ...opened, kind: "reversed", seller: entry("reversed", "bank report"), question: null, questionCount: 0,
+    };
+    const actions = (role: Order["role"], waitId?: string, ready = true) => renderToStaticMarkup(
+      <ReversalActions role={role} ready={ready} waitId={waitId} settle={() => {}} resolve={() => {}} t={t} />,
+    );
+    assert.equal(actions("buyer"), "");
+    assert.match(actions("seller"), zh ? /款已补回，结案/ : /Payment received, close case/);
+    // Settling cannot be undone, so it waits for the seller's receipt check.
+    assert.doesNotMatch(actions("seller"), /<button[^>]*disabled=/);
+    assert.match(actions("seller", undefined, false), /<button[^>]*disabled=/);
+    const buttons = actions("handler", "deadline").match(/<button[^>]*>/g)!;
+    assert.equal(buttons.length, 2);
+    assert.match(buttons[0], /disabled=/);
+    assert.doesNotMatch(buttons[1], /disabled=/);
+    assert.doesNotMatch(actions("handler"), /<button[^>]*disabled=/);
+    assert.match(actions("handler"), zh ? /确认撤回，停止购买.*不认可，结案/ : /Confirm reversal.*block purchases.*Dismiss and close/);
+    assert.match(decisionWait(current, t).text, zh ? /才能确认撤回/ : /confirm the reversal/);
+    for (const role of ["buyer", "seller", "handler"] as const) {
+      const order = { role, state: "delivered", lateState: null, restricted: false, dispute: current };
+      const view = (dispute: VoucherDisputeDetail) => renderToStaticMarkup(
+        <VoucherDispute order={{ ...order, dispute, restricted: dispute.decision?.action === "reversalConfirmed" && !dispute.review }} t={t} />,
+      );
+      const html = view(current);
+      assert.match(html, zh ? /报告付款撤回/ : /Payment reversal reported/);
+      assert.match(html, /bank report/);
+      assert.doesNotMatch(html, /卖家已确认收款并交卡|seller confirmed payment/);
+      assert.equal(html.includes(zh ? "请补付给卖家" : "pay the seller again"), role === "buyer");
+      for (const action of ["reversalConfirmed", "reversalDismissed", "reversalSettled"]) {
+        const dispute = { ...current, decision: entry(action, action === "reversalSettled" ? "" : "finding"), buyerDueAt: null };
+        const result = view(dispute);
+        assert.doesNotMatch(result, /补付给卖家|pay the seller again|归还卖家|returned to the seller|refund/);
+        assert.equal(canAppeal({ ...order, dispute, restricted: true }), role === "buyer" && action === "reversalConfirmed");
+        assert.equal(canAppeal({ ...order, dispute }), false);
+        if (action === "reversalSettled") assert.match(result, zh ? /款已补回/ : /received the replacement payment/);
+        if (action === "reversalDismissed") assert.match(result, zh ? /未认定付款撤回/ : /reversal dismissed/);
+        if (action !== "reversalConfirmed") continue;
+        assert.match(result, zh ? /已确认付款撤回.*不能再买卡密/ : /reversal confirmed.*no longer buy vouchers/);
+        const appealed = { ...dispute, appeal: entry("appealed", "bank proof") };
+        assert.equal(canAppeal({ ...order, dispute: appealed, restricted: true }), false);
+        assert.match(view(appealed), zh ? /买家申诉，待复核/ : /appeal awaiting review/);
+        assert.match(view({ ...appealed, review: entry("upheld", "reason") }), zh ? /维持原判/ : /Decision upheld/);
+        assert.match(view({ ...appealed, review: entry("clearRestriction", "reason") }), zh ? /限制已解除/ : /restriction cleared/);
+      }
+    }
+  });
 
   test(`shared dispute and late payment statements in ${zh ? "Chinese" : "English"}`, () => {
     assert.equal(render(null), "");

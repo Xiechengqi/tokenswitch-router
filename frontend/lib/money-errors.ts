@@ -163,10 +163,12 @@ function codedErrorText(
   t: (en: string, zh: string) => string,
 ): string | undefined {
   if (e.code === "VOUCHER_QUESTION_LIMIT") return t("This order already has 10 questions.", "这笔订单已提问 10 次。");
+  if (e.code === "VOUCHER_REVERSAL_WINDOW") return t("Report a payment reversal within 180 days of delivery.", "请在交卡后 180 天内报告付款撤回。");
+  if (e.code === "VOUCHER_REVERSAL_REPORTED") return t("A reversal was already reported for this order.", "这笔订单已报告过付款撤回。");
   if (e.code === "VOUCHER_DECISION_TOO_EARLY") {
     const { role, dueAt } = e.details ?? {};
     return (role === "buyer" || role === "seller") && typeof dueAt === "string" && Number.isFinite(Date.parse(dueAt))
-      ? voucherDecisionWait(role, dueAt, t)
+      ? voucherDecisionWait(role, dueAt, t, e.details?.reversal === true)
       : t("Wait for a reply or the deadline before deciding.", "请等对方回应或期限届满后再裁决。");
   }
   if (e.code === "VOUCHER_REOPEN_BLOCKED") return voucherReopenReason(e.details?.reason, t);

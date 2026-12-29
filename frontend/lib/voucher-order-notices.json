@@ -113,6 +113,38 @@
       "en": ["Voucher dispute opened", "An independent handler will review the order. You can add evidence"]
     }
   },
+  "reversed": {
+    "buyer": {
+      "zh": ["卖家报告付款被撤回", "没有撤回，请在订单中写明付款时间和流水号。确实撤回了，请补付给卖家", "{dueAt} 后处理人可以直接裁决。"],
+      "en": ["The seller reported a payment reversal", "If the payment went through, add the time and transaction ID to the order. If it was reversed, pay the seller again", "After {dueAt}, the handler can decide without your reply."]
+    },
+    "handler": {
+      "zh": ["付款撤回待核对", "卖家报告交卡后付款被撤回。请核对双方说明。"],
+      "en": ["Payment reversal under review", "The seller reported a reversal after delivery. Review both statements."]
+    }
+  },
+  "reversalConfirmed": {
+    "buyer": {
+      "zh": ["已确认付款撤回，不能再买卡密", "卡密和余额不变。打开订单看理由，可申诉一次。"],
+      "en": ["Payment reversal confirmed. Purchases restricted", "Your vouchers and balance are unchanged. Open the order to see why. You can appeal once."]
+    },
+    "seller": {
+      "zh": ["已确认付款撤回", "买家不能再买卡密。已交付的卡密和余额不变。"],
+      "en": ["Payment reversal confirmed", "The buyer can no longer buy vouchers. Delivered vouchers and balances are unchanged."]
+    }
+  },
+  "reversalDismissed": {
+    "default": {
+      "zh": ["未认定付款撤回，已结案", "本单不限制购买。打开订单看理由。"],
+      "en": ["Payment reversal dismissed", "The case is closed without a purchase restriction. Open the order to see why."]
+    }
+  },
+  "reversalSettled": {
+    "default": {
+      "zh": ["款已补回，已结案", "卖家确认已收到补款。本单不限制购买。"],
+      "en": ["Replacement payment received", "The seller confirmed receipt. The case is closed without a purchase restriction."]
+    }
+  },
   "escalated": {
     "buyer": {
       "zh": ["卖家逾期没处理，已转给处理人", "请在订单里写付款时间和流水号。"],

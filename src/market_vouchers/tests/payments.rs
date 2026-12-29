@@ -220,7 +220,7 @@ fn withdrawal_grace_and_fifth_strike_follow_order_time() {
 
 // Race two independent writers against the same file, both using the HTTP
 // path's BEGIN IMMEDIATE. The losing request must see the winner's commit.
-fn race(
+pub(super) fn race(
     c: &Connection,
     f: impl Fn(&Connection, usize) -> Result<Value, AppError> + Sync,
 ) -> [Result<Value, AppError>; 2] {

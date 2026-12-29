@@ -711,6 +711,10 @@ fn decision_summary(kind: &str, facts: &serde_json::Value) -> Option<(String, St
                     "The buyer reported payment after the order closed.",
                 ),
                 "disputed" => ("付款有争议。", "The payment is disputed."),
+                "reversed" => (
+                    "卖家报告交卡后付款被撤回。请核对双方说明。",
+                    "The seller reports a payment reversal after delivery. Review both statements.",
+                ),
                 "appealed" => (
                     "买家申诉，请复核购买限制。卡密和款项不变。",
                     "The buyer appealed. Review the purchase restriction only. Vouchers and money stay unchanged.",

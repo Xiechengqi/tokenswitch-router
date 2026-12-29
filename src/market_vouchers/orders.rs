@@ -2,6 +2,7 @@ use super::*;
 use crate::market_notifications::enqueue_user_notification_tx;
 
 pub(crate) const ESCALATION_MINUTES: i64 = 24 * 60;
+pub(super) const REVERSAL_DAYS: i64 = 180;
 const REMINDER_MINUTES: i64 = 20 * 60;
 const OVERDUE_KEY: &str = "voucher:overdue:";
 const REMINDER_KEY: &str = "voucher:reminder:";
@@ -18,6 +19,8 @@ pub(super) enum Operation {
     Note,
     Appeal,
     Late,
+    Reversed,
+    ReversalSettled,
 }
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +31,8 @@ pub(super) enum Decision {
     CloseLate,
     ClearRestriction,
     Uphold,
+    ReversalConfirmed,
+    ReversalDismissed,
 }
 pub(super) struct Order {
     pub(super) id: String,
@@ -40,15 +45,21 @@ pub(super) struct Order {
     pay_minor: i64,
     currency: String,
     paid_at: Option<String>,
+    delivered_at: Option<String>,
+    reversal: Option<String>,
     deadline: String,
     created_at: String,
     late: Option<String>,
 }
 fn order(c: &Connection, id: &str) -> Result<Order, AppError> {
     c.query_row(
-        "SELECT id,buyer,seller,state,version,quantity,deadline,late_state,created_at,
-                face_minor,price_minor*quantity,currency,paid_at
+        &format!(
+            "SELECT id,buyer,seller,state,version,quantity,deadline,late_state,created_at,
+                face_minor,price_minor*quantity,currency,paid_at,delivered_at,
+                CASE WHEN state='delivered' THEN {} END
          FROM market_voucher_orders WHERE id=?1",
+            open_reversal_sql("?1")
+        ),
         params![id],
         |r| {
             Ok(Order {
@@ -65,6 +76,8 @@ fn order(c: &Connection, id: &str) -> Result<Order, AppError> {
                 pay_minor: r.get(10)?,
                 currency: r.get(11)?,
                 paid_at: r.get(12)?,
+                delivered_at: r.get(13)?,
+                reversal: r.get(14)?,
             })
         },
     )
@@ -89,7 +102,7 @@ fn notice(
     });
     match event {
         "ordered" => payload["dueAt"] = json!(o.deadline),
-        "disputed" => {
+        "disputed" | "reversed" => {
             let role = if actor == Some(&o.buyer) {
                 "seller"
             } else {
@@ -138,7 +151,7 @@ fn notice(
     };
     for (user, role) in [(&o.buyer, "buyer"), (&o.seller, "seller")] {
         let skip = match event {
-            "paymentReminder" | "askedBuyer" | "upheld" => role != "buyer",
+            "paymentReminder" | "askedBuyer" | "upheld" | "reversed" => role != "buyer",
             "askedSeller" => role != "seller",
             "appealed" => true,
             "ordered" | "paid" | "reopened" | "cancelled" | "withdrawn" | "late" | "reminder" => {
@@ -151,13 +164,17 @@ fn notice(
             send(user, role)?;
         }
     }
-    let opened = matches!(event, "disputed" | "late" | "escalated" | "appealed");
+    let opened = matches!(
+        event,
+        "disputed" | "late" | "escalated" | "appealed" | "reversed"
+    );
     if opened {
         for user in trust::independent_handlers_tx(c, &o.buyer, &o.seller)? {
             send(&user, "handler")?;
         }
     }
-    let closes_case=matches!(event,"delivered"|"returned"|"falsePayment"|"lateClosed") &&
+    let closes_case=matches!(event,"reversalSettled"|"reversalConfirmed"|"reversalDismissed") ||
+        matches!(event,"delivered"|"returned"|"falsePayment"|"lateClosed") &&
         c.query_row("SELECT EXISTS(SELECT 1 FROM market_voucher_events WHERE object_kind='order' AND object_id=?1 AND action IN('disputed','escalated','late'))",params![o.id],|r|r.get::<_,bool>(0)).storage()?;
     let closes_appeal = matches!(event, "upheld" | "clearRestriction")
         && c.query_row(
@@ -541,7 +558,11 @@ pub(super) fn act(
     }
     let text = if matches!(
         op,
-        Operation::Note | Operation::Dispute | Operation::Late | Operation::Appeal
+        Operation::Note
+            | Operation::Dispute
+            | Operation::Late
+            | Operation::Appeal
+            | Operation::Reversed
     ) || (op == Operation::Paid
         && matches!(o.state.as_str(), "expired" | "cancelled"))
     {
@@ -587,7 +608,7 @@ pub(super) fn act(
                 };
             finish(c, &o, "cancelled", Closer::Party, time)?;
             if charge {
-                strike(c, &o, trust::UNPAID_STRIKE, None, "", time)?;
+                risk(c, &o, trust::UNPAID_STRIKE, id, None, "", time)?;
             }
             if withdraw { "withdrawn" } else { "cancelled" }
         }
@@ -643,9 +664,26 @@ pub(super) fn act(
             }
             return Ok(receipt);
         }
+        Operation::Reversed if !buyer && o.state == "delivered" => {
+            let delivered = parse_time(o.delivered_at.as_deref().ok_or_else(missing)?)?;
+            let now = parse_time(time)?;
+            if now < delivered || now >= delivered + Duration::days(REVERSAL_DAYS) {
+                return Err(AppError::coded_conflict(
+                    "VOUCHER_REVERSAL_WINDOW",
+                    "Report a payment reversal within 180 days of delivery",
+                    json!({}),
+                ));
+            }
+            risk(c, &o, PAYMENT_REVERSED, id, Some(a), &text, time)?;
+            bump(c, &o)?;
+            "reversed"
+        }
+        Operation::ReversalSettled if !buyer && o.reversal.is_some() => {
+            close_reversal(c, &o, a, "", time)?;
+            "reversalSettled"
+        }
         Operation::Appeal
             if buyer
-                && o.state == "returned"
                 && restriction(c, id)?.is_some()
                 && dispute::summary(c, id, time)?.is_some_and(|case| case.can_appeal()) =>
         {
@@ -665,7 +703,7 @@ pub(super) fn act(
 }
 impl Order {
     fn open_case(&self) -> bool {
-        self.state == "disputed" || self.late.as_deref() == Some("open")
+        self.state == "disputed" || self.late.as_deref() == Some("open") || self.reversal.is_some()
     }
 }
 fn bump(c: &Connection, o: &Order) -> Result<(), AppError> {
@@ -679,8 +717,8 @@ fn bump(c: &Connection, o: &Order) -> Result<(), AppError> {
     )
 }
 
-/// Notes have no external delivery purpose. Check the last asker here so an
-/// owner without a delegated grant can still get the bell notification.
+/// Check the current case's last asker so an owner without a delegated
+/// grant can still get the bell notification.
 fn notify_answer(
     c: &Connection,
     o: &Order,
@@ -688,12 +726,13 @@ fn notify_answer(
     time: &str,
 ) -> Result<(), AppError> {
     let user: Option<String> = c.query_row(
-        "SELECT u.id FROM users u WHERE u.id=(SELECT actor FROM market_voucher_events
+        &format!("SELECT u.id FROM users u WHERE u.id=(SELECT actor FROM market_voucher_events
            WHERE object_kind='order' AND object_id=?1 AND action IN ('askedBuyer','askedSeller','askedBoth')
+           AND id>({})
            ORDER BY id DESC LIMIT 1)
          AND u.id NOT IN (?2,?3) AND u.status='active' AND u.email_verified_at IS NOT NULL
          AND u.email_normalized IN (SELECT value FROM json_each(?4))
-         AND (u.email_normalized=?5 OR EXISTS(SELECT 1 FROM market_voucher_dispute_handlers h WHERE h.user_id=u.id AND h.enabled=1))",
+         AND (u.email_normalized=?5 OR EXISTS(SELECT 1 FROM market_voucher_dispute_handlers h WHERE h.user_id=u.id AND h.enabled=1))", dispute::OPENING),
         params![o.id,o.buyer,o.seller,resolvers.admins_json,resolvers.owner], |r| r.get(0)
     ).optional().storage()?;
     if let Some(user) = user {
@@ -712,19 +751,49 @@ fn notify_answer(
     }
     Ok(())
 }
-fn strike(
+fn risk(
     c: &Connection,
     o: &Order,
     kind: &str,
+    object: &str,
     actor: Option<&AuthSession>,
     reason: &str,
     time: &str,
 ) -> Result<(), AppError> {
-    c.execute("INSERT OR IGNORE INTO market_financial_risk_events(id,kind,subject_id,object_id,details_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id(),kind,o.buyer,o.id,json!({"actor":actor.map(|a|&a.user_id),"proofId":actor.and_then(|a|a.financial_proof_id.as_ref()),"evidence":reason}).to_string(),time]).storage()?;
-    Ok(())
+    let details = json!({"actor":actor.map(|a|&a.user_id),"orderId":o.id,
+        "proofId":actor.and_then(|a|a.financial_proof_id.as_ref()),"evidence":reason});
+    let inserted = c.execute("INSERT INTO market_financial_risk_events(id,kind,subject_id,object_id,details_json,created_at)
+        VALUES(?1,?2,?3,?4,?5,?6)",params![id(),kind,o.buyer,object,details.to_string(),time]);
+    if inserted.is_err() && kind == PAYMENT_REVERSED && c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_financial_risk_events WHERE kind=?1 AND subject_id=?2 AND object_id=?3)",
+        params![kind,o.buyer,object], |r| r.get::<_,bool>(0)).storage()? {
+        return Err(AppError::coded_conflict("VOUCHER_REVERSAL_REPORTED",
+            "A payment reversal was already reported for this order", json!({})));
+    }
+    changed(inserted.storage()?, 1)
+}
+
+fn close_reversal(
+    c: &Connection,
+    o: &Order,
+    a: &AuthSession,
+    reason: &str,
+    time: &str,
+) -> Result<(), AppError> {
+    let report = o.reversal.as_deref().ok_or_else(missing)?;
+    risk(c, o, trust::REVERSAL_CLOSED, report, Some(a), reason, time)?;
+    bump(c, o)
 }
 pub(super) fn restriction(c: &Connection, order: &str) -> Result<Option<String>, AppError> {
-    c.query_row("SELECT e.id FROM market_financial_risk_events e WHERE e.kind=?2 AND e.object_id=?1 AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r WHERE r.kind=?3 AND r.object_id=e.id)",params![order,trust::FALSE_PAYMENT,trust::FALSE_PAYMENT_CLEARED],|r|r.get(0)).optional().storage()
+    c.query_row(
+        &format!(
+            "SELECT {} FROM market_voucher_orders o WHERE o.id=?1",
+            restriction_sql()
+        ),
+        params![order],
+        |r| r.get(0),
+    )
+    .storage()
 }
 fn independent_order(
     c: &Connection,
@@ -758,15 +827,7 @@ pub(super) fn ask(
         return Err(conflict("This action is unavailable for the current order"));
     }
     let question = bounded(question, 800)?;
-    let count: i64 = c
-        .query_row(
-            "SELECT count(*) FROM market_voucher_events WHERE object_kind='order' AND object_id=?1
-         AND action IN ('askedBuyer','askedSeller','askedBoth')",
-            params![id],
-            |r| r.get(0),
-        )
-        .storage()?;
-    if count >= 10 {
+    if dispute::question_count(c, id)? >= 10 {
         return Err(AppError::coded_conflict(
             "VOUCHER_QUESTION_LIMIT",
             "This order already has 10 questions",
@@ -795,14 +856,41 @@ pub(super) fn resolve(
         )
         .storage()?;
         "lateClosed"
-    } else if o.state == "returned" && decision == Decision::ClearRestriction {
+    } else if matches!(
+        decision,
+        Decision::ReversalConfirmed | Decision::ReversalDismissed
+    ) {
+        if o.reversal.is_none() {
+            return Err(conflict("This action is unavailable for the current order"));
+        }
+        let confirmed = decision == Decision::ReversalConfirmed;
+        if confirmed {
+            dispute::summary(c, id, time)?
+                .ok_or_else(missing)?
+                .check_decision(decision)?;
+            risk(c, &o, FALSE_PAYMENT, id, Some(a), &reason, time)?;
+        }
+        close_reversal(c, &o, a, &reason, time)?;
+        if confirmed {
+            "reversalConfirmed"
+        } else {
+            "reversalDismissed"
+        }
+    } else if decision == Decision::ClearRestriction {
         let original = restriction(c, id)?
             .ok_or_else(|| conflict("There is no active restriction for this order"))?;
-        c.execute("INSERT INTO market_financial_risk_events(id,kind,subject_id,object_id,details_json,created_at) VALUES(?1,?6,?2,?3,?4,?5)",params![super::id(),o.buyer,original,json!({"actor":a.user_id,"orderId":id,"evidence":reason,"proofId":a.financial_proof_id}).to_string(),time,trust::FALSE_PAYMENT_CLEARED]).storage()?;
+        risk(
+            c,
+            &o,
+            trust::FALSE_PAYMENT_CLEARED,
+            &original,
+            Some(a),
+            &reason,
+            time,
+        )?;
         bump(c, &o)?;
         "clearRestriction"
     } else if decision == Decision::Uphold
-        && o.state == "returned"
         && restriction(c, id)?.is_some()
         && dispute::summary(c, id, time)?.is_some_and(|case| case.pending())
     {
@@ -824,7 +912,7 @@ pub(super) fn resolve(
         };
         finish(c, &o, next, Closer::Handler, time)?;
         if decision == Decision::FalsePayment {
-            strike(c, &o, trust::FALSE_PAYMENT, Some(a), &reason, time)?;
+            risk(c, &o, FALSE_PAYMENT, id, Some(a), &reason, time)?;
             "falsePayment"
         } else {
             next
@@ -873,7 +961,7 @@ pub(super) fn expire_orders(c: &Connection, time: &str) -> Result<(), AppError> 
         // Checked just above; a broken order opened a case instead.
         let o = order(c, &id)?;
         finish(c, &o, "expired", Closer::Expiry, time)?;
-        strike(c, &o, trust::UNPAID_STRIKE, None, "", time)?;
+        risk(c, &o, trust::UNPAID_STRIKE, &o.id, None, "", time)?;
         updated(c, &id, "expired", None, "", time)?;
     }
     // The two recipients have independent durable keys. Never backfill this

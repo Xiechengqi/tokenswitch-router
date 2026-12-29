@@ -1359,6 +1359,81 @@ fn voucher_questions_and_appeals_expire_before_external_delivery() {
 }
 
 #[test]
+fn delivered_order_notices_recheck_reversal_and_restriction_before_sending() {
+    let c = crate::test_support::database().unwrap();
+    for id in ["user", "seller", "handler"] {
+        crate::market_finance_auth::test_session(&c, id);
+    }
+    c.execute(
+        "INSERT INTO market_voucher_dispute_handlers VALUES('handler',1,1,'seller',?1)",
+        params![AT],
+    )
+    .unwrap();
+    c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+        VALUES('l','seller',100,'USD',90,'Bank','account',1,1,?1)",params![AT]).unwrap();
+    c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,paid_at,delivered_at,created_ip,version)
+        VALUES('o','l',1,'seller','user',100,1,90,'USD','Bank','account','delivered',?1,?1,?1,?1,'ip',6)",params![AT]).unwrap();
+    let notice = |action: &str, role: &str, version: i64| {
+        let mut n = item(
+            "voucher_order_updated",
+            json!({"orderId":"o","action":action,"role":role,"status":"delivered","version":version}),
+        );
+        if role != "buyer" {
+            n.recipient_user_id = role.into();
+        }
+        n
+    };
+    let current = |n: &Claimed| notice_current_tx(&c, n, AT).unwrap();
+    let report = notice("reversed", "buyer", 4);
+    assert!(!current(&report));
+    c.execute("INSERT INTO market_financial_risk_events VALUES('rv','voucher_payment_reversed','user','o','{}',?1)",params![AT]).unwrap();
+    let open = [
+        report,
+        notice("reversed", "handler", 4),
+        notice("asked", "buyer", 5),
+        notice("note", "seller", 6),
+    ];
+    for n in &open {
+        assert_eq!(purpose(n), Some("voucher_review"));
+        assert!(current(n));
+    }
+    c.execute("INSERT INTO market_financial_risk_events VALUES('end','voucher_reversal_closed','user','rv','{}',?1)",params![AT]).unwrap();
+    assert!(open.iter().all(|n| !current(n)));
+    c.execute(
+        "UPDATE market_voucher_orders SET version=7 WHERE id='o'",
+        [],
+    )
+    .unwrap();
+    for action in ["reversalDismissed", "reversalSettled", "reversalConfirmed"] {
+        for role in ["buyer", "seller"] {
+            let result = notice(action, role, 7);
+            assert_eq!(purpose(&result), Some("voucher_decision"));
+            assert!(current(&result));
+            assert!(!current(&notice(action, role, 6)));
+        }
+    }
+    let appeal = notice("appealed", "handler", 8);
+    c.execute(
+        "UPDATE market_voucher_orders SET version=8 WHERE id='o'",
+        [],
+    )
+    .unwrap();
+    assert!(!current(&appeal));
+    c.execute("INSERT INTO market_financial_risk_events VALUES('risk','c2c_false_payment','user','o','{}',?1)",params![AT]).unwrap();
+    assert!(current(&appeal));
+    c.execute(
+        "UPDATE market_voucher_orders SET version=9 WHERE id='o'",
+        [],
+    )
+    .unwrap();
+    assert!(!current(&appeal));
+    let upheld = notice("upheld", "buyer", 9);
+    assert!(current(&upheld));
+    c.execute("INSERT INTO market_financial_risk_events VALUES('clear','c2c_false_payment_cleared','user','risk','{}',?1)",params![AT]).unwrap();
+    assert!(!current(&upheld));
+}
+
+#[test]
 fn voucher_overdue_checks_both_recipients_before_each_channel() {
     let c = crate::test_support::database().unwrap();
     for id in ["user", "seller"] {

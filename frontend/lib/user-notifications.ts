@@ -133,7 +133,7 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   const [title, ...clauses] = lines;
   return {
     title: interpolate(title, { dueAt: facts.dueAt ?? "到期时" }),
-    summary: clauses.map(line => interpolate(line, facts)).filter(line => !line.includes("{")).join(lang === "en" ? ". " : p.action === "disputed" ? "。" : "，"),
+    summary: clauses.map(line => interpolate(line, facts)).filter(line => !line.includes("{")).join(lang === "en" ? ". " : p.action === "disputed" || p.action === "reversed" ? "。" : "，"),
   };
 }
 

@@ -41,6 +41,8 @@ import {
   field,
   heading,
   PageEnd,
+  runOrderWrite,
+  type OrderWrite,
   useStatus,
   useVText,
   useVoucherList,
@@ -48,7 +50,9 @@ import {
   type Actions,
 } from "./voucher-controls";
 import { readOrderRedeemable, redeemVoucherCardsQuietly } from "./voucher-redeem";
-import { canAppeal, decisionWait, VoucherDispute } from "./voucher-dispute";
+import { BuyerRecord, canAppeal, canReportReversal, decisionWait, OrderNote, ReversalActions, ReversalReport, VoucherDispute } from "./voucher-dispute";
+
+const reversalOpen = (o: Order) => o.state === "delivered" && o.stage === "handler";
 
 export { voucherWaiting, type VoucherWaiting };
 
@@ -101,6 +105,8 @@ export function VoucherOrders({
     [id, setId] = React.useState(initialId);
   // A late report moves the row to another table and remounts its detail.
   const [lateResult, setLateResult] = React.useState<{ id: string; reason: string }>();
+  // A stale write can move the row between tables. Keep its text across remounts.
+  const [draft, setDraft] = React.useState<{ id: string; note: string }>();
   // Typing settles for 300ms before the list reloads.
   React.useEffect(() => {
     const timer = window.setTimeout(() => setSearch(query.trim()), 300);
@@ -221,6 +227,9 @@ export function VoucherOrders({
             needsMe(o) ? "font-medium text-amber-700" : "text-slate-600",
           )}>
             <span className="line-clamp-2" title={label}>{label}</span>
+            {reversalOpen(o) && (
+              <span className="block text-xs font-semibold text-amber-800">{t("Payment reversal", "付款撤回")}</span>
+            )}
             {admin && o.appealPending && (
               <span className="block text-xs font-semibold text-amber-700">{t("Buyer appeal", "买家申诉")}</span>
             )}
@@ -269,6 +278,8 @@ export function VoucherOrders({
         <OrderView
           key={item.id}
           id={item.id}
+          note={draft?.id === item.id ? draft.note : ""}
+          setNote={(note) => setDraft({ id: item.id, note })}
           order={opened && opened.version >= item.version ? opened : null}
           error={error}
           onRetry={detail.retry}
@@ -530,6 +541,8 @@ function countdown(ms: number) {
 
 function OrderView({
   id,
+  note,
+  setNote,
   order,
   error,
   onRetry,
@@ -541,6 +554,8 @@ function OrderView({
   onInventory,
 }: {
   id: string;
+  note: string;
+  setNote: (note: string) => void;
   order: OrderDetail | null;
   /** The last read failed; `order` (if any) is the last good one. */
   error: string;
@@ -560,8 +575,7 @@ function OrderView({
   const hintId = React.useId(), checkId = React.useId(), waitId = React.useId();
   const [target, setTarget] = React.useState<"buyer" | "seller" | "both">("both");
   const [question, setQuestion] = React.useState("");
-  const [note, setNote] = React.useState(""),
-    [checkedVersion, setCheckedVersion] = React.useState<number | null>(null),
+  const [checkedVersion, setCheckedVersion] = React.useState<number | null>(null),
     [clock, setClock] = React.useState(voucherNow);
   React.useEffect(() => {
     const tick = setInterval(() => setClock(voucherNow()), 1000);
@@ -571,26 +585,18 @@ function OrderView({
   const scope = `order:${id}`;
   const recovery = !admin && order ? voucherRecovery(order, clock) : null;
   const writeError = work.errorScope === scope ? work.error : "";
-  const write = async (command: VoucherCommand) => {
-    const receipt = await work.run(
-      command,
-      (result) => {
-        if (command.action === "ask") setQuestion("");
-        else setNote("");
-        setCheckedVersion(null);
-        if (command.action === "order") {
-          if (result.id !== id) onSelect(result.id);
-          else if (command.operation === "late" || command.operation === "paid") {
-            const reason = result.reopenReason ?? recovery?.reason;
-            if (reason) onReport(reason);
-          }
-        }
-      },
-      { scope },
-    );
-    // A refusal is often a version that moved on: read the order again.
-    if (!receipt) onRetry();
-  };
+  const write = (command: OrderWrite) => runOrderWrite(
+    work.run, command, command.action === "ask" ? setQuestion : setNote,
+    (result) => {
+      setCheckedVersion(null);
+      if (command.action !== "order") return;
+      if (result.id !== id) onSelect(result.id);
+      else if (command.operation === "late" || command.operation === "paid") {
+        const reason = result.reopenReason ?? recovery?.reason;
+        if (reason) onReport(reason);
+      }
+    }, onRetry,
+  );
   const handle = (
     operation: Extract<VoucherCommand, { action: "order" }>["operation"],
   ) => {
@@ -600,7 +606,7 @@ function OrderView({
         orderId: id,
         version: order.version,
         operation,
-        note: operation === "withdraw" ? undefined : note.trim() || undefined,
+        note: operation === "withdraw" || operation === "reversalSettled" ? undefined : note.trim() || undefined,
       });
   };
   const resolve = (
@@ -663,12 +669,15 @@ function OrderView({
   const deadline = Date.parse(order.deadline);
   const reviewable = ["paid", "disputed"].includes(order.state);
   const late = order.lateState === "open";
+  const reversal = reversalOpen(order);
+  const mayReport = !admin && canReportReversal(order, clock);
   const independent = admin && order.role === "handler";
-  const openCase = independent && (order.state === "disputed" || late);
+  const openCase = independent && (order.state === "disputed" || late || reversal);
   const mayAppeal = !admin && canAppeal(order);
+  const showNote = admin ? openCase || (independent && order.restricted) : reviewable || late || reversal || mayAppeal;
   const wait = decisionWait(order.dispute, t);
   const history = independent && order.history;
-  const next = !admin && voucherOrderNext(order, voucherSellerWait(order, translate), t);
+  const next = !admin && !reversal && voucherOrderNext(order, voucherSellerWait(order, translate), t);
   const withdrawal = !admin && voucherWithdrawal(order, clock, t);
   const hint = voucherEvidenceHint(buyer, t);
   const checked = checkedVersion === order.version;
@@ -807,7 +816,7 @@ function OrderView({
         </p>
       )}
       {order.instructions &&
-        ((awaiting && clock < deadline && !order.noResolver) || reviewable || late) && (
+        ((awaiting && clock < deadline && !order.noResolver) || reviewable || late || reversal) && (
           <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <h3 className="min-w-0 font-semibold text-slate-900">
@@ -917,24 +926,17 @@ function OrderView({
           </div>
         </div>
       )}
-      {((!admin && (reviewable || late || mayAppeal)) || openCase || (independent && order.restricted)) && (
-        <label className="grid min-w-0 gap-1.5 text-sm font-medium text-slate-700">
-          {mayAppeal ? t("Appeal reason (one submission only)", "申诉理由（只能提交一次）")
-            : admin ? t("Reason for the decision", "处理理由") : t("Evidence or explanation", "凭据或说明")}
-          <textarea
-            maxLength={800}
-            placeholder={admin || mayAppeal ? undefined : hint.field}
-            rows={3}
-            className={cn(field, "py-2 font-normal")}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-          />
-        </label>
+      {showNote && (
+        <OrderNote note={note} setNote={setNote} placeholder={admin || mayAppeal || reversal ? undefined : hint.field}
+          label={mayAppeal ? t("Appeal reason (one submission only)", "申诉理由（只能提交一次）")
+            : admin ? t("Reason for the decision", "处理理由") : t("Evidence or explanation", "凭据或说明")} />
+      )}
+      {!admin && seller && (reviewable || recovery?.operation === "deliver") && order.buyerRecord && (
+        <BuyerRecord record={order.buyerRecord} t={t} />
       )}
       {((buyer && awaiting) ||
-        (seller && (reviewable || recovery?.operation === "deliver")) ||
-        (independent &&
-          (order.state === "disputed" || late || order.restricted))) && (
+        (!admin && seller && (reviewable || reversal || recovery?.operation === "deliver")) ||
+        openCase || (independent && order.restricted)) && (
         <label id={checkId} className="flex items-start gap-2 text-sm text-slate-700">
           <input
             type="checkbox"
@@ -1050,7 +1052,7 @@ function OrderView({
             {!note.trim() && <span id={hintId} className="text-xs text-slate-600">{hint.button}</span>}
           </div>
         )}
-        {!admin && (reviewable || late) && (
+        {!admin && (reviewable || late || reversal) && (
           <Button
             size="sm"
             variant="outline"
@@ -1061,6 +1063,10 @@ function OrderView({
           >
             {t("Add evidence", "补充证据")}
           </Button>
+        )}
+        {reversal && (independent || (!admin && seller)) && (
+          <ReversalActions role={order.role} t={t} ready={confirmed && (!admin || !!note.trim())}
+            waitId={wait.buyer ? waitId : undefined} settle={() => handle("reversalSettled")} resolve={resolve} />
         )}
         {withdrawal && (
           <Button size="sm" variant="outline" className={cn(actionButton, "max-w-full whitespace-normal")}
@@ -1167,6 +1173,10 @@ function OrderView({
           <History id={id} revision={order.version} admin={admin} />
         )}
       </details>
+      {mayReport && <ReversalReport t={t} note={note} setNote={setNote} busy={work.busy} submit={() => handle("reversed")} />}
+      {writeError && note && !showNote && !mayReport && !recovery && (
+        <p className="whitespace-pre-wrap text-sm text-slate-700 wrap-anywhere">{t("Unsent text", "未提交的说明")} · {note}</p>
+      )}
     </article>
   );
 }
