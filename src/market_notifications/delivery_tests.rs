@@ -1923,11 +1923,12 @@ async fn mocked_email_transport_preserves_body_and_key_after_rate_limit_and_save
             idempotency_key: &a.key,
         }
     }
+    let platform = crate::email_health::PlatformEmail::mock(&endpoint);
     let failed = crate::notifications::send_resend_frozen_email_to(
         &http,
         "mock-api-key",
         send(&first),
-        &endpoint,
+        &platform,
     )
     .await;
     let Err(ref error) = failed else {
@@ -1935,6 +1936,8 @@ async fn mocked_email_transport_preserves_body_and_key_after_rate_limit_and_save
     };
     assert!(error.retryable);
     assert!(error.retry_at.is_some());
+    assert_eq!(platform.snapshot().consecutive_failures, 0);
+    assert!(platform.snapshot().last_accepted_at.is_none());
     finish_attempt_tx(&conn, &first, &failed, &now).unwrap();
     let next = (error.retry_at.unwrap() + chrono::Duration::seconds(1)).to_rfc3339();
     let retry =
@@ -1943,10 +1946,11 @@ async fn mocked_email_transport_preserves_body_and_key_after_rate_limit_and_save
         &http,
         "mock-api-key",
         send(&retry),
-        &endpoint,
+        &platform,
     )
     .await;
     assert_eq!(sent.as_ref().unwrap(), "mail-provider-id");
+    assert!(platform.snapshot().last_accepted_at.is_some());
     finish_attempt_tx(&conn, &retry, &sent, &next).unwrap();
     assert!(
         matches!(prepare_tx(&conn,&i,"email","receipt",envelope(),true,&next).unwrap(),Prepared::Done(s) if s=="sent")

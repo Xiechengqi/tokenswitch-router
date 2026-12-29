@@ -347,6 +347,7 @@ impl MetricsRegistry {
                     llm.as_ref().unwrap_or(&empty),
                     supply.as_deref(),
                     client_metrics_error.as_deref(),
+                    app_store.platform_email.snapshot(),
                 );
                 alerting.reconcile_metrics(
                     conditions,
@@ -1308,6 +1309,7 @@ fn build_alert_conditions(
     llm: &LlmMetricsSnapshot,
     supply: Option<&[market_routes::ModelRefusal]>,
     client_metrics_error: Option<&str>,
+    email: crate::email_health::EmailHealth,
 ) -> AlertConditions {
     let mut conditions = AlertConditions::default();
     let mut push =
@@ -1588,6 +1590,24 @@ fn build_alert_conditions(
             .unavailable
             .insert("token_model_unavailable:router:router".into());
     }
+    if email.firing {
+        push(
+            "platform_email_failing",
+            "critical",
+            "Platform email is failing",
+            "Resend has not accepted consecutive email submissions",
+            serde_json::json!({
+                "since": email.failing_since.map(|t| t.timestamp()),
+                "count": email.consecutive_failures,
+                "reason": email.reason,
+            }),
+        );
+    } else if email.last_accepted_at.is_none() {
+        // A restart (even with a few new failures) is not evidence of recovery.
+        conditions
+            .unavailable
+            .insert("platform_email_failing:router:router".into());
+    }
     if let Some(error) = client_metrics_error {
         push(
             "client_metrics_unavailable",
@@ -1729,6 +1749,7 @@ mod tests {
                 &LlmMetricsSnapshot::default(),
                 Some(&[]),
                 None,
+                Default::default(),
             )
         };
         for count in [None, Some(0), Some(19)] {
@@ -1816,6 +1837,7 @@ mod tests {
             &LlmMetricsSnapshot::default(),
             Some(&[]),
             None,
+            Default::default(),
         );
         let kinds = conditions
             .firing

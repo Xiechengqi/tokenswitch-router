@@ -355,12 +355,12 @@ pub async fn test_channel(
     }
 }
 
-pub async fn test_email_channel(
+pub(crate) async fn test_email_channel(
     http: &reqwest::Client,
     settings: EmailProviderSettings<'_>,
     actor_email: &str,
     dashboard_url: &str,
-    endpoint: Option<&str>,
+    platform_email: &crate::email_health::PlatformEmail,
 ) -> Result<UserNotificationChannelTestResponse, AppError> {
     let now = Utc::now();
     let recipient = actor_email.trim().to_ascii_lowercase();
@@ -418,14 +418,7 @@ pub async fn test_email_channel(
         idempotency_key: &idempotency_key,
     };
     let target_label = mask_email_address(&recipient);
-    match send_resend_frozen_email_to(
-        http,
-        api_key,
-        envelope,
-        endpoint.unwrap_or("https://api.resend.com/emails"),
-    )
-    .await
-    {
+    match send_resend_frozen_email_to(http, api_key, envelope, platform_email).await {
         Ok(provider_message_id) => Ok(UserNotificationChannelTestResponse {
             ok: true,
             channel: EMAIL_CHANNEL.into(),
@@ -1353,6 +1346,7 @@ mod tests {
 
     #[tokio::test]
     async fn email_channel_test_requires_resend_configuration() {
+        let platform = crate::email_health::PlatformEmail::mock("http://127.0.0.1:0/emails");
         let error = test_email_channel(
             &reqwest::Client::new(),
             EmailProviderSettings {
@@ -1363,7 +1357,7 @@ mod tests {
             },
             "admin@example.com",
             "https://router.example.com",
-            None,
+            &platform,
         )
         .await
         .expect_err("missing API key");
@@ -1382,7 +1376,7 @@ mod tests {
             },
             "admin@example.com",
             "https://router.example.com",
-            None,
+            &platform,
         )
         .await
         .expect_err("missing sender");
@@ -1390,6 +1384,8 @@ mod tests {
             error.code(),
             Some("USER_NOTIFICATION_CHANNEL_MISCONFIGURED")
         );
+        assert_eq!(platform.snapshot().consecutive_failures, 0);
+        assert!(platform.snapshot().last_accepted_at.is_none());
     }
 
     #[tokio::test]
@@ -1404,7 +1400,7 @@ mod tests {
             },
             "not-an-email",
             "https://router.example.com",
-            None,
+            &crate::email_health::PlatformEmail::mock("http://127.0.0.1:0/emails"),
         )
         .await
         .expect_err("invalid administrator email");
@@ -1417,6 +1413,14 @@ mod tests {
     #[tokio::test]
     async fn email_channel_test_sends_to_administrator() {
         let (endpoint, requests, server) = start_mock_resend().await;
+        let platform = crate::email_health::PlatformEmail::mock(&endpoint);
+        for _ in 0..2 {
+            platform.record(crate::email_health::Outcome::rejected(
+                401,
+                "validation_error",
+            ));
+        }
+        assert!(platform.snapshot().firing);
         let result = test_email_channel(
             &reqwest::Client::new(),
             EmailProviderSettings {
@@ -1427,12 +1431,15 @@ mod tests {
             },
             "Admin@example.com",
             "https://router.example.com",
-            Some(&endpoint),
+            &platform,
         )
         .await;
         server.abort();
         let result = result.expect("email test sent");
         assert!(result.ok);
+        assert_eq!(platform.snapshot().consecutive_failures, 0);
+        assert!(platform.snapshot().last_accepted_at.is_some());
+        assert!(!platform.snapshot().firing);
         assert_eq!(result.channel, EMAIL_CHANNEL);
         assert_eq!(result.target_label.as_deref(), Some("a***@example.com"));
         assert_eq!(result.provider_message_id.as_deref(), Some("email_test_1"));
