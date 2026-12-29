@@ -5,6 +5,7 @@ fn fixture() -> Connection {
     c.execute_batch("CREATE TABLE online_client_leases(id TEXT PRIMARY KEY,buyer_id TEXT,installation_id TEXT,state TEXT,alias TEXT,host_label TEXT,cutoff_at INTEGER,released_at INTEGER,grant_until INTEGER,management_version INTEGER);
         CREATE TABLE online_client_listings(installation_id TEXT,exclusive_management INTEGER);
         CREATE TABLE public_hosts(subject_id TEXT,label TEXT,lifecycle TEXT);
+        CREATE TABLE market_platform_contracts(product_kind TEXT,product_ref TEXT,status TEXT);
         CREATE TABLE online_client_share_bindings(share_id TEXT PRIMARY KEY,lease_id TEXT);
         CREATE TABLE shares(share_id TEXT PRIMARY KEY, installation_id TEXT,subdomain TEXT);
         INSERT INTO online_client_leases VALUES ('old','me','a','active','source',NULL,NULL,NULL,unixepoch()+500,2),
@@ -39,6 +40,13 @@ fn only_live_owned_distinct_leases_one_move_in_either_role() {
         assert!(eligible(&c, "me", a, b, false).is_err());
     }
     assert!(eligible(&c, "me", "old", "new", true).is_err());
+    let contract = "INSERT INTO market_platform_contracts VALUES('client_host','new',?1)";
+    c.execute(contract, ["active"]).unwrap();
+    assert!(eligible(&c, "me", "old", "new", false).is_ok());
+    c.execute(contract, ["suspended"]).unwrap();
+    assert!(eligible(&c, "me", "old", "new", false).is_err());
+    c.execute("DELETE FROM market_platform_contracts", [])
+        .unwrap();
     start_job(&c);
     assert!(eligible(&c, "me", "new", "old", false).is_err());
     assert!(c.execute("INSERT INTO online_client_moves SELECT 'dup',buyer_id,old_lease_id,new_lease_id,from_backup,state,receipt_json,error_code,created_at,held_at,imported_at,activated_at,restored_at,finished_at,next_attempt FROM online_client_moves",[]).is_err());
