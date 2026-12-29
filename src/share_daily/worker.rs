@@ -249,7 +249,8 @@ async fn tick(state: &ServerState, next_listing_scan: &mut i64) -> Result<()> {
 }
 
 pub(crate) fn start(state: ServerState) {
-    tokio::spawn(async move {
+    let health = state.metrics.run_health.clone();
+    health.spawn_loop("Daily quota maintenance", async move {
         let mut next_listing_scan = 0;
         let mut interval = tokio::time::interval(Duration::from_secs(20));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

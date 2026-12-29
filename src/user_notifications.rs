@@ -552,7 +552,10 @@ pub(crate) async fn store_owner_alerts(
         let level = if alert.details["ruleVersion"] == 2
             || matches!(
                 alert.kind.as_str(),
-                "fd_pressure" | "host_disk_pressure" | "host_memory_pressure"
+                "fd_pressure"
+                    | "host_disk_pressure"
+                    | "host_memory_pressure"
+                    | "router_unexpected_exit"
             ) {
             crate::notification_kinds::alert_level(&alert.kind, &alert.severity)
         } else {

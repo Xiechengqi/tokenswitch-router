@@ -1581,6 +1581,7 @@ mod tests {
     use crate::metrics::models::{
         ClientMetricsSnapshot, DiskUsage, NetworkMetricsStatus, ProcessMetricsStatus,
     };
+    use crate::run_health::{RunHealth, RunRecord, RunStatus};
     use crate::test_support::TestDirectory;
 
     fn test_connection() -> Connection {
@@ -1597,7 +1598,153 @@ mod tests {
             &Default::default(),
             Some(&[]),
             None,
+            &Default::default(),
         )
+    }
+
+    async fn observe_run(
+        store: &AlertStore,
+        now: i64,
+        run: &RunStatus,
+    ) -> Vec<crate::alerting::models::AlertTransition> {
+        let conditions = crate::metrics::build_alert_conditions(
+            &host_sample(now, 0),
+            None,
+            &Default::default(),
+            None,
+            &Default::default(),
+            Some(&[]),
+            None,
+            run,
+        );
+        store
+            .reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unexpected_exit_warns_escalates_and_recovers_once() {
+        let dir = TestDirectory::new().unwrap();
+        let open = || AlertStore::new(dir.path().join("restart.db"));
+        let (first, clean) = RunRecord::next(None, 90, None, None);
+        assert!(observe_run(&open(), 90, &clean).await.is_empty());
+        let (record, one) = RunRecord::next(Some(first), 100, None, Some(93));
+        assert!(observe_run(&open(), 100, &one).await.is_empty());
+        // Reopening the database retains the 30-second warning candidate.
+        let warning = observe_run(&open(), 130, &one).await;
+        assert_eq!(warning.len(), 1);
+        assert_eq!(warning[0].severity, "warning");
+        assert_eq!(warning[0].details["downtimeSecs"], 7);
+        let (record, two) = RunRecord::next(Some(record), 140, None, None);
+        assert!(observe_run(&open(), 140, &two).await.is_empty());
+        let (_, three) = RunRecord::next(Some(record), 150, None, None);
+        let store = open();
+        let critical = observe_run(&store, 150, &three).await;
+        assert_eq!(critical.len(), 1);
+        assert_eq!(critical[0].incident_id, warning[0].incident_id);
+        assert_eq!(critical[0].transition, "escalated");
+        assert_eq!(critical[0].severity, "critical");
+        assert_eq!(critical[0].details["count"], 3);
+        assert!(three.unexpected_exit(749).is_some());
+        assert!(three.unexpected_exit(750).is_none());
+        for now in [749, 750, 809] {
+            assert!(observe_run(&store, now, &three).await.is_empty());
+        }
+        let recovered = observe_run(&store, 810, &three).await;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].transition, "resolved");
+        assert!(observe_run(&store, 870, &three).await.is_empty());
+        assert!(store.list_incidents(10, true).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ten_eight_second_runs_share_one_incident() {
+        let dir = TestDirectory::new().unwrap();
+        let path = dir.path().join("short-runs.db");
+        let (mut record, _) = RunRecord::next(None, 100, None, None);
+        let mut transitions = Vec::new();
+        for n in 1..=10 {
+            let now = 100 + n * 8;
+            let (next, run) = RunRecord::next(Some(record), now, None, None);
+            record = next;
+            transitions.extend(observe_run(&AlertStore::new(path.clone()), now, &run).await);
+        }
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].severity, "critical");
+        let incidents = AlertStore::new(path)
+            .list_incidents(10, false)
+            .await
+            .unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(
+            incidents[0].fingerprint,
+            "router_unexpected_exit:router:router"
+        );
+        assert_eq!(incidents[0].details["count"], 10);
+    }
+
+    #[tokio::test]
+    async fn task_failures_are_isolated_redacted_and_resolve_after_restart() {
+        use std::sync::Arc;
+        let health = Arc::new(RunHealth::default());
+        let panic = crate::spawn_background_task("cleanup", health.clone(), async {
+            panic!("private /path")
+        });
+        let other = crate::spawn_background_task("disabled", health.clone(), async { Ok(()) });
+        assert!(panic.await.unwrap().is_err());
+        other.await.unwrap().unwrap();
+        let err = health.clone().spawn("Market payments", async {
+            anyhow::bail!("private address")
+        });
+        assert!(err.await.unwrap().is_err());
+        health.shutdown.send_replace(true);
+        let late = health
+            .clone()
+            .spawn("late", async { anyhow::bail!("after shutdown") });
+        assert!(late.await.unwrap().is_err());
+        let run = health.status();
+        assert_eq!(run.tasks.len(), 2);
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("tasks.db"));
+        let mut first = run.clone();
+        first.tasks.truncate(1);
+        assert_eq!(observe_run(&store, 90, &first).await.len(), 1);
+        // The second stop is reported while the first is still open.
+        let fired = observe_run(&store, 100, &run).await;
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].severity, "critical");
+        assert_eq!(
+            fired[0].details,
+            serde_json::json!({"name":"Market payments","reason":"error",
+                "stoppedAt":run.tasks[1].stopped_at})
+        );
+        let mut incidents = store.list_incidents(10, true).await.unwrap();
+        incidents.sort_by_key(|i| i.started_at);
+        assert_eq!(
+            incidents
+                .iter()
+                .map(|i| i.fingerprint.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "router_task_stopped:task:cleanup",
+                "router_task_stopped:task:Market payments"
+            ]
+        );
+        assert_eq!(incidents[0].details["reason"], "panic");
+        assert!(
+            !serde_json::to_string(&incidents)
+                .unwrap()
+                .contains("private")
+        );
+        let fresh = RunHealth::default().status();
+        assert!(observe_run(&store, 120, &fresh).await.is_empty());
+        let recovered = observe_run(&store, 180, &fresh).await;
+        assert_eq!(recovered.len(), 2);
+        for item in recovered {
+            assert_eq!(item.transition, "resolved");
+            assert!(item.details["name"].is_string());
+        }
     }
 
     #[test]
@@ -1642,6 +1789,7 @@ mod tests {
                 &Default::default(),
                 rows,
                 None,
+                &Default::default(),
             );
             store.reconcile_conditions("metrics".into(), conditions, now, 300, Default::default())
         };
