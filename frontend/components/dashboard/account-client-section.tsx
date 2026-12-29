@@ -3,17 +3,20 @@
 import * as React from "react";
 import Link from "next/link";
 import { Button, toast } from "@heroui/react";
-import { useAuth } from "@/components/auth/auth-provider";
+import { ChevronDown } from "lucide-react";
 import { ExpandableRecordTable, RecordDetailList } from "@/components/common/expandable-record-table";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ClientTerminationDialog } from "@/components/market/client-termination-dialog";
 import { ClientTerminationRecord } from "@/components/market/client-terminations-panel";
 import type { ClientTerminationAction } from "@/lib/client-termination";
-import { ApiError } from "@/lib/api";
+import { clientHistoryFocus } from "@/lib/account-market-records";
+import { getClientSellerHistory, getCurrentClientSellerItems } from "@/lib/client-seller-summary";
+import { MarketPagination } from "./share-market/market-pagination";
+import { useAccountListingRead } from "./use-account-listing-read";
 import { clientMarketMineHref } from "@/lib/dashboard-nav";
 import { formatUsdMoney } from "@/lib/market-money";
 import { trialDuration } from "@/lib/client-checkout";
-import { cancelOnlineReclaim, clientDisplayName, clientLeaseTerm, clientLeaseTermText, onlineMarketError, onlineRequest, type OnlineSellerItem as SellerItem } from "@/lib/online-client-market";
+import { cancelOnlineReclaim, clientDisplayName, clientLeaseTerm, clientLeaseTermText, onlineMarketError, type OnlineSellerItem as SellerItem } from "@/lib/online-client-market";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-market/client-reclaim-dialog";
 import { AccountInlineLoading, AccountSectionError } from "./account-section";
 import { endReasonKey, onlineStatusKey } from "./client-market/host-utils";
@@ -21,17 +24,40 @@ import { useBilledTime } from "./client-market/online-shop";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { useAccountClientTerminations } from "./use-account-client-terminations";
 
-export function AccountClientSection({ focusKey }: { focusKey?: string | null }) {
-  const { session } = useAuth();
-  const actor = session?.authenticated ? session.user?.id : undefined;
-  return actor ? <SellerInventory key={actor} actor={actor} focusKey={focusKey} /> : null;
+const currentRentals = (signal: AbortSignal) => getCurrentClientSellerItems({ signal });
+
+export function useClientListings(actor: string | undefined, focus: string | null) {
+  const current = useAccountListingRead(actor ? currentRentals : null);
+  const [page, setPage] = React.useState(1);
+  const loadHistory = React.useCallback((signal: AbortSignal) => getClientSellerHistory(page, "", signal), [page]);
+  const history = useAccountListingRead(actor ? loadHistory : null);
+  const terminations = useAccountClientTerminations(actor, "provider", focus);
+  const [open, setOpen] = React.useState(false);
+  const focused = React.useRef<string | null>(null);
+  const { currentKey, historyKey, open: found } = clientHistoryFocus(current.data ?? [], history.data?.items ?? [], focus);
+
+  // Old links can point past page one. Stop looking once resolved so a poll
+  // cannot reopen history or move a reader back from another page.
+  React.useEffect(() => {
+    const result = history.data;
+    if (!focus || focused.current === focus || !current.data || !result) return;
+    if (!currentKey && !found && result.page * result.pageSize < result.total) {
+      setPage(result.page + 1);
+      return;
+    }
+    focused.current = focus;
+    if (found) setOpen(true);
+    else setPage(1);
+  }, [focus, current.data, currentKey, history.data, found]);
+
+  const retry = () => { current.retry(); history.retry(); };
+  return { count: current.data?.length, error: current.error, retry, current, currentKey, history, historyKey, open, setOpen, setPage, terminations };
 }
 
-function SellerInventory({ actor, focusKey }: { actor: string; focusKey?: string | null }) {
+export function AccountClientSection({ listings }: { listings: ReturnType<typeof useClientListings> }) {
   const { t, locale } = useLocaleText();
-  const [items, setItems] = React.useState<SellerItem[] | null>(null);
-  const [error, setError] = React.useState("");
-  const [attempt, setAttempt] = React.useState(0);
+  const { current, currentKey, history, historyKey, open, setOpen, setPage, terminations, retry } = listings;
+  const page = history.data;
   const [selection, setSelection] = React.useState<{ id: string; action?: ClientTerminationAction } | null>(null);
   const [reclaiming, setReclaiming] = React.useState<ClientReclaimTarget | null>(null);
   const [cancelling, setCancelling] = React.useState(false);
@@ -46,50 +72,27 @@ function SellerInventory({ actor, focusKey }: { actor: string; focusKey?: string
     try {
       const result = await cancelOnlineReclaim(entry.id);
       toast.success(t(result?.renewalRestored ? "clientMarket.reclaim.cancelledRenewal" : "clientMarket.reclaim.cancelled"));
-      setAttempt(v => v + 1);
+      retry();
     } catch (cause) {
       toast.danger(onlineMarketError(cause, t));
     } finally {
       setCancelling(false);
     }
   }
-  const terminations = useAccountClientTerminations(actor, "provider", focusKey);
-  React.useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      try {
-        const response = await onlineRequest<{ items: SellerItem[] }>("seller-inventory", "GET", undefined, controller.signal);
-        if (!controller.signal.aborted) { setItems(response.items); setError(""); }
-      } catch (cause) {
-        if (!controller.signal.aborted) {
-          if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) setItems(null);
-          setError(cause instanceof Error ? cause.message : String(cause));
-        }
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 20_000);
-      }
-    }
-    void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [attempt]);
-
   const byId = new Map(terminations.items.map((item) => [item.id, item]));
-  return <div className="grid min-w-0 gap-4">
-    {error && <AccountSectionError message={error} onRetry={() => setAttempt(v => v + 1)} />}
-    {!items && !error && <AccountInlineLoading />}
-    {items && <ExpandableRecordTable
+  const table = (items: SellerItem[], focusKey: string | null, label: string) => (
+    <ExpandableRecordTable
+      compact
       rows={items}
       rowKey={entry => entry.id}
       rowLabel={clientDisplayName}
-      ariaLabel={t("clientMarket.title")}
+      ariaLabel={label}
       focusKey={focusKey}
       columns={[
-        { id: "client", header: t("online.clientColumn"), cell: entry => clientDisplayName(entry) },
+        { id: "client", className: "wrap-anywhere", header: t("online.clientColumn"), cell: entry => clientDisplayName(entry) },
         { id: "status", header: t("account.market.col.status"), cell: status },
-        { id: "renter", header: t("account.market.col.renter"), cell: entry => entry.tenantEmail || t("account.market.notRented"), minWidth: "md" },
+        { id: "renter", className: "wrap-anywhere", header: t("account.market.col.renter"), cell: entry => entry.tenantEmail || t("account.market.notRented"), minWidth: "md" },
       ]}
-      empty={<p className="py-6 text-center text-sm text-muted-foreground">{t("account.client.providerEmpty")}</p>}
       renderDetail={(entry) => {
         const termination = entry.terminationId ? byId.get(entry.terminationId) : null;
         return (
@@ -118,19 +121,19 @@ function SellerInventory({ actor, focusKey }: { actor: string; focusKey?: string
             {entry.reclaimEffectiveAt != null || entry.reclaimable ? (
               <div className="flex flex-wrap gap-2">
                 {entry.reclaimEffectiveAt != null && entry.reclaimEffectiveAt * 1000 > Date.now() ? (
-                  <Button size="sm" variant="outline" isDisabled={cancelling} onPress={() => void cancelReclaim(entry)}>
+                  <Button size="sm" className="h-9" variant="outline" isDisabled={cancelling} onPress={() => void cancelReclaim(entry)}>
                     {t("clientMarket.reclaim.cancel")}
                   </Button>
                 ) : null}
                 {entry.reclaimable && entry.reclaimMode !== "immediate" ? (
-                  <Button size="sm" variant="outline" onPress={() => setReclaiming({ leaseId: entry.id, name: clientDisplayName(entry), escalate: entry.reclaimEffectiveAt != null, starting: entry.state === "starting" })}>
+                  <Button size="sm" className="h-9" variant="outline" onPress={() => setReclaiming({ leaseId: entry.id, name: clientDisplayName(entry), escalate: entry.reclaimEffectiveAt != null, starting: entry.state === "starting" })}>
                     {t(entry.reclaimEffectiveAt != null ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
                   </Button>
                 ) : null}
               </div>
             ) : null}
             {entry.terminationId && !termination && (
-              <Button variant="outline" onPress={() => setSelection({ id: entry.terminationId! })}>
+              <Button size="sm" className="h-9" variant="outline" onPress={() => setSelection({ id: entry.terminationId! })}>
                 {t("online.exitRecord")}
               </Button>
             )}
@@ -143,7 +146,7 @@ function SellerInventory({ actor, focusKey }: { actor: string; focusKey?: string
             )}
             {entry.listingId && (
               <Link
-                className="justify-self-start text-sm text-accent hover:underline"
+                className="inline-flex h-9 items-center justify-self-start rounded text-sm text-accent hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 href={clientMarketMineHref(entry.listingId)}
               >
                 {t("account.client.manageInMarket")}
@@ -152,11 +155,30 @@ function SellerInventory({ actor, focusKey }: { actor: string; focusKey?: string
           </div>
         );
       }}
-    />}
+    />
+  );
+  return <>
+    {current.data?.length ? table(current.data, currentKey, t("account.listings.clientSection")) : null}
+    {history.error && <AccountSectionError message={t("clientMarket.shop.historyUnavailable")} onRetry={history.retry} />}
+    {!page ? !history.error && <AccountInlineLoading /> : page.total > 0 ? (
+        <section aria-labelledby="client-history" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
+          <h4 id="client-history">
+            <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+              className="inline-flex h-9 items-center rounded text-xs font-semibold uppercase tracking-wide text-slate-500 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+              {t("account.listings.history")}<span className="ml-1.5 tabular-nums text-slate-400">{page.total}</span>
+              <ChevronDown aria-hidden className={open ? "ml-2 size-4 rotate-180" : "ml-2 size-4"} />
+            </button>
+          </h4>
+          {open && <>
+            {table(page.items, historyKey, t("account.listings.history"))}
+            <MarketPagination page={page.page} pageCount={Math.ceil(page.total / page.pageSize)} onPageChange={setPage} />
+          </>}
+        </section>
+      ) : null}
     {terminations.error && <AccountSectionError message={t("account.market.terminationsUnavailable")} onRetry={() => void terminations.reload()} />}
-    {terminations.nextCursor && <Button size="sm" variant="ghost" onPress={() => void terminations.more()}>{t("account.market.earlierTerminations")}</Button>}
-    <ClientReclaimDialog target={reclaiming} onClose={() => setReclaiming(null)} onDone={() => { toast.success(t("clientMarket.reclaim.done")); setAttempt(v => v + 1); }} />
+    {terminations.nextCursor && (open || !!current.data?.some(row => row.terminationId)) && <Button size="sm" className="h-9" variant="ghost" onPress={() => void terminations.more()}>{t("account.market.earlierTerminations")}</Button>}
+    <ClientReclaimDialog target={reclaiming} onClose={() => setReclaiming(null)} onDone={() => { toast.success(t("clientMarket.reclaim.done")); retry(); }} />
     <ClientTerminationDialog terminationId={selection?.id || null} initialRole="provider" initialAction={selection?.action}
-      onClose={() => setSelection(null)} onChanged={() => { void terminations.reload(); setAttempt(v => v + 1); }} />
-  </div>;
+      onClose={() => setSelection(null)} onChanged={() => { void terminations.reload(); retry(); }} />
+  </>;
 }

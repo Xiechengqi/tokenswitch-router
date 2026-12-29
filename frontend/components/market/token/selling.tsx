@@ -6,6 +6,7 @@ import {
   byAvailableRequests,
   byRequests,
   demandDetail,
+  isListed,
   lead,
   listingHint,
   listingParallel,
@@ -13,6 +14,7 @@ import {
   offerNote,
   offersOf,
   offerText,
+  supplyGroups,
   supplyState,
   targetId,
 } from "./supply-state";
@@ -870,23 +872,7 @@ export function Selling({
   const [selected, select] = React.useState<{ s: Supply; remove: boolean }>();
   const pendingId = React.useRef<{ request: string; id: string } | null>(null);
   const submit = useAction();
-  const groups = new Map<string, Supply[]>();
-  for (const row of feed?.items ?? []) {
-    const s = {
-      ...row,
-      serverNowMs: feed?.serverNowMs,
-      schedule: feed?.scheduleVersion === 1 ? feed.schedules?.[row.shareId] : undefined,
-    };
-    if (
-      !s.authorized &&
-      !s.stopped &&
-      s.available &&
-      s.syncState !== "removed" &&
-      s.schedule?.problem === "schedule_unconfirmed"
-    )
-      s.reason = "schedule_unconfirmed";
-    groups.set(s.shareId, [...(groups.get(s.shareId) ?? []), s]);
-  }
+  const groups = supplyGroups(feed);
   const all = [...groups.values()];
   const [notice, setNotice] = React.useState("");
   const focused = React.useRef(false);
@@ -904,8 +890,6 @@ export function Selling({
       );
     replaceCurrentSearch((q) => q.delete("share"));
   }, [feed, groups, w]);
-  const isListed = (list: Supply[]) =>
-    list.some((x) => x.stopped || x.authorized || x.reason === "syncing" || x.reason === "schedule_unconfirmed");
   const mine = all.filter(isListed);
   const stuck = mine.filter((g) => {
     const s = lead(g);

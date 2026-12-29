@@ -4,8 +4,8 @@ import test from "node:test";
 import type { Supply, Words } from "./common";
 import type { Schedule } from "./schedule";
 import {
-  availableText, busyHint, byAvailableRequests, byRequests, demandDetail, lead, listingHint,
-  listingMessage, listingParallel, listingSelection, offerNote, offerText, supplyState, targetId,
+  availableText, busyHint, byAvailableRequests, byRequests, demandDetail, isListed, lead, listingHint,
+  listingMessage, listingParallel, listingSelection, offerNote, offerText, supplyGroups, supplyState, targetId,
 } from "./supply-state";
 
 const zh = (text: string) => text;
@@ -187,4 +187,30 @@ test("custom-source review actions and states are written in both languages", ()
   for (const text of ["待核验", "Needs review", "核验", "Review", "不通过", "Decline", "不通过原因", "Reason"]) {
     assert.ok(owner.includes(text), text);
   }
+});
+
+test("only authorized, stopped, syncing and unconfirmed Shares count as listed", () => {
+  const available = row("eligible", { authorized: false, available: true, selected: false });
+  assert.equal(isListed([available]), false);
+  for (const change of [{ authorized: true }, { stopped: true }, { reason: "syncing" }, { reason: "schedule_unconfirmed" }]) {
+    assert.equal(isListed([available, { ...available, ...change }]), true);
+  }
+});
+
+test("both seller views apply schedule problems before grouping models by Share", () => {
+  const s = row("eligible", { shareId: "a", authorized: false, available: true, selected: false });
+  const schedule = { plan: null, open: false, windows: [], scheduleRevision: 3, problem: "schedule_unconfirmed" };
+  const feed = { scheduleVersion: 1, schedules: { a: schedule, b: schedule }, serverNowMs: 123,
+    items: [s, { ...s, model: "second" }, { ...s, shareId: "b", syncState: "removed" }] };
+  const groups = supplyGroups(feed);
+  const mine = [...groups.values()].filter(isListed);
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].length, 2);
+  const listing = lead(mine[0]);
+  assert.equal(listing.reason, "schedule_unconfirmed");
+  assert.equal(listing.serverNowMs, 123);
+  assert.equal(listing.schedule, schedule);
+  assert.ok(supplyState(en, listing.reason, listing).fix);
+  assert.equal(s.reason, "eligible");
+  assert.equal(isListed(supplyGroups({ ...feed, scheduleVersion: 0 }).get("a")!), false);
 });

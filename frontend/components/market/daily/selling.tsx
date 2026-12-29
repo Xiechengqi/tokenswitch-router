@@ -25,7 +25,7 @@ import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
 import { SpeedLine } from "./speed";
-import { buyerUsage, choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Subscription, type Terms, WHOLE } from "./model";
+import { buyerUsage, choices, closedWithBuyers, cost, currentQuota, DAY, dayFee, family, familyKeyName, HOUR, listedOffers, money, nextQuota, offerStatus, paidBuyers, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -198,16 +198,15 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
     changed();
   };
   // A Share that is down comes first, it is losing money right now.
-  const mine = downFirst(offers.data?.items ?? []);
+  const mine = listedOffers(offers.data?.items ?? []);
   const { guide, hasSales } = useSellerStart("share", {
     enabled: !authed || !!(shares.data && offers.data),
     hasShares: !!shares.data?.items.length,
-    hasListings: !!mine.length || !!legacy,
+    hasListings: !!offers.data?.items?.length || !!legacy,
     refreshShares: bump,
   });
   const open = mine.filter((offer) => offer.status !== "closed");
-  // A closed listing still matters while somebody is using what they paid for.
-  const closed = mine.filter((offer) => offer.status === "closed" && offer.buyers > 0);
+  const closed = mine.filter((offer) => offer.status === "closed");
   const free = (shares.data?.items ?? []).filter((share) => !share.offerId);
   const error = shares.error || offers.error;
   // The form is the page until something is on sale, one button afterwards.
@@ -244,7 +243,7 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
       )}
       {[
         ["on", w("挂售中", "On sale"), open] as const,
-        ["off", w("已下架，还有买家", "Closed, still used"), closed] as const,
+        ["off", closedWithBuyers(w), closed] as const,
       ].map(([key, title, list]) =>
         list.length ? (
           <section key={key} className="grid min-w-0 gap-3" aria-labelledby={"daily-" + key}>
@@ -481,10 +480,10 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
       close(false);
       refresh();
     });
-  const buyers = (data?.subscriptions ?? []).filter((s) => s.kind === "paid" && s.status !== "ended");
+  const buyers = paidBuyers(data?.subscriptions ?? []);
   const renter = buyers.find((s) => s.status === "active");
   // The nominal size of a whole Share is nobody's business.
-  const size = (dailyUsd: number) => (offer.whole ? w("整租", "Whole") : `$${dailyUsd}${w("/天", "/day")}`);
+  const status = offerStatus(offer, w, true);
   const trials = (data?.subscriptions ?? []).filter((s) => s.kind === "trial" && s.status === "active").length;
   const pause = <Button size="sm" variant="outline" className="h-9 bg-white" isDisabled={task.busy} onPress={() => void set("pause")}>{t("shareMarket.load.pause")}</Button>;
   const decide = (s: Subscription, declined: boolean) =>
@@ -495,16 +494,10 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
     });
   const columns: [string, (s: SellerSubscription) => React.ReactNode][] = [
     [w("买家", "Buyer"), (s) => <span title={s.buyerEmail} className="block lg:max-w-56 lg:truncate">{s.buyerEmail}</span>],
-    [w("本期", "Now"), (s) => s.status === "pending" ? (s.pending?.scheduled ? w(`${clock.day(s.pending.firstDay * DAY)}起 `, `From ${clock.day(s.pending.firstDay * DAY)}: `) + size(s.pending.dailyUsd) : w("开通中", "Starting")) : s.status === "renewing" ? w("等待续订", "Waiting") : s.status === "closing" ? w("正在结束", "Ending") : size(s.currentDailyUsd)],
+    [w("本期", "Now"), (s) => currentQuota(s, offer.whole, w, clock.day)],
     [w("下期", "Next"), (s) => {
-      if (s.status === "pending") return "—";
-      if (!s.nextDailyUsd || s.renewal?.declined || s.status === "closing") return w("不续订", "Ends");
-      return (
-        <>
-          {size(s.nextDailyUsd)}
-          {s.renewal?.needsConfirmation && !s.renewal.confirmed && <p className={sub}>{t("shareMarket.load.pending")}</p>}
-        </>
-      );
+      const next = nextQuota(s, offer.whole, w);
+      return <>{next.text}{next.pending && <p className={sub}>{t("shareMarket.load.pending")}</p>}</>;
     }],
     [w("到期", "Ends"), (s) => s.periodEndMs ? clock.day(s.periodEndMs) : "—"],
     [w("本期已退款", "Refunded"), (s) => money(s.refundedUnits)],
@@ -532,12 +525,7 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
       <header className="flex flex-wrap items-center justify-between gap-3">
         <Who
           offered={offer}
-          tag={
-            offer.status === "closed" ? <Tag tone="idle">{w("已下架", "Closed")}</Tag>
-              : offer.status === "paused" ? <Tag tone="warn">{w("已暂停", "Paused")}</Tag>
-                : offer.outage ? <Tag tone="danger">{w("中断中", "Down")}</Tag>
-                  : offer.whole && offer.buyers ? <Tag tone="ok">{w("已整租出去", "Rented")}</Tag> : <Tag tone="ok">{offer.whole ? w("整租待租", "For rent") : w("在售", "On sale")}</Tag>
-          }
+          tag={<Tag tone={status.tone}>{status.label}</Tag>}
         >
           {!offer.whole && !offer.allowSevenDays && <Tag tone="idle">{t("shareMarket.term.onlyMonth")}</Tag>}
           {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${amount ?? offer.minDailyUsd}/天`, `from $${amount ?? offer.minDailyUsd} a day`)}</>}
