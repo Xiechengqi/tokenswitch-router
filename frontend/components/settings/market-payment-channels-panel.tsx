@@ -19,6 +19,7 @@ import type { useFinanceReadiness } from "./official-topup-settings";
 import { formatMinorUsd } from "@/lib/market-wallet-money";
 import { paymentTokenLabel } from "@/lib/market-payment-tokens";
 import { ownerDateText, ownerErrorText } from "@/components/settings/market-finance-shared";
+import { channelHealthText } from "@/lib/topup-methods";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -271,12 +272,13 @@ export function MarketPaymentChannelsPanel({ canEdit, active, source }: { canEdi
                     })()}
                   </div>
                 </div>
+                <p className={channel.availability === "down" || channel.availability === "unstable" ? "text-sm text-amber-800" : "text-sm text-slate-600"}>{channelHealthText(channel, t)}</p>
                 {channel.settings && <p className="text-sm text-muted-foreground">{channelSettingsSummary(channel, t)}</p>}
                 {!channel.verified && <p className="text-sm text-amber-800">{t("settings.marketFinance.unverified")}</p>}
                 {channel.webhookMode === "poll_only" || !channel.webhookVerified ? <p className="text-sm text-amber-800">{t(channel.webhookMode === "poll_only" ? "settings.marketFinance.webhookMode.poll_only" : "settings.marketFinance.webhookPending")}</p> : null}
                 {channel.unresolvedTopups > 0 && <p className="text-xs">{t("settings.marketFinance.unresolvedTopups", { count: channel.unresolvedTopups })}</p>}
                 <div className="flex flex-wrap gap-2">
-                  {canEdit && <Button size="sm" variant="outline" isDisabled={!!busy || (!channel.enabled && !channel.verified)} onPress={() => void perform(channel.id, () => setMarketPaymentChannelEnabled(channel.id, !channel.enabled, channel.version))}>
+                  {canEdit && <Button className="h-9" size="sm" variant="outline" isDisabled={!!busy || (!channel.enabled && !channel.verified)} onPress={() => void perform(channel.id, () => setMarketPaymentChannelEnabled(channel.id, !channel.enabled, channel.version))}>
                     {channel.enabled ? t("settings.marketFinance.stopChannel") : t("settings.marketFinance.startChannel")}
                   </Button>}
                   {canEdit && channel.settings ? <Button size="sm" variant="outline" isDisabled={!!busy} onPress={() => { setError(""); setSettingsChannel(channel); }}>

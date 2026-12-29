@@ -9,6 +9,7 @@ import { Alert, Button, Modal } from "@heroui/react";
 import { OWNER_DIALOG_CLASS, OwnerField } from "@/components/settings/market-finance-shared";
 import { perpayChoice, type PerpayChoice } from "@/lib/perpay-review";
 import { ChevronRight, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { channelHealthText } from "@/lib/topup-methods";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketChannelSettingsDialog } from "@/components/settings/market-channel-settings-dialog";
 import { ApiError } from "@/lib/api";
@@ -333,6 +334,7 @@ function OwnerPanel() {
       <Button size="sm" variant="ghost" className="ml-auto h-9" isDisabled={busy}
         onPress={() => void execute(async () => "")}><RefreshCw className="size-4" aria-hidden />{t("perpay.owner.refresh")}</Button>
     </header>
+    {channel ? <p className={`break-words px-4 pb-3 text-sm sm:px-5 ${channel.availability === "down" || channel.availability === "unstable" ? "text-amber-800" : "text-slate-600"}`}>{channelHealthText(channel, t)}</p> : null}
     {open ? <div id={region} className="grid min-w-0 gap-4 border-t border-border px-4 py-4 sm:px-5">
       <div className="grid gap-1 text-sm leading-6 text-slate-700">
         <p>{t("perpay.owner.intro")}</p>

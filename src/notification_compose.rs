@@ -102,7 +102,7 @@ fn sentence(text: &str, period: &str) -> String {
     }
 }
 
-fn reminder_summary(copy: &mut AlertCopy, secs: u64, open_count: Option<u64>) {
+pub(crate) fn reminder_summary(copy: &mut AlertCopy, secs: u64, open_count: Option<u64>) {
     let (zh, en) = alert_duration(secs);
     let gap = if secs < 60 { "" } else { " " };
     copy.summary_zh = format!("{}已持续{gap}{zh}。", sentence(&copy.summary_zh, "。"));

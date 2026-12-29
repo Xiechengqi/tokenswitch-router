@@ -1,4 +1,5 @@
 mod llm;
+pub(crate) mod owner_alerts;
 #[cfg(test)]
 mod settled_tests;
 use std::collections::{HashMap, HashSet};
@@ -735,6 +736,22 @@ impl AlertStore {
         })
         .await
         .map_err(|error| AppError::Internal(format!("silence expiry task failed: {error}")))?
+    }
+
+    /// Uncapped, including acknowledged and silenced incidents. The payment
+    /// worker merges signals still in the main database's transactional outbox.
+    pub(crate) async fn open_payment_alerts(&self) -> Result<HashMap<String, String>, AppError> {
+        let store = self.clone();
+        spawn_blocking(move || {
+            let conn = store.open()?;
+            let mut stmt = conn.prepare(
+                "SELECT fingerprint,COALESCE(json_extract(details_json,'$.observedAt'),strftime('%Y-%m-%dT%H:%M:%S+00:00',started_at,'unixepoch')) FROM alert_incidents
+                 WHERE resolved_at IS NULL AND (fingerprint GLOB 'market:payment_*'
+                    OR fingerprint GLOB 'market:topup_reconcile_failing:payment_channel:*')"
+            ).map_err(|e| AppError::Internal(format!("prepare payment alerts: {e}")))?;
+            stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?))).and_then(|rows|rows.collect())
+                .map_err(|e|AppError::Internal(format!("read payment alerts: {e}")))
+        }).await.map_err(|e|AppError::Internal(format!("read open payment alerts failed: {e}")))?
     }
 
     pub(crate) async fn open_email_failure(&self) -> Result<Option<serde_json::Value>, AppError> {

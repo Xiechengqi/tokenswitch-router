@@ -1409,3 +1409,257 @@ fn received_credit_reverses_only_through_perpay_and_never_above_the_booked_amoun
         0
     );
 }
+
+#[test]
+fn fx_health_follows_quote_deadlines_and_only_alerts_for_active_alipay() {
+    use channel_health::Availability::{Down, Ok as Healthy};
+    let (c, _, cl) = fixture();
+    let at = Utc::now();
+    let rate = |age, source_age| {
+        c.execute(
+            "UPDATE market_fx_rate_cache SET fetched_at=?1,source_timestamp=?2",
+            params![at.timestamp() - age, at.timestamp() - source_age],
+        )
+        .unwrap();
+        channel_health::check_tx(&c, &cl.channel, KIND, 1, "canary", at)
+            .unwrap()
+            .availability
+    };
+    let tick = || channel_health::sync_tx(&c, HashMap::new(), at).unwrap();
+    let count = |edge: &str| {
+        c.query_row(
+            "SELECT count(*) FROM operator_alert_signal_outbox
+        WHERE kind='market_payment_fx_stale' AND transition=?1",
+            params![edge],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(rate(59 * 60, 59 * 60), Healthy);
+    tick();
+    assert_eq!(rate(61 * 60, 61 * 60), Down);
+    c.execute("UPDATE market_payment_channels SET rollout_state='off'", [])
+        .unwrap();
+    tick();
+    assert_eq!(count("firing"), 0);
+    c.execute(
+        "UPDATE market_payment_channels SET rollout_state='canary'",
+        [],
+    )
+    .unwrap();
+    tick();
+    tick();
+    assert_eq!(rate(0, 48 * 3600 + 1), Down);
+    tick();
+    assert_eq!(count("firing"), 1);
+    assert!(buyer_channel_views(&c, false).unwrap().is_empty());
+    c.execute(
+        "UPDATE market_payment_channels SET rollout_state='live'",
+        [],
+    )
+    .unwrap();
+    let channels = buyer_channel_views(&c, false).unwrap();
+    assert_eq!(channels[0].reason, Some("fx_stale"));
+    assert_eq!(
+        topup_availability_tx(&c, &finance_readiness_tx(&c).unwrap()).unwrap(),
+        ("public_down", vec!["alipay"])
+    );
+    super::super::tests::fixture_revision(&c, 1);
+    assert_eq!(
+        topup_availability_tx(&c, &finance_readiness_tx(&c).unwrap()).unwrap(),
+        ("public", vec!["alipay"])
+    );
+    assert_eq!(rate(0, 0), Healthy);
+    tick();
+    tick();
+    assert_eq!(count("resolved"), 1);
+}
+
+#[test]
+fn alipay_stop_is_specific_bilingual_and_closes_new_and_legacy_signals() {
+    for (status, code, reason, zh, en) in [
+        (
+            503,
+            "alipay_accounts_unavailable",
+            "no_alipay_account",
+            "没有可用的支付宝账号",
+            "no Alipay account",
+        ),
+        (
+            503,
+            "site_paused",
+            "site_paused",
+            "站点已暂停",
+            "site is paused",
+        ),
+        (
+            503,
+            "system_not_configured",
+            "configuration",
+            "收款配置不完整",
+            "setup is incomplete",
+        ),
+        (
+            401,
+            "api_authentication_failed",
+            "auth_failed",
+            "凭据被拒绝",
+            "credentials were rejected",
+        ),
+        (
+            422,
+            "validation_failed",
+            "configuration",
+            "收款配置不完整",
+            "setup is incomplete",
+        ),
+        (
+            0,
+            "secret_unreadable",
+            "secret_unreadable",
+            "密钥解不开",
+            "cannot be decrypted",
+        ),
+    ] {
+        let (c, rt, cl) = fixture();
+        c.execute(
+            "UPDATE market_payment_channels SET rollout_state='live'",
+            [],
+        )
+        .unwrap();
+        if status == 0 {
+            channel_health::stop_tx(
+                &c,
+                &cl.channel,
+                None,
+                "channel_disabled_secret_unreadable",
+                code,
+                &now(),
+            )
+            .unwrap();
+        } else {
+            let order = start(&c, &rt, "buyer");
+            orders::finish_create(
+                &c,
+                &order.id,
+                &cl,
+                Err(client::Failure {
+                    status,
+                    code: code.into(),
+                    retry: 5,
+                }),
+            )
+            .unwrap();
+        }
+        settle::pause(&c, &cl, code).unwrap();
+        let channel = channel_view_tx(&c, &cl.channel).unwrap();
+        assert_eq!(channel.health.reason, Some(reason));
+        assert!(channel.health.stopped_at.is_some());
+        let buyer = buyer_channel_views(&c, false).unwrap();
+        assert_eq!(buyer[0].reason, Some("unavailable"));
+        assert!(!serde_json::to_string(&buyer).unwrap().contains(code));
+        let (kind,raw):(String,String)=c.query_row("SELECT kind,details_json FROM operator_alert_signal_outbox WHERE entity_kind='payment_channel'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(kind, "market_payment_channel_stopped");
+        let facts: Value = serde_json::from_str(&raw).unwrap();
+        let copy = crate::notification_compose::alert_copy(&kind, "", "firing", &facts);
+        assert!(copy.summary_zh.contains(zh) && copy.summary_zh.contains("支付宝"));
+        assert!(copy.summary_en.contains(en) && copy.summary_en.contains("Alipay"));
+        assert!(facts["since"].is_string() && !raw.contains(KEY));
+        let edges = |kind: &str, edge: &str| {
+            c.query_row(
+                "SELECT count(*) FROM operator_alert_signal_outbox
+            WHERE kind=?1 AND transition=?2 AND entity_kind='payment_channel'",
+                params![kind, edge],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(edges(&kind, "firing"), 1);
+        assert_eq!(edges("market_topup_reconcile_failing", "firing"), 0);
+        enqueue_owner_signal_tx(
+            &c,
+            "topup_reconcile_failing",
+            "payment_channel",
+            &cl.channel,
+            json!({}),
+            &now(),
+        )
+        .unwrap();
+        admin::set_mode(&c, &cl, "canary", channel.version).unwrap();
+        channel_health::sync_tx(&c, HashMap::new(), Utc::now()).unwrap();
+        assert_eq!(edges(&kind, "resolved"), 1);
+        assert_eq!(edges("market_topup_reconcile_failing", "resolved"), 1);
+    }
+}
+
+#[test]
+fn perpay_creation_failures_exclude_busy_amount_and_recover_on_first_binding() {
+    let (c, rt, cl) = fixture();
+    for (user, status, code) in [
+        ("busy", 503, "amount_slots_exhausted"),
+        ("limited", 429, "api_rate_limited"),
+        ("a", 0, "unknown"),
+        ("b", 502, "bad_gateway"),
+    ] {
+        let o = start(&c, &rt, user);
+        orders::finish_create(
+            &c,
+            &o.id,
+            &cl,
+            Err(client::Failure {
+                status,
+                code: code.into(),
+                retry: 5,
+            }),
+        )
+        .unwrap();
+    }
+    let health = || buyer_channel_views(&c, true).unwrap()[0].availability;
+    assert_eq!(health(), channel_health::Availability::Ok);
+    let o = start(&c, &rt, "c");
+    orders::finish_create(
+        &c,
+        &o.id,
+        &cl,
+        Err(client::Failure {
+            status: 0,
+            code: "unknown".into(),
+            retry: 5,
+        }),
+    )
+    .unwrap();
+    assert_eq!(health(), channel_health::Availability::Unstable);
+    orders::finish_create(&c, &o.id, &cl, Ok(open(&o))).unwrap();
+    assert_eq!(health(), channel_health::Availability::Ok);
+}
+
+#[test]
+fn three_lost_dujiao_responses_allow_an_alipay_order_without_stopping_the_originals() {
+    use super::super::tests::{fixture_revision, fixture_topup, gateway_error};
+    let (c, rt, cl) = fixture();
+    fixture_revision(&c, 1);
+    for id in ["one", "two", "three"] {
+        fixture_topup(&c, id, id, "creating", 1);
+        record_create_failure_tx(
+            &c,
+            id,
+            "channel",
+            &gateway_error(dujiaopay::ERR_UNAVAILABLE),
+            &now(),
+        )
+        .unwrap();
+        supersede_payable_topups_tx(&c, "buyer", &now()).unwrap();
+    }
+    let order = start(&c, &rt, "buyer");
+    orders::finish_create(&c, &order.id, &cl, Ok(open(&order))).unwrap();
+    assert_eq!(load(&c, &order.id).unwrap().status, "pending");
+    assert_eq!(pending_topups_tx(&c).unwrap().len(), 3);
+    for id in ["one", "two", "three"] {
+        assert!(
+            read_topup(&c, id, "buyer")
+                .unwrap()
+                .buyer_abandoned_at
+                .is_none()
+        );
+    }
+}

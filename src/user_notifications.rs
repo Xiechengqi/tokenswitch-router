@@ -38,11 +38,14 @@ const VISIBLE: &str = "WITH visible AS (
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
-        AND event_kind != 'email_check'
+        AND event_kind NOT IN ('email_check','owner_alert')
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND o.buyer=?1 AND o.state='awaiting_payment' AND julianday(o.deadline)>julianday('now')))
+        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'overdue'
+            OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
+                AND ?1 IN (o.buyer,o.seller) AND o.state='paid'))
     UNION ALL
     SELECT e.id,
         CASE WHEN e.event_kind = 'share_termination_updated' THEN 'service' ELSE e.category END AS category,
@@ -651,6 +654,20 @@ pub(crate) async fn store_owner_alerts(
     }
     tx.commit()
         .map_err(db_error("commit Owner notification batch"))
+}
+
+#[cfg(test)]
+pub(crate) fn assert_owner_bell(conn: &Connection, email: &str, count: usize, unread: i64) {
+    let viewer = Viewer {
+        user_id: "owner",
+        email,
+        owner: true,
+    };
+    let page = feed_tx(conn, &viewer, None).unwrap();
+    assert_eq!(page.items.len(), count);
+    assert!(page.items.iter().all(|i| i.event_kind != "owner_alert"));
+    assert_eq!(page.unread, unread);
+    assert_eq!(unread_tx(conn, &viewer).unwrap(), unread);
 }
 
 #[cfg(test)]

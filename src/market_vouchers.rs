@@ -24,6 +24,7 @@ mod trust;
 pub(crate) use audit::{audit_tx, evidence_broken_tx};
 pub use http::router;
 pub(crate) use orders::ESCALATION_MINUTES;
+pub(crate) use trust::dispute_handler_tx;
 
 const FACES: [i64; 5] = [100, 1000, 2000, 5000, 10000];
 const MAX_BATCH: usize = 100;
@@ -434,9 +435,10 @@ fn outflow_remaining(
 fn outflow_fits(policy: &WalletPolicy, minor: i64, remaining: i64) -> Result<bool, AppError> {
     Ok(minor <= policy.transfer_max_minor && units_from_minor(minor)? <= remaining)
 }
-/// The same one-hour cutoff for an open order and a completed delivery.
+const CHECK_MINUTES: i64 = 60;
+/// The same cutoff for an open order and a completed delivery.
 fn check_expired_sql(time: &str) -> String {
-    format!("julianday(o.paid_at,'+1 hour')<=julianday({time})")
+    format!("julianday(o.paid_at,'+{CHECK_MINUTES} minutes')<=julianday({time})")
 }
 /// A party's dispute waits on a handler. An automatic escalation after a
 /// day of silence still counts against the seller until adjudicated.

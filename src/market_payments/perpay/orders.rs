@@ -311,7 +311,19 @@ pub(super) fn finish_create(
             wake_tx(c, id)?;
         }
         Err(f) if o.gateway.is_none() && o.notified == 0 && o.review.is_none() => {
-            c.execute("UPDATE market_topup_orders SET create_last_error_code=?2,status='create_unknown',updated_at=?3 WHERE id=?1 AND status IN ('creating','create_unknown')",params![id,f.code,now()]).map_err(db_error("PerPay create failure"))?;
+            let time = now();
+            let counted = matches!(f.status, 0 | 500..=599)
+                && !matches!(
+                    f.code.as_str(),
+                    "amount_slots_exhausted"
+                        | "site_order_limit_exceeded"
+                        | "api_rate_limited"
+                        | "idempotency_conflict"
+                        | "merchant_order_no_conflict"
+                        | "site_revision_conflict"
+                );
+            channel_health::failed_tx(c, id, counted, &time)?;
+            c.execute("UPDATE market_topup_orders SET create_last_error_code=?2,status='create_unknown',updated_at=?3 WHERE id=?1 AND status IN ('creating','create_unknown')",params![id,f.code,time]).map_err(db_error("PerPay create failure"))?;
             if f.status == 409
                 && matches!(
                     f.code.as_str(),
@@ -334,7 +346,15 @@ pub(super) fn finish_create(
                 ) {
                     settle::pause(c, cl, &f.code)?;
                 } else if matches!(f.status, 401 | 422) {
-                    settle::pause(c, cl, "perpay_configuration")?;
+                    settle::pause(
+                        c,
+                        cl,
+                        if f.status == 401 {
+                            "perpay_auth_failed"
+                        } else {
+                            "perpay_configuration"
+                        },
+                    )?;
                 }
                 return Ok(Some(refusal(&f.code, f.retry)));
             }
