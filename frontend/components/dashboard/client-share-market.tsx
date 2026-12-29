@@ -334,7 +334,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
       </Modal.Container>
     </Modal.Backdrop>
     {checkout.dialog}{rentals.dialog}
-    <MarketAccessDialog key={access?.seat.id ?? "none"} open={!!access && current()} product="share" ownerEmail={access?.listing.ownerEmail ?? ""} buyerEmail={session?.user?.email ?? ""} contacts={access?.listing.contacts} targetKind="share_seat" targetId={access?.seat.id ?? ""} eligibility={access?.eligibility ?? { allowed: false, status: "access_required" }} onOpenChange={value => !value && setAccess(null)} onOpenChat={() => access ? chat.openClientChat(access.listing.installationId) : undefined} onRequestChanged={changed} />
+    <MarketAccessDialog key={access?.seat.id ?? "none"} open={!!access && current()} product="share" ownerEmail={access?.listing.ownerEmail ?? ""} buyerEmail={session?.user?.email ?? ""} targetKind="share_seat" targetId={access?.seat.id ?? ""} eligibility={access?.eligibility ?? { allowed: false, status: "access_required" }} onOpenChange={value => !value && setAccess(null)} onOpenChat={() => access ? chat.openClientChat(access.listing.installationId) : undefined} onRequestChanged={changed} />
     </RentalQuotaProvider>
   </MarketContext.Provider>;
 }

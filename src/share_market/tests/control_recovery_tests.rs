@@ -465,18 +465,12 @@ async fn recovery_progress_is_private_and_distinguishes_retry_drain_and_operator
     reject_timeout(&conn, &edit, now + Duration::seconds(2));
     let record = subscription_record(&conn, &sub).unwrap().unwrap();
     for viewer in [Some(&owner), Some(&buyer)] {
-        let view = subscription_view(&conn, record.clone(), viewer, &HashSet::new(), None).unwrap();
+        let view = subscription_view(&conn, record.clone(), viewer, &HashSet::new()).unwrap();
         assert_eq!(view.control_progress.unwrap().stage, "retry_scheduled");
     }
     let outsider = session("outsider", "outsider@example.com");
-    let public = subscription_view(
-        &conn,
-        record.clone(),
-        Some(&outsider),
-        &HashSet::new(),
-        None,
-    )
-    .unwrap();
+    let public =
+        subscription_view(&conn, record.clone(), Some(&outsider), &HashSet::new()).unwrap();
     assert!(public.control_progress.is_none());
     assert!(
         catalog_subscription_records(

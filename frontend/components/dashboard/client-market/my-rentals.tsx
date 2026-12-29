@@ -16,6 +16,8 @@ import * as React from "react";
 import { Button, toast } from "@heroui/react";
 import { Check, Copy, ExternalLink, Loader2, Settings2, TriangleAlert } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { ProviderContactButton } from "@/components/common/provider-contacts";
+import { leaseSeller } from "@/lib/seller-contact";
 import { useClientConsole } from "@/components/dashboard/client-console";
 import { ClientConsoleIcon } from "@/components/dashboard/client-ops-menu";
 import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "@/components/dashboard/share-market/market-share-card";
@@ -344,6 +346,7 @@ function RentalCard({
           showConsole={false}
           onChanged={onChanged}
         />}
+        <ProviderContactButton seller={leaseSeller(lease)} beforeChat={onEnter} />
         {lease.terminationId ? (
           <button type="button" className={cn("h-9 rounded px-1 text-xs text-accent hover:underline", focusRing)} onClick={() => onTerminationOpen(lease.terminationId!)}>
             {t("online.exitRecord")}

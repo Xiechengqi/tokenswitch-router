@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::ServerState;
 use crate::error::AppError;
-use crate::market_provider_contacts::ProviderContact;
+use crate::market_provider_contacts::{CONTACT_WINDOW, ProviderContact, provider_contacts};
 use crate::models::{
     AuthSession, MIN_SHARE_MARKET_CONTRACT_VERSION, ShareEditAvailableEvent, ShareGrantManager,
     ShareManagedGrantAction, ShareManagedGrantOperation, ShareSettingsPatch, ShareSupport,
@@ -373,8 +373,6 @@ pub struct ListingView {
     #[serde(skip)]
     pub publicly_listed: bool,
     #[serde(default)]
-    pub contacts: Vec<ProviderContact>,
-    #[serde(default)]
     pub performance: ShareMarketPerformance,
     pub availability_24h: crate::store::share_availability::Availability,
     pub reliability: ShareMarketReliability,
@@ -526,7 +524,7 @@ pub struct SubscriptionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     pub offer_revision: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contacts: Vec<ProviderContact>,
     pub can_release: bool,
     pub can_force_revoke: bool,
@@ -3949,17 +3947,6 @@ fn share_subscription_event_snapshot_tx(
             released_at,
             value_limit_usd_micros,
         )| {
-            let payment_contacts = conn
-                .query_row(
-                    "SELECT contacts_json FROM market_provider_contacts WHERE user_id = ?1",
-                    params![owner_user_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(map_db("resolve Share Provider contacts"))?
-                .map(|contacts| parse_event_json(&contacts, "Share Provider contacts"))
-                .transpose()?
-                .unwrap_or_else(|| serde_json::json!([]));
             let value = serde_json::json!({
                 "ownerUserId": owner_user_id,
                 "ownerEmail": owner_email,
@@ -3980,7 +3967,6 @@ fn share_subscription_event_snapshot_tx(
                 "activatedAt": activated_at,
                 "expiresAt": expires_at,
                 "releasedAt": released_at,
-                "paymentContacts": payment_contacts,
             });
             let mut value = value;
             if let Some(limit) = value_limit_usd_micros {
@@ -4254,7 +4240,7 @@ fn enqueue_share_market_system_event_tx(
         object.insert("actorUserId".into(), actor.user_id.clone().into());
         object.insert("actorEmail".into(), actor.email.clone().into());
     }
-    let public_detail = crate::store::client_chat::public_market_event_payload(&detail);
+    let public_detail = crate::store::client_chat::market_event_for_chat(&detail);
     crate::store::client_chat::enqueue_client_system_event_tx(
         conn,
         &target.installation_id,
@@ -5454,53 +5440,46 @@ fn reliability_view(sample: Option<(u32, u32, i64)>) -> ShareMarketReliability {
     }
 }
 
-type ProviderContactsSnapshot = (Vec<ProviderContact>, String);
-
-fn provider_contacts(
+fn renter_subscriptions(
     conn: &Connection,
-    user_ids: &[String],
-) -> Result<HashMap<String, ProviderContactsSnapshot>, AppError> {
-    let mut profiles = HashMap::new();
-    for ids in user_ids.chunks(MARKET_AGGREGATE_BATCH_SIZE) {
-        let placeholders = std::iter::repeat_n("?", ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT user_id, contacts_json, updated_at FROM market_provider_contacts WHERE user_id IN ({placeholders})"
-        );
-        profiles.extend(
-            conn.prepare(&sql)
-                .and_then(|mut statement| {
-                    statement
-                        .query_map(
-                            ids.iter()
-                                .cloned()
-                                .map(crate::db::types::Value::Text)
-                                .collect::<Vec<_>>(),
-                            |row| {
-                                let contacts: String = row.get(1)?;
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    (
-                                        serde_json::from_str(&contacts).unwrap_or_default(),
-                                        row.get::<_, String>(2)?,
-                                    ),
-                                ))
-                            },
-                        )?
-                        .collect::<Result<HashMap<_, _>, _>>()
-                })
-                .map_err(map_db("read Share Provider contacts"))?,
-        );
-    }
-    Ok(profiles)
+    records: Vec<SubscriptionRecord>,
+    viewer: Option<&AuthSession>,
+    active: &HashSet<String>,
+) -> Result<Vec<SubscriptionView>, AppError> {
+    let cutoff = Utc::now() - CONTACT_WINDOW;
+    let eligible = |r: &SubscriptionRecord| {
+        viewer.is_some_and(|v| v.user_id == r.renter_user_id)
+            && (!matches!(r.status.as_str(), SUB_RELEASED | SUB_GRANT_FAILED)
+                || r.released_at
+                    .as_deref()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .is_some_and(|at| at >= cutoff))
+    };
+    let profiles = provider_contacts(
+        conn,
+        records
+            .iter()
+            .filter(|r| eligible(r))
+            .map(|r| r.owner_user_id.as_str()),
+    )?;
+    records
+        .into_iter()
+        .map(|r| {
+            let contacts = profiles.get(&r.owner_user_id).filter(|_| eligible(&r));
+            let mut view = subscription_view(conn, r, viewer, active)?;
+            if let Some(contacts) = contacts {
+                view.contacts = contacts.clone();
+            }
+            Ok(view)
+        })
+        .collect()
 }
+
 fn subscription_view(
     conn: &Connection,
     record: SubscriptionRecord,
     viewer: Option<&AuthSession>,
     active_subdomains: &HashSet<String>,
-    provider_contact: Option<&ProviderContactsSnapshot>,
 ) -> Result<SubscriptionView, AppError> {
     let is_renter = viewer.is_some_and(|session| session.user_id == record.renter_user_id);
     let is_owner = viewer.is_some_and(|session| session.user_id == record.owner_user_id);
@@ -5508,13 +5487,6 @@ fn subscription_view(
         control_recovery::progress_tx(conn, &record)?
     } else {
         None
-    };
-    let contacts = if is_renter || is_owner {
-        provider_contact
-            .map(|(contacts, _)| contacts.clone())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
     };
     let can_release = is_renter
         && !matches!(
@@ -5703,7 +5675,7 @@ fn subscription_view(
         expires_at: record.expires_at,
         offer_revision: record.offer_revision,
 
-        contacts,
+        contacts: Vec::new(),
         can_release,
         can_force_revoke,
         can_retry_grant,
@@ -5975,22 +5947,8 @@ impl AppStore {
                 records.push(record);
             }
         }
-        let owner_ids = records
-            .iter()
-            .map(|record| record.owner_user_id.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let profiles = provider_contacts(&conn, &owner_ids)?;
-        let active_subdomains = active_subdomains.iter().cloned().collect::<HashSet<_>>();
-        let subscriptions = records
-            .into_iter()
-            .map(|record| {
-                let profile = profiles.get(&record.owner_user_id);
-
-                subscription_view(&conn, record, Some(session), &active_subdomains, profile)
-            })
-            .collect::<Result<Vec<_>, AppError>>()?;
+        let active = active_subdomains.iter().cloned().collect();
+        let subscriptions = renter_subscriptions(&conn, records, Some(session), &active)?;
         Ok(ShareMarketSubscriptions {
             subscriptions,
             next_cursor,
@@ -6093,18 +6051,6 @@ impl AppStore {
             catalog_seats(&conn, viewer_user_id, scope, share_ids_json.as_deref())?;
         let subscription_records =
             catalog_subscription_records(&conn, viewer_user_id, scope, share_ids_json.as_deref())?;
-        let related_user_ids = listing_rows
-            .iter()
-            .map(|row| row.4.clone())
-            .chain(
-                subscription_records
-                    .values()
-                    .map(|record| record.owner_user_id.clone()),
-            )
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let provider_contacts = provider_contacts(&conn, &related_user_ids)?;
         let mut performance_by_share = share_market_performance(&conn, &catalog_share_ids)?;
         let summaries = crate::store::share_availability::load(
             &conn,
@@ -6338,17 +6284,7 @@ impl AppStore {
                     subscription_record.as_ref(),
                 );
                 let subscription = subscription_record
-                    .map(|record| {
-                        let provider_contact = provider_contacts.get(&record.owner_user_id);
-
-                        subscription_view(
-                            &conn,
-                            record,
-                            viewer,
-                            &active_subdomains,
-                            provider_contact,
-                        )
-                    })
+                    .map(|record| subscription_view(&conn, record, viewer, &active_subdomains))
                     .transpose()?;
                 let listing_active = status == "active"
                     && share_status == "active"
@@ -6547,10 +6483,6 @@ impl AppStore {
             {
                 continue;
             }
-            let contacts = provider_contacts
-                .get(&owner_user_id)
-                .map(|(contacts, _)| contacts.clone())
-                .unwrap_or_default();
             let publicly_listed = status == "active"
                 && share_status == "active"
                 && current_owner_email.eq_ignore_ascii_case(&owner_email);
@@ -6621,8 +6553,6 @@ impl AppStore {
                 reopen_blocked_reason: reopen_capability.blocked_reason.map(str::to_string),
                 reopenable_seat_count: reopen_capability.reopenable_seat_count,
                 publicly_listed,
-                contacts,
-
                 performance,
                 availability_24h: summary.map(|s| s.availability.clone()).unwrap_or_default(),
                 reliability,
@@ -6656,14 +6586,8 @@ impl AppStore {
                 .cmp(&left.created_at)
                 .then_with(|| right.id.cmp(&left.id))
         });
-        let my_subscriptions = my_subscription_records
-            .into_iter()
-            .map(|record| {
-                let provider_contact = provider_contacts.get(&record.owner_user_id);
-
-                subscription_view(&conn, record, viewer, &active_subdomains, provider_contact)
-            })
-            .collect::<Result<Vec<_>, AppError>>()?;
+        let my_subscriptions =
+            renter_subscriptions(&conn, my_subscription_records, viewer, &active_subdomains)?;
         Ok(ShareMarketCatalog {
             directory: None,
             listings,
@@ -17442,6 +17366,7 @@ mod tests {
         {
             let conn = store.conn.lock().await;
             crate::market_access::configure_open_test_policy(&conn, &owner_a, "USD", 50_000, &now);
+            crate::market_provider_contacts::seed_contacts(&conn, &owner_a.user_id);
         }
         let listing_a = store
             .share_market_create_listing(
@@ -17509,6 +17434,21 @@ mod tests {
         public_share_ids.sort_unstable();
         assert_eq!(public_share_ids, ["share-scope-a", "share-scope-b"]);
         assert!(public.my_subscriptions.is_empty());
+        assert!(
+            !serde_json::to_string(&public)
+                .unwrap()
+                .contains("private_fixture")
+        );
+        let context = store
+            .client_seat_context(None, "share-scope-a", &active_subdomains, None, None)
+            .await
+            .unwrap();
+        assert!(context.listing.is_some());
+        assert!(
+            !serde_json::to_string(&context)
+                .unwrap()
+                .contains("private_fixture")
+        );
 
         let owned = store
             .share_market_catalog_with_scope(
@@ -17522,6 +17462,11 @@ mod tests {
         assert_eq!(owned.listings[0].share_id, "share-scope-a");
         assert!(owned.listings[0].seats[0].subscription.is_some());
         assert!(owned.my_subscriptions.is_empty());
+        assert!(
+            !serde_json::to_string(&owned)
+                .unwrap()
+                .contains("private_fixture")
+        );
 
         let rented = store
             .share_market_catalog_with_scope(
@@ -17534,6 +17479,17 @@ mod tests {
         assert!(rented.listings.is_empty());
         assert_eq!(rented.my_subscriptions.len(), 1);
         assert_eq!(rented.my_subscriptions[0].share_id, "share-scope-a");
+        assert_eq!(
+            rented.my_subscriptions[0].contacts[0].handle,
+            "private_fixture"
+        );
+        let conn = store.conn.lock().await;
+        let leaked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM client_chat_system_outbox WHERE payload_json LIKE '%private_fixture%')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!leaked);
+        drop(conn);
 
         store
             .share_market_close_listing(&owner_a, &listing_a)
