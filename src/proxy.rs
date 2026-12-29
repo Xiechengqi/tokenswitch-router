@@ -57,6 +57,7 @@ use crate::proxy_stream::{
     ProxyStreamParseError, ProxyStreamProtocol, proxy_stream_error_frame,
 };
 use crate::recent_traffic::RecentTraffic;
+use crate::router_log::log_path;
 use crate::store::{
     AppStore, IMAGE_GENERATION_REQUEST_LOG_RETAIN_PER_SHARE, NewImageGenerationRequestLog,
     NewShareRequestErrorSnapshot, ShareForTest, UserApiTokenPrincipal, UserModelRouteResolution,
@@ -2686,7 +2687,7 @@ async fn gateway_proxy_handler_inner(
             warn!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 share_id = %share_id,
                 parallel_limit = route.parallel_limit,
                 client_ip = %user_ip,
@@ -2868,7 +2869,7 @@ async fn gateway_proxy_handler_inner(
             recent_traffic_guard.set_status(StatusCode::GATEWAY_TIMEOUT);
             if share_permit.release_registry_lease() {
                 state.metrics.record_proxy_response_header_timeout();
-                warn!(method = %method, host = %host, path = %path_and_query, backend = %backend, share_id = %share_id, "gateway proxy upstream response headers timed out");
+                warn!(method = %method, host = %host, path = %log_path(&path_and_query), backend = %backend, share_id = %share_id, "gateway proxy upstream response headers timed out");
             }
             return simple_response(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -2892,14 +2893,14 @@ async fn gateway_proxy_handler_inner(
             warn!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 backend = %backend,
                 share_id = %share_id,
                 client_ip = %user_ip,
                 client_country = %user_country,
                 client_asn = %user_asn,
                 user_agent = %user_agent,
-                error = %err,
+                error = %logged_request_error(&err),
                 "gateway proxy upstream request failed"
             );
             if is_llm_inference_request(&method, &forwarded_path) {
@@ -2974,7 +2975,7 @@ async fn gateway_proxy_handler_inner(
     info!(
         method = %method,
         host = %host,
-        path = %path_and_query,
+        path = %log_path(&path_and_query),
         gateway_id = %gateway.id,
         share_id = %share_id,
         backend = %backend,
@@ -5273,7 +5274,7 @@ async fn authenticate_share(
         }
         Ok(Err(reason)) => return Err(reject(reason)),
         Err(err) => {
-            warn!(method=%parts.method, path=%path_and_query, share_id, client_ip=user_ip, error=%err, "proxy request rejected: router api token authentication failed");
+            warn!(method=%parts.method, path=%log_path(path_and_query), share_id, client_ip=user_ip, error=%err, "proxy request rejected: router api token authentication failed");
             return Err(simple_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "router-api-token-lookup-failed",
@@ -5370,7 +5371,7 @@ async fn authenticate_share(
         }
         Err(err @ AppError::Unauthorized(_)) => Err(err.into_response()),
         Err(err) => {
-            warn!(method=%parts.method, path=%path_and_query, share_id, user_email=%principal.email, error=%err, "proxy request rejected: share acl lookup failed");
+            warn!(method=%parts.method, path=%log_path(path_and_query), share_id, user_email=%principal.email, error=%err, "proxy request rejected: share acl lookup failed");
             Err(simple_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "share-acl-lookup-failed",
@@ -5602,7 +5603,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         tracing::debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             tunnel_domain = %state.config.tunnel_domain,
             client_ip = %user_ip,
             client_country = %user_country,
@@ -5723,13 +5724,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             return Box::pin(overflow::no_route(&state, &parts, body, &user_ip, binding)).await;
         }
         (RouteLookup::Reconnecting, None) => {
-            warn!(method = %method, host = %host, path = %path_and_query, client_ip = %user_ip,
+            warn!(method = %method, host = %host, path = %log_path(&path_and_query), client_ip = %user_ip,
                 "proxy request deferred: registered tunnel is reconnecting");
             let capture = error_capture.lock().unwrap_or_else(|p| p.into_inner());
             return reconnecting_response(Some(&capture));
         }
         (RouteLookup::Unknown, None) => {
-            warn!(method = %method, host = %host, path = %path_and_query, client_ip = %user_ip,
+            warn!(method = %method, host = %host, path = %log_path(&path_and_query), client_ip = %user_ip,
                 "proxy request rejected: unregistered subdomain");
             let response = simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
             return refusals::unknown(&state.config, &parts, response);
@@ -5789,7 +5790,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             client_ip = %user_ip,
             client_country = %user_country,
             client_asn = %user_asn,
@@ -5964,7 +5965,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             debug!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 client_ip = %user_ip,
                 client_country = %user_country,
                 client_asn = %user_asn,
@@ -6006,7 +6007,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     warn!(
                         method = %method,
                         host = %host,
-                        path = %path_and_query,
+                        path = %log_path(&path_and_query),
                         subdomain = %route.subdomain,
                         error = %err,
                         "proxy request rejected: client tunnel owner lookup failed"
@@ -6040,7 +6041,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                         warn!(
                             method = %method,
                             host = %host,
-                            path = %path_and_query,
+                            path = %log_path(&path_and_query),
                             client_ip = %user_ip,
                             client_country = %user_country,
                             client_asn = %user_asn,
@@ -6061,7 +6062,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 debug!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     subdomain = %route.subdomain,
                     installation_id = route.installation_id().unwrap_or("-"),
                     "proxy client web auth passthrough: tunnel owner metadata missing, forwarding bearer to tokenswitch-client"
@@ -6247,7 +6248,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             backend = %backend,
             client_ip = %user_ip,
             client_country = %user_country,
@@ -6774,7 +6775,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 warn!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     share_id = %share_id,
                     parallel_limit = route.parallel_limit,
                     client_ip = %user_ip,
@@ -6836,7 +6837,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 warn!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     user_ip = %user_ip,
                     parallel_limit = state.config.free_share_ip_parallel_limit,
                     client_country = %user_country,
@@ -7266,7 +7267,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 .is_none_or(ShareConcurrencyPermit::release_registry_lease);
             if owns_share_release {
                 state.metrics.record_proxy_response_header_timeout();
-                warn!(method = %method, host = %host, path = %path_and_query, backend = %backend, share_id = %log_share_id, "proxy upstream response headers timed out");
+                warn!(method = %method, host = %host, path = %log_path(&path_and_query), backend = %backend, share_id = %log_share_id, "proxy upstream response headers timed out");
             }
             if let Some(guard) = &mut share_llm_metrics_guard {
                 guard.status = 504;
@@ -7308,14 +7309,14 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 debug!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     backend = %backend,
                     share_id = %log_share_id,
                     client_ip = %user_ip,
                     client_country = %user_country,
                     client_asn = %user_asn,
                     user_agent = %user_agent,
-                    error = %err,
+                    error = %logged_request_error(&err),
                     "proxy health probe accepted while replacement route registration is pending"
                 );
                 return empty_response(StatusCode::NO_CONTENT);
@@ -7332,14 +7333,14 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             warn!(
                 method = %method,
                 host = %host,
-                path = %path_and_query,
+                path = %log_path(&path_and_query),
                 backend = %backend,
                 share_id = %log_share_id,
                 client_ip = %user_ip,
                 client_country = %user_country,
                 client_asn = %user_asn,
                 user_agent = %user_agent,
-                error = %err,
+                error = %logged_request_error(&err),
                 "proxy upstream request failed"
             );
             if let Some(guard) = &mut share_llm_metrics_guard {
@@ -7500,7 +7501,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             if !status.is_success() {
                 debug!(
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     backend = %backend,
                     share_id = %log_share_id,
                     status = status.as_u16(),
@@ -7532,7 +7533,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 warn!(
                     method = %method,
                     host = %host,
-                    path = %path_and_query,
+                    path = %log_path(&path_and_query),
                     share_id,
                     client_ip = %user_ip,
                     reason_code,
@@ -7704,7 +7705,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         debug!(
             method = %method,
             host = %host,
-            path = %path_and_query,
+            path = %log_path(&path_and_query),
             backend = %backend,
             status = %status.as_u16(),
             share_id = %log_share_id,
@@ -7715,21 +7716,30 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             "proxy health probe completed"
         );
     } else {
-        info!(
-            method = %method,
-            host = %host,
-            path = %path_and_query,
-            backend = %backend,
-            status = %status.as_u16(),
-            share_id = %log_share_id,
-            client_ip = %user_ip,
-            client_country = %user_country,
-            client_asn = %user_asn,
-            user_agent = %user_agent,
-            ingress_id = %body_context.request_id,
-            request_id = live_request_id.as_deref(),
-            "proxy request completed"
-        );
+        macro_rules! completed {
+            ($level:ident) => {
+                $level!(
+                    method = %method,
+                    host = %host,
+                    path = %log_path(&path_and_query),
+                    backend = %backend,
+                    status = %status.as_u16(),
+                    share_id = %log_share_id,
+                    client_ip = %user_ip,
+                    client_country = %user_country,
+                    client_asn = %user_asn,
+                    user_agent = %user_agent,
+                    ingress_id = %body_context.request_id,
+                    request_id = live_request_id.as_deref(),
+                    "proxy request completed"
+                );
+            };
+        }
+        if quiet_internal_read(is_internal_share_router_path, &method, status) {
+            completed!(debug);
+        } else {
+            completed!(info);
+        }
     }
     if market.is_some() {
         response
@@ -8351,7 +8361,7 @@ async fn handle_image_generation_stream_submit(
                 share_id = %share_id,
                 client_ip = %user_ip,
                 client_country = %user_country,
-                error = %err,
+                error = %logged_request_error(&err),
                 "image generation stream upstream request failed"
             );
             if let Err(log_err) = record_image_stream_log(
@@ -10276,6 +10286,19 @@ mod credential_boundary_tests {
         copy_upstream_response_headers(&upstream, &mut browser);
         assert!(!browser.contains_key(header::SET_COOKIE));
         assert!(browser.contains_key(header::CONTENT_TYPE));
+    }
+}
+
+fn quiet_internal_read(internal: bool, method: &axum::http::Method, status: StatusCode) -> bool {
+    internal && method == axum::http::Method::GET && status.is_success()
+}
+
+// reqwest also includes the full URL in its Display implementation.
+fn logged_request_error(error: &reqwest::Error) -> String {
+    let message = error.to_string();
+    match error.url().filter(|url| url.query().is_some()) {
+        Some(url) => message.replace(url.as_str(), &log_path(url.as_str())),
+        None => message,
     }
 }
 
@@ -13657,6 +13680,58 @@ pub(crate) mod tests {
             br#"{"stream":false,"prompt":"draw"}"#
         ));
         assert!(!image_generation_request_wants_stream(b"not json"));
+    }
+
+    #[test]
+    fn logging_masks_only_values_and_leaves_the_wire_and_signature_target_intact() {
+        for (raw, masked) in [
+            ("/v1/messages", "/v1/messages"),
+            ("/v1/models?", "/v1/models?"),
+            ("/x?key=&flag&key=a=b", "/x?key=_&flag&key=_"),
+            (
+                "/v1beta/models/x:generateContent?key=secret&alt=sse",
+                "/v1beta/models/x:generateContent?key=_&alt=_",
+            ),
+            ("/m%2Fn?%6bey=a%26b%3Dc&x=1+2", "/m%2Fn?%6bey=_&x=_"),
+        ] {
+            let uri: axum::http::Uri = raw.parse().unwrap();
+            let path = uri.path_and_query().unwrap().as_str();
+            assert_eq!(log_path(path), masked);
+            assert_eq!(path, raw);
+            let builder = reqwest::Client::new().get(format!("http://localhost{path}"));
+            assert_eq!(outbound_request_path_and_query(&builder).unwrap(), raw);
+            assert_eq!(
+                builder.build().unwrap().url().as_str(),
+                format!("http://localhost{raw}")
+            );
+        }
+    }
+
+    #[test]
+    fn only_successful_internal_reads_are_quiet() {
+        use axum::http::Method;
+        let internal = is_internal_share_router_path("/_share-router/request-logs");
+        assert!(quiet_internal_read(
+            internal,
+            &Method::GET,
+            StatusCode::NO_CONTENT
+        ));
+        assert!(!quiet_internal_read(
+            internal,
+            &Method::GET,
+            StatusCode::FOUND
+        ));
+        assert!(!quiet_internal_read(
+            internal,
+            &Method::GET,
+            StatusCode::BAD_GATEWAY
+        ));
+        assert!(!quiet_internal_read(false, &Method::GET, StatusCode::OK));
+        assert!(!quiet_internal_read(
+            internal,
+            &Method::POST,
+            StatusCode::OK
+        ));
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { parseCapabilityPreview } from "@/lib/share-capabilities";
 import { authFetch, readAuthState, type AuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import { fixtureFilename } from "@/lib/agent-detection";
+import { routerLogParams, type RouterLogPage, type RouterLogScope } from "@/lib/router-log";
 import type {
   DashboardResponse,
   RecentRequestEvent,
@@ -1284,17 +1285,19 @@ export async function skipRouterUpgradeIdleWait(taskId: string, signal?: AbortSi
   }, context));
 }
 
-export async function downloadRouterLog() {
-  const response = await authFetch("/v1/admin/logs/router/download", { cache: "no-store" });
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new Error(data?.message || `HTTP ${response.status}`);
-  }
+export async function getRouterLogs(scope: RouterLogScope, query: string, before?: string, signal?: AbortSignal) {
+  const params = routerLogParams(scope, query, before);
+  return parseJson<RouterLogPage>(await authFetch(`/v1/admin/logs/router?${params}`, { cache: "no-store", signal }));
+}
+
+export async function downloadRouterLog(scope: RouterLogScope) {
+  const response = await authFetch(`/v1/admin/logs/router/download?${routerLogParams(scope)}`, { cache: "no-store" });
+  if (!response.ok) throw new ApiError(response.status, "LOG_DOWNLOAD_FAILED");
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = "tokenswitch-router.log";
+  anchor.download = scope === "all" ? "tokenswitch-router.log" : "tokenswitch-router-problems.log";
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
