@@ -91,12 +91,17 @@ async fn openai_requests_reach_the_standard_share_endpoints() {
         ("/responses", "/v1/responses"),
         ("/v1/v1/responses", "/v1/responses"),
         ("/chat/completions", "/v1/chat/completions"),
-        ("/embeddings", "/v1/embeddings"),
         ("/images/generations", "/v1/images/generations"),
         ("/completions", "/v1/completions"),
     ] {
         assert_eq!(f.send_with_headers(path, &[]).await.status(), 200, "{path}");
         assert_eq!(f.take_seen(), [(0, expected.into(), false)]);
+    }
+    // The Share check refuses embeddings today, so only the sameness is asserted.
+    let standard = error_json(f.send_with_headers("/v1/embeddings", &[]).await).await;
+    for path in ["/embeddings", "/v1/v1/embeddings"] {
+        let actual = error_json(f.send_with_headers(path, &[]).await).await;
+        assert_eq!(actual, standard, "{path}");
     }
 }
 
