@@ -284,7 +284,7 @@ export default {
  "perpay.received": "实收 {amount}",
  "perpay.retry": "{seconds} 秒后可重试",
  "perpay.review": "待核对",
- "perpay.reviewHelp": "该订单需要核对，请保留付款凭证并联系管理员。",
+ "perpay.reviewHelp": "请从充值记录打开这笔订单，提交支付宝订单号。不要重复付款。",
  "perpay.unavailable": "支付宝暂时无法收款，可以选择其他方式。",
  "recordTable.collapse": "收起 {name} 的详情",
  "recordTable.details": "详情",

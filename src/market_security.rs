@@ -1094,6 +1094,28 @@ mod tests {
     }
 
     #[test]
+    fn dismissing_a_report_requires_device_and_immediate_password_proof() {
+        let c = crate::test_support::database().unwrap();
+        let mut actor = crate::market_finance_auth::test_session(&c, "owner");
+        let path = "/v1/admin/market-finance/topups/o/payment-not-found";
+        assert!(financial_write(&Method::POST, path));
+        assert!(field(&HeaderMap::new(), "x-router-request-signature").is_err());
+        assert_eq!(
+            risk_tx(&c, &actor, path, br#"{"dryRun":true}"#).unwrap(),
+            Risk::Immediate
+        );
+        actor.auth_source_id = "device".into();
+        device(&c, "device");
+        proof(&c, &actor, "signed", None);
+        actor.financial_proof_id = Some("signed".into());
+        assert!(require_confirmed_tx(&c, &actor, Risk::Immediate).is_err());
+        completed(&c, &actor, "step", "immediate");
+        proof(&c, &actor, "confirmed", Some("step"));
+        actor.financial_proof_id = Some("confirmed".into());
+        require_confirmed_tx(&c, &actor, Risk::Immediate).unwrap();
+    }
+
+    #[test]
     fn binance_owner_writes_need_a_signature_and_the_password() {
         let conn = crate::test_support::database().unwrap();
         let actor = crate::market_finance_auth::test_session(&conn, "owner");

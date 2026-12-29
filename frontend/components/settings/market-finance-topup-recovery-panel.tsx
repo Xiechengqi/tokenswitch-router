@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { PaymentReportDetails } from "./topup-payment-report";
 import { perpayOrderHref } from "@/lib/finance-navigation";
 import { Alert, Button, Modal } from "@heroui/react";
 import { Loader2, RefreshCw } from "lucide-react";
@@ -13,6 +15,7 @@ import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import {
+  dismissTopupPayment,
   getMarketFinanceTopups,
   getMarketFinanceTopupObservations,
   cancelMarketFinanceTopup,
@@ -35,6 +38,8 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
   const [nextCursor, setNextCursor] = React.useState<string | null>(null);
   const [loadingMore, setLoadingMore] = React.useState(false);
   const listVersion = React.useRef(0);
+  const linkedOrder = useSearchParams().get("topup");
+  const opened = React.useRef<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [gatewayId, setGatewayId] = React.useState("");
   const [manualReference, setManualReference] = React.useState("");
@@ -52,6 +57,10 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
   const [notice, setNotice] = React.useState("");
   const [ownerAction, setOwnerAction] = React.useState<TopupOwnerAction | null>(null);
   const selected = topups.find((item) => item.gatewayKind !== "perpay" && item.id === selectedId) ?? null;
+  const detailsRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (selectedId) detailsRef.current?.scrollIntoView({ block: "nearest" });
+  }, [selectedId]);
   const manualReferenceValid = /^[A-Za-z0-9_.:/-]{8,128}$/.test(manualReference.trim());
   const canSubmit = !!preview?.canRecover && (!preview.requiresManualReference || (manualReferenceValid && manualChecked));
   const previewDeadline = preview?.gatewayStatus === "awaiting_payment" ? preview.selectionDeadline : preview?.expiresAt;
@@ -73,6 +82,10 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
     const version = ++listVersion.current;
     try {
       const page = await getMarketFinanceTopups();
+      if (linkedOrder && !page.items.some(item => item.id === linkedOrder)) {
+        const target = await getMarketFinanceTopups(undefined, linkedOrder);
+        page.items.unshift(...target.items);
+      }
       if (version !== listVersion.current) return;
       setTopups(page.items);
       setNextCursor(page.nextCursor);
@@ -80,7 +93,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
     } finally {
       if (version === listVersion.current) setLoading(false);
     }
-  }, []);
+  }, [linkedOrder]);
 
   React.useEffect(() => {
     let active = true;
@@ -138,6 +151,32 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
       if (version === observationVersion.current) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       if (version === observationVersion.current) setObservationsLoading(false);
+    }
+  };
+
+  React.useEffect(() => {
+    const item = topups.find(row => row.id === linkedOrder);
+    if (!item || opened.current === item.id) return;
+    opened.current = item.id;
+    select(item);
+    // Select once per link, preserving edits on subsequent list refreshes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topups, linkedOrder]);
+
+  const dismiss = async () => {
+    if (busy || !selected?.paymentReport) return;
+    setBusy(true);
+    setError("");
+    try {
+      await dismissTopupPayment(selected.id, selected.paymentReport.count);
+      setSelectedId(null);
+      setNotice(t("marketCheckout.report.dismissed"));
+      await onRecovered();
+    } catch {
+      setError(t("marketCheckout.report.failed"));
+      await reload().catch(() => {});
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -233,6 +272,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
           <div className="min-w-0">
             <p className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium">
               <span>${(item.amountMinor / 100).toFixed(2)} · {statusLabel(item.status)}{item.buyerAbandonedAt ? ` · ${t("settings.marketFinance.topupRecovery.buyerAbandoned")}` : ""}</span>
+              {item.paymentReport && !item.paymentReport.result ? <WalletBadge tone="warning">{t("marketCheckout.report.reported")}</WalletBadge> : null}
               {item.orderMode ? <WalletBadge tone={item.orderMode === "direct" ? "accent" : "neutral"}>{t(`settings.marketFinance.topupRecovery.mode.${item.orderMode}`)}</WalletBadge> : null}
             </p>
             <p className="break-all text-xs text-muted-foreground">{t("settings.marketFinance.topupRecovery.user")}: {item.userEmail || item.userId}</p>
@@ -254,13 +294,15 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
         {loadingMore ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
         {t("settings.marketFinance.topupRecovery.loadMore")}
       </Button> : null}
-      {selected ? <div className="grid gap-3 rounded-md bg-muted/50 p-3">
+      {selected ? <div className="grid min-w-0 scroll-mt-16 gap-3 rounded-md bg-muted/50 p-3"
+        ref={detailsRef}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm font-semibold">${(selected.amountMinor / 100).toFixed(2)} · {statusLabel(selected.status)}{selected.buyerAbandonedAt ? ` · ${t("settings.marketFinance.topupRecovery.buyerAbandoned")}` : ""}</p>
           <Button size="sm" className="h-9" variant="ghost" isDisabled={busy} onPress={() => { observationVersion.current += 1; setSelectedId(null); setPreview(null); setObservationCursor(null); }}>
             {t("settings.marketFinance.topupRecovery.close")}
           </Button>
         </div>
+        <PaymentReportDetails report={selected.paymentReport} busy={busy} onDismiss={() => void dismiss()} />
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">{t("settings.marketFinance.topupRecovery.identifiers")}</summary>
           <p className="mt-2 break-all font-mono">Router: {selected.id}</p>

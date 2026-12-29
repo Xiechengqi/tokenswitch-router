@@ -48,6 +48,7 @@ mod safety;
 #[cfg(test)]
 mod safety_tests;
 mod seller;
+mod topup;
 mod tracking;
 pub(crate) mod updates;
 use policy::notice_current_tx;
@@ -458,12 +459,8 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_en: "Top-up closed without payment",
         subject_zh: "充值已关闭（未付款）",
     },
-    NotificationKind {
-        kind: "topup_review_required",
-        mandatory: true,
-        subject_en: "Top-up needs review",
-        subject_zh: "充值需要人工核对",
-    },
+    receipt(crate::notification_kinds::TOPUP_REVIEW),
+    receipt(crate::notification_kinds::TOPUP_NOT_FOUND),
     NotificationKind {
         kind: "topup_reversed",
         mandatory: true,
@@ -1692,6 +1689,7 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "topup_review_required" | "topup_payment_not_found" => topup::copy(event, p),
         "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment" => {
             use crate::notification_kinds::{describe, fill};
             let copy = &describe(event)?.copy;

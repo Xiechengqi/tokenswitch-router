@@ -107,6 +107,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "topup_refunded" => Some("topup_refund_receipt"),
         "topup_duplicate_payment" => Some("topup_duplicate_review"),
         "topup_review_required" => Some("topup_payment_review"),
+        "topup_payment_not_found" => Some("topup_payment_not_found"),
         "topup_reversed" => Some("topup_adjustment"),
         "wallet_transfer_sent" => Some("transfer_sent_receipt"),
         "wallet_transfer_received" => Some("transfer_received_receipt"),

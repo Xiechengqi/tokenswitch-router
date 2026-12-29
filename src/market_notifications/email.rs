@@ -134,7 +134,11 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     url.set_fragment(None);
     if matches!(
         item.event_kind.as_str(),
-        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+        "topup_review_required"
+            | "topup_payment_not_found"
+            | "topup_credited_received"
+            | "topup_refunded"
+            | "topup_duplicate_payment"
     ) {
         url.set_path("/wallet-checkout/");
         url.query_pairs_mut()
@@ -572,6 +576,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
                 item.event_kind.as_str(),
                 "market_maintenance"
                     | "finance_hold"
+                    | "topup_review_required"
+                    | "topup_payment_not_found"
                     | "topup_credited_received"
                     | "topup_refunded"
                     | "topup_duplicate_payment"
@@ -587,10 +593,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "topup_closed_unpaid" => (
             "Top-up closed",
             "This order closed without a confirmed payment. No credit was added to your wallet.",
-        ),
-        "topup_review_required" => (
-            "Payment needs review",
-            "Payment evidence for this order needs checking. Do not pay for this order again. Review the order or contact your Router administrator.",
         ),
         "topup_reversed" => (
             "Wallet credit adjusted",
@@ -915,7 +917,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         }
     } else if matches!(
         item.event_kind.as_str(),
-        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+        "topup_review_required"
+            | "topup_payment_not_found"
+            | "topup_credited_received"
+            | "topup_refunded"
+            | "topup_duplicate_payment"
     ) {
         "查看充值单 / View top-up"
     } else if item.event_kind.starts_with("topup_") {

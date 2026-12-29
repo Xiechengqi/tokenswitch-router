@@ -271,6 +271,16 @@ pub(super) fn resolve_tx(
     )?;
     conn.execute("UPDATE market_topup_events SET status='processed', processed_at=?2, processed_by='reconcile'
         WHERE order_id=?1 AND status='pending'",params![id,time]).map_err(db_error("close reviewed payment events"))?;
+    crate::market_payments::payment_report::finish_tx(
+        conn,
+        id,
+        if kind == "topup_refunded" {
+            "refunded"
+        } else {
+            "credited"
+        },
+        time,
+    )?;
     let mut payload = payload;
     payload["orderId"] = json!(target);
     payload["channel"] = json!("dujiaopay");

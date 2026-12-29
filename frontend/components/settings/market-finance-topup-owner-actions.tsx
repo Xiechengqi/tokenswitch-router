@@ -58,7 +58,8 @@ export function MarketFinanceTopupOwnerActionDialog({ action, topup, onClose, on
 
   React.useEffect(() => {
     if (!open) return;
-    setTxHash(""); setTokenId(""); setEvidence(""); setReason("");
+    const report = topup?.paymentReport;
+    setTxHash(action === "credit" && report && !report.result ? report.reference : ""); setTokenId(""); setEvidence(""); setReason("");
     setAmount(topup ? (topup.amountMinor / 100).toFixed(2) : "");
     setCreditPreview(null); setReversePreview(null); setPreviewFingerprint(""); setError(""); setNeedsHash(false);
     setReference("");
@@ -125,7 +126,7 @@ export function MarketFinanceTopupOwnerActionDialog({ action, topup, onClose, on
         else { onClose(); await onDone(t("settings.marketFinance.topupRecovery.reverseDone")); }
       }
     } catch (cause) {
-      if (credit && dryRun && !txHash.trim() && cause instanceof ApiError && cause.status === 400) setNeedsHash(true);
+      if (credit && dryRun && (topup.paymentReport || (!txHash.trim() && cause instanceof ApiError && cause.status === 400))) setNeedsHash(true);
       setCreditPreview(null);
       setReversePreview(null);
       setError(cause instanceof ApiError && cause.code === "MARKET_TOPUP_PREVIEW_CHANGED"

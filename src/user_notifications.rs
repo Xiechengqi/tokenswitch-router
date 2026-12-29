@@ -211,6 +211,12 @@ fn feed_tx(
             &mut item.payload,
             chrono::Utc::now().timestamp_millis(),
         )?;
+        if matches!(
+            item.event_kind.as_str(),
+            "topup_review_required" | "topup_payment_not_found"
+        ) {
+            item.payload["orderId"] = json!(item.object_id);
+        }
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
             || (item.payload["role"].is_string()
                 && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
@@ -223,6 +229,8 @@ fn feed_tx(
             || matches!(
                 item.event_kind.as_str(),
                 "finance_hold"
+                    | "topup_review_required"
+                    | "topup_payment_not_found"
                     | "topup_credited_received"
                     | "topup_refunded"
                     | "topup_duplicate_payment"
@@ -571,14 +579,19 @@ pub(crate) async fn store_owner_alerts(
             &alert.transition,
             &alert.details,
         );
-        let payload = json!({
+        let mut payload = json!({
             "title": copy.title_en, "titleZh":copy.title_zh, "summaryZh":copy.summary_zh, "summaryEn":copy.summary_en,
             "severity":alert.severity, "level": level.as_str(), "kind":alert.kind,
             "state":alert.transition, "reason":alert.details["reason"], "ruleVersion":alert.details["ruleVersion"], "sequence":alert.sequence,
             "durationSecs":alert.details["durationSecs"],
             "clientEventId":alert.related_user_event_id,
-        })
-        .to_string();
+        });
+        if alert.kind == "market_topup_payment_reported" {
+            let facts = alert.details.get("trigger").unwrap_or(&alert.details);
+            payload["orderId"] = facts["orderId"].clone();
+            payload["gatewayKind"] = facts["gatewayKind"].clone();
+        }
+        let payload = payload.to_string();
         // One row per incident: a resolve updates the firing row instead of
         // stacking a second entry, and a flap re-fire refreshes the same row.
         let row_id = format!("alert-incident:{}", alert.incident_id);

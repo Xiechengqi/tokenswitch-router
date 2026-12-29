@@ -5,6 +5,7 @@ import type { MarketPaymentChannel, MarketPaymentChannelRollout } from "@/lib/ma
 const base = "/v1/admin/market-perpay";
 export type PerpayConfig = { origin: string; clientId: string; siteId: string; webhookKeyId: string };
 export type PerpayOrder = {
+  paymentReport?: import("./market-wallet-api").TopupPaymentReport | null;
   id: string; merchantNo: string; gatewayId: string | null; status: string; payMinor: number; creditMinor: number;
   cnyFen: number; payableFen: number | null; receivedFen: number | null; basis: string | null; payment: string | null;
   review: string | null; version: number; checkedAt: string | null; createdAt: string; cursor: number;

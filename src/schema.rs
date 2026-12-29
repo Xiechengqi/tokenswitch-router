@@ -686,6 +686,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (224, include_str!("../schema/0224_online_client_moves.sql")),
     (225, include_str!("../schema/0225_dujiaopay_outcomes.sql")),
     (226, include_str!("../schema/0226_token_market_search.sql")),
+    (
+        258,
+        include_str!("../schema/0258_topup_payment_reports.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

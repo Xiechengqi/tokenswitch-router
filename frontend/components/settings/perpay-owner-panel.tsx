@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import Image from "next/image";
+import { dismissTopupPayment } from "@/lib/market-wallet-api";
+import { PaymentReportDetails } from "./topup-payment-report";
 import { useSearchParams } from "next/navigation";
 import { Button } from "@heroui/react";
 import { ChevronRight, RefreshCw, SlidersHorizontal } from "lucide-react";
@@ -109,6 +111,10 @@ function Review({ order, busy, execute }: { order: PerpayOrder; busy: boolean; e
     }, false);
   };
   return <div className="grid min-w-0 gap-2 border-t border-border p-3 text-sm">
+    <PaymentReportDetails report={order.paymentReport} alipay busy={busy} onDismiss={() => void execute(async () => {
+      await dismissTopupPayment(order.id, order.paymentReport!.count);
+      return t("marketCheckout.report.dismissed");
+    })} />
     <div className="grid gap-1 break-all text-xs tabular-nums text-slate-700">
       <p>{t("perpay.owner.references", { local: order.id, merchant: order.merchantNo, remote: order.gatewayId ?? "—" })}</p>
       <p>{t("perpay.owner.facts", { payment: order.payment ?? "—", basis: order.basis ?? "—", checkout: order.checkout ?? "—", refund: order.refund ?? "—" })}</p>
@@ -346,6 +352,7 @@ function OwnerPanel() {
           <summary className="cursor-pointer break-all rounded-lg px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
             <span className="font-medium tabular-nums">{formatCnyFen(order.cnyFen)} · {formatMinorUsd(order.creditMinor)}</span>
             <span className="ml-2 text-xs text-slate-600">{new Date(order.createdAt).toLocaleString(locale)} · {t(("marketWallet.status." + order.status) as Parameters<typeof t>[0])}</span>
+            {order.paymentReport && !order.paymentReport.result ? <span className="ml-2 text-xs font-medium text-amber-800">{t("marketCheckout.report.reported")}</span> : null}
             {order.review ? <span className="ml-2 text-xs font-medium text-amber-800">{t("perpay.review")}</span> : null}
           </summary>
           <Review key={[order.version, order.notifiedVersion, order.status, order.review, order.reversedMinor, order.refundRef].join("-")} order={order} busy={busy} execute={execute} />

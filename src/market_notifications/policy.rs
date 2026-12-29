@@ -166,6 +166,13 @@ pub(super) fn notice_current_tx(
         "topup_credited" | "topup_credited_received" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_topup_orders t JOIN market_completed_topup_evidence e ON e.id=t.id WHERE t.id=?1 AND t.user_id=?2 AND t.status='credited')",
             params![field("orderId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck top-up receipt")),
+        "topup_payment_not_found" => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_topup_orders t WHERE t.id=?1 AND t.user_id=?2
+             AND t.payment_report_result='not_found' AND t.payment_report_count=?3
+             AND t.status!='credited' AND t.refunded_at IS NULL
+             AND NOT EXISTS(SELECT 1 FROM market_topup_orders WHERE corrects_order_id=t.id))",
+            params![field("orderId"),item.recipient_user_id,item.payload["reportCount"].as_i64()],|r|r.get(0))
+            .map_err(db_error("recheck payment report decision")),
         "topup_review_required" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_topup_orders t
                 JOIN market_finance_reconciliation_cases c ON c.object_kind='topup' AND c.object_id=t.id AND c.status='open'

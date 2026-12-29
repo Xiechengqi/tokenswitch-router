@@ -187,6 +187,7 @@ pub struct AlertDeliveryClaim {
     pub transition_id: String,
     pub channel: String,
     pub payload_text: String,
+    pub report_path: Option<String>,
     pub attempts: u32,
 }
 

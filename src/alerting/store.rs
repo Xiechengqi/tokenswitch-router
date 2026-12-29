@@ -996,7 +996,9 @@ impl AlertStore {
                 })?;
             let delivery = tx
                 .query_row(
-                    "SELECT id, incident_id, transition_id, channel, payload_text, attempts
+                    "SELECT id, incident_id, transition_id, channel, payload_text, attempts,
+                        (SELECT details_json FROM alert_incidents WHERE id=alert_deliveries.incident_id
+                            AND kind='market_topup_payment_reported')
                      FROM alert_deliveries
                      WHERE (
                          status IN ('pending', 'retry')
@@ -1014,6 +1016,9 @@ impl AlertStore {
                             transition_id: row.get(2)?,
                             channel: row.get(3)?,
                             payload_text: row.get(4)?,
+                            report_path: row.get::<_,Option<String>>(6)?.and_then(|raw| {
+                                report_path(&serde_json::from_str(&raw).ok()?)
+                            }),
                             attempts: row.get::<_, i64>(5)?.max(0) as u32 + 1,
                         })
                     },
@@ -2405,6 +2410,17 @@ fn supersede_stale_deliveries_tx(
 
 /// Every operator alert now renders through the shared composer so Bark,
 /// Telegram and the in-app center show the same title, facts and frame.
+fn report_path(details: &serde_json::Value) -> Option<String> {
+    let facts = details.get("trigger").unwrap_or(details);
+    let id: String =
+        url::form_urlencoded::byte_serialize(facts["orderId"].as_str()?.as_bytes()).collect();
+    Some(if facts["gatewayKind"] == "perpay" {
+        format!("/settings/?section=payment_channels&perpayOrder={id}#perpay")
+    } else {
+        format!("/operations/?section=finance&view=cases&topup={id}#market-finance-topup-recovery")
+    })
+}
+
 fn compose_delivery_notice(
     incident: &StoredIncident,
     transition: &AlertTransition,
@@ -2412,6 +2428,10 @@ fn compose_delivery_notice(
 ) -> crate::notification_compose::ComposedNotice {
     let href = if policy.dashboard_url.trim().is_empty() {
         String::new()
+    } else if incident.kind == "market_topup_payment_reported"
+        && let Some(path) = report_path(&incident.details)
+    {
+        format!("{}{path}", policy.dashboard_url.trim_end_matches('/'))
     } else {
         format!(
             "{}/metrics/?tab=alerts&incident={}",

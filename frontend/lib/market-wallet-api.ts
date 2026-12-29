@@ -118,7 +118,17 @@ export type BinanceBuyerPayment = {
   feeMinor?: number;
 };
 
+export type TopupPaymentReport = {
+  reference: string;
+  submittedAt: string;
+  count: number;
+  result?: "not_found" | "credited" | "refunded" | null;
+  chain?: string | null;
+};
+
 export type MarketWalletTopup = {
+  canReportPayment?: boolean;
+  paymentReport?: TopupPaymentReport;
   correctsOrderId?: string;
   correctionOrderId?: string;
   binancePayments?: BinanceBuyerPayment[];
@@ -406,6 +416,7 @@ export type MarketFinanceCase = {
 };
 
 export type MarketFinanceTopup = {
+  paymentReport?: TopupPaymentReport;
   gatewayKind?: MarketPaymentGatewayKind;
   id: string;
   userId: string;
@@ -602,6 +613,18 @@ export async function getMarketWalletTopupGatewayStatus(id: string) {
   );
 }
 
+export async function reportTopupPayment(id: string, reference: string) {
+  return parseJson<MarketWalletTopup>(await authFetch(`/v1/market-wallet/topups/${encodeURIComponent(id)}/payment-report`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reference }),
+  }));
+}
+
+export async function dismissTopupPayment(id: string, expectedCount: number) {
+  return parseJson<{ closed: boolean }>(await authFetch(`/v1/admin/market-finance/topups/${encodeURIComponent(id)}/payment-not-found`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expectedCount }),
+  }));
+}
+
 export async function recheckMarketWalletTopup(id: string) {
   return parseJson<{ queued: boolean; order: MarketWalletTopup }>(
     await authFetch(`/v1/market-wallet/topups/${encodeURIComponent(id)}/recheck`, { method: "POST" }),
@@ -688,8 +711,8 @@ export async function getMarketFinanceCases(cursor?: string, code?: string) {
   );
 }
 
-export async function getMarketFinanceTopups(cursor?: string) {
-  const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+export async function getMarketFinanceTopups(cursor?: string, order?: string) {
+  const query = order ? `?order=${encodeURIComponent(order)}` : cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
   return parseJson<MarketWalletPage<MarketFinanceTopup>>(
     await authFetch(`/v1/admin/market-finance/topups${query}`, { cache: "no-store" }),
   );
@@ -995,7 +1018,7 @@ export async function reverseMarketFinanceTopup(id: string, input: {
 
 export const MARKET_NOTIFICATION_KINDS = [
   "topup_credited_received", "topup_refunded", "topup_duplicate_payment",
-  "topup_credited", "topup_closed_unpaid", "topup_review_required", "topup_reversed",
+  "topup_credited", "topup_closed_unpaid", "topup_review_required", "topup_payment_not_found", "topup_reversed",
   "wallet_low_runway", "renewal_upcoming_shortfall", "contract_suspended", "contract_resumed",
   "share_quota_low", "share_quota_exhausted",
   "share_daily_quota_low", "share_daily_quota_used",

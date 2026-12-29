@@ -284,7 +284,7 @@ export default {
  "perpay.received": "Received {amount}",
  "perpay.retry": "Retry in {seconds}s",
  "perpay.review": "Under review",
- "perpay.reviewHelp": "This payment needs review. Please contact support with your receipt.",
+ "perpay.reviewHelp": "Open this top-up in your wallet to submit your Alipay order number. Do not pay again.",
  "perpay.unavailable": "Alipay is temporarily unavailable. You can choose another method.",
  "recordTable.collapse": "Hide details for {name}",
  "recordTable.details": "Details",

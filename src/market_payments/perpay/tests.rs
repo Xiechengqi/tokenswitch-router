@@ -807,3 +807,57 @@ fn withdrawn_then_reconfirmed_payment_cannot_silently_restore_a_reversed_credit(
     );
     assert_eq!(balance(&c, &o.user), 0);
 }
+
+#[test]
+fn alipay_number_is_only_a_hint_and_wakes_the_original_order() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    v.checkout.status = "EXPIRED".into();
+    assert!(observe(&c, &o, &cl, &v));
+    c.execute(
+        "UPDATE market_perpay_orders SET next_check=?2 WHERE order_id=?1",
+        params![o.id, Utc::now().timestamp() + 3600],
+    )
+    .unwrap();
+    let report = |s: &str| payment_report::submit_tx(&c, &o.id, "buyer", s);
+    for bad in ["012345678901234", "0123456789abcdef", &"1".repeat(65)] {
+        assert!(report(bad).is_err());
+    }
+    report("202611302200001234567890").unwrap();
+    assert_eq!(balance(&c, "buyer"), 0);
+    assert_eq!(load(&c, &o.id).unwrap().status, "expired");
+    assert!(
+        c.query_row(
+            "SELECT next_check<=?2 FROM market_perpay_orders WHERE order_id=?1",
+            params![o.id, Utc::now().timestamp()],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    let rows = review::list(
+        &c,
+        &review::Filter {
+            order: Some("review".into()),
+            before: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rows[0]["paymentReport"]["reference"],
+        "202611302200001234567890"
+    );
+    paid(&mut v, 7200, "INFERRED");
+    observe(&c, &o, &cl, &v);
+    observe(&c, &o, &cl, &v);
+    assert_eq!(balance(&c, "buyer"), 950 * 86400);
+    assert_eq!(
+        read_topup(&c, &o.id, "buyer")
+            .unwrap()
+            .payment_report
+            .unwrap()
+            .result
+            .as_deref(),
+        Some("credited")
+    );
+}
