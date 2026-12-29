@@ -152,11 +152,27 @@ A change the buyer was told about stops automatic charging at expiry. One still 
 - 买家真实请求连续失败达到 `outageFailures` 次且时间跨度达到 `outageMinutes`。任意一次成功即恢复。
 - 买家自身原因（额度用完、参数错误、主动取消）和聚合网关请求不计入。
 
-请求证据只保存在内存，请求路径不写数据库。已经结算的 UTC 日不重算，已经结束的停服记录也不回填。
+请求证据只保存在内存，请求路径不写数据库。已经结算的 UTC 日不重算。
+
+### 平台停机和重启
+
+上次判断距今超过 2 分钟且没有正在持续的中断时，Router 仍记一段 `router_gap`。已经开始的中断不拆分。
+
+每日额度后台任务第一次判断断线前，[记录启动](../../src/share_daily/restart.rs)到 `share_daily_events`。主题是 `router`，事件为 `router_started`。60 秒内重复启动只记一次。写入失败下一轮重试，满 1 分钟仍失败就放弃，照常判断断线。`lastSeenMs` 是 `share_daily_watch.evaluated_ms` 的最大值。某台 Client 至少有一个 Share 在此前 2 分钟内判断过，且在 `lastSeenMs - 20 秒` 时没有中断，就算停机前在线。启动记录中的 Client 和卖家编号只用于内部判断，不进入接口、通知或日志。
+
+启动满 5 分钟后，只有同时符合以下条件的断线才改为 `router_restart`，起止时间不变。
+
+1. 原因是 `share_offline`，Client 停机前在线。账号失效、额度用完、模型不可用和请求失败都不改。
+2. 断线开始于 `lastSeenMs - 20 秒` 至启动后 180 秒，且在启动后 300 秒内恢复。两个截止时刻都算在内。超时或没有恢复，整段算卖家的。
+3. 符合条件的 Client 至少占停机前在线数的一半，且至少两台、分属至少两个卖家。每台 Client 只计一次。
+
+同一事务追加 `router_start_checked`，用 `startSeq` 对应启动事件。每次启动只判一次，中途重启由下一个进程补判。历史 `router_gap` 立即按平台停机处理，没有启动记录的历史离线不补判。
+
+买家在断线记录里看到的两种原因都归为 `platform`（平台停机或重启）。[供应商排名](../market/provider-ranking.md)和商店近 7 天可用率把这段时间视为可用，分母不变。“常中断”和挂售建议沿用同一可用率。结算、退款、佣金、提前退出、整租和内容变更仍按原规则计算全部中断。
 
 ## 停服与恢复通知
 
-Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` 或 `renewing` 的订阅。整租沿用原有中断判断，上游额度正常用完不算整租停服。试用、已结束的订阅和 Router 自身的停机记录（`router_gap`）不触发通知。
+Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` 或 `renewing` 的订阅。整租沿用原有中断判断，上游额度正常用完不算整租停服。试用、已结束的订阅和平台停机或重启（`router_gap`、`router_restart`）不触发通知。
 
 | 事件 | 触发条件 | 收件人 |
 | --- | --- | --- |

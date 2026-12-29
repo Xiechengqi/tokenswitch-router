@@ -9677,7 +9677,13 @@ fn persist_stream_error_snapshot(
     }
     let (body_text, body_truncated, body_capture_reason) =
         if ctx.status_code == 400 && refusals::rejected_history(captured) {
-            (String::new(), false, "invalid_encrypted_content")
+            // Keep the code for the seller, never the upstream text. The table's
+            // CHECK only knows a fixed set of reasons, so this is not a new one.
+            (
+                r#"{"error":{"code":"invalid_encrypted_content"}}"#.to_string(),
+                false,
+                "buffered",
+            )
         } else if ctx.is_event_stream {
             (String::new(), false, "sse_not_buffered")
         } else if capture_failed {
@@ -15700,6 +15706,90 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].body_capture_reason, "sse_not_buffered");
         assert_eq!(listed[0].body_text, "");
+        let _ = std::fs::remove_file(&config.database.path);
+        let _ = std::fs::remove_file(&config.metrics.db_path);
+    }
+
+    #[tokio::test]
+    async fn rejected_history_keeps_an_error_record_without_the_upstream_text() {
+        let config = proxy_test_config("error-snapshot-history");
+        let proxy = Arc::new(ProxyRegistry::default());
+        let state = proxy_test_state(&config, proxy);
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO shares (
+                    share_id, capacity_pool_id, installation_id, share_name,
+                    app_type, token_limit, parallel_limit, tokens_used,
+                    requests_count, share_status, created_at, expires_at,
+                    updated_at
+                 ) VALUES (
+                    'share-history', 'pool-history', 'installation-history', 'History Share',
+                    'codex', -1, -1, 0, 0, 'active',
+                    '2026-01-01T00:00:00Z', '2099-12-31T23:59:59Z',
+                    '2026-01-01T00:00:00Z'
+                 )",
+                [],
+            )
+            .expect("insert history share");
+        let history_scope = state
+            .store
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT error_history_scope FROM shares WHERE share_id=?1",
+                crate::db::params!["share-history"],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        let body_bytes = Bytes::from_static(
+            br#"{"error":{"code":"invalid_encrypted_content","message":"upstream secret"}}"#,
+        );
+        let stream = proxy_response_body_stream(
+            futures_util::stream::once(async move { Ok::<_, std::io::Error>(body_bytes) }),
+            None,
+            false,
+            ProxyResponseTimeouts {
+                first_event: Duration::from_secs(1),
+                idle: Duration::from_secs(1),
+                downstream_stall: Duration::from_secs(1),
+                max_lifetime: Duration::from_secs(5),
+            },
+            state.metrics.clone(),
+            ProxyResponseLifecycle {
+                error_snapshot: Some(ShareErrorSnapshotContext {
+                    history_scope,
+                    store: state.store.clone(),
+                    share_id: "share-history".into(),
+                    request_id: Some("req-history".into()),
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    content_type: Some("application/json".into()),
+                    caller_email: None,
+                    status_code: 400,
+                    is_event_stream: false,
+                    request_source: "user".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let _ = stream.collect::<Vec<_>>().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let listed = state
+            .store
+            .list_share_request_error_snapshots("share-history")
+            .await
+            .expect("list history snapshots");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].body_capture_reason, "buffered");
+        assert_eq!(
+            listed[0].body_text,
+            r#"{"error":{"code":"invalid_encrypted_content"}}"#
+        );
         let _ = std::fs::remove_file(&config.database.path);
         let _ = std::fs::remove_file(&config.metrics.db_path);
     }

@@ -13,7 +13,9 @@ use std::{
 /// get through this Router either.
 const GAP_MS: i64 = 2 * MINUTE_MS;
 const REQUESTS: &str = "requests_failing";
-const OFFLINE: &str = "share_offline";
+pub(super) const OFFLINE: &str = "share_offline";
+pub(crate) const ROUTER_GAP: &str = "router_gap";
+pub(crate) const ROUTER_RESTART: &str = "router_restart";
 
 #[derive(Default)]
 struct Watched {
@@ -227,7 +229,8 @@ pub(super) fn current(c: &Connection, share: &str) -> Result<Option<(i64, String
 /// Keep provider and binding diagnostics on the seller's side.
 pub(super) fn buyer_reason(reason: &str) -> &'static str {
     match reason {
-        "share_offline" => "offline",
+        ROUTER_GAP | ROUTER_RESTART => "platform",
+        OFFLINE => "offline",
         "quota_blocked" | "share_tokens_exhausted" => "quota",
         _ => "account",
     }
@@ -328,7 +331,7 @@ fn judge(
     )?;
     let mut free_from = last_end;
     if seen > 0 && ts - seen > GAP_MS && running.is_none() {
-        start(c, share, seen.max(last_end), Some(ts), "router_gap")?;
+        start(c, share, seen.max(last_end), Some(ts), ROUTER_GAP)?;
         free_from = ts;
     }
     // A restarted Router has forgotten the requests but not the outage they
@@ -387,6 +390,22 @@ fn start(c: &Connection, share: &str, from: i64, to: Option<i64>, reason: &str) 
     Ok(())
 }
 
+/// Only for seller quality. Billing and early exit always use all spans.
+fn seller_spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>> {
+    rows(
+        c,
+        "SELECT started_ms,ended_ms FROM share_daily_outages WHERE share_id=?1
+         AND (ended_ms IS NULL OR ended_ms>?2) AND reason NOT IN (?3,?4)",
+        params![share, since, ROUTER_GAP, ROUTER_RESTART],
+        |r| {
+            Ok(Span {
+                from: r.get(0)?,
+                to: r.get(1)?,
+            })
+        },
+    )
+}
+
 /// Thousandths of the last seven days the Share was usable, None while it has
 /// been watched for less than an hour.
 pub(super) fn uptime(
@@ -399,7 +418,7 @@ pub(super) fn uptime(
     if ts - from < HOUR_MS {
         return Ok(None);
     }
-    let down = down_ms(&spans(c, share, from)?, from, ts);
+    let down = down_ms(&seller_spans(c, share, from)?, from, ts);
     Ok(Some(1000 - (down * 1000 + (ts - from) / 2) / (ts - from)))
 }
 
@@ -410,7 +429,7 @@ pub(super) fn uptime_days(
     watched_since: i64,
     ts: i64,
 ) -> Result<Vec<Option<i64>>> {
-    let spans = spans(c, share, ts - WEEK_MS)?;
+    let spans = seller_spans(c, share, ts - WEEK_MS)?;
     Ok((0..7)
         .map(|part| {
             let to = ts - (6 - part) * DAY_MS;

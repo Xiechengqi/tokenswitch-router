@@ -1372,6 +1372,26 @@ mod tests {
         c.execute("UPDATE shares SET subdomain=share_id", [])
             .unwrap();
         settled_days(&c, "alpha", "second-buyer", "paid", today, 1, (86_400, 900));
+        c.execute(
+            "INSERT INTO share_daily_outages VALUES
+            ('alpha',?1,?1+100000,?2),('alpha',?1+100000,?1+200000,?3)",
+            params![
+                today * 86_400_000,
+                crate::share_daily::outage::ROUTER_GAP,
+                crate::share_daily::outage::ROUTER_RESTART
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO share_daily_events(subject,actor,kind,detail_json,created_ms)
+            VALUES('router','router','router_started',?1,?2)",
+            params![
+                serde_json::json!({"lastSeenMs":1,"online":{"private-client":"private-seller"}})
+                    .to_string(),
+                now.timestamp_millis()
+            ],
+        )
+        .unwrap();
         settled_days(
             &c,
             "gamma",
@@ -1388,7 +1408,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&a.downtime).unwrap(),
             serde_json::json!([
-                {"shareName":"alpha","serviceSeconds":172800,"downSeconds":1800},
+                {"shareName":"alpha","serviceSeconds":172800,"downSeconds":1400},
                 {"shareName":"beta","serviceSeconds":86400,"downSeconds":1000},
                 {"shareName":"delta","serviceSeconds":86400,"downSeconds":700}
             ])
@@ -1422,7 +1442,7 @@ mod tests {
             .detail(a.standing.unwrap());
         let detail = serde_json::to_value(detail).unwrap();
         assert_eq!(detail["quality"]["shareServiceSeconds"], 5 * 86_400);
-        assert_eq!(detail["quality"]["shareDownSeconds"], 4_000);
+        assert_eq!(detail["quality"]["shareDownSeconds"], 3_600);
         for public in [serde_json::to_string(&list).unwrap(), detail.to_string()] {
             for secret in [
                 "@",
@@ -1430,6 +1450,8 @@ mod tests {
                 "userId",
                 "hidden-buyer",
                 "second-buyer",
+                "router_started",
+                "lastSeenMs",
                 "buyerId",
                 "reason",
                 "downtime",
@@ -1832,10 +1854,10 @@ mod tests {
                       ('mp_new', 'new@example.com', 'Newcomer', 'unclaimed', 'active', 'now', 'now');",
         )
         .expect("seed ranked Providers");
-        assert_eq!(rank::ALGORITHM_VERSION, "provider-rank-v4");
-        generation("older-v3", "provider-rank-v3", now - Duration::days(3));
-        entry("older-v3", "mp_riser", Some(1));
-        entry("older-v3", "mp_faller", Some(2));
+        assert_eq!(rank::ALGORITHM_VERSION, "provider-rank-v5");
+        generation("older-v4", "provider-rank-v4", now - Duration::days(3));
+        entry("older-v4", "mp_riser", Some(1));
+        entry("older-v4", "mp_faller", Some(2));
         generation(
             "yesterday",
             rank::ALGORITHM_VERSION,

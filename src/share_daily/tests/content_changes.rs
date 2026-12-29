@@ -119,8 +119,16 @@ fn only_successful_requested_ids_this_period_count_and_simultaneous_changes_merg
     report(&c, "Plus", filter);
     check(&c, T + 4);
     let due = T + 4 + WAIT;
+    down(&c, T + 5, Some(T + MINUTE_MS));
     check(&c, due - 1);
     assert!(!exit(&c, &id, due - 1).allowed());
+    let before = exit(&c, &id, due - 1);
+    c.execute(
+        "UPDATE share_daily_outages SET reason='router_restart' WHERE started_ms=?1",
+        params![T + 5],
+    )
+    .unwrap();
+    assert_eq!(exit(&c, &id, due - 1), before);
     let impact=views::selling_detail(&c,&super::offer(&c,&offer).unwrap(),due-1).unwrap()["contentImpact"].clone();
     assert_eq!(impact["buyers"], 2);
     assert_eq!(impact["exitAtMs"], due);

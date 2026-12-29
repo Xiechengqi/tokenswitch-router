@@ -28,7 +28,7 @@ fn account() -> (Connection, String) {
     (c, offer)
 }
 
-fn rented() -> (Connection, String, String) {
+pub(super) fn rented() -> (Connection, String, String) {
     let (c, offer) = account();
     let id = subscribed(&c, &buyer("ann"), &offer, 10, T);
     (c, offer, id)

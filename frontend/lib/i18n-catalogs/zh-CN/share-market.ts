@@ -875,6 +875,7 @@ export default {
  "shareMarket.tokens": "Token 限额",
  "shareMarket.tokensMillions": "Token 限额（百万）",
  "shareMarket.unavailable": "不可用",
+ "shareMarket.uptime.excludesPlatform": "不含平台停机。",
  "shareMarket.usage.byKey": "按 Key",
  "shareMarket.usage.unattributed": "没有记录 Key 的请求",
  "shareMarket.workspace.catalog": "选购拼车位",
