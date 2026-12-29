@@ -1339,6 +1339,9 @@ fn a_deleted_share_returns_every_day_that_was_not_delivered() {
     .unwrap();
     assert_eq!(status(&c, &id), "ended");
     assert_eq!(status(&c, &waiting), "ended");
+    assert_eq!(note_count(&c, "ann", "share_daily_ended"), 1);
+    assert_eq!(note_count(&c, "seller", "share_daily_ended"), 1);
+    assert_eq!(note_count(&c, "bob", "share_daily_ended"), 0);
     // Half of today was served and is paid for like any other half day.
     let kept = 1000 * USD - wallet_of(&c, "ann").0;
     assert_eq!(kept, MONTH / 30 * 11);
@@ -1372,6 +1375,27 @@ fn a_failed_increase_says_whether_the_subscription_goes_on() {
     }
 }
 
+fn trial_notice(c: &Connection, id: &str, reason: &str) -> Value {
+    assert_eq!(note_count(c, "ann", "share_daily_ended"), 1);
+    assert_eq!(note_count(c, "seller", "share_daily_ended"), 0);
+    let raw: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox WHERE audience='buyer'
+         AND object_id=?1 AND dedupe_key=?2",
+            params![id, format!("share_daily:{id}:share_daily_ended:end")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let p: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(p["trial"], true);
+    assert_eq!(p["reason"], reason);
+    assert_eq!(p["shareId"], SHARE);
+    for key in ["amountMinor", "amountUnits", "payMinor"] {
+        assert!(p.get(key).is_none());
+    }
+    p
+}
+
 #[test]
 fn a_trial_costs_nothing_ends_by_itself_and_makes_way_for_a_purchase() {
     let (c, offer) = market();
@@ -1384,6 +1408,13 @@ fn a_trial_costs_nothing_ends_by_itself_and_makes_way_for_a_purchase() {
     pass(&c, T + 24 * HOUR_MS);
     assert_eq!(client(&c, true, T + 24 * HOUR_MS), ["revoke"]);
     assert_eq!(status(&c, &id), "ended");
+    atomic(&c, |c| renewal::trial(c, &id, T + 24 * HOUR_MS)).unwrap();
+    let p = trial_notice(&c, &id, "trial_over");
+    // Policy length may differ from this trial's; the notice never states it.
+    assert!(p.get("trialHours").is_none());
+    assert_eq!(p["offerId"], offer);
+    assert_eq!(p["minDailyUsd"], 30);
+    assert_eq!(p["startingPriceCents"], 4500);
     assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
     alive(&c, T + 25 * HOUR_MS);
     assert_eq!(
@@ -1402,16 +1433,84 @@ fn a_trial_costs_nothing_ends_by_itself_and_makes_way_for_a_purchase() {
         (status(&c, &trial), status(&c, &paid)),
         ("ended".into(), "active".into())
     );
+    assert_eq!(note_count(&c, "bob", "share_daily_ended"), 0);
+    assert_eq!(note_count(&c, "seller", "share_daily_ended"), 0);
     sound(&c);
+}
+
+#[test]
+fn spent_trial_uses_the_policy_and_offer_at_close_once() {
+    let (c, offer) = market();
+    let id = orders::trial(&c, &buyer("ann"), &offer, T).unwrap();
+    client(&c, true, T);
+    let s = sub(&c, &id).unwrap();
+    let at = T + 75_000;
+    c.execute_batch(
+        "UPDATE share_daily_policy SET trial_usd_micros=1250000;
+        UPDATE share_daily_offers SET min_daily_usd=15,rate_milli=40;",
+    )
+    .unwrap();
+    let mut usage = projection(&s, 1_250_000_000_000, at, 1);
+    usage.window_id = "Trial".into();
+    usage.limit_usd_micros = Some("1250000".into());
+    c.execute(
+        "INSERT INTO share_value_quota_projections(installation_id,share_id,email,policy_epoch,window_id,usage_watermark,payload_json,synced_at_ms)
+         VALUES('client-a',?1,?2,'test','Trial',1,?3,?4)",
+        params![SHARE, s.email, json!(usage).to_string(), at],
+    ).unwrap();
+    for _ in 0..2 {
+        atomic(&c, |c| renewal::trial(c, &id, at)).unwrap();
+    }
+    let p = trial_notice(&c, &id, "trial_spent");
+    assert_eq!(p["trialUsdMicros"], 1_250_000);
+    assert_eq!(p["minDailyUsd"], 15);
+    assert_eq!(p["startingPriceCents"], 1800);
+    let copy = crate::market_notifications::localized_copy("share_daily_ended", &p).unwrap();
+    assert!(copy.zh.contains("$1.25") && copy.en.contains("$1.25"));
+    assert!(copy.zh.contains("每天 $15 额度，30 天 $18.00") && copy.en.contains("$18.00"));
+}
+
+#[test]
+fn paused_closed_and_disabled_sales_do_not_quote_a_trial_price() {
+    for state in ["paused", "closed", "disabled"] {
+        let (c, offer) = market();
+        let id = orders::trial(&c, &buyer("ann"), &offer, T).unwrap();
+        client(&c, true, T);
+        match state {
+            "closed" => atomic(&c, |c| retire_share_tx(c, SHARE, "share_deleted", T + 1)).unwrap(),
+            "paused" => c
+                .execute_batch("UPDATE share_daily_offers SET status='paused'")
+                .unwrap(),
+            _ => c
+                .execute_batch("UPDATE share_daily_policy SET sales_enabled=0")
+                .unwrap(),
+        }
+        atomic(&c, |c| renewal::trial(c, &id, T + DAY_MS)).unwrap();
+        let p = trial_notice(
+            &c,
+            &id,
+            if state == "closed" {
+                "share_deleted"
+            } else {
+                "trial_over"
+            },
+        );
+        for key in ["offerId", "minDailyUsd", "startingPriceCents"] {
+            assert!(p.get(key).is_none(), "{state}: {key}");
+        }
+        let copy = crate::market_notifications::localized_copy("share_daily_ended", &p).unwrap();
+        assert!(!copy.zh.contains('$') && !copy.en.contains('$'));
+    }
 }
 
 #[test]
 fn a_trial_that_never_ran_can_be_tried_again_and_slots_are_limited() {
     let (c, offer) = market();
     let ann = buyer("ann");
-    orders::trial(&c, &ann, &offer, T).unwrap();
+    let id = orders::trial(&c, &ann, &offer, T).unwrap();
     client(&c, false, T);
     client(&c, true, T);
+    assert_eq!(trial_notice(&c, &id, "trial_failed")["canRetry"], true);
     orders::trial(&c, &ann, &offer, T + 1).unwrap();
     orders::trial(&c, &buyer("bob"), &offer, T + 1).unwrap();
     user(&c, "cat", T);

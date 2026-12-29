@@ -389,7 +389,13 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     // Daily quota: sellers land on their offers, buyers on the subscription itself.
     if item.event_kind.starts_with("share_daily_") {
         url.set_path("/share-market/");
-        if field(&item.payload, "role") == Some("provider") {
+        if item.event_kind == "share_daily_ended" && item.payload["trial"] == true {
+            if let Some((offer, daily)) = updates::trial_offer(&item.payload) {
+                url.query_pairs_mut()
+                    .append_pair("offer", offer)
+                    .append_pair("dailyUsd", &daily.to_string());
+            }
+        } else if field(&item.payload, "role") == Some("provider") {
             url.query_pairs_mut().append_pair("view", "selling");
             if let Some(share) = field(&item.payload, "shareId") {
                 url.query_pairs_mut().append_pair("focus", share);
@@ -691,6 +697,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         && let Some(share) = field(p, "share")
     {
         rows.push(("Share", share.into()));
+    }
+    if let Some(share) = market_copy::update_share(item) {
+        rows.push(("名称 / Share", share));
     }
     if let Some(name) = field(p, "serviceName") {
         rows.push(("Service name", name.chars().take(160).collect()));

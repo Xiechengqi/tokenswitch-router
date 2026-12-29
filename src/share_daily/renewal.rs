@@ -55,7 +55,35 @@ pub(super) fn close(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()
     event(c, &s.id, ROUTER, "closing", json!({"reason": reason}), ts)?;
     let closing = sub(c, &s.id)?;
     control::revoke(c, &closing, ts)?;
-    if s.trial || s.status == "pending" {
+    if s.trial {
+        if reason == "purchased" || (s.status == "pending" && reason != "trial_failed") {
+            return Ok(());
+        }
+        let policy = policy(c)?;
+        let o = offer(c, &s.offer)?;
+        let mut detail = json!({
+            "trial": true, "reason": reason, "shareId": s.share,
+            "trialUsdMicros": policy.trial_usd_micros,
+        });
+        if policy.sales_enabled && o.status == "active" {
+            let daily = o.least(&policy);
+            detail["offerId"] = json!(o.id);
+            detail["canRetry"] = json!(reason == "trial_failed" && o.trial);
+            detail["minDailyUsd"] = json!(daily);
+            detail["startingPriceCents"] = json!(monthly_price_cents(daily, o.rate));
+        }
+        return notify(
+            c,
+            "buyer",
+            &s.buyer,
+            "share_daily_ended",
+            s,
+            "end",
+            detail,
+            ts,
+        );
+    }
+    if s.status == "pending" {
         return Ok(());
     }
     let detail = json!({"reason": reason});

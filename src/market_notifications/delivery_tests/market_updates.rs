@@ -183,6 +183,17 @@ fn stale_instructions_are_superseded_but_results_still_send() {
         "share_daily_exit_available",
         json!({"subscriptionId":"s","role":"buyer"}),
     );
+    let trial = item(
+        "share_daily_ended",
+        json!({"role":"buyer","trial":true,"shareId":"share","reason":"trial_over"}),
+    );
+    check(&trial, AT, false);
+    let mut other = trial.clone();
+    other.recipient_user_id = "another-buyer".into();
+    check(&other, AT, true);
+    other = trial.clone();
+    other.payload["shareId"] = json!("another-share");
+    check(&other, AT, true);
     let decline = |on: bool| {
         item(
             "share_daily_declined",
@@ -212,6 +223,7 @@ fn stale_instructions_are_superseded_but_results_still_send() {
         [],
     )
     .unwrap();
+    check(&trial, AT, true);
     check(&exit, AT, false);
     check(&decline(true), AT, false);
     let own = item(
@@ -303,6 +315,146 @@ fn email_and_telegram_use_the_same_bilingual_snapshot_and_action() {
                 assert!(!output.contains("other@example.org") && !output.contains("Provider"));
             }
             assert!(!html.contains("other@example.org"));
+        }
+    }
+}
+
+#[test]
+fn trial_copy_and_catalog_links_agree_across_channels() {
+    let root = "https://router.example";
+    for (reason, selling, zh, en) in [
+        ("trial_over", true, "试用时间已到", "trial time is up"),
+        ("trial_spent", true, "$1 试用额度已用完", "all $1"),
+        ("trial_over", false, "试用时间已到", "trial time is up"),
+        (
+            "share_deleted",
+            false,
+            "Share 已下架。试用提前结束",
+            "off the market. Your trial ended early",
+        ),
+        ("owner_changed", false, "更换卖家", "changed sellers"),
+        ("client_retired", false, "原设备", "original device"),
+        (
+            "trial_failed",
+            true,
+            "这次不算，可以再试",
+            "You can try again",
+        ),
+        (
+            "trial_failed",
+            false,
+            "卖家的设备没有完成开通",
+            "did not set it up",
+        ),
+    ] {
+        let mut p = json!({"role":"buyer","share":"星光","trial":true,"reason":reason,
+            "trialUsdMicros":1000000,"subscriptionId":"sdt_1","href":"https://evil.example"});
+        let (path, action) = if selling {
+            p["offerId"] = json!("one/two&buy=x");
+            p["minDailyUsd"] = json!(15);
+            p["canRetry"] = json!(reason == "trial_failed");
+            p["startingPriceCents"] = json!(1800);
+            (
+                "/share-market/?offer=one%2Ftwo%26buy%3Dx&dailyUsd=15",
+                "查看并购买 / View and buy",
+            )
+        } else {
+            ("/share-market/", "看看其他 Share / Browse Shares")
+        };
+        let mut n = item("share_daily_ended", p);
+        assert_eq!(
+            purpose(&n),
+            (reason != "trial_failed").then_some("share_daily_ended")
+        );
+        assert_eq!(
+            email::destination(&n, root).unwrap(),
+            format!("{root}{path}")
+        );
+        let copy = localized_copy(&n.event_kind, &n.payload).unwrap();
+        let title = if reason == "trial_failed" {
+            "试用没有开通 / Your trial did not start"
+        } else {
+            "试用已结束 / Your trial has ended"
+        };
+        assert_eq!(format!("{} / {}", copy.title_zh, copy.title_en), title);
+        assert!(copy.zh.contains(zh) && copy.en.contains(en));
+        assert!(copy.zh.contains("没有扣款。") && copy.en.contains("You were not charged."));
+        let started = reason != "trial_failed";
+        assert_eq!(copy.zh.contains("新请求会被拒绝"), started);
+        assert_eq!(copy.en.contains("New requests will be rejected"), started);
+        assert_eq!(copy.zh.contains("可以再试"), !started && selling);
+        assert_eq!(copy.zh.contains("每天 $15 额度，30 天 $18.00"), selling);
+        assert_eq!(copy.en.contains("$18.00 for 30 days"), selling);
+        let (subject, html, text) = render_email(&n, root);
+        let (heading, telegram) = render(&n, root);
+        assert_eq!(heading, title);
+        assert_eq!(subject, format!("TokenSwitch: {title}"));
+        assert!(html.contains(&escape_html(&format!("{root}{path}"))));
+        for output in [&html, &text, &telegram] {
+            assert!(output.contains(&copy.zh) && output.contains(&copy.en));
+            assert!(output.contains(action) && output.contains("星光"));
+            assert_eq!(output.contains("$18.00"), selling);
+            for bad in ["{", "null", "evil.example", "USD 18.00", "。 "] {
+                assert!(!output.contains(bad), "{reason}: {bad}");
+            }
+        }
+        for output in [&text, &telegram] {
+            assert!(output.contains(&format!("{root}{path}")));
+        }
+        n.payload["role"] = json!("provider");
+        assert_eq!(purpose(&n), None);
+    }
+}
+
+#[test]
+fn subscription_updates_include_only_a_safe_share_name_and_keep_paid_copy() {
+    let root = "https://router.example";
+    for event in [
+        "share_daily_failed",
+        "share_daily_ended",
+        "share_daily_declined",
+        "share_daily_exit_available",
+        "share_daily_self_use",
+        "share_daily_private_use",
+    ] {
+        let seller = matches!(event, "share_daily_self_use" | "share_daily_private_use");
+        let mut n = update(
+            event,
+            if seller { "provider" } else { "buyer" },
+            "seller_declined",
+        );
+        if event == "share_daily_ended" {
+            let copy = localized_copy(event, &n.payload).unwrap();
+            assert_eq!(copy.title_zh, "每日额度订阅已结束");
+            assert_eq!(copy.title_en, "Daily quota subscription ended");
+            assert_eq!(copy.zh, "卖家不再续订。这份订阅不会再扣续订费。");
+            assert_eq!(
+                copy.en,
+                "The seller declined renewal. There will be no further renewal charges."
+            );
+        }
+        for name in [
+            Value::Null,
+            json!(" "),
+            json!("PRIVATE@example.org"),
+            json!("PRIVATE\nvalue"),
+        ] {
+            n.payload["share"] = name;
+            let (_, html, text) = render_email(&n, root);
+            for output in [html, text, render(&n, root).1] {
+                assert!(!output.contains("名称 / Share") && !output.contains("PRIVATE"));
+            }
+        }
+        n.payload["share"] = json!("  星光<&>  ");
+        let (_, html, text) = render_email(&n, root);
+        assert!(html.contains("名称 / Share") && html.contains("星光&lt;&amp;&gt;"));
+        assert!(!html.contains("星光<"));
+        for output in [text, render(&n, root).1] {
+            assert_eq!(
+                output.matches("名称 / Share: 星光<&>").count(),
+                1,
+                "{event}"
+            );
         }
     }
 }
