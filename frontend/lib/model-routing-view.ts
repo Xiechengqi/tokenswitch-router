@@ -329,8 +329,9 @@ export function attemptReason(
   attempt: ModelRouteAttempt, last: boolean, share: UserModelRoutingShare | undefined,
   t: (key: MessageKey, params?: MessageValues) => string,
 ) {
-  const { reason, outcome, statusCode } = attempt;
+  const { reason, outcome, statusCode, retries } = attempt;
   if (outcome === "waiting") return t("gateway.why.waiting");
+  if (retries && is2xx(statusCode)) return t(retries === 1 ? "gateway.why.overloadedRecoveredOnce" : "gateway.why.overloadedRecovered", { n: retries });
   let note: string;
   if (reason === "quota") note = t(share?.myQuota ? "gateway.quota.used" : "gateway.why.quota");
   else if (reason === "no_response") note = t("gateway.why.noResponse", { n: attemptSeconds(attempt) });
@@ -342,6 +343,7 @@ export function attemptReason(
     if (outcome !== "busy") return note;
   }
   else if (is2xx(statusCode)) return null;
+  else if (retries && outcome === "response") note = t(retries === 1 ? "gateway.why.overloadedFailedOnce" : "gateway.why.overloadedFailed", { n: retries });
   else note = t(httpFailureKey(statusCode));
   return last ? note : t("gateway.why.next", { reason: note });
 }

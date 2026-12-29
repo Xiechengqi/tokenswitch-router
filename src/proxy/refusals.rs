@@ -551,11 +551,16 @@ pub(super) async fn queue_refusal(parts: &Parts, r: &mut Response) -> Option<&'s
 /// Keep the prefix and the stream outside the timeout. The first frame we
 /// cannot inspect (including a read error) still belongs to the caller.
 async fn peek_json(body: &mut Body, limit: usize) -> Option<Value> {
+    let bytes = peek_body(body, limit, Duration::from_secs(1)).await?;
+    Some(serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+pub(super) async fn peek_body(body: &mut Body, limit: usize, timeout: Duration) -> Option<Bytes> {
     use http_body_util::{BodyStream, StreamBody};
 
     let mut stream = BodyStream::new(std::mem::take(body)).fuse();
     let mut bytes = Vec::new();
-    let stop = tokio::time::timeout(Duration::from_secs(1), async {
+    let stop = tokio::time::timeout(timeout, async {
         while let Some(frame) = stream.next().await {
             if let Ok(f) = &frame
                 && let Some(data) = f.data_ref()
@@ -569,12 +574,12 @@ async fn peek_json(body: &mut Body, limit: usize) -> Option<Value> {
         None
     })
     .await;
-    let document =
-        matches!(stop, Ok(None)).then(|| serde_json::from_slice(&bytes).unwrap_or_default());
-    let prefix = (!bytes.is_empty()).then(|| Ok(http_body::Frame::data(Bytes::from(bytes))));
+    let bytes = Bytes::from(bytes);
+    let complete = matches!(stop, Ok(None)).then(|| bytes.clone());
+    let prefix = (!bytes.is_empty()).then(|| Ok(http_body::Frame::data(bytes)));
     let replay = futures_util::stream::iter(prefix.into_iter().chain(stop.ok().flatten()));
     *body = Body::new(StreamBody::new(replay.chain(stream)));
-    document
+    complete
 }
 
 pub(super) fn client(
