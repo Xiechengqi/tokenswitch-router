@@ -748,6 +748,7 @@ async fn experience(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     raw: Bytes,
 ) -> Result<Response> {
+    let received = tokio::time::Instant::now();
     let u = auth::write_session(&s, &h).await?;
     if h.get("x-token-market-consent")
         .and_then(|h| h.to_str().ok())
@@ -766,6 +767,7 @@ async fn experience(
         None
     };
     inference::preview(
+        received,
         s,
         u,
         peer,

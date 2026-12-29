@@ -1049,7 +1049,13 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 Router 收完请求正文后，90 秒内拿到结果就返回原状态码、响应头和正文。仍在等待时，先发 HTTP 200、`Content-Type: application/json`、`Cache-Control: no-store, no-transform`、`X-Accel-Buffering: no` 和一个换行，之后每 15 秒发一个空格和换行。不带 `Content-Length` 或 `Content-Encoding`。工具应读完 JSON 并检查 `error`。成功时接上原 JSON，压缩过的先解压。失败时用原协议的错误结构正常结束，Gemini 的 `error.code` 为实际 HTTP 状态码。正文中途断开时不补写。空白不计首包或进度，不延长正文和总时限。
 
-先发的 200 只用于保持连接。记录、计量、健康、故障、会话和路由结果都看实际回应。工具断开就停止等待，释放占用，记为 `client_left`。流式、图片、视频、音频、Token 计数、模型列表、探测、规则测试、WebSocket 和 Token 市场沿用原规则。
+先发的 200 只用于保持连接。记录、计量、健康、故障、会话和路由结果都看实际回应。工具断开就停止等待，释放占用，记为 `client_left`。直连 Share 和统一网关的流式、图片、视频、音频、Token 计数、模型列表、探测、规则测试和 WebSocket 沿用原规则。
+
+Token 市场的买家 Key 和网页试用也从收完请求正文起算。四种接口的非流式请求按上述方式发送空白。建单前不先发 200，排队或等重启超过 90 秒时，建单后才开始保活。提前响应带上 `x-tokenswitch-order-id` 和已知的删减头。由 Share 转来的请求只由直连或网关保活一次。
+
+Token 市场的 Responses、Chat Completions 和 Messages 流式请求在建单后，若到第 90 秒仍未收到上游响应头，先发 HTTP 200、`Content-Type: text/event-stream` 和一条 `: keepalive\n\n` 注释。响应头发出后，每静默 15 秒发一条注释，收到字节就重新计时。注释只在事件之间发送，终态后停止，不计首字或输出，不延长任何时限。Gemini 流式不发注释，也不提前发 200，因为 Google SDK 从缓冲区开头匹配 `data:`。
+
+Token 市场先发 200 后若请求失败，工具应在 JSON 正文或对应协议的流式错误事件中读取原错误码。提示按 `Accept-Language` 返回，中文为“这次回答没有完成。是否收费以订单 {订单号} 为准：{订单页链接}”，英文为“This answer didn't finish. See order {id} for any charge: {link}”，默认用英文。已经转发部分流后中断时不补错误事件。是否能通过前置代理持续保持连接，仍需在实际域名验证。
 
 #### OpenAI Responses 的持续推理和后台续流
 

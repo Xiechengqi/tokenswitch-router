@@ -23,7 +23,7 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+pub(super) const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// How long to wait for EOF after a terminal. Some upstreams never close.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// How long to look for the end of an answer its buyer already has.
@@ -197,10 +197,24 @@ pub(crate) async fn handle_unboxed(state: ServerState, req: Request) -> Response
     };
     let mut response =
         result.unwrap_or_else(|e| inference_error(&state.config, parts.uri.path(), e));
-    if response.status() != StatusCode::UNAUTHORIZED {
+    if response
+        .extensions()
+        .get::<crate::proxy::long_answer::Open>()
+        .is_none()
+        && response.status() != StatusCode::UNAUTHORIZED
+    {
+        let cache = if response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|h| h == crate::proxy::long_answer::CACHE)
+        {
+            "private, no-store, no-transform"
+        } else {
+            "private, no-store"
+        };
         response.headers_mut().insert(
             header::CACHE_CONTROL,
-            header::HeaderValue::from_static("private, no-store"),
+            header::HeaderValue::from_static(cache),
         );
     }
     response
@@ -292,7 +306,19 @@ async fn api(
     .await
     .map_err(|_| invalid("input timeout"))?
     .map_err(|_| too_large(state))?;
-    execute(state, b, peer, origin, &parts.headers, raw, None, endpoint).await
+    let entry = keep_open::Entry::buyer(state, &parts.headers, tokio::time::Instant::now(), false);
+    purchase(
+        entry,
+        state.clone(),
+        b,
+        peer,
+        origin,
+        parts.headers.clone(),
+        raw,
+        None,
+        endpoint,
+    )
+    .await
 }
 
 fn purchase_endpoint(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<request::Endpoint> {
@@ -329,10 +355,23 @@ pub(crate) async fn continue_share(
         session: None,
         overflow: Some(grant),
     };
-    execute(state, buyer, peer, origin, headers, raw, None, endpoint).await
+    purchase(
+        keep_open::Entry::Share,
+        state.clone(),
+        buyer,
+        peer,
+        origin,
+        headers.clone(),
+        raw,
+        None,
+        endpoint,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn preview(
+    received: tokio::time::Instant,
     state: ServerState,
     session: AuthSession,
     peer: SocketAddr,
@@ -351,7 +390,38 @@ pub(super) async fn preview(
     };
     let origin = crate::client_meta::extract_client_metadata(&h, peer);
     let scope = supplier.map(keys::Scope::supplier);
-    execute(&state, b, peer, origin, &h, body, scope, endpoint).await
+    let entry = keep_open::Entry::buyer(&state, &h, received, true);
+    purchase(entry, state, b, peer, origin, h, body, scope, endpoint).await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn purchase(
+    entry: keep_open::Entry,
+    state: ServerState,
+    b: Buyer,
+    peer: SocketAddr,
+    origin: ClientMetadata,
+    h: HeaderMap,
+    raw: Bytes,
+    scope: Option<keys::Scope>,
+    endpoint: request::Endpoint,
+) -> keep_open::Call {
+    entry.run(move |progress| {
+        Box::pin(async move {
+            execute(
+                &state,
+                b,
+                peer,
+                origin,
+                &h,
+                raw,
+                scope,
+                endpoint,
+                progress.as_deref(),
+            )
+            .await
+        })
+    })
 }
 
 /// The proxy that carries the order applies the same limit.
@@ -523,6 +593,7 @@ async fn execute(
     raw: Bytes,
     scope: Option<keys::Scope>,
     endpoint: request::Endpoint,
+    progress: Option<&keep_open::Progress>,
 ) -> Result<Response> {
     crate::shutdown::mark_inference();
     if raw.len() > max_input(state) {
@@ -951,10 +1022,11 @@ async fn execute(
         }
         Admission::New(a, secret, scope) => (*a, secret, scope),
     };
-    let order = a.order.clone();
-    let mut removed_tools = String::new();
-    let removed_fields = request.dropped.join(",");
-    let mut removed_files = String::new();
+    let order = keep_open::Order::new(api, request.stream, &a.order, request.dropped.join(","));
+    let order = match progress {
+        Some(p) => p.admit(order),
+        None => &order,
+    };
     let plan = Generation {
         search_enabled,
         has_secrets,
@@ -976,45 +1048,16 @@ async fn execute(
     // Once admitted, even a failed request has a durable order the
     // buyer can inspect. Pre-admission errors intentionally have no ID.
     let preview = b.session.is_some();
-    let mut response = forward(
-        state,
-        &b,
-        peer,
-        a,
-        secret,
-        plan,
-        &mut removed_files,
-        &mut removed_tools,
-    )
-    .await
-    .unwrap_or_else(|error| {
-        let error = request_error(error);
-        if preview {
-            return error.into_response();
-        }
-        inference_error(&state.config, &api.path(&model, false), error)
-    });
-    response
-        .headers_mut()
-        .insert("x-tokenswitch-order-id", order.parse().unwrap());
-    if response.status().is_server_error() {
-        // SDKs may otherwise create a second order when the first one's
-        // execution is unknown. The buyer can inspect the original ID.
-        response
-            .headers_mut()
-            .insert("x-should-retry", header::HeaderValue::from_static("false"));
-    }
-    for (name, value) in [
-        ("x-tokenswitch-removed-tools", removed_tools),
-        ("x-tokenswitch-removed-fields", removed_fields),
-        ("x-tokenswitch-removed-files", removed_files),
-    ] {
-        if !value.is_empty()
-            && let Ok(value) = value.parse()
-        {
-            response.headers_mut().insert(name, value);
-        }
-    }
+    let mut response = forward(state, &b, peer, a, secret, plan, order)
+        .await
+        .unwrap_or_else(|error| {
+            let error = request_error(error);
+            if preview {
+                return error.into_response();
+            }
+            inference_error(&state.config, &api.path(&model, false), error)
+        });
+    order.add_headers(&mut response);
     Ok(response)
 }
 
@@ -1045,8 +1088,7 @@ async fn forward(
     mut a: Attempt,
     secret: String,
     plan: Generation,
-    removed_files: &mut String,
-    removed_tools: &mut String,
+    order: &keep_open::Order,
 ) -> Result<Response> {
     let Generation {
         search_enabled,
@@ -1134,7 +1176,7 @@ async fn forward(
         );
         let mut doc = input.for_account(a.foreign_items);
         let searching = a.offer.search.is_some();
-        *removed_tools = input
+        let removed_tools = input
             .removed
             .iter()
             .filter(|s| !searching || !s.starts_with("web_search"))
@@ -1142,11 +1184,12 @@ async fn forward(
             .collect::<Vec<_>>()
             .join(",");
         let (removed, sent_pdf) = input.prepare_files(&mut doc, binding.supplier());
-        *removed_files = if removed > 0 {
+        let removed_files = if removed > 0 {
             removed.to_string()
         } else {
             String::new()
         };
+        order.removed(removed_tools, removed_files);
         if api == Api::Responses {
             doc["prompt_cache_key"] = json!(scope);
         }
@@ -2041,6 +2084,213 @@ pub(crate) mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn live_order() -> (ServerState, Attempt) {
+        let state = market_state();
+        let a = {
+            let mut c = state.store.conn.lock().await;
+            *c = fixtures::memory(500);
+            fixtures::live_attempt(&c)
+        };
+        (state, a)
+    }
+
+    fn test_entry(state: &ServerState) -> keep_open::Entry {
+        keep_open::Entry::buyer(state, &HeaderMap::new(), tokio::time::Instant::now(), true)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_either_side_of_200_releases_hold_and_seller() {
+        for committed in [false, true] {
+            let (state, a) = live_order().await;
+            let order = a.order.clone();
+            let store = state.store.clone();
+            let mut call = test_entry(&state).run(move |progress| {
+                Box::pin(async move {
+                    let _guard = Running::new(&store, &a.order);
+                    progress.unwrap().admit(keep_open::Order::new(
+                        Api::Responses,
+                        false,
+                        &a.order,
+                        String::new(),
+                    ));
+                    std::future::pending().await
+                })
+            });
+            assert!(futures_util::poll!(&mut call).is_pending());
+            if committed {
+                let r = call.await.unwrap();
+                assert_eq!(r.status(), 200);
+                drop(r);
+            } else {
+                tokio::time::advance(Duration::from_secs(89)).await;
+                drop(call);
+            }
+            assert!(!RUNNING.lock().unwrap().contains_key(&order));
+            tokio::task::yield_now().await;
+            let c = state.store.conn.lock().await;
+            let closed:bool=c.query_row("SELECT status='interrupted' AND reason='downstream_closed' AND paid_units=0
+                AND NOT EXISTS(SELECT 1 FROM token_market_attempts WHERE order_id=?1 AND finished_ms IS NULL)
+                FROM token_market_orders WHERE id=?1",params![order],|r|r.get(0)).unwrap();
+            assert!(closed);
+            assert_eq!(
+                crate::market_wallet::wallet_snapshot_tx(&c, "b")
+                    .unwrap()
+                    .held_units,
+                0
+            );
+            drop(c);
+            let _ = std::fs::remove_file(&state.config.database.path);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_results_use_one_order_and_only_real_success_captures_the_hold() {
+        use crate::market_wallet::wallet_snapshot_tx;
+        for status in [200, 429, 502] {
+            let (state, mut a) = live_order().await;
+            let before = wallet_snapshot_tx(&*state.store.conn.lock().await, "b").unwrap();
+            let order = a.order.clone();
+            let store = state.store.clone();
+            let generation = state.dashboard_cache.generation();
+            let r=test_entry(&state).run(move |progress| Box::pin(async move {
+                let mut guard=Running::new(&store,&a.order);
+                progress.unwrap().admit(keep_open::Order::new(Api::Responses,false,&a.order,String::new()));
+                tokio::time::sleep(Duration::from_secs(100)).await;
+                if status!=200 {
+                    let error=reply(status,"rate_limit_exceeded",json!({"message":"private upstream"}));
+                    let verdict=classify(error,true,true,now()+2000).await;
+                    let c=store.conn.lock().await;
+                    scheduler::finish_tx(&c,&a.id,verdict.effect,verdict.reason,Some(status),0,now())?;
+                    if !verdict.retry {
+                        billing::settle_tx(&c,&a.order,Outcome::Failed(verdict.reason),now())?;
+                        guard.settled();
+                        return Ok(inactive().into_response());
+                    }
+                    let mut other=a.offer.clone();
+                    other.pool="other".into();
+                    other.share="other".into();
+                    a=scheduler::allocate_tx(&c,&a.order,&[other],None,now(),&|_| Ok(true))?;
+                    c.execute("UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",params![a.id,now()])?;
+                }
+                let data=json!({"status":"completed","model":a.model,"output":[{"type":"message","content":[{"text":"ok"}]}],
+                    "usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":1000}});
+                let mut obs=delivery::Observer::new(Api::Responses);
+                assert!(obs.document(data.to_string().as_bytes()));
+                delivered(&store,&a,&obs,usage_check::Input::new(&json!({}))).await?;
+                guard.settled();
+                let c=store.conn.lock().await;
+                fixtures::receipt(&c,&a,1,1000,now());
+                evidence::settle(&c,&a.order,now()+900_000)?;
+                Ok(Json(data).into_response())
+            })).await.unwrap();
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.headers()["x-tokenswitch-order-id"], order);
+            assert_eq!(state.dashboard_cache.generation(), generation);
+            let v = payload(r).await;
+            let success = status != 502;
+            assert_eq!(v["status"] == "completed", success);
+            assert_eq!(
+                state.dashboard_cache.generation(),
+                generation + u64::from(success)
+            );
+            let c = state.store.conn.lock().await;
+            let (paid,attempts,settlements):(i64,i64,i64)=c.query_row(
+                "SELECT paid_units,(SELECT count(*) FROM token_market_attempts),
+                (SELECT count(*) FROM token_market_audit WHERE action='settle') FROM token_market_orders WHERE id=?1",
+                params![order],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(attempts, if status == 429 { 2 } else { 1 });
+            assert_eq!(settlements, 1);
+            assert_eq!(paid > 0, success);
+            let after = wallet_snapshot_tx(&c, "b").unwrap();
+            assert_eq!(before.posted_units - after.posted_units, paid);
+            assert_eq!(after.held_units, 0);
+            drop(c);
+            let _ = std::fs::remove_file(&state.config.database.path);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn comments_do_not_move_first_text_usage_or_the_upstream_idle_timeout() {
+        let mut observations = Vec::new();
+        for comments in [false, true] {
+            let (state, a) = live_order().await;
+            let store = state.store.clone();
+            let id = a.order.clone();
+            let entry = if comments {
+                test_entry(&state)
+            } else {
+                keep_open::Entry::Share
+            };
+            let text = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"a\",\"output_index\":0,\"delta\":\"hi\"}\n\n";
+            let upstream = Body::from_stream(async_stream::stream! {
+                tokio::time::sleep(Duration::from_secs(21)).await;
+                yield Ok(Bytes::from_static(text.as_bytes()));
+                tokio::time::sleep(Duration::from_secs(35)).await;
+                yield Err(std::io::Error::other("upstream idle"));
+            });
+            let start = tokio::time::Instant::now();
+            let r = entry
+                .run(move |progress| {
+                    Box::pin(async move {
+                        if let Some(p) = progress {
+                            p.admit(keep_open::Order::new(
+                                Api::Responses,
+                                true,
+                                &a.order,
+                                String::new(),
+                            ));
+                        }
+                        let guard = Running::new(&store, &a.order);
+                        Ok(relay(
+                            store,
+                            a,
+                            upstream,
+                            guard,
+                            now() + 600_000,
+                            usage_check::Input::new(&json!({})),
+                        ))
+                    })
+                })
+                .await
+                .unwrap();
+            let mut body = r.into_body().into_data_stream();
+            let checkpoint = |c: &Connection| {
+                c.query_row(
+                "SELECT output_ms IS NOT NULL,output_estimate,measured FROM token_market_attempts
+                 JOIN token_market_contracts USING(order_id) WHERE order_id=?1",params![id],
+                |r| Ok((r.get::<_,bool>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?))).unwrap()
+            };
+            if comments {
+                assert_eq!(body.next().await.unwrap().unwrap(), ": keepalive\n\n");
+                assert_eq!(
+                    checkpoint(&*state.store.conn.lock().await),
+                    (false, 0, None)
+                );
+            }
+            assert_eq!(body.next().await.unwrap().unwrap(), text);
+            assert_eq!(start.elapsed().as_secs(), 21);
+            let measured = checkpoint(&*state.store.conn.lock().await);
+            assert!(measured.0 && measured.1 > 0);
+            if comments {
+                for _ in 0..2 {
+                    assert_eq!(body.next().await.unwrap().unwrap(), ": keepalive\n\n");
+                }
+            }
+            assert!(body.next().await.is_none());
+            assert_eq!(start.elapsed().as_secs(), 56);
+            let c = state.store.conn.lock().await;
+            assert_eq!(checkpoint(&c), measured);
+            observations.push(measured);
+            let interrupted:bool=c.query_row(
+                "SELECT reason='stream_error' AND paid_units=0 FROM token_market_orders WHERE id=?1",
+                params![id],|r|r.get(0)).unwrap();
+            assert!(interrupted);
+            drop(c);
+            let _ = std::fs::remove_file(&state.config.database.path);
+        }
+        assert_eq!(observations[0], observations[1]);
     }
 
     #[tokio::test(start_paused = true)]
