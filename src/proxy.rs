@@ -3789,8 +3789,20 @@ fn model_route_cooldown_response(
     parts: &axum::http::request::Parts,
     target: &str,
     cooldown: crate::route_breaker::Cooldown,
+    retry: u64,
+    limit: Option<Option<i64>>,
 ) -> Response {
-    let retry = cooldown.remaining_secs.max(1);
+    let mut details = serde_json::json!({
+        "targetShareId": target,
+        "reason": "breaker_open",
+        "scope": cooldown.scope,
+        "cause": cooldown.reason,
+        "window": cooldown.window,
+        "retryAfterSeconds": retry,
+    });
+    if let Some(Some(at)) = limit {
+        details["resumesAt"] = at.into();
+    }
     let mut response = refusals::target(
         parts,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -3799,19 +3811,14 @@ fn model_route_cooldown_response(
             "Gateway {} cooldown ({}). Retry in {retry}s.",
             cooldown.scope, cooldown.reason
         ),
-        serde_json::json!({
-            "targetShareId": target,
-            "reason": "breaker_open",
-            "scope": cooldown.scope,
-            "cause": cooldown.reason,
-            "window": cooldown.window,
-            "retryAfterSeconds": retry,
-        }),
-        refusals::Cause::Unavailable,
+        details,
+        limit.map_or(refusals::Cause::Unavailable, refusals::Cause::Limited),
     );
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from(retry));
+    let headers = response.headers_mut();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from(retry));
+    if limit.flatten().is_some() && retry > refusals::RETRY_SOON.as_secs() {
+        headers.insert("x-should-retry", HeaderValue::from_static("false"));
+    }
     response
 }
 
@@ -4054,11 +4061,21 @@ async fn execute_resolved_model_route(
                         return None;
                     }
                 }
-                Some((id, c))
+                let limit = match reasons.get(id) {
+                    Some(refusals::Cause::Limited(at)) => Some(*at),
+                    _ => None,
+                };
+                let until = limit.flatten().map_or(0, |at| {
+                    (at - Utc::now().timestamp_millis() + 999).max(0) as u64 / 1000
+                });
+                Some((id, c, c.remaining_secs.max(until).max(1), limit))
             })
-            .min_by_key(|(_, c)| c.remaining_secs);
-        wait.map(|(id, c)| (model_route_cooldown_response(&parts, id, c), None, None))
-            .or(original)
+            .min_by_key(|&(_, _, retry, _)| retry);
+        wait.map(|(id, c, retry, limit)| {
+            let response = model_route_cooldown_response(&parts, id, c, retry, limit);
+            (response, None, None)
+        })
+        .or(original)
     };
     // Direct returns may never have looked up a skipped Share. Read only
     // reported account state, never a purchase grant.
@@ -4688,6 +4705,18 @@ async fn execute_resolved_model_route(
                 last_response = Some((response, id.clone(), attempt.position));
             }
         }
+    }
+    if busy.is_none() && pending.is_none() && last_response.is_none() {
+        let waits: Vec<_> = trace
+            .iter()
+            .filter(|a| a.outcome == "breaker_open")
+            .map(|a| a.target_share_id.as_str())
+            .filter(|id| !inactive.contains(id))
+            .filter_map(|id| Some((id, cooldown(id)?)))
+            .filter(|(_, c)| !matches!(c.reason, "offline" | "unauthorized"))
+            .map(|(id, c)| (id, c.remaining_secs))
+            .collect();
+        Box::pin(refusals::note_limits(state, &parts, &mut reasons, &waits)).await;
     }
     let (mut response, target_share_id, position) = if let Some((response, target, position)) = busy
     {
