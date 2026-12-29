@@ -1,3 +1,4 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { crc32 } from "node:zlib";
