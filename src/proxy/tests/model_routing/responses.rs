@@ -354,6 +354,24 @@ async fn balanced_session_sticks_across_turns() {
 }
 
 #[tokio::test]
+async fn only_a_parentless_turn_can_move_after_an_http_model_refusal() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    let mut request = json!({"type":"response.create","model":"test","input":"missing-model"});
+    send(&mut ws, request.clone()).await;
+    assert_eq!(event(&mut ws).await["type"], "response.created");
+    assert_eq!(event(&mut ws).await["type"], "response.completed");
+    assert_eq!(f.counts(), [1, 1, 0, 0, 0, 0]);
+
+    request["previous_response_id"] = json!("resp_ok");
+    send(&mut ws, request).await;
+    let error = event(&mut ws).await;
+    assert_eq!(error["status"], 404);
+    assert_eq!(error["error"]["code"], "model_not_found");
+    assert_eq!(f.counts(), [1, 2, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn websocket_ambiguous_failure_is_not_replayed() {
     let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let (mut ws, upgrade) = connect_async(endpoint(&mut f, true).await).await.unwrap();

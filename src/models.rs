@@ -2420,6 +2420,25 @@ pub(crate) fn is_devin_request_rejection(code: &str) -> bool {
     )
 }
 
+/// Shared by the gateway and the Token market. Each decides when it can retry.
+pub(crate) fn is_model_denied_code(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_model"
+            | "model_not_found"
+            | "model_not_supported"
+            | "model_access_denied"
+            | "model_not_in_accessible_catalog"
+    )
+}
+
+pub(crate) fn is_codex_model_denied(status: u16, document: &Value) -> bool {
+    status == 400
+        && document["detail"].as_str().is_some_and(|s| {
+            s.ends_with("model is not supported when using Codex with a ChatGPT account.")
+        })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImageSummary {

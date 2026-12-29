@@ -327,6 +327,113 @@ pub(super) fn tools(status: StatusCode, headers: &HeaderMap) -> bool {
             .is_some_and(|v| v == TOOLS)
 }
 
+fn model_error_status(status: u16) -> bool {
+    matches!(status, 400 | 403 | 404 | 422)
+}
+
+pub(super) fn model_denied(status: u16, header: Option<&str>, body: &Value) -> bool {
+    use crate::models::{is_codex_model_denied, is_devin_request_rejection, is_model_denied_code};
+    use crate::request_moderation::feedback::Signal;
+
+    let error = &body["error"];
+    let codes = [
+        header,
+        error["code"].as_str(),
+        body["code"].as_str(),
+        error["subreason"].as_str(),
+    ];
+    if !model_error_status(status)
+        || Signal::event(body, None).is_some()
+        || codes.into_iter().flatten().any(|code| {
+            matches!(code, TOOLS | overflow::CODE | "request_rejected")
+                || is_devin_request_rejection(code)
+                || Signal::code(code).is_some()
+        })
+    {
+        return false;
+    }
+    // OpenAI sends `"param": null` with model_not_found.
+    if (error["param"].is_null() || error["param"] == "model")
+        && codes.into_iter().flatten().any(is_model_denied_code)
+    {
+        return true;
+    }
+    let message = error["message"].as_str().unwrap_or_default();
+    is_codex_model_denied(status, body)
+        || status == 404 && error["type"] == "not_found_error" && message.starts_with("model:")
+        || status == 404
+            && error["status"] == "NOT_FOUND"
+            && message.starts_with("models/")
+            && message.contains("is not found for API version")
+}
+
+pub(super) async fn no_model(parts: &Parts, r: &mut Response) -> bool {
+    const LIMIT: usize = 64 * 1024;
+    let status = r.status();
+    let headers = r.headers();
+    if !model_error_status(status.as_u16())
+        || !is_llm_inference_request(&parts.method, parts.uri.path())
+        || headers.contains_key(header::CONTENT_ENCODING)
+        || headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|len| len > LIMIT as u64)
+    {
+        return false;
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|mime| {
+            let mime = mime.trim().to_ascii_lowercase();
+            mime == "application/json"
+                || mime.starts_with("application/") && mime.ends_with("+json")
+        });
+    let body = if json {
+        let Some(body) = peek_json(r.body_mut(), LIMIT).await else {
+            return false;
+        };
+        body
+    } else {
+        Value::Null
+    };
+    model_denied(
+        status.as_u16(),
+        share_error_code(status, r.headers()),
+        &body,
+    )
+}
+
+/// Keep the prefix and the stream outside the timeout. The first frame we
+/// cannot inspect (including a read error) still belongs to the caller.
+async fn peek_json(body: &mut Body, limit: usize) -> Option<Value> {
+    use http_body_util::{BodyStream, StreamBody};
+
+    let mut stream = BodyStream::new(std::mem::take(body)).fuse();
+    let mut bytes = Vec::new();
+    let stop = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(frame) = stream.next().await {
+            if let Ok(f) = &frame
+                && let Some(data) = f.data_ref()
+                && data.len() <= limit - bytes.len()
+            {
+                bytes.extend_from_slice(data);
+            } else {
+                return Some(frame);
+            }
+        }
+        None
+    })
+    .await;
+    let document =
+        matches!(stop, Ok(None)).then(|| serde_json::from_slice(&bytes).unwrap_or_default());
+    let prefix = (!bytes.is_empty()).then(|| Ok(http_body::Frame::data(Bytes::from(bytes))));
+    let replay = futures_util::stream::iter(prefix.into_iter().chain(stop.ok().flatten()));
+    *body = Body::new(StreamBody::new(replay.chain(stream)));
+    document
+}
+
 pub(super) fn client(
     r: Response,
     parts: &Parts,
@@ -394,18 +501,17 @@ pub(super) fn summarize(
     for a in trace.iter().filter(|a| a.outcome != "budget_exhausted") {
         hint.total += 1;
         if hint.total <= 3 {
-            let cause =
-                reasons
-                    .get(&a.target_share_id)
-                    .copied()
-                    .unwrap_or_else(|| match a.outcome {
-                        "offline" => Cause::Offline(false),
-                        "unauthorized" | "app_unavailable" => Cause::Access,
-                        "busy" => Cause::Busy,
-                        "model_blocked" => Cause::Blocked,
-                        "response" => Cause::Http(a.status_code.unwrap_or(503)),
-                        _ => Cause::Unavailable,
-                    });
+            let cause = Some(Cause::Blocked)
+                .filter(|_| a.reason == Some("no_model"))
+                .or_else(|| reasons.get(&a.target_share_id).copied())
+                .unwrap_or_else(|| match a.outcome {
+                    "offline" => Cause::Offline(false),
+                    "unauthorized" | "app_unavailable" => Cause::Access,
+                    "busy" => Cause::Busy,
+                    "model_blocked" => Cause::Blocked,
+                    "response" => Cause::Http(a.status_code.unwrap_or(503)),
+                    _ => Cause::Unavailable,
+                });
             hint.attempts.push((a.target_share_id.clone(), cause));
         }
     }

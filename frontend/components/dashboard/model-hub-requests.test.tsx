@@ -67,6 +67,7 @@ for (const locale of ["en", "zh-CN"] as const) {
   test(`${locale}: reasons override HTTP, old and unknown values fall back to HTTP`, () => {
     const cases: [Partial<ModelRouteAttempt>, string, string][] = [
       [{ reason: "tools", statusCode: 403 }, "不提供请求里的内置工具", "Doesn't include the built-in tools in this request"],
+      [{ reason: "no_model", statusCode: 404 }, "没有这个模型", "Doesn't have this model"],
       [{ reason: "rejected", statusCode: 400 }, "请求被上游拒绝，换 Share 也可能一样", "Refused upstream; another Share may refuse it too"],
       [{ reason: "own_limit", statusCode: 409 }, "你同时发的请求太多", "Too many of your requests at once"],
       [{ reason: "busy", statusCode: 429 }, "正忙，没有空位", "Busy, no free slot"],

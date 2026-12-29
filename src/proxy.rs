@@ -4207,20 +4207,31 @@ async fn execute_resolved_model_route(
             continued_search |= !queue.is_empty();
             continue;
         }
+        let transport = response.extensions().get::<TunnelFailure>().is_some();
+        let no_model = did_forward
+            && !transport
+            && attempt.reason.is_none()
+            && refusals::no_model(&parts, &mut response).await;
+        if no_model {
+            attempt.reason = Some("no_model");
+        }
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
-        // A lost HTTP response does not prove that the selected Client
-        // did not write a create. Never replay an ambiguous WS submission.
-        let failoverable = !request_rejected
-            && !(socket_turn.is_some() && did_forward)
-            && model_route_status_is_failoverable(status);
-        // Missing headers affect preference only, never either breaker.
-        let transport = response.extensions().get::<TunnelFailure>().is_some();
-        let (target_outcome, route_outcome) = if transport || router_timeout || tools || quota {
-            (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
+        // Only an explicit HTTP model refusal can move a dispatched WS turn.
+        // A parent still belongs to the original upstream.
+        let failoverable = if no_model {
+            socket_turn.is_none_or(|turn| !turn.parent)
         } else {
-            model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
+            !request_rejected
+                && !(socket_turn.is_some() && did_forward)
+                && model_route_status_is_failoverable(status)
         };
+        let (target_outcome, route_outcome) =
+            if transport || router_timeout || tools || quota || no_model {
+                (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
+            } else {
+                model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
+            };
         let mut target_outcome = if app_type == "claude" {
             scoped_rate_limit(target_outcome, response.extensions().get())
         } else {
