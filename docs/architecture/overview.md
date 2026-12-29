@@ -621,7 +621,7 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 
 ## 10. 自升级
 
-运维「服务与版本」的「最新二进制」查询失败时显示简短提示。原始错误和 HTTP 状态码保留在默认收起的「详情」中。
+运维「服务与版本」的「最新版本」查询失败时显示简短提示。原始错误和 HTTP 状态码保留在默认收起的「详情」中。
 
 `src/admin/upgrade.rs` 实现进程自替换:
 
@@ -634,6 +634,10 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 7. 新实例核对实际运行的 `/proc/self/exe` SHA-256，HTTP/SSH 启动且数据库健康后才确认成功
 
 `src/admin/upgrade_task.rs` 将最近任务及最多 1000 条有序日志原子写入 `data_dir/upgrade/current.json`；broadcast 仅唤醒 SSE，快照和序号负责重放与补发。Operations 在版本卡下方显示固定高度的浅色面板，刷新恢复，结果须手动关闭。准备／下载／校验／哈希可中断，取消接受与进入安装共用同一状态锁；安装和重启不可中断。升级、重启、回滚共用服务操作锁。journal 故障隔离维护操作，不阻塞 Router 启动；替换后失败保留实际安装状态和备份，不自动回滚数据库。旧深色弹窗、断线就解锁和 health HTTP 200 就自动刷新升级页的逻辑已移除。[完整设计、协议和验证范围](../operations/router-upgrade-progress-and-cancellation.md)
+
+升级可能改变数据库结构，旧程序未必还能启动。公开的 `GET /v1/admin/version` 仅为管理员预查 `.bak`，可选的 `rollback` 给出状态和能读到的目标构建信息。页面仅在 `ready` 且服务空闲时允许两步确认。预查结果按备份修改时间和大小在进程内复用，最多等 3 秒，未完成时后台继续检查。
+
+执行回滚时持有服务操作锁，每次重新运行备份的 `--help` 和只读 `check-db`（30 秒），不使用预查结果。检查通过后才互换程序和备份并安排重启。数据库不兼容或无法确认时返回 409，保留两个文件原样，释放锁并记录 `service.rollback_refused`。回滚只替换程序，不还原数据库。
 
 ### Client 重启、关闭、卸载与下架
 

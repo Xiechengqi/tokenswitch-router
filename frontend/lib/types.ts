@@ -2311,6 +2311,13 @@ export type RouterUpgradeTask = {
   idleWait?: RouterUpgradeIdleWait | null;
 };
 
+export type RouterRollback = {
+  state: "ready" | "incompatible" | "check_failed" | "missing";
+  version?: string;
+  commit?: string;
+  buildTime?: string;
+};
+
 export type VersionResponse = {
   version: string;
   commit: string;
@@ -2318,6 +2325,7 @@ export type VersionResponse = {
   binaryPath: string;
   rollbackPath: string;
   rollbackAvailable: boolean;
+  rollback?: RouterRollback;
   uptimeSecs: number;
   service: {
     manager: "systemd" | "nohup";
