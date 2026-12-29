@@ -2,6 +2,7 @@
 //! never its shared payload, owner identity, or background refresh machinery.
 use super::*;
 
+pub(crate) const V2: &str = "application/vnd.tokenswitch.zen-observations.v2+json";
 const PATH: &str = "/_share-router/zen-observations";
 static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
@@ -65,7 +66,62 @@ fn changed() -> AppError {
 // In particular no free-form error, raw client identifier or session can pass.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Diagnostics {
+    reason: Option<String>,
+    wire: Option<String>,
+    runtime_ms: Option<u64>,
+    queue_ms: Option<u64>,
+    headers_ms: Option<u64>,
+    first_output_ms: Option<u64>,
+    total_ms: Option<u64>,
+}
+
+impl Diagnostics {
+    fn valid(&self) -> bool {
+        matches!(
+            self.wire.as_deref(),
+            None | Some("messages" | "chat" | "responses")
+        ) && matches!(
+            self.reason.as_deref(),
+            None | Some(
+                "usage_type"
+                    | "usage_alias"
+                    | "usage_cache"
+                    | "usage_reasoning"
+                    | "usage_total"
+                    | "usage_snapshot"
+                    | "usage_overflow"
+                    | "context_limit"
+                    | "parameter_rejected"
+                    | "tool_conflict"
+                    | "unsupported_event"
+                    | "empty_answer"
+                    | "stream_timeout"
+                    | "reasoning_only"
+                    | "missing_terminal"
+            )
+        ) && [
+            self.runtime_ms,
+            self.queue_ms,
+            self.headers_ms,
+            self.first_output_ms,
+            self.total_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|n| n <= 86_400_000)
+            && self
+                .first_output_ms
+                .zip(self.total_ms)
+                .is_none_or(|(first, total)| first <= total)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Observation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<Diagnostics>,
     at_ms: i64,
     client: String,
     version: Option<String>,
@@ -161,7 +217,15 @@ struct Snapshot {
 
 fn validate(bytes: &[u8], query: &ZenQuery) -> Result<Value, AppError> {
     let data: Snapshot = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
-    if data.version != 1
+    if !matches!(data.version, 1 | 2)
+        || data.observations.iter().any(|row| match &row.diagnostics {
+            None => false,
+            Some(d) => {
+                data.version != 2
+                    || !d.valid()
+                    || (row.outcome == "completed" && d.reason.is_some())
+            }
+        })
         || data.window_ms != 600_000
         || data.model != query.model
         || data.app != query.app
@@ -210,6 +274,7 @@ impl AppStore {
         id: &str,
         actor: &str,
         q: ZenQuery,
+        diagnostics_v2: bool,
     ) -> Result<Value, AppError> {
         if !q.valid() {
             return Err(AppError::BadRequest("Invalid Zen scope".into()));
@@ -236,6 +301,14 @@ impl AppStore {
             .map_err(|_| unavailable())?;
         let request = client
             .post(format!("{}{PATH}", config.tunnel_url(&key.domain)))
+            .header(
+                "accept",
+                if diagnostics_v2 {
+                    V2
+                } else {
+                    "application/json"
+                },
+            )
             .header("content-type", "application/json");
         let mut response =
             authorize_control_request(request, "POST", PATH, &key.installation, &secret, &body)
@@ -262,6 +335,9 @@ impl AppStore {
             bytes.extend_from_slice(&chunk);
         }
         let data = validate(&bytes, &q)?;
+        if !diagnostics_v2 && data["version"] != 1 {
+            return Err(unavailable());
+        }
         if self.zen_key(id, actor, &q).await? != key {
             return Err(changed());
         }
@@ -301,6 +377,26 @@ mod tests {
         }]});
         let check = |value: &Value| validate(&serde_json::to_vec(value).unwrap(), &q);
         assert!(check(&sample).is_ok());
+        let mut rich = sample.clone();
+        rich["observations"][0]["diagnostics"] =
+            json!({"wire":"chat","firstOutputMs":100,"totalMs":125});
+        assert!(check(&rich).is_err());
+        rich["version"] = json!(2);
+        assert!(check(&rich).is_ok());
+        rich["observations"][0]["outcome"] = json!("stream_error");
+        rich["observations"][0]["diagnostics"]["reason"] = json!("usage_alias");
+        assert!(check(&rich).is_ok());
+        for (key, value) in [
+            ("reason", json!("private")),
+            ("wire", json!("private")),
+            ("unknown", json!("private")),
+            ("totalMs", json!(99)),
+            ("headersMs", json!(86400001)),
+        ] {
+            let mut bad = rich.clone();
+            bad["observations"][0]["diagnostics"][key] = value;
+            assert!(check(&bad).is_err(), "{key}");
+        }
         for (name, value) in [
             ("modelCheck", json!("mismatch")),
             ("attempts", json!(0)),

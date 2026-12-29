@@ -15,10 +15,21 @@ export type ZenObservation = {
   waitUntilMs: number | null;
   firstTokenMs: number | null;
   retryable: boolean | null;
+  diagnostics?: {
+    wire: "chat" | "responses" | "messages" | null;
+    reason: "usage_type" | "usage_alias" | "usage_cache" | "usage_reasoning" | "usage_total"
+      | "usage_snapshot" | "usage_overflow" | "context_limit" | "parameter_rejected"
+      | "tool_conflict" | "unsupported_event" | "empty_answer" | "stream_timeout" | "reasoning_only" | "missing_terminal" | null;
+    runtimeMs: number | null;
+    queueMs: number | null;
+    headersMs: number | null;
+    firstOutputMs: number | null;
+    totalMs: number | null;
+  };
 };
 
 export type ZenSnapshot = {
-  version: 1;
+  version: 1 | 2;
   model: string;
   app: "codex" | "claude";
   windowMs: number;
@@ -28,7 +39,7 @@ export type ZenSnapshot = {
 // Absence of evidence is distinct from a failed request and from an older
 // Client that does not provide the private endpoint at all.
 export function zenHistory(snapshot: ZenSnapshot, app: string, model: string, now: number) {
-  if (snapshot?.version !== 1 || snapshot.model !== model || snapshot.app !== app ||
+  if ((snapshot?.version !== 1 && snapshot?.version !== 2) || snapshot.model !== model || snapshot.app !== app ||
       snapshot.windowMs !== 600_000 || !Array.isArray(snapshot.observations)) return null;
   return snapshot.observations
     .filter(item => item?.atMs > now - snapshot.windowMs && item.atMs <= now + 60_000)
