@@ -249,6 +249,7 @@ export default {
  "gateway.why.failed": "失败",
  "gateway.why.firstByte": "首包 {first} 秒，共 {total} 秒",
  "gateway.why.fixedModel": "它固定用 {model} 回答，不是请求的模型。",
+ "gateway.why.history": "打不开这段对话",
  "gateway.why.http.error": "出错",
  "gateway.why.http.limited": "频率受限",
  "gateway.why.http.notAccepted": "请求不被接受",

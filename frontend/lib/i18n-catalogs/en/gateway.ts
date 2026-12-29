@@ -249,6 +249,7 @@ export default {
  "gateway.why.failed": "Failed",
  "gateway.why.firstByte": "First response after {first} s, {total} s in total",
  "gateway.why.fixedModel": "It always answers with {model}, not the requested model.",
+ "gateway.why.history": "Can't open this conversation",
  "gateway.why.http.error": "Error",
  "gateway.why.http.limited": "Rate limited",
  "gateway.why.http.notAccepted": "Request not accepted",

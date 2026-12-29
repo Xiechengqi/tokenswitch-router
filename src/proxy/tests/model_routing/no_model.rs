@@ -2,6 +2,10 @@ use super::*;
 use serde_json::json;
 
 const MISSING: &str = " {\"error\": {\"code\": \"model_not_found\"}}\n";
+const ENCRYPTED: &str =
+    r#"{"error":{"code":"invalid_encrypted_content","message":"private error"}}"#;
+const UNREADABLE: &str =
+    r#"{"code":"conversation_history_unreadable","message":"Start a new conversation."}"#;
 const CODEX: &str =
     r#"{"detail":"The 'm' model is not supported when using Codex with a ChatGPT account."}"#;
 const LAST: &str = "{ \"code\": \"invalid_model\", \"message\": \"缺少模型\" }\r\n";
@@ -105,7 +109,12 @@ fn only_explicit_model_refusals_match() {
     }
 }
 
-async fn fixture(status: StatusCode, body: &'static str, backup: StatusCode) -> QueueFixture {
+async fn fixture(
+    status: StatusCode,
+    body: &'static str,
+    code: Option<&'static str>,
+    backup: StatusCode,
+) -> QueueFixture {
     let mut statuses = [backup; 6];
     statuses[0] = status;
     let mut headers = HeaderMap::new();
@@ -114,6 +123,9 @@ async fn fixture(status: StatusCode, body: &'static str, backup: StatusCode) -> 
         "application/json; charset=utf-8".parse().unwrap(),
     );
     headers.insert("x-fixture", "primary".parse().unwrap());
+    if let Some(code) = code {
+        headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+    }
     let second = if backup.is_success() { "{}" } else { LAST };
     QueueFixture::with_responses([true; 6], statuses, headers, body, Some(second)).await
 }
@@ -131,11 +143,25 @@ async fn assert_neutral(f: &QueueFixture) {
 
 #[tokio::test]
 async fn the_backup_answers_and_keeps_the_session() {
-    for (status, body) in [
-        (StatusCode::NOT_FOUND, MISSING),
-        (StatusCode::BAD_REQUEST, CODEX),
+    for (status, body, code, reason) in [
+        (StatusCode::NOT_FOUND, MISSING, None, "no_model"),
+        (StatusCode::BAD_REQUEST, CODEX, None, "no_model"),
+        (StatusCode::BAD_REQUEST, ENCRYPTED, None, "history"),
+        (
+            StatusCode::BAD_REQUEST,
+            "{}",
+            Some("invalid_encrypted_content"),
+            "history",
+        ),
+        (StatusCode::BAD_REQUEST, UNREADABLE, None, "history"),
+        (
+            StatusCode::BAD_REQUEST,
+            MISSING,
+            Some("conversation_history_unreadable"),
+            "history",
+        ),
     ] {
-        let f = fixture(status, body, StatusCode::OK).await;
+        let f = fixture(status, body, code, StatusCode::OK).await;
         let call = || f.request_in_session(Some("same-session"));
         let r = call().await;
         assert_eq!(r.status(), 200);
@@ -151,11 +177,72 @@ async fn the_backup_answers_and_keeps_the_session() {
             .pop()
             .unwrap();
         assert!(event.continued_search);
-        assert_eq!(event.attempts[0].reason, Some("no_model"));
+        assert_eq!(event.attempts[0].reason, Some(reason));
         assert_eq!(event.attempts[1].reason, None);
         assert_neutral(&f).await;
         assert_eq!(call().await.status(), 200);
         assert_eq!(f.counts(), [1, 2, 0, 0, 0, 0]);
+    }
+}
+
+#[tokio::test]
+async fn exhausted_history_refusals_keep_the_last_clients_response_and_legacy_hint() {
+    for last in [ENCRYPTED, UNREADABLE] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        headers.insert("x-fixture", "primary".parse().unwrap());
+        let f = QueueFixture::with_responses(
+            [true; 6],
+            [StatusCode::BAD_REQUEST; 6],
+            headers,
+            ENCRYPTED,
+            Some(last),
+        )
+        .await;
+        let r = f.request().await;
+        assert_eq!(r.status(), 400);
+        assert!(!r.headers().contains_key("x-fixture"));
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        if last == ENCRYPTED {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "invalid_encrypted_content");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Start a new conversation.")
+            );
+            assert!(!body.to_string().contains("private error"));
+        } else {
+            assert_eq!(body, UNREADABLE);
+        }
+        assert_eq!(f.counts(), [1; 6]);
+        let attempts = f.quota_attempts().await;
+        assert_eq!(attempts.len(), 6);
+        assert!(attempts.iter().all(|a| a.reason == Some("history")));
+        assert_neutral(&f).await;
+    }
+}
+
+#[tokio::test]
+async fn history_requires_an_exact_code_and_a_400() {
+    let ordinary = r#" {"error":{"message":"invalid_encrypted_content","subreason":"conversation_history_unreadable"}} "#;
+    for (status, body) in [
+        (StatusCode::BAD_REQUEST, ordinary),
+        (StatusCode::UNPROCESSABLE_ENTITY, ENCRYPTED),
+    ] {
+        let f = fixture(status, body, None, StatusCode::OK).await;
+        let r = f.request().await;
+        assert_eq!(r.status(), status);
+        assert_eq!(r.headers()["x-fixture"], "primary");
+        assert_eq!(r.headers()[header::CONTENT_LENGTH], body.len().to_string());
+        assert_eq!(
+            axum::body::to_bytes(r.into_body(), 4096).await.unwrap(),
+            body
+        );
+        assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
+        assert_eq!(f.quota_attempts().await[0].reason, None);
+        assert_neutral(&f).await;
     }
 }
 
@@ -182,6 +269,7 @@ async fn an_exhausted_exact_rule_returns_the_last_response_without_trying_the_wi
         let f = fixture(
             StatusCode::NOT_FOUND,
             MISSING,
+            None,
             StatusCode::UNPROCESSABLE_ENTITY,
         )
         .await;
@@ -296,7 +384,10 @@ async fn an_incomplete_read_never_uses_the_prefix_and_replays_the_entire_stream(
             .unwrap();
         let headers = r.headers().clone();
         let start = tokio::time::Instant::now();
-        assert_eq!(refusals::no_model(&parts, &mut r).await, case == "limit");
+        assert_eq!(
+            refusals::queue_refusal(&parts, &mut r).await,
+            (case == "limit").then_some("no_model")
+        );
         assert_eq!(r.headers(), &headers);
         assert_eq!(r.status(), 404);
         assert!(!model_route_status_is_failoverable(r.status()));
@@ -347,6 +438,6 @@ async fn unrelated_bodies_are_never_polled() {
             panic!("unexpected read")
         });
         let mut r = response.body(Body::from_stream(stream)).unwrap();
-        assert!(!refusals::no_model(&parts, &mut r).await);
+        assert_eq!(refusals::queue_refusal(&parts, &mut r).await, None);
     }
 }

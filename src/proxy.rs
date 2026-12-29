@@ -4107,18 +4107,17 @@ async fn execute_resolved_model_route(
             continue;
         }
         let transport = response.extensions().get::<TunnelFailure>().is_some();
-        let no_model = did_forward
-            && !transport
-            && attempt.reason.is_none()
-            && refusals::no_model(&parts, &mut response).await;
-        if no_model {
-            attempt.reason = Some("no_model");
-        }
+        let refusal = if did_forward && !transport && attempt.reason.is_none() {
+            refusals::queue_refusal(&parts, &mut response).await
+        } else {
+            None
+        };
+        attempt.reason = attempt.reason.or(refusal);
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
-        // Only an explicit HTTP model refusal can move a dispatched WS turn.
-        // A parent still belongs to the original upstream.
-        let failoverable = if no_model {
+        // Only an explicit HTTP model or history refusal can move a dispatched
+        // WS turn. A parent still belongs to the original upstream.
+        let failoverable = if refusal.is_some() {
             socket_turn.is_none_or(|turn| !turn.parent)
         } else {
             !request_rejected
@@ -4126,7 +4125,7 @@ async fn execute_resolved_model_route(
                 && model_route_status_is_failoverable(status)
         };
         let (target_outcome, route_outcome) =
-            if transport || router_timeout || tools || quota || no_model {
+            if transport || router_timeout || tools || quota || refusal.is_some() {
                 (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
             } else {
                 model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
