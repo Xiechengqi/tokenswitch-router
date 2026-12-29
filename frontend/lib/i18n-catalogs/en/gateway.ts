@@ -305,7 +305,7 @@ export default {
  "modelHub.agent.access.note.freehandGateway": "Keep /v1. FreeHand supports detection for Responses and Chat Completions. Messages calls use the default layer.",
  "modelHub.agent.access.note.httpsOnly": "The gateway URL must use HTTPS unless it points at localhost.",
  "modelHub.agent.access.note.noVersion": "Do not add /v1: this CLI appends the version path itself.",
- "modelHub.agent.access.note.noVersionPi": "Do not add /v1: pi's anthropic-messages API appends /v1/messages itself, so a base ending in /v1 fails.",
+ "modelHub.agent.access.note.noVersionPi": "Do not add /v1: pi's anthropic-messages API appends /v1/messages itself.",
  "modelHub.agent.access.note.v1beta": "The Gemini protocol uses /v1beta, not /v1.",
  "modelHub.agent.capture.notice": "A Router admin is capturing request header traits to improve Agent detection. Credentials and request content are not included. Ends {time}.",
  "modelHub.agent.detection.observe": "Tool recognition only observes for now. Requests still use the default rules.",

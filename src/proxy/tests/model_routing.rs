@@ -4,6 +4,7 @@ use crate::models::UserModelRouteInput;
 mod account;
 mod agent_layers;
 mod answers;
+mod base_paths;
 mod codex_catalog;
 mod concurrency;
 mod daily_queue;

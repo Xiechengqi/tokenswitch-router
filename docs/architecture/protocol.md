@@ -1206,7 +1206,13 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 - Claude 返回 `data[].id/type/display_name/created_at`、`first_id`、`last_id` 和 `has_more=false`，同时提供 OpenAI 的 `object` 和 `owned_by`。Gemini 返回 `models[].name`（`models/<id>`）、`displayName`、`supportedGenerationMethods`，已知上限时带 `inputTokenLimit` 和 `outputTokenLimit`。Codex 的 OpenAI 列表保留原字段并补齐 `owned_by`、`created`。带版本号的 Codex 清单保持原格式。`/v1/models?app=claude` 和 `?app=gemini` 在没有上述请求头时也返回 OpenAI 列表，没有任何提示、按唯一接口选中 Gemini 时同样如此。
 - `limit`、`before_id` 和 `pageSize` 不截断列表。首次返回全部可见模型，带 `after_id` 或 `pageToken` 时返回空列表，不发下一页令牌。未知参数忽略。在列表地址后追加 `/<id>` 可读单个对象，ID 按 UTF-8 百分号解码，允许 `/` 和 `%2F`。带 `:action` 的路径仍走原有动作处理。不存在、被屏蔽或不符合过滤规则的模型均返回对应协议的 `404 model_not_found`。
 
-上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。
+**工具里的地址**可以填 `https://api.<域名>`。工具不会自己加 `/v1` 时，填 `https://api.<域名>/v1`。只有统一入口会在识别 Agent 前改正路径。网关只改一次，结果必须能唯一对应上表中的端点。
+
+- 少写一个 `/v1` 时补上，多写一个时去掉。例如，`/messages` 和 `/v1/v1/messages` 都按 `/v1/messages` 处理。
+- Gemini 的 `/v1/v1beta/models/…` 和 `/v1beta/v1beta/models/…` 都改成 `/v1beta/models/…`。`/models/<模型>:<动作>` 补上 `/v1beta`，模型列表和单个模型的 `/models`、`/models/<模型>` 补上 `/v1`。
+- 端点名前重复的斜杠合并成一个，例如 `//v1/messages` 和 `/v1//messages`。模型名中的斜杠、百分号编码和查询参数原样保留。
+
+上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。地址写法不影响 Agent 识别、选层、鉴权或计费。像 `/v1/v1/v1/messages`、`/anthropic/v1/messages` 这样的路径仍返回 404，不转发，也不写入请求记录。
 
 白名单的收录标准是**能否确定性地提取出模型名**，因为统一 Host 靠模型名选路——提取不到就无从决定转发给哪个 Share。据此：
 
@@ -1382,7 +1388,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 401 | `api_key_invalid` | 其他无效凭据，包括已被覆盖、无法再匹配的旧密钥 |
 | 429 | `api_key_attempts_limited` | 同一地址的不同错误密钥耗尽查验额度。陌生密钥按 `Retry-After: 3` 重试，过去一小时成功且仍在缓存的密钥继续正常查验。见[限流与封禁手册](../operations/runbook-share-client-bans.md) |
 | 403 | `user_api_token_scope_forbidden` | 统一入口的账户 Key 没有调用权限 |
-| 404 | `user_model_route_path_unsupported` | 统一 host 上的非白名单路径 |
+| 404 | `user_model_route_path_unsupported` | 网关没有这个地址。提示会显示路径的前 80 个字符，不含查询参数，并建议把工具里的地址填成网关入口。工具不会自己加 `/v1` 时，填网关入口加 `/v1`。提示按 `Accept-Language` 显示中文或英文，未指定时同时显示英文和中文。`details.path` 保留完整路径。 |
 | 405 | `user_model_route_method_not_allowed` | 推理路径不是 POST |
 | 408 | `user_model_route_request_body_timeout` | 请求体读取超时 |
 | 413 | `user_model_route_request_body_too_large` | 命中 Router 对应请求体上限 |
