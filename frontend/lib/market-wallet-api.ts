@@ -494,8 +494,12 @@ export async function getWalletStatement(month: string, signal: AbortSignal) {
 
 export async function downloadWalletStatement(month: string, locale: string, count: number) {
   const path = `/v1/market-wallet/statement.csv?${new URLSearchParams({ month, locale })}`;
+  return downloadWalletCsv(path, `wallet-${month}.csv`, count);
+}
+
+export async function downloadWalletCsv(path: string, filename: string, count: number) {
   const anchor = document.createElement("a");
-  anchor.download = `wallet-${month}.csv`;
+  anchor.download = filename;
   // Cookie sessions can stream straight through the browser download manager.
   // A bearer session needs authFetch. Never put its credentials in the URL.
   if (!authBearerHeaders().Authorization) {

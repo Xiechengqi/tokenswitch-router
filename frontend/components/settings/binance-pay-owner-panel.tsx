@@ -45,6 +45,7 @@ import { formatMinorUsd } from "@/lib/market-wallet-money";
 import { decodeQrImage } from "@/lib/qr-image-decode";
 import { shellQuote } from "@/lib/share-model-probe";
 import { cn } from "@/lib/utils";
+import { useHashScroll } from "@/lib/use-hash-scroll";
 
 type Translate = ReturnType<typeof useLocaleText>["t"];
 
@@ -127,6 +128,7 @@ function buildBinanceTestCurl({ apiKey, apiSecret, proxyUrl }: Draft) {
 export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; active: boolean }) {
   const { t, locale } = useLocaleText();
   const [summary, setSummary] = React.useState<BinancePayOwnerSummary | null>(null);
+  useHashScroll("binance-pay", !!summary);
   /** The Binance Pay row of the shared channel table: on/off and payment settings. */
   const [channelRow, setChannelRow] = React.useState<MarketPaymentChannel | null>(null);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
@@ -278,7 +280,7 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
   const disabled = !!busy || !canEdit;
 
   return (
-    <section className="min-w-0 rounded-lg border border-border" aria-labelledby={headingId}>
+    <section id="binance-pay" className="min-w-0 scroll-mt-16 rounded-lg border border-border" aria-labelledby={headingId}>
       <header className="flex min-w-0 flex-wrap items-center gap-2 px-4 py-2 sm:px-5">
         <h3 id={headingId} className="min-w-0">
           <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((value) => !value)}

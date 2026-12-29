@@ -204,10 +204,10 @@ export function Orders({
   const rows = data?.summary ?? [],
     listed = data?.items.find((o) => o.id === selected);
   // Keep the full ledger behind the dialog, even if the target is
-  // older than the first page. Only ask for the signed-in buyer's order.
+  // older than the first page. Use the same role as the ledger.
   const lookup = useData<Ledger>(
-    !admin && !seller && receipt && receipt === selected && data && !listed
-      ? "me/orders?id=" + encodeURIComponent(receipt)
+    !seller && receipt && receipt === selected && data && !listed
+      ? (admin ? "admin/orders?id=" : "me/orders?id=") + encodeURIComponent(receipt)
       : null,
     version,
     30000,
