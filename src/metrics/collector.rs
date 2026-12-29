@@ -331,7 +331,7 @@ fn read_disk_usage(config: &Config, metrics_db_path: &Path) -> Vec<DiskUsage> {
         ("metrics db".to_string(), metrics_db_path.to_path_buf()),
         (
             "logs".to_string(),
-            PathBuf::from("/tmp/tokenswitch-router.log"),
+            crate::router_log::directory(&config.data_dir),
         ),
     ];
     let mut seen_mounts = HashSet::new();

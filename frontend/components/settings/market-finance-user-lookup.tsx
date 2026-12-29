@@ -123,7 +123,7 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
                     <span className="min-w-0"><span className="font-medium tabular-nums">{formatMinorUsd(order.amountMinor)}</span> <span className="text-muted-foreground">· {ownerDateText(order.createdAt, locale)}{order.paymentTokenId ? ` · ${paymentTokenLabel(order.paymentTokenId).label}` : ""}</span></span>
                     <span className="flex flex-wrap items-center gap-2">
                       {fullyReversed(order) ? t("settings.marketFinance.topupRecovery.fullyReversed") : codeLabel(t, "marketWallet.status.", order.status)}
-                      {order.correctionOrderId && <a className="inline-flex h-9 items-center text-accent hover:underline" href={financeDeskHref("cases", order.correctionOrderId)}>{t("walletPage.viewCorrection")}</a>}
+                      {order.correctionOrderId && !order.perpay && <a className="inline-flex h-9 items-center text-accent hover:underline" href={financeDeskHref("cases", order.correctionOrderId)}>{t("walletPage.viewCorrection")}</a>}
                       {order.perpay ? <a className="inline-flex h-9 items-center text-accent hover:underline" href={perpayOrderHref(order.id)}>{t("perpay.owner.title")}</a>
                       : reversalForm(order).canReverse ? <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" isDisabled={busy} onPress={() => void openReversal(order.id)}>
                         {t("settings.marketFinance.topupRecovery.reverse")}

@@ -462,7 +462,7 @@ pub fn load(conn: &Connection, now_unix: i64) -> Result<Arc<PricingCatalog>, App
         source = %document.source.name,
         source_sha256 = %document.source.sha256,
         source_license = %document.source.license,
-        source_url = %document.source.url,
+        source_url = %crate::router_log::log_path(&document.source.url),
         "loaded model price catalog"
     );
     Ok(catalog)

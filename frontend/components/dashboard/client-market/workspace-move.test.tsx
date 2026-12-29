@@ -66,6 +66,9 @@ test("progress, cancellation boundary, rejection and the final address list", ()
   const imported = step({ state: "completed", backup: true, result: { ...result, routes: 0, keys: 0 } });
   assert.match(imported, /Backup imported/);
   assert.doesNotMatch(imported, /Gateway routes/);
+  const same = step({ state: "completed", backup: true, result: { ...result, shares: [{ ...result.shares[0], new: result.shares[0].old }] } });
+  assert.match(same, /addresses did not change/);
+  assert.ok(!same.includes(messages.en["workspace.move.direct"]));
   const zh = messages["zh-CN"];
   assert.equal(interpolate(zh["workspace.move.from"], { old: "east" }), "从 east 搬过来");
   assert.equal(interpolate(zh["workspace.move.old"], { new: "west" }), "账号已搬到 west。");

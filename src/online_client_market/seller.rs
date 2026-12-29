@@ -166,8 +166,23 @@ pub(super) async fn reclaim(
     Json(v): Json<Reclaim>,
 ) -> Reply {
     let a = actor(&s, &h).await?;
+    let c = s.store.conn.lock().await;
+    let tx = c.transaction().market()?;
+    let result = schedule_tx(&tx, &lease, &a.user_id, &v, stamp())?;
+    tx.commit().market()?;
+    s.dashboard_cache.invalidate();
+    Ok(result)
+}
+
+pub(super) fn schedule_tx(
+    tx: &Connection,
+    lease: &str,
+    seller_id: &str,
+    v: &Reclaim,
+    now: i64,
+) -> Reply {
     let note = v.note.trim();
-    if !matches!(v.mode.as_str(), "notice" | "immediate")
+    if !matches!(v.mode.as_str(), "period_end" | "notice" | "immediate")
         || !matches!(
             v.reason.as_str(),
             "need_machine" | "tenant_violation" | "other"
@@ -183,8 +198,6 @@ pub(super) async fn reclaim(
             json!({}),
         ));
     }
-    let c = s.store.conn.lock().await;
-    let tx = c.transaction().market()?;
     // `paid_end`: when the rental ends on its own once renewal is off and a
     // running trial is made trial-only (below) — the current paid month, the
     // trial's remaining time, or a fixed free term. Open-ended free rentals
@@ -201,13 +214,13 @@ pub(super) async fn reclaim(
                LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
                LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
               WHERE r.id=?1 AND r.seller_id=?2 AND r.released_at IS NULL",
-            params![lease, a.user_id],
+            params![lease, seller_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()
         .market()?
         .ok_or_else(missing)?;
-    if buyer == a.user_id {
+    if buyer == seller_id {
         return Err(conflict("end your own rental from My rentals"));
     }
     let terminated: bool = tx
@@ -226,18 +239,20 @@ pub(super) async fn reclaim(
     }
     // Escalating a pending notice to an immediate reclaim is allowed; a second
     // notice would only move the date.
-    if pending && v.mode == "notice" {
+    if pending && v.mode != "immediate" {
         return Err(AppError::coded_conflict(
             "CLIENT_RECLAIM_PENDING",
             "a reclaim is already scheduled",
             json!({}),
         ));
     }
-    let now = stamp();
     // A rental that never started has nothing to hand over. With notice, the
     // reclaim happens after 24 hours or when the paid time runs out, whichever
     // comes first: renewal is switched off below, so the rental cannot run on.
-    let effective = if v.mode == "immediate" || state == "starting" {
+    let at_end = v.mode == "period_end";
+    let effective = if at_end {
+        price_changes::reclaim_at_tx(tx, lease, now)?
+    } else if v.mode == "immediate" || state == "starting" {
         now
     } else {
         match paid_end {
@@ -271,7 +286,7 @@ pub(super) async fn reclaim(
              reclaim_restore_auto_renew=CASE WHEN ?9 THEN reclaim_restore_auto_renew ELSE ?10 END,
              reclaim_restore_continue=CASE WHEN ?9 THEN reclaim_restore_continue ELSE ?11 END
          WHERE id=?1",
-        params![lease, now, effective, v.mode, v.reason, note, v.deny_future_access, v.unlist_after, pending, auto_renew, trial_continue],
+        params![lease, now, effective, if at_end {"notice"} else {v.mode.as_str()}, v.reason, note, v.deny_future_access, v.unlist_after, pending, auto_renew, trial_continue],
     )
     .market()?;
     tx.execute(
@@ -281,8 +296,8 @@ pub(super) async fn reclaim(
     )
     .market()?;
     lease_event_tx(
-        &tx,
-        &lease,
+        tx,
+        lease,
         &format!("reclaim:{now}:scheduled"),
         "reclaim_scheduled",
         now,
@@ -290,27 +305,27 @@ pub(super) async fn reclaim(
     if effective <= now {
         // "Don't accept this tenant again" takes effect when the reclaim
         // happens, so a cancelled notice leaves the buyer's access untouched.
-        deny_buyer_if_requested_tx(&tx, &lease)?;
+        deny_buyer_if_requested_tx(tx, lease)?;
         lease_event_tx(
-            &tx,
-            &lease,
+            tx,
+            lease,
             &format!("reclaim:{now}:executed"),
             "reclaim_executed",
             now,
         )?;
-        reconcile::fence(&tx, &installation, &lease, now)?;
-    } else if expiry::queue_tx(&tx, now, Some(&lease))? == 0 {
+        reconcile::fence(tx, &installation, lease, now)?;
+    } else if at_end {
+        expiry::scheduled_tx(tx, lease, &buyer, effective, now)?;
+    } else if expiry::queue_tx(tx, now, Some(lease))? == 0 {
         notify_tenant_tx(
-            &tx,
-            &lease,
+            tx,
+            lease,
             &format!("reclaim:{now}:scheduled"),
             "client_lease_reclaim_scheduled",
             json!({"effectiveAt": effective, "reason": v.reason}),
             now * 1000,
         )?;
     }
-    tx.commit().market()?;
-    s.dashboard_cache.invalidate();
     Ok(Json(
         json!({"leaseId": lease, "reclaimEffectiveAt": effective, "state": if effective <= now { "ending" } else { state.as_str() }}),
     ))
@@ -324,13 +339,19 @@ pub(super) async fn cancel_reclaim(
     let a = actor(&s, &h).await?;
     let c = s.store.conn.lock().await;
     let tx = c.transaction().market()?;
-    let now = stamp();
+    let result = cancel_tx(&tx, &lease, &a.user_id, stamp())?;
+    tx.commit().market()?;
+    s.dashboard_cache.invalidate();
+    Ok(result)
+}
+
+pub(super) fn cancel_tx(tx: &Connection, lease: &str, seller_id: &str, now: i64) -> Reply {
     let changed = tx
         .execute(
             "UPDATE online_client_leases SET reclaim_cancelled_at=?3
              WHERE id=?1 AND seller_id=?2 AND state IN ('starting','active') AND cutoff_at IS NULL
                AND reclaim_effective_at>?3 AND reclaim_cancelled_at IS NULL",
-            params![lease, a.user_id, now],
+            params![lease, seller_id, now],
         )
         .market()?;
     if changed != 1 {
@@ -364,22 +385,20 @@ pub(super) async fn cancel_reclaim(
     )
     .market()?;
     lease_event_tx(
-        &tx,
-        &lease,
+        tx,
+        lease,
         &format!("reclaim:{now}:cancelled"),
         "reclaim_cancelled",
         now,
     )?;
     notify_tenant_tx(
-        &tx,
-        &lease,
+        tx,
+        lease,
         &format!("reclaim:{now}:cancelled"),
         "client_lease_reclaim_cancelled",
         json!({ "renewalRestored": restored, "continueRestored": continue_restored }),
         now * 1000,
     )?;
-    tx.commit().market()?;
-    s.dashboard_cache.invalidate();
     Ok(Json(
         json!({"leaseId": lease, "cancelled": true, "renewalRestored": restored || continue_restored}),
     ))
@@ -388,6 +407,7 @@ pub(super) async fn cancel_reclaim(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ListingUpdate {
+    price_change: Option<price_changes::Proposal>,
     cycle_price_minor: i64,
     free_days: Option<u32>,
     #[serde(default)]
@@ -396,7 +416,7 @@ pub(super) struct ListingUpdate {
     title: Option<String>,
 }
 
-/// New terms apply to the next order only; signed contracts keep theirs.
+/// Editing the offer alone never changes an existing rental.
 pub(super) async fn update_listing(
     State(s): State<ServerState>,
     Path(id): Path<String>,
@@ -424,6 +444,9 @@ pub(super) async fn update_listing(
         .optional()
         .market()?
         .ok_or_else(|| conflict("only a listed Client can change its offer"))?;
+    if let Some(change) = &v.price_change {
+        price_changes::propose_tx(&tx, &id, &a.user_id, change, v.cycle_price_minor, stamp())?;
+    }
     let terms_changed = current != (v.cycle_price_minor, v.free_days, v.trial_hours);
     tx.execute(
         "UPDATE online_client_listings SET cycle_price_minor=?3,free_days=?4,trial_hours=?5,title=?6,

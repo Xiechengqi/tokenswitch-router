@@ -34,6 +34,7 @@ import {
 import { formatMinorUsd, formatTopupCountdown, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { chainReviewText } from "@/lib/dujiaopay-review";
 import { topupReversalText } from "@/lib/topup-reversal";
+import { perpayStatus } from "@/lib/perpay-review";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { cn } from "@/lib/utils";
 
@@ -136,7 +137,7 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
           setPollState("live");
           return; // Terminal: stop polling.
         }
-        const payableOrder = current.status === "pending" && !current.buyerAbandonedAt
+        const payableOrder = !current.perpay && current.status === "pending" && !current.buyerAbandonedAt
           && current.hasPaymentInstructions !== false;
         if (payableOrder) {
           const next = await getMarketWalletTopupPaymentInstructions(topupId);
@@ -255,7 +256,7 @@ function notPayableText(t: Translate, view: CheckoutView) {
 /** Loading line, or why the order cannot be paid right now. */
 function NotPayableNotice({ view }: { view: CheckoutView }) {
   const { t } = useLocaleText();
-  const review = chainReviewText(view.order, t);
+  const review = perpayStatus(view.order, t) ?? chainReviewText(view.order, t);
   if (review) return <p role="status" className="break-words text-sm text-slate-700">{review}</p>;
   if (view.pollState === "checking" && !view.instructions) {
     return (
@@ -344,6 +345,7 @@ function ConfirmationProgress({ instructions }: { instructions: MarketTopupPayme
 }
 
 function closedText(t: Translate, order: MarketWalletTopup) {
+  if (order.perpay) return perpayStatus(order, t);
   if (order.refundReference) return chainReviewText(order, t);
   if (order.correctionOrderId) return t("walletPage.corrected");
   if (order.correctsOrderId) return t("marketWallet.chainCredited", {
@@ -371,10 +373,11 @@ function ClosedState({ order, action, className }: { order: MarketWalletTopup; a
           : <XCircle className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />}
         <span role="status" className="min-w-0 break-words">{reversal ?? closedText(t, order)}</span>
       </p>
+      {reversal && order.perpay?.review ? <p className="break-words text-sm text-slate-700">{perpayStatus(order, t)}</p> : null}
       {related ? <Link href={walletTopupCheckoutHref(related)} className="inline-flex h-9 items-center justify-self-start text-sm text-accent hover:underline focus-visible:outline-offset-[-2px]">
         {t(order.correctsOrderId ? "walletPage.viewOriginal" : "walletPage.viewCorrection")}
       </Link> : null}
-      {!credited && !related && !order.refundReference ? <p className="text-sm text-muted-foreground">{t("marketCheckout.closedHelp")}</p> : null}
+      {!credited && !related && !order.refundReference && !order.perpay ? <p className="text-sm text-muted-foreground">{t("marketCheckout.closedHelp")}</p> : null}
       {action}
     </section>
   );

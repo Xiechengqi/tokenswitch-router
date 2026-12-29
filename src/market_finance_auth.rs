@@ -241,9 +241,11 @@ mod tests {
             require_owner(&config, "admin@example.test"),
             Err(AppError::Forbidden(_))
         ));
-        let denied = require_owner(&config, "buyer@example.test").unwrap_err();
         assert_eq!(
-            denied.into_response().status(),
+            require_owner(&config, "buyer@example.test")
+                .unwrap_err()
+                .into_response()
+                .status(),
             axum::http::StatusCode::FORBIDDEN
         );
         require_owner(&config, "owner@example.test").unwrap();

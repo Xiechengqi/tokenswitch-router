@@ -76,11 +76,11 @@ export function MoveResult({ job, end, refresh }: { job: Move; end: boolean; ref
     {canCancel(job) && <Button size="sm" variant="outline" className={control} isPending={busy} isDisabled={busy}
       onPress={() => void cancel()}>{t(job.backup ? "common.cancel" : "workspace.move.cancel")}</Button>}
     {result && <>
-      {result.shares.length > 0 && <span>{t("workspace.move.direct")}</span>}
+      {result.shares.length > 0 && <span>{t(result.shares.some(link => link.old !== link.new) ? "workspace.move.direct" : "workspace.move.same")}</span>}
       {result.shares.map(link => <div key={link.new} className="grid min-w-0 gap-1 border-t border-slate-300 pt-2">
-        <span className="break-all text-slate-600">{link.old}</span>
+        {link.old !== link.new && <span className="break-all text-slate-600">{link.old}</span>}
         <div className="flex min-w-0 items-center gap-2">
-          <ArrowRight aria-hidden className="size-4 shrink-0" />
+          {link.old !== link.new && <ArrowRight aria-hidden className="size-4 shrink-0" />}
           <span className="min-w-0 grow break-all font-medium">{link.new}</span>
           <Button size="sm" isIconOnly variant="outline" className="size-9 shrink-0" aria-label={t("workspace.move.copyAddress")}
             onPress={async () => {

@@ -37,7 +37,10 @@ export function toolSummary(layer: ModelRoutingLayer, outlets: ProtocolOutlet[],
   const routed = outlets.filter(outlet => outlet.wildcard);
   if (!routed.length) return { text: t("gateway.tools.exactOnly"), tone: "" };
   if (routed.every(outlet => outlet.allExhausted)) return { text: t("gateway.quota.used"), tone: "warn" };
-  if (routed.every(outlet => !outlet.ready)) return { text: t("gateway.tools.noneReady"), tone: "bad" };
+  if (routed.every(outlet => !outlet.ready)) {
+    if (routed.some(outlet => outlet.lastResort)) return { text: t("gateway.tools.lastResort"), tone: "warn" };
+    return { text: t("gateway.tools.noneReady"), tone: "bad" };
+  }
   if (routed.length === 1) {
     const [only] = routed;
     if (only.balanced && only.ready > 1) return { text: t("gateway.tools.balanced", { count: only.ready }), tone: "" };

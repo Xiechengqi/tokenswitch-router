@@ -19,6 +19,7 @@ use crate::market_wallet::{
     reserve_wallet_tx, units_from_minor,
 };
 use crate::models::AuthSession;
+use crate::online_client_market::price_changes::{self, NEXT_PRICE, PRICE_JOIN};
 
 fn db_error(context: &'static str) -> impl FnOnce(crate::db::Error) -> AppError {
     move |error| AppError::Internal(format!("{context} failed: {error}"))
@@ -36,7 +37,7 @@ struct WalletRenewalView {
     id: String,
     product_kind: String,
     billing_model: String,
-    cycle_price_minor: i64,
+    cycle_price_minor: Option<i64>,
     renewal_policy: String,
     status: String,
     period_end: Option<String>,
@@ -97,6 +98,7 @@ pub(crate) fn wallet_lifecycle_view_tx(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateWalletRenewalRequest {
+    price_change: Option<price_changes::Seen>,
     auto_renew: bool,
     expected_policy: String,
 }
@@ -108,17 +110,19 @@ fn wallet_renewal_view_tx(
 ) -> Result<WalletRenewalView, AppError> {
     let mut view = conn
         .query_row(
-            "SELECT id, product_kind, billing_model,
+            &format!(
+                "SELECT id, product_kind, billing_model,
                 COALESCE((SELECT seat.cycle_price_minor FROM share_plan_changes change
                     JOIN share_market_seats seat ON seat.id=change.seat_id
-                    WHERE contract.product_kind='share' AND change.subscription_id=contract.product_ref
-                      AND change.offer_revision=seat.offer_revision),cycle_price_minor),
+                    WHERE c.product_kind='share' AND change.subscription_id=c.product_ref
+                      AND change.offer_revision=seat.offer_revision),{NEXT_PRICE}),
                 renewal_policy, status,
                 (SELECT period_end FROM market_platform_periods
-                 WHERE contract_id = contract.id AND sequence = contract.current_period_sequence),
+                 WHERE contract_id = c.id AND sequence = c.current_period_sequence),
                 trial_seconds_remaining
-         FROM market_platform_contracts contract WHERE id = ?1 AND buyer_user_id = ?2
-           AND billing_model = 'calendar_month'",
+         FROM market_platform_contracts c {PRICE_JOIN} WHERE id = ?1 AND buyer_user_id = ?2
+           AND billing_model = 'calendar_month'"
+            ),
             params![contract_id, buyer],
             |row| {
                 Ok(WalletRenewalView {
@@ -216,6 +220,18 @@ fn set_wallet_renewal_tx(
     } else {
         "manual"
     };
+    if current.product_kind == "client_host"
+        && (policy != current.renewal_policy || request.price_change.is_some())
+    {
+        price_changes::decision_tx(
+            conn,
+            contract_id,
+            buyer,
+            request.auto_renew,
+            request.price_change.as_ref(),
+            parse_time(at)?.timestamp(),
+        )?;
+    }
     if policy != current.renewal_policy {
         let changed = conn
             .execute(
@@ -486,6 +502,7 @@ pub(crate) fn cancel_at_period_end_tx(
         contract_id,
         buyer,
         &UpdateWalletRenewalRequest {
+            price_change: None,
             expected_policy: current.renewal_policy,
             auto_renew: false,
         },
@@ -586,11 +603,11 @@ pub(crate) fn due_funding_claims_tx(
 ) -> Result<Vec<DueFundingClaim>, AppError> {
     let mut statement = conn
         .prepare(
-            "SELECT c.id, c.billing_model, c.status, c.renewal_policy,
+            &format!("SELECT c.id, c.billing_model, c.status, c.renewal_policy,
                     c.daily_rate_minor, COALESCE((SELECT seat.cycle_price_minor FROM share_plan_changes change
                         JOIN share_market_seats seat ON seat.id=change.seat_id
                         WHERE c.product_kind='share' AND change.subscription_id=c.product_ref
-                          AND change.offer_revision=seat.offer_revision), c.cycle_price_minor),
+                          AND change.offer_revision=seat.offer_revision), {NEXT_PRICE}),
                     c.trial_seconds_remaining, c.current_period_sequence,
                     c.last_evaluated_at, c.updated_at, c.renewal_priority,
                     c.paid_started_at, COALESCE(h.remaining_units, 0),
@@ -603,12 +620,12 @@ pub(crate) fn due_funding_claims_tx(
                     CASE WHEN c.status='ending' AND c.billing_model='metered' THEN
                         EXISTS(SELECT 1 FROM market_platform_metered_observations m WHERE m.contract_id=c.id
                                AND m.captured_seconds+m.unfunded_seconds<m.billable_seconds) ELSE 0 END
-             FROM market_platform_contracts c
+             FROM market_platform_contracts c {PRICE_JOIN}
              LEFT JOIN market_wallet_holds h ON h.id = c.budget_hold_id
              WHERE c.buyer_user_id = ?1
                AND c.status IN ('trialing', 'active', 'suspended', 'ending')
                -- A trial-only rental never asks for money.
-               AND NOT (c.after_trial = 'end' AND c.paid_started_at IS NULL)",
+               AND NOT (c.after_trial = 'end' AND c.paid_started_at IS NULL)"),
         )
         .map_err(db_error("prepare buyer wallet funding claims"))?;
     let rows = statement
@@ -678,6 +695,7 @@ pub(crate) fn due_funding_claims_tx(
             && sequence > 0
             && matches!(status.as_str(), "active" | "suspended")
             && monthly_due
+            && monthly.is_some()
         {
             (period_end.as_deref().unwrap(), monthly)
         } else if model == "metered"
@@ -2858,20 +2876,23 @@ pub(crate) fn renew_monthly_contract_tx(
     now: &str,
 ) -> Result<bool, AppError> {
     let at = parse_time(now)?;
-    let (buyer, policy, status, price, sequence, anchor, stored_anchor): (
+    let (buyer, policy, status, price, sequence, anchor, stored_anchor, client): (
         String,
         String,
+        String,
+        Option<i64>,
+        i64,
         String,
         i64,
-        i64,
-        String,
-        i64,
+        Option<String>,
     ) = conn
         .query_row(
-            "SELECT buyer_user_id, renewal_policy, status, cycle_price_minor,
-                current_period_sequence, paid_started_at, renewal_anchor_day
-         FROM market_platform_contracts
-         WHERE id = ?1 AND billing_model = 'calendar_month'",
+            &format!(
+                "SELECT buyer_user_id, renewal_policy, status, {NEXT_PRICE},
+                current_period_sequence, paid_started_at, renewal_anchor_day, pc.lease_id
+         FROM market_platform_contracts c {PRICE_JOIN}
+         WHERE id = ?1 AND billing_model = 'calendar_month'"
+            ),
             params![contract_id],
             |row| {
                 Ok((
@@ -2882,6 +2903,7 @@ pub(crate) fn renew_monthly_contract_tx(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
@@ -2899,6 +2921,16 @@ pub(crate) fn renew_monthly_contract_tx(
         .map_err(db_error("read last monthly period"))?;
     let previous_end = parse_time(&end)?;
     if period_status != "closed" || previous_end > at {
+        return Ok(false);
+    }
+    let Some(price) = price else {
+        mark_for_confirmed_cleanup_tx(conn, contract_id, now)?;
+        return Ok(false);
+    };
+    if let Some(lease) = client.as_deref()
+        && !price_changes::can_renew_tx(conn, lease, at.timestamp())?
+    {
+        mark_for_confirmed_cleanup_tx(conn, contract_id, now)?;
         return Ok(false);
     }
     if crate::share_market::rentals::blocked(conn, contract_id)? {
@@ -3015,6 +3047,16 @@ pub(crate) fn renew_monthly_contract_tx(
         ],
     )
     .map_err(db_error("advance monthly contract"))?;
+    if let Some(lease) = client {
+        price_changes::applied_tx(
+            conn,
+            &lease,
+            contract_id,
+            price,
+            next_sequence,
+            at.timestamp(),
+        )?;
+    }
     crate::share_market::rentals::renew(
         conn,
         contract_id,
@@ -3083,7 +3125,14 @@ pub(crate) fn queue_funding_reminders_tx(
                 "72h"
             };
             let period_end = at.to_rfc3339();
-            let key = format!("renewal_upcoming_shortfall:{contract_id}:{period_end}:{window}");
+            let version = price_changes::funding_version_tx(conn, &contract_id)?;
+            let key = format!(
+                "renewal_upcoming_shortfall:{contract_id}:{period_end}:{window}{}",
+                version
+                    .as_ref()
+                    .map(|v| format!(":{v}"))
+                    .unwrap_or_default()
+            );
             if conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?1)",
                 params![key],
@@ -3105,6 +3154,7 @@ pub(crate) fn queue_funding_reminders_tx(
                 )
                 .optional()?
             {
+                payload["priceVersion"] = version.into();
                 payload["leaseId"] = lease.into();
                 payload["clientLabel"] = label.into();
             }
@@ -4505,7 +4555,7 @@ pub(crate) async fn run_service(state: crate::ServerState) -> anyhow::Result<()>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db::TransactionBehavior;
     use crate::market_finance::{provider_summary_tx, unlock_due_earnings_tx};
@@ -4550,6 +4600,7 @@ mod tests {
             1234
         );
         let enable = UpdateWalletRenewalRequest {
+            price_change: None,
             auto_renew: true,
             expected_policy: "manual".into(),
         };
@@ -4574,6 +4625,7 @@ mod tests {
                 "monthly",
                 "buyer",
                 &UpdateWalletRenewalRequest {
+                    price_change: None,
                     auto_renew: false,
                     expected_policy: "automatic".into(),
                 },
@@ -4711,6 +4763,7 @@ mod tests {
             &id,
             "buyer",
             &UpdateWalletRenewalRequest {
+                price_change: None,
                 auto_renew: false,
                 expected_policy: "automatic".into(),
             },
@@ -4759,7 +4812,11 @@ mod tests {
         reconcile_wallet_tx(&conn, "buyer").unwrap();
     }
 
-    fn client_monthly_fixture(conn: &Connection, start: &str, trial_seconds: i64) -> String {
+    pub(crate) fn client_monthly_fixture(
+        conn: &Connection,
+        start: &str,
+        trial_seconds: i64,
+    ) -> String {
         credit_verified_topup_tx(conn, "buyer", "fixture-topup", 1_000, "receipt", start).unwrap();
         let input = PrepareContract {
             trial_only: false,
@@ -4829,6 +4886,7 @@ mod tests {
             &id,
             "buyer",
             &UpdateWalletRenewalRequest {
+                price_change: None,
                 expected_policy: "manual".into(),
                 auto_renew: true,
             },

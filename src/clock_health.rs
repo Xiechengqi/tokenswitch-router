@@ -363,6 +363,17 @@ fn should_emit_rate_limited(last_emit: &AtomicU64, elapsed: Duration) -> bool {
     }
 }
 
+fn quorum_log(last: &mut Option<Instant>, available: bool, now: Instant) -> Option<tracing::Level> {
+    if available {
+        return last.take().map(|_| tracing::Level::INFO);
+    }
+    if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(3600)) {
+        return None;
+    }
+    *last = Some(now);
+    Some(tracing::Level::WARN)
+}
+
 pub async fn run_clock_health_service(
     service: Arc<ClockHealthService>,
     metrics: Arc<MetricsRegistry>,
@@ -375,11 +386,20 @@ pub async fn run_clock_health_service(
     let mut interval =
         tokio::time::interval(Duration::from_secs(service.config.probe_interval_secs));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_quorum_warning = None;
     loop {
         interval.tick().await;
         let assessment = service.probe().await;
         let conditions = service.publish(&assessment).await;
+        let notice = quorum_log(
+            &mut last_quorum_warning,
+            assessment.offset_ms.is_some(),
+            Instant::now(),
+        );
         if let Some(offset_ms) = assessment.offset_ms {
+            if notice == Some(tracing::Level::INFO) {
+                info!("router clock reference quorum restored");
+            }
             let risk = classify_offset(offset_ms);
             if risk == Risk::Healthy {
                 debug!(
@@ -399,7 +419,7 @@ pub async fn run_clock_health_service(
                     "router clock drift is approaching the ingress freshness boundary"
                 );
             }
-        } else {
+        } else if notice == Some(tracing::Level::WARN) {
             warn!(
                 valid_sources = assessment.valid_sources,
                 total_sources = assessment.total_sources,
@@ -637,6 +657,21 @@ mod tests {
     use super::*;
     use crate::alerting::{models::AlertTransition, store::AlertStore};
     use crate::test_support::TestDirectory;
+
+    #[test]
+    fn quorum_warning_repeats_hourly_and_resets_on_recovery() {
+        use tracing::Level;
+        let now = Instant::now();
+        let mut last = None;
+        let mut at = |seconds, up| quorum_log(&mut last, up, now + Duration::from_secs(seconds));
+        assert_eq!(at(0, true), None);
+        assert_eq!(at(1, false), Some(Level::WARN));
+        assert_eq!(at(3600, false), None);
+        assert_eq!(at(3601, false), Some(Level::WARN));
+        assert_eq!(at(3602, true), Some(Level::INFO));
+        assert_eq!(at(3603, true), None);
+        assert_eq!(at(3604, false), Some(Level::WARN));
+    }
 
     fn source(offset_ms: i64, rtt_ms: u64) -> ClockSourceResult {
         ClockSourceResult {

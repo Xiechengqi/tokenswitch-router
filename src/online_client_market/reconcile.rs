@@ -46,15 +46,16 @@ pub(super) fn fence(
 /// An earlier termination (such as the buyer leaving) still wins in accept_tx.
 pub(super) fn automatic_exit_tx(c: &Connection, id: &str, cutoff: i64) -> Result<(), AppError> {
     let (seller, reason): (String, String) = c.query_row(
-        "SELECT r.seller_id, CASE
+        &format!("SELECT r.seller_id, CASE
            WHEN r.reclaim_effective_at<=?2 AND r.reclaim_cancelled_at IS NULL THEN 'provider_reclaim'
-           WHEN k.after_trial='end' AND k.paid_started_at IS NULL AND k.trial_seconds_remaining=0 THEN 'trial_completed'
-           WHEN (k.status='suspended' AND k.suspension_cause IS NULL)
-             OR (k.status='ending' AND k.paid_started_at IS NULL AND k.after_trial='continue'
-                 AND k.trial_seconds_remaining=0 AND k.activated_at IS NOT NULL) THEN 'insufficient_funds'
+           WHEN c.renewal_policy='automatic' AND pc.lease_id IS NOT NULL AND ({}) IS NULL
+             AND unixepoch(p.period_end)<=?2 THEN 'client_price_unconfirmed'
+           WHEN c.after_trial='end' AND c.paid_started_at IS NULL AND c.trial_seconds_remaining=0 THEN 'trial_completed'
+           WHEN (c.status='suspended' AND c.suspension_cause IS NULL)
+             OR (c.status='ending' AND c.paid_started_at IS NULL AND c.after_trial='continue'
+                 AND c.trial_seconds_remaining=0 AND c.activated_at IS NOT NULL) THEN 'insufficient_funds'
            ELSE 'workspace_expired' END
-         FROM online_client_leases r LEFT JOIN market_platform_contracts k
-           ON k.product_kind='client_host' AND k.product_ref=r.id WHERE r.id=?1",
+         FROM online_client_leases r {LEASE_TERM_JOINS} {} WHERE r.id=?1",price_changes::NEXT_PRICE,price_changes::PRICE_JOIN),
         params![id,cutoff], |r| Ok((r.get(0)?,r.get(1)?)),
     ).market()?;
     let actor = (reason == "provider_reclaim").then_some(seller.as_str());
@@ -804,13 +805,13 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
         }
         let extensions = {
             let mut stmt=tx.prepare("SELECT r.installation_id,r.id,
-                CASE WHEN q.cycle_price_minor=0 THEN unixepoch()+2592000 WHEN c.status='trialing' THEN unixepoch()+max(86400,c.trial_seconds_remaining)
+                CASE WHEN coalesce(c.cycle_price_minor,q.cycle_price_minor)=0 THEN unixepoch()+2592000 WHEN c.status='trialing' THEN unixepoch()+max(86400,c.trial_seconds_remaining)
                     ELSE unixepoch(p.period_end)+CASE WHEN c.renewal_policy='automatic' THEN ?1 ELSE 0 END END
                 FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
                 LEFT JOIN market_platform_contracts c ON c.product_ref=r.id AND c.product_kind='client_host'
                 LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence AND p.status='open'
                 WHERE r.state='active' AND NOT EXISTS(SELECT 1 FROM online_client_operations o WHERE o.installation_id=r.installation_id)
-                AND ((q.cycle_price_minor=0 AND q.free_days IS NULL AND r.grant_until<unixepoch()+604800)
+                AND ((coalesce(c.cycle_price_minor,q.cycle_price_minor)=0 AND q.free_days IS NULL AND r.grant_until<unixepoch()+604800)
                     OR (c.status='trialing' AND r.grant_until<unixepoch()+43200)
                     OR (c.status='active' AND unixepoch(p.period_end)+CASE WHEN c.renewal_policy='automatic' THEN ?1 ELSE 0 END>r.grant_until)) LIMIT 100").market()?;
             stmt.query_map(params![RENEWAL_GRACE_SECS], |r| {
@@ -868,7 +869,12 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
         let expired = {
             let mut stmt=tx.prepare("SELECT r.installation_id,r.id,min(r.grant_until,?1) FROM online_client_leases r LEFT JOIN market_platform_contracts c ON c.product_ref=r.id AND c.product_kind='client_host'
             WHERE r.state IN ('starting','active') AND ((r.grant_until<unixepoch()-300) OR (r.grant_until<=unixepoch() AND (c.id IS NULL AND EXISTS(SELECT 1 FROM online_client_quotes q WHERE q.id=r.quote_id AND q.free_days IS NOT NULL) OR c.id IS NOT NULL AND c.status!='trialing' AND NOT EXISTS(SELECT 1 FROM market_platform_periods p WHERE p.contract_id=c.id AND p.sequence=c.current_period_sequence AND unixepoch(p.period_end)>unixepoch())
-                AND (c.renewal_policy!='automatic' OR r.grant_until<unixepoch()-180))) OR c.status IN ('ending','suspended','review_required') OR r.state='starting' AND r.created_at<unixepoch()-600) LIMIT 100").market()?;
+                AND (c.renewal_policy!='automatic' OR r.grant_until<unixepoch()-180))) OR c.status IN ('ending','review_required')
+                OR (c.status='suspended' AND NOT (c.renewal_policy='automatic' AND r.grant_until>?1
+                    AND EXISTS(SELECT 1 FROM online_client_price_changes WHERE lease_id=r.id)))
+                OR r.state='starting' AND r.created_at<unixepoch()-600)
+                -- A paid month can end within a second. Let the seller's reclaim close it.
+                AND r.reclaim_effective_at IS NOT ?1+1 LIMIT 100").market()?;
             stmt.query_map(params![now], |r| {
                 Ok((
                     r.get::<_, String>(0)?,

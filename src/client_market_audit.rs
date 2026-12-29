@@ -97,8 +97,8 @@ const LIFECYCLE: &str = "facts AS (
         r.state AS subscription_status, strftime('%Y-%m-%dT%H:%M:%fZ',r.activated_at,'unixepoch') AS activated_at,
         COALESCE(t.cutoff_at,c.ended_at,strftime('%Y-%m-%dT%H:%M:%fZ',coalesce(r.cutoff_at,r.released_at),'unixepoch')) AS ended_at,
         c.id AS contract_id,c.status AS contract_status,
-        CASE WHEN q.cycle_price_minor>0 THEN 'prepaid_calendar_month' ELSE 'free' END AS pricing_model,
-        NULLIF(q.cycle_price_minor,0) AS cycle_price_minor,NULL AS daily_rate_minor,q.revision AS offer_revision,
+        CASE WHEN coalesce(c.cycle_price_minor,q.cycle_price_minor)>0 THEN 'prepaid_calendar_month' ELSE 'free' END AS pricing_model,
+        NULLIF(coalesce(c.cycle_price_minor,q.cycle_price_minor),0) AS cycle_price_minor,NULL AS daily_rate_minor,q.revision AS offer_revision,
         c.trial_seconds_remaining,c.renewal_policy,
         (SELECT p.period_end FROM market_platform_periods p WHERE p.contract_id=c.id
          AND p.sequence=c.current_period_sequence) AS period_end,

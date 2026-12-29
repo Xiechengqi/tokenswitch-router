@@ -25,11 +25,26 @@ pub(super) struct Local {
     pub close_requested: bool,
     pub never_created: bool,
     pub disputed: bool,
+    pub refund_seen: bool,
+    pub refunded: bool,
+    pub correction: Option<String>,
+    pub rate_micros: i64,
+    pub fee_bps: i64,
+}
+impl Local {
+    pub fn target(&self) -> &str {
+        self.correction.as_deref().unwrap_or(&self.id)
+    }
+    pub fn credited(&self) -> bool {
+        self.status == "credited" || self.correction.is_some()
+    }
 }
 pub(super) fn load(c: &Connection, id: &str) -> Result<Local, AppError> {
     c.query_row("SELECT t.user_id,t.channel_id,t.merchant_order_id,t.gateway_order_id,t.merchant_fingerprint,
         t.amount_minor,q.cny_fen,t.create_request_body,t.status,t.buyer_abandoned_at IS NOT NULL OR t.cancel_requested_at IS NOT NULL,
-        p.notified_version,p.verified_version,p.snapshot_hash,p.review_reason,p.resolved_version,t.create_attempts,t.created_at,t.gateway_expires_at,t.cancel_requested_at IS NOT NULL, t.local_close_reason IS NOT NULL, p.payment_status IS 'DISPUTED'
+        p.notified_version,p.verified_version,p.snapshot_hash,p.review_reason,p.resolved_version,t.create_attempts,t.created_at,t.gateway_expires_at,t.cancel_requested_at IS NOT NULL, t.local_close_reason IS NOT NULL, p.payment_status IS 'DISPUTED',
+        p.refund_status IS NOT NULL AND p.refund_status!='NONE',t.refunded_at IS NOT NULL,
+        (SELECT id FROM market_topup_orders WHERE corrects_order_id=t.id),q.rate_micros,t.platform_fee_rate_bps
         FROM market_topup_orders t JOIN market_perpay_orders p ON p.order_id=t.id
         JOIN market_perpay_quotes q ON q.quote_id=t.quote_id JOIN market_payment_channels c ON c.id=t.channel_id AND c.gateway_kind='perpay'
         WHERE t.id=?1",
@@ -40,6 +55,7 @@ pub(super) fn load(c: &Connection, id: &str) -> Result<Local, AppError> {
             stopped:r.get(9)?, notified:r.get(10)?, verified:r.get(11)?, snapshot:r.get(12)?,
             review:r.get(13)?, resolved:r.get(14)?, attempts:r.get(15)?, created:r.get(16)?,
             expires:r.get(17)?, close_requested:r.get(18)?, never_created:r.get(19)?, disputed:r.get(20)?,
+            refund_seen:r.get(21)?, refunded:r.get(22)?, correction:r.get(23)?,rate_micros:r.get(24)?,fee_bps:r.get(25)?,
         })
     ).optional().map_err(db_error("load PerPay order"))?
       .ok_or_else(||AppError::NotFound("top-up not found".into()))
@@ -219,9 +235,9 @@ pub(super) fn prepare(
     .to_string();
     c.execute("INSERT INTO market_topup_orders(id,user_id,channel_id,channel_revision,merchant_fingerprint,merchant_order_id,idempotency_key,
         request_fingerprint,amount_minor,status,created_at,updated_at,auto_close_at,create_request_body,order_mode,credit_amount_minor,platform_fee_minor,
-        platform_fee_rate_bps,wallet_policy_version,gateway_cost_minor,quote_id,create_attempts)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'creating',?10,?10,?11,?12,'cashier',?13,?14,?15,?16,?17,?18,1)",
-        params![id,user,q.channel_id,q.channel_revision,cl.merchant,number,idem,fp,q.pay_minor,time,topup_auto_close_deadline(at),body,q.credit_minor,q.fee_minor,q.fee_bps,q.policy_version,q.gateway_cost_minor,q.id]).map_err(db_error("reserve PerPay order"))?;
+        platform_fee_rate_bps,wallet_policy_version,gateway_cost_minor,quote_id,create_attempts,cost_rate_bps,fixed_cost_minor)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'creating',?10,?10,?11,?12,'cashier',?13,?14,?15,?16,?17,?18,1,?19,?20)",
+        params![id,user,q.channel_id,q.channel_revision,cl.merchant,number,idem,fp,q.pay_minor,time,topup_auto_close_deadline(at),body,q.credit_minor,q.fee_minor,q.fee_bps,q.policy_version,q.gateway_cost_minor,q.id,settings.cost_rate_bps,settings.fixed_cost_minor]).map_err(db_error("reserve PerPay order"))?;
     c.execute(
         "INSERT INTO market_perpay_orders(order_id,next_check,lease_until) VALUES(?1,?2,?2)",
         params![id, at.timestamp() + 20],

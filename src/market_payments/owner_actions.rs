@@ -250,7 +250,9 @@ fn apply_manual_credit_tx(
         conn,
         order_id,
         actor,
-        gateway,
+        gateway.settled_amount.as_deref(),
+        gateway.confirmations.unwrap_or(0),
+        gateway.paid_at.as_deref(),
         &chain,
         &token,
         &tx_hash,
@@ -274,11 +276,13 @@ fn apply_manual_credit_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn post_manual_credit_tx(
+pub(super) fn post_manual_credit_tx(
     conn: &Connection,
     order_id: &str,
     actor: &str,
-    gateway: &GatewayOrder,
+    settled_amount: Option<&str>,
+    confirmations: i64,
+    paid_at: Option<&str>,
     chain: &str,
     token: &str,
     tx_hash: &str,
@@ -303,8 +307,8 @@ fn post_manual_credit_tx(
             chain,
             token,
             tx_hash,
-            gateway.settled_amount.clone().unwrap_or(settled),
-            gateway.confirmations.unwrap_or(0),
+            settled_amount.unwrap_or(&settled),
+            confirmations,
             receipt_fingerprint,
             time
         ],
@@ -329,13 +333,7 @@ fn post_manual_credit_tx(
              SET status = 'credited', credited_journal_id = ?2, paid_at = ?3, updated_at = ?4,
                  next_reconcile_at = NULL, reconcile_hint_pending = 0
              WHERE id = ?1 AND updated_at = ?5 AND status != 'credited'",
-            params![
-                order_id,
-                journal.id,
-                gateway.paid_at,
-                time,
-                snapshot.updated_at
-            ],
+            params![order_id, journal.id, paid_at, time, snapshot.updated_at],
         )
         .map_err(db_error("mark manual top-up credited"))?;
     if changed != 1 {
@@ -646,7 +644,15 @@ pub(super) fn apply_reversal_tx(
 ) -> Result<ReverseView, AppError> {
     let (id, _) = super::credited_order_tx(conn, order_id)?
         .ok_or_else(|| AppError::Conflict("only a credited top-up can be reversed".into()))?;
-    super::perpay::reject_order(conn, &id)?;
+    // PerPay registers the refund and checks the live order first, so an
+    // Owner's word alone never reverses an Alipay top-up or its correction.
+    if super::perpay::is_order_or_correction(conn, &id)? {
+        return Err(AppError::coded_conflict(
+            "topup_refund_perpay",
+            "Reverse Alipay top-ups under Alipay orders.",
+            serde_json::json!({}),
+        ));
+    }
     reverse_tx(conn, &id, actor, request, time)
 }
 
@@ -657,7 +663,7 @@ pub(super) fn perpay_reversal_tx(
     input: &ReverseRequest,
     time: &str,
 ) -> Result<ReverseView, AppError> {
-    if !super::perpay::is_order(conn, order_id)? {
+    if !super::perpay::is_order_or_correction(conn, order_id)? {
         return Err(AppError::Conflict("PerPay order required".into()));
     }
     reverse_tx(conn, order_id, actor, &input.with_confirmation(true), time)
@@ -666,7 +672,7 @@ pub(super) fn perpay_reversal_tx(
 /// One outside refund settles one order. The callers' BEGIN IMMEDIATE makes
 /// this check and `record_action_tx` one step. Chain hashes are compared
 /// without case, on every channel.
-fn check_refund_reference_tx(
+pub(super) fn check_refund_reference_tx(
     conn: &Connection,
     reference: &str,
     own_order: Option<&str>,
@@ -680,6 +686,8 @@ fn check_refund_reference_tx(
              WHERE ?2 IS NULL AND refund_reference=?1 COLLATE NOCASE
              UNION ALL SELECT order_id FROM market_binance_pay_transfers
              WHERE ?2 IS NULL AND outcome='refunded' AND outcome_reference=?1 COLLATE NOCASE
+             UNION ALL SELECT order_id FROM market_perpay_decisions
+             WHERE ?2 IS NULL AND action='refund' AND evidence=?1 COLLATE NOCASE
              LIMIT 1",
             params![reference, own_order],
             |r| r.get(0),

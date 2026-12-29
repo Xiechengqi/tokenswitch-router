@@ -4,7 +4,9 @@ const BASE: &str = "https://pay.example.com";
 const KEY: &str = "ERERERERERERERERERERERERERERERERERERERERERE";
 const KEY_ID: &str = "c45fbe13-bb39-4d31-a8b4-708bfe8fd9c3";
 fn fixture() -> (Connection, MarketPaymentsRuntime, Client) {
-    let c = crate::test_support::database().unwrap();
+    fixture_on(crate::test_support::database().unwrap())
+}
+fn fixture_on(c: Connection) -> (Connection, MarketPaymentsRuntime, Client) {
     let rt = MarketPaymentsRuntime::for_test();
     let cl = Client {
         channel: "pp01".into(),
@@ -175,6 +177,63 @@ fn balance(c: &Connection, user: &str) -> i64 {
         .unwrap()
         .available_units
 }
+
+// Exercise the existing generic manual branch independently of PerPay review.
+#[test]
+fn correction_without_a_perpay_row_passes_the_existing_finance_audit() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    paid(&mut v, 3600, "MANUAL");
+    observe(&c, &o, &cl, &v);
+    let time = now();
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let id = correction::create_tx(&tx, &o.id, KIND, "CNY", "36.00", 475, 25, &time).unwrap();
+    correction::finish_order_tx(&tx, &o.id, "expired", "owner", "received", &time).unwrap();
+    assert!(!is_order(&tx, &id).unwrap());
+    let fp = sha(&v.order_id);
+    tx.execute(
+        "INSERT INTO market_topup_receipts
+        (order_id,chain,token_id,tx_id,settled_amount,confirmations,receipt_fingerprint,observed_at)
+        VALUES(?1,'perpay','CNY',?2,'36.00',0,?3,?4)",
+        params![id, v.order_id, fp, time],
+    )
+    .unwrap();
+    let j =
+        crate::market_wallet::credit_manual_topup_tx(&tx, &o.user, &id, 500, &fp, &time).unwrap();
+    tx.execute(
+        "UPDATE market_topup_orders SET status='credited',credited_journal_id=?2 WHERE id=?1",
+        params![id, j.id],
+    )
+    .unwrap();
+    owner_actions::record_action_tx(
+        &tx,
+        &id,
+        "credit_manual_claim",
+        "owner",
+        500,
+        0,
+        "alipay-12345",
+        "received",
+        &j.id,
+        &time,
+    )
+    .unwrap();
+    assert_eq!(
+        tx.query_row("SELECT id FROM market_completed_topup_evidence", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        id
+    );
+    assert_eq!(
+        crate::market_reconcile::audit_finance_tx(&tx, &time).unwrap(),
+        0
+    );
+}
+
 #[test]
 fn signed_notification_before_create_response_credits_once_and_dispute_never_debits() {
     let (c, rt, cl) = fixture();
@@ -319,25 +378,12 @@ fn manual_difference_and_reversal_require_evidence_and_current_terms() {
     let (c, rt, cl) = fixture();
     let o = start(&c, &rt, "buyer");
     let mut v = open(&o);
-    paid(&mut v, 7199, "MANUAL");
+    paid(&mut v, 7201, "MANUAL");
     observe(&c, &o, &cl, &v);
     assert_eq!(load(&c, &o.id).unwrap().status, "review_required");
     assert_eq!(balance(&c, &o.user), 0);
-    let decide = |v: &Order, body: Value| {
-        let tx = c
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        let res = review::decide(
-            &tx,
-            "owner",
-            &load(&tx, &o.id).unwrap(),
-            &serde_json::from_value(body).unwrap(),
-            v,
-        )?;
-        tx.commit().unwrap();
-        Ok::<_, AppError>(res)
-    };
-    let mut req = json!({"action":"credit","expectedVersion":2,"expectedReceivedFen":7199,"dryRun":false,
+    let decide = |v: &Order, body: Value| submit(&c, &o, v, body);
+    let mut req = json!({"action":"credit","expectedVersion":2,"expectedReceivedFen":7201,"dryRun":false,
                        "evidence":"ALIPAY-12345678","reason":"difference_accepted"});
     assert!(decide(&v, req.clone()).is_err());
     req["unassignedConfirmed"] = json!(true);
@@ -348,7 +394,7 @@ fn manual_difference_and_reversal_require_evidence_and_current_terms() {
     v.checkout.status = "EXPIRED".into();
     observe(&c, &o, &cl, &v);
     assert!(load(&c, &o.id).unwrap().review.is_none());
-    let mut reverse = json!({"action":"reverse","expectedVersion":3,"expectedReceivedFen":7199,
+    let mut reverse = json!({"action":"reverse","expectedVersion":3,"expectedReceivedFen":7201,
         "amountMinor":1000,"evidence":"REFUND-12345678","reason":"refund","dryRun":true});
     assert!(decide(&v, reverse.clone()).is_err());
     let mut record = reverse.clone();
@@ -571,20 +617,7 @@ fn a_manual_transfer_requires_the_original_credit_to_be_reversed_first() {
     let mut b = open(&next);
     paid(&mut b, 7200, "MANUAL");
     observe(&c, &next, &cl, &b);
-    let decide = |o: &Local, v: &Order, body: Value| {
-        let tx = c
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        let res = review::decide(
-            &tx,
-            "owner",
-            &load(&tx, &o.id).unwrap(),
-            &serde_json::from_value(body).unwrap(),
-            v,
-        )?;
-        tx.commit().unwrap();
-        Ok::<_, AppError>(res)
-    };
+    let decide = |o: &Local, v: &Order, body: Value| submit(&c, o, v, body);
     let transfer = json!({"action":"credit","expectedVersion":2,"expectedReceivedFen":7200,"dryRun":false,
         "evidence":"alipay-22222","reason":"correct_owner","relatedOrderId":first.id});
     assert!(decide(&next, &b, transfer.clone()).is_err());
@@ -806,4 +839,475 @@ fn withdrawn_then_reconfirmed_payment_cannot_silently_restore_a_reversed_credit(
         Some("perpay_disputed")
     );
     assert_eq!(balance(&c, &o.user), 0);
+}
+
+fn submit(c: &Connection, o: &Local, v: &Order, request: Value) -> Result<Value, AppError> {
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let input = serde_json::from_value(request).unwrap();
+    let result = review::decide(&tx, "owner", &load(&tx, &o.id)?, &input, v)?;
+    tx.commit().unwrap();
+    Ok(result)
+}
+
+fn request(v: &Order, action: &str) -> Value {
+    json!({"action":action,"expectedVersion":v.version,"expectedReceivedFen":v.received_amount_cents,
+        "dryRun":false,"reason":"verified","evidence":"ALIPAY-12345678"})
+}
+
+fn received(v: &Order) -> Value {
+    let mut body = request(v, "credit");
+    body["creditReceived"] = json!(true);
+    body["unassignedConfirmed"] = json!(true);
+    body
+}
+
+fn notices(c: &Connection, kind: &str) -> i64 {
+    c.query_row(
+        "SELECT COUNT(*) FROM market_notification_outbox WHERE event_kind=?1
+        AND json_extract(payload_json,'$.channel')='perpay'",
+        params![kind],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn received_fen_floors_at_one_cent_and_caps_at_the_original_gross() {
+    use review::gross_minor;
+    assert_eq!(gross_minor(7180, 7_180_000, 1000), 1000);
+    assert_eq!(gross_minor(5000, 7_180_000, 1000), 696);
+    assert_eq!(gross_minor(1, 1_000_000, 1000), 1);
+    assert_eq!(gross_minor(1, 7_180_000, 1000), 0);
+    assert_eq!(gross_minor(8, 7_180_000, 1000), 1);
+    assert_eq!(gross_minor(i64::MAX, 7_180_000, 1000), 1000);
+}
+
+#[test]
+fn short_payment_uses_only_the_frozen_quote_and_fee_and_cannot_be_credited_twice() {
+    let (c, rt, cl) = fixture();
+    c.execute("UPDATE market_fx_rate_cache SET rate_micros=7180000", [])
+        .unwrap();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    paid(&mut v, 5000, "MANUAL");
+    observe(&c, &o, &cl, &v);
+    assert!(
+        read_topup(&c, &o.id, &o.user)
+            .unwrap()
+            .perpay
+            .unwrap()
+            .received_fen
+            .is_none()
+    );
+    c.execute("UPDATE market_fx_rate_cache SET rate_micros=8000000", [])
+        .unwrap();
+    c.execute("UPDATE market_wallet_policy SET maintenance_fee_bps=0", [])
+        .unwrap();
+    let body = received(&v);
+    let mut full = body.clone();
+    full["creditReceived"] = json!(false);
+    assert!(submit(&c, &o, &v, full).is_err());
+    let mut preview = body.clone();
+    preview["dryRun"] = json!(true);
+    let view = submit(&c, &o, &v, preview).unwrap();
+    assert_eq!(view["creditMinor"], 661);
+    assert_eq!(view["feeMinor"], 35);
+    assert_eq!(balance(&c, &o.user), 0);
+    let mut changed = v.clone();
+    changed.version += 1;
+    assert!(submit(&c, &o, &changed, body.clone()).is_err());
+    changed.version -= 1;
+    changed.payment.received_amount_cents = Some(7180);
+    assert!(submit(&c, &o, &changed, body.clone()).is_err());
+    submit(&c, &o, &v, body.clone()).unwrap();
+    assert!(submit(&c, &o, &v, body).is_err());
+    let original = read_topup(&c, &o.id, &o.user).unwrap();
+    assert_eq!(original.status, "expired");
+    let id = original.correction_order_id.unwrap();
+    let correction = read_topup(&c, &id, &o.user).unwrap();
+    assert_eq!(correction.corrects_order_id.as_ref(), Some(&o.id));
+    assert_eq!(
+        (
+            correction.amount_minor,
+            correction.credit_amount_minor,
+            correction.platform_fee_minor
+        ),
+        (696, 661, 35)
+    );
+    assert_eq!(c.query_row("SELECT tx_id FROM market_completed_topup_evidence e JOIN market_topup_receipts r ON r.order_id=e.id WHERE e.id=?1",params![id],|r|r.get::<_,String>(0)).unwrap(),v.order_id);
+    assert_eq!(c.query_row("SELECT signed_units FROM market_journal_postings WHERE account_kind='platform_fee_revenue'",[],|r|r.get::<_,i64>(0)).unwrap(),-35*86400);
+    paid(&mut v, 7180, "INFERRED");
+    notify(&c, &cl, &v, "reissued");
+    observe(&c, &o, &cl, &v);
+    assert!(load(&c, &o.id).unwrap().review.is_none());
+    assert_eq!(balance(&c, &o.user), 661 * 86400);
+    assert_eq!(notices(&c, "topup_credited_received"), 1);
+    let sent: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox WHERE event_kind='topup_credited_received'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let copy = crate::market_notifications::localized_copy(
+        "topup_credited_received",
+        &serde_json::from_str(&sent).unwrap(),
+    )
+    .unwrap();
+    assert!(copy.zh.contains("实收 ¥50.00。") && copy.en.contains("received ¥50.00"));
+    assert_eq!(
+        crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn returned_payment_keeps_the_first_receipt_and_ignores_later_events() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    paid(&mut v, 1, "MANUAL");
+    observe(&c, &o, &cl, &v);
+    assert!(submit(&c, &o, &v, received(&v)).is_err());
+    let mut body = request(&v, "refund");
+    body["evidence"] = json!("invalid");
+    assert!(submit(&c, &o, &v, body.clone()).is_err());
+    body["evidence"] = json!("RETURN.123:45");
+    body["dryRun"] = json!(true);
+    submit(&c, &o, &v, body.clone()).unwrap();
+    assert_eq!(notices(&c, "topup_refunded"), 0);
+    body["dryRun"] = json!(false);
+    submit(&c, &o, &v, body.clone()).unwrap();
+    body["evidence"] = json!("RETURN-OTHER");
+    assert!(submit(&c, &o, &v, body).is_err());
+    notify(&c, &cl, &v, "old");
+    notify(&c, &cl, &v, "old");
+    v.payment.status = "DISPUTED".into();
+    v.version += 1;
+    notify(&c, &cl, &v, "withdrawn");
+    observe(&c, &o, &cl, &v);
+    paid(&mut v, o.fen, "INFERRED");
+    notify(&c, &cl, &v, "later");
+    observe(&c, &o, &cl, &v);
+    let view = read_topup(&c, &o.id, &o.user).unwrap();
+    assert_eq!(view.refund_reference.as_deref(), Some("RETURN.123:45"));
+    assert_eq!(view.status, "expired");
+    assert!(!view.perpay.unwrap().review);
+    assert_eq!(balance(&c, &o.user), 0);
+    assert_eq!(notices(&c, "topup_refunded"), 1);
+}
+
+#[test]
+fn reviewed_withdrawal_closes_once_and_reconfirmation_needs_review() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    paid(&mut v, 5000, "MANUAL");
+    v.payment.status = "DISPUTED".into();
+    observe(&c, &o, &cl, &v);
+    submit(&c, &o, &v, request(&v, "resolve")).unwrap();
+    assert!(submit(&c, &o, &v, request(&v, "resolve")).is_err());
+    assert_eq!(notices(&c, "topup_closed_unpaid"), 1);
+    assert_eq!(load(&c, &o.id).unwrap().status, "cancelled");
+    paid(&mut v, o.fen, "INFERRED");
+    observe(&c, &o, &cl, &v);
+    assert_eq!(
+        load(&c, &o.id).unwrap().review.as_deref(),
+        Some("perpay_disputed")
+    );
+    assert_eq!(balance(&c, &o.user), 0);
+}
+
+#[test]
+fn payment_after_an_unpaid_order_is_closed_returns_to_review() {
+    for basis in ["INFERRED", "MANUAL"] {
+        let (c, rt, cl) = fixture();
+        let o = start(&c, &rt, "buyer");
+        let mut v = open(&o);
+        v.checkout.checkout_url = "https://other.example/checkout".into();
+        observe(&c, &o, &cl, &v);
+        v.checkout.status = "EXPIRED".into();
+        v.version += 1;
+        observe(&c, &o, &cl, &v);
+        submit(&c, &o, &v, request(&v, "resolve")).unwrap();
+        assert_eq!(load(&c, &o.id).unwrap().status, "cancelled");
+        let fen = if basis == "INFERRED" { o.fen } else { 5000 };
+        paid(&mut v, fen, basis);
+        notify(&c, &cl, &v, "late");
+        observe(&c, &o, &cl, &v);
+        let held = load(&c, &o.id).unwrap();
+        assert_eq!(held.status, "review_required");
+        assert_eq!(
+            held.review.as_deref(),
+            Some("topup_perpay_unexpected_order")
+        );
+        assert_eq!(balance(&c, &o.user), 0);
+        let mut body = received(&v);
+        body["creditReceived"] = json!(basis == "MANUAL");
+        submit(&c, &o, &v, body.clone()).unwrap();
+        assert!(submit(&c, &o, &v, body).is_err());
+        assert!(balance(&c, &o.user) > 0);
+        assert_eq!(
+            crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn correction_is_the_target_of_withdrawal_external_refund_and_reconfirmation() {
+    for dispute in [true, false] {
+        let (c, rt, cl) = fixture();
+        let o = start(&c, &rt, "buyer");
+        let mut v = open(&o);
+        paid(&mut v, 3600, "MANUAL");
+        observe(&c, &o, &cl, &v);
+        submit(&c, &o, &v, received(&v)).unwrap();
+        let id = read_topup(&c, &o.id, &o.user)
+            .unwrap()
+            .correction_order_id
+            .unwrap();
+        assert_eq!(balance(&c, &o.user), 475 * 86400);
+        v.version += 1;
+        if dispute {
+            v.payment.status = "DISPUTED".into();
+            notify(&c, &cl, &v, "withdrawn");
+        } else {
+            v.refund.status = "REFUNDED".into();
+        }
+        observe(&c, &o, &cl, &v);
+        let open_case = || {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases WHERE object_id=?1 AND status='open')",params![id],|r|r.get::<_,bool>(0)).unwrap()
+        };
+        assert!(open_case());
+        let mut reverse = request(&v, "reverse");
+        reverse["evidence"] = json!("REVERSED-123");
+        reverse["amountMinor"] = json!(500);
+        reverse["dryRun"] = json!(true);
+        if !dispute {
+            let mut refund = reverse.clone();
+            refund["action"] = json!("refund");
+            refund["dryRun"] = json!(false);
+            submit(&c, &o, &v, refund).unwrap();
+        }
+        let preview = submit(&c, &o, &v, reverse.clone()).unwrap();
+        assert_eq!(preview["orderId"], id);
+        assert_eq!(balance(&c, &o.user), 475 * 86400);
+        reverse["dryRun"] = json!(false);
+        reverse["expectedShortfallMinor"] = json!(0);
+        submit(&c, &o, &v, reverse.clone()).unwrap();
+        assert!(submit(&c, &o, &v, reverse).is_err());
+        assert!(!open_case());
+        if dispute {
+            paid(&mut v, o.fen, "INFERRED");
+            observe(&c, &o, &cl, &v);
+            assert!(open_case());
+            assert!(submit(&c, &o, &v, received(&v)).is_err());
+        }
+        assert_eq!(load(&c, &o.id).unwrap().status, "expired");
+        assert_eq!(balance(&c, &o.user), 0);
+        assert_eq!(
+            crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn concurrent_received_submissions_post_once() {
+    let dir = crate::test_support::TestDirectory::new().unwrap();
+    let path = dir.path().join("perpay.sqlite");
+    let (c, rt, cl) = fixture_on(crate::test_support::database_at(&path).unwrap());
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    paid(&mut v, 3600, "MANUAL");
+    observe(&c, &o, &cl, &v);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let run = || {
+            let db = Connection::open(&path).unwrap();
+            db.pragma_update(None, "busy_timeout", 5000_i64).unwrap();
+            barrier.wait();
+            submit(&db, &o, &v, received(&v)).is_ok()
+        };
+        let a = scope.spawn(run);
+        let b = scope.spawn(run);
+        assert_ne!(a.join().unwrap(), b.join().unwrap());
+    });
+    assert_eq!(balance(&c, &o.user), 475 * 86400);
+    assert_eq!(notices(&c, "topup_credited_received"), 1);
+}
+
+#[test]
+fn payment_comparison_is_read_only_and_cannot_override_a_hold() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    paid(&mut v, 5000, "MANUAL");
+    observe(&c, &o, &cl, &v);
+    let compare = || {
+        submit(&c,&o,&v,json!({"action":"credit","dryRun":true,"expectedVersion":v.version,"expectedReceivedFen":5000})).unwrap()
+    };
+    assert_eq!(compare()["orderBlock"], "short");
+    c.execute(
+        "UPDATE market_financial_risk_policy SET topup_circuit_open=1",
+        [],
+    )
+    .unwrap();
+    assert_eq!(compare()["receivedBlock"], "risk");
+    assert_eq!(
+        load(&c, &o.id).unwrap().review.as_deref(),
+        Some("perpay_manual")
+    );
+    assert_eq!(submit(&c, &o, &v, received(&v)).unwrap()["blocked"], true);
+    open_reconciliation_case_tx(&c, "wallet_projection_mismatch", "wallet", &o.user, &now())
+        .unwrap();
+    assert_eq!(compare()["receivedBlock"], "frozen");
+    assert!(crate::market_reconcile::is_finance_hold(
+        &submit(&c, &o, &v, received(&v)).unwrap_err()
+    ));
+    assert_eq!(balance(&c, &o.user), 0);
+    assert!(!owner_payment_resolved_tx(&c, &o.id).unwrap());
+}
+
+#[test]
+fn reassignment_checks_the_correction_even_after_closing_a_dispute() {
+    let (c, rt, cl) = fixture();
+    let first = start(&c, &rt, "previous");
+    let next = start(&c, &rt, "next");
+    let mut a = open(&first);
+    let mut b = open(&next);
+    paid(&mut a, 3600, "MANUAL");
+    paid(&mut b, 3600, "MANUAL");
+    observe(&c, &first, &cl, &a);
+    observe(&c, &next, &cl, &b);
+    submit(&c, &first, &a, received(&a)).unwrap();
+    a.version += 1;
+    a.payment.status = "DISPUTED".into();
+    observe(&c, &first, &cl, &a);
+    submit(&c, &first, &a, request(&a, "resolve")).unwrap();
+    let mut transfer = request(&b, "credit");
+    transfer["creditReceived"] = json!(true);
+    transfer["relatedOrderId"] = json!(first.id);
+    transfer["evidence"] = json!("ALIPAY-next");
+    assert!(submit(&c, &next, &b, transfer.clone()).is_err());
+    let mut reverse = request(&a, "reverse");
+    reverse["expectedShortfallMinor"] = json!(0);
+    reverse["amountMinor"] = json!(500);
+    submit(&c, &first, &a, reverse).unwrap();
+    submit(&c, &next, &b, transfer).unwrap();
+    assert_eq!(balance(&c, &first.user), 0);
+    assert_eq!(balance(&c, &next.user), 475 * 86400);
+}
+
+#[test]
+fn received_credit_reverses_only_through_perpay_and_never_above_the_booked_amount() {
+    let (c, rt, cl) = fixture();
+    let o = start(&c, &rt, "buyer");
+    let mut v = open(&o);
+    // Ordered $10.00, received ¥36.00, so $5.00 gross was booked.
+    paid(&mut v, 3600, "MANUAL");
+    observe(&c, &o, &cl, &v);
+    submit(&c, &o, &v, received(&v)).unwrap();
+    let view = |id: &str| read_topup(&c, id, &o.user).unwrap();
+    let id = view(&o.id).correction_order_id.unwrap();
+
+    // The Owner-entered refund of Binance and DujiaoPay is refused here,
+    // for the original order and for its correction.
+    for target in [&o.id, &id] {
+        for dry_run in [true, false] {
+            let request = owner_actions::ReverseRequest {
+                amount_minor: 100,
+                evidence_reference: "OWNER-REFUND-1".into(),
+                reason_code: "external_refund".into(),
+                dry_run,
+                expected_shortfall_minor: Some(0),
+            }
+            .with_confirmation(true);
+            assert_eq!(
+                owner_actions::apply_reversal_tx(&c, target, "owner", &request, &now())
+                    .err()
+                    .unwrap()
+                    .code(),
+                Some("topup_refund_perpay")
+            );
+        }
+    }
+    assert_eq!(balance(&c, &o.user), 475 * 86400);
+    assert_eq!(notices(&c, "topup_reversed"), 0);
+
+    let refund = |amount: i64, reference: &str| {
+        let mut body = request(&v, "refund");
+        body["evidence"] = json!(reference);
+        body["amountMinor"] = json!(amount);
+        body
+    };
+    let reverse = |amount: i64, reference: &str| {
+        let mut body = refund(amount, reference);
+        body["action"] = json!("reverse");
+        body["expectedShortfallMinor"] = json!(0);
+        body
+    };
+    // The cap is what was booked, not what was ordered.
+    assert!(submit(&c, &o, &v, refund(501, "REFUND.over:1")).is_err());
+    submit(&c, &o, &v, refund(200, "REFUND.part:1")).unwrap();
+    // While the refund waits, the buyer sees a review, not a reversal.
+    let waiting = view(&id);
+    assert!(waiting.perpay.unwrap().review && waiting.reversed_minor == 0);
+    // Another channel cannot use the same refund, in any case.
+    assert_eq!(
+        owner_actions::check_refund_reference_tx(&c, "refund.PART:1", None)
+            .err()
+            .unwrap()
+            .code(),
+        Some("topup_refund_reused")
+    );
+    submit(&c, &o, &v, reverse(200, "REFUND.part:1")).unwrap();
+    let part = view(&id);
+    assert_eq!(
+        (part.reversed_minor, part.reversed_credit_minor),
+        (200, 190)
+    );
+    assert_eq!(part.credit_amount_minor, 475);
+    assert!(!part.perpay.unwrap().review);
+    assert!(submit(&c, &o, &v, refund(301, "REFUND.over:2")).is_err());
+    submit(&c, &o, &v, refund(300, "REFUND.rest:1")).unwrap();
+    submit(&c, &o, &v, reverse(300, "REFUND.rest:1")).unwrap();
+    assert!(submit(&c, &o, &v, refund(1, "REFUND.more:1")).is_err());
+
+    let done = view(&id);
+    assert_eq!(
+        (done.reversed_minor, done.reversed_credit_minor),
+        (500, 475)
+    );
+    assert_eq!(done.corrects_order_id.as_ref(), Some(&o.id));
+    // The original still only points to its correction.
+    let original = view(&o.id);
+    assert_eq!(original.correction_order_id.as_ref(), Some(&id));
+    assert_eq!(original.reversed_minor, 0);
+    assert!(original.refund_reference.is_none());
+    assert_eq!(balance(&c, &o.user), 0);
+    let mut sent = c
+        .prepare(
+            "SELECT payload_json FROM market_notification_outbox
+             WHERE event_kind='topup_reversed' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|p| serde_json::from_str::<Value>(&p.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(sent.len(), 2);
+    let last = sent.pop().unwrap();
+    assert_eq!(last["orderId"], json!(id));
+    assert_eq!(last["channel"], "perpay");
+    assert_eq!(last["fromWalletMinor"], 285);
+    assert_eq!(last["remainingCreditMinor"], 0);
+    assert_eq!(sent[0]["remainingCreditMinor"], 285);
+    assert_eq!(
+        crate::market_reconcile::audit_finance_tx(&c, &now()).unwrap(),
+        0
+    );
 }

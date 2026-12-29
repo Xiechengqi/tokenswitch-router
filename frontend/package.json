@@ -24,7 +24,7 @@
     "test:subscription-usage": "tsx --test lib/subscription-usage.test.ts",
     "test:subscription-usage-browser": "node scripts/subscription-usage-browser-test.mjs",
     "test:usd-micros": "tsx --test lib/usd-micros.test.ts",
-    "test:market-wallet": "tsx --test lib/financial-auth.test.ts lib/market-wallet-money.test.ts lib/binance-pay-review.test.ts lib/dujiaopay-review.test.ts lib/topup-reversal.test.ts lib/wallet-policy-api.test.ts lib/market-commission.test.ts lib/earning-settlement.test.ts lib/topup-methods.test.ts lib/wallet-ledger-helpers.test.ts",
+    "test:market-wallet": "tsx --test lib/financial-auth.test.ts lib/market-wallet-money.test.ts lib/binance-pay-review.test.ts lib/dujiaopay-review.test.ts lib/perpay-review.test.ts lib/topup-reversal.test.ts lib/wallet-policy-api.test.ts lib/market-commission.test.ts lib/earning-settlement.test.ts lib/topup-methods.test.ts lib/wallet-ledger-helpers.test.ts",
     "test:voucher-market": "tsx --test lib/market-vouchers.test.ts lib/market-voucher-errand.test.ts lib/balance-errand.test.ts",
     "test:financial-auth-browser": "node scripts/financial-auth-browser-test.mjs",
     "test:share-settings": "tsx --test lib/share-settings.test.ts lib/account-reset-display.test.ts components/dashboard/share-edit/share-edit-draft.test.ts components/dashboard/share-edit/share-provider-policies.test.ts lib/share-capabilities.test.ts",
@@ -40,7 +40,7 @@
     "test:router-upgrade": "tsx --test lib/router-upgrade.test.ts",
     "test:request-moderation-browser": "node scripts/request-moderation-browser-test.mjs",
     "test:router-upgrade-browser": "node scripts/router-upgrade-browser-test.mjs",
-    "test:client-market": "tsx --test lib/client-workspace.test.ts lib/user-notifications.test.ts components/dashboard/client-market/host-utils.test.ts components/dashboard/client-market/online-shop.test.tsx components/dashboard/client-market/workspace-move.test.tsx components/dashboard/client-market/client-listing-terms.test.ts components/dashboard/client-market/client-next-trial-notice.test.tsx lib/client-checkout.test.ts lib/client-termination.test.ts lib/client-rental-audit.test.ts lib/client-rentals.test.ts lib/client-seller-summary.test.ts lib/share-rental-audit.test.ts lib/online-client-market.test.ts",
+    "test:client-market": "tsx --test lib/client-workspace.test.ts lib/user-notifications.test.ts components/dashboard/client-market/host-utils.test.ts components/dashboard/client-market/online-shop.test.tsx components/dashboard/client-market/workspace-move.test.tsx components/dashboard/client-market/client-listing-terms.test.ts components/dashboard/client-market/price-changes.test.ts components/dashboard/client-market/client-next-trial-notice.test.tsx lib/client-checkout.test.ts lib/client-termination.test.ts lib/client-rental-audit.test.ts lib/client-rentals.test.ts lib/client-seller-summary.test.ts lib/share-rental-audit.test.ts lib/online-client-market.test.ts",
     "test:providers": "tsx --test components/dashboard/providers-page-utils.test.ts lib/dashboard-nav.test.ts lib/home-entry.test.ts lib/url-search.test.ts lib/account-market-records.test.ts lib/account-market-contract.test.ts lib/seller-contact.test.ts",
     "audit:settings-i18n": "node ../scripts/audit/audit-settings-i18n.mjs --check",
     "audit:settings-contract": "node ../scripts/audit/audit-settings-contract.mjs --check",
@@ -68,7 +68,7 @@
     "test:share-capabilities": "tsx --test lib/share-capabilities.test.ts",
     "test:share-capabilities-browser": "node scripts/share-capabilities-browser-test.mjs",
     "test:client-web-login-browser": "node scripts/client-web-login-browser-test.mjs",
-    "test:market-alerts": "tsx --test components/market/alerts/*.test.ts components/metrics/metrics-tables.test.tsx components/metrics/metrics-utils.test.ts components/metrics/refusals-table.test.tsx components/metrics/unserved-table.test.tsx components/metrics/stopped-tasks.test.tsx lib/dashboard-nav.test.ts lib/market-todos.test.ts",
+    "test:market-alerts": "tsx --test components/market/alerts/*.test.ts components/metrics/metrics-tables.test.tsx components/metrics/metrics-utils.test.ts components/metrics/refusals-table.test.tsx components/metrics/unserved-table.test.tsx components/metrics/stopped-tasks.test.tsx components/settings/router-log.test.tsx lib/dashboard-nav.test.ts lib/market-todos.test.ts",
     "test:market-guide": "tsx --test components/market/*.test.ts components/market/guide/*.test.ts"
   },
   "dependencies": {

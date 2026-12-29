@@ -378,6 +378,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Client 租约变化，可免费退租",
     },
     NotificationKind {
+        kind: "client_price_increase",
+        mandatory: true,
+        subject_en: "Your Client rent is going up",
+        subject_zh: "你租的 Client 要涨价了",
+    },
+    NotificationKind {
+        kind: "client_price_changed",
+        mandatory: false,
+        subject_en: "Your Client rent has changed",
+        subject_zh: "你租的 Client 租金有调整",
+    },
+    NotificationKind {
         kind: "client_lease_expiring",
         mandatory: true,
         subject_en: "Your Client rental is ending",
@@ -1694,6 +1706,12 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "topup_closed_unpaid" if p["channel"] == "perpay" => Some(LocalizedCopy {
+            title_zh: "支付宝充值已关闭".into(),
+            title_en: "Alipay top-up closed".into(),
+            zh: "支付宝付款已核对。这笔充值未入账，余额不变。".into(),
+            en: "We checked the Alipay payment. No wallet credit was added. Your balance is unchanged.".into(),
+        }),
         "topup_credited_received"
         | "topup_refunded"
         | "topup_duplicate_payment"
@@ -1733,6 +1751,24 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             };
             let facts = json!({"credit":money("creditMinor"), "fee":money("feeMinor"),
                 "ordered":text("ordered"), "received":text("received"), "reference":text("reference")});
+            if p["channel"] == "perpay" {
+                let mut facts = facts;
+                // The sign is added here: stored payload text is limited to ASCII.
+                if let Some(fen) = p["receivedFen"].as_i64() {
+                    facts["received"] = json!(format!("¥{}.{:02}", fen / 100, fen % 100));
+                }
+                let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
+                    ("支付宝付款已退回", "Alipay payment returned",
+                     "支付宝付款已退回，未入账。退款编号为 {reference}。",
+                     "Your Alipay payment was returned. No wallet credit was added. Refund reference {reference}.")
+                } else {
+                    ("支付宝充值已更正", "Alipay top-up corrected",
+                     "支付宝实收 {received}。扣除维护费 {fee}，已入账 {credit}。",
+                     "We received {received} via Alipay and credited {credit} after a {fee} maintenance fee.")
+                };
+                return Some(LocalizedCopy { title_zh: title_zh.into(), title_en: title_en.into(),
+                    zh: fill(zh, &facts), en: fill(en, &facts) });
+            }
             if p["channel"] == "dujiaopay" {
                 let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
                     (
@@ -1880,6 +1916,9 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         | "client_lease_restored"
         | "client_lease_exit_free"
         | "client_lease_expiring"
+        | "client_price_increase"
+        | "client_price_changed"
+        | "client_price_decision"
         | "client_termination_settled"
         | "renewal_upcoming_shortfall" => client::copy(event, p),
         _ => renewal::copy(event, p).or_else(|| updates::copy(event, p)),
