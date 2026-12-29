@@ -499,6 +499,26 @@ fn notices_only_report_the_limit_authorized_for_the_current_cause() {
 }
 
 #[test]
+fn recovery_can_be_disabled_after_receiving_the_outage() {
+    let (c, offer) = market();
+    for who in ["ann", "bob"] {
+        subscribed(&c, &buyer(who), &offer, 30, T);
+    }
+    stop(&c, T, "share_offline");
+    sweep(&c, T + WAIT);
+    assert_eq!(note_count(&c, "ann", DOWN), 1);
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('ann',?1,0,?2)",
+        params![BACK, time(T + WAIT).unwrap()],
+    )
+    .unwrap();
+    recover(&c, T + 2 * WAIT);
+    sweep(&c, T + 3 * WAIT);
+    assert_eq!(note_count(&c, "ann", BACK), 0);
+    assert_eq!(note_count(&c, "bob", BACK), 1);
+}
+
+#[test]
 fn offline_and_opt_out_gate_both_halves_and_ended_buyers_expire() {
     let (c, offer) = market();
     let ann = subscribed(&c, &buyer("ann"), &offer, 30, T);
@@ -827,6 +847,26 @@ fn half_day(c: &Connection) -> i64 {
     )
     .unwrap();
     (day_of(T) + 1) * DAY_MS + HOUR_MS
+}
+
+#[test]
+fn opting_out_of_refund_receipts_keeps_the_refund_out_of_the_bell_only() {
+    let (c, offer) = market();
+    for who in ["ann", "bob"] {
+        let id = subscribed(&c, &buyer(who), &offer, 30, T);
+        used(&c, &id, day_of(T), 0, true);
+    }
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('ann',?1,0,?2)",
+        params![REFUND, time(T).unwrap()],
+    )
+    .unwrap();
+    let before = wallet_of(&c, "ann").0;
+    let ts = half_day(&c);
+    pass(&c, ts);
+    assert!(wallet_of(&c, "ann").0 - before >= USD / 100);
+    assert_eq!(note_count(&c, "ann", REFUND), 0);
+    assert_eq!(note_count(&c, "bob", REFUND), 1);
 }
 
 #[test]

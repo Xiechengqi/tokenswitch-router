@@ -1,5 +1,105 @@
 use super::*;
 
+#[derive(Deserialize)]
+struct PreferenceGroup {
+    bell: bool,
+    kinds: Vec<String>,
+}
+
+fn preference_groups() -> Vec<PreferenceGroup> {
+    serde_json::from_str(include_str!(
+        "../../../frontend/lib/notification-groups.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn groups_cover_each_switch_once_and_identify_every_opt_out_that_skips_the_bell() {
+    let groups = preference_groups();
+    assert_eq!(groups.len(), 9);
+    let mut switches: Vec<_> = KINDS
+        .iter()
+        .filter(|entry| !entry.mandatory && !IN_APP_ONLY.contains(&entry.kind))
+        .map(|entry| entry.kind)
+        .collect();
+    let mut grouped: Vec<_> = groups
+        .iter()
+        .flat_map(|g| &g.kinds)
+        .map(String::as_str)
+        .collect();
+    switches.sort_unstable();
+    grouped.sort_unstable();
+    assert_eq!(grouped, switches);
+
+    let mut skips_bell: Vec<_> = groups
+        .iter()
+        .filter(|g| !g.bell)
+        .flat_map(|g| &g.kinds)
+        .map(String::as_str)
+        .collect();
+    skips_bell.sort_unstable();
+    assert_eq!(
+        skips_bell,
+        [
+            "client_lease_back",
+            "client_lease_down",
+            "client_lease_exit_free",
+            "market_maintenance",
+            "market_sold",
+            "seller_income_week",
+            "share_daily_back",
+            "share_daily_down",
+            "share_daily_listing_idle",
+            "share_daily_refunded",
+        ]
+    );
+}
+
+#[test]
+fn opted_out_bell_kinds_are_still_queued_but_external_delivery_is_disabled() {
+    let conn = crate::test_support::database().unwrap();
+    let mut expected = Vec::new();
+    for event in preference_groups()
+        .into_iter()
+        .filter(|g| g.bell)
+        .flat_map(|g| g.kinds)
+    {
+        conn.execute(
+            "INSERT INTO market_notification_preferences VALUES('user',?1,0,?2)",
+            params![event, AT],
+        )
+        .unwrap();
+        enqueue_user_notification_tx(
+            &conn,
+            "buyer",
+            "user",
+            &event,
+            "object",
+            "id",
+            &event,
+            json!({}),
+            AT,
+        )
+        .unwrap();
+        assert!(
+            recipient_tx(&conn, &item(&event, json!({})))
+                .unwrap()
+                .opted_out
+        );
+        expected.push(event);
+    }
+    assert_eq!(expected.len(), 35);
+    let mut actual: Vec<_> = feed_tx(&conn, "user", None)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|row| row.event_kind)
+        .collect();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn every_kind_has_a_delivery_purpose_or_is_explicitly_in_app_only() {
     assert_eq!(
