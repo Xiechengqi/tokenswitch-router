@@ -12,7 +12,7 @@ export type MessageRegion = Region;
 type Region = "core" | "market" | "share-market" | "client-market" | "vouchers" | "clients" | "account" | "settings" | "operations" | "metrics" | "gateway" | "providers" | "other";
 
 const prefixRegion: Record<string, Region> = {
-  common:"core",nav:"core",home:"core",auth:"core",accounts:"core",announcement:"core",feedback:"core",stats:"core",progress:"core",
+  common:"core",moneyError:"core",nav:"core",home:"core",auth:"core",accounts:"core",announcement:"core",feedback:"core",stats:"core",progress:"core",
   maintenance:"market",market:"market",catalog:"market",availability:"market",marketAccess:"market",marketApproval:"market",marketCheckout:"market",marketTrial:"market",marketWallet:"market",marketNotifications:"market",walletQuick:"market",lease:"market",
   shareMarket:"share-market",shareCheckout:"share-market",shareRent:"share-market",shareSeatTerms:"share-market",shareRentalAudit:"share-market",shareTermination:"share-market",rental:"share-market",rentalAudit:"share-market",
   clientMarket:"client-market",clientCheckout:"client-market",clientTermination:"client-market",clientRentals:"client-market",clientTrial:"client-market",online:"client-market",workspace:"client-market",
@@ -86,7 +86,7 @@ export function subscribeI18nCatalogs(listener: () => void) {
 
 /** Text of the top bar and other parts of every page. It lives in `core`, so
  * opening a market never pulls in the console's catalogs. */
-const CORE_KEYS = ["account.nav.", "chat.open", "chat.unread", "federation.self", "federation.official", "federation.community", "dashboard.pageOnline", "dashboard.emailSent24h"];
+const CORE_KEYS = ["walletError.FINANCIAL_", "walletError.MARKET_FINANCE_HOLD", "walletError.WALLET_INCOMING_LIMIT", "account.nav.", "chat.open", "chat.unread", "federation.self", "federation.official", "federation.community", "dashboard.pageOnline", "dashboard.emailSent24h"];
 export function regionForMessageKey(key: MessageKey): Region {
   return CORE_KEYS.some((core) => key.startsWith(core)) ? "core" : prefixRegion[key.split(".")[0]] || "other";
 }

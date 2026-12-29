@@ -1,5 +1,6 @@
 "use client";
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import Link from "next/link";
 import { Button } from "@heroui/react";
@@ -78,7 +79,7 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
         </div>
       </div>
       {notice ? <p role="status" className="border-l-2 border-emerald-400 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">{notice}</p> : null}
-      {error ? <p role="alert" className="border-l-2 border-rose-400 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p> : null}
+      {error ? <p role="alert" className="border-l-2 border-rose-400 bg-rose-50 px-3 py-2 text-sm text-rose-700"><MoneyError>{error}</MoneyError></p> : null}
       {items === null && !error ? <p role="status" className="text-sm text-slate-500">{t("Loading…", "加载中…")}</p> : null}
       {items && !items.length ? (
         <div className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">

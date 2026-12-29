@@ -4,18 +4,17 @@
  * states: default · hover · focus · active · disabled · loading · error · success
  * pre-emit critique: P4 H5 E4 S5 R5 V4
  */
+import { MoneyError, useMoneyErrorText } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { ArrowRightLeft, Loader2 } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { SpendWarning } from "@/components/wallet/upcoming-charges";
-import { ApiError } from "@/lib/api";
 import {
   formatWalletUnits,
   parseNonNegativeUsdMinor,
 } from "@/lib/market-wallet-money";
-import { walletErrorText } from "@/lib/wallet-errors";
 import { WALLET_INPUT } from "@/components/market/wallet-primitives";
 import {
   confirmWalletTransfer,
@@ -44,6 +43,7 @@ export function WalletTransferPanel({
   initialAmount?: string;
 }) {
   const { t } = useLocaleText();
+  const errorText = useMoneyErrorText();
   const [capacity, setCapacity] = React.useState<TransferCapacity | null>(null);
   const [recipient, setRecipient] = React.useState(initialRecipient);
   const [amount, setAmount] = React.useState(initialAmount);
@@ -77,12 +77,12 @@ export function WalletTransferPanel({
       })
       .catch((cause) => {
         if (active)
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
       });
     return () => {
       active = false;
     };
-  }, [walletVersion, reload]);
+  }, [walletVersion, reload, errorText]);
   React.useEffect(() => {
     if (inlineConfirmation) {
       if (quote && !inlineWasOpen.current) {
@@ -109,22 +109,6 @@ export function WalletTransferPanel({
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [quote]);
-  const fail = (cause: unknown) => {
-    const key = cause instanceof ApiError ? cause.code : null;
-    setError(
-      key === "WALLET_TRANSFER_INSUFFICIENT"
-          ? t("walletTransfer.insufficient")
-          : key === "WALLET_TRANSFER_USER_UNVERIFIED"
-            ? t("walletTransfer.verify")
-            : key === "WALLET_TRANSFER_RECIPIENT_UNAVAILABLE"
-              ? t("walletTransfer.recipientUnavailable")
-              : key === "WALLET_TRANSFER_PAUSED"
-                ? t("walletTransfer.paused")
-                : key === "WALLET_TRANSFER_QUOTE_EXPIRED"
-                  ? t("walletTransfer.expired")
-                  : walletErrorText(cause, t),
-    );
-  };
   const run = async (name: string, action: () => Promise<void>) => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -133,7 +117,7 @@ export function WalletTransferPanel({
     try {
       await action();
     } catch (cause) {
-      fail(cause);
+      setError(errorText(cause));
     } finally {
       busyRef.current = false;
       setBusy("");
@@ -203,7 +187,7 @@ export function WalletTransferPanel({
           {t(quote.firstRecipient ? "walletTransfer.firstRecipient" : "walletTransfer.instant")}
         </p>
       </div>
-      {error ? <p role="alert" className="break-words text-sm text-destructive">{error}</p> : null}
+      {error ? <p role="alert" className="break-words text-sm text-destructive"><MoneyError>{error}</MoneyError></p> : null}
       {expired ? <p role="status" className="text-sm text-destructive">{t("walletTransfer.expired")}</p> : <SpendWarning amount={BigInt(quote.amountUnits)} />}
       <form onSubmit={confirm} className="grid min-w-0 gap-3">
         <Button type="submit" variant="primary" className="min-h-11 whitespace-nowrap" isDisabled={!!busy || expired}>
@@ -236,7 +220,7 @@ export function WalletTransferPanel({
       )}
       {!quote && error ? (
         <p role="alert" className="break-words text-sm text-destructive">
-          {error}
+          <MoneyError>{error}</MoneyError>
         </p>
       ) : null}
       {success ? (

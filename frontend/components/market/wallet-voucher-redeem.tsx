@@ -14,6 +14,7 @@ import Link from "next/link";
 import { Button } from "@heroui/react";
 import { ArrowRight, Ticket } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { MoneyError, useMoneyErrorText } from "@/components/wallet/money-error";
 import { useVoucherActions, useVoucherList } from "@/components/dashboard/voucher-market/voucher-controls";
 import {
   useVoucherCodeEntry, useVoucherCodeRedeem, VoucherCodeField, type VoucherRedeemResult,
@@ -43,6 +44,7 @@ export function WalletVoucherRedeem({ actor, disabled = false, onBusyChange, emb
   const codesId = `${uid}-codes`;
   const hintId = `${uid}-hint`;
   const work = useVoucherActions(actor);
+  const errorText = useMoneyErrorText();
   // The first page of unused cards carries the per-face summary.
   const unused = useVoucherList<Card>("cards", work, "", false, "", "", { state: "held" });
   const held = ((unused.first as VoucherCardPage | null)?.summary ?? []).filter((row) => row.held > 0);
@@ -84,7 +86,7 @@ export function WalletVoucherRedeem({ actor, disabled = false, onBusyChange, emb
       cards = result.cards;
       minor = result.minor;
     } catch (e) {
-      work.setError(e instanceof Error ? e.message : String(e));
+      work.setError(errorText(e));
     }
     setProgress(null);
     settle(cards);
@@ -155,7 +157,7 @@ export function WalletVoucherRedeem({ actor, disabled = false, onBusyChange, emb
           </Button>
         </div>
       </form>
-      {work.error ? <p role="alert" className="break-words text-sm text-destructive">{work.error}</p> : null}
+      {work.error ? <p role="alert" className="break-words text-sm text-destructive"><MoneyError>{work.error}</MoneyError></p> : null}
       {result ? (
         <p role="status" className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
           {t("walletVoucher.redeemed", { amount: money(result.minor), count: result.cards })}

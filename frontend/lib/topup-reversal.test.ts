@@ -55,7 +55,7 @@ test("the owner starts at the remaining gross amount and must confirm a manual r
 
 test("finance errors explain the password limit and refund reference in Chinese", () => {
   const t = translator("zh-CN");
-  assert.equal(ownerErrorText(t, new ApiError(429, "Too many password attempts.")), t("auth.password.rateLimited"));
+  assert.equal(ownerErrorText(t, new ApiError(429, "Too many password attempts.")), t("moneyError.passwordLater"));
   assert.match(ownerErrorText(t, new ApiError(409, "", "topup_refund_reused", { orderId: "other-order" })), /other-order/);
   assert.match(ownerErrorText(t, new ApiError(409, "", "topup_refund_incoming")), /这是收款编号，请填退款那笔的编号/);
   assert.match(ownerErrorText(t, new ApiError(409, "", "topup_refund_unconfirmed")), /确认.*退款/);

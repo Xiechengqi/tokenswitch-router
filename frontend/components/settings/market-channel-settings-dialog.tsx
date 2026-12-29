@@ -3,6 +3,7 @@
 /* Owner editor for a channel's payment settings: order mode, allowed rails,
  * per-order limits and the fee used for gateway cost estimates. */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
 import { Loader2 } from "lucide-react";
@@ -148,7 +149,7 @@ export function MarketChannelSettingsDialog({ channel, onClose, onSaved, onConfl
               <p className={feeInvalid ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
                 {t(feeInvalid ? "settings.wallet.invalidGatewayFee" : "settings.marketFinance.channel.feeHelp")}
               </p>
-              {error ? <Alert status="danger" role="alert">{error}</Alert> : null}
+              {error ? <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert> : null}
             </Modal.Body>
             <Modal.Footer>
               <Button type="button" variant="outline" isDisabled={busy} onPress={onClose}>{t("common.cancel")}</Button>

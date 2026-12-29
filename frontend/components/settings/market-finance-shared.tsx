@@ -5,6 +5,7 @@
 
 import * as React from "react";
 import { ApiError } from "@/lib/api";
+import { moneyErrorText } from "@/lib/money-errors";
 import { messages, type MessageKey } from "@/lib/i18n";
 import { WALLET_INPUT } from "@/components/market/wallet-primitives";
 import { cn } from "@/lib/utils";
@@ -14,7 +15,6 @@ type Translate = (key: MessageKey, values?: Record<string, string | number>) => 
 /** Localized message for an Owner action failure. */
 export function ownerErrorText(t: Translate, cause: unknown) {
   if (cause instanceof ApiError) {
-    if (cause.status === 429 && /password/i.test(cause.message)) return t("auth.password.rateLimited");
     switch (cause.code) {
       case "topup_gateway_unpaid": return t("settings.marketFinance.topupRecovery.gatewayUnpaid");
       case "topup_not_in_review": return t("settings.marketFinance.topupRecovery.notInReview");
@@ -35,7 +35,7 @@ export function ownerErrorText(t: Translate, cause: unknown) {
   if (cause instanceof ApiError && cause.status === 409 && /version|changed|stale/i.test(cause.message)) {
     return t("settings.marketFinance.owner.conflict");
   }
-  return cause instanceof Error ? cause.message : String(cause);
+  return moneyErrorText(cause, t);
 }
 
 /** Translate `${prefix}${code}` when a message exists; otherwise show the raw code. */

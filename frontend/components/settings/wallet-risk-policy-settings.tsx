@@ -1,5 +1,6 @@
 "use client";
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
@@ -110,7 +111,7 @@ export function WalletRiskPolicySettings({ active }: { active: boolean }) {
     }
   }
 
-  if (!policy) return <div role="status">{loadError != null ? <>{walletErrorText(loadError, t)} <Button variant="ghost" onPress={() => setRetry(n => n + 1)}>{t("common.retry")}</Button></> : t("common.loading")}</div>;
+  if (!policy) return <div role="status">{loadError != null ? <><MoneyError>{walletErrorText(loadError, t)}</MoneyError> <Button variant="ghost" onPress={() => setRetry(n => n + 1)}>{t("common.retry")}</Button></> : t("common.loading")}</div>;
   return (
     <div className="grid min-w-0 gap-5">
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
@@ -120,7 +121,7 @@ export function WalletRiskPolicySettings({ active }: { active: boolean }) {
         <Button variant="outline" isDisabled={busy} onPress={() => setConfirmCircuit({ open: !policy.topupCircuitOpen, version: policy.version })}>{t(policy.topupCircuitOpen ? "settings.wallet.releaseCircuit" : "settings.wallet.tripCircuit")}</Button>
         </div>
         {saved === "circuit" && <p role="status" className="basis-full text-sm">{t("walletSecurity.saved")}</p>}
-        {loadError != null && <p role="alert" className="basis-full text-sm text-destructive">{walletErrorText(loadError, t)}</p>}
+        {loadError != null && <p role="alert" className="basis-full text-sm text-destructive"><MoneyError>{walletErrorText(loadError, t)}</MoneyError></p>}
       </section>
       <form aria-label={t("walletSecurity.riskTitle")} className="grid gap-4 rounded-lg border border-border p-4 sm:p-5" onSubmit={e => { e.preventDefault(); void submit(); }}>
         <div className="flex min-w-0 items-center gap-1">
@@ -143,7 +144,7 @@ export function WalletRiskPolicySettings({ active }: { active: boolean }) {
             <Button type="button" size="sm" variant="ghost" isDisabled={busy} onPress={() => setForm(current => ({ ...current, conflicts: current.conflicts.filter(f => f !== field) }))}>{t("settings.wallet.keepDraft")}</Button>
           </div>;
         })}
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {error && <p role="alert" className="text-sm text-destructive"><MoneyError>{error}</MoneyError></p>}
         {saved === "limits" && <p role="status" className="text-sm">{t("walletSecurity.saved")}</p>}
         <Button type="submit" className="justify-self-start" isDisabled={busy || !!conflicts.length || !Object.keys(draft).length}>{t("walletSecurity.save")}</Button>
       </form>

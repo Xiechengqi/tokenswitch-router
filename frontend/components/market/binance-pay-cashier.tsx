@@ -7,6 +7,7 @@
  * decoration only; every button stays white.
  */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import Link from "next/link";
 import { Button, Modal } from "@heroui/react";
@@ -191,7 +192,7 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
   if (!cashier) {
     return loadError ? (
       <p role="alert" className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">
-        <XCircle className="size-4 shrink-0" aria-hidden />{t("binancePay.cashier.loadFailed")} {loadError}
+        <XCircle className="size-4 shrink-0" aria-hidden />{t("binancePay.cashier.loadFailed")} <MoneyError>{loadError}</MoneyError>
       </p>
     ) : (
       <p role="status" className="flex items-center justify-center gap-2 py-10 text-sm text-slate-500">
@@ -362,7 +363,7 @@ function CancelPayment({ cashier, onCancelled }: { cashier: Cashier; onCancelled
         title={t("binancePay.cashier.cancelTitle")}
         description={<>
           {t("binancePay.cashier.cancelBody")}
-          {error ? <span role="alert" className="mt-2 block text-destructive">{error}</span> : null}
+          {error ? <span role="alert" className="mt-2 block text-destructive"><MoneyError>{error}</MoneyError></span> : null}
         </>}
         confirmLabel={t("binancePay.cashier.cancelConfirm")}
         cancelLabel={t("binancePay.cashier.keepPaying")}
@@ -642,7 +643,7 @@ function ClaimBox({ cashier, defaultOpen, onClaimed }: {
               </button>
             </div>
             {touched && !valid ? <p className="text-xs text-destructive">{t("binancePay.claim.invalid")}</p> : null}
-            {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+            {error ? <p role="alert" className="text-sm text-destructive"><MoneyError>{error}</MoneyError></p> : null}
           </form>
         )}
       </div>
@@ -723,7 +724,7 @@ export function BinancePayCurrencyPicker({ name, amountMinor, availability, valu
         })}
       </div>
       <p role={error || noneAvailable ? "alert" : undefined} className={cn("min-h-[1lh] text-xs", error || noneAvailable ? "text-destructive" : "text-muted-foreground")}>
-        {error ? error
+        {error ? <MoneyError>{error}</MoneyError>
           : loading && !availability ? t("binancePay.form.checking")
             : noneAvailable ? t("binancePay.form.noneAvailable")
               : value && amount ? t("binancePay.form.rule", { amount, currency: value }) : ""}

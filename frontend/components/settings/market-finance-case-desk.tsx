@@ -3,6 +3,7 @@
 /* Owner case desk: open reconciliation cases with translated codes, critical
  * badges and a reason-coded resolve dialog. Top-up cases route to recovery. */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
 import { ChevronRight, Loader2 } from "lucide-react";
@@ -94,7 +95,7 @@ function CaseGroup({ group, busy, openResolve, refreshKey, initial, owner }: {
         {group.siteWide && <span className="text-xs font-semibold text-red-700">{t("settings.marketFinance.cases.siteWide")}</span>}
       </div>
       {expanded && <>
-        {error && <Alert status="danger" role="alert">{error}</Alert>}
+        {error && <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert>}
         <ul className="min-w-0 divide-y divide-slate-200 border-t border-slate-200">
           {cases.map((item) => (
             <li key={item.id} className="grid min-w-0 gap-2 py-3 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
@@ -239,13 +240,13 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner, initialCod
         </div>
       )}
       {!summary && !error && <p className="text-sm text-slate-600">{t("common.loading")}</p>}
-      {error && <Alert status="danger" role="alert">{error}</Alert>}
+      {error && <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert>}
       <div aria-live="polite">
         {notice && <Alert status="success">{notice}</Alert>}
         {progress && <Alert status={progress.error ? "danger" : busy ? "default" : progress.checked > progress.closed ? "warning" : "success"}>
           {t(progress.error ? "settings.marketFinance.cases.stopped" : busy ? "settings.marketFinance.cases.progress" : "settings.marketFinance.cases.result",
             { n: progress.checked, m: progress.closed, k: progress.checked - progress.closed })}
-          {progress.error && <p>{progress.error}</p>}
+          {progress.error && <p><MoneyError>{progress.error}</MoneyError></p>}
         </Alert>}
       </div>
       {groups?.length === 0 && <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("settings.marketFinance.cases.empty")}</p>}
@@ -278,7 +279,7 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner, initialCod
                 />
                 {dialogError ? <Alert status="danger" role="alert">
                   <div className="grid gap-2">
-                    <span>{dialogError.text}</span>
+                    <span><MoneyError>{dialogError.text}</MoneyError></span>
                     {dialogError.topup ? <Button size="sm" variant="outline" className="h-9 justify-self-start" onPress={goToRecovery}>{t("settings.marketFinance.cases.openRecovery")}</Button> : null}
                   </div>
                 </Alert> : null}

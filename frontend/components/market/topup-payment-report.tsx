@@ -1,5 +1,6 @@
 "use client";
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -72,7 +73,7 @@ export function TopupPaymentReport({ order, onChange }: {
       </label>
       <p id={hint} className="text-xs text-slate-600">{help}</p>
       <p className="text-sm text-slate-700">{t("marketCheckout.report.help")}</p>
-      {error ? <Alert status="danger" role="alert">{error}</Alert> : null}
+      {error ? <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert> : null}
       <div className="flex flex-wrap gap-2">
         <Button type="submit" variant="primary" className="h-9" isDisabled={busy || !value || (state === "pending" && value === report?.reference)}>
           {t("marketCheckout.report.submit")}
