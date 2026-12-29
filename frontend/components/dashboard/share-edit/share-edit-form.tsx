@@ -29,6 +29,7 @@ import {
 } from "./share-edit-draft";
 import type { useSharePolicyEditors } from "./share-policy-editors";
 import { usePolicyConfirm } from "./share-policy-confirm";
+import { saveAfterPolicyReview, shareLimitNotice } from "./share-policy-review";
 import { ShareEditMarketFields } from "./share-edit-market-fields";
 import {
   formatShareCeilingParallel,
@@ -377,13 +378,7 @@ export function useShareEditForm({
     setError("");
     setNotice("");
     let operationId: string | undefined;
-    try {
-      const review = policies?.review(baseDraft.enabledApps, draft.enabledApps);
-      if (review) {
-        const impact = await review;
-        if (!stillCurrent()) return;
-        if (impact && (!await policyConfirm.confirm(impact) || !stillCurrent())) return;
-      }
+    const apply = async () => {
       let attempt: SettingsAttempt | undefined;
       if (capabilityReviewNeeded) {
         const reviewed = await prepareGrantSettingsAttempt({
@@ -428,6 +423,13 @@ export function useShareEditForm({
         await onSaved({ appliedSynchronously: res.appliedSynchronously }).catch(() => undefined);
         if (res.appliedSynchronously && session === sessionRef.current) onClose();
       }
+    };
+    try {
+      await saveAfterPolicyReview(
+        policies?.review(baseDraft.enabledApps, draft.enabledApps),
+        shareLimitNotice(liveShare, currentPatch, locale, translate),
+        policyConfirm.confirm, stillCurrent, apply,
+      );
     } catch (err) {
       if (session === sessionRef.current) {
         const outcomeUnknown = !(err instanceof ApiError) || err.status >= 500 || err.status === 408;

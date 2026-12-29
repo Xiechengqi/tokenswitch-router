@@ -98,6 +98,27 @@ fn rollout_offline_pause_and_a_short_change_do_not_alert_buyers() {
 }
 
 #[test]
+fn exhausted_share_skips_service_change_notices_until_resumed() {
+    let (c, offer) = market();
+    fixed(&c, OLD);
+    subscribed(&c, &buyer("ann"), &offer, 30, T);
+    fixed(&c, NEW);
+    c.execute(
+        "UPDATE shares SET share_status='exhausted',token_limit=100,tokens_used=100",
+        [],
+    )
+    .unwrap();
+    check(&c, T);
+    check(&c, T + WAIT);
+    assert_eq!(note_count(&c, "seller", NOTICE), 0);
+    assert_eq!(note_count(&c, "ann", NOTICE), 0);
+    c.execute("UPDATE shares SET share_status='active',token_limit=-1", [])
+        .unwrap();
+    check(&c, T + WAIT + 1);
+    assert_eq!(note_count(&c, "seller", NOTICE), 1);
+}
+
+#[test]
 fn only_successful_requested_ids_this_period_count_and_simultaneous_changes_merge() {
     let (c, offer) = market();
     report(&c, "Pro", json!({"mode":"passthrough"}));

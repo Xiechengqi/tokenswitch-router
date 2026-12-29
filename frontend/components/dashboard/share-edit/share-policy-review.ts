@@ -1,4 +1,9 @@
 import { CORE_SHARE_APPS, type CoreShareApp } from "@/lib/share-app";
+import type { AppLocale } from "@/lib/i18n";
+import { formatTokenAmount, formatTokenMillions } from "@/lib/token-units";
+import type { ShareSettingsPatch, ShareView } from "@/lib/types";
+import { formatDateTime } from "@/lib/utils";
+import { isPermanentExpiryDate, isUnlimitedExpiry, isUnlimitedTokenLimit, type TFn } from "../share-dashboard-utils";
 
 export type PolicyNotice = { title: string; lines: string[]; details: string[] };
 export type PolicyReview = (closing: CoreShareApp[]) => Promise<PolicyNotice | undefined>;
@@ -39,4 +44,46 @@ export function mergePolicyNotices(replies: (PolicyNotice | undefined)[]): Polic
     lines: notices.flatMap((notice) => notice.lines),
     details: [...new Set(notices.flatMap((notice) => notice.details))],
   };
+}
+
+export function shareLimitNotice(
+  share: Pick<ShareView, "shareId" | "shareStatus" | "affectedBuyers" | "tokensUsed" | "tokenLimit" | "expiresAt">,
+  patch: ShareSettingsPatch,
+  locale: AppLocale,
+  t: TFn,
+): PolicyNotice | undefined {
+  const count = share.affectedBuyers;
+  if (!share.shareId || share.shareStatus !== "active" || !count) return;
+  const { tokenLimit, expiresAt } = patch;
+  const lines: string[] = [];
+  if (tokenLimit != null && tokenLimit > 0 && (isUnlimitedTokenLimit(share.tokenLimit) || tokenLimit < share.tokenLimit)) {
+    const values = { limit: formatTokenMillions(tokenLimit, locale), used: formatTokenAmount(share.tokensUsed, locale) };
+    lines.push(tokenLimit <= share.tokensUsed
+      ? t("dashboard.shareEdit.stopNow", values)
+      : t("dashboard.shareEdit.remaining", { ...values, left: formatTokenAmount(tokenLimit - share.tokensUsed, locale) }));
+  }
+  if (expiresAt && !isPermanentExpiryDate(expiresAt) && !isUnlimitedExpiry(expiresAt) &&
+      Date.parse(expiresAt) < Date.parse(share.expiresAt)) {
+    lines.push(t("dashboard.shareEdit.expiry", { date: formatDateTime(expiresAt, locale) }));
+  }
+  if (!lines.length) return;
+  return {
+    title: t(count === 1 ? "dashboard.shareEdit.buyer" : "dashboard.shareEdit.buyers", { count }),
+    lines, details: [t("dashboard.shareEdit.resume")],
+  };
+}
+
+export async function saveAfterPolicyReview(
+  review: Promise<PolicyNotice | undefined> | undefined,
+  limits: PolicyNotice | undefined,
+  confirm: (notice: PolicyNotice) => Promise<boolean>,
+  stillCurrent: () => boolean,
+  save: () => Promise<void>,
+) {
+  const notice = mergePolicyNotices([await review, limits]);
+  if (!stillCurrent()) return;
+  // The Router has the current count even when the Client's snapshot is older.
+  if (notice && limits) notice.title = limits.title;
+  if (notice && (!await confirm(notice) || !stillCurrent())) return;
+  await save();
 }

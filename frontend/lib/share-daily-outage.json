@@ -12,8 +12,8 @@
     },
     {
       "reasons": ["share_tokens_exhausted"],
-      "zh": ["Share 总额度用完", "在 Client 里提高 Share 的总额度。"],
-      "en": ["Share token limit reached", "Raise the Share's token limit in the Client."]
+      "zh": ["Share 总额度用完", "在 Client 里提高总额度，再重新开启分享。"],
+      "en": ["Share token limit reached", "Raise the total token limit in the Client, then turn the Share back on."]
     },
     {
       "reasons": ["provider_disabled"],
@@ -56,7 +56,12 @@
       "en": ["Model checks keep failing", "Check the upstream account and model settings in the Client. Then call this Share once with your own key: a success restores it at once. Otherwise the next check runs within 30 minutes."]
     },
     {
-      "reasons": ["share_inactive", "share_expired", "share_expiry_invalid"],
+      "reasons": ["share_expired"],
+      "zh": ["Share 已到期", "在 Client 里延长到期时间，再重新开启分享。"],
+      "en": ["Share expired", "Extend the expiry in the Client, then turn the Share back on."]
+    },
+    {
+      "reasons": ["share_inactive", "share_expiry_invalid"],
       "zh": ["Share 已停用或到期"],
       "en": ["Share inactive or expired"],
       "listing": "inactive"
