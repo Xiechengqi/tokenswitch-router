@@ -326,7 +326,7 @@ export function MetricsPage() {
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
-            className={`h-9 rounded-md px-4 text-sm transition-colors ${activeTab === tab ? "bg-sky-100 font-semibold text-sky-800" : "text-muted-foreground hover:text-foreground"}`}
+            className={`h-9 shrink-0 rounded-md px-4 text-sm transition-colors ${activeTab === tab ? "bg-sky-100 font-semibold text-sky-800" : "text-muted-foreground hover:text-foreground"}`}
           >
             {t(TAB_LABELS[tab])}
           </button>

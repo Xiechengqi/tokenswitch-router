@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, continuationReason, cost, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, continuationReason, cost, currentQuota, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, listedOffers, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextQuota, nextReset, offerStatus, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, paidBuyers, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, quotaSize, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 test("web search terms show the actual price, exclusions and disabled reason in both languages", () => {
   const zh = (text: string) => text;
@@ -484,4 +484,39 @@ test("the edit dialog counts only renewals still affected by a price cut", () =>
   for (const rate of [null, 50, 60]) assert.equal(renewalLoss(offer, rate), undefined);
   assert.equal(renewalLoss({ ...offer, whole: true }, 40), undefined);
   assert.equal(renewalLoss({ ...offer, subscriptions: [] }, 40), undefined);
+});
+
+test("seller lists open offers and closed offers still in use, outages first", () => {
+  const active = { status: "active", buyers: 0, outage: false } as const;
+  const paused = { ...active, status: "paused" } as const;
+  const closed = { ...active, status: "closed" } as const;
+  const inUse = { ...closed, buyers: 2 };
+  const down = { ...active, outage: true };
+  const rows = [active, closed, paused, down, inUse];
+  assert.deepEqual(listedOffers(rows), [down, active, paused, inUse]);
+  assert.equal(rows[0], active);
+});
+
+test("the six daily listing labels agree with the selling page in both languages", () => {
+  const base = { status: "active", buyers: 0, outage: false, whole: false } as const;
+  const rows = [
+    { ...base, outage: true }, base, { ...base, status: "paused" }, { ...base, whole: true },
+    { ...base, whole: true, buyers: 1 }, { ...base, status: "closed", buyers: 2 },
+  ] as const;
+  assert.deepEqual(rows.map(o => offerStatus(o, zh).label), ["中断中", "在售", "已暂停", "整租待租", "已整租出去", "已下架，还有买家"]);
+  assert.deepEqual(rows.map(o => offerStatus(o, en).label), ["Down", "On sale", "Paused", "For rent", "Rented", "Closed, still used"]);
+  assert.equal(offerStatus(rows[5], zh, true).label, "已下架");
+  assert.equal(offerStatus({ ...rows[2], outage: true }, en).label, "Paused");
+});
+
+test("whole-share amounts stay private, only unfinished paid buyers are shown", () => {
+  const paid = { kind: "paid", status: "active", currentDailyUsd: WHOLE, nextDailyUsd: WHOLE } as Subscription;
+  const closing = { ...paid, status: "closing" as const };
+  assert.deepEqual(paidBuyers([paid, { ...paid, kind: "trial" }, { ...paid, status: "ended" }, closing]), [paid, closing]);
+  assert.equal(quotaSize(false, 180, zh), "$180/天");
+  assert.equal(quotaSize(true, WHOLE, zh), "整租");
+  assert.equal(currentQuota(paid, true, en, String), "Whole");
+  assert.equal(nextQuota(paid, true, zh).text, "整租");
+  assert.equal(nextQuota(closing, true, zh).text, "不续订");
+  assert.equal(nextQuota({ ...paid, nextDailyUsd: 0 }, false, zh).text, "不续订");
 });

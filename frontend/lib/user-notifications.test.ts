@@ -8,6 +8,24 @@ import sellerNotices from "./seller-notices.test.json";
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
 
+test("personal channel alerts use translated titles and link to delivery settings", () => {
+  for (const [eventKind, zh, en] of [
+    ["email_unreachable", "你可能收不到邮件通知了", "You may miss email notifications"],
+    ["telegram_unreachable", "Telegram 绑定已失效", "Telegram is no longer linked"],
+  ]) {
+    const alert: UserNotification = { ...item, category: "system", eventKind, objectKind: "notification_channel",
+      payload: { code: "bounced", emailFallback: true, href: "https://example.test" } };
+    assert.equal(localizedNotice(alert, "zh-CN")?.title, zh);
+    assert.equal(localizedNotice(alert, "en")?.title, en);
+    assert.equal(notificationHref(alert), "/account/notifications/?tab=channels");
+    if (eventKind === "telegram_unreachable") {
+      assert.equal(localizedNotice(alert, "zh-CN")?.summary, "Telegram 发不到你了，已改用邮件。可能是你屏蔽了机器人或删除了对话。重新绑定就能恢复。");
+      assert.match(localizedNotice(alert, "en")?.summary ?? "", /switched to email/);
+      assert.doesNotMatch(localizedNotice({ ...alert, payload: { emailFallback: false } }, "zh-CN")?.summary ?? "", /已改用邮件/);
+    }
+  }
+});
+
 test("delivery history has five status labels in both languages", () => {
   const labels = Object.entries(historyStatusKeys).map(([status, key]) => [status, messages["zh-CN"][key], messages.en[key]]);
   assert.deepEqual(labels, [

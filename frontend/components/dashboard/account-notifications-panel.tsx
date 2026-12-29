@@ -11,6 +11,7 @@ import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
 import { AccountInlineLoading, AccountSectionError, AccountSectionHeader } from "@/components/dashboard/account-section";
 import { MarketNotificationPreferences } from "@/components/dashboard/market-notification-preferences";
+import { EmailIssueNotice, TelegramBindingNotice } from "./notification-channel-notices";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
@@ -19,6 +20,7 @@ import {
   createTelegramBindLink,
   getMyNotificationHistory,
   getMyNotificationSettings,
+  sendMyTestEmail,
   unbindMyTelegramChat,
   unbindMyBark,
   updateMyNotificationSettings,
@@ -86,6 +88,8 @@ export function AccountNotificationsPanel() {
   };
 
   const [settings, setSettings] = React.useState<NotificationSettings | null>(null);
+  const [emailTestSent, setEmailTestSent] = React.useState(false);
+  const watchEmail = tab === "channels" && !!settings?.emailIssue;
   const [bindLink, setBindLink] = React.useState<TelegramBindLink | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [busyAction, setBusyAction] = React.useState("");
@@ -114,12 +118,17 @@ export function AccountNotificationsPanel() {
   }, [authed, load]);
 
   React.useEffect(() => {
+    if (!emailTestSent) return;
+    const timer = window.setTimeout(() => setEmailTestSent(false), 10 * 60_000);
+    return () => window.clearTimeout(timer);
+  }, [emailTestSent]);
+
+  React.useEffect(() => {
     const status = settings?.telegramBotStatus;
     const transportStatus = settings?.telegramBotTransportStatus;
     const transportDegraded = transportStatus === "degraded";
-    if (!authed || !settings?.telegramBotConfigured || (status === "ready" && !transportDegraded)) {
-      return;
-    }
+    const watchBot = settings?.telegramBotConfigured && (status !== "ready" || transportDegraded);
+    if (!authed || (!watchBot && !watchEmail)) return;
     let active = true;
     let refreshing = false;
     const refresh = () => {
@@ -136,9 +145,9 @@ export function AccountNotificationsPanel() {
     };
     const timer = window.setInterval(
       refresh,
-      status === "error" || transportDegraded
-        ? BOT_ERROR_STATUS_POLL_INTERVAL_MS
-        : BOT_STATUS_POLL_INTERVAL_MS,
+      watchBot
+        ? (status === "error" || transportDegraded ? BOT_ERROR_STATUS_POLL_INTERVAL_MS : BOT_STATUS_POLL_INTERVAL_MS)
+        : (emailTestSent ? 10_000 : 30_000),
     );
     return () => {
       active = false;
@@ -146,6 +155,8 @@ export function AccountNotificationsPanel() {
     };
   }, [
     authed,
+    watchEmail,
+    emailTestSent,
     settings?.telegramBotConfigured,
     settings?.telegramBotStatus,
     settings?.telegramBotTransportStatus,
@@ -194,6 +205,20 @@ export function AccountNotificationsPanel() {
     setError("");
     try {
       setSettings(await updateMyNotificationSettings(channel));
+    } catch (err) {
+      setError(formatNotificationError(err, t));
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const sendTestEmail = async () => {
+    if (busy || emailTestSent) return;
+    setBusyAction("email-test");
+    setError("");
+    try {
+      await sendMyTestEmail();
+      setEmailTestSent(true);
     } catch (err) {
       setError(formatNotificationError(err, t));
     } finally {
@@ -328,6 +353,17 @@ export function AccountNotificationsPanel() {
       {tab === "channels" && loading && !settings ? <AccountInlineLoading /> : null}
 
       {tab === "channels" && settings ? <>
+      <EmailIssueNotice
+        issue={settings.emailIssue}
+        showBindLink={offered.telegram && !bound}
+        sent={emailTestSent}
+        testButton={
+          <Button size="sm" variant="outline" className="h-9 disabled:bg-slate-100" isDisabled={busy || emailTestSent} onClick={() => void sendTestEmail()}>
+            {t("account.notifications.emailTest")}
+          </Button>
+        }
+        t={t}
+      />
       <section className="grid gap-3">
         <div>
           <h3 className="text-sm font-semibold text-foreground">{t("account.notifications.channelTitle")}</h3>
@@ -450,6 +486,7 @@ export function AccountNotificationsPanel() {
           </div>
         </div>
 
+        <TelegramBindingNotice state={telegram?.state} t={t} />
         {(settings?.telegramBotFailureCode
           || settings?.telegramBotFailureHint
           || settings?.telegramBotFailureDetails
@@ -847,6 +884,12 @@ function formatNotificationError(error: unknown, translate: ReturnType<typeof us
     }
     const hint = error.details?.failureHint;
     if (typeof hint === "string" && hint.trim()) return hint;
+    if (error.code === "USER_NOTIFICATION_EMAIL_TEST_RATE_LIMITED") {
+      return translate("account.notifications.emailTestLimited");
+    }
+    if (error.code === "USER_NOTIFICATION_EMAIL_TEST_UNAVAILABLE") {
+      return translate("account.notifications.emailTestUnavailable");
+    }
     if (error.code === "USER_NOTIFICATION_BOT_NOT_READY") {
       return translate("account.notifications.telegramUnavailable");
     }

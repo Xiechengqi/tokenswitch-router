@@ -248,6 +248,7 @@ fn selected_channel(rows: &[UserChannelRow]) -> String {
 
 fn settings_response(
     email: &str,
+    email_issue: Option<crate::models::EmailIssue>,
     rows: &[UserChannelRow],
     runtime: &TelegramBotRuntime,
 ) -> NotificationSettingsResponse {
@@ -290,6 +291,7 @@ fn settings_response(
     });
     NotificationSettingsResponse {
         email: email.to_string(),
+        email_issue,
         delivery_channel: selected_channel(rows),
         channels,
         telegram_bot_runtime_fingerprint: runtime.config_fingerprint.clone(),
@@ -681,6 +683,61 @@ pub(crate) fn enable_email_fallback(
     )
 }
 
+/// The send may have outlived a rebind, even to the same chat.
+pub(crate) fn invalidate_telegram_binding_tx(
+    conn: &Connection,
+    user_id: &str,
+    chat_id: &str,
+    bot_id: Option<&str>,
+    revision: i64,
+    now: &str,
+) -> Result<Option<String>, AppError> {
+    let binding = conn
+        .query_row(
+            "SELECT u.email_normalized, c.enabled FROM user_notification_channels c
+         JOIN users u ON u.id=c.user_id
+         WHERE c.user_id=?1 AND c.channel='telegram' AND c.state='ready'
+           AND c.target=?2 AND c.provider_identity IS ?3 AND c.revision=?4",
+            params![user_id, chat_id, bot_id, revision],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            AppError::Internal(format!("query unreachable Telegram binding failed: {e}"))
+        })?;
+    let Some((email, was_selected)) = binding else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE user_notification_channels
+         SET enabled = 0, state = 'invalid', target = NULL, target_label = NULL,
+             provider_identity = NULL, revision = revision + 1,
+             invalidated_at = ?2, updated_at = ?2
+         WHERE user_id = ?1 AND channel = 'telegram'",
+        params![user_id, now],
+    )
+    .map_err(|e| AppError::Internal(format!("invalidate Telegram binding failed: {e}")))?;
+    revoke_active_bind_tokens(conn, Some(user_id), now)?;
+    cancel_channel_deliveries(
+        conn,
+        &email,
+        TELEGRAM_CHANNEL,
+        now,
+        "Telegram endpoint became unreachable",
+    )?;
+    if was_selected {
+        enable_email_fallback(conn, user_id, &email, now)?;
+    }
+    crate::user_notifications::channel_unreachable_tx(
+        conn,
+        &email,
+        TELEGRAM_CHANNEL,
+        serde_json::json!({"emailFallback":was_selected}),
+        now,
+    )?;
+    Ok(Some(email))
+}
+
 pub(crate) fn channel_is_selected(
     conn: &Connection,
     user_id: &str,
@@ -808,7 +865,13 @@ impl AppStore {
         let user_id = ensure_user_id(&conn, &email)?;
         let rows = read_user_channels(&conn, &user_id)?;
         let runtime = read_bot_runtime(&conn)?;
-        Ok(settings_response(&email, &rows, &runtime))
+        let issue = crate::market_notifications::email_issue_tx(
+            &conn,
+            &user_id,
+            &email,
+            &Utc::now().to_rfc3339(),
+        )?;
+        Ok(settings_response(&email, issue, &rows, &runtime))
     }
 
     pub async fn update_notification_settings(
@@ -1248,7 +1311,7 @@ impl AppStore {
             })?;
         let delivery = tx
             .query_row(
-                "SELECT recipient_user_id, provider_identity, channel_target
+                "SELECT recipient_user_id, provider_identity, channel_target, target_revision
                  FROM notification_deliveries
                  WHERE id = ?1 AND channel = 'telegram' AND status = 'claimed'
                    AND claim_owner = ?2",
@@ -1258,6 +1321,7 @@ impl AppStore {
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 },
             )
@@ -1277,32 +1341,6 @@ impl AppStore {
                 "Telegram delivery target changed before failure handling".into(),
             ));
         }
-        let binding = match (delivery.0.as_deref(), delivery.1.as_deref()) {
-            (Some(user_id), Some(provider_identity)) => tx
-                .query_row(
-                    "SELECT channel.user_id, users.email_normalized, channel.enabled
-                     FROM user_notification_channels channel
-                     INNER JOIN users ON users.id = channel.user_id
-                     WHERE channel.user_id = ?1 AND channel.channel = 'telegram'
-                       AND channel.provider_identity = ?2 AND channel.target = ?3
-                       AND channel.state = 'ready'",
-                    params![user_id, provider_identity, chat_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)? != 0,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(|error| {
-                    AppError::Internal(format!(
-                        "query unreachable Telegram binding failed: {error}"
-                    ))
-                })?,
-            _ => None,
-        };
         let now_text = now.to_rfc3339();
         let changed = tx
             .execute(
@@ -1336,34 +1374,21 @@ impl AppStore {
             ))
         })?;
         release_delivery_events_for_retry(&tx, delivery_id, &now_text)?;
-        if let Some((user_id, email, was_selected)) = binding.as_ref() {
-            tx.execute(
-                "UPDATE user_notification_channels
-                 SET enabled = 0, state = 'invalid', target = NULL, target_label = NULL,
-                     provider_identity = NULL, revision = revision + 1,
-                     invalidated_at = ?2, updated_at = ?2
-                 WHERE user_id = ?1 AND channel = 'telegram'",
-                params![user_id, now_text],
-            )
-            .map_err(|error| {
-                AppError::Internal(format!("invalidate Telegram binding failed: {error}"))
-            })?;
-            revoke_active_bind_tokens(&tx, Some(user_id), &now_text)?;
-            cancel_channel_deliveries(
+        let unbound = match (delivery.0.as_deref(), delivery.1.as_deref()) {
+            (Some(user_id), Some(identity)) => invalidate_telegram_binding_tx(
                 &tx,
-                email,
-                TELEGRAM_CHANNEL,
+                user_id,
+                chat_id,
+                Some(identity),
+                delivery.3,
                 &now_text,
-                "Telegram endpoint became unreachable",
-            )?;
-            if *was_selected {
-                enable_email_fallback(&tx, user_id, email, &now_text)?;
-            }
-        }
+            )?,
+            _ => None,
+        };
         tx.commit().map_err(|error| {
             AppError::Internal(format!("commit Telegram fallback failed: {error}"))
         })?;
-        Ok(binding.map(|(_, email, _)| email))
+        Ok(unbound)
     }
 
     pub async fn notification_targets(
@@ -1904,7 +1929,7 @@ mod tests {
             last_failure_at: Some("2026-01-01T00:00:00Z".into()),
             verified_at: Some("2026-01-01T00:00:00Z".into()),
         };
-        let response = settings_response("owner@example.com", &[], &runtime);
+        let response = settings_response("owner@example.com", None, &[], &runtime);
         let telegram = response
             .channels
             .iter()
@@ -1934,7 +1959,7 @@ mod tests {
             channel_row(EMAIL_CHANNEL, false, "ready"),
             channel_row(TELEGRAM_CHANNEL, true, "ready"),
         ];
-        let response = settings_response("owner@example.com", &rows, &runtime);
+        let response = settings_response("owner@example.com", None, &rows, &runtime);
         assert_eq!(response.delivery_channel, TELEGRAM_CHANNEL);
         assert_eq!(
             response

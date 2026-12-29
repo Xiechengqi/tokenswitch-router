@@ -83,7 +83,7 @@ function ProviderCenterWorkspace({ actor }: { actor?: string }) {
         onChange={setTab}
         ariaLabel={t("providerCenter.sections")}
         size="md"
-        className="w-full max-w-xl"
+        className="w-full max-w-xl [&_button]:focus-visible:outline-offset-[-2px] max-sm:[&_button]:whitespace-normal max-sm:[&_button]:px-1 max-sm:[&_button]:text-xs"
         fullWidth
         items={PROVIDER_CENTER_TABS.map((id) => ({
           id,
@@ -106,7 +106,7 @@ function ProviderCenterWorkspace({ actor }: { actor?: string }) {
         {tab === "listings" ? (
           <div className="grid min-w-0 gap-4">
             <p className="text-sm text-muted-foreground">{t("account.listings.hint")}</p>
-            <AccountMarketRecords />
+            <AccountMarketRecords actor={actor} />
           </div>
         ) : tab === "income" ? <ProviderFinancePanel /> : tab === "access" ? <AccountMarketAccessPage onPendingChange={setPendingRequests} /> : <AccountContactPanel />}
       </div>

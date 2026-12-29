@@ -38,6 +38,7 @@ const VISIBLE: &str = "WITH visible AS (
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
+        AND event_kind != 'email_check'
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison') OR delivered_channels IS NOT 'superseded')
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
@@ -183,6 +184,12 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
+        if item.category == "system" {
+            crate::notification_compose::repair_legacy_client_alert(
+                &item.event_kind,
+                &mut item.payload,
+            );
+        }
         if item.event_kind == "voucher_order_updated"
             && item.payload["action"] == "paymentReminder"
             && let Some(deadline) = item.payload["dueAt"].as_str()
@@ -457,6 +464,35 @@ pub fn router() -> Router<ServerState> {
         .route("/v1/notifications/:id/read", post(mark_read))
 }
 
+pub(crate) fn channel_unreachable_tx(
+    conn: &Connection,
+    email: &str,
+    channel: &str,
+    payload: Value,
+    time: &str,
+) -> Result<(), AppError> {
+    let at = DateTime::parse_from_rfc3339(time)
+        .map_err(|_| AppError::Internal("invalid channel failure time".into()))?;
+    conn.execute(
+        "INSERT INTO user_notification_events
+         (id, scope, recipient_email, category, event_kind, object_kind, object_id, payload_json, created_at_ms)
+         VALUES (?1, 'user', ?2, 'system', ?3, 'notification_channel', ?4, ?5, ?6)",
+        params![format!("channel:{}", uuid::Uuid::new_v4()), email, format!("{channel}_unreachable"),
+            channel, payload.to_string(), at.timestamp_millis()],
+    ).map_err(db_error("record unreachable notification channel"))?;
+    Ok(())
+}
+
+pub(crate) fn email_unreachable_seen_tx(conn: &Connection, email: &str) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_notification_events
+         WHERE scope='user' AND recipient_email=?1 AND event_kind='email_unreachable')",
+        params![email],
+        |row| row.get(0),
+    )
+    .map_err(db_error("read email delivery reminder"))
+}
+
 /// Only verified Client ownership may create a personal Client notice. Never
 /// copy registration snapshots: they may contain setup/password hints.
 pub(crate) fn client_event_tx(
@@ -529,6 +565,7 @@ pub(crate) async fn store_owner_alerts(
             "title": copy.title_en, "titleZh":copy.title_zh, "summaryZh":copy.summary_zh, "summaryEn":copy.summary_en,
             "severity":alert.severity, "level": level.as_str(), "kind":alert.kind,
             "state":alert.transition, "reason":alert.details["reason"], "ruleVersion":alert.details["ruleVersion"], "sequence":alert.sequence,
+            "durationSecs":alert.details["durationSecs"],
             "clientEventId":alert.related_user_event_id,
         })
         .to_string();
@@ -620,6 +657,38 @@ mod tests {
             params![id, millis],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn email_checks_never_enter_the_bell_or_unread_count() {
+        let conn = memory();
+        let now = Utc::now().to_rfc3339();
+        crate::market_notifications::enqueue_user_notification_tx(
+            &conn,
+            "buyer",
+            "buyer",
+            "email_check",
+            "notification_channel",
+            "email",
+            "check",
+            json!({}),
+            &now,
+        )
+        .unwrap();
+        let page = feed_tx(&conn, &buyer(), None).unwrap();
+        assert!(page.items.is_empty() && page.unread == 0 && page.read_through.is_none());
+        channel_unreachable_tx(
+            &conn,
+            buyer().email,
+            "email",
+            json!({"code":"bounced"}),
+            &now,
+        )
+        .unwrap();
+        let page = feed_tx(&conn, &buyer(), None).unwrap();
+        assert_eq!(page.unread, 1);
+        assert_eq!(page.items[0].event_kind, "email_unreachable");
+        assert_eq!(unread_tx(&conn, &owner()).unwrap(), 0);
     }
 
     #[tokio::test]

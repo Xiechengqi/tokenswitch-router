@@ -32,8 +32,57 @@ test("termination actions are scoped to Client records, never wallet or income",
   const client = source("components/dashboard/account-client-section.tsx");
   assert.match(client, /<ClientTerminationRecord\b/);
   assert.equal(client.match(/<ClientTerminationDialog\b/g)?.length, 1, "refreshes update rows without remounting an open dialog");
-  assert.match(client, /key=\{actor\}/);
-  assert.match(client, /"seller-inventory", "GET", undefined, controller\.signal/);
+  const center = source("components/dashboard/account-provider-center.tsx");
+  assert.match(center, /<ProviderCenterWorkspace key=\{actor \|\| "anonymous"\}/, "changing account remounts every market read and dialog");
+  assert.match(center, /<AccountMarketRecords actor=\{actor\}/);
+  assert.match(client, /getCurrentClientSellerItems\(\{ signal \}\)/);
+  assert.match(client, /getClientSellerHistory\(page, "", signal\)/);
+  assert.match(client, /clientHistoryFocus\(/);
+  assert.match(client, /if \(found\) setOpen\(true\)/);
+  assert.match(client, /table\(page\.items, historyKey,/);
+  assert.match(client, /<ClientReclaimDialog\b/);
+  assert.match(client, /cancelOnlineReclaim\(entry\.id\)/);
+  const read = source("components/dashboard/use-account-listing-read.ts");
+  assert.match(read, /await load\(signal\)/);
+  assert.match(read, /controller\.abort\(\)/);
+  assert.match(read, /if \(!signal\.aborted\) set\(\(old\) => \(\{ data: keptAfterFailure\(old\.data, cause\), error: true \}\)\)/);
+  const inventory = source("lib/client-seller-summary.ts");
+  for (const view of ["current", "history"]) assert.ok(inventory.includes(`view: "${view}"`));
+  assert.equal(inventory.match(/seller-inventory\?\$\{query\}`, "GET", undefined, signal/g)?.length, 2);
+});
+
+test("the account lists daily quota, Token and Client before optional legacy seats", () => {
+  const page = source("components/dashboard/account-market-records.tsx");
+  assert.deepEqual(Array.from(page.matchAll(/section\("(\w+)"/g), m => m[1]), ["share", "token", "client", "legacy"]);
+  assert.match(page, /emptyListingMarkets\(/);
+  assert.match(page, /id === "legacy" && !count && !error/);
+  assert.match(page, /focusId=\{market === "share" \? focus : null\}/);
+  const seats = source("components/dashboard/account-share-section.tsx");
+  assert.match(seats, /rowKey=\{\(listing\) => listing\.id\}/);
+  assert.match(seats, /focusKey=\{focusId\}/);
+  assert.doesNotMatch(seats, /account\.share\.providerEmpty/);
+});
+
+test("account reads share seller rules and fetch daily buyers only inside expanded details", () => {
+  const daily = source("components/dashboard/account-daily-listings.tsx");
+  assert.match(daily, /useDaily<.*>\(enabled \? "me\/offers" : null, version, 60_000\)/);
+  assert.match(daily, /renderDetail=\{offer => <OfferBuyers /);
+  assert.doesNotMatch(daily.slice(0, daily.indexOf("function OfferBuyers")), /me\/offers\//);
+  assert.match(daily, /me\/offers\/\$\{encodeURIComponent\(offer\.id\)\}/);
+  assert.match(daily, /workspace: "selling", shareId: offer\.shareId/);
+  assert.match(daily, /sellingOutage\(offer, now, w, clock\.at\)/);
+  const token = source("components/dashboard/account-token-listings.tsx");
+  assert.match(token, /useData<.*>\(enabled \? "me\/supply" : null, version, 60_000\)/);
+  assert.match(token, /useData<Ledger>\("me\/earnings\?summaryOnly=true", version, 60_000\)/);
+  assert.match(token, /!error && Array\.isArray\(data\?\.summary\)/);
+  assert.match(token, /money2\(sum\(rows, "todayUnits"\)\) : "—"/);
+  for (const view of [daily, source("components/market/daily/selling.tsx")]) {
+    for (const rule of ["listedOffers(", "offerStatus(", "paidBuyers("]) assert.ok(view.includes(rule), rule);
+  }
+  for (const view of [token, source("components/market/token/selling.tsx")]) {
+    for (const rule of ["supplyGroups(", "filter(isListed)", "lead(list)", "supplyState(w, s.reason, s)"]) assert.ok(view.includes(rule), rule);
+  }
+  assert.doesNotMatch(daily + token, /"POST"|"PUT"|"DELETE"|"PATCH"/);
 });
 
 test("record details mount lazily and use stable identity across refreshes", () => {

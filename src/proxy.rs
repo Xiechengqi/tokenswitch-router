@@ -7246,7 +7246,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 .map(str::to_owned)
                 .or_else(|| extract_user_model_request_model("gemini", &path, &decoded))
                 .unwrap_or_default();
-            Some(usage_check::Input::new(&doc).for_model(&store, &id_share, &id_client, &model))
+            Some(
+                usage_check::Input::for_share(&doc)?
+                    .for_model(&store, &id_share, &id_client, &model),
+            )
         });
         Some(usage_check::ShareCount {
             conn: state.store.conn.clone(),

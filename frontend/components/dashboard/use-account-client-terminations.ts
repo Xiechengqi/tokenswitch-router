@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { ApiError } from "@/lib/api";
 import { getClientTerminations, type ClientTerminationPage } from "@/lib/client-termination";
 
 /** One paginated history per account/role, never one request per rental row. */
@@ -36,7 +37,12 @@ export function useAccountClientTerminations(actor: string | undefined, role: "b
       const value = { items: [...unique.values()], nextCursor: next.nextCursor };
       pageRef.current = value; setPage(value); setLoadedScope(`${actor}:${role}`); setError("");
     } catch (cause) {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
+      if (controller.signal.aborted) return;
+      if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+        pageRef.current = { items: [], nextCursor: null };
+        setPage(pageRef.current);
+      }
+      setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       if (request.current === controller) { request.current = null; setLoading(false); }
     }
@@ -52,7 +58,7 @@ export function useAccountClientTerminations(actor: string | undefined, role: "b
   }, [load]);
   React.useEffect(() => { focusCursors.current.clear(); }, [focus]);
   React.useEffect(() => {
-    if (!focus || loading || !page.nextCursor || page.items.some(item => item.installationId === focus)
+    if (!focus || loading || !page.nextCursor || page.items.some(item => item.installationId === focus || item.id === focus)
       || focusCursors.current.has(page.nextCursor)) return;
     focusCursors.current.add(page.nextCursor); void load(true);
   }, [focus, page, loading, load]);

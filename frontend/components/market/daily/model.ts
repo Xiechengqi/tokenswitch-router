@@ -738,6 +738,44 @@ export function planName(offered: Pick<Offered, "providerIdentity" | "subscripti
 /** What is down right now first, the rest in the order it came. */
 export const downFirst = <T extends { outage: boolean }>(list: T[]) => [...list].sort((a, b) => Number(b.outage) - Number(a.outage));
 
+/** Keep a closed offer while buyers are still using it. */
+export function listedOffers<T extends Pick<Offer, "status" | "buyers" | "outage">>(items: T[]) {
+  return downFirst(items.filter((o) => o.status !== "closed" || o.buyers > 0));
+}
+
+export const closedWithBuyers = (w: Words) => w("已下架，还有买家", "Closed, still used");
+
+export function offerStatus(o: Pick<Offer, "status" | "buyers" | "outage" | "whole">, w: Words, compact = false) {
+  if (o.status === "closed") return { tone: "idle", label: compact ? w("已下架", "Closed") : closedWithBuyers(w) } as const;
+  if (o.status === "paused") return { tone: "warn", label: w("已暂停", "Paused") } as const;
+  if (o.outage) return { tone: "danger", label: w("中断中", "Down") } as const;
+  if (o.whole && o.buyers) return { tone: "ok", label: w("已整租出去", "Rented") } as const;
+  return { tone: "ok", label: o.whole ? w("整租待租", "For rent") : w("在售", "On sale") } as const;
+}
+
+export const paidBuyers = (items: SellerSubscription[]) => items.filter((s) => s.kind === "paid" && s.status !== "ended");
+
+export function quotaSize(whole: boolean, dailyUsd: number, w: Words) {
+  return whole ? w("整租", "Whole") : `$${dailyUsd}${w("/天", "/day")}`;
+}
+
+export function currentQuota(s: SellerSubscription, whole: boolean, w: Words, day: (ms: number) => string) {
+  if (s.status === "pending") {
+    if (!s.pending?.scheduled) return w("开通中", "Starting");
+    const start = day(s.pending.firstDay * DAY);
+    return w(`${start}起 `, `From ${start}: `) + quotaSize(whole, s.pending.dailyUsd, w);
+  }
+  if (s.status === "renewing") return w("等待续订", "Waiting");
+  if (s.status === "closing") return w("正在结束", "Ending");
+  return quotaSize(whole, s.currentDailyUsd, w);
+}
+
+export function nextQuota(s: SellerSubscription, whole: boolean, w: Words) {
+  if (s.status === "pending") return { text: "—" };
+  if (!s.nextDailyUsd || s.renewal?.declined || s.status === "closing") return { text: w("不续订", "Ends") };
+  return { text: quotaSize(whole, s.nextDailyUsd, w), pending: s.renewal?.needsConfirmation && !s.renewal.confirmed };
+}
+
 /** Settlement shows the longest downtime of any lot covering this day. */
 export function downOn(outages: Detail["outages"], lots: Pick<Detail["lots"][number], "firstDay" | "days" | "appliedMs">[], day: number, now: number) {
   const to = Math.min((day + 1) * DAY, now);

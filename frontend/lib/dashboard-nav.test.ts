@@ -9,7 +9,7 @@ import {
   shareMarketHref,
   shareCardUrl,
   accountNavHrefFromPathname, isAccountNavHref, PROVIDER_ACCESS_HREF, PROVIDER_INCOME_HREF, providerCenterTab,
-  accountMarketFilter, accountUsageView, legacyAccountHref, notificationSettingsTab,
+  ACCOUNT_MARKET_FILTERS, accountMarketFilter, accountUsageView, legacyAccountHref, notificationSettingsTab,
   clientMarketRegionHref, marketAlertHref, shareMarketShopHref, tokenMarketModelHref,
 } from "./dashboard-nav";
 
@@ -82,8 +82,17 @@ test("retired account addresses keep their role, market and focus", () => {
   assert.equal(legacyAccountHref("/account/wallet/"), null);
 });
 
+test("seller links keep daily Share focus separate from legacy seats", () => {
+  assert.equal(shareMarketHref({ workspace: "selling", shareId: "s/a+b" }), "/share-market/?view=selling&focus=s%2Fa%2Bb");
+  assert.equal(shareMarketHref({ workspace: "selling", seats: true }), "/share-market/?legacy=1&view=selling");
+  assert.equal(legacyAccountHref("/account/share/", "?tab=provider&focus=l%2F1"),
+    "/account/provider-settings/?tab=listings&market=share&focus=l%2F1");
+});
+
 test("account view parameters fall back to a safe default", () => {
-  assert.equal(accountMarketFilter("client"), "client");
+  assert.deepEqual(ACCOUNT_MARKET_FILTERS, ["all", "share", "token", "client"]);
+  for (const market of ACCOUNT_MARKET_FILTERS) assert.equal(accountMarketFilter(market), market);
+  assert.equal(accountMarketFilter(null), "all");
   assert.equal(accountMarketFilter("other"), "all");
   assert.equal(accountUsageView("provider"), "provider");
   assert.equal(accountUsageView(null), "consumer");

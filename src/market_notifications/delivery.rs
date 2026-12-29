@@ -2,6 +2,7 @@
 //! No network call is made while holding a database lock.
 use super::*;
 use crate::notifications::{DeliveryFailure, FrozenEmailEnvelope};
+use crate::telegram::TelegramFailureCode;
 use sha2::{Digest, Sha256};
 
 fn text_field<'a>(item: &'a Claimed, key: &str) -> &'a str {
@@ -12,6 +13,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
     let exited = item.payload["reason"] == "exit";
     match item.event_kind.as_str() {
         event if IN_APP_ONLY.contains(&event) => None,
+        "email_check" => Some("email_check"),
         "refund_status" => None,
         "share_pool_reached" | "share_pool_failed" => Some("share_pool_notice"),
         "share_pool_bound" if role == "buyer" => Some("share_pool_notice"),
@@ -151,6 +153,14 @@ pub(super) fn semantic_key(item: &Claimed, purpose: &str) -> String {
     )
 }
 
+pub(super) fn configured_sender(config: &crate::config::Config) -> Option<String> {
+    config
+        .resend_api_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())?;
+    english_sender(&crate::notifications::notification_sender(config)?)
+}
+
 pub(super) fn english_sender(configured: &str) -> Option<String> {
     let address = if let Some((_, tail)) = configured.rsplit_once('<') {
         tail.strip_suffix('>')?.trim()
@@ -187,6 +197,7 @@ pub(super) struct Attempt {
     pub id: String,
     pub token: String,
     pub envelope: Value,
+    telegram_binding: Option<(String, Option<String>, i64)>,
     pub key: String,
     pub attempts: i64,
 }
@@ -369,7 +380,21 @@ fn prepare_in_tx(
             "channel notification deferred".into(),
         ));
     }
+    // Capture the binding for this attempt, including retries of frozen envelopes.
+    let telegram_binding = if channel == "telegram" {
+        conn.query_row(
+            "SELECT user_id, provider_identity, revision FROM user_notification_channels
+             WHERE user_id=?1 AND channel='telegram' AND state='ready' AND target=?2",
+            params![item.recipient_user_id, envelope["target"].as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(db_error("read Telegram delivery binding"))?
+    } else {
+        None
+    };
     Ok(Prepared::Send(Attempt {
+        telegram_binding,
         id,
         token,
         envelope: if first.is_some() { saved } else { envelope },
@@ -417,6 +442,20 @@ pub(super) fn finish_attempt_tx(
         WHERE id=?1 AND claim_token=?2 AND status='claimed'",params![a.id,a.token,status,provider,error,next,time]).map_err(db_error("finish channel notification"))?;
     if changed == 1 && status == "sent" {
         super::tracking::accepted_tx(&tx, &a.id, time)?;
+    } else if changed == 1
+        && let Err(error) = result
+        && error.failure_code.as_deref() == Some(TelegramFailureCode::ChatUnreachable.as_str())
+        && let Some((user_id, bot_id, revision)) = &a.telegram_binding
+        && let Some(chat) = a.envelope["target"].as_str()
+    {
+        crate::telegram::bind::invalidate_telegram_binding_tx(
+            &tx,
+            user_id,
+            chat,
+            bot_id.as_deref(),
+            *revision,
+            time,
+        )?;
     }
     tx.commit().map_err(db_error("commit channel result"))?;
     Ok(changed == 1)
@@ -449,6 +488,24 @@ pub(super) fn skip_obsolete_tx(
         ));
     }
     Ok(Some("superseded"))
+}
+
+pub(super) fn telegram_failure(error: crate::telegram::TelegramFailure) -> DeliveryFailure {
+    let uncertain = error.http_status.is_none()
+        && !matches!(
+            error.code,
+            TelegramFailureCode::Configuration
+                | TelegramFailureCode::DnsResolutionFailed
+                | TelegramFailureCode::ApiEndpointUnreachable
+                | TelegramFailureCode::TlsHandshakeFailed
+                | TelegramFailureCode::ChatUnreachable
+        );
+    let mut result = crate::notifications::telegram_delivery_failure(error);
+    if uncertain {
+        result.retryable = false;
+        result.failure_code = Some("telegram_acceptance_uncertain".into());
+    }
+    result
 }
 
 pub(super) async fn deliver(
@@ -530,15 +587,8 @@ pub(super) async fn deliver(
         state.config.tunnel_domain.trim_end_matches('/')
     );
     // Both channels reuse a semantic task; only failed channels are retried.
-    let sender =
-        crate::notifications::notification_sender(&state.config).and_then(|s| english_sender(&s));
-    let email_ready = recipient.email.is_some()
-        && sender.is_some()
-        && state
-            .config
-            .resend_api_key
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty());
+    let sender = configured_sender(&state.config);
+    let email_ready = recipient.email.is_some() && sender.is_some();
     let fingerprint = |key: &str| hex::encode(Sha256::digest(key.as_bytes()));
     let email = json!({"target":recipient.email,"from":sender,"replyTo":state.config.resend_reply_to,"credentialFingerprint":state.config.resend_api_key.as_deref().map(fingerprint)});
     let mut channels = vec![(
@@ -714,26 +764,7 @@ pub(super) async fn deliver(
                 sent.provider_message_id
                     .unwrap_or_else(|| "telegram-accepted".into())
             })
-            .map_err(|e| {
-                let mut result = failure(
-                    &e.message,
-                    e.retryable,
-                    e.retry_at.and_then(|t| DateTime::from_timestamp(t, 0)),
-                );
-                if e.http_status.is_none()
-                    && !matches!(
-                        e.code,
-                        crate::telegram::TelegramFailureCode::Configuration
-                            | crate::telegram::TelegramFailureCode::DnsResolutionFailed
-                            | crate::telegram::TelegramFailureCode::ApiEndpointUnreachable
-                            | crate::telegram::TelegramFailureCode::TlsHandshakeFailed
-                    )
-                {
-                    result.retryable = false;
-                    result.failure_code = Some("telegram_acceptance_uncertain".into());
-                }
-                result
-            })
+            .map_err(telegram_failure)
         };
         let finished = {
             let conn = state.store.conn.lock().await;
