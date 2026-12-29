@@ -1187,9 +1187,12 @@ fn install_client_script_etag(script: &str) -> String {
     format!("\"{}\"", hex::encode(Sha256::digest(script.as_bytes())))
 }
 
-async fn health(State(state): State<ServerState>) -> impl IntoResponse {
+async fn health(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
     let snapshot = state.store.database_health_snapshot();
     let (status, response) = database_health_response(snapshot);
+    if let Some(entries) = &state.metrics.entry_health {
+        entries.received(&headers, status, &response);
+    }
     (status, Json(response))
 }
 
