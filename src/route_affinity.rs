@@ -10,6 +10,7 @@
 //! background writer saves changed pins to gateway-sessions.json every
 //! 30 seconds and after HTTP drains. Only pins still in the owner's queue
 //! are restored. Requests never touch the file.
+mod opening;
 mod persistence;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,6 +38,11 @@ const SESSION_HEADERS: &[&str] = &[
     "x-conversation-id",
     "conversation_id",
 ];
+
+// Grok side calls may carry a different conversation id from the parent's
+// prompt_cache_key. Keep all previously recognised identifiers ahead of these.
+const FALLBACK_SESSION_HEADERS: &[&str] =
+    &["x-session-affinity", "x-grok-session-id", "x-grok-conv-id"];
 
 /// A hashed client session; the raw value is never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,40 +77,66 @@ fn usable(value: &str) -> Option<&str> {
     (!value.is_empty() && value.len() <= MAX_SESSION_KEY_BYTES).then_some(value)
 }
 
+impl BodySession<'_> {
+    fn identifier(&self) -> Option<&str> {
+        let metadata = self.metadata.as_ref();
+        [
+            self.prompt_cache_key.as_deref(),
+            self.conversation_id.as_deref(),
+            metadata.and_then(|m| m.session_id.as_deref()),
+            metadata.and_then(|m| m.session_id_camel.as_deref()),
+            metadata
+                .and_then(|m| m.user_id.as_deref())
+                .filter(|value| value.contains("_session_")),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(usable)
+    }
+}
+
 impl SessionKey {
-    /// The client's own conversation identity, from a session header or the
-    /// request body (`prompt_cache_key`, `conversation_id`, `metadata`).
-    /// `None` when the client sends none; such requests are not pinned.
+    /// Prefer explicit identifiers. Only tool requests with no identifier
+    /// can use the opening user text to pick a Share within this route.
     pub fn from_request(user_id: &str, headers: &HeaderMap, body: &[u8]) -> Option<Self> {
-        let header = SESSION_HEADERS.iter().find_map(|name| {
-            headers
-                .get(*name)
-                .and_then(|value| value.to_str().ok())
-                .and_then(usable)
-                .map(str::to_string)
-        });
-        let value = header.or_else(|| {
-            let body = serde_json::from_slice::<BodySession>(body).ok()?;
-            let metadata = body.metadata.as_ref();
-            [
-                body.prompt_cache_key.as_deref(),
-                body.conversation_id.as_deref(),
-                metadata.and_then(|m| m.session_id.as_deref()),
-                metadata.and_then(|m| m.session_id_camel.as_deref()),
-                metadata
-                    .and_then(|m| m.user_id.as_deref())
-                    .filter(|value| value.contains("_session_")),
-            ]
-            .into_iter()
-            .flatten()
-            .find_map(usable)
-            .map(str::to_string)
-        })?;
+        let header = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|name| usable(headers.get(*name)?.to_str().ok()?))
+        };
+        let explicit = |value: &str| Self::hash(b"route-affinity\0", user_id, [value]);
+        if let Some(value) = header(SESSION_HEADERS) {
+            return explicit(value);
+        }
+        let session = serde_json::from_slice::<BodySession>(body).ok();
+        if let Some(value) = session
+            .as_ref()
+            .and_then(BodySession::identifier)
+            .or_else(|| header(FALLBACK_SESSION_HEADERS))
+        {
+            return explicit(value);
+        }
+        opening::session_key(user_id, body)
+    }
+
+    fn hash(
+        prefix: &[u8],
+        user_id: &str,
+        parts: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Option<Self> {
         let mut hasher = Sha256::new();
-        hasher.update(b"route-affinity\0");
+        hasher.update(prefix);
         hasher.update(user_id.as_bytes());
         hasher.update(b"\0");
-        hasher.update(value.as_bytes());
+        let mut has_text = false;
+        for part in parts {
+            let text = part.as_ref();
+            has_text |= !text.trim().is_empty();
+            hasher.update(text.as_bytes());
+        }
+        if !has_text {
+            return None;
+        }
         let digest = hasher.finalize();
         let mut key = [0u8; 16];
         key.copy_from_slice(&digest[..16]);
@@ -333,6 +365,7 @@ impl RouteAffinity {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use serde_json::{Value, json};
 
     #[test]
     fn session_key_reads_headers_then_body_and_is_scoped_to_the_user() {
@@ -359,6 +392,148 @@ mod tests {
             SessionKey::from_request("u", &headers, body),
             Some(from_body)
         );
+    }
+
+    #[test]
+    fn fallback_headers_preserve_existing_session_keys_and_precedence() {
+        let key = |headers: &HeaderMap, body: &str| {
+            SessionKey::from_request("u", headers, body.as_bytes())
+        };
+        let saved = |value: &str| {
+            let digest = Sha256::digest(format!("route-affinity\0u\0{value}"));
+            Some(SessionKey(digest[..16].try_into().unwrap()))
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-client-request-id",
+            HeaderValue::from_static("per-request"),
+        );
+        for name in ["x-session-affinity", "x-grok-session-id", "x-grok-conv-id"] {
+            headers.insert(name, HeaderValue::from_static("  "));
+            assert_eq!(key(&headers, "{}"), None);
+            headers.insert(name, HeaderValue::from_static(" child "));
+            assert_eq!(
+                key(&headers, r#"{"tools":[{}],"input":"start"}"#),
+                saved("child")
+            );
+            assert_eq!(
+                key(&headers, r#"{"prompt_cache_key":"parent"}"#),
+                saved("parent")
+            );
+            headers.remove(name);
+        }
+        headers.insert("x-grok-conv-id", HeaderValue::from_static("conv"));
+        headers.insert("x-grok-session-id", HeaderValue::from_static("session"));
+        assert_eq!(key(&headers, "{}"), saved("session"));
+        headers.insert("x-session-affinity", HeaderValue::from_static("affinity"));
+        assert_eq!(key(&headers, "{}"), saved("affinity"));
+        for body in [
+            r#"{"conversation_id":"parent"}"#,
+            r#"{"metadata":{"session_id":"parent"}}"#,
+            r#"{"metadata":{"sessionId":"parent"}}"#,
+        ] {
+            assert_eq!(key(&headers, body), saved("parent"));
+        }
+        assert_eq!(
+            key(&headers, r#"{"metadata":{"user_id":"u_session_1"}}"#),
+            saved("u_session_1")
+        );
+        for name in SESSION_HEADERS {
+            headers.insert(*name, HeaderValue::from_static("original"));
+            assert_eq!(
+                key(&headers, r#"{"prompt_cache_key":"parent"}"#),
+                saved("original")
+            );
+            headers.remove(*name);
+        }
+    }
+
+    #[test]
+    fn tool_conversations_keep_the_first_user_text_across_turns() {
+        let key = |user: &str, mut request: Value| {
+            request["tools"] = json!([{"name":"read"}]);
+            SessionKey::from_request(
+                user,
+                &HeaderMap::new(),
+                &serde_json::to_vec(&request).unwrap(),
+            )
+            .unwrap()
+        };
+        let first = |text: &str| {
+            [
+                json!({"system":"now","messages":[{"role":"user","content":[
+                    {"type":"text","text":text,"cache_control":{"type":"ephemeral"}}
+                ]}]}),
+                json!({"messages":[{"role":"system","content":"now"},{"role":"user","content":text}]}),
+                json!({"input":text}),
+                json!({"contents":[{"parts":[{"text":text}]}]}),
+            ]
+        };
+        let text = "read\nthis";
+        let third = [
+            json!({"system":"later","messages":[
+                {"role":"user","content":[{"type":"tool_result","content":"ignore"}]},
+                {"role":"user","content":text},
+                {"role":"assistant","content":"ok"},{"role":"user","content":"next"},
+                {"role":"assistant","content":"ok"},{"role":"user","content":[
+                    {"type":"text","text":"last","cache_control":{"type":"ephemeral"}}
+                ]}
+            ]}),
+            json!({"messages":[
+                {"role":"system","content":"later"},{"role":"user","content":[
+                    {"type":"image_url","image_url":{"url":"ignore"}},
+                    {"type":"text","text":"read\n"},{"type":"text","text":"this"}
+                ]},
+                {"role":"assistant","content":"ok"},{"role":"user","content":"next"},
+                {"role":"assistant","content":"ok"},{"role":"user","content":"last"}
+            ]}),
+            json!({"instructions":"later","input":[
+                {"role":"developer","content":"ignore"},
+                {"type":"message","role":"user","content":[
+                    {"type":"input_file","file_id":"ignore"},{"type":"input_text","text":text}
+                ]},
+                {"role":"assistant","content":"ok"},{"role":"user","content":"next"},
+                {"role":"assistant","content":"ok"},{"role":"user","content":"last"}
+            ]}),
+            json!({"contents":[
+                {"role":"user","parts":[{"thought":true,"text":"ignore"},{"text":text}]},
+                {"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"next"}]},
+                {"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"last"}]}
+            ]}),
+        ];
+        for ((start, later), different) in first(text).into_iter().zip(third).zip(first("changed"))
+        {
+            let opening = key("u", start);
+            assert_eq!(opening, key("u", later.clone()));
+            assert_ne!(opening, key("other", later));
+            assert_ne!(opening, key("u", different));
+            assert_ne!(
+                opening,
+                key("u", json!({"prompt_cache_key":text,"input":text}))
+            );
+        }
+    }
+
+    #[test]
+    fn no_opening_for_plain_chat_deltas_or_missing_user_text() {
+        for body in [
+            r#"{"input":"start"}"#,
+            r#"{"tools":[],"input":"start"}"#,
+            r#"{"tools":{},"input":"start"}"#,
+            r#"{"tools":[{}],"previous_response_id":"resp_1","input":"next"}"#,
+            r#"{"tools":[{}],"thread":{"type":"continue"},"input":"next"}"#,
+            r#"{"tools":[{}],"messages":[{"role":"user","content":[{"type":"image","source":{}}]}]}"#,
+            r#"{"tools":[{}],"messages":[{"role":"user","content":[{"type":"tool_result","content":"x"}]}]}"#,
+            r#"{"tools":[{}],"contents":[{"role":"model","parts":[{"text":"reply"}]}]}"#,
+            r#"{"tools":[{}],"input":[{"role":"system","content":"system only"}]}"#,
+            r#"{"tools":[{}],"input":"  "}"#,
+            r#"{"tools":[{}],"input":"start","broken":}"#,
+        ] {
+            assert_eq!(
+                SessionKey::from_request("u", &HeaderMap::new(), body.as_bytes()),
+                None
+            );
+        }
     }
 
     #[test]
