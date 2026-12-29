@@ -2,6 +2,8 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 
+mod recovery;
+
 const AT: &str = "2026-11-29T23:55:00Z";
 const MIDNIGHT: &str = "2026-11-30T00:05:00Z";
 /// The Owner, who is party to no test order unless a test says so: every
@@ -220,6 +222,7 @@ fn order_notices(c: &Connection, id: &str, action: &str, expected: &[&str]) -> V
                 | "payMinor"
                 | "currency"
                 | "dueAt"
+                | "minutes"
                 | "deliveredBy"
         )));
     }
@@ -688,7 +691,7 @@ fn wrong_codes_are_limited_per_account_and_address() {
     assert_eq!(left, 0);
 }
 #[test]
-fn unpaid_orders_release_stock_without_reviving_old_claims() {
+fn released_stock_stays_listed_while_a_handler_reviews_a_late_payment() {
     let (c, seller, buyer) = fixture(100);
     let card = issue(&c, &seller, 100);
     let later = "2026-11-30T01:00:00Z";
@@ -739,8 +742,14 @@ fn unpaid_orders_release_stock_without_reviving_old_claims() {
         )
         .unwrap();
         version += 1;
-        // The seller has work again only after the buyer answers.
+        // The seller has work again only after the buyer answers, but can
+        // deliver from the order at any time.
         assert_eq!(todo("issuer", false, "voucher_late").is_null(), !waiting);
+        assert_eq!(
+            view(&c, &seller, "order", &oid, later).unwrap()["missingCards"],
+            0
+        );
+        assert_eq!(state(&c, &card), "listed");
         assert_eq!(todo("owner", true, "owner_vouchers")["count"], 1);
     }
     let third = actor(&c, "operator");
@@ -1011,6 +1020,11 @@ fn release_time_uses_the_middle_pair_of_the_latest_thirty() {
     sales(&c, &seller, &buyer, &item, AT, &[60; 15]);
     let record = seller_record(&c, &seller, AT);
     assert_eq!(record["sold"], 31);
+    assert_eq!(record["releaseMinutes"], 0.75);
+    // Late payments delivered in one step are sales without a waiting time.
+    sales(&c, &seller, &buyer, &item, AT, &[0; 10]);
+    let record = seller_record(&c, &seller, AT);
+    assert_eq!(record["sold"], 41);
     assert_eq!(record["releaseMinutes"], 0.75);
 }
 

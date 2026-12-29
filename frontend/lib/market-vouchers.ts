@@ -169,6 +169,9 @@ export type Order = {
   createdAt: string;
   version: number;
   lateState: string | null;
+  reopenedFrom?: string | null;
+  reopenedAs?: string | null;
+  reference: string;
   role: "buyer" | "seller" | "handler";
   /** Who an open order waits on; null once nothing is pending. */
   stage: VoucherOrderStage | null;
@@ -196,7 +199,8 @@ export type OrderDetail = Order & {
   restricted: boolean;
   instructions: string | null;
   qr: string | null;
-  reference: string;
+  reopenReason?: string | null;
+  missingCards?: number;
   parties?: { buyer: string; seller: string };
 };
 export type OrderEvent = {
@@ -216,6 +220,7 @@ export type PublicVoucherMarket = VoucherPage<Listing> & {
 export type Receipt = {
   id: string;
   replayed?: boolean;
+  reopenReason?: string;
   creditedMinor?: number;
   /** `savePayment`: always 0 now that prices follow the currency. */
   delisted?: number;
@@ -306,6 +311,10 @@ export type VoucherSeller = {
 const clock = new ServerClock();
 export const voucherNow = () => clock.now();
 const voucherId = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{48}$/.test(v);
+export function validVoucherOrderLinks(order: Pick<Order, "id" | "reopenedFrom" | "reopenedAs">) {
+  return !!order && !(order.reopenedFrom && order.reopenedAs)
+    && [order.reopenedFrom, order.reopenedAs].every(id => id == null || (voucherId(id) && id !== order.id));
+}
 function validReceipt(value: Receipt, command?: VoucherCommand) {
   const accountReceipt =
     (command?.action === "handler" ||
@@ -405,6 +414,9 @@ export async function voucherRead<T>(
     (!voucherId(data.id) || data.id !== query.id || !Number.isSafeInteger(data.version))
   )
     throw new Error("Invalid voucher record");
+  if ((view === "order" && !validVoucherOrderLinks(data)) ||
+      ((view === "orders" || view === "cases") && !data.items.every(validVoucherOrderLinks)))
+    throw new Error("Invalid voucher order link");
   return data as T;
 }
 /**
@@ -613,6 +625,38 @@ export function voucherSellerWait(order: Pick<Order, "role" | "stage" | "sellerO
 
 type VoucherText = (en: string, zh: string) => string;
 
+export function voucherReopenReason(reason: unknown, t: VoucherText) {
+  switch (reason) {
+    case "cancelled": return t("Cancelled orders need a payment review.", "订单已取消，需要核对付款。");
+    case "tooLate": return t("More than 24 hours have passed since the deadline.", "已超过付款截止时间 24 小时。");
+    case "falsePayment": return t("A false payment restriction is still active.", "虚假付款限制尚未解除。");
+    case "openRecovery": return t("Another restored order is still open.", "另有一笔恢复的订单还没结束。");
+    case "noResolver": return t("No independent handler is available.", "暂时没有独立处理人。");
+    case "stock": return t("The seller has too few matching vouchers in one listing.", "卖家同一挂售的卡密不足。");
+    case "financeHold": return t("A wallet is on hold.", "有钱包被财务冻结。");
+    case "paused": return t("Wallet transfers are paused.", "钱包转账已暂停。");
+    case "sellerOutflow": return t("The seller's transfer limit would be exceeded.", "卖家转出额度不足。");
+    case "buyerIncoming": return t("The buyer's receiving limit would be exceeded.", "买家转入额度不足。");
+    default: return t("Automatic recovery is unavailable.", "暂时无法自动恢复。");
+  }
+}
+
+export function voucherRecovery(
+  order: Pick<OrderDetail, "role" | "state" | "lateState" | "deadline" | "reopenedAs" | "reopenReason" | "missingCards">,
+  now: number,
+) {
+  if (order.reopenedAs || !["expired", "cancelled"].includes(order.state)) return null;
+  if (order.role === "seller" && order.lateState === "open") {
+    const missing = order.missingCards;
+    const reason = missing === 0 ? order.reopenReason : missing ? "stock" : "unavailable";
+    return { operation: "deliver" as const, reason, missing };
+  }
+  if (order.role !== "buyer" || order.lateState) return null;
+  const reason = order.state === "cancelled" ? "cancelled"
+    : now > Date.parse(order.deadline) + 86_400_000 ? "tooLate" : order.reopenReason;
+  return { operation: reason ? "late" as const : "paid" as const, reason };
+}
+
 export function voucherPrice(bps: number, t: VoucherText) {
   return relativePrice(bps * 100, (zh, en) => t(en, zh), "face");
 }
@@ -752,8 +796,8 @@ export const voucherOpenStages: readonly VoucherOrderStage[] = [
   "late_review",
 ];
 /** Whether an order still waits on someone (any open stage). */
-export function voucherOrderOpen(order: Pick<Order, "stage">) {
-  return order.stage !== null && voucherOpenStages.includes(order.stage);
+export function voucherOrderOpen(order: Pick<Order, "stage" | "reopenedAs">) {
+  return !order.reopenedAs && order.stage !== null && voucherOpenStages.includes(order.stage);
 }
 /**
  * The group an order sits in on the caller's order list; null for the rest.
@@ -763,7 +807,8 @@ export function voucherOrderOpen(order: Pick<Order, "stage">) {
  * - `late`: a late payment is being checked.
  */
 export type VoucherOrderLane = "pay" | "check" | "handler" | "late";
-export function voucherOrderLane(order: Pick<Order, "role" | "stage">): VoucherOrderLane | null {
+export function voucherOrderLane(order: Pick<Order, "role" | "stage" | "reopenedAs">): VoucherOrderLane | null {
+  if (order.reopenedAs) return null;
   switch (order.stage) {
     case "awaiting_payment":
       return order.role === "buyer" ? "pay" : null;
