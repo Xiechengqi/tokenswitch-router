@@ -87,10 +87,13 @@ async fn failed_token_counts_do_not_pause_the_share_for_conversations() {
 async fn an_answered_token_count_does_not_hide_failing_answers() {
     let f = fixture(500).await;
     for n in 0..3 {
+        // Counts go between the failures. The third one pauses the Share.
+        if n > 0 {
+            f.primary_status.store(200, AtomicOrdering::SeqCst);
+            assert_eq!(f.reached(COUNT, "count").await, [0]);
+            f.primary_status.store(500, AtomicOrdering::SeqCst);
+        }
         assert_eq!(f.reached(TALK, &format!("t{n}")).await, [0, 1]);
-        f.primary_status.store(200, AtomicOrdering::SeqCst);
-        assert_eq!(f.reached(COUNT, "count").await, [0]);
-        f.primary_status.store(500, AtomicOrdering::SeqCst);
     }
     assert_eq!(
         f.reached(TALK, "after").await,
