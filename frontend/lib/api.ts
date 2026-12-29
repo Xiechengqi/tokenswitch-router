@@ -1345,8 +1345,9 @@ export async function getLlmMetricsRefusals(range: string, end: number) {
   return parseJson<LlmRefusalsResponse>(await authFetch(`/v1/admin/metrics/llm/refusals?${params}`, { cache: "no-store" }));
 }
 
-export async function getLlmMetricsUnserved(range: string, end: number) {
-  const params = new URLSearchParams({ range, end: String(end) });
+export async function getLlmMetricsUnserved(range: string, end?: number) {
+  const params = new URLSearchParams({ range });
+  if (end != null) params.set("end", String(end));
   return parseJson<LlmUnservedResponse>(await authFetch(`/v1/admin/metrics/llm/unserved?${params}`, { cache: "no-store" }));
 }
 

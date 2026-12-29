@@ -53,7 +53,7 @@ import type {
   ShareControlDeadLetterPage,
 } from "@/lib/types";
 import { formatBytes, formatDateTime, formatUptime } from "@/lib/utils";
-import { compactTokens, fixed, formatNumber, percent, coverageTotal, deltaSeries, diskPercent, memoryPercent, mergeMetricEvents, pipelineState, toneFor } from "./metrics-utils";
+import { metricsRefreshMs, refreshReading, type MetricsReading, formatChartTime, compactTokens, fixed, formatNumber, percent, coverageTotal, deltaSeries, diskPercent, memoryPercent, mergeMetricEvents, pipelineState, toneFor } from "./metrics-utils";
 import {
   ClockHealthPanel,
   DiskUsageList,
@@ -101,6 +101,29 @@ const TAB_LABELS: Record<MetricsTab, MessageKey> = {
 };
 const TABS = Object.keys(TAB_LABELS) as MetricsTab[];
 
+type RangeMetrics = {
+  series: MetricsSeriesResponse;
+  llm?: LlmMetricsSnapshot;
+  top?: LlmTopResponse;
+  sharePerformance?: LlmTopResponse;
+  failover?: LlmReliabilityResponse;
+  unserved?: LlmUnservedResponse;
+};
+
+// The server fixes the end of a rolling window for all readers, across tabs.
+async function readRange(range: string, llmOnly: boolean): Promise<RangeMetrics> {
+  if (!llmOnly) return { series: await getMetricsSeries(range) };
+  const [series, llm, top, sharePerformance, failover, unserved] = await Promise.all([
+    getMetricsSeries(range, undefined, "llm"),
+    getLlmSnapshot(range),
+    getLlmMetricsTop(range, "tokens", 10),
+    getLlmMetricsTop(range, "share-performance", 50),
+    getLlmMetricsFailover(range, 10),
+    getLlmMetricsUnserved(range),
+  ]);
+  return { series, llm, top, sharePerformance, failover, unserved };
+}
+
 export function MetricsPage() {
   const { session, loading, refresh: refreshAuth } = useAuth();
   const { locale, t } = useLocaleText();
@@ -115,16 +138,11 @@ export function MetricsPage() {
   const [range, setRange] = React.useState("1h");
   const [autoRefresh, setAutoRefresh] = React.useState(true);
   const [snapshot, setSnapshot] = React.useState<MetricsSnapshot | null>(null);
-  const [series, setSeries] = React.useState<MetricsSeriesResponse | null>(null);
+  const [systemSeries, setSeries] = React.useState<MetricsSeriesResponse | null>(null);
   const [hostInfo, setHostInfo] = React.useState<HostMetricsInfo | null>(null);
   const [events, setEvents] = React.useState<MetricEvent[]>([]);
-  const [rangeLlm, setRangeLlm] = React.useState<LlmMetricsSnapshot | null>(null);
   const [focusedIncident, setFocusedIncident] = React.useState<string | null>(null);
-  const [top, setTop] = React.useState<LlmTopResponse | null>(null);
-  const [failover, setFailover] = React.useState<LlmReliabilityResponse | null>(null);
   const [refusals, setRefusals] = React.useState<LlmRefusalsResponse | null>(null);
-  const [unserved, setUnserved] = React.useState<LlmUnservedResponse | null>(null);
-  const [sharePerformance, setSharePerformance] = React.useState<LlmTopResponse | null>(null);
   const [alerting, setAlerting] = React.useState<AlertingOverview | null>(null);
   const [shareControl, setShareControl] = React.useState<ShareControlDeadLetterPage | null>(null);
   const [shareControlBusy, setShareControlBusy] = React.useState("");
@@ -147,10 +165,37 @@ export function MetricsPage() {
     });
   }
 
+  const scope = activeTab + "/" + range;
+  const hasRange = activeTab === "overview" || activeTab === "llm";
+  const interval = metricsRefreshMs(activeTab, range);
+  const [reading, setReading] = React.useState<MetricsReading<RangeMetrics> | null>(null);
+  const current = reading?.scope === scope ? reading : null;
+  const series = hasRange ? current?.data?.series ?? null : systemSeries;
+  const latestRange = React.useRef(0);
+  const loadRange = React.useCallback(async () => {
+    const request = ++latestRange.current;
+    try {
+      const data = await readRange(range, activeTab === "llm");
+      if (request !== latestRange.current) return;
+      const last = data.series.llm.at(-1);
+      const at = data.llm?.windowEnd ?? (last ? last.timestamp + last.bucketSecs : Math.floor(Date.now() / 1000));
+      setReading(refreshReading(null, scope, { data, at }));
+    } catch (err) {
+      if (request !== latestRange.current) return;
+      setReading((previous) => refreshReading(previous, scope, null));
+      if (/login required/i.test(String(err))) await refreshAuth().catch(() => undefined);
+    }
+  }, [scope, activeTab, range, refreshAuth]);
+
   const latestLoad = React.useRef(0);
   const serverOffset = React.useRef(0);
+  const initialLoad = React.useRef<Promise<void>>(Promise.resolve());
+  const panelTimes = React.useRef(new Map<string, number>());
+  const unavailableText = React.useCallback((at?: number | null) => at == null
+    ? t("metrics.refreshUnavailable")
+    : t("metrics.refreshUnavailableAt", { time: formatChartTime(at, locale, undefined, true) }), [locale, t]);
 
-  const load = React.useCallback(async (silent = false) => {
+  const load = React.useCallback(async (silent = false, liveOnly = false) => {
     const request = ++latestLoad.current;
     if (!isAdmin) return;
     if (!silent) {
@@ -160,22 +205,30 @@ export function MetricsPage() {
     const end = Math.floor(Date.now() / 1000) + serverOffset.current + 1;
     const tasks: Promise<void>[] = [];
     const errors: string[] = [];
-    const panel = <T,>(label: string, result: Promise<T>, apply: (value: T) => void, empty: T, errorMessage?: string) => {
+    let loginRequired = false;
+    const panel = <T,>(label: string, result: Promise<T>, apply: (value: T) => void, empty: T) => {
       tasks.push(result.then((value) => {
-        if (request === latestLoad.current) apply(value);
+        if (request !== latestLoad.current) return;
+        apply(value);
+        if (hasRange) panelTimes.current.set(label, Math.floor(Date.now() / 1000) + serverOffset.current);
       }).catch((err: unknown) => {
         if (request !== latestLoad.current) return;
-        apply(empty);
-        errors.push(label + " · " + (errorMessage ?? (err instanceof Error ? err.message : String(err))));
+        if (!hasRange) apply(empty);
+        const message = err instanceof Error ? err.message : String(err);
+        loginRequired ||= /login required/i.test(message);
+        errors.push(label + " · " + (hasRange ? unavailableText(panelTimes.current.get(label)) : message));
         setError(errors.join(" / "));
       }));
     };
     panel(t("metrics.tab.overview"), getMetricsSnapshot(activeTab !== "overview"), (next: MetricsSnapshot | null) => {
       if (next) serverOffset.current = next.sampledAt - Math.floor(Date.now() / 1000);
-      setSnapshot(next);
+      setSnapshot((last) => activeTab === "overview" && next?.unavailable?.includes("llm") && last?.llm
+        ? { ...next, llm: last.llm } : next);
     }, null);
-    if (activeTab !== "events" && activeTab !== "alerts") {
-      const domain = activeTab === "overview" ? undefined : activeTab === "host" ? "system" : activeTab;
+    if (hasRange) {
+      if (!liveOnly) tasks.push(loadRange());
+    } else if (activeTab !== "events" && activeTab !== "alerts") {
+      const domain = activeTab === "host" ? "system" : activeTab;
       panel(t("metrics.trends"), getMetricsSeries(range, undefined, domain, end), setSeries, null);
     }
     if (activeTab === "host") panel(t("metrics.tab.host"), getMetricsHostInfo(), setHostInfo, null);
@@ -183,12 +236,7 @@ export function MetricsPage() {
       panel(t("metrics.tab.events"), getMetricEvents(100), setEvents, []);
     }
     if (activeTab === "llm") {
-      panel(t("metrics.tab.llm"), getLlmSnapshot(range, end), setRangeLlm, null);
-      panel("Top", getLlmMetricsTop(range, "tokens", 10, end), setTop, null);
-      panel(t("metrics.panel.substitution"), getLlmMetricsFailover(range, 10, end), setFailover, null);
       panel(t("metrics.refusals.title"), getLlmMetricsRefusals(range, end), setRefusals, null);
-      panel("Share", getLlmMetricsTop(range, "share-performance", 50, end), setSharePerformance, null);
-      panel(t("metrics.unserved.title"), getLlmMetricsUnserved(range, end), setUnserved, null, t("metrics.unavailable"));
     }
     if (activeTab === "alerts") panel(t("metrics.tab.alerts"), getAlertingOverview(200, focusedIncident), setAlerting, null);
     if (activeTab === "router") panel("Share", getShareControlDeadLetters(), setShareControl, null);
@@ -196,8 +244,8 @@ export function MetricsPage() {
     if (request !== latestLoad.current) return;
     setBusy((value) => value === "load" ? "" : value);
     setError(errors.join(" / "));
-    if (errors.some((message) => /login required/i.test(message))) await refreshAuth().catch(() => undefined);
-  }, [isAdmin, range, activeTab, refreshAuth, focusedIncident, t]);
+    if (loginRequired) await refreshAuth().catch(() => undefined);
+  }, [isAdmin, range, activeTab, refreshAuth, focusedIncident, t, hasRange, loadRange, unavailableText]);
 
   const requeueShareControl = React.useCallback(async (operationId: string) => {
     if (shareControlBusy) return;
@@ -232,30 +280,38 @@ export function MetricsPage() {
 
   React.useEffect(() => {
     setSeries(null);
-    setRangeLlm(null);
-    setTop(null);
-    setSharePerformance(null);
-    setFailover(null);
+    setReading(null);
     setRefusals(null);
-    setUnserved(null);
-    load().catch(console.error);
-    return () => { ++latestLoad.current; };
+    panelTimes.current.clear();
+    initialLoad.current = load().catch(console.error);
+    return () => { ++latestLoad.current; ++latestRange.current; };
   }, [load]);
 
   React.useEffect(() => {
     if (!autoRefresh || !isAdmin) return;
     let cancelled = false;
-    let timer = 0;
-    const tick = async () => {
-      await load(true).catch(console.error);
-      if (!cancelled) timer = window.setTimeout(tick, 5000);
+    const schedule = (refresh: () => Promise<void>, delay: number, waitForRange: boolean) => {
+      let timer = 0;
+      const scheduleNext = () => {
+        if (!cancelled) timer = window.setTimeout(async () => {
+          await refresh().catch(console.error);
+          scheduleNext();
+        }, delay);
+      };
+      // A range's cache lifetime starts when its scan finishes.
+      if (waitForRange) void initialLoad.current.then(scheduleNext);
+      else scheduleNext();
+      return () => window.clearTimeout(timer);
     };
-    timer = window.setTimeout(tick, 5000);
+    const overview = activeTab === "overview";
+    const stop = schedule(() => load(true, overview), metricsRefreshMs(activeTab, range, overview), activeTab === "llm");
+    const stopRange = overview ? schedule(loadRange, interval, true) : undefined;
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      stop();
+      stopRange?.();
     };
-  }, [autoRefresh, isAdmin, load]);
+  }, [autoRefresh, isAdmin, activeTab, range, load, loadRange, interval]);
 
   React.useEffect(() => {
     if (!banner) return;
@@ -286,10 +342,12 @@ export function MetricsPage() {
   const lastSample = snapshot?.lastPersistedAt
     ? formatDateTime(snapshot.lastPersistedAt * 1000, locale)
     : "--";
-  const showSkeleton = !snapshot && !series && !rangeLlm && busy === "load";
+  const showSkeleton = !snapshot && !series && busy === "load";
   const alertEvents = mergeMetricEvents(snapshot?.alerts, events);
   const pipeline = pipelineState(snapshot, busy === "load");
-  const headerStatus = !snapshot ? (error && busy !== "load" ? "unavailable" : "loading") : error && snapshot.status === "healthy" ? "unavailable" : snapshot.status;
+  const rangeError = current?.failed && unavailableText(current.at);
+  const unavailable = error || rangeError;
+  const headerStatus = !snapshot ? (unavailable && busy !== "load" ? "unavailable" : "loading") : unavailable && snapshot.status === "healthy" ? "unavailable" : snapshot.status;
   const chartState = series && pipeline !== "disabled" ? "ready" : pipeline;
   const sourceLabels: Record<string, string> = {
     host: t("metrics.tab.host"), clients: "Client", incidents: t("metrics.tab.alerts"), llm: "LLM",
@@ -323,8 +381,8 @@ export function MetricsPage() {
             </span>
           </p>
         </div>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <div className="flex rounded-xl border bg-card p-1">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+          <div className="flex max-w-full flex-wrap rounded-xl border bg-card p-1">
             {RANGES.map((item) => (
               <button
                 key={item}
@@ -335,6 +393,11 @@ export function MetricsPage() {
               </button>
             ))}
           </div>
+          {autoRefresh && interval > 5_000 ? (
+            <span className="text-xs text-muted-foreground">
+              {t(range === "7d" ? "metrics.refreshMinute" : "metrics.refreshThirtySeconds")}
+            </span>
+          ) : null}
           <div className="flex h-9 items-center gap-2 rounded-xl border bg-card px-3 text-xs text-muted-foreground">
             <Switch isSelected={autoRefresh} onChange={setAutoRefresh} />
             {t("metrics.autoRefresh")}
@@ -351,8 +414,12 @@ export function MetricsPage() {
       </section>
 
       {snapshot?.unavailable?.length ? (
-        <Alert status="warning">{t("metrics.sourcesUnavailable")} · {snapshot.unavailable.map((key) => sourceLabels[key] ?? key).join(", ")}</Alert>
+        <Alert status="warning">
+          {t("metrics.sourcesUnavailable")} · {snapshot.unavailable.map((key) => sourceLabels[key] ?? key).join(", ")}
+          {activeTab === "overview" && snapshot.unavailable.includes("llm") ? " · " + unavailableText(snapshot.llm?.windowEnd) : null}
+        </Alert>
       ) : null}
+      {rangeError ? <Alert status="warning">{rangeError}</Alert> : null}
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {banner ? <Alert status="success" className="!text-slate-900">{banner}</Alert> : null}
 
@@ -378,7 +445,7 @@ export function MetricsPage() {
           {activeTab === "host" ? <HostTab snapshot={snapshot} series={series} hostInfo={hostInfo} state={chartState} /> : null}
           {activeTab === "router" ? <RouterTab snapshot={snapshot} series={series} state={chartState} shareControl={shareControl} shareControlBusy={shareControlBusy} onRequeueShareControl={requeueShareControl} onLoadMoreShareControl={loadMoreShareControl} /> : null}
           {activeTab === "clients" ? <ClientsTab clients={snapshot?.clients} series={series} state={chartState} /> : null}
-          {activeTab === "llm" ? <LlmTab snapshot={snapshot} llm={rangeLlm} series={series} top={top} failover={failover} refusals={refusals} sharePerformance={sharePerformance} unserved={unserved} state={chartState} /> : null}
+          {activeTab === "llm" ? <LlmTab snapshot={snapshot} llm={current?.data?.llm ?? null} series={series} top={current?.data?.top ?? null} failover={current?.data?.failover ?? null} refusals={refusals} sharePerformance={current?.data?.sharePerformance ?? null} unserved={current?.data?.unserved ?? null} state={chartState} /> : null}
           {activeTab === "alerts" ? <AlertsTab focusedId={focusedIncident} overview={alerting} onReload={() => load(true)} /> : null}
           {activeTab === "events" ? <EventsTab events={alertEvents} /> : null}
         </>
@@ -398,6 +465,12 @@ export function MetricsPage() {
           setError("");
           try {
             await clearMetrics();
+            panelTimes.current.clear();
+            setReading(null);
+            setSnapshot(null);
+            setSeries(null);
+            setRefusals(null);
+            setEvents([]);
             setClearOpen(false);
             setBanner(t("metrics.cleared"));
             await load();

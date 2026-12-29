@@ -187,7 +187,7 @@ impl MetricsStore {
         let start = Instant::now();
         let targets = self
             .timed_read(TIMEOUT, move |conn| {
-                conn.busy_timeout(Duration::ZERO)?;
+                conn.busy_timeout(Duration::from_millis(200))?;
                 conn.pragma_update(None, "query_only", true)?;
                 let read = conn.transaction()?;
                 // A window with only successes can still settle an open Share alert.

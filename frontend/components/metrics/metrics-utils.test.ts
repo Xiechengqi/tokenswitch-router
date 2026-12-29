@@ -4,8 +4,44 @@ import { messages } from "@/lib/i18n-all";
 import type { MetricsSnapshot, MetricEvent } from "../../lib/types";
 import {
   compactTokens, coverageTotal, deltaSeries, fixed, formatChartTime, formatNumber, formatShareFailures, mergeMetricEvents,
-  percent, pipelineState, polylineSegments,
+  metricsRefreshMs, refreshReading, percent, pipelineState, polylineSegments,
 } from "./metrics-utils";
+
+test("only range data slows down, keeping live overview numbers on five seconds", () => {
+  for (const [range, delay] of Object.entries({ "15m": 5000, "1h": 5000, "6h": 5000, "24h": 30000, "7d": 60000 })) {
+    assert.equal(metricsRefreshMs("llm", range), delay);
+    assert.equal(metricsRefreshMs("overview", range), delay);
+    assert.equal(metricsRefreshMs("overview", range, true), 5000);
+    for (const tab of ["host", "router", "clients", "events", "alerts"]) {
+      assert.equal(metricsRefreshMs(tab, range), 5000);
+    }
+  }
+});
+
+test("failed refreshes keep the last values and time only for the current range", () => {
+  const sample = { data: { rpm: 0, tpm: 4800 }, at: 123 };
+  const initial = refreshReading(null, "llm/7d", sample);
+  const failed = refreshReading(initial, "llm/7d", null);
+  assert.deepEqual(failed, { ...sample, scope: "llm/7d", failed: true });
+  assert.deepEqual(refreshReading(failed, "llm/7d", null), failed);
+  const next = { data: { rpm: 7, tpm: 9000 }, at: 245 };
+  assert.deepEqual(refreshReading(failed, "llm/7d", next), { ...next, scope: "llm/7d", failed: false });
+  assert.deepEqual(refreshReading(failed, "llm/24h", null), {
+    data: null, at: null, scope: "llm/24h", failed: true,
+  });
+});
+
+test("refresh hints and stale readings have English and Chinese labels", () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    const t = messages[locale];
+    const zh = locale === "zh-CN";
+    assert.equal(t["metrics.refreshMinute"], zh ? "每分钟更新" : "Updates every minute");
+    assert.equal(t["metrics.refreshThirtySeconds"], zh ? "每 30 秒更新" : "Updates every 30 seconds");
+    assert.equal(t["metrics.refreshUnavailable"], zh ? "暂时读不到" : "Temporarily unavailable");
+    assert.equal(t["metrics.refreshUnavailableAt"].replace("{time}", "08:15"),
+      zh ? "暂时读不到。显示的是08:15的数据。" : "Temporarily unavailable. Showing data from 08:15.");
+  }
+});
 
 test("Share failures use eligible completions and distinguish zero from missing data", () => {
   for (const locale of ["en", "zh-CN"] as const) {
