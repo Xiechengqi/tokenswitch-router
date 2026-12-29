@@ -83,6 +83,8 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   if (!lines) return null;
   const { quantity, faceMinor, payMinor, currency, dueAt } = p;
   const facts: Record<string, string> = {};
+  if (typeof p.minutes === "number" && Number.isSafeInteger(p.minutes) && p.minutes > 0)
+    facts.minutes = String(p.minutes);
   if (typeof quantity === "number" && Number.isSafeInteger(quantity) && quantity > 0 &&
       typeof faceMinor === "number" && Number.isSafeInteger(faceMinor) && faceMinor > 0) {
     const face = faceLabel(faceMinor);

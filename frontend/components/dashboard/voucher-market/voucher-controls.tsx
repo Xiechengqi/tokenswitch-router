@@ -10,6 +10,7 @@ import {
   faceLabel,
   money,
   voucherPrice,
+  voucherReopenReason,
   voucherRead,
   voucherWrite,
   type VoucherPage,
@@ -101,6 +102,14 @@ function codedErrorText(
   e: ApiError,
   t: (en: string, zh: string) => string,
 ): string | undefined {
+  if (e.code === "VOUCHER_REOPEN_BLOCKED") return voucherReopenReason(e.details?.reason, t);
+  if (e.code === "VOUCHER_REOPEN_STOCK") {
+    const n = e.details?.missingCards, face = e.details?.faceMinor;
+    if (typeof n === "number" && typeof face === "number") return t(
+      `List ${n} more ${faceLabel(face)} ${n === 1 ? "voucher" : "vouchers"} before delivering.`,
+      `先再挂 ${n} 张 ${faceLabel(face)} 的卡，再来交卡。`,
+    );
+  }
   if (e.code === "VOUCHER_REVEAL_LIMIT") {
     const left = e.details?.remainingMinor;
     return typeof left === "number"
@@ -189,6 +198,10 @@ function successText(
         `已撤回 ${command.cardIds.length} 张到未使用`,
       );
     case "order":
+      if (command.operation === "paid" && command.note && receipt.id === command.orderId)
+        return t("Sent to the seller for review", "已交给卖家核对");
+      if (command.operation === "paid" && receipt.id !== command.orderId)
+        return t("Order restored", "订单已恢复");
       return t(...orderDone[command.operation]);
     default:
       return t("Saved", "已保存");
@@ -775,6 +788,7 @@ const statuses: Record<string, [string, string]> = {
   delivered: ["Cards delivered", "卡密已交付"],
   cancelled: ["Cancelled", "已取消"],
   expired: ["Expired", "已超时"],
+  reopened: ["Restored", "已恢复"],
   returned: ["Returned to seller", "已归还卖家"],
   active: ["Active", "已启用"],
   void: ["Voided", "草稿已作废"],

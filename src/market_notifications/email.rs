@@ -127,6 +127,7 @@ pub(super) fn voucher_order_copy(p: &Value, lang: &str) -> (String, String) {
     let facts = [
         ("{cards}", cards),
         ("{pay}", payment_total(p, None)),
+        ("{minutes}", p["minutes"].as_u64().map(|n| n.to_string())),
         ("{dueAt}", due),
     ];
     let detail = clauses
@@ -1298,7 +1299,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "View termination"
     } else if item.event_kind == "voucher_order_updated" {
         match (action, role) {
-            ("paid" | "reminder", "seller") => "Check the payment",
+            ("paid" | "reopened" | "reminder" | "late", "seller") => "Check the payment",
             ("delivered", "buyer") => "Redeem now",
             _ => "View order",
         }

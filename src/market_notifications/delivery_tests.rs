@@ -1004,7 +1004,7 @@ fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
             );
             assert!(!text.contains("PRIVATE_ACCOUNT") && !text.contains('{'));
             let cta = match (action, role) {
-                ("paid" | "reminder", "seller") => "Check the payment",
+                ("paid" | "reminder" | "late", "seller") => "Check the payment",
                 ("delivered", "buyer") => "Redeem now",
                 _ => "View order",
             };
@@ -1040,11 +1040,77 @@ fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
 }
 
 #[test]
+fn voucher_payment_notices_follow_actual_order_state_before_delivery() {
+    let c = crate::test_support::database().unwrap();
+    for id in ["user", "seller"] {
+        crate::market_finance_auth::test_session(&c, id);
+    }
+    c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+        VALUES('l','seller',100,'USD',90,'Bank','account',1,1,?1)",params![AT]).unwrap();
+    let deadline = "2026-10-25T12:10:00Z";
+    let notice = |id: &str, status: &str, action: &str| {
+        let seller = action == "reopened";
+        let mut n = item(
+            "voucher_order_updated",
+            json!({"orderId":id,"action":action,"role":if seller {"seller"} else {"buyer"},
+            "status":status,"minutes":10,"payMinor":90,"currency":"USD","dueAt":deadline}),
+        );
+        if seller {
+            n.recipient_user_id = "seller".into();
+        }
+        n
+    };
+    for state in ["paid", "cancelled", "expired"] {
+        c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,created_ip)
+            VALUES(?1,'l',1,'seller','user',100,1,90,'USD','Bank','account','awaiting_payment','2026-10-25T11:40:00Z',?2,'ip')",params![state,deadline]).unwrap();
+        let warning = notice(state, "awaiting_payment", "paymentReminder");
+        assert_eq!(purpose(&warning), Some("voucher_payment_reminder"));
+        assert!(notice_current_tx(&c, &warning, AT).unwrap());
+        assert!(!notice_current_tx(&c, &warning, deadline).unwrap());
+        let (_, _, body) = render_email(&warning, "https://router.example");
+        assert!(body.contains("10 min") && body.contains("I have paid"));
+        assert!(
+            render(&warning, "https://router.example")
+                .1
+                .contains("10 分钟后作废")
+        );
+        c.execute("UPDATE market_voucher_orders SET state=?1,paid_at=CASE WHEN ?1='paid' THEN ?2 END WHERE id=?1",params![state,AT]).unwrap();
+        assert!(!notice_current_tx(&c, &warning, AT).unwrap());
+    }
+    let late = notice("expired", "expired", "expired");
+    assert_eq!(purpose(&late), Some("voucher_order_expired"));
+    assert!(notice_current_tx(&c, &late, deadline).unwrap());
+    assert!(!notice_current_tx(&c, &late, "2026-10-26T12:11:00Z").unwrap());
+    c.execute(
+        "UPDATE market_voucher_orders SET late_state='closed' WHERE id='expired'",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,paid_at,deadline,created_ip,reopened_from)
+        VALUES('new','l',1,'seller','user',100,1,90,'USD','Bank','account','paid',?1,?1,?1,'ip','expired')",params![deadline]).unwrap();
+    assert!(!notice_current_tx(&c, &late, deadline).unwrap());
+    let restored = notice("new", "paid", "reopened");
+    assert_eq!(purpose(&restored), Some("voucher_payment_reported"));
+    assert!(notice_current_tx(&c, &restored, deadline).unwrap());
+    assert!(
+        render_email(&restored, "https://router.example")
+            .2
+            .contains("Check the payment")
+    );
+    c.execute(
+        "UPDATE market_voucher_orders SET state='delivered',delivered_at=?1 WHERE id='new'",
+        params![deadline],
+    )
+    .unwrap();
+    assert!(!notice_current_tx(&c, &restored, deadline).unwrap());
+}
+
+#[test]
 fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
     for kind in ["topup_closed_unpaid", "earnings_converted", "refund_status"] {
         assert!(purpose(&item(kind, json!({}))).is_none());
     }
-    for action in ["ordered", "note", "cancelled", "expired"] {
+    for action in ["ordered", "note", "cancelled"] {
         for role in ["buyer", "seller"] {
             assert!(
                 purpose(&item(
@@ -1054,6 +1120,19 @@ fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
                 .is_none()
             );
         }
+    }
+    for (action, role) in [
+        ("expired", "seller"),
+        ("paymentReminder", "seller"),
+        ("reopened", "buyer"),
+    ] {
+        assert!(
+            purpose(&item(
+                "voucher_order_updated",
+                json!({"action":action,"role":role})
+            ))
+            .is_none()
+        );
     }
     assert!(purpose(&item("voucher_seller_changed", json!({"suspended":true}))).is_some());
     assert!(

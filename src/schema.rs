@@ -672,6 +672,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         218,
         include_str!("../schema/0218_share_daily_web_search.sql"),
     ),
+    (
+        223,
+        include_str!("../schema/0223_voucher_reopened_orders.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1472,6 +1476,49 @@ mod tests {
             )
             .is_err(),
             "one live listing per seller and face"
+        );
+    }
+
+    #[test]
+    fn migration_223_keeps_closed_orders_sealed_and_limits_recovery_to_one() {
+        let c = memory_connection();
+        install_schema_through(&c, 218);
+        let at = "2026-12-29T00:00:00Z";
+        for user in ["buyer", "seller"] {
+            c.execute("INSERT INTO users(id,email_normalized,created_at,last_login_at) VALUES(?1,?1,?2,?2)",params![user,at]).unwrap();
+        }
+        c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+            VALUES('l','seller',100,'USD',90,'Bank','account',1,1,?1)",params![at]).unwrap();
+        c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,created_ip)
+            VALUES('original','l',1,'seller','buyer',100,1,90,'USD','Bank','account','expired',?1,?1,'ip')", params![at]).unwrap();
+        apply(&c).unwrap();
+        assert!(c.query_row("SELECT state='expired' AND price_minor=90 AND reopened_from IS NULL FROM market_voucher_orders WHERE id='original'",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert!(
+            c.execute(
+                "UPDATE market_voucher_orders SET state='paid',paid_at=?1 WHERE id='original'",
+                params![at]
+            )
+            .is_err()
+        );
+        let reopen = |id: &str| {
+            c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,paid_at,deadline,created_ip,reopened_from)
+            VALUES(?1,'l',1,'seller','buyer',100,1,90,'USD','Bank','account','paid',?2,?2,?2,'ip','original')",params![id,at])
+        };
+        reopen("restored").unwrap();
+        assert!(reopen("duplicate").is_err());
+        assert!(
+            c.execute(
+                "UPDATE market_voucher_orders SET reopened_from=NULL WHERE id='restored'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            c.execute(
+                "UPDATE market_voucher_orders SET price_minor=100 WHERE id='restored'",
+                []
+            )
+            .is_err()
         );
     }
 

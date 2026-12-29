@@ -14,6 +14,7 @@ test("the bell links to the acting party's workspace and encodes object IDs", ()
   const item = { market: "voucher", objectId: "a/b", label: "" } as const;
   assert.equal(todoHref({ ...item, kind: "voucher_pay" }), "/vouchers/?view=mine&order=a%2Fb");
   assert.equal(todoHref({ ...item, kind: "voucher_deliver" }), "/vouchers/?view=selling&order=a%2Fb");
+  assert.equal(todoHref({ ...item, kind: "voucher_late" }), "/vouchers/?view=selling&order=a%2Fb");
   assert.equal(todoHref({ ...item, kind: "owner_claims", market: "token" }), "/token-market/?view=manage&tab=risk#tm-claims");
   assert.equal(todoHref({ ...item, kind: "owner_terminations", market: "client" }), "/operations/?section=finance&view=client-terminations");
   assert.equal(todoHref({ ...item, kind: "token_claim", market: "token" }), "/token-market/?view=selling&claim=a%2Fb");

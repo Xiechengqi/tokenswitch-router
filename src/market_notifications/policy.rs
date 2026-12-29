@@ -118,6 +118,11 @@ pub(super) fn notice_current_tx(
                     OR (?5='handler' AND u.id NOT IN(o.buyer,o.seller) AND (o.state='disputed' OR o.late_state='open')
                         AND EXISTS(SELECT 1 FROM market_voucher_dispute_handlers h WHERE h.user_id=u.id AND h.enabled=1)))
                AND (?6!='reminder' OR (o.state='paid' AND ?5='seller'))
+               AND (?6!='paymentReminder' OR (o.state='awaiting_payment' AND ?5='buyer'))
+               AND (?6!='expired' OR (o.state='expired' AND ?5='buyer' AND o.late_state IS NULL
+                    AND julianday(?4)<=julianday(o.deadline,'+1 day')
+                    AND NOT EXISTS(SELECT 1 FROM market_voucher_orders r WHERE r.reopened_from=o.id)))
+               AND (?6!='reopened' OR (o.state='paid' AND ?5='seller' AND o.reopened_from IS NOT NULL))
                AND (?6 NOT IN('late','lateClosed') OR o.late_state=CASE WHEN ?6='late' THEN 'open' ELSE 'closed' END)
                AND (?6 NOT IN('falsePayment','clearRestriction') OR o.version=?7)
                AND (o.state!='awaiting_payment' OR julianday(o.deadline)>julianday(?4)))",

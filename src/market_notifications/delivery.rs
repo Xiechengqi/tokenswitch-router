@@ -11,7 +11,9 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
     match item.event_kind.as_str() {
         "topup_closed_unpaid" | "refund_status" | "earnings_converted" => None,
         "voucher_order_updated" => match (text_field(item, "action"), text_field(item, "role")) {
-            ("paid", "seller") => Some("voucher_payment_reported"),
+            ("paymentReminder", "buyer") => Some("voucher_payment_reminder"),
+            ("expired", "buyer") => Some("voucher_order_expired"),
+            ("paid" | "reopened", "seller") => Some("voucher_payment_reported"),
             ("reminder", "seller") => Some("voucher_delivery_reminder"),
             ("delivered", _) => Some("voucher_delivery"),
             ("disputed" | "escalated" | "late", _) => Some("voucher_review"),
@@ -430,6 +432,12 @@ pub(super) async fn deliver(
         let recipient =
             recipient_tx(&conn, item).map_err(|e| failure(&e.to_string(), true, None))?;
         let mut content = item.clone();
+        if purpose == "voucher_payment_reminder" {
+            let left =
+                crate::market_vouchers::payment_minutes_left(text_field(item, "dueAt"), &time)
+                    .map_err(|e| failure(&e.to_string(), false, None))?;
+            content.payload["minutes"] = json!(left);
+        }
         if purpose == "service_status_summary" {
             let (total, paused, active) = super::safety::digest_counts_tx(&conn, item)
                 .map_err(|e| failure(&e.to_string(), true, None))?;

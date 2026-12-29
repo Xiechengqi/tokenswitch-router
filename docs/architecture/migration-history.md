@@ -348,3 +348,4 @@ separate and is not versioned here.
 | 0216 | `0216_market_maintenance.sql` | Store one open maintenance plan per Client and index recent requests for quiet hours. / 每台 Client 只保留一项未结束的维护，按索引查询近期请求。 |
 | 0217 | `0217_client_first_call.sql` | Record connection and first call milestones for Client rentals and index successful requests. / 记录租户接入和首次调用成功的进度，为成功请求建立索引。 |
 | 0218 | `0218_share_daily_web_search.sql` | Store daily web search support, terms, quoted prices and period entitlements. / 记录每日额度的联网搜索能力、条款、报价和账期权益。 |
+| 0223 | `0223_voucher_reopened_orders.sql` | Link a reopened voucher order to its original once and protect that link from edits. / 卡密订单最多恢复一次。新订单与原单的关联不可修改。 |
