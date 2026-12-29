@@ -140,3 +140,13 @@ test("Token Market default commands stay byte for byte identical", () => {
     `  -d '{"model":"m-1","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}],"stream":true}'`,
   ].join(" \\\n")]);
 });
+
+test("only negotiated Codex Share examples opt into WebSocket", () => {
+  const opts = { ...target, api: "responses" as const, responsesWebsocket: true };
+  const [config] = setupSteps("codex", { ...opts, share: true });
+  assert.match(config.code, /\[model_providers\.[^\]]+\][\s\S]*wire_api = "responses"\nsupports_websockets = true/);
+  for (const other of [opts, { ...opts, share: true, responsesWebsocket: false }]) {
+    assert.doesNotMatch(setupSteps("codex", other)[0].code, /supports_websockets/);
+  }
+  assert.ok(!setupSteps("claude", { ...opts, share: true }).some(row => row.code.includes("supports_websockets")));
+});

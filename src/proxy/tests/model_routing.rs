@@ -143,6 +143,21 @@ impl QueueFixture {
                     if req.method() == axum::http::Method::GET && req.uri().path() == "/v1/models" {
                         return ([("etag", "\"fixture\"")], CODEX_CATALOG_BODY).into_response();
                     }
+                    if req.uri().path()==crate::ingress_context::WS_INTERRUPT {
+                        use base64::Engine;
+                        let encoded=&req.headers()[crate::ingress_context::INGRESS_CONTEXT_HEADER];
+                        let raw=base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded.as_bytes()).unwrap();
+                        let ctx:crate::ingress_context::IngressContext=serde_json::from_slice(&raw).unwrap();
+                        let session=ctx.responses_session.unwrap();
+                        assert!(session.interrupt_request.is_some());
+                        assert_eq!(session.turn,1);
+                        assert_eq!(ctx.path_and_query,crate::ingress_context::WS_INTERRUPT);
+                        let body=axum::body::to_bytes(req.into_body(),4096).await.unwrap();
+                        assert_eq!(ctx.body_sha256,crate::ingress_context::body_sha256_hex(&body));
+                        let target:Value=serde_json::from_slice(&body).unwrap();
+                        assert_eq!(target["response_id"],"resp_hold");
+                        return axum::Json(serde_json::json!({"type":"response.interrupt.accepted","response_id":"resp_hold"})).into_response();
+                    }
                     if req.headers().contains_key("x-tokenswitch-responses-websocket") {
                         assert_eq!(req.method(), "POST");
                         assert!(!req.headers().contains_key("upgrade"));
@@ -151,18 +166,21 @@ impl QueueFixture {
                         assert_eq!(body["stream"],true);
                         assert!(body.get("type").is_none());
                         assert!(body.get("generate").is_none());
-                        if body["previous_response_id"] == "resp_missing" {
+                        if body["previous_response_id"] == "resp_ok" && body["input"] == "continue" {
                             return (StatusCode::CONFLICT, axum::Json(serde_json::json!({
-                                "error":{"code":"previous_response_not_found","param":"previous_response_id","message":"No response with ID resp_missing"}
+                                "error":{"code":"previous_response_not_found","param":"previous_response_id","message":"No response with ID resp_ok"}
                             }))).into_response();
                         }
                         if body["input"].is_array() {
                             assert_eq!(body["input"], serde_json::json!(["prepare", "continue"]));
                             assert!(body.get("previous_response_id").is_none());
                         }
+                        if body["input"] == "uncertain" {
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
                         if body["input"] == "hold" {
                             let chunks = async_stream::stream! {
-                                yield Ok::<_, std::io::Error>("data: {\"type\":\"response.created\"}\n\n");
+                                yield Ok::<_, std::io::Error>("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hold\"}}\n\n");
                                 std::future::pending::<()>().await;
                             };
                             return ([("content-type","text/event-stream")], Body::from_stream(chunks)).into_response();

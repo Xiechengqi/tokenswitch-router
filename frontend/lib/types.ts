@@ -1156,7 +1156,16 @@ export type CodexImageSummary = {
   isTest: boolean;
   specMismatch: boolean;
 };
+export type ResponsesTiming = {
+  transport?: "ws_new" | "ws_reused" | "ws_delta" | "http_bridge" | "http_capacity" | "http_fallback" | "http_timeout" | "http_cooldown" | "http_size" | null;
+  headersMs?: number | null;
+  createdMs?: number | null;
+  contentMs?: number | null;
+  terminalMs?: number | null;
+};
+
 export type ShareRequestLog = {
+  responsesTiming?: ResponsesTiming;
   imageSummary?: CodexImageSummary | null;
   exportSequence?: number;
   requestId: string;
@@ -1212,6 +1221,7 @@ export type ShareRequestLog = {
 };
 
 export type ShareRequestLogsPage = {
+  responsesTimings?: Record<string, ResponsesTiming>;
   logs: ShareRequestLog[];
   nextCursor?: string;
   hasMore: boolean;

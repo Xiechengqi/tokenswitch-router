@@ -248,14 +248,43 @@ async fn complete(ws: &mut Socket) {
 }
 
 #[tokio::test]
+async fn unified_first_delta_requires_a_bound_target_and_does_not_dispatch() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    for (parent, status) in [
+        (json!("unknown"), 409),
+        (json!(42), 400),
+        (json!("  "), 400),
+    ] {
+        send(
+            &mut ws,
+            json!({
+                "type":"response.create", "model":"test", "input":"continue",
+                "previous_response_id":parent
+            }),
+        )
+        .await;
+        let e = event(&mut ws).await;
+        assert_eq!(e["status"], status, "{e}");
+        if status == 409 {
+            assert_eq!(e["error"]["code"], "previous_response_not_found");
+        }
+    }
+    assert_eq!(f.counts(), vec![0; 6]);
+    complete(&mut ws).await;
+    assert_eq!(f.counts(), vec![1, 0, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn client_conflict_preserves_error_and_allows_full_retry_without_failover() {
     let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    complete(&mut ws).await;
     send(
         &mut ws,
         json!({
             "type":"response.create", "model":"test",
-            "input":"continue", "previous_response_id":"resp_missing"
+            "input":"continue", "previous_response_id":"resp_ok"
         }),
     )
     .await;
@@ -264,9 +293,9 @@ async fn client_conflict_preserves_error_and_allows_full_retry_without_failover(
     assert_eq!(e["status"], 409, "{e}");
     assert_eq!(
         e["error"],
-        json!({"code":"previous_response_not_found","param":"previous_response_id","message":"No response with ID resp_missing"})
+        json!({"code":"previous_response_not_found","param":"previous_response_id","message":"No response with ID resp_ok"})
     );
-    assert_eq!(f.counts(), vec![1, 0, 0, 0, 0, 0]);
+    assert_eq!(f.counts(), vec![2, 0, 0, 0, 0, 0]);
     assert_eq!(
         f.state
             .proxy
@@ -303,7 +332,7 @@ async fn client_conflict_preserves_error_and_allows_full_retry_without_failover(
     assert_eq!(orders, 0);
     assert!(!overflow::refused(StatusCode::CONFLICT, &HeaderMap::new()));
     complete(&mut ws).await;
-    assert_eq!(f.counts(), vec![2, 0, 0, 0, 0, 0]);
+    assert_eq!(f.counts(), vec![3, 0, 0, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -323,4 +352,249 @@ async fn balanced_session_sticks_across_turns() {
     let (mut second, _) = connect_async(other).await.unwrap();
     complete(&mut second).await;
     assert_eq!(f.counts(), vec![2, 1, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn websocket_ambiguous_failure_is_not_replayed() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let (mut ws, upgrade) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    assert!(
+        upgrade.headers()["x-codex-websocket-max-message-bytes"]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            > 0
+    );
+    send(
+        &mut ws,
+        json!({"type":"response.create","model":"test","input":"uncertain"}),
+    )
+    .await;
+    let error = event(&mut ws).await;
+    assert_eq!(error["status"], 502, "{error}");
+    assert_eq!(error["error"]["code"], "response_outcome_unknown");
+    assert_eq!(error["error"]["retryable"], false);
+    assert_eq!(f.counts(), vec![1, 0, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn websocket_control_requires_negotiated_route_and_exact_id() {
+    for supported in [false, true] {
+        let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+        if supported {
+            let route = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(crate::ingress_context::WS_CAPABILITY, "v1".parse().unwrap());
+            route.observe_tunnel_encoding(&h);
+        }
+        let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+        send(
+            &mut ws,
+            json!({"type":"response.create","model":"test","input":"hold"}),
+        )
+        .await;
+        assert_eq!(event(&mut ws).await["response"]["id"], "resp_hold");
+        for kind in ["response.cancel", "response.interrupt"] {
+            send(
+                &mut ws,
+                json!({"type":kind,"response_id":"resp_old","mode":"discard_partial_items"}),
+            )
+            .await;
+            assert_eq!(
+                event(&mut ws).await["error"]["code"],
+                "invalid_response_control"
+            );
+        }
+        send(&mut ws,json!({"type":"response.interrupt","response_id":"resp_hold","mode":"discard_partial_items"})).await;
+        let ack = event(&mut ws).await;
+        if supported {
+            assert_eq!(ack["type"], "response.interrupt.accepted", "{ack}");
+        } else {
+            assert_eq!(ack["error"]["code"], "interrupt_not_supported");
+        }
+        send(
+            &mut ws,
+            json!({"type":"response.cancel","response_id":"resp_hold"}),
+        )
+        .await;
+        assert_eq!(event(&mut ws).await["status"], 499);
+        assert_eq!(f.counts(), vec![1 + usize::from(supported), 0, 0, 0, 0, 0]);
+    }
+}
+
+#[tokio::test]
+async fn websocket_stale_parent_or_replaced_route_cannot_move_a_delta() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    complete(&mut ws).await;
+    for parent in ["unrelated", "resp_ok", "resp_ok"] {
+        if parent == "resp_ok" && f.counts()[0] == 2 {
+            let route = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
+            f.state
+                .proxy
+                .set_route_with_kind(
+                    "queue-0".into(),
+                    route.route_target().to_owned(),
+                    RouteKind::Share,
+                    Some(route.installation_id().unwrap().into()),
+                    None,
+                    Some("queue-0".into()),
+                    None,
+                    false,
+                    -1,
+                    None,
+                )
+                .await;
+        }
+        send(&mut ws,json!({"type":"response.create","model":"test","previous_response_id":parent,"input":"delta"})).await;
+        let reply = event(&mut ws).await;
+        if reply["type"] == "response.created" {
+            assert_eq!(parent, "resp_ok");
+            assert_eq!(event(&mut ws).await["type"], "response.completed");
+        } else {
+            assert_eq!(reply["status"], 409, "{reply}");
+        }
+    }
+    assert_eq!(f.counts(), vec![2, 0, 0, 0, 0, 0]);
+}
+
+/// Optional cross-repository test. The executable is a local Rust test
+/// binary built from the Client repository. No live data or real credentials.
+#[tokio::test]
+#[ignore = "requires a local TOKENSWITCH_CLIENT_TEST_BIN"]
+async fn responses_paired_loopback() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let current = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
+    let installation = current.installation_id().unwrap().to_owned();
+    let secret = f
+        .state
+        .store
+        .ingress_control_secret(&installation, Some("queue-0"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut peer =
+        tokio::process::Command::new(std::env::var_os("TOKENSWITCH_CLIENT_TEST_BIN").unwrap())
+            .args(["--ignored", "codex_ws_turn_loopback_peer", "--nocapture"])
+            .env("TOKENSWITCH_LOOPBACK_PEER", "1")
+            .env("TOKENSWITCH_MAX_INFLIGHT", "1")
+            .env("RUST_MIN_STACK", "67108864")
+            .env_remove("TOKENSWITCH_OUTBOUND_PROXY")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+    let mut pipe = peer.stdin.take().unwrap();
+    pipe.write_all(format!("{}\n", json!([f.config.router_id(), installation, secret])).as_bytes())
+        .await
+        .unwrap();
+    let mut stdout = BufReader::new(peer.stdout.take().unwrap()).lines();
+    let address = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(line) = stdout.next_line().await.unwrap() {
+            if let Some(addr) = line.strip_prefix("READY ") {
+                return addr.parse::<SocketAddr>().unwrap();
+            }
+        }
+        panic!("loopback companion exited during setup")
+    })
+    .await
+    .unwrap();
+    assert!(address.ip().is_loopback());
+    f.state
+        .proxy
+        .set_route_with_kind(
+            "queue-0".into(),
+            address.to_string(),
+            RouteKind::Share,
+            Some(installation.clone()),
+            None,
+            Some("queue-0".into()),
+            None,
+            false,
+            -1,
+            None,
+        )
+        .await;
+    let route = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
+    let path = "/_share-router/health";
+    let health = crate::ctl_client::authorize_control_request(
+        f.state.proxy_http.get(format!("http://{address}{path}")),
+        "GET",
+        path,
+        &installation,
+        &secret,
+        &[],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert!(health.status().is_success(), "{:?}", health.status());
+    route.observe_tunnel_encoding(health.headers());
+    assert!(route.transport.responses_session.load(Ordering::Acquire));
+    assert!(
+        crate::proxy::responses_trace::provider(&f.state, "queue-0")
+            .await
+            .is_some()
+    );
+    let mut i = 0;
+    for unified in [false, true] {
+        for short in [false, true] {
+            let mut req = endpoint(&mut f, unified).await;
+            if short {
+                *req.uri_mut() = req
+                    .uri()
+                    .to_string()
+                    .replace("/v1/responses", "/responses")
+                    .parse()
+                    .unwrap();
+            }
+            req.headers_mut().remove("session_id");
+            req.headers_mut().insert(
+                crate::ingress_context::WS_CAPABILITY,
+                "spoof".parse().unwrap(),
+            );
+            let (mut ws, _) = connect_async(req).await.unwrap();
+            let mut parent = Value::Null;
+            for step in 0..20 {
+                let input = if i % 2 == 0 {
+                    json!([{"role":"user","content":format!("question {i}")}])
+                } else {
+                    json!([{"type":"function_call_output","call_id":format!("call_{i}"),"output":"ok"}])
+                };
+                let mut request = json!({"model":"gpt-5.4","type":"response.create","input":input,
+                    "tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]});
+                if step == 0 {
+                    send(&mut ws,json!({"model":"gpt-5.4","type":"response.create","generate":false,"input":[]})).await;
+                    assert_eq!(event(&mut ws).await["type"], "response.created");
+                    parent = event(&mut ws).await["response"]["id"].clone();
+                }
+                request["previous_response_id"] = parent;
+                send(&mut ws, request).await;
+                let created = event(&mut ws).await;
+                assert_eq!(created["type"], "response.created", "step {i} {created}");
+                if i % 2 == 0 {
+                    assert_eq!(event(&mut ws).await["type"], "response.output_item.done");
+                }
+                let done = event(&mut ws).await;
+                assert_eq!(done["type"], "response.completed", "{done}");
+                parent = done["response"]["id"].clone();
+                assert_eq!(parent, created["response"]["id"]);
+                i += 1;
+            }
+            ws.close(None).await.unwrap();
+        }
+    }
+    assert_eq!(f.counts(), vec![0; 6]);
+    assert_eq!(f.state.proxy.responses_traces.count("ws_new"), 4);
+    assert_eq!(f.state.proxy.responses_traces.count("ws_delta"), 76);
+    pipe.write_all(b"check\n").await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(15), peer.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
 }

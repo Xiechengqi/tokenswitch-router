@@ -1659,6 +1659,12 @@ export async function getShareRecentErrors(
   );
 }
 
+export async function shareResponsesWebsocket(shareId: string, signal: AbortSignal) {
+  return parseJson<{ providerId?: string | null }>(await authFetch(
+    `/v1/shares/${encodeURIComponent(shareId)}/responses-websocket`, { cache: "no-store", signal },
+  ));
+}
+
 export async function getShareRequestLogs(
   shareId: string,
   options: {
@@ -1673,11 +1679,15 @@ export async function getShareRequestLogs(
   if (options.requestKind) params.set("requestKind", options.requestKind);
   if (options.cursor) params.set("cursor", options.cursor);
   params.set("limit", String(options.limit || 50));
-  return parseJson<ShareRequestLogsPage>(
+  const page = await parseJson<ShareRequestLogsPage>(
     await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/request-logs?${params}`, {
       cache: "no-store",
     }),
   );
+  if (page.responsesTimings) {
+    for (const log of page.logs) log.responsesTiming = page.responsesTimings[log.requestId];
+  }
+  return page;
 }
 
 export async function getAccountContacts() {

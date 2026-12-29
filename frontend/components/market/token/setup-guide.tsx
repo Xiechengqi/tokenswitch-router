@@ -28,7 +28,7 @@ export function SetupGuide({
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
   /** Shares keep the address and account key rows just below these steps. */
-  share?: { loading: boolean; sampleModel?: string | null };
+  share?: { loading: boolean; responsesWebsocket?: boolean; sampleModel?: string | null };
 }) {
   const w = useWords();
   const names = useStatusNames();
@@ -41,7 +41,7 @@ export function SetupGuide({
   const tools = toolsFor(apis, !share || !!(model || share.sampleModel));
   const tool: Tool = free && tools.includes(free) ? free : toolOf(api);
   const steps = pasteSteps(tool, {
-    baseUrl, model, key: secret || "", api, share: !!share, sampleModel: share?.sampleModel, powershell,
+    baseUrl, model, key: secret || "", api, share: !!share, responsesWebsocket: share?.responsesWebsocket, sampleModel: share?.sampleModel, powershell,
   }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
   return (
     <div className="grid min-w-0 gap-3">

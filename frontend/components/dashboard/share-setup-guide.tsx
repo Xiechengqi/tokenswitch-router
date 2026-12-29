@@ -10,8 +10,9 @@ import { CORE_SHARE_APPS } from "@/lib/share-app";
 import { shareSetupOrigin } from "@/lib/share-onboarding";
 import type { ShareAppRuntimes } from "@/lib/types";
 
-export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, secret, loading }: {
+export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, secret, loading, responsesWebsocket }: {
   apps: readonly string[];
+  responsesWebsocket?: boolean;
   baseUrl: string;
   runtimes?: ShareAppRuntimes;
   models?: string[];
@@ -42,11 +43,14 @@ export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, 
       ) : !model ? (
         <p className={muted}>{w("这个 Share 不限定模型，工具用自己的默认模型。", "This Share leaves the model up to your tool. It will use its default.")}</p>
       ) : null}
+      {app === "codex" && responsesWebsocket && (
+        <p className={muted}>{w("此 Share 已启用上游长连接。已有配置请在供应商段加入 supports_websockets = true，重启 Codex。实际复用情况可查看请求记录。", "This Share supports upstream WebSocket reuse. Add supports_websockets = true to the provider section and restart Codex. Request logs show actual reuse.")}</p>
+      )}
       <SetupGuide
         baseUrl={origin} model={model} secret={secret}
         api={apiOf(app)!} apis={supported.map((id) => apiOf(id)!)}
         setApi={(api) => { setApi(api); select(""); }}
-        share={{ loading, sampleModel: sampleModel ?? (probe && serves(runtime?.modelPolicy, probe) ? probe : null) }}
+        share={{ loading, responsesWebsocket: app === "codex" && responsesWebsocket, sampleModel: sampleModel ?? (probe && serves(runtime?.modelPolicy, probe) ? probe : null) }}
       />
     </section>
   );

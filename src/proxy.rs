@@ -1,5 +1,6 @@
 mod client_connection;
 mod overflow;
+pub(crate) mod responses_trace;
 mod responses_ws;
 
 #[derive(Clone)]
@@ -134,6 +135,7 @@ pub(crate) struct RouteEntry {
 struct RouteTransportState {
     // Learned only on this physical tunnel, never copied on lease rotation.
     tunnel_zstd: AtomicBool,
+    responses_session: AtomicBool,
     inflight: AtomicUsize,
     idle: Notify,
     successful_probes: AtomicUsize,
@@ -384,6 +386,13 @@ impl RouteEntry {
         if !self.is_share() {
             return;
         }
+        let mut advertised = headers
+            .get_all(crate::ingress_context::WS_CAPABILITY)
+            .iter();
+        self.transport.responses_session.store(
+            advertised.next().is_some_and(|v| v == "v1") && advertised.next().is_none(),
+            Ordering::Release,
+        );
         let mut values = headers.get_all(TUNNEL_BODY_HEADER).iter();
         let supported =
             values.next().is_some_and(|value| value == "zstd-v1") && values.next().is_none();
@@ -1508,6 +1517,7 @@ pub struct ProxyRegistry {
     health_probe_failures: Mutex<HashMap<String, Instant>>,
     share_requests: Arc<ShareRequestRegistry>,
     responses_ws_limiter: Arc<KeyedConcurrencyLimiter>,
+    responses_traces: responses_trace::Traces,
     free_share_ip_limiter: Arc<KeyedConcurrencyLimiter>,
     image_limiter: Arc<KeyedConcurrencyLimiter>,
 }
@@ -3754,6 +3764,16 @@ async fn execute_resolved_model_route(
     );
     let (mut queue, sticky) =
         model_route_queue_order(state, resolution, &target_scope, session, &candidates);
+    let socket_turn = parts.extensions.get::<responses_ws::Turn>();
+    // An opaque parent belongs to one physical upstream. Session affinity is
+    // only a preference and may change on breaker, rebalance or lease rotation.
+    if let Some(turn) = socket_turn.filter(|t| t.parent) {
+        if let Some(target) = turn.pinned() {
+            queue.retain(|&i| candidates[i].0 == target);
+        } else {
+            queue.truncate(1);
+        }
+    }
     let streaming = model_route_request_streams(parts.uri.path(), &body_bytes);
     let default_header_timeout =
         Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
@@ -3956,7 +3976,8 @@ async fn execute_resolved_model_route(
             .extensions()
             .get::<LocalRequestedModelBlocked>()
             .is_some()
-            || provider_rejected_model_before_upstream(response.status(), response.headers())
+            || (socket_turn.is_none()
+                && provider_rejected_model_before_upstream(response.status(), response.headers()))
         {
             model_blocked = true;
             attempt.outcome = "model_blocked";
@@ -3990,7 +4011,11 @@ async fn execute_resolved_model_route(
                     .is_some_and(crate::models::is_devin_request_rejection));
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
-        let failoverable = !request_rejected && model_route_status_is_failoverable(status);
+        // A lost HTTP response does not prove that the selected Client
+        // did not write a create. Never replay an ambiguous WS submission.
+        let failoverable = !request_rejected
+            && !(socket_turn.is_some() && did_forward)
+            && model_route_status_is_failoverable(status);
         // A wait this loop shortened ran out: the target was not given its
         // usual time, so the timeout is not held against it.
         let cut_short = header_timeout < default_header_timeout
@@ -4108,6 +4133,8 @@ async fn execute_resolved_model_route(
         (response, None, None)
     } else if let Some((response, target, position)) = last_response {
         (response, Some(target), Some(position))
+    } else if socket_turn.is_some_and(|t| t.parent) {
+        (responses_ws::unavailable(), None, None)
     } else if let Some((target, cooldown)) = trace
         .iter()
         .filter(|a| a.outcome == "breaker_open")
@@ -5575,8 +5602,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         && (!route.is_share()
             || skips_share_edge_auth
             || route.share_id.is_none()
-            || (turn.0.is_some() && turn.0 != responses_ws::DirectBinding::from_route(&route)))
+            || (turn.expected.is_some()
+                && turn.expected != responses_ws::DirectBinding::from_route(&route)))
     {
+        if turn.parent {
+            return responses_ws::unavailable();
+        }
         return simple_response(StatusCode::CONFLICT, "websocket-share-binding-changed");
     }
     if parts.extensions.get::<responses_ws::Probe>().is_some()
@@ -6643,41 +6674,43 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         };
         let ingress_body_limit =
             proxy_request_body_limit(&signed_path_and_query, &state.config.proxy_stream);
-        let signed = match crate::ingress_context::sign(
-            crate::ingress_context::IngressContext {
-                tunnel_zstd_bytes: compressed.as_ref().map(|_| body.len()),
-                token_market: market.map(|d| d.context.clone()),
-                protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
-                router_id: state.config.router_id(),
-                route_id,
-                installation_id: installation_id.to_string(),
-                target_lane_id: installation_id.to_string(),
-                public_host: host
-                    .split(':')
-                    .next()
-                    .unwrap_or_default()
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase(),
-                share_id: route.share_id.clone(),
-                request_id: live_request_id
-                    .clone()
-                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                user_email: api_user_email
-                    .clone()
-                    .or_else(|| client_web_session.as_ref().map(|(email, _)| email.clone())),
-                user_role: client_web_session
-                    .as_ref()
-                    .map(|(_, is_admin)| if *is_admin { "admin" } else { "owner" }.to_string()),
-                user_country: client_metadata.country_code.clone(),
-                is_health_check: is_health_check_request,
-                method: method.as_str().to_string(),
-                path_and_query: signed_path_and_query,
-                body_sha256: crate::ingress_context::body_sha256_hex(&body),
-                signature_version: crate::ingress_context::SIGNATURE_VERSION,
-                issued_at_ms: chrono::Utc::now().timestamp_millis(),
-            },
-            &control_secret,
-        ) {
+        let mut ingress = crate::ingress_context::IngressContext {
+            responses_session: None,
+            tunnel_zstd_bytes: compressed.as_ref().map(|_| body.len()),
+            token_market: market.map(|d| d.context.clone()),
+            protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
+            router_id: state.config.router_id(),
+            route_id,
+            installation_id: installation_id.to_string(),
+            target_lane_id: installation_id.to_string(),
+            public_host: host
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_ascii_lowercase(),
+            share_id: route.share_id.clone(),
+            request_id: live_request_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            user_email: api_user_email
+                .clone()
+                .or_else(|| client_web_session.as_ref().map(|(email, _)| email.clone())),
+            user_role: client_web_session
+                .as_ref()
+                .map(|(_, is_admin)| if *is_admin { "admin" } else { "owner" }.to_string()),
+            user_country: client_metadata.country_code.clone(),
+            is_health_check: is_health_check_request,
+            method: method.as_str().to_string(),
+            path_and_query: signed_path_and_query,
+            body_sha256: crate::ingress_context::body_sha256_hex(&body),
+            signature_version: crate::ingress_context::SIGNATURE_VERSION,
+            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        if let Some(turn) = parts.extensions.get::<responses_ws::Turn>() {
+            turn.bind(&route, &mut ingress);
+        }
+        let signed = match crate::ingress_context::sign(ingress, &control_secret) {
             Ok(signed) => signed,
             Err(error) => {
                 warn!(error, "proxy ingress context signing failed");
@@ -6995,6 +7028,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         route.observe_tunnel_encoding(&response_headers);
     }
     response_headers.remove(TUNNEL_BODY_HEADER);
+    response_headers.remove(crate::ingress_context::WS_CAPABILITY);
+    if let Some(value) = response_headers.remove("x-tokenswitch-internal-responses-transport")
+        && let Some(turn) = parts.extensions.get::<responses_ws::Turn>()
+    {
+        turn.transport(&value);
+    }
     if let Some((grant, raw)) = continuation
         && overflow::refused(upstream_status, &response_headers)
     {
@@ -9571,6 +9610,7 @@ async fn with_signed_ingress_context(
     let ingress_body_limit = proxy_request_body_limit(&path_and_query, &state.config.proxy_stream);
     let signed = crate::ingress_context::sign(
         crate::ingress_context::IngressContext {
+            responses_session: None,
             tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
@@ -9671,6 +9711,8 @@ fn is_internal_share_context_header(name: &str) -> bool {
                 | crate::ingress_context::INGRESS_SIGNATURE_HEADER
                 | crate::ingress_context::INGRESS_BODY_LIMIT_HEADER
                 | TUNNEL_BODY_HEADER
+                | crate::ingress_context::WS_CAPABILITY
+                | "x-tokenswitch-internal-responses-transport"
                 | crate::ingress_context::INTERNAL_INGRESS_ERROR_HEADER
                 | "x-client-binding"
                 | "x-client-operation"
