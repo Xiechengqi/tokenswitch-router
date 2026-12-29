@@ -18,6 +18,7 @@ mod client_web_probe;
 mod clock_health;
 mod config;
 mod ctl_client;
+mod database_watch;
 mod db;
 mod debug_capture;
 mod dynamic_settings;
@@ -1040,6 +1041,15 @@ async fn run() -> Result<()> {
             .await;
             Ok(())
         });
+    let database_task = spawn_background_task(
+        "database watch",
+        background_task_health.clone(),
+        state
+            .metrics
+            .database
+            .clone()
+            .run(state.store.clone(), state.alerting.clone()),
+    );
     let alerting_task = background_task_health.supervise(run_health::ALERTING, move || {
         crate::alerting::run_alerting_service(alerting_service.clone(), alerting_store.clone())
     });
@@ -1225,6 +1235,7 @@ async fn run() -> Result<()> {
         ("Resend usage refresh", resend_usage_task),
         ("metrics collector", metrics_task),
         ("clock health", clock_health_task),
+        ("database watch", database_task),
         ("operator alerting", alerting_task),
         ("client notifications", notification_task),
         ("telegram bot", telegram_bot_task),

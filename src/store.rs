@@ -4496,7 +4496,10 @@ impl AppStore {
         &self,
         cutoff: DateTime<Utc>,
     ) -> Result<u64, AppError> {
-        let conn = self.conn.lock().await;
+        // Hourly housekeeping runs on the delivery worker too.
+        let Ok(conn) = self.conn.try_lock() else {
+            return Ok(0);
+        };
         let deleted = conn
             .execute(
                 "DELETE FROM operator_alert_signal_outbox

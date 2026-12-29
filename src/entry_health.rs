@@ -112,9 +112,7 @@ impl Entry {
                 details,
             });
         } else if self.failure.is_none() && self.streak >= 2 {
-            conditions
-                .entry_recovered_at
-                .insert(fingerprint, self.since);
+            conditions.recovered_at.insert(fingerprint, self.since);
         } else {
             // After restart, neither silence, early failures nor a single
             // successful check prove that a previously open incident is over.
@@ -397,6 +395,84 @@ mod tests {
         conditions
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_main_database_still_records_host_and_router_and_pages_for_the_site() {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let dir = TestDirectory::new().unwrap();
+        let mut cfg = proxy_test_config("entry-sample");
+        cfg.data_dir = dir.path().into();
+        cfg.database.path = dir.path().join("main.db");
+        cfg.metrics.db_path = dir.path().join("metrics.db");
+        cfg.metrics.enabled = true;
+        cfg.metrics.alerting.telegram_enabled = true;
+        cfg.metrics.alerting.telegram_bot_token = Some("fixture".into());
+        cfg.metrics.alerting.telegram_chat_id = Some("fixture".into());
+        cfg.use_localhost = false;
+        let state = proxy_test_state(&cfg, Arc::default());
+        let health = EntryHealth::new(&cfg).unwrap();
+        health.record(WEB, Ok(()), 50);
+        for at in [60, 80, 100] {
+            health.record(WEB, Err(Failure::Connect), at);
+        }
+        let metrics =
+            crate::metrics::MetricsRegistry::with_entries(cfg.metrics.clone(), Some(health));
+        metrics.init().await.unwrap();
+        let _busy = state.store.conn.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            metrics.sample_and_store(&cfg, &state.proxy, &state.store, &state.alerting),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let store = state.alerting.store();
+        assert!(
+            metrics
+                .store()
+                .latest_host_status()
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            metrics
+                .store()
+                .latest_sample_timestamps()
+                .await
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let incidents = store.list_incidents(100, true).await.unwrap();
+        assert!(
+            !incidents
+                .iter()
+                .any(|i| i.kind == "client_metrics_unavailable")
+        );
+        let site = incidents.iter().find(|i| i.kind == KIND).unwrap();
+        assert_eq!(site.details["entry"], "web");
+        assert_eq!(site.severity, "critical");
+        assert!(
+            store
+                .list_deliveries(100)
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.incident_id == site.id
+                    && d.channel == "telegram"
+                    && d.status == "pending")
+        );
+        // A single error sample would start a candidate before firing.
+        let conn = rusqlite::Connection::open(&cfg.metrics.db_path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM router_metrics", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM alert_condition_candidates WHERE fingerprint='client_metrics_unavailable:router:router'", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+    }
+
     #[test]
     fn only_consecutive_results_count_and_each_address_has_its_own_incident() {
         let dir = TestDirectory::new().unwrap();
@@ -442,7 +518,7 @@ mod tests {
         );
         health.record(WEB, Ok(()), 220);
         let recovered = conditions(&health);
-        assert_eq!(recovered.entry_recovered_at[&fired[0].fingerprint], 200);
+        assert_eq!(recovered.recovered_at[&fired[0].fingerprint], 200);
         assert_eq!(recovered.firing.len(), 1);
         assert_eq!(recovered.firing[0].details["entry"], "api");
     }

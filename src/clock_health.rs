@@ -431,7 +431,7 @@ pub async fn run_clock_health_service(
             debug!(%error, "persist clock health sample failed");
         }
         if let Err(error) = alerting
-            .reconcile_clock(conditions, assessment.sampled_at)
+            .reconcile_scope("clock", conditions, assessment.sampled_at)
             .await
         {
             debug!(%error, "reconcile clock health incident failed");
