@@ -24,6 +24,12 @@ impl Input {
         Self::for_order(doc, None)
     }
 
+    /// A Share request, unless it carries an inline PDF: base64 length says
+    /// nothing about the Tokens a seller reports for its pages.
+    pub(crate) fn for_share(doc: &Value) -> Option<Self> {
+        (!inline_pdf(doc)).then(|| Self::new(doc))
+    }
+
     pub(super) fn for_order(doc: &Value, pdf_estimate: Option<u64>) -> Self {
         let off = doc["thinking"]["type"] == "disabled"
             || doc["thinking"] == false
@@ -85,6 +91,23 @@ impl Input {
             ],
         )?;
         Ok(())
+    }
+}
+
+fn inline_pdf(doc: &Value) -> bool {
+    match doc {
+        Value::Array(a) => a.iter().any(inline_pdf),
+        Value::Object(o) => {
+            ["media_type", "mimeType", "mime_type"]
+                .iter()
+                .any(|key| doc[*key] == "application/pdf")
+                && doc["data"].is_string()
+                || doc["file_data"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("data:application/pdf"))
+                || o.values().any(inline_pdf)
+        }
+        _ => false,
     }
 }
 
@@ -190,6 +213,32 @@ mod tests {
         };
         assert_eq!(count(4), count(200_000));
         assert!((6400..6500).contains(&count(4)));
+    }
+
+    #[test]
+    fn share_requests_with_an_inline_pdf_are_not_compared() {
+        let url = "data:application/pdf;base64,JVBERi0=";
+        let source = json!({"type":"base64","media_type":"application/pdf","data":"JVBERi0="});
+        for doc in [
+            json!({"messages":[{"content":[{"type":"document","source":source}]}]}),
+            json!({"messages":[{"content":[{"type":"tool_result","content":[{"type":"document","source":source}]}]}]}),
+            json!({"input":[{"content":[{"type":"input_file","file_data":url}]}]}),
+            json!({"messages":[{"content":[{"type":"file","file":{"file_data":url}}]}]}),
+            json!({"contents":[{"parts":[{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0="}}]}]}),
+            json!({"contents":[{"parts":[{"inline_data":{"mime_type":"application/pdf","data":"JVBERi0="}}]}]}),
+        ] {
+            assert!(Input::for_share(&doc).is_none(), "{doc}");
+        }
+        for doc in [
+            json!({"input":"read application/pdf"}),
+            json!({"messages":[{"content":[{"source":{"media_type":"image/png","data":"AAAA"}}]}]}),
+            json!({"input":[{"content":[{"type":"input_file","file_data":"data:text/plain;base64,QQ=="}]}]}),
+        ] {
+            assert_eq!(
+                Input::for_share(&doc).unwrap().count,
+                Input::new(&doc).count
+            );
+        }
     }
 
     #[test]
