@@ -12,6 +12,7 @@ pub(super) struct Speed {
     tokens_per_sec_p50: Option<f64>,
     success_milli: Option<usize>,
     samples: usize,
+    timing_samples: usize,
     slow: bool,
 }
 
@@ -25,6 +26,7 @@ pub(super) struct Failure {
 pub(super) struct Summary {
     pub speed: Option<Speed>,
     pub failures: Vec<Failure>,
+    pub own_limits: usize,
 }
 
 #[derive(Default)]
@@ -34,19 +36,10 @@ struct Model {
     rates: Vec<f64>,
 }
 
-fn summarize(logs: Vec<(String, PerformanceSample)>) -> Summary {
+fn summarize(logs: Vec<(String, PerformanceSample)>, counts: service_counts::Counts) -> Summary {
     let mut models = BTreeMap::<String, Model>::new();
-    let (mut samples, mut successes, mut limited, mut errors) = (0, 0, 0, 0);
     for (model, log) in logs {
-        let Some(ok) = log.outcome() else { continue };
-        samples += 1;
-        successes += usize::from(ok);
-        match log.status_code {
-            429 => limited += 1,
-            500..=599 => errors += 1,
-            _ => {}
-        }
-        if !model.is_empty() {
+        if !model.is_empty() && log.model_sample() {
             let group = models.entry(model).or_default();
             group.requests += 1;
             if let Some((first, rate)) = log.timing() {
@@ -55,34 +48,36 @@ fn summarize(logs: Vec<(String, PerformanceSample)>) -> Summary {
             }
         }
     }
-    let success_milli = (samples >= 20).then(|| successes * 1000 / samples);
+    let samples = counts.samples();
+    let success_milli = (samples >= 20).then(|| counts.served * 1000 / samples);
     let mut speed = Speed {
         model: None,
         first_ms_p50: None,
         tokens_per_sec_p50: None,
         success_milli,
         samples,
+        timing_samples: 0,
         slow: false,
     };
     if let Some((model, mut group)) = models.into_iter().max_by_key(|(_, g)| g.requests)
         && group.first.len() >= 5
     {
         speed.model = Some(model);
+        speed.timing_samples = group.first.len();
         speed.first_ms_p50 = median(&mut group.first);
         if group.rates.len() >= 5 {
             speed.tokens_per_sec_p50 = median(&mut group.rates);
         }
     }
-    let mut failures = Vec::new();
-    if success_milli.is_some_and(|n| n < 950) && limited.max(errors) > 0 {
-        failures.push(Failure {
-            code: if limited >= errors { "429" } else { "5xx" },
-            count: limited.max(errors),
-        });
-    }
+    let failures = [("429", counts.limited), ("5xx", counts.failed)]
+        .into_iter()
+        .filter(|&(_, count)| count > 0 && success_milli.is_some_and(|n| n < 950))
+        .map(|(code, count)| Failure { code, count })
+        .collect();
     Summary {
         speed: (success_milli.is_some() || speed.first_ms_p50.is_some()).then_some(speed),
         failures,
+        own_limits: counts.skipped,
     }
 }
 
@@ -139,21 +134,19 @@ fn batch<'a>(
         return Ok(book);
     }
     drop(cache);
+    let shares = json!(shares).to_string();
+    let mut counts = service_counts::batch(c, &shares, personal, ts, WEEK_MS)?;
     let raw = rows(
         c,
         RECENT,
-        params![
-            json!(shares).to_string(),
-            (ts - WEEK_MS) / 1000,
-            ts / 1000,
-            personal
-        ],
+        params![shares, (ts - WEEK_MS) / 1000, ts / 1000, personal],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )?;
     let mut results = Book::new();
     for (share, logs) in raw {
         let logs = serde_json::from_str(&logs).map_err(|e| AppError::Internal(e.to_string()))?;
-        results.insert(share, summarize(logs));
+        let totals = counts.remove(&share).unwrap_or_default();
+        results.insert(share, summarize(logs, totals));
     }
     let mut cache = source.lock().unwrap_or_else(|e| e.into_inner());
     for (id, share) in missing {
