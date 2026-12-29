@@ -1,6 +1,7 @@
 //! Money and life cycle of daily quota on a real migrated database. A fake
 //! Client answers the control queue; time only moves when a test says so.
 use super::*;
+use crate::market_provider_finance::checked_holds;
 use crate::market_wallet as wallet;
 use orders::Buyer;
 
@@ -2458,6 +2459,10 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
     assert!(matches!(open("bob", "slow"), Err(AppError::NotFound(_))));
     assert!(open("ann", "other").is_err());
     let claim = open("ann", "unavailable").unwrap();
+    let holds = checked_holds(&c, "seller");
+    assert_eq!(holds[0]["claimId"], claim);
+    assert_eq!(holds[0]["label"], "public");
+    assert!(!json!(holds).to_string().contains('@'));
     assert_eq!(note_count(&c, "seller", "share_daily_claim"), 1);
     assert_eq!(Share.selling(&c, "bob").unwrap()["items"], json!([]));
     day_usage::log(&c, "after-submission", T + 22, "other", 1);
@@ -2493,6 +2498,7 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
         Err(AppError::NotFound(_))
     ));
     respond("seller", Refund).unwrap();
+    assert!(checked_holds(&c, "seller").is_empty());
     assert!(todo("seller").is_null());
     assert!(respond("seller", Refund).is_err());
     assert!(respond("ann", Withdraw).is_err());
@@ -2517,6 +2523,74 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
 }
 
 #[test]
+fn manual_claim_only_informs_an_active_seller_on_a_new_filing() {
+    let (c, offer) = market();
+    let day = day_of(T);
+    let sub = subscribed(&c, &buyer("ann"), &offer, 30, day * DAY_MS);
+    let ts = (day + 3) * DAY_MS + HOUR_MS;
+    pass(&c, ts);
+    for i in 1..=3 {
+        c.execute("INSERT INTO share_daily_claims(id,subscription_id,buyer_user_id,day,reason,opened_ms,resolved_ms,resolution)
+            VALUES('rejected-'||?1,?2,'ann',?3-?1,'old',?4-2,?4-1,'reject')", params![i,sub,day,ts]).unwrap();
+    }
+    let open = |day| {
+        atomic(&c, |c| {
+            claims::open(c, &buyer("ann"), &sub, day, "slow", "", ts)
+        })
+        .unwrap()
+    };
+    let id = open(day);
+    // A pre-upgrade claim has no snapshot or seller notification yet.
+    c.execute(
+        "UPDATE share_daily_settlements SET payout='disputed' WHERE day=?1",
+        params![day + 1],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO share_daily_claims(id,subscription_id,buyer_user_id,day,reason,opened_ms)
+        VALUES('old',?1,'ann',?2,'old body',?3)",
+        params![sub, day + 1, ts],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO market_claim_feedback(market,claim_id,seller,deadline_ms)
+        VALUES('share','old','seller',?1)",
+        params![ts + 3 * DAY_MS],
+    )
+    .unwrap();
+    for key in [&*id, "old"] {
+        atomic(&c, |c| Share.tick(c, key, ts + 1)).unwrap();
+        atomic(&c, |c| Share.tick(c, key, ts + 2 * DAY_MS)).unwrap();
+    }
+    assert!(crate::market_todos::find(&c, "seller", false, ts + 2, "share_claim").is_null());
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM market_claim_feedback WHERE response='manual' AND notified=0"
+        ),
+        2
+    );
+    let payload: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox
+        WHERE recipient_user_id='seller' AND dedupe_key=?1",
+            params![format!("share_daily_claim:{id}:manual")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let notice: Value = serde_json::from_str(&payload).unwrap();
+    let holds = checked_holds(&c, "seller");
+    let hold = holds.iter().find(|h| h["claimId"] == id).unwrap();
+    assert_eq!(notice["stage"], "manual");
+    assert_eq!(notice["amountUnits"], hold["heldUnits"]);
+    assert!(notice.get("deadlineMs").is_none());
+    c.execute("UPDATE users SET status='disabled' WHERE id='seller'", [])
+        .unwrap();
+    open(day + 2);
+    assert_eq!(note_count(&c, "seller", "share_daily_claim"), 1);
+}
+
+#[test]
 fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
     use market_claims::Action::*;
     let (c, offer) = market();
@@ -2530,11 +2604,13 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
         })
     };
     let withdrawn = open(first).unwrap();
+    assert_eq!(checked_holds(&c, "seller")[0]["claimId"], withdrawn);
     atomic(&c, |c| {
         Share.respond(c, &withdrawn, "ann", Withdraw, "", ts + 1)
     })
     .unwrap();
     assert!(open(first).is_err());
+    assert!(checked_holds(&c, "seller").is_empty());
     assert_eq!(
         total(
             &c,
@@ -2575,6 +2651,7 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
     assert_eq!(queue(true)["market"], "share");
     assert_eq!(queue(true)["count"], 1);
     let timeout = open(first + 2).unwrap();
+    assert_eq!(checked_holds(&c, "seller").len(), 2);
     // A claim filed before the upgrade had alerted the owner. The first check
     // hands it to the seller and closes that alert once.
     c.execute(
@@ -2605,6 +2682,10 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
         1
     );
     assert_eq!(wallet_of(&c, "ann").0 - before, MONTH / 30);
+    let remaining = checked_holds(&c, "seller");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["claimId"], manual);
+    assert_eq!(remaining[0]["stage"], "owner");
     atomic(&c, |c| {
         claims::resolve(
             c,
@@ -2618,6 +2699,7 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
     })
     .unwrap();
     assert!(queue(true).is_null());
+    assert!(checked_holds(&c, "seller").is_empty());
     sound(&c);
 }
 

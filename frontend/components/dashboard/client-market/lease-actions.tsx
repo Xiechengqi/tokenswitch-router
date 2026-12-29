@@ -27,6 +27,7 @@ export function LeaseActions({
   canEnd,
   interrupted,
   showConsole = true,
+  moved, endOld,
   onChanged,
 }: {
   id: string;
@@ -36,6 +37,8 @@ export function LeaseActions({
   interrupted: boolean;
   /** Off where the caller already shows a prominent console button. */
   showConsole?: boolean;
+  moved?: boolean;
+  endOld?: boolean;
   onChanged: () => void;
 }) {
   const { t, locale } = useLocaleText();
@@ -123,13 +126,14 @@ export function LeaseActions({
         <Button
           size="sm"
           variant="outline"
+          className="h-9"
           isDisabled={busy}
           onPress={() => {
             reset();
             setEnding(true);
           }}
         >
-          {t("online.end")}
+          {t(endOld ? "workspace.move.end" : "online.end")}
         </Button>
       )}
       {!ending && status}
@@ -147,7 +151,7 @@ export function LeaseActions({
               <Modal.Heading>{t("online.end")}</Modal.Heading>
             </Modal.Header>
             <Modal.Body className="grid gap-3">
-              <p>{t(offline ? "clientMarket.outage.endNotice" : "online.endNotice")}</p>
+              <p>{t(moved ? "workspace.move.endNotice" : offline ? "clientMarket.outage.endNotice" : "online.endNotice")}</p>
               {preview && (
                 <>
                   <div className="grid min-w-0 gap-1">

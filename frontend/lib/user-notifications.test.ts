@@ -150,7 +150,8 @@ test("Client deadlines open the exact rental and only offer valid actions", () =
     const notice = { ...item, eventKind, objectKind: "client_lease", payload: { ...payload, term } };
     const renew = term === "monthly" || term === "trial";
     const actions = clientLeaseActions(notice)!;
-    assert.deepEqual(actions.map(a => a.href), (renew ? ["renew", "backup"] : ["backup"]).map(action => href + "&leaseAction=" + action));
+    assert.deepEqual(actions.slice(0, -1).map(a => a.href), (renew ? ["renew", "backup"] : ["backup"]).map(action => href + "&leaseAction=" + action));
+    assert.equal(actions.at(-1)?.href, "/client-market/?view=catalog&scope=all");
     assert.equal(notificationHref(notice), actions[0].href);
     for (const locale of ["en", "zh-CN"] as const) {
       assert.equal(localizedNotice(notice, locale)?.summary, locale === "en" ? payload.summaryEn : payload.summaryZh);
@@ -498,6 +499,13 @@ test("claim notices link to the exact seller row or buyer order", () => {
     assert.equal(localizedNotice(entry, "zh-CN")?.summary, "请回应");
     assert.equal(localizedNotice(entry, "en")?.summary, "Reply");
     assert.equal(notificationHref(entry), `/${market}-market/?view=selling&claim=case%2F1`);
+    assert.equal(notificationHref({ ...entry, payload: { ...entry.payload, stage: "opened" } }),
+      `/${market}-market/?view=selling&claim=case%2F1`);
+    const manual = { ...entry, payload: { role: "provider", stage: "manual", claimId: "case/1",
+      summaryZh: "由站长处理，你不用操作。", summaryEn: "The site admin will decide. No action needed." } };
+    assert.equal(notificationHref(manual), "/account/provider-settings/?tab=income");
+    assert.equal(localizedNotice(manual, "zh-CN")?.summary, manual.payload.summaryZh);
+    assert.equal(localizedNotice(manual, "en")?.summary, manual.payload.summaryEn);
     assert.equal(notificationHref({ ...entry, payload: { role: "buyer", stage: "declined" } }),
       market === "share" ? "/share-market/?view=mine&daily=id%2F1" : "/token-market/?view=usage&order=id%2F1");
   }

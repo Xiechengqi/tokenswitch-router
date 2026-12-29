@@ -2,6 +2,8 @@
 import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { LeaseActions } from "./lease-actions";
+import { MoveHint, useWorkspaceMoves } from "./workspace-move";
+import { pendingMove } from "@/lib/client-moves";
 import { LeaseExpiry } from "./lease-expiry";
 import * as React from "react";
 import { Button } from "@heroui/react";
@@ -91,6 +93,10 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   const seller = leaseSeller(lease);
   const chatId = lease?.installationId ?? leaseId;
   const rental = detail?.rental;
+  const moves = useWorkspaceMoves([], rental?.leaseId);
+  const moved = moves.data.moves.find(m => m.oldLeaseId === rental?.leaseId && !m.backup && m.state === "completed");
+  // A backup taken halfway would carry logins that are about to change machines.
+  const moving = moves.data.moves.some(m => pendingMove(m) && [m.oldLeaseId, m.newLeaseId].includes(rental?.leaseId ?? ""));
   const outage = rental?.outage;
   const change = leaseChangeText(rental?.change, locale, t, "buyer", outage?.exitFree);
   const [afterTrial, setAfterTrial] = React.useState<ClientAfterTrialTarget | null>(null);
@@ -150,7 +156,9 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
             </div>
           )}
           {row.status === "activation_failed" && <p role="status">{t("lease.activationFailed")}</p>}
-          {rental && <LeaseExpiry drawer lease={rental} onChanged={changed}
+          {moved && <p className="break-all text-sm font-medium">{t("workspace.move.old", { new: moved.new })}</p>}
+          {!moved && !moving && (change || outage?.exitFree || rental?.reclaimEffectiveAt) && <MoveHint />}
+          {rental && <LeaseExpiry drawer lease={rental} moved={!!moved || moving} hint={!change && !outage?.exitFree && !rental.reclaimEffectiveAt} onChanged={changed}
             continueTrial={rental.afterTrial === "end" ? changeTrial : undefined} />}
           {rental?.reclaimEffectiveAt ? (
             <div role="status" className="flex gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950">
@@ -194,7 +202,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               <p className="text-xs leading-5 text-muted-foreground">{t("workspace.setup")}</p>
             </>}
             {rental.holdStatus && <p className="text-xs text-muted-foreground">{t(`lease.hold.${rental.holdStatus}`)}</p>}
-            <LeaseActions id={rental.leaseId} interrupted={outage?.startedAt != null}
+            <LeaseActions id={rental.leaseId} moved={!!moved} showConsole={!moved} interrupted={outage?.startedAt != null}
               upgradeTarget={rental.canUpgrade ? clientRentalLabel(row) : undefined}
               active={row.canOpen !== false && !!row.activatedAt && !row.endedAt} canEnd={!row.endedAt} onChanged={changed} />
           </div>}
