@@ -313,12 +313,13 @@ async fn only_pre_output_account_refusals_can_buy() {
             |r| r.get(0),
         )
         .unwrap();
-    let (parts, _) = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/v1/responses")
         .body(Body::empty())
-        .unwrap()
-        .into_parts();
+        .unwrap();
+    BodyContext::attach(&mut req, PEER);
+    let (parts, _) = req.into_parts();
     for (code, limit) in [
         (
             "tokenswitch_provider_account_concurrency_limit_exceeded",
