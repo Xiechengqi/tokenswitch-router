@@ -2184,13 +2184,16 @@ fn observe_signal_tx(
         kind: signal.kind.clone(),
         entity_kind: signal.entity_kind.clone(),
         entity_id: signal.entity_id.clone(),
-        severity: signal.severity.clone(),
+        // The kind sets the level here as it does on creation, so a repeat never looks escalated.
+        severity: crate::notification_kinds::severity_for_level(
+            crate::notification_kinds::alert_level(&signal.kind, &signal.severity),
+        )
+        .into(),
         title: signal.title.clone(),
         message: signal.message.clone(),
         details: signal.details.clone(),
     };
     if let Some(mut incident) = load_active_incident_by_fingerprint_tx(tx, &signal.fingerprint)? {
-        // A failed Share revoke can follow a lower-severity operation on the same Share.
         let escalated =
             update_observation_tx(tx, &mut incident, condition, signal.occurred_at, false)?;
         return insert_transition_tx(
@@ -3517,7 +3520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn higher_severity_share_signal_reactivates_the_same_incident() {
+    async fn repeated_share_signals_keep_the_kind_level_and_the_operator_state() {
         for silence in [false, true] {
             let store = test_store("share-signal");
             let send = |time, severity: &str| {
@@ -3540,7 +3543,11 @@ mod tests {
                 )
             };
             let id = send(100, "critical").await.unwrap().unwrap().incident_id;
-            send(101, "warning").await.unwrap();
+            assert_eq!(
+                send(101, "warning").await.unwrap().unwrap().transition,
+                "observed"
+            );
+            let sent = store.list_deliveries(10).await.unwrap().len();
             if silence {
                 store
                     .silence(id.clone(), "owner".into(), Some("wait".into()), 102, 600)
@@ -3552,23 +3559,23 @@ mod tests {
                     .await
                     .unwrap();
             }
-            assert_eq!(
-                send(103, "warning").await.unwrap().unwrap().transition,
-                "observed"
-            );
-            assert!(matches!(
-                health(&store, false, 1).await,
-                crate::metrics::models::MetricsHealth::Healthy
-            ));
-            let raised = send(104, "critical").await.unwrap().unwrap();
-            assert_eq!(raised.transition, "escalated");
-            assert_eq!(raised.incident_id, id);
-            let row = store.incident(id).await.unwrap().unwrap();
-            assert!(row.silence_note.is_none() && row.acknowledgement_note.is_none());
-            assert!(matches!(
-                health(&store, false, 0).await,
-                crate::metrics::models::MetricsHealth::Critical
-            ));
+            for (time, severity) in [(103, "warning"), (104, "critical")] {
+                assert_eq!(
+                    send(time, severity).await.unwrap().unwrap().transition,
+                    "observed"
+                );
+                let row = store.incident(id.clone()).await.unwrap().unwrap();
+                assert_eq!(row.severity, "critical");
+                assert_eq!(
+                    row.status,
+                    if silence { "silenced" } else { "acknowledged" }
+                );
+                assert!(matches!(
+                    health(&store, false, 1).await,
+                    crate::metrics::models::MetricsHealth::Healthy
+                ));
+            }
+            assert_eq!(store.list_deliveries(10).await.unwrap().len(), sent);
             assert!(send(104, "critical").await.unwrap().is_none());
         }
     }
