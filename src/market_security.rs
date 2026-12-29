@@ -63,6 +63,7 @@ pub(crate) fn financial_write(method: &Method, path: &str) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && (path.starts_with("/v1/market-wallet/")
             || path.starts_with("/v1/admin/market-")
+            || path.starts_with("/v1/admin/binance-pay/")
             || (path.starts_with("/v1/admin/token-market/")
                 && path != "/v1/admin/token-market/preview")
             || path.starts_with("/v1/token-market/me/keys")
@@ -223,7 +224,10 @@ pub(crate) fn risk_tx(
             Risk::Immediate
         });
     }
-    if path.starts_with("/v1/admin/market-") || path.starts_with("/v1/admin/token-market/") {
+    if path.starts_with("/v1/admin/market-")
+        || path.starts_with("/v1/admin/binance-pay/")
+        || path.starts_with("/v1/admin/token-market/")
+    {
         return Ok(Risk::Immediate);
     }
     let large = crate::market_wallet::units_from_minor(LARGE_AMOUNT_MINOR)?;
@@ -1051,6 +1055,27 @@ mod tests {
             &Method::POST,
             "/v1/admin/market-payment-channels/c/webhook-secret"
         ));
+    }
+
+    #[test]
+    fn binance_owner_writes_need_a_signature_and_the_password() {
+        let conn = crate::test_support::database().unwrap();
+        let actor = crate::market_finance_auth::test_session(&conn, "owner");
+        for path in [
+            "/v1/admin/binance-pay/accounts",
+            "/v1/admin/binance-pay/accounts/a/credentials",
+            "/v1/admin/binance-pay/accounts/a/status",
+            "/v1/admin/binance-pay/orders/o/resolve",
+            "/v1/admin/binance-pay/transfers/ignore",
+        ] {
+            assert!(financial_write(&Method::POST, path), "{path}");
+            assert!(!financial_write(&Method::GET, path), "{path}");
+            assert_eq!(
+                risk_tx(&conn, &actor, path, b"{}").unwrap(),
+                Risk::Immediate,
+                "{path}"
+            );
+        }
     }
 
     #[test]
