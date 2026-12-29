@@ -777,6 +777,9 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                     kind.kind,
                     "token_claim"
                         | "finance_hold"
+                        | "topup_credited_received"
+                        | "topup_refunded"
+                        | "topup_duplicate_payment"
                         | "share_daily_claim"
                         | "usage_high"
                         | "secret_exposed"
@@ -2227,5 +2230,39 @@ fn market_telegram_preserves_new_bindings_and_other_failures_never_unbind() {
             AND (SELECT status FROM market_notification_deliveries WHERE id=?2)=?3",
             params![rebound.unwrap_or("42"), a.id, status], |row| row.get(0)).unwrap();
         assert!(unchanged, "{code:?}");
+    }
+}
+
+#[test]
+fn binance_receipts_are_mandatory_bilingual_and_link_to_the_exact_order() {
+    for (event, zh, en) in [
+        (
+            "topup_credited_received",
+            "已按实收入账 $4.90（扣维护费 $0.10）",
+            "credited $4.90 after a $0.10",
+        ),
+        (
+            "topup_refunded",
+            "5 USDT 已在币安退回",
+            "Refund reference R-1",
+        ),
+        ("topup_duplicate_payment", "不用再付", "don’t pay again"),
+    ] {
+        let i = item(
+            event,
+            json!({"received":"5 USDT","ordered":"10 USDT","orderId":"order/a",
+            "creditMinor":490,"feeMinor":10,"reference":"R-1"}),
+        );
+        assert!(kind(event).unwrap().mandatory && purpose(&i).is_some());
+        assert!(crate::notification_kinds::describe(event).is_some());
+        let (_, html, text) = render_email(&i, "https://router.example");
+        let (_, telegram) = render(&i, "https://router.example");
+        for output in [html, text, telegram] {
+            assert!(output.contains(zh) && output.contains(en), "{event}");
+            assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
+            if event == "topup_duplicate_payment" {
+                assert!(!output.contains("5 USDT"));
+            }
+        }
     }
 }

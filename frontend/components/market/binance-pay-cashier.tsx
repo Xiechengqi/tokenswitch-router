@@ -27,7 +27,8 @@ import {
 } from "@/lib/binance-pay-api";
 import { closeMarketWalletTopup, type MarketWalletTopup } from "@/lib/market-wallet-api";
 import { DASHBOARD_ACCOUNT_WALLET_PATH } from "@/lib/dashboard-nav";
-import { formatMinorUsd, formatTopupCountdown } from "@/lib/market-wallet-money";
+import { binancePaymentText, binanceReviewReason, binanceStatus } from "@/lib/binance-pay-review";
+import { formatMinorUsd, formatTopupCountdown, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { cn } from "@/lib/utils";
 
@@ -43,6 +44,10 @@ const TRANSFER_ID = /^\d{8,20}$/;
 const BINANCE_YELLOW = "#F0B90B";
 
 const TAB_CLASS = "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+function isFinal(order: MarketWalletTopup) {
+  return FINAL_STATUS.has(order.status) && !order.binancePayments?.some(p => p.state === "review");
+}
 
 export type BinanceCashierPhase = "awaiting" | "late" | "stopped" | "review" | "closed" | "credited";
 
@@ -133,7 +138,7 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const final = !!cashier && FINAL_STATUS.has(cashier.order.status);
+  const final = !!cashier && isFinal(cashier.order);
 
   // Poll until final: every 3 s while visible, right away on focus, with
   // backoff after failures so a flaky network does not hammer the Router.
@@ -153,7 +158,7 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
         if (!active) return;
         failures = 0;
         accept(next);
-        if (FINAL_STATUS.has(next.order.status)) return;
+        if (isFinal(next.order)) return;
       } catch (cause) {
         if (!active) return;
         failures++;
@@ -198,6 +203,16 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
   const amountText = `${binance.amount} ${binance.currency}`;
   const credit = formatMinorUsd(order.creditAmountMinor);
 
+  const settled = order.status === "expired" && (order.correctionOrderId || order.binancePayments?.some(p => p.state === "refunded"));
+  const status = binanceStatus(order);
+  if (settled) {
+    return (
+      <div className="grid min-w-0 gap-3">
+        <p className="font-semibold">{t(status ?? "binancePay.cashier.closed")} · {amountText}</p>
+        <PaymentDetails order={order} />
+      </div>
+    );
+  }
   if (phase === "credited") {
     return (
       <div className="grid justify-items-center gap-4 py-6 text-center animate-fade-in-up">
@@ -212,6 +227,7 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
           <p className="text-sm text-slate-600">{t("binancePay.cashier.creditedBody", { credit })}</p>
           <p className="text-xs tabular-nums text-slate-500">{amountText}</p>
         </div>
+        <PaymentDetails order={order} />
         {onDone ? (
           <button type="button" className={cn(WALLET_PRIMARY_BUTTON, "w-full sm:w-auto")} onClick={onDone}>{t("binancePay.cashier.done")}</button>
         ) : (
@@ -229,14 +245,15 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
 
   return (
     <div className="grid min-w-0 gap-4">
-      {phase !== "awaiting" ? <PhaseNotice phase={phase!} /> : null}
+      {phase === "review" && order.binancePayments?.length ? <PaymentDetails order={order} />
+        : phase !== "awaiting" ? <PhaseNotice phase={phase!} /> : null}
 
       <section aria-label={t("binancePay.cashier.amountLabel")} className={cn(
         "grid min-w-0 gap-3 rounded-2xl border border-slate-300 bg-white p-4 shadow-sm sm:p-5",
         !awaiting && "opacity-80",
       )}>
         <div className="flex min-w-0 items-center justify-between gap-3">
-          <span className="text-xs font-medium text-slate-500">{t("binancePay.cashier.amountLabel")}</span>
+          <span className="text-xs font-medium text-slate-500">{t(phase === "review" ? "binancePay.cashier.ordered" : "binancePay.cashier.amountLabel")}</span>
           {awaiting ? (
             <span
               className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium tabular-nums text-slate-700"
@@ -256,7 +273,7 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
           </p>
           {awaiting ? <CopyTextButton value={binance.amount} label={t("binancePay.cashier.copyAmount")} /> : null}
         </div>
-        <p className="text-xs text-slate-500">{t("binancePay.cashier.credit", { credit })}</p>
+        {phase !== "review" ? <p className="text-xs text-slate-500">{t("binancePay.cashier.credit", { credit })}</p> : null}
         {awaiting ? (
           <p className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm leading-6 text-amber-900">
             <AlertTriangle className="mt-1 size-4 shrink-0 text-amber-600" aria-hidden />
@@ -278,7 +295,7 @@ export function BinancePayCashier({ orderId, initial, onOrderChange, onDone, onC
         </p>
       ) : null}
 
-      <ClaimBox cashier={cashier} defaultOpen={phase === "late" || phase === "stopped" || phase === "closed"} onClaimed={accept} />
+      <ClaimBox cashier={cashier} defaultOpen={phase === "late" || phase === "stopped" || phase === "closed" || phase === "review"} onClaimed={accept} />
 
       <div className="flex min-w-0 flex-col gap-3 border-t border-slate-200 pt-3 sm:flex-row sm:items-center sm:justify-between">
         <p className="flex min-w-0 items-start gap-2 text-xs leading-5 text-slate-500">
@@ -349,6 +366,36 @@ function CancelPayment({ cashier, onCancelled }: { cashier: Cashier; onCancelled
         onOpenChange={(next) => { if (!next && !busy) setOpen(false); }}
       />
     </>
+  );
+}
+
+function PaymentDetails({ order }: { order: MarketWalletTopup }) {
+  const { t, locale } = useLocaleText();
+  const related = order.correctsOrderId ?? order.correctionOrderId;
+  if (!related && !order.binancePayments?.length) return null;
+  return (
+    <div role="status" className="grid w-full min-w-0 gap-2 text-left text-sm">
+      {order.binancePayments?.map((payment, index) => (
+        <div key={index} className={cn("grid min-w-0 gap-1 rounded-xl border px-4 py-3 [overflow-wrap:anywhere]",
+          payment.state === "review" ? "border-amber-300 bg-amber-50 text-amber-900" : "border-slate-300 bg-slate-50 text-slate-800")}>
+          {payment.state === "review" ? <p className="font-semibold">{t(binanceReviewReason(payment.reason))}</p> : null}
+          <p>{binancePaymentText(payment, t)}</p>
+          {payment.receivedAt ? (
+            <time className="text-xs tabular-nums" dateTime={payment.receivedAt}>
+              {new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "medium" }).format(new Date(payment.receivedAt))}
+            </time>
+          ) : null}
+          {payment.state === "review" && payment.reason !== "binance_duplicate_payment" ? (
+            <p className="text-xs">{t("binancePay.cashier.reviewBody")}</p>
+          ) : null}
+        </div>
+      ))}
+      {related ? (
+        <a href={walletTopupCheckoutHref(related)} className="inline-flex min-h-9 items-center font-semibold text-accent hover:underline focus-visible:outline-offset-[-2px]">
+          {t(order.correctsOrderId ? "walletPage.viewOriginal" : "walletPage.viewCorrection")}
+        </a>
+      ) : null}
+    </div>
   );
 }
 

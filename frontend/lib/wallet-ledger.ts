@@ -6,7 +6,7 @@ import {
   shareMarketTenantHref,
 } from "./dashboard-nav";
 import type { MarketWalletPage, MarketWalletTransaction, UpcomingCharge } from "./market-wallet-api";
-import { formatWalletUnits, roundWalletUnits } from "./market-wallet-money";
+import { formatWalletUnits, roundWalletUnits, walletTopupCheckoutHref } from "./market-wallet-money";
 import { walletMessagesEn } from "./wallet-messages";
 
 export const ledgerFilters = ["all", "token", "share", "client", "topup", "transfer", "voucher"] as const;
@@ -50,6 +50,8 @@ export function shortfallAfter(items: UpcomingCharge[], spend: bigint) {
 export function ledgerHref(entry: Pick<MarketWalletTransaction, "kind" | "targetId"> & { market?: MarketWalletTransaction["market"] }) {
   const target = entry.targetId ?? undefined;
   switch (entry.kind) {
+    case "topup":
+      return target ? walletTopupCheckoutHref(target) : null;
     case "token_usage":
     case "token_refund":
       return "/token-market/?view=usage";

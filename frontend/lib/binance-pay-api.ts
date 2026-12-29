@@ -30,7 +30,7 @@ export function isBinanceReceiveLink(value: string) {
 
 export type BinancePayCashierDetails = {
   currency: BinancePayCurrency;
-  /** Whole-coin amount as text, e.g. "25". */
+  /** Corrections may have cents. */
   amount: string;
   amountMinor: number;
   /** Receiver details are present only while the order can still be paid. */
@@ -140,7 +140,15 @@ export type BinancePayAccount = {
   todayCreditedMinor: number;
 };
 
+export type BinanceCredit =
+  | { action: "credit" }
+  | { action: "credit_received"; feeMinor: number; creditMinor: number }
+  | { action: "blocked"; reason: "currency" | "precision" | "fee" | "corrected" };
+
+export type BinanceResolution = "credit" | "credit_received" | "refund" | "detach";
+
 export type BinancePayTransfer = {
+  credit?: BinanceCredit;
   accountId: string;
   accountLabel: string;
   transferId: string;
@@ -242,7 +250,8 @@ export function archiveBinancePayAccount(id: string, expectedVersion: number) {
 }
 
 export function resolveBinancePayOrder(orderId: string, input: {
-  action: "credit" | "dismiss";
+  action: BinanceResolution | "dismiss";
+  outcomeReference?: string;
   transferId?: string;
   expectedUpdatedAt: string;
   reasonCode?: string;

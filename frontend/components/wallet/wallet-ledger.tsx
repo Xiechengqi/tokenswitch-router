@@ -15,6 +15,7 @@ import {
 } from "@/lib/wallet-ledger";
 import type { MarketTopupBuyerState, MarketWalletTopup, MarketWalletTransaction } from "@/lib/market-wallet-api";
 import { formatCnyFen, formatMinorUsd, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { binanceStatus } from "@/lib/binance-pay-review";
 import { cn } from "@/lib/utils";
 
 export type { LedgerFilter } from "@/lib/wallet-ledger";
@@ -27,13 +28,15 @@ const PAGER_BUTTON = "inline-flex size-11 items-center justify-center rounded-xl
 
 type SendBack = (email: string, amountUnits: string) => void;
 
-function LedgerRow({ entry, onSendBack }: { entry: MarketWalletTransaction; onSendBack: SendBack }) {
+function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransaction; order?: MarketWalletTopup; onSendBack: SendBack }) {
   const { t, locale } = useLocaleText();
   const { requests, dailyUsd } = entry.detail ?? {};
   const amount = ledgerAmount(entry.deltaUnits, locale);
   const href = ledgerHref(entry);
   const email = entry.counterpartyEmail;
+  const status = order && binanceStatus(order);
   const subtitle = [
+    status && t(status),
     entry.title,
     dailyUsd != null && t("walletPage.dailyUsd", { amount: dailyUsd }),
     requests != null && t(requests === 1 ? "walletPage.request" : "walletPage.requests", { count: requests }),
@@ -238,11 +241,18 @@ export function WalletLedger({
             {filter === "topup"
               ? topups.slice(first, needed).map((order) => {
                 const state = topupState(order);
-                const fee = order.platformFeeMinor > 0 ? t("walletPage.feeIncluded", { fee: formatMinorUsd(order.platformFeeMinor), total: formatMinorUsd(order.amountMinor) }) : null;
+                const status = binanceStatus(order);
+                const related = order.correctsOrderId ?? order.correctionOrderId;
+                const closed = state === "closed" && !!status;
+                const fee = !closed && order.platformFeeMinor > 0 ? t("walletPage.feeIncluded", { fee: formatMinorUsd(order.platformFeeMinor), total: formatMinorUsd(order.amountMinor) }) : null;
                 return (
                   <li key={order.id} className={ROW}>
                     <div className="grid min-w-0 flex-1 gap-0.5">
-                      <p className="text-sm font-semibold tabular-nums">{formatMinorUsd(order.creditAmountMinor ?? order.amountMinor)}
+                      <p className="flex flex-wrap items-center gap-x-2 text-sm font-semibold tabular-nums">
+                        {formatMinorUsd(closed ? order.amountMinor : order.creditAmountMinor ?? order.amountMinor)}
+                        {related && <a className="text-xs text-accent hover:underline focus-visible:outline-offset-[-2px]" href={walletTopupCheckoutHref(related)}>
+                          {t(order.correctsOrderId ? "walletPage.viewOriginal" : "walletPage.viewCorrection")}
+                        </a>}
                         {order.perpay ? <span className="ml-2 text-xs text-muted-foreground">{t("perpay.due", { amount: formatCnyFen(order.perpay.cnyAmountFen) })}</span> : null}
                       </p>
                       <p className="truncate text-xs text-muted-foreground">{order.perpay?.receivedFen != null ? t("perpay.received", { amount: formatCnyFen(order.perpay.receivedFen) }) + " · " : ""}{date(order.createdAt)}{fee ? ` · ${fee}` : ""}</p>
@@ -252,12 +262,18 @@ export function WalletLedger({
                         {t("walletPage.continuePay")}<ArrowUpRight className="size-4" aria-hidden />
                       </a>
                     ) : null}
-                    <WalletBadge tone={order.perpay?.review ? "warning" : STATE_TONE[state]}>{order.perpay?.review ? t("perpay.review") : t(`walletPage.topupState.${state}`)}</WalletBadge>
+                    {status && order.binancePayments?.length ? (
+                      <a className="inline-flex min-h-9 max-w-[55%] items-center text-right text-xs font-medium text-accent hover:underline focus-visible:outline-offset-[-2px]"
+                        href={walletTopupCheckoutHref(order.id)}>
+                        {t(status)}<ArrowUpRight className="size-4 shrink-0" aria-hidden />
+                      </a>
+                    ) : <WalletBadge tone={order.perpay?.review ? "warning" : STATE_TONE[state]}>{order.perpay?.review ? t("perpay.review") : t(`walletPage.topupState.${state}`)}</WalletBadge>}
                   </li>
                 );
               })
               : entries.slice(first, needed).map((entry) => (
-                <LedgerRow key={entry.id} entry={entry} onSendBack={onSendBack} />
+                <LedgerRow key={entry.id} entry={entry} onSendBack={onSendBack}
+                  order={entry.kind === "topup" ? topups.find(o => o.id === entry.targetId) : undefined} />
               ))}
           </ul>
         )}
