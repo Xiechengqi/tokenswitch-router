@@ -19,6 +19,7 @@ const INCOMPLETE: &str = "The Token Market could not complete this request.";
 
 #[derive(Clone)]
 pub(super) struct Pending {
+    wait: Option<Arc<long_answer::Wait>>,
     grant: Overflow,
     headers: HeaderMap,
     uri: axum::http::Uri,
@@ -299,7 +300,8 @@ pub(super) async fn client(
     (share, buyer, email): (Option<&str>, Option<&str>, Option<&str>),
     allow_overflow: bool,
 ) -> Response {
-    if !account_candidate(&r)
+    if long_answer::committed(parts)
+        || !account_candidate(&r)
         || parts
             .extensions
             .get::<crate::token_market::Dispatch>()
@@ -505,6 +507,7 @@ fn attach(mut r: Response, grant: Overflow, parts: &Parts, body: Bytes) -> Respo
             HeaderValue::from_str(&ingress.request_id).unwrap(),
         );
         r.extensions_mut().insert(Pending {
+            wait: ingress.answer_wait.get().cloned(),
             grant,
             headers,
             uri: parts.uri.clone(),
@@ -539,6 +542,7 @@ pub(super) async fn finish(
     mut response: Response,
 ) -> Response {
     let Some(Pending {
+        wait,
         grant,
         headers,
         uri,
@@ -547,6 +551,11 @@ pub(super) async fn finish(
     else {
         return response;
     };
+    // Recheck here too: a previous candidate may have offered a purchase
+    // before a later attempt crossed the keep-alive deadline.
+    if wait.is_some_and(|wait| wait.sent()) && !refused(response.status(), response.headers()) {
+        return response;
+    }
     let reset = grant.reset_ms;
     let trigger = grant.reason;
     let path = uri.path().to_owned();

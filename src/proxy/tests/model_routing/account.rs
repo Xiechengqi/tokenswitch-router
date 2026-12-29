@@ -20,7 +20,7 @@ async fn block(f: &QueueFixture, wait: Option<i64>) {
     ).unwrap();
 }
 
-async fn fixture() -> QueueFixture {
+pub(super) async fn fixture() -> QueueFixture {
     fixture_with_backup(StatusCode::OK).await
 }
 
@@ -49,7 +49,7 @@ async fn fixture_with_backup(backup: StatusCode) -> QueueFixture {
     f
 }
 
-async fn orders(f: &QueueFixture) -> i64 {
+pub(super) async fn orders(f: &QueueFixture) -> i64 {
     f.state
         .store
         .conn

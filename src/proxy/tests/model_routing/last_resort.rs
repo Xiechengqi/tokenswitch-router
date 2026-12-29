@@ -252,7 +252,7 @@ async fn the_remaining_header_budget_applies_to_every_last_resort() {
     for i in 0..6 {
         f.open(i);
     }
-    assert_eq!(f.request().await.status(), 502);
+    assert_eq!(f.stream_call(0, None).await.status(), 502);
     assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
     let attempts = f.quota_attempts().await;
     assert_eq!(attempts.len(), 6);
@@ -262,4 +262,7 @@ async fn the_remaining_header_budget_applies_to_every_last_resort() {
             .iter()
             .all(|a| a.outcome == "budget_exhausted")
     );
+    // Non-streaming requests have the extended failover clock.
+    assert_eq!(f.request().await.status(), 502);
+    assert_eq!(f.counts(), [2, 1, 1, 1, 1, 1]);
 }
