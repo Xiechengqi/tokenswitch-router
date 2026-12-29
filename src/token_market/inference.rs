@@ -197,25 +197,8 @@ pub(crate) async fn handle_unboxed(state: ServerState, req: Request) -> Response
     };
     let mut response =
         result.unwrap_or_else(|e| inference_error(&state.config, parts.uri.path(), e));
-    if response
-        .extensions()
-        .get::<crate::proxy::long_answer::Open>()
-        .is_none()
-        && response.status() != StatusCode::UNAUTHORIZED
-    {
-        let cache = if response
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .is_some_and(|h| h == crate::proxy::long_answer::CACHE)
-        {
-            "private, no-store, no-transform"
-        } else {
-            "private, no-store"
-        };
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static(cache),
-        );
+    if response.status() != StatusCode::UNAUTHORIZED {
+        keep_open::no_store(&mut response);
     }
     response
 }

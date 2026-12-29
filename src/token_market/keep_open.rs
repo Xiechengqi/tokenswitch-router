@@ -17,6 +17,24 @@ use tokio::time::Instant;
 
 pub(super) type Call = BoxFuture<'static, Result<Response>>;
 
+/// Marks a reply as private without dropping the `no-transform` of a reply that is kept open.
+pub(super) fn no_store(response: &mut Response) {
+    if response.extensions().get::<long_answer::Open>().is_some() {
+        return;
+    }
+    let kept = response.headers().get(header::CACHE_CONTROL);
+    let cache = if kept.is_some_and(|h| h == long_answer::CACHE || h == PRIVATE_KEPT) {
+        PRIVATE_KEPT
+    } else {
+        "private, no-store"
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static(cache),
+    );
+}
+const PRIVATE_KEPT: &str = "private, no-store, no-transform";
+
 pub(super) enum Entry {
     Share,
     Buyer {
@@ -309,6 +327,33 @@ mod tests {
             })),
         )
             .into_response()
+    }
+
+    #[test]
+    fn private_replies_keep_no_transform_only_when_they_are_kept_open() {
+        for (before, after) in [
+            (None, "private, no-store"),
+            (Some("no-store"), "private, no-store"),
+            (Some(long_answer::CACHE), PRIVATE_KEPT),
+            // The web trial passes both the inference entry and the console layer.
+            (Some(PRIVATE_KEPT), PRIVATE_KEPT),
+        ] {
+            let mut r = StatusCode::OK.into_response();
+            if let Some(h) = before {
+                r.headers_mut()
+                    .insert(header::CACHE_CONTROL, header::HeaderValue::from_static(h));
+            }
+            no_store(&mut r);
+            assert_eq!(r.headers()[header::CACHE_CONTROL], after);
+        }
+        let mut early = StatusCode::OK.into_response();
+        early.extensions_mut().insert(long_answer::Open);
+        early.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static(long_answer::CACHE),
+        );
+        no_store(&mut early);
+        assert_eq!(early.headers()[header::CACHE_CONTROL], long_answer::CACHE);
     }
 
     #[tokio::test(start_paused = true)]
