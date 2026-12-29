@@ -37,7 +37,7 @@ async fn bytes(r: Response) -> Bytes {
     axum::body::to_bytes(r.into_body(), 8192).await.unwrap()
 }
 
-async fn commit(
+pub(super) async fn commit(
     f: &QueueFixture,
     target: usize,
     request: impl Future<Output = Response>,

@@ -140,7 +140,8 @@ impl Line {
         }
         if let Some(ticket) = &mut a.ticket {
             ticket.reconsider = reconsider;
-        } else if self.waiting.len() < 64
+        } else if !a.dispatch.is_some_and(|d| d.overload_deadline.is_some())
+            && self.waiting.len() < 64
             && self.waiting.iter().filter(|(_, e)| e == a.email).count() < 8
             && let deadline = a.started + budget(a.dispatch.is_some_and(|d| d.has_next))
             && deadline > now

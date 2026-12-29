@@ -176,7 +176,7 @@ impl Entry {
         {
             last.outcome = "response";
             last.status_code = status;
-            last.duration_ms = sent.elapsed().as_millis() as u64;
+            last.duration_ms += sent.elapsed().as_millis() as u64;
         }
     }
 }
@@ -717,6 +717,7 @@ mod tests {
                     outcome: "response",
                     reason: None,
                     status_code: Some(429),
+                    retries: None,
                     duration_ms: 3,
                 },
                 ModelRouteAttempt {
@@ -725,6 +726,7 @@ mod tests {
                     outcome: "response",
                     reason: None,
                     status_code: Some(status),
+                    retries: None,
                     duration_ms: 5,
                 },
             ],

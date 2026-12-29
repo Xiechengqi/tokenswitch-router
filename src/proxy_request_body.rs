@@ -372,7 +372,7 @@ pub struct BodyContext {
     cf_ray: Option<String>,
     session_hash: Option<String>,
     endpoint: &'static str,
-    started: Instant,
+    pub(crate) started: Instant,
     last_progress: OnceLock<Instant>,
 }
 
