@@ -325,7 +325,6 @@ async fn only_pre_output_account_refusals_can_buy() {
             None,
         ),
         ("tokenswitch_user_rate_limited", None),
-        ("value_quota_busy", None),
         ("share_tokens_exhausted", None),
         ("tokenswitch_rate_limited", Some(Limit::Model)),
         ("tokenswitch_rate_limited", Some(Limit::Request)),
@@ -358,6 +357,36 @@ async fn only_pre_output_account_refusals_can_buy() {
                 .as_ref(),
             RAW.as_bytes()
         );
+    }
+    // Requests the account just refused can hold the rest of the quota. That
+    // is the account's limit only while the limit is on record.
+    for limited in [true, false] {
+        if !limited {
+            run(
+                &f,
+                "UPDATE shares SET app_runtimes_json='{}'; UPDATE share_daily_outages SET ended_ms=2",
+            )
+            .await;
+        }
+        let r = (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("x-tokenswitch-error-code", "value_quota_busy")],
+            RAW,
+        )
+            .into_response();
+        let r = overflow::client(
+            &f.state,
+            &parts,
+            r,
+            (Some(ID), Some(&buyer), Some("owner@example.com")),
+            true,
+        )
+        .await;
+        assert_eq!(r.extensions().get::<overflow::Pending>().is_some(), limited);
+        if !limited {
+            let r = refusals::finish(&f.state, PEER, r).await;
+            assert_eq!(r.headers()["x-tokenswitch-error-code"], "value_quota_busy");
+        }
     }
     assert_eq!(orders(&f).await, 0);
 }

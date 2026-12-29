@@ -260,7 +260,15 @@ fn account_candidate(r: &Response) -> bool {
     let code = share_error_code(status, headers);
     // Never spend on a malformed or ambiguous Client refusal.
     headers.get_all("x-tokenswitch-error-code").iter().count() == usize::from(code.is_some())
-        && crate::share_daily::outage::account_refusal(status.as_u16(), code)
+        && (busy(status, code)
+            || crate::share_daily::outage::account_refusal(status.as_u16(), code))
+}
+
+/// The Client refused before sending: requests the account just turned away
+/// still hold the rest of the buyer's quota. Says nothing about the account on
+/// its own, but while the account's limit is on record it is the same limit.
+fn busy(status: StatusCode, code: Option<&str>) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS && code == Some("value_quota_busy")
 }
 
 pub(super) async fn client(
