@@ -27,6 +27,44 @@ const SIGNING_DOMAIN: &str = "tokenswitch-router-ingress-v2";
 const SHA256_HEX_LENGTH: usize = 64;
 const MAX_PATH_AND_QUERY_BYTES: usize = 16 * 1024;
 
+pub const WS_CAPABILITY: &str = "x-tokenswitch-internal-responses-session";
+pub const WS_INTERRUPT: &str = "/_share-router/responses/interrupt";
+
+/// Negotiated per SSH lease. Never populated from public request headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResponsesSession {
+    pub connection: String,
+    pub generation: u64,
+    pub turn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_request: Option<String>,
+}
+
+impl ResponsesSession {
+    fn valid(&self, ctx: &IngressContext) -> bool {
+        self.turn > 0
+            && self.connection.len() == 32
+            && self.connection.bytes().all(|b| b.is_ascii_hexdigit())
+            && ctx.signature_version == 2
+            && ctx.share_id.is_some()
+            && ctx.user_email.is_some()
+            && !ctx.is_health_check
+            && ctx.token_market.is_none()
+            && ctx.tunnel_zstd_bytes.is_none()
+            && ctx.method == "POST"
+            && match &self.interrupt_request {
+                Some(id) => {
+                    ctx.path_and_query == WS_INTERRUPT
+                        && !id.is_empty()
+                        && id.len() <= 128
+                        && id != &ctx.request_id
+                }
+                None => ctx.path_and_query.split('?').next() == Some("/v1/responses"),
+            }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressContext {
@@ -54,6 +92,8 @@ pub struct IngressContext {
     /// Original byte length of a per-request zstd frame on a negotiated Share tunnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_zstd_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_session: Option<ResponsesSession>,
     pub issued_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_market: Option<TokenMarketContext>,
@@ -124,6 +164,13 @@ pub fn sign(
 }
 
 fn validate(context: &IngressContext, control_secret: &str) -> Result<(), &'static str> {
+    if context
+        .responses_session
+        .as_ref()
+        .is_some_and(|s| !s.valid(context))
+    {
+        return Err("invalid responses session");
+    }
     if control_secret.len() < 32 {
         return Err("ingress control secret is too short");
     }
@@ -203,6 +250,7 @@ mod tests {
 
     fn context() -> IngressContext {
         IngressContext {
+            responses_session: None,
             tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: SIGNATURE_VERSION,

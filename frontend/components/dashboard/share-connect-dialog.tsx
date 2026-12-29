@@ -9,7 +9,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
 import { activeRental, canConnectShare, resolveImageTest } from "@/lib/share-onboarding";
 import { shareImageApi } from "@/lib/share-image-api";
-import { recordShareOnboarding } from "@/lib/api";
+import { recordShareOnboarding, shareResponsesWebsocket } from "@/lib/api";
 import { recordWorkspaceEvent } from "@/lib/client-workspace";
 import { getClientSeatContext } from "@/lib/client-share-market";
 import { maskKey } from "@/components/market/token/setup";
@@ -77,6 +77,23 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
     return `mailto:${ownerEmail}?subject=${subject}`;
   }, [ownerEmail, share?.subdomain, share?.shareId]);
 
+  const provider = share?.bindings?.codex;
+  const id = share?.shareId;
+  const probe = open && canConnect && share?.isOnline && provider && share.subdomain
+    && share.appRuntimes?.codex?.providerType === "codex_oauth"
+    && typeof window !== "undefined" && baseUrl === `https://${share.subdomain}.${window.location.host}`
+    ? JSON.stringify([id, credentials.actor, share.configRevision, provider, baseUrl]) : undefined;
+  const [verified, setVerified] = React.useState<string>();
+  React.useEffect(() => {
+    setVerified(undefined);
+    if (!probe || !id) return;
+    const controller = new AbortController();
+    void shareResponsesWebsocket(id, controller.signal).then(({ providerId }) => {
+      if (!controller.signal.aborted && providerId === provider) setVerified(probe);
+    }).catch(() => {}); // Old or disconnected Client keeps the HTTP example.
+    return () => controller.abort();
+  }, [id, probe, provider]);
+  const responsesWebsocket = !!probe && verified === probe;
   const shareApps = shareEnabledApps(share);
   const target = shareApps.includes("codex") ? resolveImageTest(share ?? undefined, autoImage) : undefined;
   const testApps = target
@@ -180,7 +197,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                 <ConnectionFields
                   onCopied={onCopied}
                   shareId={share.shareId} baseUrl={baseUrl} credentials={credentials}
-                  apps={canConnect ? shareApps : []} runtimes={share.appRuntimes}
+                  apps={canConnect ? shareApps : []} runtimes={share.appRuntimes} responsesWebsocket={responsesWebsocket}
                   requestLogin={requestLogin}
                   hint={shareAppLabel
                     ? t("dashboard.connectDialog.appSharedSingle", { app: shareAppLabel })
@@ -232,6 +249,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                         key={`${JSON.stringify(target)}:${credentials.actor}:${apiTokenPlain.slice(0,14) || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
                         share={share}
                         initialImage={app === "codex" ? target : undefined}
+                        responsesWebsocket={app === "codex" && responsesWebsocket}
                         app={app}
                         apiToken={apiTokenPlain}
                         baseUrl={baseUrl}
@@ -355,11 +373,12 @@ type ConnectionProps = {
   children?: React.ReactNode;
 };
 
-function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, models, sampleModel, hint, requestLogin, children, onCopied }: ConnectionProps & {
+function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, responsesWebsocket, models, sampleModel, hint, requestLogin, children, onCopied }: ConnectionProps & {
   onCopied?: () => void;
   baseUrl: string;
   credentials: ReturnType<typeof useShareConnectionToken>;
   runtimes?: ShareView["appRuntimes"];
+  responsesWebsocket?: boolean;
   hint?: string;
   requestLogin: () => void;
 }) {
@@ -369,7 +388,7 @@ function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, 
   return (
     <div className="grid min-w-0 gap-3">
       <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy} onCopied={onCopied}
-        runtimes={runtimes} models={models} sampleModel={sampleModel} />
+        runtimes={runtimes} responsesWebsocket={responsesWebsocket} models={models} sampleModel={sampleModel} />
       {children}
       <div className="grid min-w-0 gap-1.5">
         <span className={FIELD_LABEL}>{t("dashboard.connectDialog.baseUrl")}</span>

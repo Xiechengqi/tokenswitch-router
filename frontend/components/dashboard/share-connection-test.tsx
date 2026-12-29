@@ -10,6 +10,7 @@ import { ZenObservations } from "./zen-observations";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ResponsesProbe } from "./responses-probe";
 import { codexAccessConfig } from "@/lib/agent-access";
 import { ApiError, getZenTestProbes, recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
@@ -187,6 +188,7 @@ function InlineCopyButton({ value, t }: { value: string; t: TFn }) {
 type TestState = "idle" | "running" | "done" | "error";
 
 export function ShareConnectionTestRow({
+  responsesWebsocket,
   initialImage,
   share,
   app,
@@ -201,6 +203,7 @@ export function ShareConnectionTestRow({
 }: {
   share: ShareView;
   initialImage?: ReturnType<typeof resolveImageTest>;
+  responsesWebsocket?: boolean;
   app: TestApp;
   apiToken: string;
   baseUrl: string;
@@ -320,7 +323,7 @@ export function ShareConnectionTestRow({
     : undefined;
   const [imageConfirmation, setImageConfirmation] = React.useState<string>();
   const codexConfig = app === "codex" && runtime?.providerType !== "opencode_zen" && isBound && canExecute && baseUrl
-    ? codexAccessConfig(`${baseUrl}/v1`) : undefined;
+    ? codexAccessConfig(`${baseUrl}/v1`, responsesWebsocket) : undefined;
   const localInput = { app, operation, baseUrl, apiToken, probe, authenticated, canExecute, isBound, tokenLoading, tokenError };
   const localUnavailable = manualZen && app === "codex" && !choice
     ? "dashboard.connectDialog.zenTest.choose" : shareLocalTestUnavailable(localInput);
@@ -743,6 +746,7 @@ export function ShareConnectionTestRow({
             <InlineCopyButton t={t} value={codexConfig} />
           </div>
           <pre className="overflow-x-auto rounded bg-slate-50 p-2 text-[11px]">{codexConfig}</pre>
+          {responsesWebsocket && <ResponsesProbe baseUrl={baseUrl} model={probe?.wireModel || fixed} />}
         </details>
       ) : null}
       {(app === "claude" || app === "codex") && runtime?.providerType === "opencode_zen" && canExecute && apiToken && baseUrl && share.bindings?.[app] ? (

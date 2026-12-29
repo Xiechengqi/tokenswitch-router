@@ -72,7 +72,7 @@ function claudeCodeSpecs(): Spec[] {
 }
 
 /** `baseUrl` includes the inference /v1 path. */
-export function codexAccessConfig(baseUrl: string): string {
+export function codexAccessConfig(baseUrl: string, responsesWebsocket = false): string {
   return [
     `model_provider = ${tomlString(AGENT_ACCESS_PROVIDER_ID)}`,
     'web_search = "disabled"',
@@ -82,6 +82,7 @@ export function codexAccessConfig(baseUrl: string): string {
     `base_url = ${tomlString(baseUrl)}`,
     `model_catalog_url = ${tomlString(`${baseUrl}/models`)}`,
     `wire_api = "responses"`,
+    ...(responsesWebsocket ? ["supports_websockets = true"] : []),
     `env_key = ${tomlString(AGENT_ACCESS_API_KEY_ENV)}`,
   ].join("\n");
 }

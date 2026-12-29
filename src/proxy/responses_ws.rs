@@ -6,7 +6,10 @@ use axum::extract::{
     FromRequestParts, WebSocketUpgrade,
     ws::{Message, WebSocket},
 };
-use futures_util::{SinkExt, stream::SplitSink};
+use futures_util::{
+    SinkExt,
+    stream::{FuturesUnordered, SplitSink},
+};
 use serde_json::json;
 use tokio::time::{Instant as WsInstant, sleep_until, timeout};
 
@@ -29,17 +32,187 @@ pub(super) fn probe_response(user_id: Option<String>) -> Response {
     response
 }
 
+type BoundTurn = (DirectBinding, crate::ingress_context::IngressContext);
+
+struct Previous {
+    id_hash: String,
+    model_hash: Option<String>,
+    binding: DirectBinding,
+}
+
 #[derive(Clone)]
-pub(super) struct Turn(pub(super) Option<DirectBinding>);
+pub(super) struct Turn {
+    pub(super) expected: Option<DirectBinding>,
+    pub(super) parent: bool,
+    connection: String,
+    number: u64,
+    timing: Arc<StdMutex<responses_trace::Timing>>,
+    target: Arc<StdMutex<Option<BoundTurn>>>,
+}
+
+impl Turn {
+    #[cfg(test)]
+    pub(super) fn first() -> Self {
+        Self {
+            expected: None,
+            parent: false,
+            connection: "test".into(),
+            number: 1,
+            timing: Default::default(),
+            target: Default::default(),
+        }
+    }
+
+    pub(super) fn transport(&self, value: &HeaderValue) {
+        let transport = match value.as_bytes() {
+            b"ws_new" => "ws_new",
+            b"ws_reused" => "ws_reused",
+            b"ws_delta" => "ws_delta",
+            b"http_fallback" => "http_fallback",
+            b"http_timeout" => "http_timeout",
+            b"http_cooldown" => "http_cooldown",
+            b"http_size" => "http_size",
+            b"http_bridge" => "http_bridge",
+            b"http_capacity" => "http_capacity",
+            _ => return,
+        };
+        self.timing.lock().unwrap().transport = Some(transport);
+    }
+
+    fn finish(&self, proxy: &ProxyRegistry) {
+        if let Some((binding, ctx)) = self.target.lock().unwrap().as_ref() {
+            proxy.responses_traces.record(
+                &binding.0,
+                &ctx.request_id,
+                self.timing.lock().unwrap().clone(),
+            );
+        }
+    }
+
+    pub(super) fn pinned(&self) -> Option<&str> {
+        self.expected.as_ref().map(|v| v.0.as_str())
+    }
+
+    pub(super) fn bind(
+        &self,
+        route: &RouteEntry,
+        ctx: &mut crate::ingress_context::IngressContext,
+    ) {
+        let Some(binding) = DirectBinding::from_route(route) else {
+            return;
+        };
+        if route.transport.responses_session.load(Ordering::Acquire)
+            && ctx.user_email.is_some()
+            && ctx.token_market.is_none()
+        {
+            ctx.responses_session = Some(crate::ingress_context::ResponsesSession {
+                connection: self.connection.clone(),
+                turn: self.number,
+                generation: route.generation,
+                interrupt_request: None,
+            });
+        }
+        *self.target.lock().unwrap() = Some((binding, ctx.clone()));
+    }
+
+    async fn interrupt(&self, state: &ServerState, id: String) -> String {
+        let reply = timeout(Duration::from_secs(32), self.control(state, &id)).await;
+        let code = match reply {
+            Ok(Ok(text)) => return text,
+            Ok(Err(code)) => code,
+            Err(_) => "interrupt_acknowledgement_missing",
+        };
+        json!({"type":"response.interrupt.failed","response_id":id,"error":{"code":code,"source":"proxy","message":code}}).to_string()
+    }
+
+    async fn control(&self, state: &ServerState, id: &str) -> Result<String, &'static str> {
+        use crate::ingress_context as ingress;
+        const UNSUPPORTED: &str = "interrupt_not_supported";
+        const FAILED: &str = "interrupt_acknowledgement_missing";
+        let (binding, mut ctx) = self.target.lock().unwrap().clone().ok_or(UNSUPPORTED)?;
+        let session = ctx.responses_session.as_mut().ok_or(UNSUPPORTED)?;
+        let route = state
+            .proxy
+            .route_by_share_id(&binding.0)
+            .await
+            .ok_or(FAILED)?;
+        if DirectBinding::from_route(&route).as_ref() != Some(&binding)
+            || !route.transport.responses_session.load(Ordering::Acquire)
+        {
+            return Err(FAILED);
+        }
+        let _guard = route.acquire();
+        let secret = state
+            .store
+            .ingress_control_secret(&binding.1, Some(&binding.0))
+            .await
+            .map_err(|_| FAILED)?
+            .ok_or(FAILED)?;
+        let body = json!({"response_id":id}).to_string();
+        session.interrupt_request = Some(std::mem::replace(
+            &mut ctx.request_id,
+            Uuid::new_v4().to_string(),
+        ));
+        ctx.issued_at_ms = Utc::now().timestamp_millis();
+        ctx.path_and_query = ingress::WS_INTERRUPT.into();
+        ctx.body_sha256 = ingress::body_sha256_hex(body.as_bytes());
+        let signed = ingress::sign(ctx, &secret).map_err(|_| FAILED)?;
+        let mut response = state
+            .proxy_http
+            .post(format!("http://{}{}", route.backend, ingress::WS_INTERRUPT))
+            .header(ingress::INGRESS_CONTEXT_HEADER, signed.encoded_context)
+            .header(ingress::INGRESS_SIGNATURE_HEADER, signed.signature)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| FAILED)?;
+        if !response.status().is_success() {
+            return Err(if response.status() == StatusCode::CONFLICT {
+                UNSUPPORTED
+            } else {
+                FAILED
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
+            if bytes.len().saturating_add(chunk.len()) > 16 * 1024 {
+                return Err(FAILED);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let ack: Value = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
+        if ack["response_id"] != id
+            || !matches!(
+                ack["type"].as_str(),
+                Some("response.interrupt.accepted" | "response.interrupt.failed")
+            )
+            || ack.get("sequence_number").is_some_and(|n| !n.is_u64())
+            || (ack["type"] == "response.interrupt.accepted" && !ack["error"].is_null())
+            || (ack["type"] == "response.interrupt.failed" && !ack["error"].is_object())
+            || !ack.as_object().is_some_and(|v| {
+                v.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "type" | "response_id" | "sequence_number" | "error"
+                    )
+                })
+            })
+        {
+            return Err(FAILED);
+        }
+        Ok(ack.to_string())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct DirectBinding(String, String);
-
+pub(super) struct DirectBinding(String, String, u64);
 impl DirectBinding {
     pub(super) fn from_route(route: &RouteEntry) -> Option<Self> {
         Some(Self(
             route.share_id()?.into(),
             route.installation_id()?.into(),
+            route.generation,
         ))
     }
 }
@@ -76,14 +249,20 @@ impl Session {
         context.finish(response)
     }
 
-    fn turn(&self, body: Vec<u8>) -> impl Stream<Item = (String, bool)> + '_ {
+    fn turn(
+        &self,
+        body: Vec<u8>,
+        turn: Turn,
+    ) -> impl Stream<Item = (String, bool, Option<String>)> + '_ {
         async_stream::stream! {
             let mut req = Request::new(Body::from(body));
             *req.method_mut() = axum::http::Method::POST;
             *req.uri_mut() = self.uri.clone();
             *req.headers_mut() = self.headers.clone();
-            req.extensions_mut().insert(Turn(self.direct.clone()));
+            let start = Instant::now();
+            req.extensions_mut().insert(turn.clone());
             let response = self.dispatch(req).await;
+            turn.timing.lock().unwrap().headers_ms = Some(start.elapsed().as_millis() as u64);
             let status = response.status();
             if !status.is_success() {
                 let detail = axum::body::to_bytes(response.into_body(), 64 * 1024)
@@ -98,24 +277,32 @@ impl Session {
                 {
                     event["error"] = e.clone();
                 }
-                yield (event.to_string(), true);
+                if status.is_server_error() && turn.target.lock().unwrap().is_some() {
+                    if event["error"]["code"] == "request_failed" {
+                        event["error"]["code"] = json!("response_outcome_unknown");
+                        event["error"]["message"] = json!("The upstream may have processed this request. Check usage before retrying.");
+                    }
+                    // Preserve the Client's precise error code if available.
+                    event["error"]["retryable"] = json!(false);
+                }
+                yield (event.to_string(), true, None);
                 return;
             }
             if !is_event_stream_response(response.headers()) {
-                yield (error(502, "expected_responses_stream").to_string(), true);
+                yield (error(502, "expected_responses_stream").to_string(), true, None);
                 return;
             }
             let mut stream = response.into_body().into_data_stream();
             let memory = self.state.config.proxy_stream.request_memory_budget_bytes();
             let budget = &self.state.proxy.request_body_budget;
             let Ok(mut buffer) = Buffer::new(budget, 0, memory) else {
-                yield (error(503, "responses_buffer_limit").to_string(), true);
+                yield (error(503, "responses_buffer_limit").to_string(), true, None);
                 return;
             };
             let mut scan = 0;
             while let Some(Ok(chunk)) = stream.next().await {
                 if buffer.append(&chunk, MAX_EVENT, memory).is_err() {
-                    yield (error(503, "responses_buffer_limit").to_string(), true);
+                    yield (error(503, "responses_buffer_limit").to_string(), true, None);
                     return;
                 }
                 let mut consumed = 0;
@@ -123,13 +310,29 @@ impl Session {
                     crate::proxy_stream::next_event_boundary(buffer.as_ref(), scan)
                 {
                     let Ok(event) = frame(&buffer.as_ref()[consumed..end]) else {
-                        yield (error(502, "invalid_responses_stream").to_string(), true);
+                        yield (error(502, "invalid_responses_stream").to_string(), true, None);
                         return;
                     };
                     consumed = end + sep;
                     scan = consumed;
-                    if let Some((text, terminal)) = event {
-                        yield (text, terminal);
+                    if let Some((text, terminal, kind, id)) = event {
+                        {
+                            let elapsed = start.elapsed().as_millis() as u64;
+                            let mut timing = turn.timing.lock().unwrap();
+                            if kind == "response.created" {
+                                timing.created_ms.get_or_insert(elapsed);
+                            }
+                            if matches!(kind.as_str(),
+                                "response.output_text.delta" | "response.function_call_arguments.delta"
+                                | "response.custom_tool_call_input.delta"
+                            ) {
+                                timing.content_ms.get_or_insert(elapsed);
+                            }
+                            if terminal {
+                                timing.terminal_ms = Some(elapsed);
+                            }
+                        }
+                        yield (text, terminal, id);
                         if terminal {
                             return;
                         }
@@ -138,12 +341,18 @@ impl Session {
                 buffer.discard_prefix(consumed);
                 scan = buffer.as_ref().len().saturating_sub(3);
             }
-            yield (error(502, "incomplete_responses_stream").to_string(), true);
+            let mut event = error(502, "incomplete_responses_stream");
+            event["error"]["message"] = json!("Stream interrupted. The request may have incurred usage. Check before retrying.");
+            event["error"]["retryable"] = json!(false);
+            yield (event.to_string(), true, None);
         }
     }
 
     async fn run(self, socket: WebSocket) -> Result<(), ()> {
         let (mut writer, mut reader) = socket.split();
+        let connection = Uuid::new_v4().simple().to_string();
+        let mut number = 0u64;
+        let mut previous: Option<Previous> = None;
         let mut warm: Option<(String, Value, Lease)> = None;
         let idle = Duration::from_secs(
             self.state
@@ -285,13 +494,27 @@ impl Session {
                 .as_str()
                 .is_some_and(|id| id.starts_with("resp_warm_"))
             {
-                let mut event = error(409, "previous_response_not_found");
-                event["error"]["param"] = "previous_response_id".into();
-                send(&mut writer, event.to_string()).await?;
+                send(&mut writer, missing_parent()).await?;
                 continue;
             }
             body.as_object_mut().unwrap().remove("generate");
             body["stream"] = true.into();
+            let digest = |s: &str| crate::ingress_context::body_sha256_hex(s.as_bytes());
+            let model_hash = body["model"].as_str().map(digest);
+            let parent = match &body["previous_response_id"] {
+                Value::Null => None,
+                Value::String(id) if !id.is_empty() && id.len() <= 512 && id.trim() == id => {
+                    Some(digest(id))
+                }
+                _ => {
+                    send(
+                        &mut writer,
+                        error(400, "invalid_previous_response_id").to_string(),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
             let bytes = serde_json::to_vec(&body).map_err(|_| ())?;
             drop(body);
             drop(lease);
@@ -299,44 +522,149 @@ impl Session {
                 send(&mut writer, error(413, "request_too_large").to_string()).await?;
                 continue;
             }
-            // Keep polling the reader even for a continuously ready stream.
-            // Drop the accepted turn before acknowledging cancellation.
-            let cancelled = {
-                let turn = self.turn(bytes);
-                tokio::pin!(turn);
-                loop {
-                    tokio::select! {
-                        _ = ping.tick() => write(&mut writer, Message::Ping(Vec::new())).await?,
-                        event = turn.next() => {
-                            let Some((text, terminal)) = event else { break false };
-                            send(&mut writer, text).await?;
-                            if terminal {
-                                break false;
+            let binding = if let Some(parent) = parent.as_deref() {
+                match previous.as_ref() {
+                    Some(prior)
+                        if prior.id_hash == parent
+                            && (model_hash.is_none() || prior.model_hash == model_hash) =>
+                    {
+                        Some(prior.binding.clone())
+                    }
+                    // A direct Share has an authenticated target at upgrade.
+                    // The unified endpoint has no safe destination until a
+                    // successful create on this connection supplies one.
+                    None if number == 0 && !self.unified => self.direct.clone(),
+                    _ => {
+                        send(&mut writer, missing_parent()).await?;
+                        continue;
+                    }
+                }
+            } else {
+                self.direct.clone()
+            };
+            let model_hash = model_hash.or_else(|| {
+                previous
+                    .take()
+                    .filter(|_| parent.is_some())
+                    .and_then(|p| p.model_hash)
+            });
+            previous = None;
+            number += 1;
+            let turn = Turn {
+                expected: binding,
+                parent: parent.is_some(),
+                connection: connection.clone(),
+                number,
+                target: Default::default(),
+                timing: Default::default(),
+            };
+            let mut active_id: Option<String> = None;
+            let mut interrupt_sent = false;
+            let mut interrupts = FuturesUnordered::new();
+            let mut terminal = false;
+            let mut stream = Box::pin(self.turn(bytes, turn.clone()));
+            loop {
+                tokio::select! {
+                    _ = ping.tick() => write(&mut writer, Message::Ping(Vec::new())).await?,
+                    Some(ack) = interrupts.next(), if !interrupts.is_empty() => send(&mut writer, ack).await?,
+                    event = stream.next(), if !terminal => {
+                        let Some((text, done, event_id)) = event else { break };
+                        if let Some(id) = event_id {
+                            if !done {
+                                active_id = Some(id);
+                            } else if !interrupt_sent && active_id.as_deref().is_none_or(|active| active == id)
+                                && let Some((binding, _)) = turn.target.lock().unwrap().as_ref()
+                            {
+                                previous = Some(Previous {
+                                    id_hash: digest(&id),
+                                    model_hash: model_hash.clone(),
+                                    binding: binding.clone(),
+                                });
                             }
-                        },
-                        incoming = reader.next() => {
-                            let cancel = match incoming {
-                                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                                Some(Ok(Message::Text(text))) => is_cancel(text.as_bytes()),
-                                Some(Ok(Message::Binary(bytes))) => is_cancel(&bytes),
-                                _ => return Ok(()),
-                            };
-                            if cancel {
-                                break true;
+                        }
+                        send(&mut writer, text).await?;
+                        terminal = done;
+                    }
+                    incoming = reader.next() => {
+                        let raw = match incoming {
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                            Some(Ok(Message::Text(text))) => text.into_bytes(),
+                            Some(Ok(Message::Binary(bytes))) => bytes,
+                            _ => return Ok(()),
+                        };
+                        let control = decode_control(&raw, active_id.as_deref());
+                        drop(raw);
+                        match control {
+                            Ok(Control::Cancel) if !terminal => {
+                                drop(stream);
+                                send(&mut writer, error(499, "response_cancelled").to_string()).await?;
+                                break;
                             }
-                            // Never queue or replay a concurrent generation.
-                            send(&mut writer, error(409, "response_in_progress").to_string()).await?;
+                            Ok(Control::Interrupt(id)) if !terminal => {
+                                if !interrupt_sent {
+                                    interrupt_sent = true;
+                                    interrupts.push(turn.interrupt(&self.state, id));
+                                }
+                            }
+                            Err(code) => send(&mut writer, error(400, code).to_string()).await?,
+                            _ => send(&mut writer, error(409, "response_in_progress").to_string()).await?,
                         }
                     }
                 }
-            };
-            deadline = WsInstant::now() + idle;
-            if cancelled {
-                send(&mut writer, error(499, "response_cancelled").to_string()).await?;
+                if terminal && interrupts.is_empty() {
+                    break;
+                }
             }
+            turn.finish(&self.state.proxy);
+            deadline = WsInstant::now() + idle;
         }
         Ok(())
     }
+}
+
+enum Control {
+    Cancel,
+    Interrupt(String),
+    Other,
+}
+
+fn decode_control(raw: &[u8], active: Option<&str>) -> Result<Control, &'static str> {
+    if raw.len() > 4096 {
+        return Ok(Control::Other);
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return Ok(Control::Other);
+    };
+    let id = v.get("response_id");
+    match v["type"].as_str() {
+        Some("response.cancel")
+            if id.is_none() || active.is_some_and(|a| v["response_id"] == a) =>
+        {
+            Ok(Control::Cancel)
+        }
+        Some("response.interrupt")
+            if active.is_some_and(|a| v["response_id"] == a)
+                && v["mode"] == "discard_partial_items" =>
+        {
+            Ok(Control::Interrupt(active.unwrap().to_owned()))
+        }
+        Some("response.cancel" | "response.interrupt") => Err("invalid_response_control"),
+        _ => Ok(Control::Other),
+    }
+}
+
+pub(super) fn unavailable() -> Response {
+    (StatusCode::CONFLICT, axum::Json(json!({"error":{
+        "code":"previous_response_not_found", "type":"invalid_request_error",
+        "param":"previous_response_id", "message":"Resend full input without previous_response_id"
+    }}))).into_response()
+}
+
+fn missing_parent() -> String {
+    let mut event = error(409, "previous_response_not_found");
+    event["error"]["message"] = "Resend full input without previous_response_id".into();
+    event["error"]["param"] = "previous_response_id".into();
+    event.to_string()
 }
 
 fn create_payload(mut envelope: Value) -> Option<Value> {
@@ -361,16 +689,8 @@ fn create_payload(mut envelope: Value) -> Option<Value> {
     Some(body)
 }
 
-fn is_cancel(bytes: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Control<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-    }
-    serde_json::from_slice::<Control<'_>>(bytes).is_ok_and(|v| v.kind == "response.cancel")
-}
-
-fn frame(bytes: &[u8]) -> Result<Option<(String, bool)>, ()> {
+type Frame = (String, bool, String, Option<String>);
+fn frame(bytes: &[u8]) -> Result<Option<Frame>, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     let data = text
         .lines()
@@ -384,9 +704,25 @@ fn frame(bytes: &[u8]) -> Result<Option<(String, bool)>, ()> {
     struct Event {
         #[serde(rename = "type")]
         kind: String,
+        #[serde(default)]
+        response: Option<Id>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Id {
+        id: Option<String>,
+        status: Option<String>,
     }
     let event: Event = serde_json::from_str(&data).map_err(|_| ())?;
     let kind = event.kind.as_str();
+    let id = event
+        .response
+        .filter(|r| {
+            kind == "response.created"
+                || kind == "response.completed"
+                    && r.status.as_deref().is_none_or(|s| s == "completed")
+        })
+        .and_then(|r| r.id)
+        .filter(|s| !s.is_empty() && s.len() <= 512 && s.trim() == s);
     Ok(Some((
         data,
         matches!(
@@ -398,6 +734,8 @@ fn frame(bytes: &[u8]) -> Result<Option<(String, bool)>, ()> {
                 | "response.canceled"
                 | "error"
         ),
+        event.kind,
+        id,
     )))
 }
 
@@ -537,13 +875,18 @@ pub(super) async fn upgrade(
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    upgrade
+    let mut response = upgrade
         .max_frame_size(limit)
         .max_message_size(limit)
         .on_upgrade(move |socket| async move {
             let _slots = (slot, user_slot);
             let _ = session.run(socket).await;
-        })
+        });
+    response.headers_mut().insert(
+        "x-codex-websocket-max-message-bytes",
+        HeaderValue::from_str(&limit.to_string()).unwrap(),
+    );
+    response
 }
 
 #[cfg(test)]
@@ -560,8 +903,14 @@ mod tests {
             .is_none()
         );
         assert!(create_payload(json!({"type":"response.create","generate":"false"})).is_none());
-        assert!(is_cancel(br#"{"type":"response.cancel"}"#));
-        assert!(!is_cancel(br#"{"type":"response.create"}"#));
+        assert!(matches!(
+            decode_control(br#"{"type":"response.cancel"}"#, None),
+            Ok(Control::Cancel)
+        ));
+        assert!(matches!(
+            decode_control(br#"{"type":"response.create"}"#, None),
+            Ok(Control::Other)
+        ));
     }
 
     #[test]

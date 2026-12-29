@@ -719,6 +719,10 @@ pub fn router(state: ServerState) -> Router {
             post(crate::proxy::diagnostic::issue).delete(crate::proxy::diagnostic::revoke),
         )
         .route(
+            "/v1/shares/:share_id/responses-websocket",
+            get(share_responses_websocket),
+        )
+        .route(
             "/v1/shares/:share_id/request-logs",
             get(list_share_request_logs),
         )
@@ -1974,6 +1978,7 @@ async fn client_upgrade_target(
     let owner_email = session_email.trim().to_ascii_lowercase();
     let ingress = crate::ingress_context::sign(
         crate::ingress_context::IngressContext {
+            responses_session: None,
             tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
@@ -2842,6 +2847,7 @@ async fn share_api_request_logs(
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(ShareRequestLogsResponse {
+            responses_timings: state.proxy.responses_timings(share_id, &page.logs),
             logs: page.logs,
             next_cursor: page.next_cursor,
             has_more: page.has_more,
@@ -11342,6 +11348,8 @@ struct ShareRequestLogsQuery {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareRequestLogsResponse {
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    responses_timings: std::collections::HashMap<String, crate::proxy::responses_trace::Timing>,
     logs: Vec<ShareRequestLogEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
@@ -12268,6 +12276,7 @@ async fn list_share_request_logs(
         visibility.mask(&mut log.user_email);
     }
     Ok(Json(ShareRequestLogsResponse {
+        responses_timings: state.proxy.responses_timings(&share_id, &page.logs),
         logs: page.logs,
         next_cursor: page.next_cursor,
         has_more: page.has_more,
@@ -12562,6 +12571,34 @@ async fn zen_observations(
         .zen_observations(&state.config, &share_id, &actor, query)
         .await?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
+}
+
+async fn share_responses_websocket(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let email = require_user_email(&state, &headers, "share:read").await?;
+    let share = state
+        .store
+        .get_share_for_test(&id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("share not found".into()))?;
+    state.store.ensure_not_blocked(&id, &email).await?;
+    if !share.can_test_connection(&email) && !state.dynamic.read().await.is_admin(&email) {
+        return Err(AppError::Forbidden("Share access required".into()));
+    }
+    let provider = if share_model_probe_app_enabled(&share, "codex") {
+        crate::proxy::responses_trace::provider(&state, &id)
+            .await
+            .filter(|p| share.bindings.get("codex") == Some(p))
+    } else {
+        None
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({"providerId":provider})),
+    ))
 }
 
 async fn test_share_connection(
