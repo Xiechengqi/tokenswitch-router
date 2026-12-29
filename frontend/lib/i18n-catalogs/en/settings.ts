@@ -563,6 +563,8 @@ export default {
  "settings.marketFinance.blocker.credited_topup_missing_evidence": "Credited top-up is missing receipt or wallet evidence",
  "settings.marketFinance.case.client_termination_evidence_mismatch": "Client settlement and ledger differ",
  "settings.marketFinance.case.client_termination_orphan_journal": "Client payment has no rental exit record",
+ "settings.marketFinance.case.client_cover_mismatch": "Client downtime payment to the seller doesn’t match the ledger",
+ "settings.marketFinance.case.client_cover_orphan_journal": "Client downtime payment has no matching service hour",
  "settings.marketFinance.case.commission_evidence_mismatch": "Service fee doesn’t match the ledger",
  "settings.marketFinance.case.commission_orphan_journal": "Service fee has no matching earnings",
  "settings.marketFinance.case.contract_requires_review": "Contract needs review",

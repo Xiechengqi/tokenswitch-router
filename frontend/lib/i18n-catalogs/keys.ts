@@ -6652,6 +6652,8 @@ export type MessageKey =
   | "settings.marketFinance.blocker.credited_topup_missing_evidence"
   | "settings.marketFinance.case.client_termination_evidence_mismatch"
   | "settings.marketFinance.case.client_termination_orphan_journal"
+  | "settings.marketFinance.case.client_cover_mismatch"
+  | "settings.marketFinance.case.client_cover_orphan_journal"
   | "settings.marketFinance.case.commission_evidence_mismatch"
   | "settings.marketFinance.case.commission_orphan_journal"
   | "settings.marketFinance.case.contract_requires_review"

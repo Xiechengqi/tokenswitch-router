@@ -563,6 +563,8 @@ export default {
  "settings.marketFinance.blocker.credited_topup_missing_evidence": "已入账充值缺少回执或钱包凭证",
  "settings.marketFinance.case.client_termination_evidence_mismatch": "Client 退租结算和流水对不上",
  "settings.marketFinance.case.client_termination_orphan_journal": "Client 退租流水找不到退租记录",
+ "settings.marketFinance.case.client_cover_mismatch": "Client 停机补偿和流水对不上",
+ "settings.marketFinance.case.client_cover_orphan_journal": "Client 停机补偿流水找不到对应的服务小时",
  "settings.marketFinance.case.commission_evidence_mismatch": "服务费和流水对不上",
  "settings.marketFinance.case.commission_orphan_journal": "服务费流水找不到收入记录",
  "settings.marketFinance.case.contract_requires_review": "合约需要核对",
