@@ -418,7 +418,6 @@ pub trait ClientNotificationStore: Clone + Send + Sync + 'static {
     async fn reconcile_client_notification_events(
         &self,
         policy: &ClientNotificationPolicy,
-        now: DateTime<Utc>,
     ) -> Result<NotificationReconcileStats, AppError>;
 
     async fn aggregate_client_notification_batches(
@@ -586,9 +585,8 @@ impl ClientNotificationStore for AppStore {
     async fn reconcile_client_notification_events(
         &self,
         policy: &ClientNotificationPolicy,
-        now: DateTime<Utc>,
     ) -> Result<NotificationReconcileStats, AppError> {
-        AppStore::reconcile_client_notification_events(self, policy, now).await
+        self.reconcile_client_presence(policy, Utc::now).await
     }
 
     async fn aggregate_client_notification_batches(
@@ -1329,11 +1327,8 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
     worker_id: &str,
     reconcile_presence: bool,
 ) -> Result<(), AppError> {
-    let now = Utc::now();
     if reconcile_presence {
-        let reconciled = store
-            .reconcile_client_notification_events(policy, now)
-            .await?;
+        let reconciled = store.reconcile_client_notification_events(policy).await?;
         if reconciled.has_activity() {
             info!(
                 enabled = policy.enabled,
@@ -1354,7 +1349,7 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
     }
 
     let aggregated = store
-        .aggregate_client_notification_batches(policy, template, now)
+        .aggregate_client_notification_batches(policy, template, Utc::now())
         .await?;
     if aggregated.has_activity() {
         info!(
@@ -2804,7 +2799,6 @@ pub(crate) mod tests {
         async fn reconcile_client_notification_events(
             &self,
             _policy: &ClientNotificationPolicy,
-            _now: DateTime<Utc>,
         ) -> Result<NotificationReconcileStats, AppError> {
             Ok(NotificationReconcileStats::default())
         }
