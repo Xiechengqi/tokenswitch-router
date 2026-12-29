@@ -112,7 +112,7 @@ fn events_tx(
     let cte = "WITH events AS (
         SELECT 'r:'||id AS id,kind AS action,NULL AS actor_email,
           strftime('%Y-%m-%dT%H:%M:%fZ',recorded_at,'unixepoch') AS at,NULL AS note,occurrences
-        FROM online_client_events WHERE lease_id=?1
+        FROM online_client_events WHERE lease_id=?1 AND kind!='probe_skipped'
         UNION ALL SELECT 't:'||id,action,NULL,strftime('%Y-%m-%dT%H:%M:%fZ',created_at),
           CASE WHEN action IN ('provider_waiver','owner_decision','provider_response','buyer_withdrawal','timeout_waiver')
                     AND json_valid(detail_json) THEN json_extract(detail_json,'$.note') END,1

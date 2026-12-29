@@ -247,7 +247,8 @@ Router 将结果写入 `online_client_listings.check_json` 的 `$.aiReach`。每
 - 供给视图把 Share 占用记为 `share_in_use`，优先级直接高于 `available`、低于占用、暂停、离线、升级、切换、待升级和未知故障；它不是空闲库存。任一未结束的按日、整租、试用或拼团订阅，或未释放的旧车位都会进入该状态，全部结束后无需人工操作即恢复可租。只有卖家库存和上架预检返回 `shareUse`（买家总数及各 Share 的买家数、截止日和是否还能续订）；商店对买家只按普通不可租处理，不披露原因或买家信息。谁先成交谁优先：已有这些订阅时不能上架或成交整台 Client，已有未释放 Client 租约（包括 `starting`）时不能新卖、试用或绑定拼团。
 - Router 定时检查已上架或租用中的 Client 的控制通道及工作区。每五分钟窗口内的调度带有抖动。空闲挂售的 Client 离线后重新连上隧道时，Router 会立即重查，但离上次检查至少 30 秒。已租出的 Client 仍按原计划检查。
 - 每 5 分钟记录一个探测时段。一个完整 UTC 小时含 12 个时段，其中 10 个成功即计为可用。首尾部分小时按相同比例计算。服务在某个时段中途开始或结束、而该时段带随机偏移的探测落在窗口之外时，该时段不计入分母，避免卖家因探测时机损失最后不满一小时的收益。
-- 按小时结算的规则不变（不可用的小时不计供应商收益，相应费用退回平台余额），依据改为探测记录。
+- 付费月租不可用的小时照常全额退回买家余额。停机前最后一次探测正常时，整段缺失的探测和 Router 启动后 5 分钟内的失败探测计为平台原因。加上这些次数后达到同一可用门槛，平台在退款时一次性补给卖家该小时按本期费率扣除佣金后的净额。补偿立即可用，平台不收佣金。未达门槛不补，已结算的小时不追补。
+- Buyers still get a full refund for each unavailable hour of paid monthly rent. If the last check before downtime passed, the platform counts missing checks in full slots and failed checks in the first five minutes after Router restarts. If these checks bring the hour up to the same threshold, the platform credits the seller once, alongside the refund. The credit equals the usual net rent at the period’s fixed commission rate. It is available immediately and carries no fee. Hours below the threshold and previously settled hours receive no credit.
 - 租户发起维护时的停机照常计入可用性。
 - 卖家和使用中租约的租户在卡片出口行看到完整出口 IP。其他人看到 IPv4 的前三段（如 `192.0.2.xx`）或 IPv6 的 `/64` 网段，IPv4 映射地址按 IPv4 处理，无法解析的地址留空。非卖家看到的设备名使用 `client-<installation 前 8 个字母或数字>`。[地址处理](../../src/store.rs) · [网络详情](../../frontend/components/dashboard/client-market/online-shop.tsx)
 - 当前页面只请求在线率、观测覆盖和运行时长等选购数据。旧版页面仍可通过原列表请求取得过去 24 个完整 UTC 小时的可用小时数，详见 §9.1。[列表 API](../../src/online_client_market.rs) · [市场探测与对账](../../src/online_client_market/reconcile.rs)

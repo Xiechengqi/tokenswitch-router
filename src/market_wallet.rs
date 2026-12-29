@@ -936,6 +936,32 @@ pub(crate) fn credit_daily_cover_tx(
     )
 }
 
+pub(crate) fn credit_client_cover_tx(
+    conn: &Connection,
+    seller: &str,
+    units: i64,
+    segment: &str,
+    now: &str,
+) -> Result<JournalResult, AppError> {
+    if units <= 0 {
+        return Err(AppError::Internal("invalid Client cover".into()));
+    }
+    post_wallet_credit_tx(
+        conn,
+        seller,
+        Posting {
+            kind: "owner_loss",
+            subject_id: "owner",
+            signed_units: units,
+        },
+        "monthly_segment",
+        segment,
+        "platform_cover",
+        &format!("{seller}:{units}:owner_loss:owner"),
+        now,
+    )
+}
+
 fn post_wallet_credit_tx(
     conn: &Connection,
     user_id: &str,
