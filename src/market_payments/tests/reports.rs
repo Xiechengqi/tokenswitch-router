@@ -127,6 +127,11 @@ fn a_report_only_wakes_lookup_and_real_confirmation_credits_once() {
 fn pending_limit_does_not_block_edits_and_edits_do_not_repeat_alerts() {
     let c = orders(6);
     c.execute(
+        "INSERT INTO users(id,email_normalized,created_at,last_login_at) VALUES('buyer','payer@example.org',?1,?1)",
+        params![now()],
+    )
+    .unwrap();
+    c.execute(
         "UPDATE market_topup_orders SET status='review_required' WHERE id='5'",
         [],
     )
@@ -142,6 +147,15 @@ fn pending_limit_does_not_block_edits_and_edits_do_not_repeat_alerts() {
         count(
             &c,
             "SELECT count(*) FROM operator_alert_signal_outbox WHERE kind='market_topup_payment_reported' AND transition='firing'"
+        ),
+        5
+    );
+    // The owner sees who paid, not an internal ID.
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM operator_alert_signal_outbox WHERE kind='market_topup_payment_reported'
+             AND details_json LIKE '%payer@example.org%'"
         ),
         5
     );

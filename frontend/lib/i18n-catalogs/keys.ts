@@ -6703,6 +6703,8 @@ export type MessageKey =
   | "settings.marketFinance.topupRecovery.fullyReversed"
   | "settings.marketFinance.topupRecovery.gatewayDeadline"
   | "settings.marketFinance.topupRecovery.gatewayId"
+  | "settings.marketFinance.topupRecovery.gatewayUnpaid"
+  | "settings.marketFinance.topupRecovery.hashDiffers"
   | "settings.marketFinance.topupRecovery.identifiers"
   | "settings.marketFinance.topupRecovery.incoming"
   | "settings.marketFinance.topupRecovery.inspect"

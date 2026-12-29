@@ -167,13 +167,20 @@ pub(super) fn submit_tx(
     }
     if pending.is_none() {
         let amount = order.amount_minor;
+        let buyer: String = c
+            .query_row(
+                "SELECT COALESCE((SELECT email_normalized FROM users WHERE id=?1),?1)",
+                params![user],
+                |r| r.get(0),
+            )
+            .map_err(db_error("read payment report buyer"))?;
         enqueue_owner_signal_tx(
             c,
             "topup_payment_reported",
             "topup",
             id,
             json!({
-                "buyer":user,"orderId":id,"amount":format!("${}.{:02}",amount/100,amount%100),
+                "buyer":buyer,"orderId":id,"amount":format!("${}.{:02}",amount/100,amount%100),
                 "channel":if alipay {"PerPay"} else {"DujiaoPay"},
                 "gatewayKind":if alipay {"perpay"} else {"dujiaopay"}
             }),

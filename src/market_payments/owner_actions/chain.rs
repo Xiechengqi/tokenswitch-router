@@ -109,10 +109,14 @@ pub(super) fn resolve_tx(
         && g.settled_amount
             .as_deref()
             .is_some_and(valid_positive_decimal);
-    if order.status != "review_required"
-        || !(g.status == "paid" || terminal)
-        || !reviewable_tx(conn, id)?
-    {
+    if g.status != "paid" && !terminal {
+        return Err(AppError::coded_conflict(
+            "topup_gateway_unpaid",
+            "DujiaoPay has not matched a payment to this order.",
+            json!({}),
+        ));
+    }
+    if order.status != "review_required" || !reviewable_tx(conn, id)? {
         return Err(AppError::Conflict(
             "this top-up has no reviewable payment".into(),
         ));

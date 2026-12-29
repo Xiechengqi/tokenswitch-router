@@ -59,7 +59,12 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
   const openId = selected?.id;
   const detailsRef = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
-    if (openId) detailsRef.current?.scrollIntoView({ block: "nearest" });
+    if (!openId) return;
+    detailsRef.current?.scrollIntoView({ block: "nearest" });
+    // Also runs for an order opened from a link, not only from "Inspect".
+    setGatewayId(selected?.gatewayOrderId ?? "");
+    void loadObservations(openId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openId]);
   const manualReferenceValid = /^[A-Za-z0-9_.:/-]{8,128}$/.test(manualReference.trim());
   const canSubmit = !!preview?.canRecover && (!preview.requiresManualReference || (manualReferenceValid && manualChecked));
@@ -122,13 +127,11 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
 
   const select = (item: MarketFinanceTopup) => {
     setSelectedId(item.id);
-    setGatewayId(item.gatewayOrderId ?? "");
     setManualReference("");
     setManualChecked(false);
     setPreview(null);
     setError("");
     setNotice("");
-    void loadObservations(item.id);
   };
 
   const loadObservations = async (id: string, cursor?: string) => {

@@ -471,3 +471,27 @@ fn later_gateway_refund_reaches_the_credited_order() {
         );
     }
 }
+
+#[test]
+fn refusals_tell_the_owner_what_to_fix_at_the_gateway() {
+    let c = crate::test_support::database().unwrap();
+    let mut g = setup(&c, "gateway_terminal_payment_evidence");
+    let code = |g: &GatewayOrder| {
+        run(&c, g, &credit_request(true))
+            .err()
+            .and_then(|e| e.code())
+    };
+    let hash = g.tx_id.take();
+    g.status = "expired".into();
+    g.settled_amount = None;
+    assert_eq!(code(&g), Some("topup_gateway_unpaid"));
+    // The owner matched the transfer in the DujiaoPay console.
+    g.status = "paid".into();
+    g.paid_source = Some("merchant_claim".into());
+    g.settled_amount = Some("10.0003".into());
+    g.tx_id = Some("othertransfer0001".into());
+    assert_eq!(code(&g), Some("topup_hash_differs"));
+    g.tx_id = hash;
+    assert_eq!(code(&g), None);
+    check(&c, 0);
+}

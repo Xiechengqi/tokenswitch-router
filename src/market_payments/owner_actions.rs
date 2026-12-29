@@ -222,8 +222,10 @@ fn apply_manual_credit_tx(
         .clone()
         .unwrap_or_else(|| input.tx_hash.clone());
     if tx_hash != input.tx_hash {
-        return Err(AppError::Conflict(
-            "transfer hash differs from the gateway's recorded hash".into(),
+        return Err(AppError::coded_conflict(
+            "topup_hash_differs",
+            "The transfer hash differs from the one DujiaoPay recorded.",
+            serde_json::json!({"recorded": tx_hash}),
         ));
     }
     let receipt_fingerprint =

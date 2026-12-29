@@ -16,6 +16,8 @@ export function ownerErrorText(t: Translate, cause: unknown) {
   if (cause instanceof ApiError) {
     if (cause.status === 429 && /password/i.test(cause.message)) return t("auth.password.rateLimited");
     switch (cause.code) {
+      case "topup_gateway_unpaid": return t("settings.marketFinance.topupRecovery.gatewayUnpaid");
+      case "topup_hash_differs": return t("settings.marketFinance.topupRecovery.hashDiffers", { hash: String(cause.details?.recorded ?? "—") });
       case "topup_refund_unconfirmed": return t("settings.marketFinance.topupRecovery.unconfirmed");
       case "topup_refund_incoming": return t("settings.marketFinance.topupRecovery.incoming");
       case "topup_refund_exceeds_remaining": return t("settings.marketFinance.topupRecovery.exceedsRemaining");

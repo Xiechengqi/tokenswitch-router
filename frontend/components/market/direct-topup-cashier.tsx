@@ -540,7 +540,8 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
         </section>
       )}
 
-      <footer className="relative flex flex-wrap items-center justify-between gap-3 border-t border-border pt-5">
+      {/* "Status is final" would contradict the "Already paid?" form. */}
+      {closed && order.canReportPayment && reportState(order) !== "pending" ? null : <footer className="relative flex flex-wrap items-center justify-between gap-3 border-t border-border pt-5">
         <StatusLine view={view} />
         <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
           {payable ? (
@@ -550,7 +551,7 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
           ) : null}
           {canCancel(view) ? <CancelPayment order={order} onCancelled={view.acceptOrder} /> : null}
         </div>
-      </footer>
+      </footer>}
     </main>
   );
 }

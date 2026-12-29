@@ -829,6 +829,8 @@ export default {
  "settings.marketFinance.topupRecovery.fullyReversed": "已全部冲正",
  "settings.marketFinance.topupRecovery.gatewayDeadline": "网关截止时间：{time}",
  "settings.marketFinance.topupRecovery.gatewayId": "DujiaoPay 订单 ID",
+ "settings.marketFinance.topupRecovery.gatewayUnpaid": "DujiaoPay 还没把付款对上这一单。先在 DujiaoPay 后台认款，再回来预览。",
+ "settings.marketFinance.topupRecovery.hashDiffers": "DujiaoPay 记录的哈希不一样：{hash}。核对后改填这个。",
  "settings.marketFinance.topupRecovery.identifiers": "订单标识",
  "settings.marketFinance.topupRecovery.incoming": "这是收款编号，请填退款那笔的编号。",
  "settings.marketFinance.topupRecovery.inspect": "核对",
