@@ -1,0 +1,280 @@
+use super::*;
+use crate::notifications::{ClientNotificationPolicy, NotificationTemplateContext};
+use crate::store::{
+    get_installation, materialize_offline_events_before_cleanup_tx,
+    record_installation_heartbeat_presence, tests::test_config,
+};
+use chrono::Duration;
+
+fn entry(failing: bool, at: i64) -> Evidence {
+    Evidence {
+        entry_since: failing.then_some(at),
+        entry_end: if failing { 0 } else { at },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_interruptions_advance_the_floor_and_it_never_moves_back() {
+    let healthy = State::default().advance(80, Evidence::default(), 3, 0);
+    assert_eq!(healthy.presence_floor, 0);
+    let down = healthy.advance(110, entry(true, 100), 3, 0);
+    assert_eq!(down.presence_floor, 110);
+    let up = down.advance(150, entry(false, 135), 3, 0);
+    assert_eq!(up.presence_floor, 135);
+    // The same recovery never grants a second grace period.
+    assert_eq!(up.advance(900, entry(false, 135), 3, 0).presence_floor, 135);
+    let mut db = Evidence {
+        database_stuck: true,
+        ..entry(true, 160)
+    };
+    let stuck = up.advance(210, db, 3, 3);
+    assert_eq!(stuck.presence_floor, 210);
+    db.database_stuck = false;
+    db.database_end = 222;
+    let resumed = stuck.advance(240, db, 3, 3);
+    assert_eq!(resumed.presence_floor, 222);
+    assert_eq!(resumed.advance(900, db, 3, 3).presence_floor, 222);
+    assert_eq!(
+        resumed.advance(190, entry(true, 180), 3, 0).presence_floor,
+        222
+    );
+}
+
+#[test]
+fn clients_that_get_through_disprove_an_ongoing_entry_failure() {
+    let failure = entry(true, 100);
+    let first = State::default().advance(140, failure, 3, 1);
+    assert_eq!(first.presence_floor, 140);
+    assert_eq!(first.advance(160, failure, 2, 1).presence_floor, 160);
+    assert_eq!(first.advance(160, failure, 3, 2).presence_floor, 140);
+    assert_eq!(first.advance(160, failure, 1, 1).presence_floor, 140);
+    // One of three is enough after an hour, but none never is.
+    let floor = |now, heard| first.advance(now, failure, 3, heard).presence_floor;
+    assert_eq!(floor(3699, 1), 3699);
+    assert_eq!(floor(3700, 1), 140);
+    assert_eq!(floor(3700, 0), 3700);
+}
+
+fn at(minute: u32, second: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 29, 17, minute, second)
+        .unwrap()
+}
+
+struct Fixture {
+    store: AppStore,
+    policy: ClientNotificationPolicy,
+    evidence: Arc<Mutex<Evidence>>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let mut store = AppStore::new_in_memory_for_tests().unwrap();
+        let evidence = Arc::new(Mutex::new(Evidence::default()));
+        let sample = evidence.clone();
+        store.presence = Arc::new(Presence {
+            read: Box::new(move || *sample.lock().unwrap()),
+            ..Default::default()
+        });
+        let config = test_config("presence");
+        let policy = ClientNotificationPolicy::for_runtime(&config.client_notifications, &config).0;
+        store
+            .sync_client_notification_runtime(
+                &policy,
+                &NotificationTemplateContext::from_config(&config),
+                at(8, 0),
+            )
+            .await
+            .unwrap();
+        Self {
+            store,
+            policy,
+            evidence,
+        }
+    }
+
+    async fn heartbeat(&self, id: &str, now: DateTime<Utc>) {
+        let conn = self.store.conn.lock().await;
+        conn.execute(
+            "INSERT OR IGNORE INTO installations (
+                 id, public_key, platform, app_version, owner_email, owner_verified_at,
+                 created_at, last_seen_at, client_activated_at, control_secret_b64
+             ) VALUES (?1, ?1, 'linux', '1', 'owner@example.com', ?2, ?2, ?2, ?2, ?1)",
+            params![id, now.to_rfc3339()],
+        )
+        .unwrap();
+        let installation = get_installation(&conn, id).unwrap().unwrap();
+        record_installation_heartbeat_presence(&conn, &installation, now, None).unwrap();
+    }
+
+    async fn scan(&self, now: DateTime<Utc>) -> u64 {
+        let stats = self
+            .store
+            .reconcile_client_notification_events(&self.policy, now)
+            .await
+            .unwrap();
+        assert_eq!(stats.recovered, 0);
+        stats.offline_events
+    }
+
+    async fn assert_quiet(&self, clients: i64) {
+        let conn = self.store.conn.lock().await;
+        let online: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM installation_notification_state
+             WHERE presence_state = 'online' AND offline_episode = 0 AND last_recovered_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(online, clients);
+        for table in [
+            "user_notification_events",
+            "client_notification_events",
+            "operator_alert_signal_outbox",
+            "client_chat_system_outbox",
+            "chat_messages",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    async fn caddy_outage() -> Self {
+        let fixture = Self::new().await;
+        for (id, second) in [("one", 15), ("two", 31), ("three", 57)] {
+            fixture.heartbeat(id, at(9, second)).await;
+        }
+        *fixture.evidence.lock().unwrap() = entry(true, at(10, 6).timestamp());
+        for now in [at(12, 16), at(12, 36), at(13, 16)] {
+            assert_eq!(fixture.scan(now).await, 0);
+        }
+        fixture.assert_quiet(3).await;
+        *fixture.evidence.lock().unwrap() = entry(false, at(13, 26).timestamp());
+        fixture
+    }
+}
+
+#[tokio::test]
+async fn caddy_drill_produces_neither_offline_nor_recovery_notices() {
+    let fixture = Fixture::caddy_outage().await;
+    for minute in 13..=16 {
+        for id in ["one", "two", "three"] {
+            fixture.heartbeat(id, at(minute, 40)).await;
+        }
+        assert_eq!(fixture.scan(at(minute, 56)).await, 0);
+    }
+    fixture.assert_quiet(3).await;
+}
+
+#[tokio::test]
+async fn stopped_client_gets_one_episode_180_seconds_after_entry_recovery() {
+    let fixture = Fixture::caddy_outage().await;
+    for minute in 13..=15 {
+        for id in ["one", "two"] {
+            fixture.heartbeat(id, at(minute, 40)).await;
+        }
+        assert_eq!(fixture.scan(at(minute, 56)).await, 0);
+    }
+    assert_eq!(fixture.scan(at(16, 25)).await, 0);
+    fixture.assert_quiet(3).await;
+    assert_eq!(fixture.scan(at(16, 26)).await, 1);
+    assert_eq!(fixture.scan(at(16, 46)).await, 0);
+    let conn = fixture.store.conn.lock().await;
+    let (count, id, episode, snapshot): (i64, String, i64, String) = conn.query_row(
+        "SELECT COUNT(*), installation_id, episode, snapshot_json FROM client_notification_events",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap();
+    assert_eq!((count, id.as_str(), episode), (1, "three", 1));
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(snapshot["lastHeartbeatAt"], serde_json::json!(at(9, 57)));
+}
+
+#[tokio::test]
+async fn healthy_platform_still_reports_at_the_180_second_boundary() {
+    let fixture = Fixture::new().await;
+    fixture.heartbeat("one", at(9, 15)).await;
+    assert_eq!(fixture.scan(at(12, 14)).await, 0);
+    assert_eq!(fixture.scan(at(12, 15)).await, 1);
+}
+
+#[tokio::test]
+async fn failed_loopback_does_not_hide_a_real_offline_client() {
+    let fixture = Fixture::new().await;
+    for (id, last) in [("one", at(10, 7)), ("two", at(10, 6)), ("three", at(9, 15))] {
+        fixture.heartbeat(id, last).await;
+    }
+    *fixture.evidence.lock().unwrap() = entry(true, at(10, 6).timestamp());
+    assert_eq!(fixture.scan(at(12, 16)).await, 0);
+    for minute in 12..=14 {
+        for id in ["one", "two"] {
+            fixture.heartbeat(id, at(minute, 30)).await;
+        }
+        assert_eq!(fixture.scan(at(minute, 36)).await, 0);
+    }
+    assert_eq!(fixture.scan(at(15, 15)).await, 0);
+    assert_eq!(fixture.scan(at(15, 16)).await, 1);
+}
+
+#[tokio::test]
+async fn queued_scan_reads_both_clock_and_pause_after_acquiring_the_connection() {
+    let fixture = Fixture::new().await;
+    fixture.heartbeat("one", at(9, 15)).await;
+    let busy = fixture.store.conn.lock().await;
+    let clock = std::cell::Cell::new(None);
+    let scan = fixture
+        .store
+        .reconcile_client_presence(&fixture.policy, || clock.get().unwrap());
+    tokio::pin!(scan);
+    assert!(futures_util::poll!(&mut scan).is_pending());
+    let resumed = at(13, 16);
+    fixture.evidence.lock().unwrap().database_end = resumed.timestamp();
+    clock.set(Some(resumed));
+    drop(busy);
+    assert_eq!(scan.await.unwrap().offline_events, 0);
+    assert_eq!(fixture.scan(at(13, 36)).await, 0);
+    fixture.assert_quiet(1).await;
+    assert_eq!(fixture.scan(at(16, 16)).await, 1);
+}
+
+#[tokio::test]
+async fn cleanup_checks_even_before_the_first_scan_and_shares_the_floor() {
+    for interrupted in [true, false] {
+        let fixture = Fixture::new().await;
+        let last = at(9, 15);
+        fixture.heartbeat("one", last).await;
+        if interrupted {
+            *fixture.evidence.lock().unwrap() = entry(true, at(10, 6).timestamp());
+        }
+        let now = last + Duration::minutes(62);
+        let cleanup = fixture.store.clone();
+        let conn = cleanup.conn.lock().await;
+        let tx = conn.unchecked_transaction().unwrap();
+        materialize_offline_events_before_cleanup_tx(
+            &tx,
+            &cleanup.presence,
+            3600,
+            fixture.policy.cooldown_secs,
+            now,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        if interrupted {
+            *fixture.evidence.lock().unwrap() = Evidence::default();
+            assert_eq!(fixture.scan(now + Duration::seconds(20)).await, 0);
+            fixture.assert_quiet(1).await;
+        } else {
+            let conn = fixture.store.conn.lock().await;
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM client_notification_events WHERE kind = 'client_offline' AND episode = 1",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(events, 1);
+        }
+    }
+}

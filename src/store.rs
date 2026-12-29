@@ -140,6 +140,7 @@ pub(crate) mod model_health;
 #[path = "online_client_market/move_targets.rs"]
 pub(crate) mod move_targets;
 pub(crate) mod password_auth;
+mod presence;
 pub(crate) mod process_operations;
 pub(crate) mod request_health;
 pub(crate) mod share_availability;
@@ -1071,6 +1072,7 @@ pub struct AppStore {
     pub(crate) token_market_readiness: Arc<crate::token_market::listing_notices::Readiness>,
     metrics_enabled: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
+    presence: Arc<presence::Presence>,
     client_web_sessions: Arc<Mutex<client_web_sessions::WindowSessions>>,
     /// Shared by all Store clones: configuration commits fence late outcomes.
     pub route_breakers: Arc<crate::route_breaker::RouteBreakerRegistry>,
@@ -1940,6 +1942,7 @@ impl AppStore {
             token_market_readiness: Arc::default(),
             metrics_enabled: config.metrics.enabled,
             conn: Arc::new(Mutex::new(conn)),
+            presence: Arc::default(),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
@@ -2225,6 +2228,7 @@ impl AppStore {
             token_market_readiness: Arc::default(),
             metrics_enabled: true,
             conn: Arc::new(Mutex::new(conn)),
+            presence: Arc::default(),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
@@ -4512,12 +4516,22 @@ impl AppStore {
         Ok(deleted as u64)
     }
 
-    pub async fn reconcile_client_notification_events(
+    #[cfg(test)]
+    async fn reconcile_client_notification_events(
         &self,
         policy: &ClientNotificationPolicy,
         now: DateTime<Utc>,
     ) -> Result<NotificationReconcileStats, AppError> {
+        self.reconcile_client_presence(policy, || now).await
+    }
+
+    pub(crate) async fn reconcile_client_presence(
+        &self,
+        policy: &ClientNotificationPolicy,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Result<NotificationReconcileStats, AppError> {
         let conn = self.conn.lock().await;
+        let now = clock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
@@ -4612,6 +4626,7 @@ impl AppStore {
             })?
         };
 
+        let presence_floor = self.presence.floor(&tx, now)?;
         let offline_cutoff = now - Duration::seconds(policy.offline_alert_secs.max(1));
         let recovery_cutoff = now - Duration::seconds(policy.recovery_stable_secs.max(1));
         let recovery_fresh_cutoff =
@@ -4621,7 +4636,7 @@ impl AppStore {
                 continue;
             };
             match state.presence_state.as_str() {
-                "online" if last_seen <= offline_cutoff => {
+                "online" if last_seen.max(presence_floor) <= offline_cutoff => {
                     let episode = state.offline_episode.saturating_add(1);
                     let event_allowed_by_cooldown =
                         state.last_offline_event_at.is_none_or(|last| {
@@ -15589,7 +15604,8 @@ impl AppStore {
                 ClientNotificationPolicy::for_runtime(&config.client_notifications, config).0;
             materialize_offline_events_before_cleanup_tx(
                 &tx,
-                &stale_cutoff,
+                &self.presence,
+                config.client_stale_secs,
                 cleanup_notification_policy.cooldown_secs,
                 Utc::now(),
             )?;
@@ -23094,10 +23110,13 @@ fn cleanup_client_notification_queue_tx(
 
 fn materialize_offline_events_before_cleanup_tx(
     conn: &Connection,
-    stale_cutoff: &str,
+    presence: &presence::Presence,
+    stale_secs: i64,
     cooldown_secs: i64,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
+    let stale_cutoff = now - Duration::seconds(stale_secs);
+    let allow_new_episode = presence.floor(conn, now)? < stale_cutoff;
     let candidates = {
         let mut statement = conn
             .prepare(
@@ -23112,28 +23131,31 @@ fn materialize_offline_events_before_cleanup_tx(
                  WHERE ns.monitoring_enabled = 1
                    AND ns.last_heartbeat_at < ?1
                    AND i.client_activated_at IS NOT NULL
-                   AND ns.presence_state IN ('online', 'recovering')",
+                   AND (ns.presence_state = 'recovering' OR (ns.presence_state = 'online' AND ?2))",
             )
             .map_err(|error| {
                 AppError::Internal(format!("prepare cleanup offline events failed: {error}"))
             })?;
         let rows = statement
-            .query_map(params![stale_cutoff], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            })
+            .query_map(
+                params![stale_cutoff.to_rfc3339(), allow_new_episode],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                    ))
+                },
+            )
             .map_err(|error| {
                 AppError::Internal(format!("query cleanup offline events failed: {error}"))
             })?;

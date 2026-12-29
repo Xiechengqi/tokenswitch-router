@@ -490,6 +490,8 @@ Router 拿到进程锁后，`src/run_health.rs` 先读数据目录的 `router-ru
 2. **aggregate** —— 同收件人事件在窗口内（默认 60s）合并为一个批次；风暴检测触发时进一步合并为 digest，并解析账号当前唯一选中的可用渠道，不可用时回落 Email
 3. **deliver** —— worker 以 90 秒租约认领批次，按批次自身的 `channel` 经 Resend、Telegram Bot API 或 Bark `/push` 发送
 
+主站或 API 入口曾经可用却连续两次探测失败，或主库停顿满 30 秒时，Router 暂缓判定 Client 离线。常规检查和清理补报都从最后一次心跳与平台恢复时间中较晚的时刻起算（常规默认 180 秒），每次恢复只给一次宽限。入口故障开始后仍有超过半数在线 Client 发来心跳时，说明只是 Router 访问不到自己，不再推迟；故障满 1 小时后，有一个 Client 发来心跳就不再推迟。依据只在内存里，见 `src/store/presence.rs`。
+
 可靠性设计:
 
 - 聚合时冻结渠道载荷和稳定幂等键,重试不会重新渲染正文
