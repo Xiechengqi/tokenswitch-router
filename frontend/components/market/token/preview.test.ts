@@ -11,6 +11,20 @@ test("a preview distinguishes busy sellers from absent supply in both languages"
   assert.equal(unavailableText(en, "m", "no_supply"), "No seller of m is available right now.");
 });
 
+test("preview failures and recoveries use the local language and only validated seconds", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  assert.equal(unavailableText(zh, "m", "seller_failed", 60), "卖家的上游服务出错了，这次没有收费。请重试。");
+  assert.equal(unavailableText(en, "m", "seller_failed"), "The seller's upstream service failed. You weren't charged. Please try again.");
+  assert.equal(unavailableText(zh, "m", "no_supply", 60), "m 的卖家刚出过错，约 60 秒后恢复。");
+  assert.equal(unavailableText(en, "m", "no_supply", 60), "Sellers of m are recovering from an error. Try again in about 60 seconds.");
+  assert.equal(unavailableText(zh, "m", "no_supply", 60, true), "m 的卖家暂时接不了单，约 60 秒后恢复。");
+  assert.equal(unavailableText(en, "m", "no_supply", 60, true), "Sellers of m can't take orders right now. Try again in about 60 seconds.");
+  assert.equal(unavailableText(zh, "m", "busy", 5), "m 的卖家现在都在忙，请过几秒再试。");
+  assert.equal(unavailableText(zh, "m", "no_supply", "private"), "目前没有卖家能提供 m。");
+  assert.equal(unavailableText(en, "m", undefined), "Service temporarily unavailable. Try again later.");
+});
+
 async function read(raw: string, api: import("./common").Api = "responses") {
   const bytes = new TextEncoder().encode(raw);
   const stream = new ReadableStream<Uint8Array>({

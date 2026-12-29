@@ -1,13 +1,29 @@
 import type { Words } from "./common";
 
-export function unavailableText(w: Words, model: string, reason: unknown) {
+export function unavailableText(w: Words, model: string, reason: unknown, seconds?: unknown, limited?: unknown) {
+  if (reason === "seller_failed")
+    return w(
+      "卖家的上游服务出错了，这次没有收费。请重试。",
+      "The seller's upstream service failed. You weren't charged. Please try again.",
+    );
   if (reason === "busy")
     return w(
       `${model} 的卖家现在都在忙，请过几秒再试。`,
       `All sellers of ${model} are busy right now. Retry in a few seconds.`,
     );
-  if (reason === "no_supply")
+  if (reason === "no_supply") {
+    if (typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds > 0)
+      return limited === true
+        ? w(
+            `${model} 的卖家暂时接不了单，约 ${seconds} 秒后恢复。`,
+            `Sellers of ${model} can't take orders right now. Try again in about ${seconds} seconds.`,
+          )
+        : w(
+            `${model} 的卖家刚出过错，约 ${seconds} 秒后恢复。`,
+            `Sellers of ${model} are recovering from an error. Try again in about ${seconds} seconds.`,
+          );
     return w(`目前没有卖家能提供 ${model}。`, `No seller of ${model} is available right now.`);
+  }
   return w("服务暂时不可用，请稍后重试。", "Service temporarily unavailable. Try again later.");
 }
 
