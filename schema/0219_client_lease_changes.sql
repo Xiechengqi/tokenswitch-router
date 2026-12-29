@@ -20,7 +20,7 @@ SELECT installation_id,egress_ip,country_code,
        ) AS ai_states
 FROM (SELECT installation_id,egress_ip,country_code,
              CASE WHEN json_valid(check_json) AND egress_ip IS NOT NULL
-                  THEN check_json->'$.aiReach' END AS ai
+                  THEN json_extract(check_json,'$.aiReach') END AS ai
       FROM online_client_listings);
 
 UPDATE online_client_leases AS r
