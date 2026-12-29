@@ -354,7 +354,7 @@ impl Buffer {
         self.data.drain(..n);
     }
 
-    fn bytes(self) -> Bytes {
+    pub(crate) fn bytes(self) -> Bytes {
         Bytes::from_owner(self)
     }
 }
@@ -363,6 +363,7 @@ impl Buffer {
 #[derive(Debug)]
 pub struct BodyContext {
     pub request_id: String,
+    pub(crate) answer_wait: OnceLock<Arc<crate::proxy::long_answer::Wait>>,
     version: Version,
     had_body: bool,
     complete: AtomicBool,
@@ -439,6 +440,7 @@ impl BodyContext {
         };
         let context = Arc::new(Self {
             request_id: uuid::Uuid::new_v4().to_string(),
+            answer_wait: OnceLock::new(),
             version: req.version(),
             had_body: !req.body().is_end_stream(),
             complete: AtomicBool::new(false),
@@ -605,39 +607,7 @@ impl BodyContext {
     ) -> Result<Bytes, BodyFailure> {
         let result = self
             .decoded
-            .get_or_try_init(|| async {
-                let encoding = content_encoding(headers)?;
-                if encoding == "identity" {
-                    return Ok(wire.clone());
-                }
-                let slot = budget
-                    .decode_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| FailureKind::DecodeBusy)?;
-                let scratch = budget.reserve(
-                    if encoding == "zstd" {
-                        DECODE_SCRATCH
-                    } else {
-                        512 * 1024
-                    },
-                    config.request_memory_budget_bytes(),
-                )?;
-                let wire = wire.clone();
-                let budget = budget.clone();
-                let memory_limit = config.request_memory_budget_bytes();
-                // The job owns all leases. Cancellation of the HTTP future does
-                // not release them while a blocking decoder is still running.
-                let deadline = std::time::Instant::now() + DECODE_MAX_DURATION;
-                let mut job = AbortJob(tokio::task::spawn_blocking(move || {
-                    let (_slot, _scratch) = (slot, scratch);
-                    decode(wire, encoding, limit, memory_limit, &budget, deadline)
-                }));
-                tokio::time::timeout(DECODE_MAX_DURATION, &mut job.0)
-                    .await
-                    .map_err(|_| FailureKind::DecodeTimeout)?
-                    .map_err(|_| FailureKind::InvalidEncoding)?
-            })
+            .get_or_try_init(|| decode_body(wire, headers, limit, config, budget))
             .await;
         match result {
             Ok(bytes) if bytes.len() <= limit => Ok(bytes.clone()),
@@ -822,6 +792,47 @@ async fn collect_wire(
     }
     .await;
     result.map_err(|kind| progress.failure(kind))
+}
+
+/// Use the same bounded decoders for an encoded reply without touching the ingress cache.
+pub(crate) async fn decode_body(
+    wire: &Bytes,
+    headers: &HeaderMap,
+    limit: usize,
+    config: &ProxyStreamConfig,
+    budget: &Arc<BodyBudget>,
+) -> Result<Bytes, FailureKind> {
+    let encoding = content_encoding(headers)?;
+    if encoding == "identity" {
+        return Ok(wire.clone());
+    }
+    let slot = budget
+        .decode_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| FailureKind::DecodeBusy)?;
+    let scratch = budget.reserve(
+        if encoding == "zstd" {
+            DECODE_SCRATCH
+        } else {
+            512 * 1024
+        },
+        config.request_memory_budget_bytes(),
+    )?;
+    let wire = wire.clone();
+    let budget = budget.clone();
+    let memory_limit = config.request_memory_budget_bytes();
+    // The job owns all leases. Cancellation of the HTTP future does
+    // not release them while a blocking decoder is still running.
+    let deadline = std::time::Instant::now() + DECODE_MAX_DURATION;
+    let mut job = AbortJob(tokio::task::spawn_blocking(move || {
+        let (_slot, _scratch) = (slot, scratch);
+        decode(wire, encoding, limit, memory_limit, &budget, deadline)
+    }));
+    tokio::time::timeout(DECODE_MAX_DURATION, &mut job.0)
+        .await
+        .map_err(|_| FailureKind::DecodeTimeout)?
+        .map_err(|_| FailureKind::InvalidEncoding)?
 }
 
 fn content_encoding(headers: &HeaderMap) -> Result<&'static str, FailureKind> {

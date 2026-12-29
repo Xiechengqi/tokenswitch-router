@@ -15,7 +15,7 @@ async fn fixture() -> QueueFixture {
 }
 
 impl QueueFixture {
-    fn stream_call(
+    pub(super) fn stream_call(
         &self,
         bytes: usize,
         turn: Option<responses_ws::Turn>,
@@ -69,16 +69,24 @@ impl QueueFixture {
         &self,
         request: impl Future<Output = Response> + 'a,
     ) -> std::pin::Pin<Box<dyn Future<Output = Response> + 'a>> {
-        let before = self.counts()[0];
+        self.at_target(0, request).await
+    }
+
+    pub(super) async fn at_target<'a>(
+        &self,
+        target: usize,
+        request: impl Future<Output = Response> + 'a,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Response> + 'a>> {
+        let before = self.counts()[target];
         let mut call = Box::pin(request);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while self.hits[0].load(AtomicOrdering::SeqCst) == before {
+            while self.hits[target].load(AtomicOrdering::SeqCst) == before {
                 assert!(futures_util::poll!(&mut call).is_pending());
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("A never received the request");
+        .expect("target never received the request");
         call
     }
 
@@ -131,9 +139,24 @@ async fn one_small_stream_timeout_moves_new_sessions_without_opening_either_brea
 #[tokio::test]
 async fn only_full_stream_timeouts_count_and_large_bodies_need_two() {
     let f = fixture().await;
-    assert_eq!(f.time_out(f.request()).await.status(), 200);
-    assert_eq!(f.quota_attempts().await[0].reason, Some("no_response"));
-    assert_eq!(f.held(), None);
+    {
+        let _hold = f.primary_headers_gate.write().await;
+        let call = f.at_primary(f.request()).await;
+        long_answers::advance(91).await;
+        let response = call.await;
+        assert_eq!(response.status(), 200);
+        long_answers::advance(510).await;
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "share_response_timeout"
+        );
+        assert_eq!(f.quota_attempts().await[0].reason, Some("no_response"));
+        assert_eq!(f.held(), None);
+        assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
+    }
     for held in [false, true] {
         assert_eq!(f.time_out(f.stream_call(MIB, None)).await.status(), 200);
         assert_eq!(f.held().is_some(), held);

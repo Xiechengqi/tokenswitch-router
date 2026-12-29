@@ -8,6 +8,7 @@ mod codex_catalog;
 mod concurrency;
 mod daily_queue;
 mod last_resort;
+mod long_answers;
 mod model_lists;
 mod no_model;
 mod no_response;
@@ -62,6 +63,8 @@ struct QueueFixture {
     hits: Vec<Arc<AtomicUsize>>,
     primary_status: Arc<std::sync::atomic::AtomicU16>,
     primary_headers_gate: Arc<tokio::sync::RwLock<()>>,
+    backup_headers_gate: Arc<tokio::sync::RwLock<()>>,
+    waiting: Arc<tokio::sync::Semaphore>,
     /// Every forwarded request as `(target index, path and query, carried the
     /// Agent declaration header)`.
     seen: Arc<std::sync::Mutex<Vec<(usize, String, bool)>>>,
@@ -107,9 +110,11 @@ impl QueueFixture {
     async fn with_replies(
         online: [bool; 6],
         statuses: [StatusCode; 6],
-        primary: (HeaderMap, &'static str),
+        primary: (HeaderMap, impl Into<Bytes>),
         backup: (HeaderMap, &'static str),
     ) -> Self {
+        let primary = (primary.0, primary.1.into());
+        let backup = (backup.0, Bytes::from_static(backup.1.as_bytes()));
         let config = proxy_test_config("model-route-queue");
         let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[19_u8; 32]);
@@ -151,6 +156,8 @@ impl QueueFixture {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let primary_status = Arc::new(std::sync::atomic::AtomicU16::new(statuses[0].as_u16()));
         let primary_headers_gate = Arc::new(tokio::sync::RwLock::new(()));
+        let backup_headers_gate = Arc::new(tokio::sync::RwLock::new(()));
+        let waiting = Arc::new(tokio::sync::Semaphore::new(1024));
         for (index, status) in statuses.into_iter().enumerate() {
             let count = Arc::new(AtomicUsize::new(0));
             hits.push(count.clone());
@@ -159,7 +166,12 @@ impl QueueFixture {
                 .unwrap();
             let address = listener.local_addr().unwrap();
             let primary_status = primary_status.clone();
-            let gate = primary_headers_gate.clone();
+            let gate = if index == 0 {
+                primary_headers_gate.clone()
+            } else {
+                backup_headers_gate.clone()
+            };
+            let waiting = waiting.clone();
             let (headers, response) = if index == 0 {
                 primary.clone()
             } else {
@@ -171,10 +183,13 @@ impl QueueFixture {
                 let seen = seen.clone();
                 let primary_status = primary_status.clone();
                 let gate = gate.clone();
+                let waiting = waiting.clone();
                 let headers = headers.clone();
+                let response = response.clone();
                 async move {
-                    count.fetch_add(1, AtomicOrdering::SeqCst);
-                    if index == 0 {
+                    {
+                        let _active = waiting.acquire().await.unwrap();
+                        count.fetch_add(1, AtomicOrdering::SeqCst);
                         drop(gate.read().await);
                     }
                     let path = req
@@ -310,6 +325,8 @@ impl QueueFixture {
             hits,
             primary_status,
             primary_headers_gate,
+            backup_headers_gate,
+            waiting,
             seen,
             servers,
         }
