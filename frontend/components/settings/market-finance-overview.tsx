@@ -22,6 +22,13 @@ export function CaseCounts({ open, critical, label }: { open: number; critical: 
   </>;
 }
 
+const positive = (raw: string) => { try { return BigInt(raw) > 0n; } catch { return false; } };
+
+/** Downtime payments are a planned expense, not something to look into. */
+export function unexplainedLoss({ ownerLossUnits, platformCoverUnits = "0" }: Pick<MarketFinanceOverview, "ownerLossUnits" | "platformCoverUnits">) {
+  return ownerLossUnits !== platformCoverUnits && positive(ownerLossUnits);
+}
+
 export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: number }) {
   const { locale, t } = useLocaleText();
   const [overview, setOverview] = React.useState<MarketFinanceOverview | null>(null);
@@ -40,7 +47,6 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
   }
 
   const units = (raw: string) => formatWalletUnits(raw, "$", locale);
-  const positive = (raw: string) => { try { return BigInt(raw) > 0n; } catch { return false; } };
   const stats: Stat[] = [
     { key: "settings.marketFinance.overview.walletPosted", value: units(overview.walletPostedUnits) },
     { key: "settings.marketFinance.overview.walletHeld", value: units(overview.walletHeldUnits) },
@@ -54,8 +60,7 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
     { key: "settings.marketFinance.overview.providerAvailable", value: units(overview.providerAvailableUnits) },
     { key: "settings.marketFinance.overview.providerHeld", value: units(overview.providerHeldUnits) },
     { key: "settings.marketFinance.overview.ownerLoss", value: units(overview.ownerLossUnits),
-      // Downtime payments are a planned expense, not something to look into.
-      alert: overview.ownerLossUnits !== (overview.platformCoverUnits ?? "0") && positive(overview.ownerLossUnits) },
+      alert: unexplainedLoss(overview) },
     { key: "settings.marketFinance.overview.platformCover", value: units(overview.platformCoverUnits ?? "0") },
     { key: "settings.marketFinance.overview.creditedTopups", value: formatMinorUsd(overview.creditedTopupMinor) },
     { key: "marketFinanceOverview.gross", value: formatMinorUsd(overview.grossTopupMinor) },

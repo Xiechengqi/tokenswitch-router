@@ -6,7 +6,7 @@ import { financeDeskHref, financeDeskLocation, FINANCE_VIEWS } from "@/lib/finan
 import { interpolate, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { messages } from "@/lib/i18n-all";
 import { differenceAmounts, presetPeriod, receiptHref, receiptPeriod, zoneLabel, type Receipts } from "@/lib/market-finance-receipts";
-import { CaseCounts } from "./market-finance-overview";
+import { CaseCounts, unexplainedLoss } from "./market-finance-overview";
 import { ReceiptSummary } from "./market-finance-receipts";
 
 const period = receiptPeriod("2026-12-01", "2026-12-02", "480")!;
@@ -52,6 +52,12 @@ test("mismatch amounts read as USD and never look equal", () => {
   const pair = (expected: string, actual: string) => differenceAmounts({ kind: "due", expected, actual });
   assert.deepEqual(pair("8640000", "0"), { a: "$1.00", b: "$0.00" });
   assert.deepEqual(pair("8640001", "8640000"), { a: "$1.00 (8640001)", b: "$1.00 (8640000)" });
+});
+
+test("losses stand out only beyond the downtime payments", () => {
+  const loss = (ownerLossUnits: string, platformCoverUnits?: string) => unexplainedLoss({ ownerLossUnits, platformCoverUnits });
+  assert.ok(loss("8640000", "864000") && loss("8640000"));
+  assert.ok(!loss("864000", "864000") && !loss("0", "0") && !loss("0"));
 });
 
 for (const locale of ["zh-CN", "en"] as const) {

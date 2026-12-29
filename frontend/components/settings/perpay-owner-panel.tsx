@@ -17,6 +17,7 @@ import {
   perpayCompare, perpayDecide, perpayEvent, perpayMode, perpaySave, perpaySummary,
   type PerpayComparison, type PerpayConfig, type PerpayDecision, type PerpayMode, type PerpayOrder, type PerpayPreview, type PerpaySummary,
 } from "@/lib/perpay-api";
+import { useHashScroll } from "@/lib/use-hash-scroll";
 
 const field = "h-9 w-full min-w-0 rounded-lg border border-input bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 const button = "h-9 bg-white";
@@ -253,6 +254,7 @@ function OwnerPanel() {
   const [notice, setNotice] = React.useState("");
   const [search, setSearch] = React.useState(initialOrder);
   const [event, setEvent] = React.useState("");
+  useHashScroll("perpay", !!data);
   const current = React.useRef<{ order: string; before?: number }>({ order: "" });
   const version = React.useRef(0);
   const lock = React.useRef(false);

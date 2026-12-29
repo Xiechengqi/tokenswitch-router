@@ -45,6 +45,7 @@ import { formatMinorUsd } from "@/lib/market-wallet-money";
 import { decodeQrImage } from "@/lib/qr-image-decode";
 import { shellQuote } from "@/lib/share-model-probe";
 import { cn } from "@/lib/utils";
+import { useHashScroll } from "@/lib/use-hash-scroll";
 
 type Translate = ReturnType<typeof useLocaleText>["t"];
 
@@ -127,6 +128,7 @@ function buildBinanceTestCurl({ apiKey, apiSecret, proxyUrl }: Draft) {
 export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; active: boolean }) {
   const { t, locale } = useLocaleText();
   const [summary, setSummary] = React.useState<BinancePayOwnerSummary | null>(null);
+  useHashScroll("binance-pay", !!summary);
   /** The Binance Pay row of the shared channel table: on/off and payment settings. */
   const [channelRow, setChannelRow] = React.useState<MarketPaymentChannel | null>(null);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
