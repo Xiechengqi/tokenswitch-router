@@ -8,12 +8,15 @@ import {
   demandDetail,
   isListed,
   lead,
+  listingChanges,
   listingHint,
   listingParallel,
   listingSelection,
   offerNote,
+  offerPrice,
   offersOf,
   offerText,
+  recentOffers,
   supplyGroups,
   supplyState,
   targetId,
@@ -501,6 +504,7 @@ function UsageEvidence({ s }: { s: Supply }) {
 
 function ListedRow({
   list,
+  fee,
   totals,
   email,
   version,
@@ -511,6 +515,7 @@ function ListedRow({
   edit,
 }: {
   list: Supply[];
+  fee: number;
   totals?: Summary[];
   email: string;
   version: number;
@@ -630,6 +635,14 @@ function ListedRow({
           <span className={ends && ends <= now ? "text-amber-800" : "text-slate-900"}>{endText}</span>
           {ends ? <span className="truncate text-slate-600">{date(ends)}</span> : null}
         </div>
+        {listingChanges(w, s, fee).map((text) => (
+          <p
+            key={text}
+            className="min-w-0 text-xs leading-5 tabular-nums text-slate-700 [overflow-wrap:anywhere] lg:order-last lg:col-span-full"
+          >
+            {text}
+          </p>
+        ))}
         {hint ? (
           <div className={`mt-1 min-w-0 text-xs leading-5 [overflow-wrap:anywhere] lg:order-last lg:col-span-full ${stuck ? "text-amber-800" : "text-slate-600"}`}>
             {hint.text}
@@ -913,6 +926,7 @@ export function Selling({
   const today = totals?.reduce((n, t) => n + t.todayRequests, 0);
   // What this seller can sell, at the price of the supplier behind it.
   const sold = all.flat().filter((s) => s.reason !== "model_mismatch" && (s.authorized || s.available));
+  const changes = all.flatMap(([s]) => recentOffers(s));
   const priced = catalog.models.filter(
     (m) => m.price && sold.some((s) => s.model === m.model && s.providerType === m.supplier),
   );
@@ -1030,6 +1044,7 @@ export function Selling({
           <ListedRow
             key={list[0].shareId}
             list={list}
+            fee={catalog.commissionBps}
             totals={totals?.filter((x) => x.shareId === list[0].shareId)}
             email={catalog.email}
             version={version}
@@ -1180,6 +1195,10 @@ export function Selling({
                   <h4 className="break-words text-sm font-medium">{modelName(m.model)}</h4>
                   <p className={"mb-1 flex min-w-0 items-center gap-1.5 " + muted}>
                     <Provider id={m.supplier} />
+                  </p>
+                  <p className="mb-1 text-xs tabular-nums text-slate-700 [overflow-wrap:anywhere]">
+                    {offerPrice(w, m.coefficientPpm, catalog.commissionBps,
+                      changes.find((v) => v.model === m.model && v.supplier === m.supplier && v.toPpm === m.coefficientPpm))}
                   </p>
                   <Tariff price={m.price} ppm={m.coefficientPpm} netBps={10000 - catalog.commissionBps} />
                 </div>

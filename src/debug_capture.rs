@@ -133,7 +133,7 @@ fn sweep() {
         false
     });
 }
-fn init(root: &Path) -> ResultApi<()> {
+fn init(root: &Path, health: &std::sync::Arc<crate::run_health::RunHealth>) -> ResultApi<()> {
     static CLEAN: OnceLock<()> = OnceLock::new();
     let dir = root.join("debug-capture");
     std::fs::create_dir_all(&dir).map_err(|_| FULL)?;
@@ -151,7 +151,7 @@ fn init(root: &Path) -> ResultApi<()> {
                 }
             }
         }
-        tokio::spawn(async {
+        health.spawn_loop("Debug session cleanup", async {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let _ = tokio::task::spawn_blocking(sweep).await;
@@ -810,7 +810,7 @@ pub(crate) struct Wait {
     timeout: u64,
 }
 pub(crate) async fn api(
-    root: &Path,
+    state: &crate::ServerState,
     owner: &str,
     method: Method,
     path: String,
@@ -821,7 +821,8 @@ pub(crate) async fn api(
     if owner.is_empty() || body.len() > 8192 {
         return Err(BAD);
     }
-    init(root)?;
+    let root = &state.config.data_dir;
+    init(root, &state.metrics.run_health)?;
 
     let action = path.clone();
     let parts = path.split('/').collect::<Vec<_>>();
@@ -884,7 +885,7 @@ mod tests {
         let sid = Uuid::new_v4().to_string();
         let root = std::env::temp_dir().join(&sid);
         let owner = "test@example.org";
-        init(&root).unwrap();
+        init(&root, &Default::default()).unwrap();
         let body=serde_json::to_vec(&json!({"sessionId":sid,"shareId":"test","level":"wire",
         "durationSeconds":60,"maxRequests":2,"maxStorageMiB":2,"retentionSeconds":60,
         "userAgentContains":"example","stopWhen":{"finishReason":"stop","minHistoryToolCalls":1,"publishedToolCalls":0}})).unwrap();

@@ -11264,7 +11264,7 @@ async fn admin_user_notification_channel_test(
             },
             &session.email,
             &dashboard_url,
-            None,
+            &state.store.platform_email,
         )
         .await
     } else {
@@ -13490,7 +13490,7 @@ async fn debug_api(
         return StatusCode::FORBIDDEN.into_response();
     };
     crate::debug_capture::api(
-        &state.config.data_dir,
+        &state,
         &actor.email,
         method,
         path,

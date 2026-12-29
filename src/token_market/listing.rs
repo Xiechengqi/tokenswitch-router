@@ -26,6 +26,8 @@ pub(crate) struct Intent<'a> {
 
 #[derive(Clone, Default)]
 pub(super) struct Listing {
+    pub seller: String,
+    pub applied: Option<i64>,
     pub targets: Vec<MarketTarget>,
     /// Offers the seller saw and left out: (API, model).
     pub declined: Vec<(String, String)>,
@@ -33,12 +35,12 @@ pub(super) struct Listing {
 }
 impl Listing {
     pub fn read(c: &Connection, i: &str, s: &ShareDescriptor, market: &str) -> Result<Self> {
-        let row=c.query_row("SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined FROM token_market_listings l
+        let row=c.query_row("SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined,l.seller FROM token_market_listings l
          JOIN users u ON u.id=l.seller AND u.email_normalized=l.owner AND u.status='active' AND u.email_verified_at IS NOT NULL
          WHERE l.share_id=?1 AND l.installation=?2 AND l.owner=?3 AND l.market=?4 AND l.pool=?5 AND l.retired_ms IS NULL
          ORDER BY l.applied_ms IS NULL LIMIT 1",
-         params![s.share_id,i,s.owner_email,market,s.capacity_pool_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?))).optional()?;
-        let Some((op, raw, rev, applied, consent, expires, declined)) = row else {
+         params![s.share_id,i,s.owner_email,market,s.capacity_pool_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?;
+        let Some((op, raw, rev, applied, consent, expires, declined, seller)) = row else {
             return Ok(Self::default());
         };
         let current = applied.is_some()
@@ -54,6 +56,8 @@ impl Listing {
                     && x.consent == consent
             });
         Ok(Self {
+            seller,
+            applied,
             current,
             targets: decode(&raw)?,
             declined: decode(&declined)?,

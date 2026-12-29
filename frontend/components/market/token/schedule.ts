@@ -4,8 +4,17 @@ export type Plan =
   | { mode: "weekly"; timeZone: string; rules: Rule[] }
   | { mode: "once"; timeZone: string; startMs: number; endMs: number };
 export type ScheduleEdit = { expectedScheduleRevision: number; plan: Plan };
+export type OfferChange = {
+  supplier: string;
+  model: string;
+  fromPpm: number;
+  toPpm: number | null;
+  atMs: number;
+  feeBps: number;
+};
 export type Schedule = {
   confirmed?: boolean;
+  offerChanges?: OfferChange[];
   dailyListed?: boolean;
   demand?: {
     days: number;

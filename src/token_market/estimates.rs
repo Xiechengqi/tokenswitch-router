@@ -223,9 +223,9 @@ async fn refresh(store: &AppStore, ts: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn start(store: AppStore) {
+pub(super) fn start(store: AppStore, health: &std::sync::Arc<crate::run_health::RunHealth>) {
     // Independent of the five-second reconciliation loop and of anonymous reads.
-    tokio::spawn(async move {
+    health.spawn_loop("Token price estimates", async move {
         loop {
             if let Err(e) = refresh(&store, now()).await {
                 tracing::warn!(error=%e, "token market estimate refresh failed");

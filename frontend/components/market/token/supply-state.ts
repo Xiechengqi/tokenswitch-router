@@ -1,7 +1,7 @@
 import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import copy from "@/lib/token-listing.json";
 import type { Supply, Words } from "./common";
-import type { ScheduleFeed } from "./schedule";
+import type { OfferChange, ScheduleFeed } from "./schedule";
 import { apiNames } from "./endpoints";
 import { modelName, requestText } from "./model-groups";
 import { priceBadge, sellerPrice } from "./pricing";
@@ -74,8 +74,50 @@ export function availableText(w: Words, list: Supply[]) {
   if (n) return w(`最近 7 天市场上有 ${requestText(w, n)}`, `${requestText(w, n)} across the market in the last 7 days`);
 }
 
+export function recentOffers(s: Supply) {
+  if (!s.schedule?.confirmed || s.stopped) return [];
+  const now = s.serverNowMs ?? Date.now();
+  return (s.schedule.offerChanges ?? []).filter(
+    (v) => v.fromPpm !== v.toPpm && v.atMs <= now && now - v.atMs < 7 * 86_400_000,
+  );
+}
+
+export function offerPrice(w: Words, ppm: number, fee: number, change?: OfferChange) {
+  const price = w("到手 ", "") + sellerPrice(ppm, fee, w);
+  if (!change || change.toPpm !== ppm || change.fromPpm === ppm) return price;
+  const before = sellerPrice(change.fromPpm, change.feeBps, w);
+  const day = new Date(change.atMs).toLocaleDateString(w("zh-CN", "en-US"), {
+    month: "short", day: "numeric", timeZone: "UTC",
+  });
+  return price + w(`（${day}前 ${before}）`, ` (${before} before ${day})`);
+}
+
+/** One line per price move. A change of a whole source names its models together. */
+export function listingChanges(w: Words, s: Supply, fee: number) {
+  const groups = new Map<string, { change: OfferChange; models: Set<string> }>();
+  for (const change of recentOffers(s)) {
+    const key = change.toPpm === null ? "stopped" : offerPrice(w, change.toPpm, fee, change);
+    const group = groups.get(key) ?? { change, models: new Set<string>() };
+    group.models.add(modelName(change.model));
+    groups.set(key, group);
+  }
+  return [...groups].map(([price, { change, models }]) => {
+    const names = [...models];
+    const text = names.length > 3
+      ? w(`${names.slice(0, 2).join("、")} 等 ${names.length} 个模型`,
+        `${names.slice(0, 2).join(", ")} and ${names.length - 2} more models`)
+      : names.join(w("、", ", "));
+    return change.toPpm === null
+      ? w(`站长已停售 ${text}`, `The site admin stopped sales of ${text}`)
+      : text + " · " + price;
+  });
+}
+
 export function offerText(w: Words, row: Supply, fee: number) {
-  const price = w("到手 ", "") + sellerPrice(row.coefficientPpm ?? 0, fee, w);
+  const change = row.selected
+    ? recentOffers(row).find((v) => v.model === row.model && v.supplier === row.supplier)
+    : undefined;
+  const price = offerPrice(w, row.coefficientPpm ?? 0, fee, change);
   const n = row.requests7d;
   return n ? price + " · " + w(`${n.toLocaleString()} 次`, requestText(w, n)) : price;
 }

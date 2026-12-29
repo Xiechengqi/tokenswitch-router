@@ -192,6 +192,28 @@ pub const KINDS: &[NoticeKind] = &[
         ),
         Some("核对付款证据及风控限额，再在钱包设置中手动解除熔断。"),
     ),
+    attention(
+        "router_unexpected_exit",
+        NO_FLAP,
+        "Router restarted after an unexpected exit",
+        "Router 异常退出后重新启动",
+        "Router restarted after an unclean shutdown.",
+        "Router 上次没有正常停止，现已重新启动。",
+        Some(
+            "Check the system logs for errors before the exit. If it keeps happening, roll back to the previous version.",
+        ),
+        Some("查看系统日志里退出前的报错。反复出现时先回滚到上一个版本。"),
+    ),
+    action(
+        "router_task_stopped",
+        NO_FLAP,
+        "Background task stopped",
+        "后台任务已停止",
+        "A Router background task stopped.",
+        "Router 的后台任务已停止。",
+        Some("Check the logs, then restart Router under Operations → Service & Version."),
+        Some("先查看日志，再到「运维 → 服务与版本」重启 Router。"),
+    ),
     // ---- Metrics: resource pressure. Attention unless sustained; flap a lot.
     attention(
         "fd_pressure",
@@ -355,6 +377,16 @@ pub const KINDS: &[NoticeKind] = &[
         "最近 10 分钟，有 {refused} 次请求没有卖家可接。",
         Some("Open Token Market → Manage → Routes to see why each Share could not take orders."),
         Some("打开 Token 市场「管理 → 路由」，查看各 Share 为什么不能接单。"),
+    ),
+    action(
+        "platform_email_failing",
+        NO_FLAP,
+        "Platform email is failing",
+        "平台邮件发不出去",
+        "All {count} send attempts since {since} have failed. {reason} Sign-in codes and payment and refund receipts are affected.",
+        "从 {since} 起连续 {count} 次发信失败。{reason}验证码登录和付款、退款回执都会受影响。",
+        Some("After fixing it, send a test email from Notification settings."),
+        Some("修好后，在通知设置里发一封测试邮件确认。"),
     ),
     record(
         "llm_rate_limit",
@@ -823,7 +855,11 @@ pub fn alert_level(kind: &str, severity: &str) -> NoticeLevel {
     if severity == "critical"
         && matches!(
             kind,
-            "llm_error_rate" | "fd_pressure" | "host_disk_pressure" | "host_memory_pressure"
+            "llm_error_rate"
+                | "fd_pressure"
+                | "host_disk_pressure"
+                | "host_memory_pressure"
+                | "router_unexpected_exit"
         )
     {
         NoticeLevel::Action
@@ -922,6 +958,8 @@ mod tests {
     #[test]
     fn every_metrics_and_clock_kind_is_registered() {
         for kind in [
+            "router_unexpected_exit",
+            "router_task_stopped",
             "fd_pressure",
             "host_cpu_pressure",
             "host_memory_pressure",
@@ -938,6 +976,7 @@ mod tests {
             "proxy_downstream_stall",
             "llm_error_rate",
             "token_model_unavailable",
+            "platform_email_failing",
             "llm_rate_limit",
             "client_metrics_unavailable",
             "router_clock_skew",

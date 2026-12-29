@@ -370,6 +370,7 @@ export default {
  "marketNotifications.kind.token_claim": "Token 订单申诉",
  "marketNotifications.kind.token_price_blocked": "Token 市场价格超过上限",
  "marketNotifications.kind.token_price_up": "Token 市场实付价格上涨",
+ "marketNotifications.kind.token_offer_changed": "Token 挂售价格或可售模型有变化",
  "marketNotifications.kind.token_listing_resumed": "Share 已恢复接单",
  "marketNotifications.kind.token_listing_stopped": "Share 已停止接单",
  "marketNotifications.kind.token_matured": "Token 市场订单已到账，申诉结案",

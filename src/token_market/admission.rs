@@ -644,12 +644,12 @@ pub(super) async fn lookup(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::models::{MarketSource, ShareAppProvider as Provider};
     const RESP: &str = "http.openai_responses";
     const MARKET: &str = "token@router.test";
-    fn sample() -> Share {
+    pub(in crate::token_market) fn sample() -> Share {
         let mut s:Share=serde_json::from_value(json!({"shareId":"a","shareName":"A","ownerEmail":"owner@example.test",
           "subdomain":"a--b","capacityPoolId":"p","contractVersion":16,"appType":"codex","tokenLimit":-1,
           "tokensUsed":0,"requestsCount":0,"shareStatus":"active","createdAt":"2026-01-01T00:00:00Z","expiresAt":"2099-01-01T00:00:00Z"})).unwrap();
@@ -742,6 +742,7 @@ mod tests {
             targets: vec![target],
             declined: vec![("responses".into(), "seen".into())],
             current: false,
+            ..Default::default()
         };
         s.market_source.as_mut().unwrap().listing = Some("operation".into());
         let covers =
