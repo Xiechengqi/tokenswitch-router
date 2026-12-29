@@ -22,6 +22,7 @@ test("hidden on older Routers, polls only while running locally", () => {
   assert.equal(backupState({ ...data, running: true }).poll, true);
   assert.equal(backupState({ ...data, turso: true }).local, false);
   assert.equal(backupState({ ...data, files: data.files.slice(0, 1) }).hasUpgrade, false);
+  assert.equal(backupState({ ...data, files: [{ ...file, kind: "manual" }] }).hasUpgrade, false);
 });
 
 for (const locale of ["zh-CN", "en"] as const) {
@@ -42,6 +43,8 @@ for (const locale of ["zh-CN", "en"] as const) {
       assert.ok(content.includes(t(`version.backup.${reason}`)));
       assert.doesNotMatch(content, /before-migration|迁移|WAL|快照/);
     }
+    const manual = render({ ...data, files: [{ ...file, kind: "manual" }], failure: { kind: "manual", at: file.at, reason: "no_space" } });
+    assert.match(manual, zh ? /手动 · .*的手动备份失败/ : /Manual · .*Manual backup failed/);
     assert.match(render({ ...data, files: [] }), zh ? /还没有备份/ : /No backups yet/);
     const remote = render({ ...data, turso: true });
     assert.match(remote, /Turso/);

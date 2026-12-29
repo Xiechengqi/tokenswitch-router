@@ -891,6 +891,7 @@ export default {
  "version.backup.failure": "{kind} backup failed at {time}. {reason}",
  "version.backup.guide": "restore guide",
  "version.backup.keys": "Copy these key files too",
+ "version.backup.manual": "Manual",
  "version.backup.no_space": "Not enough disk space.",
  "version.backup.other": "Check the Router logs for details.",
  "version.backup.recover": "A backup from before an upgrade is available. See the ",

@@ -2319,7 +2319,7 @@ export type RouterRollback = {
   buildTime?: string;
 };
 
-type BackupKind = "daily" | "before-migration";
+export type BackupKind = "daily" | "manual" | "before-migration";
 export type DatabaseBackup = {
   turso: boolean;
   running: boolean;

@@ -44,13 +44,19 @@ const KEYS: [&str; 3] = [
 #[serde(rename_all = "kebab-case")]
 enum Kind {
     Daily,
+    /// Started by an administrator. Kept apart so that pressing the button
+    /// several times cannot push out the copies of earlier days.
+    Manual,
     BeforeMigration,
 }
 
 impl Kind {
+    const ALL: [Self; 3] = [Self::Daily, Self::Manual, Self::BeforeMigration];
+
     fn name(self) -> &'static str {
         match self {
             Self::Daily => "daily",
+            Self::Manual => "manual",
             Self::BeforeMigration => "before-migration",
         }
     }
@@ -58,7 +64,7 @@ impl Kind {
     fn keep(self) -> usize {
         match self {
             Self::Daily => 7,
-            Self::BeforeMigration => 3,
+            Self::Manual | Self::BeforeMigration => 3,
         }
     }
 }
@@ -68,6 +74,7 @@ fn parse_name(name: &str) -> Option<(i64, Kind, u32)> {
     let (kind, version) = tail.rsplit_once('-')?;
     let kind = match kind {
         "daily" => Kind::Daily,
+        "manual" => Kind::Manual,
         "before-migration" => Kind::BeforeMigration,
         _ => return None,
     };
@@ -254,7 +261,7 @@ fn kept(files: &[Entry], kind: Kind) -> Vec<&Entry> {
     let mut versions = HashSet::new();
     files
         .iter()
-        .filter(|f| f.kind == kind && (kind == Kind::Daily || versions.insert(f.version)))
+        .filter(|f| f.kind == kind && (kind != Kind::BeforeMigration || versions.insert(f.version)))
         .take(kind.keep())
         .collect()
 }
@@ -385,8 +392,10 @@ impl Backups {
 
     fn prune(&self, guard: &OwnedMutexGuard<()>) -> Result<()> {
         let files = self.scan(Some(guard))?;
-        let mut keep = kept(&files, Kind::Daily);
-        keep.extend(kept(&files, Kind::BeforeMigration));
+        let keep: Vec<_> = Kind::ALL
+            .into_iter()
+            .flat_map(|kind| kept(&files, kind))
+            .collect();
         for entry in &files {
             if !keep.iter().any(|k| k.path == entry.path)
                 && fs::symlink_metadata(&entry.path)?.is_file()
@@ -519,7 +528,11 @@ impl Backups {
             Some(status) => Some(status),
             None => self.status()?,
         };
-        if let Some(failure) = status.and_then(|s| s.failure) {
+        // A failed manual copy says nothing about when the daily one is due.
+        if let Some(status) = status
+            && let Some(failure) = status.failure
+            && (failure.kind != Kind::Manual || status.before_failed)
+        {
             return Ok(retry(failure, now));
         }
         let files = self.scan(None)?;
@@ -607,7 +620,7 @@ impl Backups {
             view.key_files = KEYS.map(|name| self.dir.with_file_name(name)).into();
             view.failure = self.saved_or_pending()?.and_then(|s| s.failure);
             let files = self.scan(None)?;
-            for kind in [Kind::Daily, Kind::BeforeMigration] {
+            for kind in Kind::ALL {
                 view.files.extend(kept(&files, kind).into_iter().cloned());
             }
             view.files.sort_unstable_by_key(|e| std::cmp::Reverse(e.at));
@@ -658,7 +671,7 @@ pub(crate) async fn post(
         )
         .await?;
     tokio::task::spawn_blocking(move || {
-        backups.attempt(guard, Kind::Daily, Utc::now().timestamp())
+        backups.attempt(guard, Kind::Manual, Utc::now().timestamp())
     });
     Ok((
         StatusCode::ACCEPTED,
