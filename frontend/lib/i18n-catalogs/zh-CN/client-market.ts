@@ -179,6 +179,7 @@ export default {
  "clientMarket.mine.orderOpening": "已提交订单，工作区正在开通。",
  "clientMarket.mine.ordered": "已提交租用订单。",
  "clientMarket.mine.provisioning": "卖家的 Client 正在切换到你的工作区，通常需要一分钟左右。",
+ "clientMarket.mine.reclaimAtEndBanner": "卖家将于 {date} 收回此 Client，不再续租。在那之前可以照常使用。收回后数据会删除，请先备份。",
  "clientMarket.mine.reclaimBanner": "卖家将于 {date} 收回此 Client，未使用的租金会退回你的余额。",
  "clientMarket.mine.reclaimNote": "卖家说明：{note}",
  "clientMarket.mine.reclaimReason": "原因：{reason}。",

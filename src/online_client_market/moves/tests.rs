@@ -41,9 +41,9 @@ fn only_live_owned_distinct_leases_one_move_in_either_role() {
     }
     assert!(eligible(&c, "me", "old", "new", true).is_err());
     let contract = "INSERT INTO market_platform_contracts VALUES('client_host','new',?1)";
-    c.execute(contract, ["active"]).unwrap();
+    c.execute(contract, params!["active"]).unwrap();
     assert!(eligible(&c, "me", "old", "new", false).is_ok());
-    c.execute(contract, ["suspended"]).unwrap();
+    c.execute(contract, params!["suspended"]).unwrap();
     assert!(eligible(&c, "me", "old", "new", false).is_err());
     c.execute("DELETE FROM market_platform_contracts", [])
         .unwrap();

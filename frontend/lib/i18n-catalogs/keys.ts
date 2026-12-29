@@ -1157,6 +1157,7 @@ export type MessageKey =
   | "clientMarket.mine.orderOpening"
   | "clientMarket.mine.ordered"
   | "clientMarket.mine.provisioning"
+  | "clientMarket.mine.reclaimAtEndBanner"
   | "clientMarket.mine.reclaimBanner"
   | "clientMarket.mine.reclaimNote"
   | "clientMarket.mine.reclaimReason"
