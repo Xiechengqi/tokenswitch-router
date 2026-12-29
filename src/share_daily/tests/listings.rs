@@ -408,13 +408,7 @@ fn shop_and_quote_use_one_fresh_bound_observation_without_account_details() {
     );
     assert!(before["capacity"].is_null());
     assert_eq!(before["subscriptionLevel"], "Pro 20x");
-    for private in [
-        "@",
-        "private-id",
-        "somebody-else",
-        "123456",
-        "dailyUsd",
-    ] {
+    for private in ["@", "private-id", "somebody-else", "123456", "dailyUsd"] {
         assert!(!before.to_string().contains(private), "{private}");
     }
     runtime(T, 86, false);
