@@ -67,6 +67,8 @@ import {
   rowQuality,
   shareSupplyGroups,
   sortedDailySupply,
+  tokenSupplyDetail,
+  tokenSupplySummary,
   type ProviderLoadError,
   type ProviderMarketFilter,
 } from "@/components/dashboard/providers-page-utils";
@@ -133,9 +135,7 @@ function SupplySummary({ provider }: { provider: MarketProvider }) {
     inventory.hasShareMarket
       ? { key: "share", available: shares, label: t("providers.supply.shareAvailable", { count: shares }) }
       : null,
-    inventory.hasTokenMarket
-      ? { key: "token", available: inventory.tokenShareCount, label: t("providers.supply.token", { count: inventory.tokenShareCount }) }
-      : null,
+    inventory.hasTokenMarket ? tokenSupplySummary(inventory, t) : null,
     inventory.hasClientMarket
       ? { key: "client", available: inventory.idleHostTotal, label: t("providers.supply.clientAvailable", { count: inventory.idleHostTotal }) }
       : null,
@@ -531,7 +531,7 @@ function ProviderDetailDialog({
                 {detail.inventory.hasTokenMarket ? (
                   <SupplyBlock title={t("providers.market.token")} href={tokenMarketModelHref()} linkLabel={t("providers.detail.openToken")}>
                     <p className="text-xs leading-5 text-slate-600">
-                      {t("providers.detail.tokenSupply", { count: detail.inventory.tokenShareCount })}
+                      {tokenSupplyDetail(detail.inventory, t)}
                     </p>
                   </SupplyBlock>
                 ) : null}

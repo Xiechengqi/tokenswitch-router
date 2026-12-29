@@ -32,9 +32,25 @@ export function availableShares(inventory: MarketProvider["inventory"]) {
   return inventory.availableShareSeats + (inventory.dailyAvailableCount ?? 0);
 }
 
+function availableTokens(inventory: MarketProvider["inventory"]) {
+  return inventory.tokenReadyCount ?? inventory.tokenShareCount;
+}
+
+export function tokenSupplySummary(inventory: MarketProvider["inventory"], t: Translate) {
+  const available = availableTokens(inventory);
+  const label = t(inventory.tokenReadyCount == null ? "providers.supply.token" : "providers.supply.tokenReady", { count: available });
+  return { key: "token", available, label };
+}
+
+export function tokenSupplyDetail(inventory: MarketProvider["inventory"], t: Translate) {
+  const { tokenShareCount: count, tokenReadyCount: ready } = inventory;
+  if (ready == null) return t("providers.detail.tokenSupply", { count });
+  return t(count === 1 ? "providers.detail.tokenSupplyReadyOne" : "providers.detail.tokenSupplyReady", { count, ready });
+}
+
 export function hasAvailableSupply({ inventory }: MarketProvider, market: ProviderMarketFilter = "all") {
   const share = inventory.hasShareMarket && availableShares(inventory) > 0;
-  const token = inventory.hasTokenMarket && inventory.tokenShareCount > 0;
+  const token = inventory.hasTokenMarket && availableTokens(inventory) > 0;
   const client = inventory.hasClientMarket && inventory.idleHostTotal > 0;
   return { share, token, client, all: share || token || client }[market];
 }

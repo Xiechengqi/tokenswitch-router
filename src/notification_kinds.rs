@@ -83,6 +83,142 @@ pub struct NoticeKind {
     /// instead of notifying again. Resource metrics flap; money does not.
     pub flap_suppress_secs: i64,
     pub copy: NoticeCopy,
+    destination: Destination,
+}
+
+// Every kind explicitly selects a dashboard destination or opts out.
+type Destination = Option<(&'static str, &'static str)>;
+const NO_LINK: Destination = None;
+const HOST: Destination = Some(("/metrics/?tab=host", "metrics.alerts.openHost"));
+const LLM: Destination = Some(("/metrics/?tab=llm", "metrics.alerts.openLlm"));
+const ROUTER: Destination = Some(("/metrics/?tab=router", "metrics.alerts.openRouter"));
+const CLIENTS: Destination = Some(("/metrics/?tab=clients", "metrics.alerts.openClients"));
+const LOGS: Destination = Some(("/operations/?section=logs", "metrics.alerts.openLogs"));
+const NOTIFICATIONS: Destination = Some((
+    "/operations/?section=deliveries",
+    "metrics.alerts.openNotifications",
+));
+const WALLET_RISK: Destination = Some((
+    "/settings/?section=wallet_risk",
+    "metrics.alerts.openWalletRisk",
+));
+const PAYMENTS: Destination = Some((
+    "/settings/?section=payment_channels",
+    "metrics.alerts.openPayments",
+));
+const CASES_PATH: &str = "/operations/?section=finance&view=cases";
+const FINANCE: Destination = Some((CASES_PATH, "metrics.alerts.openFinance"));
+const ACCOUNTS: Destination = Some((
+    "/operations/?section=finance&view=accounts",
+    "metrics.alerts.openAccounts",
+));
+const DISPUTES: Destination = Some((
+    "/operations/?section=finance&view=disputes",
+    "metrics.alerts.openDisputes",
+));
+const VOUCHERS: Destination = Some((
+    "/operations/?section=finance&view=vouchers",
+    "metrics.alerts.openVouchers",
+));
+const TERMINATIONS: Destination = Some((
+    "/operations/?section=finance&view=client-terminations",
+    "metrics.alerts.openTerminations",
+));
+const TOKEN_RISK: Destination = Some((
+    "/token-market/?view=manage&tab=risk",
+    "metrics.alerts.openRisk",
+));
+const TOKEN_CLAIMS: Destination = Some((
+    "/token-market/?view=manage&tab=risk#tm-claims",
+    "metrics.alerts.openRisk",
+));
+const TOKEN_AUDIT: Destination = Some((
+    "/token-market/?view=manage&tab=audit",
+    "metrics.alerts.openAudit",
+));
+const TOKEN_ROUTES: Destination = Some((
+    "/token-market/?view=manage&tab=routes",
+    "metrics.alerts.openRoutes",
+));
+const TOKEN_SOURCES: Destination = Some((
+    "/token-market/?view=manage&tab=settings#tm-custom",
+    "metrics.alerts.openSources",
+));
+const SHARE: Destination = Some(("/share-market/?view=manage", "metrics.alerts.openShare"));
+const SHARE_CLAIMS: Destination = Some((
+    "/share-market/?view=manage#daily-claims-0",
+    "metrics.alerts.openShare",
+));
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertLink {
+    pub href: String,
+    pub label_key: &'static str,
+}
+
+pub(crate) fn refund_path(order_id: &str) -> Option<String> {
+    let id = uuid::Uuid::parse_str(order_id).ok()?;
+    Some(format!("{CASES_PATH}&topup={id}"))
+}
+
+fn topup_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn report_path(details: &serde_json::Value) -> Option<String> {
+    let facts = details.get("trigger").unwrap_or(details);
+    let id: String =
+        url::form_urlencoded::byte_serialize(facts["orderId"].as_str()?.as_bytes()).collect();
+    Some(if facts["gatewayKind"] == "perpay" {
+        format!("/settings/?section=payment_channels&perpayOrder={id}#perpay")
+    } else {
+        format!("/operations/?section=finance&view=cases&topup={id}#market-finance-topup-recovery")
+    })
+}
+
+impl NoticeKind {
+    // Follow financeDeskLocation's identifier constraints. No URL comes from alert facts.
+    pub fn alert_link(
+        &self,
+        entity: &str,
+        id: Option<&str>,
+        facts: &serde_json::Value,
+    ) -> Option<AlertLink> {
+        let (path, mut label_key) = self.destination?;
+        let href = match (self.kind, entity, id) {
+            ("market_binance_possible_refund", _, _) => {
+                facts["orderId"].as_str().and_then(refund_path)
+            }
+            ("market_topup_payment_reported", _, _)
+                if facts["orderId"].as_str().is_some_and(topup_id) =>
+            {
+                if facts["gatewayKind"] == "perpay" {
+                    label_key = PAYMENTS?.1;
+                }
+                report_path(facts)
+            }
+            ("market_voucher_dispute", "voucher_order", Some(id))
+                if id.len() == 48
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                Some(format!("{path}&voucherOrder={id}"))
+            }
+            (_, "topup", Some(id)) if path == CASES_PATH && topup_id(id) => {
+                Some(format!("{path}&topup={id}"))
+            }
+            _ => None,
+        };
+        Some(AlertLink {
+            href: href.unwrap_or_else(|| path.into()),
+            label_key,
+        })
+    }
 }
 
 macro_rules! leveled {
@@ -90,6 +226,7 @@ macro_rules! leveled {
         const fn $name(
             kind: &'static str,
             flap: i64,
+            destination: Destination,
             title_en: &'static str,
             title_zh: &'static str,
             summary_en: &'static str,
@@ -98,7 +235,15 @@ macro_rules! leveled {
             action_zh: Option<&'static str>,
         ) -> NoticeKind {
             base(
-                kind, $level, flap, title_en, title_zh, summary_en, summary_zh, action_en,
+                kind,
+                $level,
+                flap,
+                destination,
+                title_en,
+                title_zh,
+                summary_en,
+                summary_zh,
+                action_en,
                 action_zh,
             )
         }
@@ -114,6 +259,7 @@ const fn base(
     kind: &'static str,
     level: NoticeLevel,
     flap: i64,
+    destination: Destination,
     title_en: &'static str,
     title_zh: &'static str,
     summary_en: &'static str,
@@ -125,6 +271,7 @@ const fn base(
         kind,
         level,
         flap_suppress_secs: flap,
+        destination,
         copy: NoticeCopy {
             title_en,
             title_zh,
@@ -145,6 +292,7 @@ const METRIC_FLAP_SECS: i64 = 15 * 60;
 pub(crate) const TOPUP_REVIEW: NoticeKind = record(
     "topup_review_required",
     NO_FLAP,
+    NO_LINK,
     "Top-up needs review",
     "充值需要人工核对",
     "The site owner is checking this payment. Open the top-up to check progress. Do not pay again.",
@@ -155,6 +303,7 @@ pub(crate) const TOPUP_REVIEW: NoticeKind = record(
 pub(crate) const TOPUP_NOT_FOUND: NoticeKind = record(
     "topup_payment_not_found",
     NO_FLAP,
+    NO_LINK,
     "Payment not found",
     "没查到付款",
     "The site owner couldn’t find this payment. Check the reference and submit it again.",
@@ -165,6 +314,7 @@ pub(crate) const TOPUP_NOT_FOUND: NoticeKind = record(
 pub(crate) const TOPUP_RECEIVED: NoticeKind = record(
     "topup_credited_received",
     NO_FLAP,
+    NO_LINK,
     "Top-up corrected",
     "充值已更正",
     "We received {received} for an order of {ordered}. We credited {credit} after a {fee} maintenance fee.",
@@ -175,6 +325,7 @@ pub(crate) const TOPUP_RECEIVED: NoticeKind = record(
 pub(crate) const TOPUP_REFUNDED: NoticeKind = record(
     "topup_refunded",
     NO_FLAP,
+    NO_LINK,
     "Payment returned on Binance",
     "付款已在币安退回",
     "We returned {received} on Binance. No wallet credit was added. Refund reference {reference}.",
@@ -185,6 +336,7 @@ pub(crate) const TOPUP_REFUNDED: NoticeKind = record(
 pub(crate) const TOPUP_REVERSED: NoticeKind = record(
     "topup_reversed",
     NO_FLAP,
+    NO_LINK,
     "Top-up reversed",
     "充值已冲正",
     "{channel} refund {reference}. Wallet deduction {debit}. This top-up has {remaining} left.",
@@ -195,6 +347,7 @@ pub(crate) const TOPUP_REVERSED: NoticeKind = record(
 pub(crate) const TOPUP_DUPLICATE: NoticeKind = record(
     "topup_duplicate_payment",
     NO_FLAP,
+    NO_LINK,
     "Extra payment under review",
     "重复付款核对中",
     "We received another payment for this order and are checking it. Please don’t pay again.",
@@ -216,6 +369,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_topup_risk_circuit",
         NO_FLAP,
+        WALLET_RISK,
         "Top-up safety circuit opened",
         "充值安全熔断已触发",
         "Top-up credit velocity exceeded the configured aggregate limit. Review pending payments before resuming.",
@@ -228,6 +382,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "router_unexpected_exit",
         NO_FLAP,
+        LOGS,
         "Router restarted after an unexpected exit",
         "Router 异常退出后重新启动",
         "Router restarted after an unclean shutdown.",
@@ -242,6 +397,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "router_task_stopped",
         NO_FLAP,
+        LOGS,
         "Background task stopped",
         "后台任务已停止",
         "A Router background task stopped.",
@@ -253,6 +409,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "fd_pressure",
         METRIC_FLAP_SECS,
+        HOST,
         "Router file descriptor pressure",
         "Router 文件描述符不足",
         "FD usage reached {fdUsagePercent}% of the process limit.",
@@ -263,6 +420,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "host_cpu_pressure",
         METRIC_FLAP_SECS,
+        HOST,
         "Host CPU pressure",
         "主机 CPU 负载过高",
         "Host CPU averaged {cpuPercent}% over the last 5 minutes.",
@@ -273,6 +431,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "host_memory_pressure",
         METRIC_FLAP_SECS,
+        HOST,
         "Host memory pressure",
         "主机内存不足",
         "Host memory usage reached {memoryUsagePercent}%.",
@@ -283,6 +442,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "host_disk_pressure",
         METRIC_FLAP_SECS,
+        HOST,
         "Host disk pressure",
         "主机磁盘空间不足",
         "Primary disk usage reached {diskUsagePercent}%.",
@@ -294,6 +454,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "route_lifecycle",
         NO_FLAP,
+        ROUTER,
         "SSH route lifecycle mismatch",
         "SSH 路由生命周期不一致",
         "The proxy route table and SSH forwarding state disagree ({mismatches} mismatches).",
@@ -304,6 +465,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "route_failover",
         METRIC_FLAP_SECS,
+        LLM,
         "Model route retry forwards",
         "模型路由重试转发增多",
         "In approximately 10 minutes, {count} retry forwards started after failed attempts.",
@@ -314,6 +476,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "db_error",
         METRIC_FLAP_SECS,
+        LOGS,
         "Router database errors",
         "Router 数据库错误",
         "{newErrors} new database errors (total {total}).",
@@ -324,6 +487,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "ssh_emfile",
         METRIC_FLAP_SECS,
+        ROUTER,
         "File descriptor exhaustion on SSH listeners",
         "SSH 监听缺少可用文件描述符",
         "{newErrors} SSH listener operations failed due to file descriptor exhaustion in the sample.",
@@ -336,6 +500,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "ssh_bridge_write_stall",
         METRIC_FLAP_SECS,
+        ROUTER,
         "SSH bridge write progress stalled",
         "SSH 桥接写入停滞",
         "{newStalls} bridge writes stalled (total {total}).",
@@ -346,6 +511,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "ssh_channel_open_timeout",
         METRIC_FLAP_SECS,
+        ROUTER,
         "SSH forwarded channel open timed out",
         "SSH 转发通道打开超时",
         "{newTimeouts} channel opens timed out (total {total}).",
@@ -356,6 +522,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "ssh_channel_open_session_error",
         METRIC_FLAP_SECS,
+        ROUTER,
         "SSH session failed while opening a channel",
         "SSH 通道会话错误",
         "{newErrors} terminal session errors (total {total}).",
@@ -366,6 +533,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "ssh_forward_capacity",
         METRIC_FLAP_SECS,
+        ROUTER,
         "SSH forwarding capacity exhausted",
         "SSH 转发容量耗尽",
         "Forwarded connections were rejected at the limit ({total} rejections, {activeBridges} active bridges).",
@@ -376,6 +544,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "share_request_watchdog_release",
         METRIC_FLAP_SECS,
+        ROUTER,
         "Share request leases were force-released",
         "Share 请求租约被强制释放",
         "{newReleases} requests exceeded their lifecycle deadline (total {total}).",
@@ -386,6 +555,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "proxy_downstream_stall",
         METRIC_FLAP_SECS,
+        ROUTER,
         "Proxy downstream delivery stalled",
         "代理下行投递停滞",
         "{newTimeouts} clients stopped consuming responses (total {total}).",
@@ -396,6 +566,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "llm_error_rate",
         METRIC_FLAP_SECS,
+        LLM,
         "LLM request error rate",
         "LLM 请求错误率偏高",
         "Error rate reached {errorRate} at {rpm} requests/min.",
@@ -406,6 +577,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "llm_target_failing",
         5 * 60,
+        LLM,
         "Repeated model failures on a Share",
         "Share 上的模型连续失败",
         "A model keeps failing on a Share.",
@@ -418,6 +590,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "token_model_unavailable",
         5 * 60,
+        TOKEN_ROUTES,
         "A model has no available seller",
         "有模型买不到",
         "In the last 10 minutes, no seller could take {refused} requests.",
@@ -428,6 +601,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "platform_email_failing",
         NO_FLAP,
+        NOTIFICATIONS,
         "Platform email is failing",
         "平台邮件发不出去",
         "All {count} send attempts since {since} have failed. {reason} Sign-in codes and payment and refund receipts are affected.",
@@ -438,6 +612,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "llm_rate_limit",
         METRIC_FLAP_SECS,
+        LLM,
         "LLM rate limiting",
         "LLM 触发限流",
         "Rate limits hit {rateLimitPerMinute} per minute.",
@@ -448,6 +623,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "client_metrics_unavailable",
         METRIC_FLAP_SECS,
+        CLIENTS,
         "Client status metrics unavailable",
         "Client 状态指标不可用",
         "Router could not read the Client presence state.",
@@ -459,6 +635,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "router_clock_skew",
         METRIC_FLAP_SECS,
+        HOST,
         "Router clock drift",
         "Router 时钟偏移",
         "Router clock is {direction} by {offsetSeconds}s.",
@@ -469,6 +646,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "router_clock_assurance_lost",
         METRIC_FLAP_SECS,
+        HOST,
         "Router clock assurance unavailable",
         "Router 时钟可信源不可用",
         "Only {validSources} of {totalSources} time sources answer.",
@@ -479,6 +657,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "router_ntp_unsynchronized",
         METRIC_FLAP_SECS,
+        HOST,
         "Router NTP is not synchronized",
         "Router NTP 未同步",
         "External time is aligned, but the primary NTP guard is unavailable.",
@@ -490,6 +669,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "client_offline",
         5 * 60,
+        NO_LINK,
         "Client offline",
         "Client 已离线",
         "Client {clientLabel} is confirmed offline.",
@@ -500,6 +680,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "client_recovered",
         NO_FLAP,
+        NO_LINK,
         "Client recovered",
         "Client 已恢复",
         "Client {clientLabel} is back online.",
@@ -510,6 +691,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "client_shutdown_by_router_owner",
         NO_FLAP,
+        NO_LINK,
         "Client shut down by the Router owner",
         "Client 已被 Router 所有者关闭",
         "The Router owner shut down Client {clientLabel}.",
@@ -520,6 +702,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "client_delisted_by_router_owner",
         NO_FLAP,
+        NO_LINK,
         "Client removed by the Router owner",
         "Router 所有者已下架 Client",
         "{clientLabel} was removed. Its address has been released. Local files were left intact.",
@@ -530,6 +713,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "client_removed",
         NO_FLAP,
+        NO_LINK,
         "Client monitoring ended",
         "Client 监控已结束",
         "Monitoring for {clientLabel} has ended.",
@@ -541,6 +725,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_share_termination_finance_pending",
         NO_FLAP,
+        FINANCE,
         "Share revoked; financial settlement requires review",
         "Share 已回收，财务结算待处理",
         "{summary}",
@@ -551,6 +736,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_finance_critical_case",
         NO_FLAP,
+        FINANCE,
         "Market finance reconciliation required",
         "市场财务需要人工核对",
         "{summary}",
@@ -561,6 +747,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_finance_audit_mismatch",
         NO_FLAP,
+        FINANCE,
         "Market finance audit found mismatches",
         "市场财务审计发现不一致",
         "{summary}. {recovered} matched on the latest check.",
@@ -571,6 +758,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_payment_secret_unreadable",
         NO_FLAP,
+        PAYMENTS,
         "Payment channel secret cannot be decrypted",
         "支付渠道密钥无法解密",
         "{summary}",
@@ -581,6 +769,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_payment_channel_auth_failed",
         NO_FLAP,
+        PAYMENTS,
         "Payment channel credentials rejected",
         "支付渠道凭据被拒绝",
         "{summary}",
@@ -591,6 +780,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_topup_reconcile_failing",
         NO_FLAP,
+        FINANCE,
         "Top-up reconciliation keeps failing",
         "充值核对持续失败",
         "{summary}",
@@ -601,6 +791,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_topup_payment_reported",
         NO_FLAP,
+        FINANCE,
         "Buyer reported a payment",
         "买家说已付款",
         "Buyer {buyer} reported a {channel} payment of {amount}.",
@@ -611,6 +802,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_topup_review_stale",
         NO_FLAP,
+        FINANCE,
         "Top-ups need owner review",
         "有充值等待人工核对",
         "{summary}",
@@ -621,6 +813,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_gateway_identity_conflict",
         NO_FLAP,
+        PAYMENTS,
         "Payment gateway identity conflict",
         "支付网关身份冲突",
         "{summary}",
@@ -631,6 +824,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_gateway_orphan_paid_order",
         NO_FLAP,
+        FINANCE,
         "Paid gateway order without Router top-up",
         "网关已付款但无对应充值单",
         "{summary}",
@@ -641,6 +835,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_binance_possible_refund",
         NO_FLAP,
+        FINANCE,
         "Possible Binance Pay refund",
         "可能退了一笔币安充值",
         "Check the outgoing payment before reversing top-up {orderId}.",
@@ -651,6 +846,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_gateway_external_refund",
         NO_FLAP,
+        FINANCE,
         "Merchant recorded a gateway refund",
         "商户侧记录了网关退款",
         "{summary}",
@@ -661,6 +857,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_duplicate_external_reference",
         NO_FLAP,
+        FINANCE,
         "Duplicate external transfer reference",
         "外部转账流水号重复",
         "{summary}",
@@ -671,6 +868,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "market_channel_promoted_live",
         NO_FLAP,
+        PAYMENTS,
         "Payment channel promoted to live",
         "支付渠道已上线",
         "{summary}",
@@ -681,6 +879,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "market_refund_requested",
         NO_FLAP,
+        FINANCE,
         "Buyer balance refund requested",
         "买家申请余额退款",
         "{summary}",
@@ -691,6 +890,7 @@ pub const KINDS: &[NoticeKind] = &[
     record(
         "market_dispute_opened",
         NO_FLAP,
+        DISPUTES,
         "Service dispute opened",
         "新服务争议",
         "{summary}",
@@ -701,6 +901,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_voucher_dispute",
         NO_FLAP,
+        VOUCHERS,
         "Voucher payment needs review",
         "卡密付款需要复核",
         "{summary}",
@@ -711,6 +912,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_token_source_review_requested",
         NO_FLAP,
+        TOKEN_SOURCES,
         "Custom source review requested",
         "有新的自定义来源核验申请",
         "{summary}",
@@ -721,6 +923,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_token_review_due",
         NO_FLAP,
+        TOKEN_RISK,
         "Token Market review due",
         "Token 市场订单需复核",
         "Review order {orderId}",
@@ -731,6 +934,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_token_dispute",
         NO_FLAP,
+        TOKEN_CLAIMS,
         "Token Market order disputed by its buyer",
         "Token 市场买家申请复核订单",
         "Order {orderId}: {reason}",
@@ -743,6 +947,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_token_usage_rejected",
         NO_FLAP,
+        TOKEN_AUDIT,
         "Token Market seller reported impossible usage",
         "Token 市场卖家上报的用量超出合理范围",
         "Order {orderId} was not charged and its Share is suspended.",
@@ -755,6 +960,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_share_daily_claim",
         NO_FLAP,
+        SHARE_CLAIMS,
         "Daily quota day disputed by its buyer",
         "买家对每日额度的某一天提出申诉",
         "Subscription {subscriptionId} on Share {shareId}",
@@ -765,6 +971,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_share_daily_control_failed",
         NO_FLAP,
+        NO_LINK,
         "A Client refused a daily quota change",
         "Client 拒绝了每日额度变更",
         "Share {shareId}: {purpose} ({error})",
@@ -775,6 +982,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_share_usage_high",
         NO_FLAP,
+        SHARE,
         "High reported Share usage",
         "Share 上报用量偏高",
         "Share {source} · {model} reported {reported} tokens. Router estimated {counted}.",
@@ -785,6 +993,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_share_daily_usage_conflict",
         NO_FLAP,
+        SHARE,
         "Daily quota usage needs a look",
         "每日额度用量需要核对",
         "Share {shareId}, day {day}: {summary}",
@@ -795,6 +1004,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_share_daily_private_use",
         NO_FLAP,
+        SHARE,
         "A rented account may be used by its seller",
         "整租账号疑似被卖家私用",
         "Share {shareId}: {percent}% of the provider's window is not explained by metered requests",
@@ -807,6 +1017,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_client_compensation_dispute",
         NO_FLAP,
+        TERMINATIONS,
         "Client termination compensation needs review",
         "Client 退租补偿需要复核",
         "{summary}",
@@ -817,6 +1028,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_client_compensation_dispute_overdue",
         NO_FLAP,
+        TERMINATIONS,
         "Client termination compensation decision is overdue",
         "Client 退租补偿裁决已逾期",
         "{summary}",
@@ -827,6 +1039,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "market_wallet_contract_reconcile_failed",
         NO_FLAP,
+        FINANCE,
         "Rental billing is stuck and needs review",
         "租用计费卡住，需要人工核对",
         "{summary}",
@@ -837,6 +1050,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_client_cleanup_finalization_failed",
         NO_FLAP,
+        FINANCE,
         "Client is clean but financial finalization needs review",
         "Client 已清理但财务收尾待复核",
         "{summary}",
@@ -847,6 +1061,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_earning_hold_legacy",
         NO_FLAP,
+        ACCOUNTS,
         "Earnings hold needs review",
         "收益冻结需要复核",
         "{summary}",
@@ -857,6 +1072,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_earning_unlock_failed",
         NO_FLAP,
+        ACCOUNTS,
         "Provider earning lot failed to unlock",
         "Provider 收益解冻失败",
         "{summary}",
@@ -867,6 +1083,7 @@ pub const KINDS: &[NoticeKind] = &[
     attention(
         "market_service_notice_circuit",
         NO_FLAP,
+        NOTIFICATIONS,
         "Service notification safety policy activated",
         "服务通知安全策略已触发",
         "{summary}",
@@ -878,6 +1095,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "share_control_dead_letter",
         NO_FLAP,
+        ROUTER,
         "Share control operation exhausted retries",
         "Share 控制操作重试耗尽",
         "Share {shareId} control operation failed repeatedly and was parked.",
@@ -888,6 +1106,7 @@ pub const KINDS: &[NoticeKind] = &[
     action(
         "share_grant_contract_violation",
         NO_FLAP,
+        NO_LINK,
         "Share grant violated the rental contract",
         "Share 授权违反租约",
         "Share {shareId} applied an invalid entitlement; automatic revocation was queued.",
@@ -998,6 +1217,77 @@ fn fact_string(facts: &serde_json::Value, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_kind_has_a_local_destination_or_an_explicit_exemption() {
+        for entry in KINDS {
+            let link = entry.alert_link(
+                "topup",
+                Some("//other.test"),
+                &serde_json::json!({"orderId": "https://other.test"}),
+            );
+            if matches!(
+                entry.kind,
+                "topup_review_required"
+                    | "topup_payment_not_found"
+                    | "topup_credited_received"
+                    | "topup_refunded"
+                    | "topup_reversed"
+                    | "topup_duplicate_payment"
+                    | "client_offline"
+                    | "client_recovered"
+                    | "client_shutdown_by_router_owner"
+                    | "client_delisted_by_router_owner"
+                    | "client_removed"
+                    | "market_share_daily_control_failed"
+                    | "share_grant_contract_violation"
+            ) {
+                assert!(link.is_none(), "{}", entry.kind);
+            } else {
+                let link = link.unwrap_or_else(|| panic!("missing destination: {}", entry.kind));
+                assert!(
+                    link.href.starts_with('/')
+                        && !link.href.contains("//")
+                        && !link.href.contains("other.test")
+                );
+                assert!(link.label_key.starts_with("metrics.alerts.open"));
+            }
+        }
+        let facts = serde_json::json!({});
+        let topup = describe("topup_review_stale").unwrap();
+        let path = |id| topup.alert_link("topup", Some(id), &facts).unwrap().href;
+        assert_eq!(path("order-7"), format!("{CASES_PATH}&topup=order-7"));
+        for id in ["x&view=accounts", "x#fragment", "x%2f", "x?y", ""] {
+            assert_eq!(path(id), CASES_PATH);
+        }
+        let voucher = describe("voucher_dispute").unwrap();
+        let path = |id| {
+            voucher
+                .alert_link("voucher_order", Some(id), &facts)
+                .unwrap()
+                .href
+        };
+        assert!(!path("../evil").contains("voucherOrder"));
+        let id = "b".repeat(48);
+        assert!(path(&id).ends_with(&format!("&voucherOrder={id}")));
+        let reported = describe("topup_payment_reported").unwrap();
+        for (gateway, href, label) in [
+            (
+                "perpay",
+                "/settings/?section=payment_channels&perpayOrder=o-1#perpay",
+                "metrics.alerts.openPayments",
+            ),
+            (
+                "dujiaopay",
+                "/operations/?section=finance&view=cases&topup=o-1#market-finance-topup-recovery",
+                "metrics.alerts.openFinance",
+            ),
+        ] {
+            let facts = serde_json::json!({"orderId": "o-1", "gatewayKind": gateway});
+            let link = reported.alert_link("topup", Some("o-1"), &facts).unwrap();
+            assert_eq!((link.href.as_str(), link.label_key), (href, label));
+        }
+    }
 
     #[test]
     fn kinds_are_unique() {

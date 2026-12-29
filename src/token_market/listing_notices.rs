@@ -5,7 +5,8 @@ use crate::{
     ServerState,
     models::{ShareDescriptor, ShareTokenPeriod, ShareUserPolicy},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use supply::{Product, Snapshot, View};
 
 const MINUTE: i64 = 60_000;
@@ -42,8 +43,43 @@ fn rule(reason: &str) -> Option<(i64, u8)> {
     })
 }
 
+pub(crate) type ReadyShares = HashSet<String>;
+
 #[derive(Default)]
-pub(super) struct Samples(HashMap<String, &'static str>);
+pub(crate) struct Readiness {
+    latest: Mutex<Option<(i64, Arc<ReadyShares>)>>,
+}
+
+impl Readiness {
+    pub(super) fn replace(&self, ts: i64, ready: ReadyShares) {
+        let next = (ts, Arc::new(ready));
+        // Free the previous set after releasing the lock.
+        let _previous = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(next);
+    }
+
+    pub(crate) fn snapshot(&self, ts: i64) -> Option<Arc<ReadyShares>> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, ready) = latest.as_ref()?;
+        (ts.saturating_sub(*at) <= 5 * MINUTE).then(|| Arc::clone(ready))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample(&self, ts: i64, rows: Vec<(String, &'static str)>) {
+        let mut samples = Samples::default();
+        samples.merge(rows);
+        self.replace(ts, samples.take_ready());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Samples {
+    reasons: HashMap<String, &'static str>,
+    ready: ReadyShares,
+}
 
 fn cumulative(p: &ShareUserPolicy) -> bool {
     p.token_period == ShareTokenPeriod::Lifetime
@@ -63,11 +99,20 @@ impl Samples {
             _ => 4,
         };
         for (share, reason) in rows {
-            let current = self.0.entry(share).or_insert(reason);
+            // Any accepting offer counts, even if another offer's cooldown
+            // ties with a busy one in the notice priority above.
+            if matches!(reason, "ready" | "busy") {
+                self.ready.insert(share.clone());
+            }
+            let current = self.reasons.entry(share).or_insert(reason);
             if rank(reason) < rank(current) {
                 *current = reason;
             }
         }
+    }
+
+    pub(super) fn take_ready(&mut self) -> ReadyShares {
+        std::mem::take(&mut self.ready)
     }
 
     fn reason(
@@ -80,7 +125,7 @@ impl Samples {
         ts: i64,
     ) -> Result<&'static str> {
         let grant = s.user_grants.get(market);
-        if let Some(&reason) = self.0.get(&s.share_id) {
+        if let Some(&reason) = self.reasons.get(&s.share_id) {
             if reason == "grant_limit" && !grant.is_some_and(|g| cumulative(&g.policy)) {
                 return Ok("quota");
             }
@@ -394,6 +439,26 @@ mod tests {
     use super::*;
     const T: i64 = 1_800_000_000_000;
 
+    #[test]
+    fn readiness_counts_any_accepting_offer_once_without_changing_notice_priority() {
+        let mut samples = Samples::default();
+        samples.merge(vec![
+            ("a".into(), "ready"),
+            ("b".into(), "cooldown"),
+            ("c".into(), "usage_rejected"),
+            ("d".into(), "offline"),
+            ("e".into(), "cooldown"),
+            ("f".into(), "syncing"),
+            ("g".into(), "schedule_waiting"),
+        ]);
+        samples.merge(vec![("a".into(), "busy"), ("b".into(), "busy")]);
+        assert_eq!(
+            samples.take_ready(),
+            ReadyShares::from(["a".into(), "b".into()])
+        );
+        assert_eq!(samples.reasons["b"], "cooldown");
+    }
+
     fn listing() -> Head {
         Head {
             share: "x".into(),
@@ -452,8 +517,8 @@ mod tests {
         let mut samples = Samples::default();
         samples.merge(vec![("x".into(), "model_denied"), ("x".into(), "ready")]);
         samples.merge(vec![("x".into(), "provider_unavailable")]);
-        assert_eq!(samples.0["x"], "ready");
-        observe_tx(&c, &h, samples.0["x"], T + MINUTE).unwrap();
+        assert_eq!(samples.reasons["x"], "ready");
+        observe_tx(&c, &h, samples.reasons["x"], T + MINUTE).unwrap();
         assert!(notices(&c).is_empty());
         observe_tx(&c, &h, "schedule_ended", T + 2 * MINUTE).unwrap();
         assert_eq!(notices(&c)[0].0, STOPPED);

@@ -13,8 +13,9 @@ use uuid::Uuid;
 use crate::error::AppError;
 
 use super::models::{
-    AlertCondition, AlertConditions, AlertDelivery, AlertDeliveryClaim, AlertDeliveryPolicy,
-    AlertIncident, AlertOverviewCounts, AlertTransition, OperatorAlertSignal, severity_rank,
+    ActiveIncidents, AlertCondition, AlertConditions, AlertDelivery, AlertDeliveryClaim,
+    AlertDeliveryPolicy, AlertIncident, AlertOverviewCounts, AlertTransition, OperatorAlertSignal,
+    severity_rank,
 };
 use super::settled::{self, Rule};
 
@@ -90,7 +91,16 @@ impl From<StoredIncident> for AlertIncident {
                 .map(|t| {
                     crate::notification_compose::alert_copy(&value.kind, &value.title, "firing", t)
                 }),
-            copy: crate::notification_compose::alert_copy(
+            link: crate::notification_kinds::describe(&value.kind)
+                .filter(|_| value.resolved_at.is_none())
+                .and_then(|entry| {
+                    entry.alert_link(
+                        &value.entity_kind,
+                        value.entity_id.as_deref(),
+                        &value.details,
+                    )
+                }),
+            copy: crate::notification_compose::incident_copy(
                 &value.kind,
                 &value.title,
                 &value.status,
@@ -757,6 +767,28 @@ impl AlertStore {
             .map_err(|e| AppError::Internal(format!("load historical alerts: {e}")))?
     }
 
+    pub(super) async fn active_incidents(&self, limit: usize) -> Result<ActiveIncidents, AppError> {
+        let store = self.clone();
+        spawn_blocking(move || {
+            let mut conn = store.open()?;
+            let tx = conn.transaction().map_err(|e| AppError::Internal(format!("read active incidents: {e}")))?;
+            let (firing_count, handled_count, first_handled_id) = tx.query_row(
+                &format!("SELECT COUNT(*) FILTER (WHERE status = 'firing'),
+                         COUNT(*) FILTER (WHERE status IN ('acknowledged','silenced')),
+                         (SELECT id FROM alert_incidents WHERE resolved_at IS NULL
+                          AND status IN ('acknowledged','silenced') ORDER BY {INCIDENT_ORDER} LIMIT 1)
+                         FROM alert_incidents WHERE resolved_at IS NULL"),
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).map_err(|e| AppError::Internal(format!("count active incidents: {e}")))?;
+            Ok(ActiveIncidents {
+                incidents: load_incidents(&tx, limit, true)?,
+                firing_count,
+                handled_count,
+                first_handled_id,
+            })
+        }).await.map_err(|e| AppError::Internal(format!("active incidents task failed: {e}")))?
+    }
+
     pub async fn list_incidents(
         &self,
         limit: usize,
@@ -896,17 +928,7 @@ impl AlertStore {
                     "resolved incident cannot be resumed".into(),
                 ));
             }
-            tx.execute(
-                "UPDATE alert_incidents
-                 SET status = 'firing', acknowledged_at = NULL, acknowledged_by = NULL,
-                     acknowledgement_note = NULL, silenced_at = NULL, silenced_until = NULL,
-                     silenced_by = NULL, silence_note = NULL, last_transition_at = ?2
-                 WHERE id = ?1",
-                params![incident_id, now],
-            )
-            .map_err(|error| {
-                AppError::Internal(format!("resume alert incident failed: {error}"))
-            })?;
+            reset_to_firing_tx(&tx, &incident_id, now)?;
             insert_transition_tx(
                 &tx,
                 &incident,
@@ -1075,7 +1097,7 @@ impl AlertStore {
                             channel: row.get(3)?,
                             payload_text: row.get(4)?,
                             report_path: row.get::<_,Option<String>>(6)?.and_then(|raw| {
-                                report_path(&serde_json::from_str(&raw).ok()?)
+                                crate::notification_kinds::report_path(&serde_json::from_str(&raw).ok()?)
                             }),
                             attempts: row.get::<_, i64>(5)?.max(0) as u32 + 1,
                         })
@@ -1903,6 +1925,56 @@ fn downgrade_ready(
     )
 }
 
+fn reset_to_firing_tx(tx: &Transaction<'_>, incident_id: &str, now: i64) -> Result<(), AppError> {
+    tx.execute(
+        "UPDATE alert_incidents
+         SET status = 'firing', acknowledged_at = NULL, acknowledged_by = NULL,
+             acknowledgement_note = NULL, silenced_at = NULL, silenced_until = NULL,
+             silenced_by = NULL, silence_note = NULL, last_transition_at = ?2
+         WHERE id = ?1",
+        params![incident_id, now],
+    )
+    .map_err(|error| AppError::Internal(format!("resume alert incident failed: {error}")))?;
+    Ok(())
+}
+
+fn update_observation_tx(
+    tx: &Transaction<'_>,
+    incident: &mut StoredIncident,
+    condition: AlertCondition,
+    now: i64,
+    silence_expired: bool,
+) -> Result<bool, AppError> {
+    let escalated = severity_rank(&condition.severity) > severity_rank(&incident.severity);
+    if escalated || silence_expired {
+        reset_to_firing_tx(tx, &incident.id, now)?;
+        incident.status = "firing".into();
+    }
+    tx.execute(
+        "UPDATE alert_incidents
+         SET severity = ?2, title = ?3, message = ?4, details_json = ?5,
+             occurrence_count = occurrence_count + 1, last_seen_at = ?6
+         WHERE id = ?1",
+        params![
+            incident.id,
+            condition.severity,
+            condition.title,
+            condition.message,
+            condition.details.to_string(),
+            now,
+        ],
+    )
+    .map_err(|error| AppError::Internal(format!("update active alert incident failed: {error}")))?;
+
+    incident.severity = condition.severity;
+    incident.title = condition.title;
+    incident.message = condition.message;
+    incident.details = condition.details;
+    incident.last_seen_at = now;
+    incident.occurrence_count = incident.occurrence_count.saturating_add(1);
+    Ok(escalated)
+}
+
 fn observe_condition_tx(
     tx: &Transaction<'_>,
     active: Option<StoredIncident>,
@@ -2022,56 +2094,16 @@ fn observe_condition_tx(
     {
         condition_severity = "critical";
     }
-    let previous_severity = incident.severity.clone();
-    let previous_status = incident.status.clone();
     let silence_expired =
-        previous_status == "silenced" && incident.silenced_until.is_some_and(|until| until <= now);
-    let escalated = severity_rank(condition_severity) > severity_rank(&previous_severity);
-    let next_status = if silence_expired || (escalated && previous_status == "acknowledged") {
-        "firing"
-    } else {
-        previous_status.as_str()
-    };
-    tx.execute(
-        "UPDATE alert_incidents
-         SET severity = ?2, status = ?3, title = ?4, message = ?5,
-             details_json = ?6, occurrence_count = occurrence_count + 1,
-             last_seen_at = ?7,
-             acknowledged_at = CASE WHEN ?8 = 1 THEN NULL ELSE acknowledged_at END,
-             acknowledged_by = CASE WHEN ?8 = 1 THEN NULL ELSE acknowledged_by END,
-             acknowledgement_note = CASE WHEN ?8 = 1 THEN NULL ELSE acknowledgement_note END,
-             silenced_at = CASE WHEN ?9 = 1 THEN NULL ELSE silenced_at END,
-             silenced_until = CASE WHEN ?9 = 1 THEN NULL ELSE silenced_until END,
-             silenced_by = CASE WHEN ?9 = 1 THEN NULL ELSE silenced_by END,
-             silence_note = CASE WHEN ?9 = 1 THEN NULL ELSE silence_note END
-         WHERE id = ?1",
-        params![
-            incident.id,
-            condition_severity,
-            next_status,
-            condition.title,
-            condition.message,
-            condition.details.to_string(),
-            now,
-            i64::from(escalated && previous_status == "acknowledged"),
-            i64::from(silence_expired),
-        ],
-    )
-    .map_err(|error| AppError::Internal(format!("update active alert incident failed: {error}")))?;
-
-    incident.severity = condition_severity.into();
-    incident.status = next_status.into();
-    incident.title = condition.title;
-    incident.message = condition.message;
-    incident.details = condition.details;
-    incident.last_seen_at = now;
-    incident.occurrence_count = incident.occurrence_count.saturating_add(1);
+        incident.status == "silenced" && incident.silenced_until.is_some_and(|until| until <= now);
+    condition.severity = condition_severity.into();
+    let escalated = update_observation_tx(tx, &mut incident, condition, now, silence_expired)?;
 
     let transition_kind = if escalated {
         Some("escalated")
     } else if silence_expired {
         Some("unsilenced")
-    } else if next_status == "firing"
+    } else if incident.status == "firing"
         && incident.severity == "critical"
         && now.saturating_sub(latest_notification_transition_at_tx(tx, &incident.id)?)
             >= reminder_interval_secs_tx(tx, &incident.id, repeat_interval_secs)?
@@ -2146,52 +2178,39 @@ fn observe_signal_tx(
     signal: &OperatorAlertSignal,
     policy: &AlertDeliveryPolicy,
 ) -> Result<Option<AlertTransition>, AppError> {
-    if let Some(mut incident) = load_active_incident_by_fingerprint_tx(tx, &signal.fingerprint)? {
-        tx.execute(
-            "UPDATE alert_incidents
-             SET severity = ?2, title = ?3, message = ?4, details_json = ?5,
-                 occurrence_count = occurrence_count + 1, last_seen_at = ?6
-             WHERE id = ?1",
-            params![
-                incident.id,
-                signal.severity,
-                signal.title,
-                signal.message,
-                signal.details.to_string(),
-                signal.occurred_at,
-            ],
-        )
-        .map_err(|error| AppError::Internal(format!("observe alert signal failed: {error}")))?;
-        incident.severity = signal.severity.clone();
-        incident.message = signal.message.clone();
-        incident.details = signal.details.clone();
-        incident.last_seen_at = signal.occurred_at;
-        return insert_transition_tx(
-            tx,
-            &incident,
-            Some(&signal.source_event_id),
-            "observed",
-            &signal.message,
-            signal.details.clone(),
-            None,
-            None,
-            signal.occurred_at,
-            false,
-            policy,
-        )
-        .map(Some);
-    }
     let condition = AlertCondition {
         fingerprint: signal.fingerprint.clone(),
         scope: "client".into(),
         kind: signal.kind.clone(),
         entity_kind: signal.entity_kind.clone(),
         entity_id: signal.entity_id.clone(),
-        severity: signal.severity.clone(),
+        // The kind sets the level here as it does on creation, so a repeat never looks escalated.
+        severity: crate::notification_kinds::severity_for_level(
+            crate::notification_kinds::alert_level(&signal.kind, &signal.severity),
+        )
+        .into(),
         title: signal.title.clone(),
         message: signal.message.clone(),
         details: signal.details.clone(),
     };
+    if let Some(mut incident) = load_active_incident_by_fingerprint_tx(tx, &signal.fingerprint)? {
+        let escalated =
+            update_observation_tx(tx, &mut incident, condition, signal.occurred_at, false)?;
+        return insert_transition_tx(
+            tx,
+            &incident,
+            Some(&signal.source_event_id),
+            if escalated { "escalated" } else { "observed" },
+            &signal.message,
+            signal.details.clone(),
+            None,
+            None,
+            signal.occurred_at,
+            escalated,
+            policy,
+        )
+        .map(Some);
+    }
     create_incident_tx(
         tx,
         &condition,
@@ -2520,17 +2539,6 @@ fn supersede_stale_deliveries_tx(
 
 /// Every operator alert now renders through the shared composer so Bark,
 /// Telegram and the in-app center show the same title, facts and frame.
-fn report_path(details: &serde_json::Value) -> Option<String> {
-    let facts = details.get("trigger").unwrap_or(details);
-    let id: String =
-        url::form_urlencoded::byte_serialize(facts["orderId"].as_str()?.as_bytes()).collect();
-    Some(if facts["gatewayKind"] == "perpay" {
-        format!("/settings/?section=payment_channels&perpayOrder={id}#perpay")
-    } else {
-        format!("/operations/?section=finance&view=cases&topup={id}#market-finance-topup-recovery")
-    })
-}
-
 fn compose_delivery_notice(
     incident: &StoredIncident,
     transition: &AlertTransition,
@@ -2539,18 +2547,15 @@ fn compose_delivery_notice(
     let href = if policy.dashboard_url.trim().is_empty() {
         String::new()
     } else if incident.kind == "market_topup_payment_reported"
-        && let Some(path) = report_path(&incident.details)
+        && let Some(path) = crate::notification_kinds::report_path(&incident.details)
     {
         format!("{}{path}", policy.dashboard_url.trim_end_matches('/'))
     } else if incident.kind == "market_binance_possible_refund"
-        && let Some(id) = transition.details["orderId"]
+        && let Some(path) = transition.details["orderId"]
             .as_str()
-            .and_then(|s| Uuid::parse_str(s).ok())
+            .and_then(crate::notification_kinds::refund_path)
     {
-        format!(
-            "{}/operations/?section=finance&view=cases&topup={id}",
-            policy.dashboard_url.trim_end_matches('/')
-        )
+        format!("{}{path}", policy.dashboard_url.trim_end_matches('/'))
     } else {
         format!(
             "{}/metrics/?tab=alerts&incident={}",
@@ -2652,6 +2657,14 @@ fn load_expired_silences_tx(
     collect_rows(rows, "expired alert silences")
 }
 
+// Keep resolved history chronological, independently of the priority of open alerts.
+const INCIDENT_ORDER: &str = "CASE WHEN resolved_at IS NOT NULL THEN 4
+        WHEN status = 'firing' THEN 0 WHEN status = 'acknowledged' THEN 1
+        WHEN status = 'silenced' THEN 2 ELSE 3 END,
+    CASE WHEN resolved_at IS NOT NULL THEN 0
+        WHEN severity = 'critical' THEN 0 WHEN severity = 'warning' THEN 1 ELSE 2 END,
+    last_transition_at DESC, started_at DESC, id";
+
 fn load_incidents(
     conn: &Connection,
     limit: usize,
@@ -2665,9 +2678,7 @@ fn load_incidents(
     let mut statement = conn
         .prepare(&format!(
             "SELECT {INCIDENT_COLUMNS} FROM alert_incidents {predicate}
-             ORDER BY CASE WHEN resolved_at IS NULL THEN 0 ELSE 1 END,
-                      last_transition_at DESC, started_at DESC
-             LIMIT ?1"
+             ORDER BY {INCIDENT_ORDER} LIMIT ?1"
         ))
         .map_err(|error| AppError::Internal(format!("prepare alert incidents failed: {error}")))?;
     let rows = statement
@@ -3213,6 +3224,360 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.list_incidents(10, true).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn incident_priority_precedes_the_limit_and_counts_cover_every_active_row() {
+        let store = test_store("priority");
+        let conn = store.open().unwrap();
+        for (index, (status, severity)) in [
+            ("firing", "critical"),
+            ("silenced", "info"),
+            ("acknowledged", "critical"),
+            ("firing", "warning"),
+            ("firing", "critical"),
+            ("silenced", "critical"),
+            ("acknowledged", "warning"),
+            ("firing", "info"),
+            ("firing", "critical"),
+            ("acknowledged", "info"),
+            ("firing", "warning"),
+            ("silenced", "warning"),
+            ("firing", "critical"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = index as i64 + 1;
+            conn.execute("INSERT INTO alert_incidents
+                (id, fingerprint, scope, kind, entity_kind, severity, status, title, message, started_at, last_seen_at, last_transition_at)
+                VALUES (?1, ?1, 'metrics', 'host_disk_pressure', 'router', ?2, ?3, '', '', 0, 20-?4, ?4)",
+                params![n.to_string(), severity, status, n]).unwrap();
+        }
+        let rows = load_incidents(&conn, 13, false).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|i| i.last_transition_at)
+                .collect::<Vec<_>>(),
+            [13, 9, 5, 1, 11, 4, 8, 3, 7, 10, 6, 12, 2]
+        );
+        let active = store.active_incidents(4).await.unwrap();
+        assert_eq!((active.firing_count, active.handled_count), (7, 6));
+        assert_eq!(active.first_handled_id.as_deref(), Some("3"));
+        assert_eq!(active.incidents.len(), 4);
+        assert!(
+            active
+                .incidents
+                .iter()
+                .all(|i| i.severity == "critical" && i.status == "firing")
+        );
+        let counts = store.overview_counts().await.unwrap();
+        assert_eq!((counts.active, counts.critical), (13, 6));
+    }
+
+    #[tokio::test]
+    async fn incident_json_includes_one_email_action_and_only_a_local_live_link() {
+        let store = test_store("mail-advice");
+        let mail = AlertCondition {
+            kind: "platform_email_failing".into(),
+            details: serde_json::json!({"since": 100, "count": 7, "reason": "credentials", "href": "//other.test"}),
+            ..condition()
+        };
+        store
+            .reconcile_conditions("metrics".into(), vec![mail], 100, 300, no_delivery())
+            .await
+            .unwrap();
+        let json = || {
+            serde_json::to_value(
+                load_incidents(&store.open().unwrap(), 1, false)
+                    .unwrap()
+                    .remove(0),
+            )
+            .unwrap()
+        };
+        let row = json();
+        assert_eq!(row["link"]["href"], "/operations/?section=deliveries");
+        for lang in ["Zh", "En"] {
+            let action = row["copy"][format!("action{lang}")].as_str().unwrap();
+            assert!(!action.is_empty());
+            assert_eq!(row.to_string().matches(action).count(), 1);
+        }
+        store
+            .reconcile_conditions("metrics".into(), vec![], 110, 300, no_delivery())
+            .await
+            .unwrap();
+        let row = json();
+        assert_eq!(row["status"], "resolved");
+        assert!(row.get("link").is_none());
+        for key in ["actionZh", "actionEn"] {
+            assert!(row["copy"].get(key).is_none());
+        }
+    }
+
+    async fn health(
+        store: &AlertStore,
+        unavailable: bool,
+        handled: u64,
+    ) -> crate::metrics::models::MetricsHealth {
+        let active = store.active_incidents(500).await.unwrap();
+        assert_eq!(active.handled_count, handled);
+        crate::metrics::metrics_health(&active.incidents, unavailable)
+    }
+
+    #[tokio::test]
+    async fn only_firing_incidents_determine_health_even_when_collection_fails() {
+        use crate::metrics::models::MetricsHealth::*;
+        let store = test_store("health");
+        let a = condition();
+        let b = AlertCondition {
+            fingerprint: "another".into(),
+            ..a.clone()
+        };
+        let tick = |now| {
+            store.reconcile_conditions(
+                "metrics".into(),
+                vec![a.clone(), b.clone(), warning_condition()],
+                now,
+                300,
+                no_delivery(),
+            )
+        };
+        let raised = tick(100).await.unwrap();
+        assert!(matches!(health(&store, false, 0).await, Critical));
+        store
+            .acknowledge(raised[0].incident_id.clone(), "owner".into(), None, 101)
+            .await
+            .unwrap();
+        store
+            .silence(
+                raised[1].incident_id.clone(),
+                "owner".into(),
+                None,
+                102,
+                600,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(health(&store, false, 2).await, Healthy));
+        assert!(matches!(health(&store, true, 2).await, Unavailable));
+        let counts = store.overview_counts().await.unwrap();
+        assert_eq!((counts.active, counts.critical), (2, 2));
+        let warning = tick(130).await.unwrap().remove(0);
+        assert!(matches!(health(&store, false, 2).await, Warning));
+        store
+            .acknowledge(warning.incident_id, "owner".into(), None, 131)
+            .await
+            .unwrap();
+        store
+            .acknowledge(raised[1].incident_id.clone(), "owner".into(), None, 132)
+            .await
+            .unwrap();
+        assert!(matches!(health(&store, true, 3).await, Unavailable));
+    }
+
+    #[tokio::test]
+    async fn reopened_llm_alert_does_not_inherit_acknowledgement_or_silence() {
+        for silence in [false, true] {
+            let store = test_store("reopen");
+            for t in (100..=130).step_by(5) {
+                llm_sample(&store, t, Some((3, 27, 100, 99))).await;
+            }
+            let id = store.list_incidents(1, true).await.unwrap().remove(0).id;
+            if silence {
+                store
+                    .silence(id.clone(), "owner".into(), Some("wait".into()), 131, 600)
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .acknowledge(id.clone(), "owner".into(), Some("seen".into()), 131)
+                    .await
+                    .unwrap();
+            }
+            for t in (135..=195).step_by(5) {
+                llm_sample(&store, t, Some((0, 1, 0, 135))).await;
+            }
+            assert!(store.list_incidents(1, true).await.unwrap().is_empty());
+            for t in (200..=230).step_by(5) {
+                llm_sample(&store, t, Some((3, 27, 200, 135))).await;
+            }
+            let row = store.incident(id).await.unwrap().unwrap();
+            assert_eq!(row.status, "firing");
+            assert!(row.acknowledged_at.is_none() && row.acknowledgement_note.is_none());
+            assert!(row.silenced_until.is_none() && row.silence_note.is_none());
+            assert!(matches!(
+                health(&store, false, 0).await,
+                crate::metrics::models::MetricsHealth::Warning
+            ));
+        }
+    }
+
+    fn both_channels() -> AlertDeliveryPolicy {
+        AlertDeliveryPolicy {
+            enabled: true,
+            channels: ["telegram", "bark"]
+                .map(|channel| AlertChannelPolicy {
+                    channel: channel.into(),
+                    min_severity: "warning".into(),
+                })
+                .into(),
+            ..no_delivery()
+        }
+    }
+
+    #[tokio::test]
+    async fn escalation_clears_operator_state_and_pages_once_per_channel() {
+        use crate::metrics::models::MetricsHealth::*;
+        for silence in [false, true] {
+            let store = test_store("escalation");
+            let tick = |now, severity: &str| {
+                store.reconcile_conditions(
+                    "metrics".into(),
+                    vec![AlertCondition {
+                        fingerprint: "router_unexpected_exit:router:router".into(),
+                        kind: "router_unexpected_exit".into(),
+                        severity: severity.into(),
+                        ..condition()
+                    }],
+                    now,
+                    300,
+                    both_channels(),
+                )
+            };
+            tick(100, "warning").await.unwrap();
+            let id = tick(130, "warning").await.unwrap().remove(0).incident_id;
+            if silence {
+                store
+                    .silence(id.clone(), "owner".into(), Some("wait".into()), 131, 600)
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .acknowledge(id.clone(), "owner".into(), Some("seen".into()), 131)
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(health(&store, false, 1).await, Healthy));
+            let events = tick(140, "critical").await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].transition, "escalated");
+            let i = store.incident(id.clone()).await.unwrap().unwrap();
+            assert_eq!(i.status, "firing");
+            assert!(
+                i.acknowledged_at.is_none()
+                    && i.acknowledged_by.is_none()
+                    && i.acknowledgement_note.is_none()
+            );
+            assert!(
+                i.silenced_at.is_none()
+                    && i.silenced_until.is_none()
+                    && i.silenced_by.is_none()
+                    && i.silence_note.is_none()
+            );
+            assert!(matches!(health(&store, false, 0).await, Critical));
+            assert!(tick(141, "critical").await.unwrap().is_empty());
+            let deliveries = store.list_deliveries(10).await.unwrap();
+            for channel in ["telegram", "bark"] {
+                let rows: Vec<_> = deliveries
+                    .iter()
+                    .filter(|d| d.channel == channel && d.transition != "firing")
+                    .collect();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].transition_id, events[0].id);
+                assert!(rows[0].body_preview.contains("已升级"));
+            }
+            assert_eq!(
+                tick(440, "critical").await.unwrap()[0].transition,
+                "reminder"
+            );
+            assert!(
+                store
+                    .expire_silences(731, both_channels())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            store
+                .silence(id.clone(), "owner".into(), Some("wait".into()), 740, 600)
+                .await
+                .unwrap();
+            let prior = store.list_deliveries(20).await.unwrap().len();
+            for (time, level) in [(1100, "critical"), (1110, "warning")] {
+                assert!(tick(time, level).await.unwrap().is_empty());
+                assert_eq!(
+                    store.incident(id.clone()).await.unwrap().unwrap().status,
+                    "silenced"
+                );
+                assert!(matches!(health(&store, false, 1).await, Healthy));
+            }
+            assert_eq!(store.list_deliveries(20).await.unwrap().len(), prior);
+            let expired = store.expire_silences(1340, both_channels()).await.unwrap();
+            assert_eq!(expired.len(), 1);
+            assert_eq!(expired[0].transition, "unsilenced");
+            assert!(matches!(health(&store, false, 0).await, Warning));
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_share_signals_keep_the_kind_level_and_the_operator_state() {
+        for silence in [false, true] {
+            let store = test_store("share-signal");
+            let send = |time, severity: &str| {
+                store.ingest_signal(
+                    OperatorAlertSignal {
+                        source_event_id: format!("event-{time}"),
+                        fingerprint: "share_control_dead_letter:share:x".into(),
+                        transition: "firing".into(),
+                        kind: "share_control_dead_letter".into(),
+                        entity_kind: "share".into(),
+                        entity_id: Some("x".into()),
+                        severity: severity.into(),
+                        title: "control".into(),
+                        message: "control".into(),
+                        details: serde_json::json!({"shareId":"x"}),
+                        occurred_at: time,
+                        attempts: 0,
+                    },
+                    both_channels(),
+                )
+            };
+            let id = send(100, "critical").await.unwrap().unwrap().incident_id;
+            assert_eq!(
+                send(101, "warning").await.unwrap().unwrap().transition,
+                "observed"
+            );
+            let sent = store.list_deliveries(10).await.unwrap().len();
+            if silence {
+                store
+                    .silence(id.clone(), "owner".into(), Some("wait".into()), 102, 600)
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .acknowledge(id.clone(), "owner".into(), Some("seen".into()), 102)
+                    .await
+                    .unwrap();
+            }
+            for (time, severity) in [(103, "warning"), (104, "critical")] {
+                assert_eq!(
+                    send(time, severity).await.unwrap().unwrap().transition,
+                    "observed"
+                );
+                let row = store.incident(id.clone()).await.unwrap().unwrap();
+                assert_eq!(row.severity, "critical");
+                assert_eq!(
+                    row.status,
+                    if silence { "silenced" } else { "acknowledged" }
+                );
+                assert!(matches!(
+                    health(&store, false, 1).await,
+                    crate::metrics::models::MetricsHealth::Healthy
+                ));
+            }
+            assert_eq!(store.list_deliveries(10).await.unwrap().len(), sent);
+            assert!(send(104, "critical").await.unwrap().is_none());
+        }
     }
 
     fn no_delivery() -> AlertDeliveryPolicy {

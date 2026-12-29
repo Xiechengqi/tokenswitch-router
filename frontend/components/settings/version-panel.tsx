@@ -7,6 +7,7 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useRouterUpgrade } from "./use-router-upgrade";
+import { LatestBinaryError } from "./latest-binary-error";
 import { UpgradeProgressPanel } from "./upgrade-progress-panel";
 import { RouterUpgradeDialog } from "./router-upgrade-dialog";
 import { getVersion, restartService, rollbackService } from "@/lib/api";
@@ -160,7 +161,9 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
             <Info label={t("version.built")} value={formatDateTime(info?.buildTime)} />
             <Info label={t("version.uptime")} value={formatUptime(info?.uptimeSecs || 0)} />
             <Info label={t("version.service")} value={<Chip color={info?.service.active ? "success" : "default"} size="sm" variant={info?.service.active ? "soft" : "tertiary"}>{info?.service.manager || "--"} / {info?.service.activeState || (info?.service.active ? "active" : "inactive")}</Chip>} />
-            <Info label={t("version.latestBinary")} value={info?.latest.available ? t("version.available", { size: formatBytes(info.latest.contentLength) }) : info?.latest.error || t("version.unknown")} />
+            <Info label={t("version.latestBinary")} value={!info ? t("version.unknown") : info.latest.available
+              ? t("version.available", { size: formatBytes(info.latest.contentLength) })
+              : <LatestBinaryError error={info.latest.error} t={t} />} />
             <Info label={t("version.binaryPath")} value={isAdmin ? info?.binaryPath || "--" : t("version.adminOnly")} />
             <Info label={t("common.rollback")} value={isAdmin ? (info?.rollbackAvailable ? info.rollbackPath : t("version.rollbackUnavailable")) : t("version.adminOnly")} />
           </div>

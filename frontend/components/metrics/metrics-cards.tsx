@@ -16,11 +16,11 @@ import {
 } from "@/lib/utils";
 import { compactTokens, fixed, formatNumber, percent, diskPercent, type MetricTone, polylineSegments, type ChartSeries } from "./metrics-utils";
 
-export function KpiGrid({ children }: { children: React.ReactNode }) {
+export function KpiGrid({ children, compact = false }: { children: React.ReactNode; compact?: boolean }) {
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <div className={`grid min-w-0 sm:grid-cols-2 sm:gap-3 xl:grid-cols-4 ${compact ? "grid-cols-2 gap-2" : "grid-cols-1 gap-3"}`}>
       {React.Children.map(children, (child, index) => (
-        <div className="h-full animate-fade-in-up" style={{ animationDelay: `${index * 60}ms` }}>
+        <div className="h-full min-w-0 animate-fade-in-up" style={{ animationDelay: `${index * 60}ms` }}>
           {child}
         </div>
       ))}
@@ -50,6 +50,7 @@ export function MetricKpiCard({
   tone = "default",
   spark,
   emphasize = false,
+  compact = false,
 }: {
   label: string;
   value: React.ReactNode;
@@ -58,6 +59,7 @@ export function MetricKpiCard({
   tone?: MetricTone;
   spark?: ChartSeries["values"];
   emphasize?: boolean;
+  compact?: boolean;
 }) {
   const accent =
     tone === "critical"
@@ -68,18 +70,18 @@ export function MetricKpiCard({
   const glow = tone === "critical" ? "after:bg-red-500/[0.06]" : "after:bg-transparent";
   return (
     <Card
-      className={`group relative h-full overflow-hidden rounded-2xl pl-1 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg before:absolute before:inset-y-3 before:left-0 before:w-1 before:rounded-full ${accent} after:pointer-events-none after:absolute after:inset-0 after:blur-2xl ${glow}`}
+      className={`${compact ? "max-sm:py-2 max-sm:pr-2" : ""} group relative h-full overflow-hidden rounded-2xl pl-1 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg before:absolute before:inset-y-3 before:left-0 before:w-1 before:rounded-full ${accent} after:pointer-events-none after:absolute after:inset-0 after:blur-2xl ${glow}`}
     >
-      <Card.Content className="flex h-full flex-col justify-between gap-2 p-4">
+      <Card.Content className={`flex h-full flex-col justify-between gap-2 ${compact ? "px-2 sm:p-4" : "p-4"}`}>
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="text-sm text-muted-foreground">{label}</p>
             <p className={`mt-1 truncate font-semibold ${emphasize ? "text-2xl text-foreground" : "text-lg"}`}>
               {value}
             </p>
-            <p className="mt-1 break-words text-xs text-muted-foreground">{detail}</p>
+            <p className={`mt-1 break-words text-xs text-muted-foreground ${compact ? "max-sm:sr-only" : ""}`}>{detail}</p>
           </div>
-          <div className="rounded-lg bg-muted p-2.5 text-muted-foreground transition-transform duration-200 group-hover:scale-110 [&>svg]:h-5 [&>svg]:w-5">
+          <div className={`${compact ? "max-sm:hidden" : ""} rounded-lg bg-muted p-2.5 text-muted-foreground transition-transform duration-200 group-hover:scale-110 [&>svg]:h-5 [&>svg]:w-5`}>
             {icon}
           </div>
         </div>
