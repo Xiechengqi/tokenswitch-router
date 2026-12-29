@@ -370,12 +370,17 @@ impl AlertStore {
                     update_evaluation_tx(&tx, &incident, Some("recovering"), Some(duration / 60))?;
                     continue;
                 }
+                let mut details = serde_json::json!({ "reason": "condition_cleared" });
+                // The recovery notice names the task that is running again.
+                if incident.kind == "router_task_stopped" {
+                    details["name"] = incident.details["name"].clone();
+                }
                 if let Some(transition) = resolve_incident_tx(
                     &tx,
                     &incident,
                     None,
                     "Condition returned to normal",
-                    serde_json::json!({ "reason": "condition_cleared" }),
+                    details,
                     now,
                     &delivery_policy,
                 )? {
