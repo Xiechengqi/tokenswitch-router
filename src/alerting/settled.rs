@@ -13,6 +13,7 @@ pub(super) enum Rule<'a> {
     TokenClaim,
     Audit,
     StaleReviews,
+    PaymentReport,
     Topup,
     ChannelCases,
     GatewayOrder(Option<&'a str>),
@@ -41,6 +42,7 @@ pub(super) fn rule<'a>(scope: &str, kind: &str, entity: &str, details: &'a Value
         ("market_token_dispute", "token_order") => TokenClaim,
         ("market_finance_audit_mismatch", "finance_control") => Audit,
         ("market_topup_review_stale", "finance_control") => StaleReviews,
+        ("market_topup_payment_reported", "topup") => PaymentReport,
         (
             "market_topup_review_stale"
             | "market_topup_reconcile_failing"
@@ -113,6 +115,10 @@ impl Rule<'_> {
                 };
                 return Ok(crate::market_payments::stale_topup_review_count_at_tx(c, at)? == 0);
             }
+            PaymentReport => (
+                "SELECT payment_report_ended_at IS NOT NULL FROM market_topup_orders WHERE id=?1",
+                params![id],
+            ),
             Topup => (
                 "SELECT status IN ('credited','expired','cancelled') AND NOT EXISTS(
                     SELECT 1 FROM market_finance_reconciliation_cases

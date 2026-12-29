@@ -177,6 +177,27 @@ async fn authorize(
     Ok((actor, capture))
 }
 
+// A send error will be observed on Drop. Only the guardless path reports it here.
+pub(super) fn observe_offline(
+    guard: Option<&mut ShareLlmProxyMetricsGuard>,
+    parts: &Parts,
+    share: &str,
+    email: &str,
+) {
+    if let Some(guard) = guard {
+        guard.failure_code = Some(OFFLINE.into());
+    } else {
+        crate::share_daily::outage::observe(
+            share,
+            Some(email),
+            503,
+            None,
+            Some(OFFLINE),
+            service_request(parts),
+        );
+    }
+}
+
 pub(super) async fn no_route(
     state: &ServerState,
     parts: &Parts,
@@ -190,7 +211,7 @@ pub(super) async fn no_route(
     };
     // There is no metrics guard without a route. Record the Share failure
     // before handing the original request to the outer purchase handler.
-    crate::share_daily::outage::observe(&binding.id, Some(&actor.email), 503, None, Some(OFFLINE));
+    observe_offline(None, parts, &binding.id, &actor.email);
     disconnected(
         state,
         parts,

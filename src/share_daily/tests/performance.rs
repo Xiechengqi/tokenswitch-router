@@ -19,6 +19,15 @@ fn guest_seller_and_buyer_see_only_their_own_scope() {
     let ann = buyer("ann");
     let id = subscribed(&c, &ann, &offer, 30, T);
     subscribed(&c, &buyer("bob"), &offer, 30, T);
+    c.execute(
+        "INSERT INTO share_service_hours VALUES
+        (?1,?2,'ann@example.org',0,0,0,97),
+        (?1,?2,'bob@example.org',190,0,0,0),
+        (?1,?2,'other@example.org',0,10,4,0),
+        (?1,?2,'seller@example.org',1000,5,1,88)",
+        params![SHARE, T],
+    )
+    .unwrap();
     logs(&c, SHARE, 37);
     c.execute_batch(
         "UPDATE share_request_logs SET status_code=429 WHERE input_tokens IN (1,2);
@@ -39,7 +48,7 @@ fn guest_seller_and_buyer_see_only_their_own_scope() {
     assert_eq!(
         item["speed"],
         json!({"model":"actual","firstMsP50":1000.0,
-        "tokensPerSecP50":25.0,"successMilli":900,"samples":30,"slow":false})
+        "tokensPerSecP50":25.0,"successMilli":931,"samples":204,"timingSamples":27,"slow":false})
     );
     assert!(item.get("failures").is_none());
     for secret in [
@@ -48,6 +57,7 @@ fn guest_seller_and_buyer_see_only_their_own_scope() {
         "private-name",
         "userEmail",
         "requestId",
+        "ownLimits",
     ] {
         assert!(!public.to_string().contains(secret));
     }
@@ -55,24 +65,28 @@ fn guest_seller_and_buyer_see_only_their_own_scope() {
     assert_eq!(selling["items"][0]["speed"], item["speed"]);
     assert_eq!(
         selling["items"][0]["failures"],
-        json!([{"code":"429","count":2}])
+        json!([{"code":"429","count":10},{"code":"5xx","count":4}])
     );
+    assert_eq!(selling["items"][0]["ownLimits"], 97);
     let listed = views::selling_detail(&c, &super::offer(&c, &offer).unwrap(), ts).unwrap();
     assert_eq!(listed["speed"], item["speed"]);
+    assert_eq!(listed["ownLimits"], 97);
     assert!(listed["subscriptions"][0].get("speed").is_none());
+    assert!(listed["subscriptions"][0].get("ownLimits").is_none());
     let me = views::mine(&c, &ann, ts).unwrap();
     let own = &me["items"][0]["speed"];
-    assert_eq!(own["samples"], 20);
-    assert_eq!(own["successMilli"], 900);
-    assert_eq!(
-        views::detail(&c, &sub(&c, &id).unwrap(), false, ts).unwrap()["speed"],
-        *own
-    );
+    assert_eq!(me["items"][0]["ownLimits"], 97);
+    assert_eq!(own["samples"], 0);
+    assert!(own["successMilli"].is_null());
+    let detail = views::detail(&c, &sub(&c, &id).unwrap(), false, ts).unwrap();
+    assert_eq!(detail["speed"], *own);
+    assert_eq!(detail["ownLimits"], 97);
     let bob = views::mine(&c, &buyer("bob"), ts).unwrap();
     let other = &bob["items"][0]["speed"];
-    assert_eq!(other["samples"], 7);
+    assert_eq!(bob["items"][0]["ownLimits"], 0);
+    assert_eq!(other["samples"], 190);
     assert_eq!(other["firstMsP50"], 500.0);
-    assert!(other["successMilli"].is_null());
+    assert_eq!(other["successMilli"], 1000);
 }
 
 #[test]
@@ -94,22 +108,31 @@ fn most_used_actual_model_and_independent_thresholds() {
     assert_eq!(five["speed"]["firstMsP50"], 1000.0);
     assert!(five["speed"]["tokensPerSecP50"].is_null());
     assert_eq!(at(6)["speed"]["tokensPerSecP50"], 25.0);
+    c.execute(
+        "INSERT INTO share_service_hours VALUES (?1,?2,'ann@example.org',19,0,0,0)",
+        params![SHARE, T],
+    )
+    .unwrap();
     let nineteen = at(19);
     assert_eq!(nineteen["speed"]["model"], "actual");
     assert_eq!(nineteen["speed"]["firstMsP50"], 1000.0);
     assert_eq!(nineteen["speed"]["tokensPerSecP50"], 25.0);
     assert!(nineteen["speed"]["successMilli"].is_null());
+    assert_eq!(nineteen["speed"]["samples"], 19);
+    c.execute("UPDATE share_service_hours SET failed=1", [])
+        .unwrap();
     let twenty = at(20);
     assert_eq!(twenty["speed"]["successMilli"], 950);
     assert_eq!(twenty["failures"], json!([]));
-    assert_eq!(at(21)["failures"], json!([{"code":"5xx","count":2}]));
-    c.execute("UPDATE share_request_logs SET is_streaming=0", [])
+    c.execute("UPDATE share_request_logs SET status_code=429", [])
         .unwrap();
+    assert_eq!(at(21)["failures"], twenty["failures"]);
+    c.execute("DELETE FROM share_request_logs", []).unwrap();
     let success_only = at(22);
     assert!(success_only["speed"]["firstMsP50"].is_null());
     assert!(success_only["speed"]["tokensPerSecP50"].is_null());
-    assert_eq!(success_only["speed"]["samples"], 21);
-    assert!(success_only["speed"]["successMilli"].is_number());
+    assert_eq!(success_only["speed"]["samples"], 20);
+    assert_eq!(success_only["speed"]["successMilli"], 950);
 }
 
 #[test]
@@ -176,22 +199,45 @@ fn one_indexed_query_for_one_or_two_hundred_shares_with_two_per_share_limits() {
         plan.contains("SEARCH share_request_logs USING INDEX idx_share_request_logs_share_id"),
         "{plan}"
     );
+    let plan = rows(
+        &c,
+        &format!("EXPLAIN QUERY PLAN {}", service_counts::TOTALS),
+        params![
+            json!({(SHARE):"seller@example.org"}).to_string(),
+            ts - WEEK_MS,
+            ts,
+            false
+        ],
+        |r| r.get::<_, String>(3),
+    )
+    .unwrap()
+    .join("\n");
+    assert!(
+        plan.contains("SEARCH h USING PRIMARY KEY (share_id=? AND hour_ms")
+            && !plan.contains("SCAN h"),
+        "{plan}"
+    );
     c.query_log = Some(Default::default());
     let count = |offers: &[Offer], ts| {
         let log = c.query_log.as_ref().unwrap();
         log.lock().unwrap().clear();
         let book = speed::market(&c, offers, ts).unwrap();
-        assert_eq!(
-            log.lock()
-                .unwrap()
-                .iter()
-                .filter(|s| s.contains("share_request_logs"))
-                .count(),
-            1
-        );
+        for table in ["share_request_logs", "share_service_hours"] {
+            assert_eq!(
+                log.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s.contains(table))
+                    .count(),
+                1
+            );
+        }
         json!(book[&own].speed)
     };
-    assert_eq!(count(std::slice::from_ref(&base), ts)["samples"], 200);
+    let empty = count(std::slice::from_ref(&base), ts);
+    assert_eq!(empty["timingSamples"], 200);
+    assert_eq!(empty["samples"], 0);
+    assert!(empty["successMilli"].is_null());
     c.execute(
         "UPDATE share_request_logs SET is_health_check=1 WHERE input_tokens>14",
         [],

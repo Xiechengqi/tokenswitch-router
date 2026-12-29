@@ -196,6 +196,7 @@ fn pay(c: &Connection, ts: i64) -> Result<()> {
 async fn tick(
     state: &ServerState,
     next_listing_scan: &mut i64,
+    next_service_flush: &mut i64,
     starts: &mut restart::Tracker,
 ) -> Result<()> {
     let ts = now();
@@ -208,6 +209,10 @@ async fn tick(
             tracing::error!(%error, "Client maintenance routing deferred");
         }
         concurrency::flush(&c, ts);
+        if ts >= *next_service_flush {
+            service_counts::flush(&c, ts);
+            *next_service_flush = (ts / MINUTE_MS + 1) * MINUTE_MS;
+        }
         // Do not advance any watch until the pre-start snapshot is durable.
         starts.before_evaluation(&c, ts)?;
         if !exists(
@@ -260,12 +265,20 @@ pub(crate) fn start(state: ServerState) {
     let health = state.metrics.run_health.clone();
     health.spawn_loop("Daily quota maintenance", async move {
         let mut next_listing_scan = 0;
+        let mut next_service_flush = 0;
         let mut starts = restart::Tracker::new(now());
         let mut interval = tokio::time::interval(Duration::from_secs(20));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if let Err(error) = tick(&state, &mut next_listing_scan, &mut starts).await {
+            if let Err(error) = tick(
+                &state,
+                &mut next_listing_scan,
+                &mut next_service_flush,
+                &mut starts,
+            )
+            .await
+            {
                 tracing::error!(%error, "daily quota maintenance failed");
             }
         }

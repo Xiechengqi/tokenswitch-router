@@ -211,6 +211,12 @@ fn feed_tx(
             &mut item.payload,
             chrono::Utc::now().timestamp_millis(),
         )?;
+        if matches!(
+            item.event_kind.as_str(),
+            "topup_review_required" | "topup_payment_not_found"
+        ) {
+            item.payload["orderId"] = json!(item.object_id);
+        }
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
             || (item.payload["role"].is_string()
                 && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
@@ -223,6 +229,8 @@ fn feed_tx(
             || matches!(
                 item.event_kind.as_str(),
                 "finance_hold"
+                    | "topup_review_required"
+                    | "topup_payment_not_found"
                     | "topup_closed_unpaid"
                     | "topup_credited_received"
                     | "topup_refunded"
@@ -583,6 +591,11 @@ pub(crate) async fn store_owner_alerts(
             "durationSecs":alert.details["durationSecs"],
             "clientEventId":alert.related_user_event_id,
         });
+        if alert.kind == "market_topup_payment_reported" {
+            let facts = alert.details.get("trigger").unwrap_or(&alert.details);
+            payload["orderId"] = facts["orderId"].clone();
+            payload["gatewayKind"] = facts["gatewayKind"].clone();
+        }
         if alert.kind == "market_binance_possible_refund" {
             payload["orderId"] = alert.details["orderId"].clone();
         }

@@ -336,6 +336,7 @@ export default {
  "metrics.refusals.reason.token_market_balance_low": "Insufficient balance",
  "metrics.refusals.reason.token_market_key_limit": "Spending limit reached",
  "metrics.refusals.reason.token_market_price_limit": "Price limit exceeded",
+ "metrics.refusals.reason.token_market_search_unavailable": "Web search is unavailable",
  "metrics.refusals.reason.upstream_error": "Upstream error",
  "metrics.refusals.reason.upstream_timeout": "Upstream timeout",
  "metrics.refusals.reason.window_exhausted": "Upstream quota exhausted",

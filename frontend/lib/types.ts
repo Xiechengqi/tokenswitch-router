@@ -7,6 +7,7 @@ export type AuthUser = {
 
 export type PasswordState = {
   hasPassword: boolean;
+  proofRequired?: boolean;
   version: number;
   loginEventId?: string | null;
 };

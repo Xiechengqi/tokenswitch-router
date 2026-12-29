@@ -1123,6 +1123,7 @@ struct ShareLlmProxyMetricsGuard {
     share_id: String,
     /// Set when a signed-in user called the Share directly.
     caller_email: Option<String>,
+    count_service: bool,
     subdomain: String,
     app_type: Option<String>,
     status: u16,
@@ -1261,6 +1262,7 @@ impl Drop for ShareLlmProxyMetricsGuard {
             self.status,
             terminal,
             self.failure_code.as_deref(),
+            self.count_service,
         );
         if success && (200..300).contains(&self.status) {
             let store = self.health_store.0.clone();
@@ -1360,6 +1362,7 @@ fn share_llm_proxy_metrics_guard(
         request_id,
         share_id,
         caller_email: None,
+        count_service: false,
         subdomain: route.subdomain.clone(),
         app_type,
         gateway_id,
@@ -3030,7 +3033,15 @@ pub(crate) fn is_user_model_api_host(host: &str, tunnel_domain: &str) -> bool {
     subdomain_for_host(host, tunnel_domain).as_deref() == Some("api")
 }
 
-pub async fn user_model_proxy_handler(
+pub fn user_model_proxy_handler(
+    state: State<ServerState>,
+    peer: ConnectInfo<SocketAddr>,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(user_model_proxy_handler_unboxed(state, peer, req))
+}
+
+pub(crate) async fn user_model_proxy_handler_unboxed(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
@@ -3044,7 +3055,15 @@ pub async fn user_model_proxy_handler(
     context.finish(with_unified_api_cors(response))
 }
 
-async fn user_model_proxy_handler_inner(
+fn user_model_proxy_handler_inner(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(user_model_proxy_handler_inner_unboxed(state, peer, req))
+}
+
+pub(crate) async fn user_model_proxy_handler_inner_unboxed(
     state: ServerState,
     peer: SocketAddr,
     req: Request,
@@ -5196,7 +5215,15 @@ pub(crate) async fn is_direct_share_model_api_request(
         .unwrap_or(false)
 }
 
-pub async fn proxy_handler(
+pub fn proxy_handler(
+    state: State<ServerState>,
+    peer: ConnectInfo<SocketAddr>,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(proxy_handler_unboxed(state, peer, req))
+}
+
+pub(crate) async fn proxy_handler_unboxed(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
@@ -5605,7 +5632,19 @@ fn dashboard_test(peer: SocketAddr, headers: &HeaderMap) -> bool {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request) -> Response {
+fn proxy_handler_inner(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(proxy_handler_inner_unboxed(state, peer, req))
+}
+
+pub(crate) async fn proxy_handler_inner_unboxed(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> Response {
     let (mut parts, mut body) = req.into_parts();
     let display_agent = request_display_agent(&state, &parts);
     let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
@@ -7164,6 +7203,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             )
             .map(|mut guard| {
                 guard.caller_email = api_user_email.clone();
+                guard.count_service = request_source == "user" && service_request(&parts);
                 guard
             })
         } else {
@@ -7431,17 +7471,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     api_user_email.as_deref(),
                 )
             {
-                if let Some(guard) = &mut share_llm_metrics_guard {
-                    guard.failure_code = Some(overflow::OFFLINE.into());
-                } else {
-                    crate::share_daily::outage::observe(
-                        share,
-                        Some(email),
-                        503,
-                        None,
-                        Some(overflow::OFFLINE),
-                    );
-                }
+                overflow::observe_offline(share_llm_metrics_guard.as_mut(), &parts, share, email);
                 // The ingress context retains the original wire bytes. Only
                 // this send error, before headers, may replay them.
                 let response = Box::pin(overflow::disconnected(
@@ -9824,6 +9854,19 @@ fn is_token_count_path(path: &str) -> bool {
             .any(|part| matches!(part, "count_tokens" | "input_tokens"))
 }
 
+// The offline paths have no text-only guard. Dashboard model tests also
+// arrive here as ordinary POSTs, sometimes with a real user's credentials.
+fn service_request(parts: &axum::http::request::Parts) -> bool {
+    let path = parts.uri.path();
+    is_text_metric_request(&parts.method, path)
+        && !is_token_count_path(path)
+        && parts.extensions.get::<DashboardProbe>().is_none()
+        && parts.extensions.get::<ModelList>().is_none()
+        && parts.extensions.get::<responses_ws::Probe>().is_none()
+        && !crate::api::extract_router_api_token(&parts.headers)
+            .is_some_and(|t| t.starts_with(diagnostic::PREFIX))
+}
+
 fn is_text_metric_request(method: &axum::http::Method, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     is_llm_inference_request(method, path)
@@ -11238,7 +11281,7 @@ pub(crate) mod tests {
 
     mod client_web_login;
     mod lifecycle_ops;
-    mod model_routing;
+    pub(crate) mod model_routing;
     mod request_moderation;
     mod router_upgrade;
     mod share_error_history;

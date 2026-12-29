@@ -1,6 +1,6 @@
 import { accessRequestHref, sellerClaimHref, shareTerminationHref } from "./market-todos";
 import { workspaceHref } from "./client-workspace";
-import { financeDeskHref } from "@/lib/finance-navigation";
+import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
 import { suggestedTokenTopupUnits, walletTopupCheckoutHref, walletTopupHref } from "./market-wallet-money";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
@@ -138,7 +138,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
     "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
-    "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed",
+    "topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed",
     "finance_hold", "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
@@ -203,7 +203,7 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
-  if (["topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)
+  if (["topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)
     || (item.eventKind === "topup_closed_unpaid" && item.payload.channel === "perpay")) {
     return walletTopupCheckoutHref(item.objectId);
   }
@@ -316,6 +316,10 @@ export function notificationHref(item: UserNotification): string {
   if (item.eventKind === "client_workspace_ready") return workspaceHref(item.objectId);
   if (item.objectKind === "client_lease" || item.eventKind === "client_workspace_access" || item.eventKind === "client_workspace_management") {
     return clientMarketTenantHref(item.objectId);
+  }
+  if (item.category === "system" && item.payload.kind === "market_topup_payment_reported" && typeof item.payload.orderId === "string") {
+    return item.payload.gatewayKind === "perpay" ? perpayOrderHref(item.payload.orderId)
+      : `${financeDeskHref("cases")}&topup=${encodeURIComponent(item.payload.orderId)}#market-finance-topup-recovery`;
   }
   if (item.category === "system") return item.objectKind === "incident" && item.objectId ? "/metrics/?tab=alerts&incident=" + encodeURIComponent(item.objectId) : "/metrics/?tab=alerts";
   if (item.category === "client") return `/?focusKind=client&focusId=${encodeURIComponent(item.objectId)}&drawerKind=client&drawerId=${encodeURIComponent(item.objectId)}`;

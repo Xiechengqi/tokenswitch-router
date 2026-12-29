@@ -58,15 +58,9 @@ enum GroupBy<'a> {
     Top(&'a str),
 }
 
-/// Keep window inclusion, percentiles, usage eligibility and failure attribution
-/// identical across snapshots, buckets and rankings.
-fn groups(
-    conn: &Connection,
-    start: i64,
-    end: i64,
-    by: GroupBy<'_>,
-    limit: i64,
-) -> Result<Vec<Group>, AppError> {
+fn group_sql(by: GroupBy<'_>) -> String {
+    let mut with = "WITH";
+    let mut join = "";
     let mut filter = "";
     let mut order = "k";
     let (start_group, end_group) = match by {
@@ -87,8 +81,11 @@ fn groups(
             };
             let key = match by {
                 "share" | "shares" | "share-performance" => {
-                    filter = "AND share_id IS NOT NULL AND share_id!=''";
-                    "COALESCE(NULLIF(subdomain,''),share_id)"
+                    // Starts and completions must use the same name.
+                    with = concat!(include_str!("../llm_share_names.sql"), ",");
+                    join = "LEFT JOIN share_names USING(share_id)";
+                    filter = "AND share_id!=''";
+                    include_str!("../llm_share_label.sql")
                 }
                 "gateway" | "gateways" => {
                     filter = "AND gateway_id IS NOT NULL";
@@ -99,13 +96,27 @@ fn groups(
             (key.to_owned(), key.to_owned())
         }
     };
-    let sql = format!(
+    format!(
         include_str!("../llm_groups.sql"),
+        with = with,
+        join = join,
         start_group = start_group,
         end_group = end_group,
         filter = filter,
         order = order
-    );
+    )
+}
+
+/// Keep window inclusion, percentiles, usage eligibility and failure attribution
+/// identical across snapshots, buckets and rankings.
+fn groups(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+    by: GroupBy<'_>,
+    limit: i64,
+) -> Result<Vec<Group>, AppError> {
+    let sql = group_sql(by);
     let mut statement = conn.prepare(&sql).map_err(metrics_error)?;
     let mut rows = statement
         .query(params![start, end, limit])
@@ -324,4 +335,28 @@ pub(super) fn load_llm_reliability(
         success,
         collect_rows(rows, "substitution pairs")?,
     ))
+}
+
+#[test]
+fn share_rankings_search_both_time_indexes() {
+    crate::db::initialize_sqlite_runtime().unwrap();
+    let c = Connection::open_in_memory().unwrap();
+    init_metrics_db(&c).unwrap();
+    let sql = group_sql(GroupBy::Top("share-performance"));
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map([400, 1000, 10], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    for index in ["idx_llm_request_metrics_ts", "idx_llm_service_time"] {
+        assert!(
+            plan.lines()
+                .any(|l| l.contains("SEARCH") && l.contains(index)),
+            "{plan}"
+        );
+    }
+    assert!(!plan.contains("SCAN llm_request_metrics"), "{plan}");
 }

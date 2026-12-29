@@ -605,6 +605,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn search_refusals_alone_show_as_buyer_limits_without_a_supply_alert() {
+        let mut first = decision(1_000, None);
+        first.model = "gpt-6.1-sol".into();
+        first.reason = Some("token_market_search_unavailable".into());
+        first.requests = 2;
+        let mut second = first.clone();
+        second.at_ms = 61_000;
+        second.requests = 1;
+        let conn = routes(&[first, second]);
+        let page = model_refusals(&conn, 0, 120_000, Some(10)).unwrap();
+        assert_eq!(page.len(), 1);
+        let row = &page[0];
+        assert_eq!(row.model, "gpt-6.1-sol");
+        assert_eq!(row.reason, "token_market_search_unavailable");
+        assert_eq!(
+            (row.unavailable, row.busy, row.limited, row.admitted),
+            (0, 0, 3, 0)
+        );
+        assert_eq!(row.last_at_ms, 61_000);
+        assert!(!supply_refused(&conn, 0, 120_000).unwrap());
+        assert!(at(&conn, 120_000).is_none());
+    }
+
+    #[test]
     fn buyer_limits_never_count_as_supply_or_extend_its_window() {
         let mut items = Vec::new();
         for (i, code) in [

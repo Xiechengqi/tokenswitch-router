@@ -15,6 +15,7 @@ import {
 } from "@/lib/wallet-ledger";
 import type { MarketTopupBuyerState, MarketWalletTopup, MarketWalletTransaction } from "@/lib/market-wallet-api";
 import { formatCnyFen, formatMinorUsd, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { topupResult } from "@/lib/topup-report";
 import { chainReviewText } from "@/lib/dujiaopay-review";
 import { perpayStatus } from "@/lib/perpay-review";
 import { binanceStatus } from "@/lib/binance-pay-review";
@@ -247,7 +248,10 @@ export function WalletLedger({
                 const state = topupState(order);
                 const reversal = topupReversalText(order, t);
                 const status = reversal ? null : order.refundReference ? "walletPage.refunded" : binanceStatus(order);
-                const review = reversal ? null : perpayStatus(order, t) ?? chainReviewText(order, t);
+                const review = reversal ? null : perpayStatus(order, t) ?? chainReviewText(order, t)
+                  ?? (!status && topupResult(order) && state !== "credited"
+                    ? t(order.status === "review_required" ? "marketWallet.status.review_required"
+                      : order.status === "expired" ? "marketWallet.status.expired" : "marketWallet.status.cancelled") : null);
                 const related = order.correctsOrderId ?? order.correctionOrderId;
                 const closed = state === "closed" && (!!status || !!order.perpay);
                 const fee = !closed && order.platformFeeMinor > 0 ? t("walletPage.feeIncluded", { fee: formatMinorUsd(order.platformFeeMinor), total: formatMinorUsd(order.amountMinor) }) : null;

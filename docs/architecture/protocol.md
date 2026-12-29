@@ -134,11 +134,32 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 `POST /v1/auth/password/login` 接收 `email`、`password`、`authDeviceId`、`timestampMs`、`nonce`、`signature`，按 action `auth_password_login` 签名。payload 为规范化小写邮箱和原样密码的紧凑 JSON，字段顺序固定为 `{"email":"...","password":"..."}`。密码不能 trim。此 nonce 使用独立 action 持久化；签名时钟窗口沿用通用请求契约。请求体最大 4096 字节。
 
-成功返回与验证码验证相同的用户和 Session token 字段（不创建／返回 API Token），并增加 `password: { hasPassword, version, canResetWithoutPassword, loginEventId }`。`session/me`、验证码验证和 refresh 也返回当前用户自己的该状态。未知用户和未设密码返回相同的 `401 password_unavailable`；已设密码但密码错误、账号禁用或邮箱未验证返回 `401 password_invalid`。
+登录成功返回用户和 Session token，不创建 API Token。密码登录、验证码登录、`GET /v1/auth/session/me`、刷新、切换账号和网页改密都返回当前账号的 `password: { hasPassword, version, proofRequired, loginEventId }`。密码登录时，未知用户和未设密码返回 `401 password_unavailable`，密码错误、账号禁用或邮箱未验证返回 `401 password_invalid`。
 
-`PUT /v1/auth/password` 接收 `newPassword` 和 `expectedVersion`。只接受当前有效 Session 显式 Bearer，校验浏览器 Origin，不允许 Cookie／API Token／开发模式替代。网页设置或修改密码均无需提交当前密码。并发凭据变更为 `409 password_changed`。尝试过量为 `429`，计算繁忙为 `503 password_busy`。
+`proofRequired` 是布尔值，缺失时按 `true` 处理。仅当 `auth_method='email'` 且 `email_authenticated_at` 在服务器当前时间前 10 分钟至后 5 秒之间时为 `false`。密码登录、切换账号和 `legacy` 会话都要验证。页面据此显示表单，服务器在收到请求后独立判定。
 
-凭据更新原子提升用户 `auth_version` 并撤销全部旧 Session；网页更新返回替换 Session。CLI 更新不返回用户 Session。refresh 继承原认证方式、邮箱验证时间和 login event，不延长邮箱证明，也不能通过 rotation grace 恢复改密前的会话。历史 Session 的认证方式为 `legacy`，邮箱证明为空。CLI、限流与运维见 [密码登录文档](password-authentication.md)。
+`PUT /v1/auth/password` 用于首次设置和修改密码。请求体最多 4096 字节，必须提交 `newPassword` 和 `expectedVersion`。只接受有效 Session 的显式 Bearer，校验浏览器 Origin，Cookie、API Token 和开发模式不能替代。
+
+| 验证方式 | 附加字段 | 适用条件 |
+| --- | --- | --- |
+| 近期邮箱登录 | 无 | `proofRequired=false` |
+| 当前密码 | `currentPassword` | 已有密码 |
+| 邮箱验证码 | `emailCode`、`authDeviceId` | 先通过 `POST /v1/auth/email/request-code` 给当前会话的邮箱发码，再提交六位验证码和发码时的设备号。邮箱取自会话 |
+
+免验证时主动提交的凭证也会核对。两种凭证不能混用。设置或修改密码的错误如下。
+
+| HTTP | 错误码或原因 |
+| --- | --- |
+| 401 | 缺少有效登录会话 |
+| 403 | `password_proof_required` 缺少验证，`current_password_invalid` 当前密码错误或未设置，`email_code_invalid` 验证码错误，`email_code_expired` 验证码过期或不存在。浏览器来源不符也会被拒绝 |
+| 409 | `password_changed` 凭据版本冲突 |
+| 422 | `password_policy` 新密码不合规，或请求包含未知字段（包括邮箱）、混用验证方式、验证码与设备号只传一项 |
+| 429 | `email_code_attempts` 验证码输错次数已达上限，或密码尝试过多 |
+| 503 | `password_busy` 密码计算繁忙 |
+
+改密验证失败不会触发客户端对 401 的刷新重试。验证码登录的错误和过期仍返回 401。改密时，正确验证码的消费、版本提升、替换密码、撤销全部旧 Session、记录审计与通知及签发替换会话在同一事务中完成。失败时一并回滚。输错验证码独立计次。
+
+改密和刷新继承原认证方式、邮箱验证时间及登录事件。使用验证码改密不更新 `email_authenticated_at`。切换账号将认证方式改为 `account_switch`。刷新宽限期不能恢复改密前的会话。CLI 更新不签发会话。限流与运维见[密码登录文档](password-authentication.md)。
 
 #### 浏览器账号管理
 

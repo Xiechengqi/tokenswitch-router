@@ -23,12 +23,13 @@ pub(super) fn list(c: &Connection, q: &Filter) -> Result<Value, AppError> {
       p.failures,t.user_id,r.evidence,r.amount_minor,COALESCE((w.posted_units-w.held_units)/86400,0),
       p.checkout_status,p.refund_status,p.notified_version,
       (SELECT d.actor FROM market_perpay_decisions d WHERE d.order_id=t.id ORDER BY d.rowid DESC LIMIT 1),
-      (SELECT d.reason FROM market_perpay_decisions d WHERE d.order_id=t.id ORDER BY d.rowid DESC LIMIT 1),x.id
+      (SELECT d.reason FROM market_perpay_decisions d WHERE d.order_id=t.id ORDER BY d.rowid DESC LIMIT 1),x.id,
+      t.payment_report_reference,t.payment_reported_at,t.payment_report_count,t.payment_report_result,NULL
       FROM market_topup_orders t JOIN market_perpay_quotes q ON q.quote_id=t.quote_id JOIN market_perpay_orders p ON p.order_id=t.id
       LEFT JOIN market_topup_orders x ON x.corrects_order_id=t.id
       LEFT JOIN ({REFUNDS}) r ON r.order_id=t.id
       LEFT JOIN market_wallet_accounts w ON w.user_id=t.user_id AND w.asset_code='USD'
-      WHERE (?1 IS NULL OR t.id=?1 OR x.id=?1 OR t.merchant_order_id=?1 OR t.gateway_order_id=?1 OR (?1='review' AND p.review_reason IS NOT NULL))
+      WHERE (?1 IS NULL OR t.id=?1 OR x.id=?1 OR t.merchant_order_id=?1 OR t.gateway_order_id=?1 OR (?1='review' AND (p.review_reason IS NOT NULL OR (t.payment_reported_at IS NOT NULL AND t.payment_report_ended_at IS NULL))))
       AND (?2 IS NULL OR t.rowid<?2) ORDER BY t.rowid DESC LIMIT 40")).map_err(db_error("prepare PerPay finance"))?;
     let rows=stmt.query_map(params![q.order,q.before],|r|Ok(json!({
         "id":r.get::<_,String>(0)?,"merchantNo":r.get::<_,String>(1)?,"gatewayId":r.get::<_,Option<String>>(2)?,
@@ -42,7 +43,7 @@ pub(super) fn list(c: &Connection, q: &Filter) -> Result<Value, AppError> {
         "refundRef":r.get::<_,Option<String>>(24)?,"refundMinor":r.get::<_,Option<i64>>(25)?,"availableMinor":r.get::<_,i64>(26)?,
         "checkout":r.get::<_,Option<String>>(27)?,"refund":r.get::<_,Option<String>>(28)?,"notifiedVersion":r.get::<_,i64>(29)?,
         "lastActor":r.get::<_,Option<String>>(30)?,"lastReason":r.get::<_,Option<String>>(31)?,
-        "correctionOrderId":r.get::<_,Option<String>>(32)?
+        "correctionOrderId":r.get::<_,Option<String>>(32)?,"paymentReport":payment_report::read(r,33)?
     }))).map_err(db_error("read PerPay finance"))?.collect::<Result<Vec<_>,_>>().map_err(db_error("list PerPay finance"))?;
     Ok(Value::Array(rows))
 }
@@ -239,6 +240,7 @@ fn payment(
         time,
     )?;
     settle::require_evidence(c, &target)?;
+    payment_report::finish_tx(c, &o.id, "credited", time)?;
     notify(
         c,
         o,
@@ -322,6 +324,7 @@ pub(super) fn decide(
                     params![id, reference, time],
                 )
                 .map_err(db_error("record returned Alipay payment"))?;
+                payment_report::finish_tx(c, id, "refunded", &time)?;
                 notify(
                     c,
                     o,
@@ -364,6 +367,7 @@ pub(super) fn decide(
         {
             if !d.dry_run && !o.credited() {
                 correction::finish_order_tx(c, id, "cancelled", actor, reason, &time)?;
+                payment_report::finish_tx(c, id, "not_found", &time)?;
                 notify(c, o, id, "topup_closed_unpaid", json!({}), &time)?;
             }
             json!({"walletChange":0})

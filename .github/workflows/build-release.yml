@@ -39,7 +39,7 @@ jobs:
           node --test scripts/audit/readme-compatibility.test.mjs
           bash scripts/ci/test-client-installer.sh
           bash scripts/ci/test-client-uninstaller.sh
-          node --test scripts/audit/source-provenance.test.mjs scripts/audit/provider-icon-provenance.test.mjs scripts/audit/provider-presentation.test.mjs scripts/audit/share-contract-versions.test.mjs scripts/ci/ci.test.mjs
+          node --test scripts/audit/source-provenance.test.mjs scripts/audit/provider-icon-provenance.test.mjs scripts/audit/provider-presentation.test.mjs scripts/audit/share-contract-versions.test.mjs scripts/audit/stack-frames.test.mjs scripts/ci/ci.test.mjs
 
       - name: Cache Twemoji flag sources
         uses: actions/cache@v5
@@ -234,6 +234,9 @@ jobs:
           # Keep function names for the separate diagnostic artifact.
           CARGO_PROFILE_RELEASE_STRIP: debuginfo
         run: bash scripts/ci/timed.sh 'Rust release compilation' cargo build --locked --release --target x86_64-unknown-linux-gnu --message-format=json-render-diagnostics > "$RUNNER_TEMP/router-build.log"
+
+      - name: Check release stack frames
+        run: node scripts/audit/audit-stack-frames.mjs target/x86_64-unknown-linux-gnu/release/tokenswitch-router
 
       - name: Prepare release assets
         run: |

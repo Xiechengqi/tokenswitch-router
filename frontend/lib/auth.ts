@@ -736,14 +736,18 @@ export async function loginWithPassword(email: string, password: string): Promis
   }
 }
 
-export async function updateLoginPassword(newPassword: string, expectedVersion: number): Promise<AuthResult> {
+type PasswordProof =
+  | { currentPassword: string; emailCode?: never; authDeviceId?: never }
+  | { emailCode: string; authDeviceId: string; currentPassword?: never };
+
+export async function updateLoginPassword(newPassword: string, expectedVersion: number, proof?: PasswordProof): Promise<AuthResult> {
   const started = readAuthState();
   return accountWrite(started, async () => {
     // The response replaces the session cookie. Serialize it with account
     // changes, refreshing inside the lock without trying to acquire it twice.
     const response = await fetchForLogin("/v1/auth/password", {
       method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ newPassword, expectedVersion }),
+      body: JSON.stringify({ newPassword, expectedVersion, ...proof }),
     }, started, () => refreshSessionWithState(readAuthState(), typeof navigator !== "undefined" && !!navigator.locks));
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new AuthError(data.message || "Password update failed", data.code || (response.status === 429 ? "password_rate_limited" : undefined));
