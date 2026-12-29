@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { clientLeaseActions, getNotifications, hasQuotaFit, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
+import { clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -245,6 +245,7 @@ export function NotificationsBell() {
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const alertCopy = localizedNotice(item, locale);
+            const channelNotice = isChannelNotice(item);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
               ? item.payload.criteria as Record<string, unknown>
@@ -257,7 +258,7 @@ export function NotificationsBell() {
             return <li key={item.id} className={cn("flex items-start gap-3 px-4 py-3 text-sm", !item.readAt && "bg-accent/[0.03]")}>
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", item.readAt ? "bg-transparent" : "bg-accent")} aria-hidden="true" />
               <div className="min-w-0 flex-1">
-                <p className="mb-0.5 text-[11px] text-muted-foreground">{t(`notificationCenter.category.${item.category}`)}</p>
+                <p className="mb-0.5 text-[11px] text-muted-foreground">{t(channelNotice ? "account.notifications.title" : `notificationCenter.category.${item.category}`)}</p>
                 <p className={cn("wrap-anywhere", !item.readAt && "font-semibold")}>
                   {outage?.title || alertCopy?.title || voucherCopy?.title || t(notificationKindKey(item.eventKind), {
                     services: typeof item.payload.services === "string" ? item.payload.services : "",
@@ -330,7 +331,7 @@ export function NotificationsBell() {
                   </div>
                 ) : hasQuotaFit(item) || item.eventKind === "share_daily_listing_idle" ? (
                   <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{t(item.eventKind === "share_daily_listing_idle" ? "notificationCenter.viewListings" : "shareMarket.fit.action")}</a>
-                ) : item.category !== "system" || session?.isAdmin ? (
+                ) : channelNotice || item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("notificationCenter.view")}</a>
                 ) : null}
                 {advice ? (
