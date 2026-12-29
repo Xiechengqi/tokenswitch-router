@@ -1239,10 +1239,12 @@ async fn main() -> Result<()> {
     }
     let background_result =
         stop_background_tasks(background_tasks, BACKGROUND_SHUTDOWN_TIMEOUT).await;
-    share_daily::concurrency::flush(
-        &*shutdown_database_sync_store.conn.lock().await,
-        chrono::Utc::now().timestamp_millis(),
-    );
+    {
+        let c = shutdown_database_sync_store.conn.lock().await;
+        let ts = chrono::Utc::now().timestamp_millis();
+        share_daily::concurrency::flush(&c, ts);
+        share_daily::service_counts::flush(&c, ts);
+    }
     if database_sync_enabled && let Err(error) = shutdown_database_sync_store.sync_database() {
         tracing::warn!(error = %error, "final Turso Embedded Replica sync failed");
     }

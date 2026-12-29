@@ -691,9 +691,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0227_online_client_price_changes.sql"),
     ),
     (
-        258,
-        include_str!("../schema/0258_topup_payment_reports.sql"),
+        228,
+        include_str!("../schema/0228_topup_payment_reports.sql"),
     ),
+    (229, include_str!("../schema/0229_share_service_hours.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1871,7 +1872,8 @@ mod tests {
     // Migration 208 adds call-only key requests, daily use and older key aliases.
     // Migration 211 adds the shared seller response window.
     // Migration 224 adds the tenant move receipts.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 436;
+    // Migration 229 adds hourly Router outcomes by Share and caller.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 437;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -3935,6 +3937,8 @@ mod tests {
         assert_eq!(versions[40], (41, migration_checksum(MIGRATIONS[39].1)));
         assert_eq!(versions[225], (226, migration_checksum(MIGRATIONS[224].1)));
         assert_eq!(versions[226], (227, migration_checksum(MIGRATIONS[225].1)));
+        assert_eq!(versions[227], (228, migration_checksum(MIGRATIONS[226].1)));
+        assert_eq!(versions[228], (229, migration_checksum(MIGRATIONS[227].1)));
     }
 
     /// The history assertion above is easy to forget when adding a migration

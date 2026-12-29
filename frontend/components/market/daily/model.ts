@@ -50,6 +50,7 @@ export type Speed = {
   tokensPerSecP50: number | null;
   successMilli: number | null;
   samples: number;
+  timingSamples?: number;
   slow: boolean;
 };
 export type Offered = {
@@ -162,6 +163,7 @@ type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
 export type ServiceChange = { kind: "provider" | "plan" | "model" | "removed"; before: string; after: string };
 export type Subscription = Offered & {
+  ownLimits?: number;
   seller?: SellerContact;
   allowWebSearch?: boolean;
   /** Null while the seller's account cannot search. */
@@ -301,6 +303,7 @@ export type Offer = Offered &
     capacity: Capacity | null;
     uptimeMilli: number | null;
     failures?: { code: "429" | "5xx"; count: number }[];
+    ownLimits?: number;
     outage: boolean;
     outageReason?: string | null;
     outageSinceMs?: number | null;

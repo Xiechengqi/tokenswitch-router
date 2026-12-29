@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import { modelName } from "../token/model-groups";
 import { firstToken, outputRate, seconds } from "../token/speed";
 import { label, sub, useWords } from "./common";
+import { ownLimitText, routerPerformance, serviceFailure } from "./messages";
 import type { Offer, Speed, Words } from "./model";
 
 export function Slow() {
@@ -18,18 +19,19 @@ const noSpeed = (speed: Speed | null | undefined, w: Words) =>
 
 type Props = { speed?: Speed | null; showModel?: boolean };
 
-export function SpeedLine({ speed, showModel, shop, personal, failures }: Props & {
+export function SpeedLine({ speed, showModel, shop, personal, failures, ownLimits }: Props & {
   shop?: boolean;
   personal?: boolean;
   failures?: Offer["failures"];
+  ownLimits?: number;
 }) {
   const w = useWords();
   const { t } = useLocaleText();
-  if (personal && !speed) return null;
+  const limits = ownLimitText(ownLimits, !!personal, w);
+  if (personal && !speed && !limits) return null;
   const first = speed?.firstMsP50;
   const success = speed?.successMilli;
   const model = showModel && speed?.model ? modelName(speed.model) : null;
-  const failure = failures?.[0];
   const text = [
     personal && w("我近 7 天", "My last 7 days"),
     success != null && w(`成功 ${success / 10}%`, `${success / 10}% success`),
@@ -38,16 +40,13 @@ export function SpeedLine({ speed, showModel, shop, personal, failures }: Props 
   ].filter(Boolean).join(" · ");
   return (
     <span className={cn(sub, "flex min-w-0 items-baseline gap-x-1.5 tabular-nums", shop ? "order-6 col-span-full -mt-3 lg:mt-0" : "flex-wrap wrap-anywhere")}>
-      <span className={shop ? "max-w-full shrink-0 truncate" : undefined} title={text}>{text}</span>
+      <span className={shop ? "max-w-full shrink-0 truncate" : "min-w-0"} title={text}>{text}</span>
       {model && <span className={shop ? "truncate" : undefined} title={model}>{model}</span>}
       {!shop && speed?.slow && <Slow />}
-      {failure && (
-        <span className="text-amber-800">
-          {failure.code === "429"
-            ? w(`429 上游限流 ${failure.count} 次`, `429 upstream rate limits × ${failure.count}`)
-            : w(`5xx 上游报错 ${failure.count} 次`, `5xx upstream errors × ${failure.count}`)}
-        </span>
-      )}
+      {failures?.map(failure => (
+        <span key={failure.code} className="min-w-0 text-amber-800">{serviceFailure(failure, w)}</span>
+      ))}
+      {limits && <span className="min-w-0 text-slate-600">{limits}</span>}
     </span>
   );
 }
@@ -57,18 +56,17 @@ export function SpeedDetails({ speed }: Props) {
   const { t } = useLocaleText();
   const first = speed?.firstMsP50;
   const rate = speed?.tokensPerSecP50;
-  const success = speed?.successMilli;
+  const performance = routerPerformance(speed, w);
   return (
     <section className="grid min-w-0 gap-1 wrap-anywhere tabular-nums">
       <h4 className={label}>{w("请求表现", "Request performance")}</h4>
+      {performance && <p>{performance}</p>}
       <p>{[
         speed?.model && w(`最常用模型 ${modelName(speed.model)}`, `Most used model ${modelName(speed.model)}`),
         first == null ? noSpeed(speed, w)
           : w(`首字中位数 ${seconds(t, first)}`, `Median first token ${seconds(t, first)}`),
         rate != null && w(`输出速度中位数 ${outputRate(t, rate)}`, `Median output ${outputRate(t, rate)}`),
       ].filter(Boolean).join(" · ")}</p>
-      {speed && <p>{w(`所有模型共 ${speed.samples} 次请求`, `${speed.samples} requests across all models`)}
-        {success != null && w(` · 成功率 ${success / 10}%`, ` · ${success / 10}% success`)}</p>}
       <p className={sub}>{w("由卖家的设备上报，近 7 天。", "Reported by the seller’s device over the last 7 days.")}</p>
     </section>
   );
