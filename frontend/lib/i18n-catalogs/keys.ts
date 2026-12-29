@@ -75,6 +75,7 @@ export type MessageKey =
   | "walletVoucher.error.overdue"
   | "walletVoucher.error.paused"
   | "walletVoucher.error.payment"
+  | "walletVoucher.error.previousOrder"
   | "walletVoucher.error.price"
   | "walletVoucher.error.qrInvalid"
   | "walletVoucher.error.qrSize"

@@ -149,6 +149,7 @@ const known: Record<string, MessageKey> = {
   financial_device_missing: "walletError.FINANCIAL_DEVICE_MISMATCH",
   "Missing voucher receipt. Retry to check the transaction.": "walletVoucher.error.receipt",
   "Missing redemption amount. Retry to check the receipt.": "walletVoucher.error.receipt",
+  "Check the previous reservation before changing its terms.": "walletVoucher.error.previousOrder",
   "Incomplete codes. Flip the card again.": "walletVoucher.error.codesMissing",
   "The handoff could not be confirmed. Check your cards before giving out the codes.": "walletVoucher.error.handoffUnknown",
 };

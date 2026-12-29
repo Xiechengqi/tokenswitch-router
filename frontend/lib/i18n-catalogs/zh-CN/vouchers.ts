@@ -25,6 +25,7 @@ export default {
  "walletVoucher.error.overdue": "卖家有逾期没处理的订单，暂时不能挂售和接单。卖家请先确认收款或发起争议。",
  "walletVoucher.error.paused": "钱包已暂停转出，请稍后再试。",
  "walletVoucher.error.payment": "还没有收款方式，请先完成收款设置再挂售。",
+ "walletVoucher.error.previousOrder": "上一次下单可能已经成功。请先查看订单，再改张数。",
  "walletVoucher.error.price": "售价已随汇率变动，请核对新售价。",
  "walletVoucher.error.qrInvalid": "收款码图片无法读取，请重新选择 PNG 或 JPEG 图片。",
  "walletVoucher.error.qrSize": "收款码的格式或大小不符合要求。请选择不超过 64 KiB 的 PNG 或 JPEG 图片。",

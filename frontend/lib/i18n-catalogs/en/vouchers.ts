@@ -25,6 +25,7 @@ export default {
  "walletVoucher.error.overdue": "The seller has an overdue order. No listing or sale is possible until the seller confirms receipt or opens a dispute.",
  "walletVoucher.error.paused": "Wallet transfers are paused. Try again later.",
  "walletVoucher.error.payment": "No payment instructions are set. Add them before listing.",
+ "walletVoucher.error.previousOrder": "Your last order may already have gone through. Check your orders before changing the quantity.",
  "walletVoucher.error.price": "The exchange rate changed. Check the new price.",
  "walletVoucher.error.qrInvalid": "The payment QR image could not be read. Choose a new PNG or JPEG.",
  "walletVoucher.error.qrSize": "The payment QR image has the wrong format or size. Choose a PNG or JPEG up to 64 KiB.",
