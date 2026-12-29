@@ -319,6 +319,12 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.deepEqual(voucherCheckoutOrders({ ...checkout, openOrders }, "a", 0, t).links.map(o => o.id), ["free", "a", "b"]);
     const normal = voucherCheckoutOrders({ ...checkout, openOrders, reason: "perOrder", maxMinor: 10_000 }, "a", 1, t);
     assert.deepEqual(normal.links, [{ id: "a", label: t("Open unpaid order", "查看本挂售的待付款订单") }]);
+    const orderId = "f".repeat(48);
+    const restricted = voucherCheckoutOrders({ ...checkout, openOrders, reason: "restricted",
+      restriction: { reason: "falsePayment", orderId } }, "a", 0, t);
+    assert.deepEqual(restricted.links, [{ id: orderId, label: t("View decision", "查看裁决订单") }]);
+    assert.deepEqual(voucherCheckoutOrders(null, "a", 0, t, orderId).links, restricted.links);
+    assert.deepEqual(voucherCheckoutOrders(null, "a", 0, t, "invalid").links, []);
   });
 }
 

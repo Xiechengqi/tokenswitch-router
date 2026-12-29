@@ -3,6 +3,13 @@
 
 export type VoucherText = (en: string, zh: string) => string;
 
+export function voucherDecisionWait(role: "buyer" | "seller", dueAt: string, t: VoucherText) {
+  const time = new Date(dueAt).toLocaleString();
+  return role === "seller"
+    ? t(`The seller hasn't replied. You can award the vouchers to the buyer after ${time}.`, `卖家还没回应，${time} 后才能判给买家。`)
+    : t(`The buyer hasn't replied. You can return the vouchers or confirm false payment after ${time}.`, `买家还没回应，${time} 后才能归还卖家或判定虚假付款。`);
+}
+
 const currencySymbol: Record<string, string> = { USD: "$", CNY: "¥" };
 /** `$1,234.50` / `¥7.20`; an unknown currency keeps its code (`EUR 3.00`). */
 export function money(minor: number | bigint, currency = "USD") {
