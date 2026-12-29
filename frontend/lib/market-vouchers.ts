@@ -55,6 +55,7 @@ export type VoucherOrderLimitReason =
   | "noResolver"
   | "sellerOutflow"
   | "buyerIncoming"
+  | "accountHold"
   | "unavailable"
   | "orderSlots"
   | "attempts";
@@ -354,7 +355,7 @@ function validReceipt(value: Receipt, command?: VoucherCommand) {
 }
 const buyLimitReasons = new Set<VoucherOrderLimitReason>([
   "perOrder", "openOrders", "restricted", "sellerExposure", "noResolver",
-  "sellerOutflow", "buyerIncoming", "unavailable", "orderSlots", "attempts",
+  "sellerOutflow", "buyerIncoming", "accountHold", "unavailable", "orderSlots", "attempts",
 ]);
 export async function voucherRead<T>(
   view: string,
@@ -633,7 +634,7 @@ export function voucherReopenReason(reason: unknown, t: VoucherText) {
     case "openRecovery": return t("Another restored order is still open.", "另有一笔恢复的订单还没结束。");
     case "noResolver": return t("No independent handler is available.", "暂时没有独立处理人。");
     case "stock": return t("The seller has too few matching vouchers in one listing.", "卖家同一挂售的卡密不足。");
-    case "financeHold": return t("A wallet is on hold.", "有钱包被财务冻结。");
+    case "financeHold": return t("The platform is checking its records, so this order can’t be restored yet.", "平台正在核对账目，暂时不能恢复这笔订单。");
     case "paused": return t("Wallet transfers are paused.", "钱包转账已暂停。");
     case "sellerOutflow": return t("The seller's transfer limit would be exceeded.", "卖家转出额度不足。");
     case "buyerIncoming": return t("The buyer's receiving limit would be exceeded.", "买家转入额度不足。");

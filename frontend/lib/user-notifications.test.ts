@@ -369,3 +369,15 @@ test("claim notices link to the exact seller row or buyer order", () => {
       market === "share" ? "/share-market/?view=mine&daily=id%2F1" : "/token-market/?view=usage&order=id%2F1");
   }
 });
+
+test("finance hold notices use the localized state and open the wallet", () => {
+  for (const state of ["started", "ended"]) {
+    const payload = state === "started"
+      ? { state, titleZh: "你的账户正在核对账目", title: "We’re checking your account", summaryZh: "不用充值。", summaryEn: "No top-up is needed." }
+      : { state, titleZh: "核对完成，账户已恢复", title: "Review complete", summaryZh: "现在可以正常充值、付款和续租。", summaryEn: "You can pay again." };
+    const entry = { ...item, eventKind: "finance_hold", objectKind: "finance_case", payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+    assert.equal(notificationHref(entry), "/account/wallet/");
+  }
+});

@@ -214,7 +214,8 @@ fn feed_tx(
             || item.payload["overdue"] == true
             || matches!(
                 item.event_kind.as_str(),
-                "market_sold"
+                "finance_hold"
+                    | "market_sold"
                     | "seller_income_week"
                     | "market_maintenance"
                     | "share_daily_changed"

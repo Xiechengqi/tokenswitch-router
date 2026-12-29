@@ -5,7 +5,7 @@ import { Alert, Button } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
-import { useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
+import { FinanceHoldNotice, useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
 import { publicPages } from "@/lib/public-pages";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { replaceCurrentSearch } from "@/lib/url-search";
@@ -177,6 +177,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         }}
         signIn={authed || view === "selling" ? undefined : w("登录后调用或挂售", "Sign in to call or sell")}
       />
+      <FinanceHoldNotice />
       {!authed && requested === "selling" && params.has("share") && (
         <Alert status="accent">
           <div className="flex w-full flex-wrap items-center justify-between gap-2">

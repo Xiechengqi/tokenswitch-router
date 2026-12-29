@@ -11,6 +11,7 @@
  *     finance owner and dispute handlers.
  * `?order=` opens one order and `?cardOrder=` narrows the cards to one order.
  * Old links (`orders`, `cards`, `redeem`, `audit`) map onto these in voucherMarketView. */
+import { FinanceHoldNotice } from "@/components/market/market-wallet-balance-provider";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { SellerSteps } from "@/components/market/seller-steps";
 import type { SegmentedControlItem } from "@/components/common/segmented-control";
@@ -503,6 +504,7 @@ function SignedInMarket({
         }}
       />
 
+      <FinanceHoldNotice />
       {/* Open dialogs show their own errors (useClaimedError); the audit has its own feedback. */}
       {view === "manage" ? null : <Feedback work={work} />}
 

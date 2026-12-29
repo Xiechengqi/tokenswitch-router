@@ -196,6 +196,17 @@ pub(crate) fn risk_tx(
     if path == "/v1/market-wallet/vouchers/actions" {
         return crate::market_vouchers::request_risk_tx(conn, actor, body);
     }
+    if path == crate::market_payments::RECHECK_PATH
+        && let Some(Value::String(cursor)) = body_object(body)?.get("cursor")
+    {
+        crate::market_payments::recheck_cursor_tx(
+            conn,
+            actor,
+            cursor,
+            &crate::market_wallet::now(),
+        )?;
+        return Ok(Risk::None);
+    }
     if path == "/v1/admin/market-finance/pause" {
         // Pausing is protective and must stay available right after a
         // password change; anything that could lift a pause is immediate.
@@ -764,6 +775,37 @@ mod tests {
     }
     fn completed(conn: &Connection, a: &AuthSession, id: &str, risk: &str) {
         conn.execute("INSERT INTO market_password_confirmations(id,user_id,session_id,binding,risk,expires_at,completed_at,created_at) VALUES(?1,?2,?3,'binding',?4,'2100-01-01','2020-01-01','2020-01-01')",params![id,a.user_id,a.session_id,risk]).unwrap();
+    }
+
+    #[test]
+    fn recheck_requires_an_immediate_confirmation_and_only_its_next_signed_page_can_continue() {
+        let c = crate::test_support::database().unwrap();
+        let mut actor = crate::market_finance_auth::test_session(&c, "owner");
+        let path = crate::market_payments::RECHECK_PATH;
+        assert_eq!(risk_tx(&c, &actor, path, b"{}").unwrap(), Risk::Immediate);
+        let page = br#"{"cursor":"proof:last"}"#;
+        assert!(risk_tx(&c, &actor, path, page).is_err());
+        password(&c, &actor.user_id, "2026-01-01");
+        completed(&c, &actor, "step", "immediate");
+        proof(&c, &actor, "proof", Some("step"));
+        c.execute("INSERT INTO market_financial_audit_cursors VALUES('case_recheck:proof','last','2026-01-01')",[]).unwrap();
+        assert!(risk_tx(&c, &actor, path, page).is_err());
+        c.execute(
+            "UPDATE market_password_confirmations SET used_proof_id='proof' WHERE id='step'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(risk_tx(&c, &actor, path, page).unwrap(), Risk::None);
+        assert!(risk_tx(&c, &actor, path, br#"{"cursor":"proof:other"}"#).is_err());
+        actor.session_id.push('x');
+        assert!(risk_tx(&c, &actor, path, page).is_err());
+        actor.session_id.pop();
+        c.execute(
+            "UPDATE market_financial_audit_cursors SET last_id='next'",
+            [],
+        )
+        .unwrap();
+        assert!(risk_tx(&c, &actor, path, page).is_err());
     }
 
     #[test]

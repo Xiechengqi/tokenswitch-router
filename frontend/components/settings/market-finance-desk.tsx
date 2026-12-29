@@ -51,7 +51,7 @@ export function MarketFinanceDesk() {
       <CompactSelect ariaLabel={t("operations.finance")} value={view ?? "overview"} onChange={value => navigate(value as FinanceView)}
         options={FINANCE_VIEWS.filter(item => canManage || !OWNER_FINANCE_VIEWS.includes(item)).map(value => ({ value, label: t(`settings.wallet.desk.${value}`) }))} />
       {view === "overview" && <MarketFinanceOverviewSection refreshKey={refreshKey} />}
-      {view === "cases" && <><MarketFinanceCaseDesk refreshKey={refreshKey} onChanged={refresh} /><MarketFinanceTopupRecoveryPanel refreshKey={refreshKey} onRecovered={refresh} /></>}
+      {view === "cases" && <><MarketFinanceCaseDesk owner={canManage} refreshKey={refreshKey} onChanged={refresh} /><MarketFinanceTopupRecoveryPanel refreshKey={refreshKey} onRecovered={refresh} /></>}
       {view === "accounts" && <><MarketFinanceUserLookup refreshKey={refreshKey} /><MarketFinanceEarningHolds refreshKey={refreshKey} onChanged={refresh} /></>}
       {view === "disputes" && <MarketFinanceDisputesPanel />}
       {view === "vouchers" && actor && <VoucherOperations key={actor} actor={actor} owner={canManage} initialId={location?.orderId ?? ""} onSelect={id=>navigate("vouchers",id)} refreshKey={refreshKey} />}
