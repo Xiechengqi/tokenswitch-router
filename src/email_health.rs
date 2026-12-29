@@ -210,7 +210,11 @@ mod tests {
         );
         email.health.lock().unwrap().observe(Ignored, at);
         assert!(email.down());
-        email.health.lock().unwrap().observe(Failed(Unreachable), at);
+        email
+            .health
+            .lock()
+            .unwrap()
+            .observe(Failed(Unreachable), at);
         assert!(email.down() && !email.snapshot().firing);
         email.health.lock().unwrap().observe(Accepted, at);
         assert!(!email.down());
