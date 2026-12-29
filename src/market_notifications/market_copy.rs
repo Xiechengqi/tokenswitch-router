@@ -290,6 +290,7 @@ fn order(n: &mut Notice, p: &Value) -> &'static str {
                     if zh {
                         n.row("订单金额 / Payment total", pay.clone());
                         line = line
+                            .replace("有一笔 {pay} 的付款", "这笔付款")
                             .replace("应收 {pay}。", "")
                             .replace(" {pay} 后", "订单款项后")
                             .replace(" {pay}", "订单金额");
@@ -322,7 +323,7 @@ fn order(n: &mut Notice, p: &Value) -> &'static str {
         email::field(p, "orderId").map(str::to_owned),
     );
     match (email::field(p, "action"), email::field(p, "role")) {
-        (Some("paid" | "reopened" | "reminder" | "late"), Some("seller")) => {
+        (Some("paid" | "reopened" | "overdue" | "reminder" | "late"), Some("seller")) => {
             "核对收款 / Check the payment"
         }
         (Some("delivered"), Some("buyer")) => "立即兑换 / Redeem now",

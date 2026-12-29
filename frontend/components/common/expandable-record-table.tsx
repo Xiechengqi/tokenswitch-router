@@ -126,7 +126,7 @@ export function ExpandableRecordTable<T>({
                 {column.header}
               </th>
             ))}
-            <th scope="col" className="w-11"><span className="sr-only">{t("recordTable.details")}</span></th>
+            <th scope="col" className={compact ? "w-11" : "w-[3.25rem]"}><span className="sr-only">{t("recordTable.details")}</span></th>
           </tr>
         </thead>
         <tbody>

@@ -2,6 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 
+mod payments;
 mod recovery;
 
 const AT: &str = "2026-11-29T23:55:00Z";
@@ -1922,6 +1923,7 @@ fn the_buyer_allowance_matches_what_an_order_may_take() {
         slots: 2,
         open_count: 1,
         open_minor: 30_000,
+        exempt_order: None,
         restriction: None,
     };
     assert_eq!(two.available_minor(), 50_000);

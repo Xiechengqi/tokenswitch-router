@@ -37,6 +37,7 @@ pub struct AlertingService {
     telegram_http: reqwest::Client,
     bark_http: reqwest::Client,
     dashboard_url: String,
+    owner_mail: crate::market_notifications::owner_alert::OwnerMail,
     federation: Arc<crate::federation::Federation>,
 }
 
@@ -65,6 +66,7 @@ impl AlertingService {
             telegram_http,
             bark_http,
             dashboard_url,
+            owner_mail: crate::market_notifications::owner_alert::OwnerMail::new(config),
             federation,
         }))
     }
@@ -370,7 +372,8 @@ impl AlertingService {
             }
         }
 
-        if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        let check_due = last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if check_due {
             *last_check = Some(Instant::now());
             let check_at = Utc::now().timestamp();
             if let Err(error) = self.store.close_settled(app_store, check_at).await {
@@ -458,6 +461,18 @@ impl AlertingService {
             self.store
                 .finish_delivery(delivery, result, Utc::now().timestamp())
                 .await?;
+        }
+        // Let the bell mirror and outbound channels finish first. A failed
+        // fallback pass is independent and can wait for the next minute.
+        if check_due && self.owner_mail.configured {
+            let admins = self.dynamic.read().await.admin_emails.clone();
+            if let Err(error) = self
+                .owner_mail
+                .queue(app_store, self, admins, Utc::now())
+                .await
+            {
+                warn!(%error, "owner alert email check deferred");
+            }
         }
         Ok(())
     }
