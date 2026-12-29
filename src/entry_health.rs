@@ -54,6 +54,9 @@ pub struct Entry {
     since: i64,
     #[serde(skip)]
     saved_at: Option<i64>,
+    /// When the last confirmed interruption ended, 0 if there was none.
+    #[serde(skip)]
+    outage_end: i64,
 }
 
 impl Entry {
@@ -68,6 +71,7 @@ impl Entry {
             streak: 0,
             since: 0,
             saved_at,
+            outage_end: 0,
         }
     }
 
@@ -75,6 +79,9 @@ impl Entry {
     // must never advance a streak or a recovery.
     fn observe(&mut self, outcome: Outcome, now: i64) -> bool {
         if self.checked_at.is_none() || self.failure.is_some() != outcome.is_err() {
+            if self.interrupted() {
+                self.outage_end = now;
+            }
             self.since = now;
             self.streak = 0;
         }
@@ -88,6 +95,13 @@ impl Entry {
                 .is_none_or(|at| now.saturating_sub(at) >= 86_400);
         }
         false
+    }
+
+    /// Two failures in a row on an address that has worked before. A single
+    /// failed check is too common to excuse a silent Client. The second comes
+    /// 20 seconds later, well before a missed heartbeat counts as offline.
+    fn interrupted(&self) -> bool {
+        self.failure.is_some() && self.streak >= 2 && self.last_success_at.is_some()
     }
 
     fn add_condition(&self, conditions: &mut AlertConditions) {
@@ -172,6 +186,17 @@ impl EntryHealth {
 
     pub(crate) fn snapshot(&self) -> [Entry; 3] {
         self.entries.lock().unwrap().clone()
+    }
+
+    /// For the two addresses Clients send heartbeats to: when the latest
+    /// running interruption began, and when the last finished one ended.
+    pub(crate) fn heartbeat_outage(&self) -> (Option<i64>, i64) {
+        let entries = self.entries.lock().unwrap();
+        let paths = || [WEB, API].into_iter().map(|index| &entries[index]);
+        (
+            paths().filter(|e| e.interrupted()).map(|e| e.since).max(),
+            paths().map(|e| e.outage_end).max().unwrap_or_default(),
+        )
     }
 
     pub(crate) fn add_conditions(&self, conditions: &mut AlertConditions) {
@@ -393,6 +418,52 @@ mod tests {
         let mut conditions = AlertConditions::default();
         health.add_conditions(&mut conditions);
         conditions
+    }
+
+    #[test]
+    fn heartbeat_paths_need_two_failures_and_ignore_share_and_never_working_addresses() {
+        let dir = TestDirectory::new().unwrap();
+        let health = EntryHealth::new(&config(&dir)).unwrap();
+        health.record(SHARE, Ok(()), 10);
+        for at in [20, 40] {
+            health.record(SHARE, Err(Failure::Connect), at);
+            health.record(WEB, Err(Failure::Dns), at);
+        }
+        assert_eq!(health.heartbeat_outage(), (None, 0));
+        health.record(SHARE, Ok(()), 50);
+        health.record(WEB, Ok(()), 50);
+        assert_eq!(health.heartbeat_outage(), (None, 0));
+
+        // One failed check, however often, is no interruption.
+        for at in [60, 120, 180] {
+            health.record(API, Ok(()), at);
+            health.record(API, Err(Failure::Timeout), at + 20);
+            assert_eq!(health.heartbeat_outage(), (None, 0));
+        }
+        health.record(API, Err(Failure::Connect), 220);
+        assert_eq!(health.heartbeat_outage(), (Some(200), 0));
+        for at in [240, 260] {
+            health.record(API, Ok(()), at);
+            assert_eq!(health.heartbeat_outage(), (None, 240));
+        }
+        for at in [300, 320] {
+            health.record(WEB, Err(Failure::Dns), at);
+        }
+        assert_eq!(health.heartbeat_outage(), (Some(300), 240));
+    }
+
+    #[test]
+    fn an_interruption_that_ran_through_a_restart_has_an_end() {
+        let dir = TestDirectory::new().unwrap();
+        let health = EntryHealth::new(&config(&dir)).unwrap();
+        health.record(WEB, Ok(()), 100);
+        let health = EntryHealth::new(&config(&dir)).unwrap();
+        for at in [200, 220] {
+            health.record(WEB, Err(Failure::Connect), at);
+        }
+        assert_eq!(health.heartbeat_outage(), (Some(200), 0));
+        health.record(WEB, Ok(()), 240);
+        assert_eq!(health.heartbeat_outage(), (None, 240));
     }
 
     #[tokio::test(start_paused = true)]

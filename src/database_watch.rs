@@ -1,6 +1,7 @@
 //! Measure only the wait for the shared application connection. The alert
 //! lives in the metrics database and does not depend on the sample collector.
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -107,20 +108,36 @@ impl Waits {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct DatabaseWatch(Mutex<Option<Status>>);
+pub(crate) struct DatabaseWatch {
+    status: Mutex<Option<Status>>,
+    last_pause_end: AtomicI64,
+}
 
 impl DatabaseWatch {
     pub(crate) fn snapshot(&self) -> Option<Status> {
-        *self.0.lock().unwrap()
+        *self.status.lock().unwrap()
+    }
+
+    pub(crate) fn last_pause_end(&self) -> i64 {
+        self.last_pause_end.load(Ordering::Relaxed)
+    }
+
+    fn record_pause(&self, elapsed: Duration, now: i64) {
+        if elapsed >= LIMIT {
+            self.last_pause_end.fetch_max(now, Ordering::Relaxed);
+        }
     }
 
     async fn probe(&self, store: &AppStore, tx: watch::Sender<(Check, i64)>) {
         let origin = Instant::now();
+        let mut scheduled = origin;
         let mut waits = Waits::default();
         let mut check = Check::Unknown;
         loop {
             let start = Instant::now();
             let since = Utc::now().timestamp();
+            // A late wake can hide a Router pause even when the lock is free.
+            self.record_pause(start.duration_since(scheduled), since);
             let mut tick = interval_at(start + PERIOD, PERIOD);
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let lock = store.conn.lock();
@@ -147,7 +164,8 @@ impl DatabaseWatch {
                 }
                 if acquired {
                     let status = waits.record(origin.elapsed().as_secs() / 60, elapsed);
-                    *self.0.lock().unwrap() = Some(status);
+                    self.record_pause(elapsed, now);
+                    *self.status.lock().unwrap() = Some(status);
                     if elapsed >= LIMIT {
                         warn!(
                             wait_secs = elapsed.as_secs(),
@@ -157,14 +175,14 @@ impl DatabaseWatch {
                 } else if let Check::Stuck(since) = check
                     && !reported
                 {
-                    *self.0.lock().unwrap() = Some(Status::Stuck { since });
+                    *self.status.lock().unwrap() = Some(Status::Stuck { since });
                 }
                 tx.send_replace((check, now));
                 if acquired {
                     break;
                 }
             }
-            tick.tick().await;
+            scheduled = tick.tick().await;
         }
     }
 
@@ -195,6 +213,19 @@ mod tests {
     use crate::proxy::tests::{proxy_test_config, proxy_test_state};
     use crate::test_support::TestDirectory;
     use tokio::time::{advance, timeout};
+
+    #[test]
+    fn only_long_waits_or_late_wakes_move_the_pause_end() {
+        let watch = DatabaseWatch::default();
+        watch.record_pause(Duration::from_secs(29), 100);
+        assert_eq!(watch.last_pause_end(), 0);
+        watch.record_pause(Duration::from_secs(30), 130);
+        watch.record_pause(Duration::ZERO, 135);
+        assert_eq!(watch.last_pause_end(), 130);
+        watch.record_pause(Duration::from_secs(45), 180);
+        assert_eq!(watch.last_pause_end(), 180);
+        assert!(watch.snapshot().is_none());
+    }
 
     #[test]
     fn only_current_waits_fire_and_only_three_fast_acquisitions_recover() {
