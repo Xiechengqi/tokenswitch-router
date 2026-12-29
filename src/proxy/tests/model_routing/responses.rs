@@ -10,7 +10,7 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn endpoint(f: &mut QueueFixture, unified: bool) -> Handshake {
+pub(super) async fn endpoint(f: &mut QueueFixture, unified: bool) -> Handshake {
     let app = if unified {
         axum::Router::new().fallback(any(user_model_proxy_handler))
     } else {
@@ -244,7 +244,7 @@ async fn user_and_global_limits_release_on_close_and_disconnect() {
     released(&f).await;
 }
 
-async fn complete(ws: &mut Socket) {
+pub(super) async fn complete(ws: &mut Socket) {
     send(
         ws,
         json!({"type":"response.create","model":"test","input":["prepare","continue"]}),

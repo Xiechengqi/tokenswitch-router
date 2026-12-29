@@ -66,12 +66,12 @@ impl QueueFixture {
         .await
     }
 
-    fn take_seen(&self) -> Vec<(usize, String, bool)> {
+    pub(super) fn take_seen(&self) -> Vec<(usize, String, bool)> {
         std::mem::take(&mut *self.seen.lock().unwrap())
     }
 }
 
-async fn error_json(response: Response) -> (StatusCode, Value) {
+pub(super) async fn error_json(response: Response) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 16384)
         .await
