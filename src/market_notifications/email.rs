@@ -413,6 +413,12 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     if item.event_kind.starts_with("market_access_")
         && let Some(link) = field(&item.payload, "link")
     {
+        let link = if let Some((path, anchor)) = link.split_once('#') {
+            url.set_fragment(Some(anchor));
+            path
+        } else {
+            link
+        };
         match link.split_once('?') {
             Some((path, query)) => {
                 url.set_path(path);

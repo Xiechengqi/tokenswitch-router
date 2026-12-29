@@ -7,7 +7,7 @@ import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
-import { cost, duration, money, percent, WHOLE, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, duration, money, percent, WHOLE, type DailyAccess, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function renewalTopup(short: unknown) {
   if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
@@ -83,6 +83,17 @@ export function buyerCause(reason: unknown, w: Words, reset?: unknown, at?: (ms:
 }
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
+
+export function accessMessage(access: DailyAccess, t: Translate) {
+  switch (access.status) {
+    case "apply":
+      return { text: t("marketAccess.needsApproval"), button: t("marketAccess.askToBuy"), variant: "outline" as const };
+    case "requested":
+      return { text: t("marketAccess.requested"), button: t("marketAccess.withdraw"), variant: "ghost" as const };
+    case "denied":
+      return { text: t("marketAccess.denied"), button: null };
+  }
+}
 
 export function changeText(changes: ServiceChange[], t: Translate, locale: AppLocale, seller = false) {
   const category = (key: string) => providerCategoryKeyLabel(key, locale) ?? key;

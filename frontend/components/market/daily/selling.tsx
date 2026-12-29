@@ -12,6 +12,7 @@ import { Loader2, Plus } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { PROVIDER_ACCESS_HREF } from "@/lib/dashboard-nav";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { modelName } from "@/components/market/token/model-groups";
 import { discountText as inputText, editDiscount, type DiscountDraft } from "@/components/market/token/pricing";
@@ -183,14 +184,15 @@ function SellerFixedModel({ model }: { model: string | null }) {
 
 export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { authed: boolean; shop: Item[]; focus?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
   const w = useWords();
-  const { locale } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const alertNames = React.useMemo(() => ({
     providerName: (key: string) => familyKeyName(key, providerCategoryKeyLabel(key, locale)),
   }), [locale]);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const feedback = useDaily<ClaimFeed>(authed ? "me/claims" : null, version, 30_000);
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>(authed ? "me/candidates" : null, version, 60_000);
-  const offers = useDaily<{ items: Offer[]; sellerRecord: SellerRecord }>(authed ? "me/offers" : null, version, 20_000);
+  const offers = useDaily<{ items: Offer[]; sellerRecord: SellerRecord; approvalRequired: boolean }>(authed ? "me/offers" : null, version, 20_000);
+  const approval = offers.data?.approvalRequired ? t("marketAccess.approvalRequired") : "";
   const refresh = () => {
     bump();
     changed();
@@ -230,8 +232,16 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
           <p>{w("你还没有 Share。先在自己的 Client 上建一个，它会出现在这里。", "You have no Shares yet. Create one on your Client and it appears here.")}</p>
         </Empty>
       ) : shares.data && form ? (
-        <Create key={focus ?? ""} shares={free} policy={shares.data.policy} shop={shop} focus={focus} cancel={open.length ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
+        <Create key={focus ?? ""} approval={approval} shares={free} policy={shares.data.policy} shop={shop} focus={focus} cancel={open.length ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
       ) : null}
+      {approval && visible.length > 0 && (
+        <p className={sub}>
+          {approval}{locale === "zh-CN" ? "" : " "}
+          <a href={PROVIDER_ACCESS_HREF} className="rounded font-medium text-accent hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+            {t("providerCenter.tab.access")}
+          </a>
+        </p>
+      )}
       {[
         ["on", w("挂售中", "On sale"), open] as const,
         ["off", w("已下架，还有买家", "Closed, still used"), closed] as const,
@@ -259,7 +269,7 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
   );
 }
 
-function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candidate[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
+function Create({ approval, shares, policy, shop, focus, cancel, done }: { approval: string; shares: Candidate[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
   const [whole, setWhole] = React.useState(false);
@@ -354,7 +364,12 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
           <TermsFields prefix="daily-new" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={share.capacity} />
         )}
         <SearchField support={share.webSearch} whole={whole} checked={allowWebSearch} change={value => setTerms({ ...terms, allowWebSearch: value })} />
-        {whole ? null : <p className={sub}>{w("上架后任何人都能直接买。额度不够时，系统会自动给买家退款，从你这天的收入里扣。", "Anyone can buy it right away. If the quota runs short, buyers are refunded automatically out of that day's income.")}</p>}
+        {(!whole || approval) && (
+          <p className={sub}>
+            {approval || w("上架后任何人都能直接买。", "Anyone can buy it right away.")}
+            {!whole && w("额度不够时，系统会自动给买家退款，从你这天的收入里扣。", " If the quota runs short, buyers are refunded automatically out of that day's income.")}
+          </p>
+        )}
         {task.error ? <Alert status="danger">{task.error}</Alert> : null}
         <div className="flex gap-2">
           <Button variant="primary" className="min-h-11 flex-1" isDisabled={task.busy || set === null || !!blocked(share)} onPress={() => void list()}>

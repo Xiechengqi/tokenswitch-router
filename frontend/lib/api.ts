@@ -110,6 +110,7 @@ import type {
   MarketAccessDashboard,
   MarketAccessInboxSummary,
   MarketAccessRequest,
+  MarketAccessTarget,
   MarketCounterparty,
   MarketAccessDecision,
   MarketAccessPricingKind,
@@ -1808,7 +1809,7 @@ export async function updateMarketCounterpartiesBatch(body: {
 }
 
 export async function createMarketAccessRequest(body: {
-  targetKind: "share_seat" | "client_host";
+  targetKind: MarketAccessTarget;
   targetId: string;
 }) {
   return parseJson<MarketAccessRequest>(

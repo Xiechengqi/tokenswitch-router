@@ -848,6 +848,17 @@ fn market_alert_email_stays_ascii_even_when_criteria_data_is_not() {
 }
 
 #[test]
+fn share_access_email_keeps_the_request_anchor() {
+    let link = "/account/provider-settings/?tab=access#access-request-r1";
+    let request = item(
+        "market_access_requested",
+        json!({"productKind":"share","link":link}),
+    );
+    let (_, _, text) = render_email(&request, "https://router.example/");
+    assert!(text.contains(&format!("https://router.example{link}")));
+}
+
+#[test]
 fn market_access_emails_are_ascii_actionable_and_never_leak_free_text() {
     for (kind, event) in [
         ("market_access_requested", "requested"),

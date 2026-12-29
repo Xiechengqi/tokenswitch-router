@@ -677,6 +677,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         220,
         include_str!("../schema/0220_voucher_reopened_orders.sql"),
     ),
+    (221, include_str!("../schema/0221_share_daily_access.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1229,6 +1230,57 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_221_preserves_access_requests_and_the_pending_scope() {
+        let c = memory_connection();
+        install_schema_through(&c, 220);
+        let insert = |id: &str, buyer: &str, target: &str, status: &str, model: &str| {
+            c.execute(
+                "INSERT INTO market_access_requests (
+                    id,supplier_user_id,supplier_email,buyer_user_id,buyer_email,product_kind,pricing_kind,
+                    target_kind,target_id,target_label,daily_rate_minor,currency,status,revision,requested_at,
+                    resolved_at,resolved_by_user_id,resolution_reason,resolution_note,
+                    pricing_model,cycle_price_minor,billing_interval)
+                 VALUES (?1,'seller','seller@example.org',?2,?2||'@example.org',
+                    CASE WHEN ?3='client_host' THEN 'client_host' ELSE 'share' END,'paid',
+                    ?3,'target-'||?1,'name-'||?1,CASE WHEN ?5='legacy_metered_daily' THEN 50 END,
+                    'USD',?4,3,'2026-10-01',CASE WHEN ?4!='requested' THEN '2026-10-02' END,
+                    'actor','reason','note',?5,CASE WHEN ?5='prepaid_calendar_month' THEN 1500 END,
+                    CASE WHEN ?5='prepaid_calendar_month' THEN 'calendar_month' END)",
+                params![id,buyer,target,status,model],
+            )
+        };
+        for status in ["requested", "approved", "rejected", "cancelled"] {
+            insert(status, "one", "share_seat", status, "legacy_metered_daily").unwrap();
+            insert(
+                &format!("client-{status}"),
+                "one",
+                "client_host",
+                status,
+                "prepaid_calendar_month",
+            )
+            .unwrap();
+        }
+        let snapshot = || {
+            c.prepare("SELECT id,supplier_user_id,supplier_email,buyer_user_id,buyer_email,
+                    product_kind,pricing_kind,target_kind,target_id,target_label,daily_rate_minor,currency,
+                    status,revision,requested_at,resolved_at,resolved_by_user_id,resolution_reason,
+                    resolution_note,pricing_model,cycle_price_minor,billing_interval
+                 FROM market_access_requests ORDER BY id")
+                .unwrap().query_map([], |row| {
+                    (0..row.column_count()).map(|i| row.get::<_, Value>(i)).collect::<crate::db::Result<Vec<_>>>()
+                }).unwrap().collect::<crate::db::Result<Vec<_>>>().unwrap()
+        };
+        let before = snapshot();
+        upgrade_schema_through(&c, 221);
+        assert_eq!(snapshot(), before);
+        let request = |id, buyer, kind| insert(id, buyer, kind, "requested", "daily_quota");
+        assert!(request("duplicate", "one", "share_daily_offer").is_err());
+        request("offer", "two", "share_daily_offer").unwrap();
+        request("pool", "three", "share_daily_pool").unwrap();
+        assert!(request("unknown", "four", "other").is_err());
     }
 
     #[test]

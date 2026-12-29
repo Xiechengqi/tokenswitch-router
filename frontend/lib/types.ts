@@ -3054,6 +3054,7 @@ export type ClientMarketConnection = {
 };
 
 export type MarketPricingModel =
+  | "daily_quota"
   | "free"
   | "legacy_metered_daily"
   | "prepaid_calendar_month"
@@ -3118,6 +3119,7 @@ export type MarketWalletQuoteFunding = {
   shortfallUnits: string;
 };
 
+export type MarketAccessTarget = "share_seat" | "client_host" | "share_daily_offer" | "share_daily_pool";
 export type MarketAccessProductKind = "share" | "client_host";
 export type MarketAccessPricingKind = "free" | "paid";
 export type MarketAccessMode = "whitelist" | "blacklist";
@@ -3177,7 +3179,7 @@ export type MarketAccessRequest = {
   buyerEmail: string;
   productKind: MarketAccessProductKind;
   pricingKind: MarketAccessPricingKind;
-  targetKind: "share_seat" | "client_host" | string;
+  targetKind: MarketAccessTarget;
   targetId: string;
   targetLabel: string;
   dailyRateMinor?: number;
@@ -3195,10 +3197,11 @@ export type MarketAccessRequest = {
 };
 
 export type MarketAccessDashboard = {
+  showFreeShare: boolean;
+  showOldSeatWarning: boolean;
   policies: MarketAccessPolicy[];
   counterparties: MarketCounterparty[];
   accessRequests: MarketAccessRequest[];
-
 };
 
 export type MarketAccessInboxSummary = {

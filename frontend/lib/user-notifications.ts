@@ -1,4 +1,4 @@
-import { sellerClaimHref, shareTerminationHref } from "./market-todos";
+import { accessRequestHref, sellerClaimHref, shareTerminationHref } from "./market-todos";
 import { workspaceHref } from "./client-workspace";
 import { financeDeskHref } from "@/lib/finance-navigation";
 import { suggestedTokenTopupUnits, walletTopupHref } from "./market-wallet-money";
@@ -207,11 +207,16 @@ export function notificationHref(item: UserNotification): string {
     const targetId = typeof item.payload.targetId === "string" ? item.payload.targetId : "";
     const targetLabel = typeof item.payload.targetLabel === "string" ? item.payload.targetLabel : "";
     if (item.eventKind === "market_access_requested") {
-      return product === "client_host" ? "/client-market/?view=selling" : "/share-market/?view=selling";
+      return product === "client_host" ? "/client-market/?view=selling" : accessRequestHref(item.objectId);
     }
-    return product === "client_host"
-      ? `/client-market/?focus=${encodeURIComponent(targetId)}`
-      : `/share-market/?focus=${encodeURIComponent(targetLabel)}`;
+    const id = encodeURIComponent(targetId);
+    if (product === "client_host") return `/client-market/?focus=${id}`;
+    if (item.payload.targetKind === "share_daily_pool") return `/share-market/?view=pools&pool=${id}`;
+    if (item.payload.targetKind === "share_daily_offer") {
+      const amount = item.payload.whole === true ? "whole=1" : `dailyUsd=${Number(item.payload.dailyUsd)}`;
+      return `/share-market/?offer=${id}&${amount}`;
+    }
+    return `/share-market/?focus=${encodeURIComponent(targetLabel)}`;
   }
   if (item.objectKind === "token_balance") {
     const available = typeof item.payload.availableUnits === "string" ? item.payload.availableUnits : "0";

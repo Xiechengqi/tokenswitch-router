@@ -1530,41 +1530,30 @@ fn buyer_eligibility(
     let seller_view = if let Some(action) = seller_eligibility.get(&key) {
         *action
     } else {
-        let eligibility = crate::market_access::market_eligibility_tx(
+        use crate::market_access::{self, AccessState, PRODUCT_CLIENT_HOST};
+        let pricing = market_access::pricing_kind_for_rate(paid.then_some(offer.price));
+        let view = if !market_access::product_access_allowed_tx(
             conn,
             &offer.seller,
             &buyer.user_id,
             &buyer.email,
-            "client_host",
-            paid.then_some(offer.price),
-            Some("USD"),
-        )?;
-        let view = if !eligibility.allowed {
-            let blocked = if eligibility.request.is_some() {
-                "approval_pending"
-            } else if crate::market_access::product_access_explicitly_blocked_tx(
+            PRODUCT_CLIENT_HOST,
+            pricing,
+        )? {
+            let blocked = match market_access::blocked_access_tx(
                 conn,
                 &offer.seller,
                 &buyer.user_id,
                 &buyer.email,
-                "client_host",
-                crate::market_access::pricing_kind_for_rate(paid.then_some(offer.price)),
-            )? || crate::market_access::access_reapply_cooldown_active_tx(
-                conn,
-                &offer.seller,
-                &buyer.user_id,
-                "client_host",
-                crate::market_access::pricing_kind_for_rate(paid.then_some(offer.price)),
-                Utc::now(),
+                PRODUCT_CLIENT_HOST,
+                pricing,
+                Utc::now().timestamp_millis(),
             )? {
-                "access_denied"
-            } else {
-                ""
+                AccessState::Requested { .. } => Some("approval_pending"),
+                AccessState::Denied => Some("access_denied"),
+                AccessState::Apply => None,
             };
-            (
-                BuyerAction::RequestAccess,
-                (!blocked.is_empty()).then_some(blocked),
-            )
+            (BuyerAction::RequestAccess, blocked)
         } else if paid {
             match crate::market_provider_finance::require_paid_offer_setup_tx(conn, &offer.seller) {
                 Ok(()) => (BuyerAction::Rent, None),
