@@ -1,6 +1,6 @@
 "use client";
 
-import { Alert, Button, Card, Chip, Input, ScrollShadow } from "@heroui/react";
+import { Alert, Button, Card, Chip, Input } from "@heroui/react";
 import {
   BellOff,
   BellRing,
@@ -38,6 +38,7 @@ import { formatNumber } from "./metrics-utils";
 import { formatDateTime } from "@/lib/utils";
 import { KpiGrid, MetricKpiCard } from "./metrics-cards";
 import { type ChartState, ResourceTrendChart } from "./metrics-charts";
+import { IncidentSummary } from "./incident-summary";
 import { SimpleTable } from "./simple-table";
 
 export function ClientsTab({
@@ -164,7 +165,7 @@ export function AlertsTab({
   const failedDeliveryCount = overview?.failedDeliveryCount || 0;
 
   return (
-    <div className="grid animate-fade-in-up gap-5">
+    <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-3 sm:gap-5">
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {success ? <Alert status="success" className="!text-slate-900">{success}</Alert> : null}
       {focusedId && overview ? <Card className="rounded-xl">
@@ -172,8 +173,9 @@ export function AlertsTab({
         <Card.Content>{focused ? incidentRow(focused) : t("metrics.llm.incidentExpired")}</Card.Content>
       </Card> : null}
 
-      <KpiGrid>
+      <KpiGrid compact>
         <MetricKpiCard
+          compact
           label={t("metrics.alerts.active")}
           value={formatNumber(overview?.activeCount)}
           detail={t("metrics.alerts.activeDesc")}
@@ -181,6 +183,7 @@ export function AlertsTab({
           tone={(overview?.activeCount || 0) > 0 ? "warning" : "default"}
         />
         <MetricKpiCard
+          compact
           label={t("metrics.alerts.critical")}
           value={formatNumber(overview?.criticalCount)}
           detail={t("metrics.alerts.criticalDesc")}
@@ -188,6 +191,7 @@ export function AlertsTab({
           tone={(overview?.criticalCount || 0) > 0 ? "critical" : "default"}
         />
         <MetricKpiCard
+          compact
           label={t("metrics.alerts.failedDeliveries")}
           value={formatNumber(overview?.failedDeliveryCount)}
           detail={t("metrics.alerts.failedDeliveriesDesc")}
@@ -195,6 +199,7 @@ export function AlertsTab({
           tone={failedDeliveryCount > 0 ? "warning" : "default"}
         />
         <MetricKpiCard
+          compact
           label={t("metrics.alerts.resolved")}
           value={formatNumber(overview?.resolvedCount)}
           detail={t("metrics.alerts.historyDesc")}
@@ -204,23 +209,13 @@ export function AlertsTab({
 
       <Card className="rounded-xl">
         <Card.Header>
-          <Card.Title>{t("metrics.alerts.channels")}</Card.Title>
-          <Card.Description>{t("metrics.alerts.channelsDesc")}</Card.Description>
-        </Card.Header>
-        <Card.Content className="grid gap-2 md:grid-cols-2">
-          {(overview?.channels || []).map((channel) => <ChannelRow key={channel.channel} channel={channel} />)}
-        </Card.Content>
-      </Card>
-
-      <Card className="rounded-xl">
-        <Card.Header>
           <Card.Title>{t("metrics.alerts.incidents")}</Card.Title>
           <Card.Description>{t("metrics.alerts.incidentsDesc")}</Card.Description>
         </Card.Header>
-        <Card.Content className="grid gap-4">
-          <div className="grid gap-3 border-b pb-4 md:grid-cols-[minmax(0,1fr)_180px]">
+        <Card.Content className="grid min-w-0 grid-cols-1 gap-3">
+          <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,42%)] gap-2 border-b pb-3 md:grid-cols-[minmax(0,1fr)_180px]">
             <Input
-              className="h-9 border-input"
+              className="h-9 min-w-0 border-input"
               value={note}
               onChange={(event) => setNote(event.target.value)}
               placeholder={t("metrics.alerts.notePlaceholder")}
@@ -239,19 +234,25 @@ export function AlertsTab({
               ]}
             />
           </div>
-          <ScrollShadow className="max-h-[520px]">
-            {active.length === 0 ? (
-              <p className="py-3 text-sm text-muted-foreground">{t("metrics.alerts.noActive")}</p>
-            ) : (
-              <div className="grid gap-2 pr-2">
-                {active.map(incidentRow)}
-              </div>
-            )}
-          </ScrollShadow>
-          {history.length > 0 ? <details>
-            <summary className="cursor-pointer text-sm">{t("metrics.alerts.resolved")}</summary>
-            <div className="mt-2 grid max-h-[520px] gap-2 overflow-y-auto">{history.map(incidentRow)}</div>
+          {active.length ? (
+            <div className="grid min-w-0 grid-cols-1 gap-2">{active.map(incidentRow)}</div>
+          ) : !focused || focused.resolvedAt ? (
+            <p className="py-3 text-sm text-muted-foreground">{t("metrics.alerts.noActive")}</p>
+          ) : null}
+          {history.length > 0 ? <details className="min-w-0">
+            <summary className="h-9 cursor-pointer rounded-md text-sm leading-9 focus-visible:outline-offset-[-2px]">{t("metrics.alerts.resolved")}</summary>
+            <div className="mt-2 grid min-w-0 grid-cols-1 gap-2">{history.map(incidentRow)}</div>
           </details> : null}
+        </Card.Content>
+      </Card>
+
+      <Card className="rounded-xl">
+        <Card.Header>
+          <Card.Title>{t("metrics.alerts.channels")}</Card.Title>
+          <Card.Description>{t("metrics.alerts.channelsDesc")}</Card.Description>
+        </Card.Header>
+        <Card.Content className="grid gap-2 md:grid-cols-2">
+          {(overview?.channels || []).map((channel) => <ChannelRow key={channel.channel} channel={channel} />)}
         </Card.Content>
       </Card>
 
@@ -279,6 +280,7 @@ export function AlertsTab({
               <span key="error" className="block max-w-[320px] break-words text-xs text-muted-foreground">{delivery.lastError || "-"}</span>,
               <Button
                 key="retry"
+                className="h-9 focus-visible:outline-offset-[-2px]"
                 variant="ghost"
                 size="sm"
                 onClick={() => void runDeliveryRetry(delivery)}
@@ -339,7 +341,7 @@ function ClientStatusChip({ status, monitoringEnabled }: { status: string; monit
 function ChannelRow({ channel }: { channel: AlertChannelState }) {
   const { t } = useLocaleText();
   return (
-    <div className="rounded-md border bg-background p-3">
+    <div className="min-w-0 wrap-anywhere rounded-md border border-slate-300 bg-background p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium">{alertChannelLabel(channel.channel)}</span>
         <Chip color={channel.status === "healthy" ? "success" : channel.status === "degraded" || channel.status === "misconfigured" ? "danger" : "default"} size="sm" variant="soft">
@@ -407,7 +409,6 @@ function IncidentRow({
 }) {
   const { t, locale } = useLocaleText();
   const zh = locale.startsWith("zh");
-  const summary = zh ? incident.copy?.summaryZh : incident.copy?.summaryEn;
   const trigger = zh ? incident.triggerCopy?.summaryZh : incident.triggerCopy?.summaryEn;
   const retired = incident.details.reason === "rule_replaced";
   const { closedBy, evaluation, recoveryMinutes } = incident.details;
@@ -429,7 +430,7 @@ function IncidentRow({
   }
   const isBusy = busy.startsWith(`incident:${incident.id}:`);
   return (
-    <div className="grid gap-3 rounded-md border bg-background p-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+    <div className="grid min-w-0 grid-cols-1 gap-3 rounded-md border border-slate-300 bg-background p-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
       <div className="min-w-0 wrap-anywhere">
         <div className="flex flex-wrap items-center gap-2">
           <Chip color={incident.severity === "critical" ? "danger" : incident.severity === "warning" ? "warning" : "default"} size="sm" variant="soft">
@@ -440,12 +441,11 @@ function IncidentRow({
           </Chip>
           <span className="font-medium">{(zh ? incident.copy?.titleZh : incident.copy?.titleEn) || incident.title}</span>
         </div>
-        <p className="mt-1 text-sm">{summary || incident.message}</p>
+        <IncidentSummary incident={incident} locale={locale} t={t} />
         {stateNote ? <p className="mt-1 text-xs text-muted-foreground">{stateNote}</p> : null}
         {trigger ? <p className="mt-1 text-xs text-muted-foreground">{t("metrics.llm.triggerEvidence", { summary: trigger })}</p> : null}
         {incident.resolvedAt ? <p className="mt-1 text-xs text-muted-foreground">{t("metrics.llm.closedAt", { time: formatDateTime(incident.resolvedAt * 1000) })}</p> : null}
         <p className="mt-1 text-xs text-muted-foreground">
-          {incident.entityId ? `${incident.entityKind}: ${incident.entityId} · ` : ""}
           {t("metrics.alerts.started", { time: formatDateTime(incident.startedAt * 1000) })}
           {` · ${t("metrics.alerts.occurrences", { count: incident.occurrenceCount })}`}
         </p>
@@ -456,7 +456,7 @@ function IncidentRow({
           </p>
         ) : null}
       </div>
-      <div className="flex flex-wrap gap-2 lg:justify-end">
+      <div className="flex min-w-0 flex-wrap gap-2 lg:justify-end">
         {incident.status === "firing" ? (
           <Button variant="outline" size="sm" className="h-9 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => onAction("acknowledge")} isDisabled={isBusy}>
             {busy === `incident:${incident.id}:acknowledge` ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}

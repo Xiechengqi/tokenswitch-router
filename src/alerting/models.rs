@@ -101,6 +101,8 @@ pub struct AlertIncident {
     pub close_mode: &'static str,
     pub copy: crate::notification_compose::AlertCopy,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<crate::notification_kinds::AlertLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_copy: Option<crate::notification_compose::AlertCopy>,
     pub id: String,
     pub fingerprint: String,
@@ -225,6 +227,15 @@ pub struct AlertOverviewCounts {
     pub critical: u64,
     pub resolved: u64,
     pub failed_deliveries: u64,
+}
+
+/// Counts and the first acknowledged/silenced incident cover the entire active set.
+#[derive(Default)]
+pub struct ActiveIncidents {
+    pub incidents: Vec<AlertIncident>,
+    pub firing_count: u64,
+    pub handled_count: u64,
+    pub first_handled_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -70,6 +70,8 @@ import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
 import { RefusalsTable } from "./refusals-table";
 import { UnservedTable } from "./unserved-table";
 import { StoppedTasks } from "./stopped-tasks";
+import { AlertStatus, NeedsAttention } from "./incident-summary";
+import { replaceCurrentSearch } from "@/lib/url-search";
 
 type MetricsTab = "overview" | "host" | "router" | "clients" | "llm" | "alerts" | "events";
 
@@ -97,14 +99,18 @@ const TAB_LABELS: Record<MetricsTab, MessageKey> = {
   alerts: "metrics.tab.alerts",
   events: "metrics.tab.events",
 };
+const TABS = Object.keys(TAB_LABELS) as MetricsTab[];
 
 export function MetricsPage() {
   const { session, loading, refresh: refreshAuth } = useAuth();
   const { locale, t } = useLocaleText();
   const [activeTab, setActiveTab] = React.useState<MetricsTab>("overview");
+  const selectedTab = React.useRef<HTMLButtonElement>(null);
   React.useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get("tab") === "alerts") { setActiveTab("alerts"); setFocusedIncident(params.get("incident")); }
+    const tab = TABS.find((key) => key === params.get("tab"));
+    if (tab) setActiveTab(tab);
+    if (tab === "alerts") setFocusedIncident(params.get("incident"));
   }, []);
   const [range, setRange] = React.useState("1h");
   const [autoRefresh, setAutoRefresh] = React.useState(true);
@@ -128,6 +134,19 @@ export function MetricsPage() {
   const [banner, setBanner] = React.useState("");
 
   const isAdmin = !!session?.isAdmin;
+  React.useEffect(() => {
+    selectedTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTab, loading, isAdmin, locale]);
+
+  function selectTab(tab: MetricsTab) {
+    setActiveTab(tab);
+    setFocusedIncident(null);
+    replaceCurrentSearch((params) => {
+      params.set("tab", tab);
+      params.delete("incident");
+    });
+  }
+
   const latestLoad = React.useRef(0);
   const serverOffset = React.useRef(0);
 
@@ -278,11 +297,13 @@ export function MetricsPage() {
   };
 
   return (
-    <main className="settings-surface mx-auto grid w-[calc(100%-2rem)] max-w-7xl gap-5 pb-10 text-foreground">
-      <section className="flex flex-wrap items-start justify-between gap-4">
-        <div>
+    <main className="settings-surface mx-auto grid w-[calc(100%-2rem)] max-w-7xl grid-cols-1 gap-3 pb-10 text-foreground sm:gap-5">
+      <section className="flex min-w-0 flex-wrap items-start justify-between gap-2 sm:gap-4">
+        <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <StatusChip status={headerStatus} />
+            <AlertStatus status={headerStatus} snapshot={snapshot} t={t}>
+              <StatusChip status={headerStatus} />
+            </AlertStatus>
             <h1 className="font-display text-3xl">{t("metrics.title")}</h1>
             {chartState === "disabled" ? (
               <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-700">
@@ -294,7 +315,7 @@ export function MetricsPage() {
               </span>
             ) : null}
           </div>
-          <p className="mt-2 text-sm text-muted-foreground">{t("metrics.subtitle")}</p>
+          <p className={`mt-2 text-sm text-muted-foreground ${activeTab === "alerts" ? "max-sm:hidden" : ""}`}>{t("metrics.subtitle")}</p>
           <p className="mt-1 text-xs text-muted-foreground">
             {t("metrics.lastSample")} · {lastSample}
             <span className="ml-2 font-mono text-[11px] uppercase text-muted-foreground">
@@ -308,7 +329,7 @@ export function MetricsPage() {
               <button
                 key={item}
                 onClick={() => setRange(item)}
-                className={`h-8 rounded-md px-3 text-xs transition-colors ${range === item ? "bg-sky-100 font-semibold text-sky-800" : "text-muted-foreground hover:text-foreground"}`}
+                className={`h-9 rounded-lg px-3 text-xs transition-colors focus-visible:outline-offset-[-2px] ${range === item ? "bg-sky-100 font-semibold text-sky-800" : "text-muted-foreground hover:text-foreground"}`}
               >
                 {item}
               </button>
@@ -335,12 +356,14 @@ export function MetricsPage() {
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {banner ? <Alert status="success" className="!text-slate-900">{banner}</Alert> : null}
 
-      <nav className="flex gap-1 overflow-x-auto rounded-xl border bg-card p-1">
-        {(["overview", "host", "router", "clients", "llm", "alerts", "events"] as MetricsTab[]).map((tab) => (
+      <nav className="flex min-w-0 gap-1 overflow-x-auto rounded-xl border bg-card p-1">
+        {TABS.map((tab) => (
           <button
             key={tab}
-            onClick={() => setActiveTab(tab)}
-            className={`h-9 shrink-0 rounded-md px-4 text-sm transition-colors ${activeTab === tab ? "bg-sky-100 font-semibold text-sky-800" : "text-muted-foreground hover:text-foreground"}`}
+            ref={activeTab === tab ? selectedTab : undefined}
+            aria-current={activeTab === tab ? "page" : undefined}
+            onClick={() => selectTab(tab)}
+            className={`h-9 shrink-0 rounded-lg px-4 text-sm transition-colors focus-visible:outline-offset-[-2px] ${activeTab === tab ? "bg-sky-100 font-semibold text-sky-800" : "text-muted-foreground hover:text-foreground"}`}
           >
             {t(TAB_LABELS[tab])}
           </button>
@@ -416,7 +439,7 @@ function OverviewTab({
   events: MetricEvent[];
   state: ChartState;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const host = snapshot?.host;
   const router = snapshot?.router;
   const llm = snapshot?.llm;
@@ -425,7 +448,8 @@ function OverviewTab({
   const routerPts = series?.router || [];
   const llmPts = series?.llm || [];
   return (
-    <div className="grid animate-fade-in-up gap-5">
+    <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-5">
+      <NeedsAttention snapshot={snapshot} locale={locale} t={t} />
       <LiveSummaryStrip snapshot={snapshot} />
       <KpiGrid>
         <MetricKpiCard

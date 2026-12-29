@@ -1,5 +1,6 @@
 import type { SellerRecord } from "@/components/market/daily/model";
 import type { ShareOperation, ShareCapabilityPolicy, CapabilityConsent } from "@/lib/share-capabilities";
+import type { MessageKey } from "@/lib/i18n";
 export type AuthUser = {
   id: string;
   email: string;
@@ -2332,7 +2333,14 @@ export type VersionResponse = {
 
 export type MetricsHealth = "unavailable" | "healthy" | "warning" | "critical";
 
-type AlertCopy = { titleEn: string; titleZh: string; summaryEn: string; summaryZh: string };
+type AlertCopy = {
+  titleEn: string;
+  titleZh: string;
+  summaryEn: string;
+  summaryZh: string;
+  actionEn?: string;
+  actionZh?: string;
+};
 
 export type MetricEvent = {
   id?: number | null;
@@ -2347,6 +2355,7 @@ export type MetricEvent = {
 export type AlertIncident = {
   closeMode: "auto" | "manual" | "record";
   copy?: AlertCopy;
+  link?: { href: string; labelKey: Extract<MessageKey, `metrics.alerts.open${string}`> };
   triggerCopy?: { summaryEn: string; summaryZh: string };
   id: string;
   fingerprint: string;
@@ -2716,6 +2725,9 @@ export type MetricsSnapshot = {
   llm: LlmMetricsSnapshot | null;
   alerts: MetricEvent[];
   incidents: AlertIncident[];
+  firingCount?: number;
+  handledCount?: number;
+  firstHandledId?: string | null;
 };
 
 export type ClockMetricsPoint = {
