@@ -5696,6 +5696,7 @@ export type MessageKey =
   | "providerStanding.start.host"
   | "providerStanding.start.share"
   | "providerStanding.start.title"
+  | "providerStanding.start.token"
   | "providerStanding.title"
   | "providerStanding.viewListings"
   | "providerStanding.viewRanking"
