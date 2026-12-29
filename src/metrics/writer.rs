@@ -88,6 +88,18 @@ impl MetricsRegistry {
         Ok(more || more_proxy || status.backfilling)
     }
 
+    // The normal writer has stopped. Only its in-memory proxy rows need
+    // flushing here. Unacknowledged business outbox pages survive a restart.
+    pub(crate) async fn flush_requests(&self, store: &AppStore) {
+        let mut cursors = None;
+        while self.writer.status().proxy_queue > 0 {
+            if let Err(error) = self.project_once(store, &mut cursors).await {
+                tracing::warn!(%error, "final request metrics write failed");
+                break;
+            }
+        }
+    }
+
     pub async fn run_writer(&self, app_store: &AppStore) {
         if !self.enabled {
             return;

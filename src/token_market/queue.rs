@@ -9,14 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) static QUEUE: LazyLock<Queue> = LazyLock::new(Queue::default);
 
-pub(crate) fn shutdown() {
-    QUEUE.stop.cancel();
-}
-
 #[derive(Default)]
 pub(super) struct Queue {
     lines: Mutex<HashMap<String, Line>>,
-    stop: CancellationToken,
 }
 
 #[derive(Default)]
@@ -39,6 +34,7 @@ impl Line {
 
 pub(super) struct Ticket<'a> {
     queue: &'a Queue,
+    stop: CancellationToken,
     model: &'a str,
     wake: Arc<Notify>,
     until: Instant,
@@ -51,6 +47,7 @@ fn budget(ms: i64, remaining: i64) -> i64 {
 impl Queue {
     pub(super) fn join<'a>(
         &'a self,
+        stop: &CancellationToken,
         buyer: &str,
         model: &'a str,
         remaining: i64,
@@ -62,7 +59,7 @@ impl Queue {
         let ms = budget(ms, remaining);
         let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         if ms == 0
-            || self.stop.is_cancelled()
+            || stop.is_cancelled()
             || lines.values().map(|l| l.waiting.len()).sum::<usize>() >= 128
             || lines
                 .values()
@@ -81,6 +78,7 @@ impl Queue {
             .push_back((buyer.to_owned(), wake.clone()));
         Some(Ticket {
             queue: self,
+            stop: stop.clone(),
             model,
             wake,
             until: Instant::now() + Duration::from_millis(ms as u64),
@@ -108,7 +106,7 @@ impl Ticket<'_> {
 
     pub(super) async fn wait(&self) -> bool {
         let check_at = Instant::now() + Duration::from_millis(2000 + rand::random::<u8>() as u64);
-        while !self.queue.stop.is_cancelled() && Instant::now() < self.until {
+        while !self.stop.is_cancelled() && Instant::now() < self.until {
             let check = {
                 let mut lines = self.queue.lines.lock().unwrap_or_else(|e| e.into_inner());
                 let line = lines.get_mut(self.model).unwrap();
@@ -121,7 +119,7 @@ impl Ticket<'_> {
             };
             tokio::select! {
                 biased;
-                _ = self.queue.stop.cancelled() => break,
+                _ = self.stop.cancelled() => break,
                 _ = tokio::time::sleep_until(self.until) => break,
                 _ = self.wake.notified() => (),
                 _ = tokio::time::sleep_until(check_at), if check => return true,
@@ -164,8 +162,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_head_does_not_block_other_buyers_slow_checks() {
         let q = Queue::default();
-        let first = q.join("a", "m", 90_000).unwrap();
-        let second = q.join("b", "m", 90_000).unwrap();
+        let drain = crate::shutdown::Drain::default();
+        let first = q.join(&drain.stop, "a", "m", 90_000).unwrap();
+        let second = q.join(&drain.stop, "b", "m", 90_000).unwrap();
         let start = Instant::now();
         let ((), retry) = tokio::join!(
             async {
@@ -183,9 +182,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn two_releases_serve_two_in_order_even_before_polling() {
         let q = Queue::default();
-        let first = q.join("a", "m", 90_000).unwrap();
-        let second = q.join("b", "m", 90_000).unwrap();
-        let third = q.join("c", "m", 90_000).unwrap();
+        let drain = crate::shutdown::Drain::default();
+        let first = q.join(&drain.stop, "a", "m", 90_000).unwrap();
+        let second = q.join(&drain.stop, "b", "m", 90_000).unwrap();
+        let third = q.join(&drain.stop, "c", "m", 90_000).unwrap();
         q.released("other");
         assert_eq!(first.wait().now_or_never(), None);
         q.released("m");
@@ -205,20 +205,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn limits_span_models_and_cancellation_returns_both_slots() {
         let q = Queue::default();
+        let drain = crate::shutdown::Drain::default();
         let mut held = vec![];
         for buyer in 0..16 {
             let id = buyer.to_string();
             for _ in 0..8 {
-                held.push(q.join(&id, "m", 90_000).unwrap());
+                held.push(q.join(&drain.stop, &id, "m", 90_000).unwrap());
             }
-            assert!(q.join(&id, "another", 90_000).is_none());
+            assert!(q.join(&drain.stop, &id, "another", 90_000).is_none());
         }
-        assert!(q.join("new", "m", 90_000).is_none());
+        assert!(q.join(&drain.stop, "new", "m", 90_000).is_none());
         let first = held.remove(0);
         assert_eq!(first.wait().now_or_never(), None);
         drop(first);
-        assert!(q.join("0", "another", 90_000).is_some());
-        assert!(q.join("new", "m", 90_000).is_some());
+        assert!(q.join(&drain.stop, "0", "another", 90_000).is_some());
+        assert!(q.join(&drain.stop, "new", "m", 90_000).is_some());
         drop(held);
         assert!(q.lines.lock().unwrap().is_empty());
     }
@@ -229,16 +230,17 @@ mod tests {
         assert_eq!(budget(90_000, 120_000), 60_000);
         assert_eq!(budget(20_000, 60_000), 20_000);
         let q = Queue::default();
-        assert!(q.join("a", "m", 30_000).is_none());
+        let drain = crate::shutdown::Drain::default();
+        assert!(q.join(&drain.stop, "a", "m", 30_000).is_none());
         let start = Instant::now();
-        let short = q.join("a", "m", 30_500).unwrap();
+        let short = q.join(&drain.stop, "a", "m", 30_500).unwrap();
         assert!(!short.wait().await);
         assert_eq!(start.elapsed(), Duration::from_millis(500));
         drop(short);
-        let long = q.join("b", "m", 90_000).unwrap();
-        let (retry, ()) = tokio::join!(long.wait(), async { q.stop.cancel() });
+        let long = q.join(&drain.stop, "b", "m", 90_000).unwrap();
+        let (retry, ()) = tokio::join!(long.wait(), async { drain.begin() });
         assert!(!retry);
         assert_eq!(start.elapsed(), Duration::from_millis(500));
-        assert!(q.join("c", "m", 90_000).is_none());
+        assert!(q.join(&drain.stop, "c", "m", 90_000).is_none());
     }
 }

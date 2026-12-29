@@ -32,7 +32,6 @@ mod panel;
 pub(crate) mod price_notices;
 mod pricing;
 mod queue;
-pub(crate) use queue::shutdown;
 mod request;
 pub(crate) mod review;
 use crate::market_claims::{self, Market::Token};

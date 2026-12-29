@@ -675,3 +675,73 @@ async fn responses_paired_loopback() {
         .unwrap();
     assert!(status.success(), "{status}");
 }
+
+async fn expect_restart(ws: &mut Socket) {
+    let Message::Close(Some(frame)) = next(ws).await else {
+        panic!("expected a service restart close frame");
+    };
+    assert_eq!(u16::from(frame.code), 1012);
+    assert_eq!(frame.reason, "restarting");
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_the_idle_upgrade_to_send_1012() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let (mut ws, _) = connect_async(endpoint(&mut f, false).await).await.unwrap();
+    let drain = &f.state.metrics.run_health.drain;
+    drain.begin();
+    drain.wait().await;
+    expect_restart(&mut ws).await;
+    assert!(
+        f.state
+            .proxy
+            .responses_ws_limiter
+            .snapshot()
+            .await
+            .is_empty()
+    );
+    assert_eq!(drain.summary(), (0, false));
+}
+
+#[tokio::test]
+async fn shutdown_finishes_exactly_one_generation_before_1012() {
+    use futures_util::FutureExt;
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let mut config = f.config.metrics.clone();
+    config.enabled = true;
+    f.state.metrics = crate::metrics::MetricsRegistry::new(config);
+    let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+    let metrics = &f.state.metrics;
+    let drain = &metrics.run_health.drain;
+    let headers = f.primary_headers_gate.write().await;
+    let create = json!({"type":"response.create","model":"test","input":"hello"});
+    send(&mut ws, create.clone()).await;
+    while f.counts()[0] == 0 {
+        tokio::task::yield_now().await;
+    }
+    drain.begin();
+    advance(10).await;
+    assert!(drain.wait().now_or_never().is_none());
+    send(&mut ws, create).await;
+    assert_eq!(event(&mut ws).await["status"], 409);
+    drop(headers);
+    assert_eq!(event(&mut ws).await["type"], "response.created");
+    assert_eq!(event(&mut ws).await["type"], "response.completed");
+    expect_restart(&mut ws).await;
+    drain.wait().await;
+    assert_eq!(drain.summary(), (1, false));
+    assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
+    assert_eq!(metrics.llm_inflight(), 0);
+    assert_eq!(
+        f.state
+            .proxy
+            .share_request_registry_snapshot()
+            .await
+            .active_requests,
+        0
+    );
+    metrics.flush_requests(&f.state.store).await;
+    let usage = metrics.store().llm_snapshot(300).await.unwrap();
+    assert_eq!((usage.service.succeeded, usage.service.failed), (1, 0));
+    let _ = std::fs::remove_file(&f.config.metrics.db_path);
+}

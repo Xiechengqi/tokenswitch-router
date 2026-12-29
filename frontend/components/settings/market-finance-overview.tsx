@@ -6,9 +6,28 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getMarketFinanceOverview, type MarketFinanceOverview } from "@/lib/market-wallet-api";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import type { MessageKey } from "@/lib/i18n";
+import { financeDeskHref } from "@/lib/finance-navigation";
 import { cn } from "@/lib/utils";
 
-type Stat = { key: MessageKey; value: string; alert?: boolean };
+type Stat = { key: MessageKey; value: React.ReactNode; alert?: boolean };
+
+export function CaseCounts({ open, critical, label }: { open: number; critical: number; label: string }) {
+  const href = financeDeskHref("cases");
+  const link = "underline underline-offset-2 focus-visible:outline-offset-[-2px]";
+  return <>
+    {open ? <a className={link} href={href}>{open}</a> : 0}
+    <span className="ml-1 text-sm">{critical
+      ? <a className={link} href={href + "&severity=critical"}>{label}</a>
+      : label}</span>
+  </>;
+}
+
+const positive = (raw: string) => { try { return BigInt(raw) > 0n; } catch { return false; } };
+
+/** Downtime payments are a planned expense, not something to look into. */
+export function unexplainedLoss({ ownerLossUnits, platformCoverUnits = "0" }: Pick<MarketFinanceOverview, "ownerLossUnits" | "platformCoverUnits">) {
+  return ownerLossUnits !== platformCoverUnits && positive(ownerLossUnits);
+}
 
 export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: number }) {
   const { locale, t } = useLocaleText();
@@ -28,7 +47,6 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
   }
 
   const units = (raw: string) => formatWalletUnits(raw, "$", locale);
-  const positive = (raw: string) => { try { return BigInt(raw) > 0n; } catch { return false; } };
   const stats: Stat[] = [
     { key: "settings.marketFinance.overview.walletPosted", value: units(overview.walletPostedUnits) },
     { key: "settings.marketFinance.overview.walletHeld", value: units(overview.walletHeldUnits) },
@@ -42,8 +60,7 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
     { key: "settings.marketFinance.overview.providerAvailable", value: units(overview.providerAvailableUnits) },
     { key: "settings.marketFinance.overview.providerHeld", value: units(overview.providerHeldUnits) },
     { key: "settings.marketFinance.overview.ownerLoss", value: units(overview.ownerLossUnits),
-      // Downtime payments are a planned expense, not something to look into.
-      alert: overview.ownerLossUnits !== (overview.platformCoverUnits ?? "0") && positive(overview.ownerLossUnits) },
+      alert: unexplainedLoss(overview) },
     { key: "settings.marketFinance.overview.platformCover", value: units(overview.platformCoverUnits ?? "0") },
     { key: "settings.marketFinance.overview.creditedTopups", value: formatMinorUsd(overview.creditedTopupMinor) },
     { key: "marketFinanceOverview.gross", value: formatMinorUsd(overview.grossTopupMinor) },
@@ -53,8 +70,9 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
     { key: "commission.reversed", value: units(overview.commissionReversedUnits ?? "0") },
     { key: "earningConversion.overview", value: units(overview.earningConvertedUnits ?? "0") },
     { key: "settings.marketFinance.overview.gatewayCost", value: formatMinorUsd(overview.estimatedGatewayCostMinor) },
-    { key: "settings.marketFinance.overview.openCases", value: overview.openCases.toLocaleString(locale) },
-    { key: "settings.marketFinance.overview.criticalCases", value: overview.openCriticalCases.toLocaleString(locale), alert: overview.openCriticalCases > 0 },
+    { key: "settings.marketFinance.overview.openCases", alert: overview.openCriticalCases > 0,
+      value: <CaseCounts open={overview.openCases} critical={overview.openCriticalCases}
+        label={t("settings.receipts.critical", { n: overview.openCriticalCases })} /> },
     { key: "settings.marketFinance.overview.heldLots", value: overview.heldEarningLots.toLocaleString(locale) },
   ];
 
