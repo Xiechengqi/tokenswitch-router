@@ -444,15 +444,18 @@ impl ServiceEvidence {
     pub fn failure_reason(&self) -> Option<&'static str> {
         Some(match self.failure_kind.as_deref()? {
             code if crate::models::is_devin_request_rejection(code) => "policy_rejected",
+            "SHARE_CAPABILITY_DISABLED" => "feature_disabled",
+            "workspace_held" => "client_moved",
+            "price_unavailable" => "price_missing",
+            "value_quota_exhausted"
+            | "quota_exceeded"
+            | "user_quota_exceeded"
+            | "tokenswitch_user_quota_exceeded" => "quota_used",
             "tokenswitch_user_concurrency_limit_exceeded"
             | "tokenswitch_share_concurrency_limit_exceeded"
             | "tokenswitch_provider_account_concurrency_limit_exceeded"
             | "tokenswitch_image_concurrency_limit_exceeded"
             | "tokenswitch_free_share_ip_concurrency_limit_exceeded"
-            | "quota_exceeded"
-            | "user_quota_exceeded"
-            | "tokenswitch_user_quota_exceeded"
-            | "value_quota_exhausted"
             | "value_quota_busy"
             | "resource_policy_required"
             | "tokenswitch_user_identity_required" => "policy_rejected",

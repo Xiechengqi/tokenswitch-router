@@ -11197,6 +11197,20 @@ pub(crate) mod tests {
     mod share_favorites_http;
     mod share_user_limits;
 
+    pub(crate) fn record_share_error(
+        state: &ServerState,
+        route: &RouteEntry,
+        id: &str,
+        status: u16,
+        code: &str,
+    ) {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tokenswitch-error-code", code.parse().unwrap());
+        let mut guard =
+            share_llm_proxy_metrics_guard(state, route, Some(id), None, None, true, None).unwrap();
+        guard.response_headers(StatusCode::from_u16(status).unwrap(), &headers);
+    }
+
     #[tokio::test]
     async fn token_market_suggestions_require_the_router_owner() {
         let config = proxy_test_config("market-suggestions");

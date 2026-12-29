@@ -303,6 +303,11 @@ async fn main() -> Result<()> {
     )?;
     let store = AppStore::new(&config)?;
     store.restore_gateway_sessions(&config.data_dir).await;
+    match alerting.store().open_email_failure().await {
+        Ok(Some(details)) => store.platform_email.resume(&details),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "open email alert could not be resumed"),
+    }
     // A missing master key may be generated only for a database that has never
     // stored payment credentials; otherwise every stored secret would become
     // unreadable without any visible error.

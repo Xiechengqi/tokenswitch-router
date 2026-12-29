@@ -36,7 +36,8 @@ fn service_window(history: &str) -> Result<ServiceWindow, AppError> {
                 window.last_success_at = Some(last);
             }
             "cancelled" => window.cancelled += count,
-            "policy_rejected" | "client_error" => window.rejected += count,
+            "policy_rejected" | "client_error" | "feature_disabled" | "client_moved"
+            | "price_missing" | "quota_used" => window.rejected += count,
             "pending" => window.pending += count,
             "unknown" => window.unknown += count,
             _ => {

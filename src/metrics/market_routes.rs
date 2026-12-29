@@ -88,7 +88,7 @@ pub struct RouteRefusal {
 pub(super) const SUPPLY_WINDOW_SECS: i64 = 600;
 /// This runs with every sample, so it must never hold the next one up.
 const SUPPLY_TIMEOUT: Duration = Duration::from_secs(2);
-const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize)]
 pub struct ModelRefusals {

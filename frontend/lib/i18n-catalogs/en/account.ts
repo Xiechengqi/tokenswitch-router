@@ -373,6 +373,7 @@ export default {
  "notificationCenter.kind.client_workspace_management": "Rented Client maintenance",
  "notificationCenter.kind.client_workspace_ready": "Client workspace ready",
  "notificationCenter.kind.email_unreachable": "You may miss email notifications",
+ "notificationCenter.kind.login_password_changed": "Login password changed",
  "notificationCenter.kind.market_access_approved": "Rental application approved",
  "notificationCenter.kind.market_access_rejected": "Rental application rejected",
  "notificationCenter.kind.market_access_requested": "New rental application",

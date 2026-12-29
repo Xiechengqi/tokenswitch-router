@@ -44,7 +44,7 @@ export default {
  "auth.password.changeTitle": "Change login password",
  "auth.password.changedElsewhere": "Password changed elsewhere. Reload your session and retry.",
  "auth.password.confirm": "Confirm new password",
- "auth.password.emailNotice": "We will email you that the password changed (the email does not contain it). The password also confirms transfers; a new password can confirm payments of US$500 or more after 24 hours.",
+ "auth.password.emailNotice": "We'll notify you that the password changed (the password is not included). Your password also confirms transfers.",
  "auth.password.emailTab": "Email code",
  "auth.password.forgot": "Forgot password?",
  "auth.password.invalid": "Email or password is incorrect.",

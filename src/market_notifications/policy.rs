@@ -51,6 +51,13 @@ pub(super) fn notice_current_tx(
             |r| r.get(0),
         )?);
     }
+    if item.event_kind == "login_password_changed" {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND auth_version=?2)",
+            params![item.recipient_user_id, item.payload["authVersion"].as_i64()],
+            |r| r.get(0),
+        )?);
+    }
     if item.event_kind == "secret_exposed" {
         return Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE id=?1

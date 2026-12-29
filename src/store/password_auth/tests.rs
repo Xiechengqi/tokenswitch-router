@@ -1,5 +1,56 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+
+pub(crate) fn assert_password_notices(conn: &Connection, sources: &[&str]) {
+    let counts: (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), (SELECT COUNT(*) FROM auth_password_notifications)
+         FROM market_notification_outbox WHERE event_kind='login_password_changed'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (sources.len() as i64, 0));
+    for (index, source) in sources.iter().enumerate() {
+        let version = index as i64 + 1;
+        let (payload, time): (String, String) = conn.query_row(
+            "SELECT m.payload_json,e.created_at FROM market_notification_outbox m
+             JOIN auth_password_events e ON e.id=m.object_id AND e.user_id=m.recipient_user_id
+             WHERE m.event_kind='login_password_changed' AND m.mandatory=1
+               AND m.object_kind='auth_password_event' AND m.dedupe_key='login_password_changed:'||e.id
+               AND m.created_at=e.created_at AND e.auth_version=?1 AND e.source=?2",
+            params![version, source], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        // Exact allowlist, including values. No password, hash, actor or IP.
+        assert!(
+            serde_json::from_str::<Value>(&payload).unwrap()
+                == json!({
+                    "source": source, "firstSet": index == 0, "authVersion": version, "notificationTime": time
+                })
+        );
+    }
+}
+
+// Recreate the queue as it was before the upgrade for the legacy worker tests.
+fn legacy_notice_tx(conn: &Connection, event: &str) {
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO auth_password_notifications(event_id,next_attempt_at)
+         SELECT object_id,created_at FROM market_notification_outbox
+         WHERE event_kind='login_password_changed' AND object_id=?1",
+            params![event],
+        )
+        .unwrap(),
+        1
+    );
+    conn.execute(
+        "DELETE FROM market_notification_outbox
+        WHERE event_kind='login_password_changed' AND object_id=?1",
+        params![event],
+    )
+    .unwrap();
+}
 
 fn fixture() -> (AppStore, Config, SigningKey) {
     let mut config = crate::store::tests::test_config("password-auth");
@@ -251,15 +302,7 @@ async fn setup_login_change_cli_reset_and_refresh_revocation() {
             .unwrap(),
         3
     );
-    assert_eq!(
-        conn.query_row(
-            "SELECT COUNT(*) FROM auth_password_notifications",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        3
-    );
+    assert_password_notices(&conn, &["web", "web", "local_cli"]);
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM user_api_tokens", [], |r| r
             .get::<_, i64>(0))
@@ -615,15 +658,52 @@ async fn credential_audit_failure_rolls_back_hash_version_revocation_and_outbox(
         .unwrap(),
         "hash-one"
     );
-    assert_eq!(
-        conn.query_row(
-            "SELECT COUNT(*) FROM auth_password_notifications",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
-    );
+    assert_password_notices(&conn, &["web"]);
+}
+
+#[tokio::test]
+async fn password_and_notice_commit_or_roll_back_together() {
+    let (store, _, key) = fixture();
+    let session = seed(&store, &key).await;
+    let conn = store.conn.lock().await;
+    for fail in [false, true] {
+        if fail {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_notice BEFORE INSERT ON market_notification_outbox
+                BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END;",
+            )
+            .unwrap();
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let result = replace_tx(
+                &tx,
+                &session.email,
+                "hash",
+                0,
+                "web",
+                &session.session_id,
+                "change",
+                Utc::now(),
+            );
+            assert_eq!(result.is_err(), fail);
+            if !fail {
+                assert_password_notices(&tx, &["web"]);
+            }
+            // Drop without committing, including after successful enqueue.
+        }
+        let user = status(&conn, &session.email).unwrap();
+        assert_eq!(user.version, 0);
+        assert!(!user.has_password);
+        assert_password_notices(&conn, &[]);
+        assert!(
+            get_session_by_access_hash(&conn, &session.access_token_hash)
+                .unwrap()
+                .is_some()
+        );
+    }
 }
 
 #[tokio::test]
@@ -648,6 +728,7 @@ async fn password_notice_records_one_provider_attempt() {
             Utc::now(),
         )
         .unwrap();
+        legacy_notice_tx(&tx, "notice");
         tx.commit().unwrap();
     }
     deliver_one_notice(
@@ -689,6 +770,7 @@ async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
         now,
     )
     .unwrap();
+    legacy_notice_tx(&tx, "notice-one");
     let password = "  <new-password> & \"secret\"  ";
     queue_password_notice_tx(
         &tx,
@@ -849,6 +931,17 @@ async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
         .is_none(),
         "successful delivery clears its secret payload"
     );
+    assert!(
+        claim_notice(
+            &conn,
+            "sender@example.test",
+            &template,
+            &config.data_dir,
+            now + Duration::hours(3),
+        )
+        .unwrap()
+        .is_none()
+    );
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
@@ -863,6 +956,7 @@ async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
         now - Duration::hours(13),
     )
     .unwrap();
+    legacy_notice_tx(&tx, "notice-old");
     tx.commit().unwrap();
     assert!(
         claim_notice(
@@ -958,6 +1052,7 @@ async fn password_notice_secrets_are_cleared_on_supersession_permanent_failure_a
             at,
         )
         .unwrap();
+        legacy_notice_tx(&tx, event);
         queue_password_notice_tx(&tx, &config.data_dir, &session.email, event, "secret<&>")
             .unwrap();
         tx.commit().unwrap();
@@ -1027,6 +1122,7 @@ async fn encrypted_password_notices_never_regenerate_a_missing_key_or_retain_cor
         now,
     )
     .unwrap();
+    legacy_notice_tx(&tx, "bound-notice");
     queue_password_notice_tx(
         &tx,
         &config.data_dir,
@@ -1140,14 +1236,7 @@ async fn password_change_rejects_missing_or_expired_sessions_and_never_queues_th
     let conn = store.conn.lock().await;
     assert_eq!(status(&conn, &session.email).unwrap().version, 1);
     assert!(status(&conn, &session.email).unwrap().has_password);
-    let queued: Vec<Option<String>> = conn
-        .prepare("SELECT envelope_json FROM auth_password_notifications")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(queued, vec![None], "one notice, with nothing secret queued");
+    assert_password_notices(&conn, &["web"]);
 }
 
 #[test]

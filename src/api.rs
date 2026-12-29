@@ -869,6 +869,10 @@ pub fn router(state: ServerState) -> Router {
             "/v1/admin/metrics/llm/refusals",
             get(admin_metrics_llm_refusals),
         )
+        .route(
+            "/v1/admin/metrics/llm/unserved",
+            get(admin_metrics_llm_unserved),
+        )
         .route("/v1/admin/metrics/events", get(admin_metrics_events))
         .route("/v1/admin/metrics", delete(admin_metrics_clear))
         .route("/v1/admin/alerting/overview", get(admin_alerting_overview))
@@ -5208,12 +5212,10 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[tokio::test]
-    async fn llm_refusals_are_admin_only_and_use_the_requested_range_and_end() {
-        use crate::metrics::market_routes::tests::decision;
+    async fn llm_metrics_state() -> (crate::test_support::TestDirectory, ServerState) {
         use crate::proxy::tests::{proxy_test_config, proxy_test_state};
         let dir = crate::test_support::TestDirectory::new().unwrap();
-        let mut config = proxy_test_config("llm-refusals");
+        let mut config = proxy_test_config("llm-metrics");
         config.database.path = dir.path().join("main.db");
         config.metrics.db_path = dir.path().join("metrics.db");
         config.metrics.enabled = true;
@@ -5230,6 +5232,13 @@ mod tests {
                 .unwrap();
             }
         }
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn llm_refusals_are_admin_only_and_use_the_requested_range_and_end() {
+        use crate::metrics::market_routes::tests::decision;
+        let (_dir, state) = llm_metrics_state().await;
         let end = Utc::now().timestamp() / 60 * 60 - 3600;
         let ms = end * 1000;
         let mut busy = decision(ms - 900_000, None);
@@ -5292,6 +5301,80 @@ mod tests {
             get("operator", "1h", 0).await,
             Err(AppError::BadRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn llm_unserved_is_admin_only_and_returns_only_public_groups_in_the_completion_window() {
+        let (_dir, state) = llm_metrics_state().await;
+        let end = Utc::now().timestamp() - 3600;
+        let get = |actor: &str, range: &str, end: i64, limit: usize| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {actor}").parse().unwrap(),
+            );
+            let query =
+                serde_json::from_value(serde_json::json!({"range":range,"end":end,"limit":limit}))
+                    .unwrap();
+            admin_metrics_llm_unserved(State(state.clone()), headers, Query(query))
+        };
+        assert!(matches!(
+            get("visitor", "15m", end, 20).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            get("operator", "invalid", end, 20).await,
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            get("operator", "1h", 0, 20).await,
+            Err(AppError::BadRequest(_))
+        ));
+        let store = state.metrics.store();
+        store.init().await.unwrap();
+        let c = rusqlite::Connection::open(store.path()).unwrap();
+        let add = |at: i64, name: &str, model: &str, requested: &str, code: &str| {
+            c.execute("INSERT INTO llm_request_metrics
+                (timestamp,service_ended_at,route_type,status,http_status,share_id,subdomain,
+                 actual_model,requested_model,failure_code,gateway_id,error_kind)
+                VALUES (1,?1,'direct','error',403,'fallback',?2,?3,?4,?5,'private@example.test','raw message')",
+                rusqlite::params![at,name,model,requested,code]).unwrap();
+        };
+        for at in [end - 901, end - 900, end - 1, end] {
+            add(at, "public", "actual", "alias", "upstream_auth");
+        }
+        add(
+            end - 2,
+            "private@example.test",
+            "sk-private",
+            "",
+            "unrecognized_code",
+        );
+        add(end - 3, "", "", "alias", "feature_disabled");
+        let page = get("operator", "15m", end, 20).await.unwrap().0;
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            serde_json::json!({
+                "range":"15m", "totalGroups":3, "totalRequests":4, "items":[
+                    {"share":"public","model":"actual","reason":"upstream_auth","requests":2,"countsAsFailure":true,"lastAt":end-1},
+                    {"share":null,"model":"-","reason":"unknown","requests":1,"countsAsFailure":false,"lastAt":end-2},
+                    {"share":"fallback","model":"alias","reason":"feature_disabled","requests":1,"countsAsFailure":false,"lastAt":end-3}
+                ]
+            })
+        );
+        for n in 0..20 {
+            add(end - 4, &format!("share-{n}"), "", "", "client_moved");
+        }
+        for (limit, shown) in [(50, 20), (1, 1), (0, 0)] {
+            let page =
+                serde_json::to_value(get("operator", "15m", end, limit).await.unwrap().0).unwrap();
+            assert_eq!(page["totalGroups"], 23);
+            assert_eq!(page["totalRequests"], 24);
+            assert_eq!(page["items"].as_array().unwrap().len(), shown);
+            if shown > 0 {
+                assert_eq!(page["items"][0]["requests"], 2);
+            }
+        }
     }
 
     #[test]
@@ -10934,6 +11017,25 @@ async fn admin_metrics_llm_refusals(
             .llm_refusals(
                 query.range.unwrap_or_else(|| "1h".into()),
                 query.limit.unwrap_or(10),
+                query.end,
+            )
+            .await?,
+    ))
+}
+
+async fn admin_metrics_llm_unserved(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<crate::metrics::models::MetricsRangeQuery>,
+) -> Result<Json<crate::metrics::llm_unserved::LlmUnserved>, AppError> {
+    require_admin_session(&state, &headers).await?;
+    Ok(Json(
+        state
+            .metrics
+            .store()
+            .llm_unserved(
+                query.range.unwrap_or_else(|| "1h".into()),
+                query.limit.unwrap_or(20),
                 query.end,
             )
             .await?,
