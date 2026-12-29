@@ -578,7 +578,7 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
                 "查看收入 / View income"
             }
         }
-        "token_offer_changed" => {
+        "token_offer_changed" | "token_source_expiring" => {
             n.localized(super::localized_copy(event, p)?);
             super::updates::action(event, p)?
         }
@@ -586,7 +586,12 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
         | "token_listing_resumed"
         | "token_source_verified"
         | "token_source_declined" => {
+            let renewal = event
+                .starts_with("token_source_")
+                .then(|| super::localized_copy(event, p))
+                .flatten();
             match event {
+                _ if renewal.is_some() => n.localized(renewal?),
                 "token_source_verified" => n.body("这个 Share 的自定义来源已通过核验。现在可以去 Token 市场挂售。",
                     "The custom source for this Share has been verified. You can now list it in the Token Market."),
                 "token_source_declined" => n.body("这个 Share 的自定义来源未通过核验。请在挂售页查看原因，修改后再申请。",

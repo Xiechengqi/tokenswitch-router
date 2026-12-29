@@ -21,7 +21,9 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
         | "share_daily_declined"
         | "share_daily_exit_available" => "查看订阅 / View subscription",
         "share_termination_updated" => "查看退租进度 / View rental termination",
-        "token_unlist_failed" | "token_offer_changed" => "查看挂售 / View listings",
+        "token_unlist_failed" | "token_offer_changed" | "token_source_expiring" => {
+            "查看挂售 / View listings"
+        }
         "token_restricted" | "token_released" | "token_dismissed" | "token_refunded"
         | "token_matured" => "查看订单 / View order",
         _ => return None,
@@ -39,6 +41,81 @@ fn utc(ms: &Value) -> Option<(String, String)> {
         at.format("%-m 月 %-d 日 %H:%M（UTC）").to_string(),
         at.format("%b %-d at %H:%M UTC").to_string(),
     ))
+}
+
+fn deadline(ms: &Value) -> Option<(String, String)> {
+    let at = DateTime::from_timestamp_millis(ms.as_i64()?)?;
+    Some((
+        at.format("%-m月%-d日 %H:%M（UTC）").to_string(),
+        at.format("%b %-d at %H:%M UTC").to_string(),
+    ))
+}
+
+fn source_expiry(p: &Value) -> (String, String) {
+    let name = p["share"]
+        .as_str()
+        .filter(|s| !s.contains('@') && !s.contains(char::is_control))
+        .unwrap_or("Share");
+    let Some((zh, en)) = deadline(&p["expiresMs"]) else {
+        return (
+            "来源核验快到期了。请在挂售页查看到期日。".into(),
+            "Source verification expires soon. Check the date in your listings.".into(),
+        );
+    };
+    if p["lastDay"] == true && p["pending"] == true {
+        let (when_zh, when_en) = if p["today"] == true {
+            (format!(" {zh} "), format!("on {en}"))
+        } else {
+            ("明天".into(), "tomorrow".into())
+        };
+        (
+            format!(
+                "{name} 的来源核验{when_zh}到期，续期申请站长还没处理。到期会先停止接单，通过后自动恢复。"
+            ),
+            format!(
+                "Source verification for {name} expires {when_en}. The site admin hasn’t reviewed your renewal request yet. Orders will stop at expiry and resume automatically after approval."
+            ),
+        )
+    } else {
+        (
+            format!("{name} 的来源核验 {zh} 到期，到期就停止接单。现在申请续期，通过后不中断。"),
+            format!(
+                "Source verification for {name} expires on {en}. Orders will stop then. Request renewal now to keep taking orders if approved in time."
+            ),
+        )
+    }
+}
+
+/// The result of a renewal asked for while the earlier check still held.
+fn source_renewal(event: &str, p: &Value) -> Option<[(String, String); 2]> {
+    let (zh, en) = deadline(&p["validUntilMs"])?;
+    Some(if event == "token_source_verified" {
+        [
+            (
+                "自定义来源核验已续期".into(),
+                "Custom source verification renewed".into(),
+            ),
+            (
+                format!("来源核验已续到 {zh}。正在挂售的模型继续接单，不用重新挂售。"),
+                format!(
+                    "The source is now verified until {en}. Current listings keep taking orders. You do not need to list again."
+                ),
+            ),
+        ]
+    } else {
+        [
+            (
+                "自定义来源续期未通过".into(),
+                "Custom source renewal declined".into(),
+            ),
+            (
+                format!("续期申请未通过。{zh}前照常接单，到期就停止接单。"),
+                format!(
+                    "Your renewal request was declined. Orders continue until {en} and stop then."
+                ),
+            ),
+        ]
+    })
 }
 
 fn ended(reason: &str) -> (&'static str, &'static str) {
@@ -222,6 +299,16 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             "Personal use of the rented account was recorded. Stop using it. The buyer can leave with a refund.".into()),
         "share_termination_updated" => termination(p),
         "token_offer_changed" => crate::token_market::offer_changes::text(p),
+        "token_source_expiring" => source_expiry(p),
+        "token_source_verified" | "token_source_declined" => {
+            let [(title_zh, title_en), (zh, en)] = source_renewal(event, p)?;
+            return Some(LocalizedCopy {
+                title_zh,
+                title_en,
+                zh,
+                en,
+            });
+        }
         "token_unlist_failed" => (
             "已停止接新订单，但未能移除授权。请检查挂售并移除授权。".into(),
             "New orders have stopped, but access is still active. Check your listing and remove access.".into()),

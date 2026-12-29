@@ -378,6 +378,7 @@ export default {
  "marketNotifications.kind.token_released": "Token 市场订单收益已解冻",
  "marketNotifications.kind.token_restricted": "Token 市场订单收益已冻结",
  "marketNotifications.kind.token_source_declined": "自定义来源核验未通过",
+ "marketNotifications.kind.token_source_expiring": "自定义来源核验快到期了",
  "marketNotifications.kind.token_source_verified": "自定义来源已核验",
  "marketNotifications.kind.token_unlist_failed": "Token 市场已停止接单，授权移除需处理",
  "marketNotifications.kind.topup_closed_unpaid": "充值已关闭（未付款）",

@@ -329,6 +329,7 @@ fn can_spend(
     Ok(true)
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Snapshot {
     active: HashMap<String, usize>,
     routes: HashMap<String, Option<String>>,
