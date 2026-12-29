@@ -82,6 +82,17 @@ fn display(p: &Value, key: &str) -> Option<String> {
     })
 }
 
+pub(super) fn update_share(item: &Claimed) -> Option<String> {
+    let p = &item.payload;
+    if !item.event_kind.starts_with("share_daily_")
+        || super::updates::action(&item.event_kind, p).is_none()
+        || p["share"].as_str()?.contains('@')
+    {
+        return None;
+    }
+    display(p, "share")
+}
+
 fn units(p: &Value, key: &str) -> Option<String> {
     dollars(&json!({"amountUnits":email::field(p, key)?}))
 }

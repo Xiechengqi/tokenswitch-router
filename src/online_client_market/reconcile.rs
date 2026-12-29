@@ -779,6 +779,7 @@ pub(crate) async fn run(s: ServerState) -> anyhow::Result<()> {
                 tracing::warn!(%error,"Client outbox reconnect wakeup deferred");
             }
         }
+        moves::resume_due(&s).await;
         let prune = now >= next_prune;
         match cycle(&s, prune, &mut ending_cursor).await {
             Ok(()) if prune => next_prune = now + Delay::from_secs(900),

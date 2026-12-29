@@ -350,6 +350,7 @@ export default {
  "marketNotifications.kind.share_daily_back": "Share subscription restored",
  "marketNotifications.kind.share_daily_changed": "Share service changed",
  "marketNotifications.kind.share_daily_down": "Share subscription interrupted",
+ "marketNotifications.kind.share_daily_ended": "Share quota or trial ended",
  "marketNotifications.kind.share_daily_listing_idle": "Share listings with no buyers after 3 days",
  "marketNotifications.kind.share_daily_paused": "Share renewal paused",
  "marketNotifications.kind.share_daily_quota_low": "Daily quota is running low",

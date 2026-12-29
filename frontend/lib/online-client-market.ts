@@ -447,3 +447,20 @@ export function validListingTitle(title: string) {
   if (lower.includes("://") || lower.includes("www.") || lower.includes("@")) return false;
   return !value.split(/\s+/).some((token) => /^.+\.[a-z]{2,10}$/i.test(token));
 }
+
+export function getWorkspaceMoves(progress: boolean, signal?: AbortSignal) {
+  return onlineRequest<import("./client-moves").Moves>(progress ? "moves?progress=true" : "moves", "GET", undefined, signal);
+}
+
+export async function startWorkspaceMove(id: string, source: string | Blob) {
+  const lease = "leases/" + encodeURIComponent(id);
+  if (typeof source === "string") return onlineRequest<{ id: string }>(lease + "/move", "POST", { oldLeaseId: source });
+  // Preserve the original bytes, including 64-bit identifiers and limits.
+  return parseJson<{ id: string }>(await authFetch("/v1/client-market/online/" + lease + "/import", {
+    method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: source,
+  }));
+}
+
+export function cancelWorkspaceMove(id: string) {
+  return onlineRequest("moves/" + encodeURIComponent(id) + "/cancel", "POST");
+}

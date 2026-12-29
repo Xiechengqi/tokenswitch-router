@@ -35,11 +35,16 @@ export type RouteTargetView = {
   shareId: string; share?: UserModelRoutingShare; state: RouteTargetState; cooldown?: ModelRouteCooldown;
 };
 
+/** These preferences change order but always allow a last resort. */
+export function isAnswerDeferred(item?: ModelRouteCooldown): item is ModelRouteCooldown & { reason: "unfinished" | "no_response" } {
+  return item?.reason === "unfinished" || item?.reason === "no_response";
+}
+
 /** What holds `shareId` back for this rule. An account-level cooldown
  * covers every rule of the protocol, so an unsaved rule sees it too. */
 export function targetCooldown(profile: RoutingProfile | null, app: ModelRoutingApp, routeId: string, shareId: string) {
   const held = profile?.routeCooldowns?.filter(item => item.targetShareId === shareId
-    && (item.reason !== "unfinished" || item.remainingSecs > 0)) || [];
+    && (!isAnswerDeferred(item) || item.remainingSecs > 0)) || [];
   const own = held.find(item => item.routeId === routeId);
   if (own || !held.length) return own;
   const saved = [...profile!.routes, ...(profile!.agentLayers || []).flatMap(layer => layer.routes)];
@@ -52,13 +57,13 @@ export function routeTargetViews(profile: RoutingProfile | null, route: DraftMod
     if (!share) return { shareId, state: "unavailable" };
     if (!share.isOnline) return { shareId, share, state: "offline" };
     const cooldown = targetCooldown(profile, route.appType, route.clientId, shareId);
-    if ((!cooldown || cooldown.reason === "unfinished") && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
+    if ((!cooldown || isAnswerDeferred(cooldown)) && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
     return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
   });
   // Offline or cooling alternatives (and unsaved removals) can leave only
   // deferred targets. They still answer in the original order.
   if (targets.some(target => target.state === "ready")) return targets;
-  return targets.map(target => target.cooldown?.reason === "unfinished"
+  return targets.map(target => isAnswerDeferred(target.cooldown)
     ? { shareId: target.shareId, share: target.share, state: "ready" } : target);
 }
 

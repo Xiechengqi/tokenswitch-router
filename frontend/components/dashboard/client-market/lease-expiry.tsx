@@ -4,11 +4,14 @@ import * as React from "react";
 import { Button, toast } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { updateMarketWalletRenewal } from "@/lib/market-wallet-api";
+import { MoveHint } from "./workspace-move";
 import { downloadWorkspaceBackup, leaseExpiryTime, onlineMarketError, type OnlineLease } from "@/lib/online-client-market";
 
 type Lease = Pick<OnlineLease, "leaseId" | "contractId" | "contractStatus" | "endingAt" | "reclaimEffectiveAt">;
 
-export function LeaseExpiry({ lease, continueTrial, onChanged, drawer }: {
+export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hint = true }: {
+  moved?: boolean;
+  hint?: boolean;
   lease: Lease;
   continueTrial?: () => void;
   onChanged: () => void;
@@ -55,8 +58,9 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer }: {
           {t(continueTrial ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew")}
         </Button>
       )}
-      <Button ref={backup} size="sm" variant="outline" className={button} isDisabled={!!busy} isPending={busy === "backup"}
-        onPress={() => void run("backup")}>{t("clientMarket.expiry.backup")}</Button>
+      {!moved && <Button ref={backup} size="sm" variant="outline" className={button} isDisabled={!!busy} isPending={busy === "backup"}
+        onPress={() => void run("backup")}>{t("clientMarket.expiry.backup")}</Button>}
+      {!moved && hint && <MoveHint />}
     </div>
   );
 }

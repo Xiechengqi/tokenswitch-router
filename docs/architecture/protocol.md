@@ -679,6 +679,21 @@ Router 的 Clients 卡片和抽屉向所有查看者展示完整 owner 邮箱和
 
 原买家可在撤权前向主域 `POST /v1/client-market/online/leases/:leaseId/backup`。Router 经租户窗口授权向当前 Client 请求导出，在返回前复核租约，仅以 `application/zip` 附件返回工作区备份。下载使用 `private, no-store`。备份成功与提交退租是两个独立操作。
 
+**租户工作区搬家**。先发布 Router，再发布 Client。新版 Client 在 `/_ctl/market/status` 增加 `workspaceMoveV1: true`、`moveAccounts`、`moveProviders`、`moveShares`。未声明能力时禁止搬家。Router 核对当前运行的租约、买家和窗口状态。目标为空才允许写入。
+
+- 买家通过主域 `GET /v1/client-market/online/moves` 查看自己的工作区能力和进度。加 `?progress=true` 只取进度。向 `POST /v1/client-market/online/leases/:id/move` 提交 `{"oldLeaseId":"…"}`，路径中的编号是目标租约。开始后返回搬家编号 `id`。确认启用前可以调用 `POST /v1/client-market/online/moves/:id/cancel`。
+- 新版工作区备份在原文件之前放入一个 Stored 格式的 `workspace.json`。浏览器校验文件名、长度和 CRC，向 `POST /v1/client-market/online/leases/:id/import` 只发送这一项的原始 JSON。版本为 1，内含 `leaseId`、`accounts`、`activeCodex`、`providers`、`shares`。Router 核对原租约已释放、两份租约同属买家，Client 再校验格式和引用。旧版备份无法导入。
+
+以下三个 POST 仅由 Router 通过当前租户窗口发起。每次重试都要重验租约和买家，查询参数为 `moveId` 和窗口所属的 `leaseId`。相同编号重放不会重复创建资源。Router 只在内存中转交最多 8 MiB 的工作区数据，数据库仅保留任务元数据、状态、时间、回执映射和固定错误码。日志、报错和通知不得带入请求或回包内容。
+
+| 窗口路径 | 处理及回执 |
+| --- | --- |
+| `/web-api/market/move/hold` | 旧 Client 单独持久化停用标记，拒绝新调用及使用账号的后台任务，等待在途任务最多 60 秒。没有在途回答的 WebSocket 连接会立即关闭。成功后返回与备份相同的 JSON。 |
+| `/web-api/market/move/import` | 新 Client 原子写入空工作区并保持停用。回执含新旧 Share 编号、地址前缀、重新授权标志和需登录的账号序号。空请求体可查询同号回执。Router 持久化回执后以空请求体和 `activate=true` 确认启用。 |
+| `/web-api/market/move/release` | 旧 Client 恢复接单，新 Client 仅清除同号、尚未启用且内容未变的写入。记录取消编号以拒绝迟到的请求。 |
+
+旧机停用失败、数据超限或新机明确拒绝时，Router 负责恢复旧机。新机无回应时先查询同号回执，不自动恢复旧机。确认未收到数据时重新请求旧机，备份导入则由买家重新上传。买家取消时 Router 先请求旧机恢复，再持续请求新机清理。启用后旧机保持停用。只有新租约在搬完前结束，并且新工作区已删除，或撤权且授权到期超过 1 小时，Router 才恢复旧机，因为那时登录凭据只剩旧机一份。Router 重启后继续未完成的步骤，等新 Share 绑定后在同一事务内更新买家的路由、限定 Key 和完成状态。启用满 10 分钟仍未绑定的 Share 在结果中标记 `pending`，它的旧路由和 Key 不变，其余照常完成。旧租约没有绑定过的 Share 也只搬不改指向。租约撤权后由原租约清理流程接管其工作区。
+
 Client 在 installation 心跳中声明 `marketLeaseV1: true`。Router 通过绑定 installation 的 HMAC 通道发送以下 POST 请求。
 
 | 路径 | 输入和结果 |
@@ -783,7 +798,15 @@ Share 与 Client Host 付费报价冻结商品条款及资金需求。提交只�
 
 月租取消仅关闭续费并保留当期服务，试用、按秒和暂停服务走立即清理。续费通过 GET/PUT /v1/market-wallet/contracts/:id/renewal 管理，校验 buyer 与 expectedPolicy。试用 Share 也返回买家私有 walletContract，公开投影清除钱包合同与争议信息。改价只影响新报价，不改写既有合同。
 
-Host 历史从月租扣款与按秒 posting batch 计算 chargesMinor、refundedMinor 与 netChargesMinor，履约分账不重复计入消费。未履约款只回平台余额，不提供现金退款。Provider 成熟收益自动入余额，无提现或手动转入 API。
+Host 历史从月租扣款与按秒 posting batch 计算 chargesMinor、refundedMinor 与 netChargesMinor，履约分账不重复计入消费。未履约款只回平台余额，不提供现金退款。卖家收入满 7 天自动入余额，冻结部分等解冻后到账，无提现或手动转入 API。
+
+卖家收入接口仅供登录用户读取本人数据。金额为整数字符串，1 美元等于 8,640,000 单位。
+
+- 同一结算状态下，`GET /v1/market-provider-finance/holds` 各项 `heldUnits` 之和等于 `GET /v1/market-provider-finance/me` 的 `summary.restrictedUnits`。明细保留 `reasonKind`、`reasonRef`、`providerUserId`、`lots`、`heldUnits`、`createdAt`。同一笔旧收入有多个有效冻结原因时，只计入最早的一条。站长的查询仍列出所有原因。
+- `reasonKind=claim` 每条未结申诉一项，返回 `market`（`share` 或 `token`）、`claimId`、`label`、`day`、`problem` 和 `stage`。日期为从 1970-01-01 起的 UTC 日序号，对应每日额度的服务日或 Token 下单日。金额扣除已退部分和服务费。仅 `stage=seller` 返回 `deadlineMs`。卖家拒绝或直接交站长时为 `stage=owner`。
+- 无未结申诉的冻结 Token 订单按 Share 合并为 `review`，`label` 显示 Share 子域名，`lots` 为订单数。多种限制只计一次。每日额度冻结找不到申诉时归入 `other`。响应不含买家邮箱、买家编号、申诉正文、内部备注、核对分类或操作人。
+- `GET /v1/market-provider-finance/days` 的每个来源项也返回 `restrictedUnits`、`pendingUnits` 和 `unlockAt`（待到账部分最早到账时间，无则为 `null`）。`state=restricted` 仍表示存在冻结部分。用冻结额和 `netUnits` 判断是否整笔冻结。Token 收入按 UTC 结算日汇总。
+- 直接交站长的新申诉向账号正常的卖家发送一次 `share_daily_claim` 或 `token_claim` 通知，`stage=manual`，链接到 `/account/provider-settings/?tab=income`。通知只说明冻结净额和处理人，不设回应期限，不计卖家待办，不补发历史通知。
 
 GET /v1/market/config 返回 currency、usdCnyRateMicros、fxRateSource、fxRateSourceTimestamp、fxRateFetchedAt 和 fxRateFresh，设置 no-store。汇率每 15 分钟更新，记账始终为 USD。
 
@@ -1072,7 +1095,7 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 | `agentLayers[]` | 固定 6 项、按 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi` 排序的 Agent 层：`{agentKey, routes[]}`。顶层 `routes[]` 始终只是默认层；旧客户端忽略此字段即保持原语义 |
 | `agentDetection` | `{mode, ruleset}`：Owner 全局识别模式（`off` / `observe` / `route`）与当前指纹规则集版本 |
 | `agentCapture` | 仅当 Owner 采集会话覆盖当前用户时出现，`{until}` 为采集结束时间（见 9.6） |
-| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，优先显示仍在拒绝的层级，剩余时间长者优先，同等条件取账号级。熔断的 `reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`，`remainingSecs` 为 0 表示等待或正在进行半开探测。`scope: "route"`、`reason: "unfinished"` 表示最近没答完，排后期间仍可用，剩余秒数向上取整，到期直接移除。同一目标有熔断时只返回熔断。单个目标或全部排后时省略排后记录。数据来自当前 Router 进程，列表为空时省略。 |
+| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，优先显示仍在拒绝的层级，剩余时间长者优先，同等条件取账号级。熔断的 `reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`，`remainingSecs` 为 0 表示等待或正在进行半开探测。规则内的排后记录用 `scope: "route"`，`reason` 为 `unfinished`（最近没答完）或 `no_response`（最近没有回应）。排后期间仍可用，剩余秒数向上取整，到期不再展示。到期后正在试用的 `no_response` 显示本次等待的剩余秒数。同一目标有熔断时只返回熔断，页面优先显示离线。单个目标或全部排后时省略排后记录。数据来自当前 Router 进程，列表为空时省略。 |
 
 `eligibleShares[]` 顶层的 `modelHealthStatus`、`liveModelHealthStatus` 与「全部」Share 卡片投影同一份 Share 级健康证据，路由中 Claude/Codex/Gemini 的账号背景统一采用该状态（live 优先，canonical 回退），状态文字标明 Share，详情保留实际观测 App、来源和时间；这不代表各协议均独立测试成功。`appCapabilities[]` 仍按协议投影账号信息，兼容字段 `healthFingerprint`、`modelHealthStatus`、`liveModelHealthStatus` 只包含与该 capability 的 App 和当前执行指纹匹配的证据，不跨协议伪造观测。未观察、指纹不匹配、过期时显示灰色；旧 Router 无 Share 级字段时，仅使用严格匹配的本协议证据。读此接口不启动探测，不修改探测记录，不扩大 Share 访问权限。
 
@@ -1147,19 +1170,21 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 
 **队列顺序与会话粘性**——Router 从请求头 `x-claude-code-session-id`、`session_id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id` 等，或正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`，以及含 `_session_` 的 `metadata.user_id`（Claude Code 格式）取客户端会话标识，与用户 ID 一起做 SHA-256 后作为键，不保存原值。目标返回 2xx 或重定向响应头后，同一规则下该会话优先去它，即使首选已恢复，保持上游提示词缓存命中；它失败时仍按队列切换，成功的新目标成为新的粘性目标。粘性表在进程内存中，空闲 1 小时过期，最多 16384 个会话、每用户最多 2048 个，满额先淘汰该用户、再淘汰全局最久未用者，重启清空，保存时随删除的规则或目标一起移除。`strategy: balanced` 时，没有粘性目标的新会话从未被熔断的可用目标中选活跃会话最少者开始（并列时轮转），无会话标识的请求在这些目标间轮转；之后仍按保存顺序切换。`priority` 时新会话从首选开始。
 
-先按粘性或均衡策略排序，并将 WebSocket 续接限定在原目标。随后一次排序，正常的在前，最近没答完的其次，额度用完的最后。每组保留原有顺序，只有第一名变化才取消本次的粘性优先。只有一个目标或全部额度用完时顺序不变。维护排后最后执行，优先级最高。换到备选后会话沿用新的 Share，原目标恢复后也不主动切回。
+先按粘性或均衡策略排序，并将 WebSocket 续接限定在原目标。随后按正常、最近没答完、最近没有回应、额度用完的顺序分组。每组保留原有顺序，只有第一名变化才取消本次的粘性优先。只有一个目标或所有目标都被排后时保留原顺序。维护排后最后执行，优先级最高。换到备选后会话沿用新的 Share，原目标恢复后也不主动切回。
 
-**最近没答完的 Share**——只看实际转发后收到 2xx 的请求。按规则 ID 和 Share 分别记录。10 分钟内连续两次没答完，接下来 5 分钟排在正常目标之后。其他目标离线、冷却或失败时仍可尝试它。
+**最近没答完的 Share**——按规则 ID 和 Share 记录没答完和没有回应。两种情况只影响后续请求的顺序，其他目标离线、冷却或失败时仍可尝试它。
 
-- 上游报错、等待内容超时、协议错误、传输错误（含非流式正文中断）算没答完。Responses 和 Messages 流结束却没有结束事件也算没答完。
+- **没答完**（`unfinished`）只看实际转发后收到 2xx 的请求。10 分钟内连续两次没答完才排后。上游报错、等待内容超时、协议错误、传输错误（含非流式正文中断）算没答完。Responses 和 Messages 流结束却没有结束事件也算没答完。
 - 正常答完或收到明确的 `response.incomplete`（如达到输出上限）立即清零。工具断开、请求错误（含审核拦截、额度或并发限制）、取消、请求中断、达到最长时限和其他协议缺少结束事件均不加也不清。每次请求只记一次。计算 Token 数的请求和经过压缩的事件流不参与。
-- 排后期间再次失败不续时。到期恢复原顺序，此后再有一次没答完就重新排后，时长依次为 10、20、30 分钟，最长 30 分钟。到期后一小时内没有新的结果就忘记这次退避。状态仅在当前进程保存，最多 16384 项，定期清理，重启清空。保存规则时同步移除已删除的规则和目标。`saved_route` 测试沿用同一流程。
+- **没有回应**（`no_response`）只看实际转发的流式请求。Router 等满响应头时限仍未收到响应头，且带有内部标记 `RouterHeaderTimeout`，才计一次。网关收到的正文小于 1 MiB 时一次就排后，达到 1 MiB 时可能是上传慢，10 分钟内两次才排后。非流式请求、被缩短的等待、工具先断开、取消、隧道断开、上传失败以及 Client 或上游返回的 504 都不计入。
+- **到期试一次**只用于没有回应。到期后第一个实际发给该 Share 的请求占用试用机会，时长等于该次响应头等待时间，其间其他请求先用别的。占用到时自动失效，取消或断开无须释放。收到任何响应头就清除记录，之后的 2xx 正文按没答完的规则重新计算。计算 Token 数的请求既不占用试用机会，也不清除记录。超时前发出的请求即使迟到成功也不能清除记录。再次等满仍没有回应就重新排后。WebSocket 发出后不重发，新一轮按新顺序选，带上文的续接留在原目标。
+- 两种原因首次排后均为 5 分钟，期间迟到的失败不续时。到期后再次发生，依次排后 10、20、30 分钟，最长 30 分钟。到期后一小时内没有新的结果就忘记这次退避。状态仅在当前进程保存，最多 16384 项，定期清理，重启清空。保存规则时同步移除已删除的规则和目标。`saved_route` 测试沿用同一流程。
 
 **切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。收到不可继续切换的响应头（包括 2xx）即锁定目标，不等待首个正文 byte；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
 实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
-Router 到 Client 的连接断开、取消、隧道响应头超时、签名入口拒绝，以及 Client 标明的上传超时、读失败或解码失败，均不增减账号和规则两级失败计数。原有切换规则仍然生效。Client 通过内部头 `x-tokenswitch-internal-ingress-error` 标记上传阶段，公众请求无法注入该头。单独出现的上游 408、503、504 仍参与规则熔断。
+Router 到 Client 的连接断开、取消、隧道响应头超时、签名入口拒绝，以及 Client 标明的上传超时、读失败或解码失败，均不增减账号和规则两级失败计数。流式请求等满时限没有回应时，两级熔断仍记中性，按上面的规则排后。原有切换规则和等待时长不变。Client 通过内部头 `x-tokenswitch-internal-ingress-error` 标记上传阶段，公众请求无法注入该头。单独出现的上游 408、503、504 仍参与规则熔断。
 
 熔断分两级。账号级键是（用户、协议、Share ID），同一用户同协议的所有规则共享，记录离线、401 和账号级 429。401 和带 `Retry-After` 的 429 立即开启，离线和无 `Retry-After` 的 429 连续 3 次开启。规则级键是路由 ID 与 Share ID，记录未列为中性的 403、408 和 5xx，连续 3 次开启；这些响应在普通请求中视为账号可达。成功响应两级都记成功。未实际转发到 Share 的 Router 本地响应（隧道重连、请求取消等）两级都记中性。请求先过账号级再过规则级，任一级开启即跳过；账号级探测许可在规则级仍拒绝时放弃，不越过规则级。冷却默认 60 秒，`Retry-After`（秒数或 HTTP 日期）最长 1800 秒；之后仅允许一个半开探测，探测失败立即重新开启，冷却按连续失败探测次数翻倍，最长 30 分钟，成功后清零。会话已有健康粘性目标的请求不领取其他目标的探测；粘性目标冷却中时，会话按新会话重新分配。结果写入时在同一把锁内核对：规则级要求规则 revision 与目标仍是当前配置，账号级要求该用户仍有规则列出该目标，因此保存后迟到的结果不会复活已移除的键。账号级状态不随保存清除。每个请求最多实际转发一次半开探测：已探测过的请求遇到其他冷却已结束的目标时将其延后到队尾，不改变熔断状态，下一请求可领取该探测；离线或本地拒绝的探测未实际转发，不占这一次。隧道已登记且重连未满 30 秒时跳过目标，保留探测机会。持续离线或路由已消失仍记账号级失败。除 401/403/408/429 外的请求侧 4xx 为中性结果，不重置或增加计数。模型禁用在队列层提前跳过，底层再次检查以防竞态，本地拒绝不当作上游 403。取消、超时或中性探测会通过不可复制的代次许可释放占用，不会永久卡在半开。
 
@@ -1266,7 +1291,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 
 ### 9.4 模型路由测试与最近结果
 
-Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用户对可连接 Share 的统一入口熔断冷却，字段与 `routeCooldowns[]` 相同，不含 `unfinished`。「连接」模型测试直接访问 Share，成功仅说明所测模型的直连可用。要验证 Claude Code 使用的规则和熔断状态，可选择相同 Agent、协议和模型执行 `saved_route` 测试。
+Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用户对可连接 Share 的统一入口熔断冷却，字段与 `routeCooldowns[]` 相同，不含 `unfinished` 和 `no_response`。「连接」模型测试直接访问 Share，成功仅说明所测模型的直连可用。要验证 Claude Code 使用的规则和熔断状态，可选择相同 Agent、协议和模型执行 `saved_route` 测试。
 
 `GET /v1/me/model-routing` 通过 `testCapabilities` 协商测试能力。没有能力字段时，前端仅发送旧的 `{appType, requestedModel}` 首选测试请求，不自动降级或重放诊断请求。`POST /v1/me/model-routing/test` 的 `mode` 缺省为 `primary`；`saved_route` 必须带 `expectedRevision`，并与生产请求共用候选执行器和熔断状态。版本校验和选路读取同一快照，冲突返回外层 409，不调用上游。saved_route 每用户每实例 60 秒最多 3 次，限流返回 429 和 `Retry-After`，最多保留 4096 个窗口。
 
@@ -1302,7 +1327,8 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - 进度：`startedAt`、`phase`，以及最终 `statusCode`、`errorCode`。
 - 可选的 `answerEnd` 说明收到 2xx 后的回答结果。`upstream_error` 表示回答到一半失败，`timeout` 表示等待内容超时，`connection_lost` 表示和 Share 的连接断开，`ended_early` 表示协议错误或缺少必要的结束事件。这四种都计入失败，保留原状态码。`client_left` 表示工具先断开（包括等响应头时），不算失败，也不计入成功率分母。答完时省略该字段。旧 Router 缺少该字段时，页面沿用原来的阶段和状态码判断。
 - 落点：`targetShareId`、`position`、`continuedSearch`，以及 `attempts`（与 `/test` saved_route 结构相同，最多 6 项）。
-- `attempts[].reason` 可选，仅在该次尝试因额度用完返回 403 时为 `quota`，保留 `statusCode: 403`。该次尝试不计入 Share 的失败数。仅因额度切换且最终答完的请求算成功，不进入失败筛选。最终返回 403 的请求仍算失败。缺少 `reason` 的旧记录沿用原判断。
+- `attempts[].reason` 可选。Router 等待响应头超时为 `no_response`，保留 `statusCode: 504`，计入该 Share 的失败数。请求页按这一步的 `durationMs` 显示等待秒数。非流式请求和缩短等待的尝试也标明原因，Client 或上游返回的 504 不标记。
+- 因额度用完返回 403 时为 `quota`，保留 `statusCode: 403`。该次尝试不计入 Share 的失败数。仅因额度切换且最终答完的请求算成功，不进入失败筛选。最终返回 403 的请求仍算失败。缺少 `reason` 的旧记录沿用原判断。
 - 耗时：`headersMs`（到最终响应头）、`durationMs`（到正文结束）。
 
 事件不含正文、Key、IP、邮箱或上游错误内容。

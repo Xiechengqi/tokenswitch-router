@@ -61,6 +61,9 @@ function Hop({ name, state, status }: { name: string; state: HopState; status?: 
 }
 
 function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean, share: UserModelRoutingShare | undefined, t: T) {
+  if (attempt.reason === "no_response") {
+    return t(last ? "gateway.why.noResponse" : "gateway.why.noResponseNext", { n: Number(seconds(attempt.durationMs)) });
+  }
   const state = hopState(event, attempt, last);
   if (state === "quota") {
     if (share?.myQuota) return t(last ? "gateway.quota.used" : "gateway.why.dailyQuotaNext");

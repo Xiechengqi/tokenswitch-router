@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n-all";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, shareTrialAction, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { marketTarget, takeIntent } from "../components/market/daily/route";
 import sellerNotices from "./seller-notices.test.json";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
@@ -149,7 +150,8 @@ test("Client deadlines open the exact rental and only offer valid actions", () =
     const notice = { ...item, eventKind, objectKind: "client_lease", payload: { ...payload, term } };
     const renew = term === "monthly" || term === "trial";
     const actions = clientLeaseActions(notice)!;
-    assert.deepEqual(actions.map(a => a.href), (renew ? ["renew", "backup"] : ["backup"]).map(action => href + "&leaseAction=" + action));
+    assert.deepEqual(actions.slice(0, -1).map(a => a.href), (renew ? ["renew", "backup"] : ["backup"]).map(action => href + "&leaseAction=" + action));
+    assert.equal(actions.at(-1)?.href, "/client-market/?view=catalog&scope=all");
     assert.equal(notificationHref(notice), actions[0].href);
     for (const locale of ["en", "zh-CN"] as const) {
       assert.equal(localizedNotice(notice, locale)?.summary, locale === "en" ? payload.summaryEn : payload.summaryZh);
@@ -304,6 +306,51 @@ test("earnings credits open Sell in the wallet and have a localized title", () =
   assert.equal(messages.en[key], "Earnings credited to your balance");
 });
 
+test("Share trial notices use the Router copy and open the catalog without checkout", () => {
+  const base = { ...item, eventKind: "share_daily_ended", objectKind: "share_daily", objectId: "sdt_1" };
+  const trial = { role: "buyer", trial: true, titleZh: "试用已结束", title: "Your trial has ended", href: "https://invalid.test/" };
+  const offer = { offerId: "sdo_1", minDailyUsd: 15, startingPriceCents: 1800 };
+  const buy = { href: "/share-market/?offer=sdo_1&dailyUsd=15", zh: "查看并购买", en: "View and buy" };
+  const browse = { href: "/share-market/", zh: "看看其他 Share", en: "Browse Shares" };
+  for (const [payload, action] of [
+    [{ ...trial, ...offer, reason: "trial_spent",
+      summaryZh: "$1 试用额度已用完。没有扣款。新请求会被拒绝。每天 $15 额度，30 天 $18.00 起。",
+      summaryEn: "You used all $1 of your trial quota. You were not charged. New requests will be rejected. A $15 daily quota starts at $18.00 for 30 days." }, buy],
+    [{ ...trial, reason: "share_deleted",
+      summaryZh: "Share 已下架。试用提前结束。没有扣款。新请求会被拒绝。",
+      summaryEn: "The Share was taken off the market. Your trial ended early. You were not charged. New requests will be rejected." }, browse],
+    [{ ...trial, ...offer, reason: "trial_failed", titleZh: "试用没有开通", title: "Your trial did not start",
+      summaryZh: "这次不算，可以再试。没有扣款。每天 $15 额度，30 天 $18.00 起。",
+      summaryEn: "This attempt does not count. You can try again. You were not charged. A $15 daily quota starts at $18.00 for 30 days." }, buy],
+  ] as const) {
+    const entry = { ...base, payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+    assert.deepEqual(shareTrialAction(entry), action);
+    assert.equal(notificationHref(entry), action.href);
+    const params = new URL(action.href, "https://router.example").searchParams;
+    assert.equal(marketTarget(params).offer, action === buy ? offer.offerId : undefined);
+    assert.equal(takeIntent(params), null);
+  }
+  assert.equal(notificationHref({ ...base, payload: { ...trial, ...offer, offerId: "one/two&buy=x" } }),
+    "/share-market/?offer=one%2Ftwo%26buy%3Dx&dailyUsd=15");
+  assert.equal(notificationHref({ ...base, payload: { ...trial, ...offer, minDailyUsd: 0 } }), browse.href);
+});
+
+test("the preference includes trials while existing paid Share notices keep their copy and link", () => {
+  const eventKind = "share_daily_ended";
+  const entry = { ...item, eventKind, objectKind: "share_daily", objectId: "sds_1", payload: {
+    role: "buyer", titleZh: "每日额度订阅已结束", title: "Daily quota subscription ended",
+    summaryZh: "卖家不再续订。这份订阅不会再扣续订费。", summaryEn: "The seller declined renewal. There will be no further renewal charges.",
+  } };
+  assert.equal(messages["zh-CN"][notificationTypeKey(eventKind)], "Share 额度或试用已结束");
+  assert.equal(messages.en[notificationTypeKey(eventKind)], "Share quota or trial ended");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: entry.payload.titleZh, summary: entry.payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: entry.payload.title, summary: entry.payload.summaryEn });
+  assert.equal(shareTrialAction(entry), null);
+  assert.equal(notificationHref(entry), "/share-market/?view=mine&daily=sds_1");
+});
+
 test("notification links use existing local routes and cannot follow payload URLs", () => {
   assert.equal(notificationHref({ ...item, eventKind: "client_workspace_ready", objectKind: "client_lease", objectId: "lease/1" }),
     "/?tab=mine&focusKind=clientLease&focusId=lease%2F1&action=workspace");
@@ -452,6 +499,13 @@ test("claim notices link to the exact seller row or buyer order", () => {
     assert.equal(localizedNotice(entry, "zh-CN")?.summary, "请回应");
     assert.equal(localizedNotice(entry, "en")?.summary, "Reply");
     assert.equal(notificationHref(entry), `/${market}-market/?view=selling&claim=case%2F1`);
+    assert.equal(notificationHref({ ...entry, payload: { ...entry.payload, stage: "opened" } }),
+      `/${market}-market/?view=selling&claim=case%2F1`);
+    const manual = { ...entry, payload: { role: "provider", stage: "manual", claimId: "case/1",
+      summaryZh: "由站长处理，你不用操作。", summaryEn: "The site admin will decide. No action needed." } };
+    assert.equal(notificationHref(manual), "/account/provider-settings/?tab=income");
+    assert.equal(localizedNotice(manual, "zh-CN")?.summary, manual.payload.summaryZh);
+    assert.equal(localizedNotice(manual, "en")?.summary, manual.payload.summaryEn);
     assert.equal(notificationHref({ ...entry, payload: { role: "buyer", stage: "declined" } }),
       market === "share" ? "/share-market/?view=mine&daily=id%2F1" : "/token-market/?view=usage&order=id%2F1");
   }
