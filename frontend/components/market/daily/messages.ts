@@ -223,7 +223,7 @@ export function shareReason(reason: string | null | undefined, w: Words, reset?:
 export const windowName = (name: string, w: Words) =>
   name === "five_hour" ? w(" 5 小时", "5-hour") : name === "seven_day" ? w("每周", "weekly") : w("每月", "monthly");
 
-export type LimitContext = "daily" | "whole" | "seller";
+export type LimitContext = "daily" | "trial" | "whole" | "seller";
 
 export function limitWarning(
   limits: OfficialLimits | null | undefined,
@@ -251,6 +251,7 @@ export function limitWarning(
   }
   if (context === "seller") return line + w("。买家在商店里也能看到。", ". Buyers can see this in the shop too.");
   if (context === "whole") return line + w("。用完要等重置，不算中断，不退款。", ". Once the limit is reached, wait for the reset. This time does not count as downtime and is not refunded.");
+  if (context === "trial") return line + w("。用完后试用会停下，24 小时照常计时。", ". Once the limit is reached the trial stops, and its 24 hours keep running.");
   if (context === "daily") return line + w("。用完后要等重置才能用，停用的时间自动退款。", ". Once the limit is reached, wait for the reset. Downtime is refunded automatically.");
   return line;
 }
