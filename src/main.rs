@@ -265,11 +265,16 @@ async fn main() -> Result<()> {
     // 预加载 SSH host key 并计算指纹，提前失败在配置错误；也作为 lease 响应返回给客户端。
     let ssh_host_key = ssh::load_or_generate_host_key(&config.host_key_path)?;
     let ssh_host_fingerprint = ssh::host_key_fingerprint(&ssh_host_key).ok();
-    let resend = config
-        .resend_api_key
-        .as_deref()
-        .map(Resend::new)
-        .map(Arc::new);
+    let resend = if let Some(key) = config.resend_api_key.as_deref() {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .retry(reqwest::retry::never())
+            .build()
+            .context("build login email client failed")?;
+        Some(Arc::new(Resend::with_client(key, http)))
+    } else {
+        None
+    };
     let default_admin_email = config.default_admin_email();
     info!(
         admin_emails = config.admin_emails.len(),

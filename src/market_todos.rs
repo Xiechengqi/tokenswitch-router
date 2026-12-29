@@ -107,7 +107,7 @@ impl Holds {
 pub(crate) fn of(
     c: &Connection,
     user: &str,
-    owner_market: Option<&str>,
+    owner_market: Option<(&str, &crate::model_price_catalog::PricingCatalog)>,
     ts: i64,
 ) -> Result<List, AppError> {
     let is_owner = owner_market.is_some();
@@ -122,7 +122,12 @@ pub(crate) fn of(
             list.queue("owner_claims", market.name(), market.owner_count(c)?);
         }
     }
-    if let Some(market) = owner_market {
+    if let Some((market, catalog)) = owner_market {
+        list.queue(
+            "owner_prices",
+            "token",
+            crate::token_market::official_prices::missing(c, catalog, ts)?,
+        );
         list.queue(
             "owner_sources",
             "token",
@@ -255,6 +260,12 @@ pub(crate) fn find(
     ts: i64,
     kind: &str,
 ) -> serde_json::Value {
-    let page = of(c, user, owner.then_some("token@router.test"), ts).unwrap();
+    let page = of(
+        c,
+        user,
+        owner.then_some(("token@router.test", &Default::default())),
+        ts,
+    )
+    .unwrap();
     serde_json::json!(page.items.iter().find(|t| t.kind == kind))
 }

@@ -283,6 +283,7 @@ export function notificationHref(item: UserNotification): string {
   }
   if (item.eventKind === "token_offer_changed" || item.eventKind === "token_source_expiring") return "/token-market/?view=selling";
   if (item.objectKind === "token_price") {
+    if (item.payload.official) return "/token-market/";
     const sub = item.payload.subscriptionId;
     return typeof sub === "string" && sub
       ? `${shareDailyHref("mine", sub)}&adjust=overflow`

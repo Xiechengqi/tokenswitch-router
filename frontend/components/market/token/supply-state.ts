@@ -4,7 +4,7 @@ import type { Supply, Words } from "./common";
 import type { OfferChange, ScheduleFeed } from "./schedule";
 import { apiNames } from "./endpoints";
 import { modelName, requestText } from "./model-groups";
-import { priceBadge, sellerPrice } from "./pricing";
+import { officialPriceText, priceBadge, sellerPrice, shortDay } from "./pricing";
 import { providerName } from "./suppliers";
 
 export function supplyGroups(feed?: ScheduleFeed & { items: Supply[] }) {
@@ -82,8 +82,11 @@ export function recentOffers(s: Supply) {
   );
 }
 
-export const shortDay = (w: Words, ms: number) =>
-  new Date(ms).toLocaleDateString(w("zh-CN", "en-US"), { month: "short", day: "numeric", timeZone: "UTC" });
+export { shortDay };
+
+export function officialOffers(s: Supply) {
+  return s.schedule?.confirmed && !s.stopped ? s.schedule.officialChanges : undefined;
+}
 
 export function renewalPrompt(w: Words, s: Supply) {
   const v = s.verification;
@@ -121,7 +124,7 @@ export function listingChanges(w: Words, s: Supply, fee: number) {
     group.models.add(modelName(change.model));
     groups.set(key, group);
   }
-  return [...groups].map(([price, { change, models }]) => {
+  const lines = [...groups].map(([price, { change, models }]) => {
     const names = [...models];
     const text = names.length > 3
       ? w(`${names.slice(0, 2).join("、")} 等 ${names.length} 个模型`,
@@ -131,6 +134,11 @@ export function listingChanges(w: Words, s: Supply, fee: number) {
       ? w(`站长已停售 ${text}`, `The site admin stopped sales of ${text}`)
       : text + " · " + price;
   });
+  for (const [model, change] of Object.entries(officialOffers(s) ?? {})) {
+    const text = officialPriceText(w, change, s.serverNowMs);
+    if (text) lines.push(modelName(model) + " · " + text);
+  }
+  return lines;
 }
 
 export function offerText(w: Words, row: Supply, fee: number) {
@@ -139,7 +147,8 @@ export function offerText(w: Words, row: Supply, fee: number) {
     : undefined;
   const price = offerPrice(w, row.coefficientPpm ?? 0, fee, change);
   const n = row.requests7d;
-  return n ? price + " · " + w(`${n.toLocaleString()} 次`, requestText(w, n)) : price;
+  const official = row.selected && row.model && officialPriceText(w, officialOffers(row)?.[row.model], row.serverNowMs);
+  return [price, official, n && w(`${n.toLocaleString()} 次`, requestText(w, n))].filter(Boolean).join(" · ");
 }
 
 export function offerNote(w: Words, offers: Supply[]) {

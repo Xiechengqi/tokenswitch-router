@@ -12,7 +12,7 @@ import { ApiError, parseJson } from "@/lib/api";
 import type { ShareUserPolicy } from "@/lib/types";
 import type { OfferStatus } from "./model-groups";
 export { modelName, requestText } from "./model-groups";
-import { rate, type EstimateMix } from "./pricing";
+import { officialPriceText, priceError, rate, type EstimateMix, type OfficialChange } from "./pricing";
 import { providerName, supplierIcon } from "./suppliers";
 import { lowRunwayText } from "./spend-copy";
 import { maskKey } from "./setup";
@@ -66,6 +66,7 @@ export type Api = "responses" | "messages" | "chat" | "gemini";
 /** The buyer APIs each supplier accepts. */
 export type ApiRulesMap = Record<string, Api[]>;
 export type Model = {
+  officialChange?: OfficialChange | null;
   searchPicos?: string | null;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
   api?: Api;
@@ -393,6 +394,11 @@ export const sum = (
 ) => rows.reduce((v, row) => v + BigInt(row[key]), 0n);
 export { rate } from "./pricing";
 
+export function OfficialPriceLine({ change }: { change?: OfficialChange | null }) {
+  const text = officialPriceText(useWords(), change);
+  return text ? <p className={muted + " min-w-0 tabular-nums [overflow-wrap:anywhere]"}>{text}</p> : null;
+}
+
 export function Tariff({
   price,
   ppm,
@@ -523,6 +529,7 @@ export function useData<T>(path: string | null, version = 0, pollMs = 0) {
   return record?.path === path ? record : { data: undefined, error: undefined, loading: !!path };
 }
 export function useAction() {
+  const w = useWords();
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const lock = React.useRef(false);
@@ -534,7 +541,7 @@ export function useAction() {
     try {
       await task();
     } catch (e) {
-      setError((e as Error).message);
+      setError(priceError(w, e as Error));
     } finally {
       lock.current = false;
       setBusy(false);

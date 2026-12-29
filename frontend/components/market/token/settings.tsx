@@ -8,7 +8,7 @@ import { canLinkModel, supplierChoices, supplierApis, unavailableReason } from "
 import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
 import { SuggestDialog } from "./suggest-dialog";
-import { priceBadge, type DiscountDraft } from "./pricing";
+import { priceBadge, priceError, type DiscountDraft } from "./pricing";
 import { ApiRules, BadDiscount, Discount, Own } from "./settings-parts";
 import { CUSTOM, DEFAULT_PPM, sameOffer, withApis } from "./settings-edit";
 import {
@@ -37,6 +37,7 @@ import {
   heading,
   modelName,
   muted,
+  OfficialPriceLine,
   Provider,
   providerName,
   rate,
@@ -64,6 +65,10 @@ export function TokenMarketSettings({
   const w = useWords();
   const [version, refresh] = React.useReducer((n) => n + 1, 0);
   const { data: stored, error } = useData<Config>("admin/settings", version);
+  React.useEffect(() => {
+    if (stored && window.location.hash === "#tm-products")
+      document.getElementById("tm-products")?.scrollIntoView({ block: "start" });
+  }, [stored]);
   // What the page shows: the saved settings with the unsaved edits on top.
   const data = React.useMemo(
     () =>
@@ -97,7 +102,7 @@ export function TokenMarketSettings({
         if (!controller.signal.aborted) setSupply(result);
       },
       (e: Error) => {
-        if (!controller.signal.aborted) setSupply({ items: [], error: e.message });
+        if (!controller.signal.aborted) setSupply({ items: [], error: priceError(w, e) });
       },
     );
     return () => controller.abort();
@@ -116,6 +121,7 @@ export function TokenMarketSettings({
   const suppliers = Object.keys(data?.suppliers ?? {})
     .filter((id) => id !== CUSTOM)
     .sort((a, b) => providerName(a, w).localeCompare(providerName(b, w)));
+  const modelCount = data?.products.filter((p) => Object.keys(p.sources).some((id) => id !== CUSTOM)).length;
   const unsaved = (p: Product, id: string) =>
     !sameOffer(
       stored?.products.find((v) => v.model === p.model),
@@ -152,7 +158,7 @@ export function TokenMarketSettings({
     );
   return (
     <div className="grid min-w-0 gap-5">
-      {problem ? <Alert status="danger">{problem}</Alert> : null}
+      {problem ? <Alert status="danger" className="[overflow-wrap:anywhere]">{problem}</Alert> : null}
       {saved && (
         <Alert status="success">
           <div className="flex flex-wrap items-center gap-3">
@@ -240,10 +246,10 @@ export function TokenMarketSettings({
           </section>
           <section aria-labelledby="tm-products" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 id="tm-products" className={heading}>
-                {w("供应商与售价", "Suppliers and prices")}
-                {suppliers.length ? (
-                  <span className="ml-1.5 tabular-nums text-slate-400">{suppliers.length}</span>
+              <h3 id="tm-products" className={heading + " scroll-mt-20"}>
+                {w("模型与售价", "Models and prices")}
+                {modelCount ? (
+                  <span className="ml-1.5 tabular-nums text-slate-400">{modelCount}</span>
                 ) : null}
               </h3>
               <Button
@@ -494,7 +500,7 @@ function ProductRow({
           {preview.length && !base ? (
             <div className="text-sm font-medium text-amber-800">{w("缺少官方价", "No list price")}</div>
           ) : (
-            <div className={cell}>{base ? rate(base.input, ppm) + " / " + rate(base.output, ppm) : "—"}</div>
+            <div className={cell + " [overflow-wrap:anywhere]"}>{base ? rate(base.input, ppm) + " / " + rate(base.output, ppm) : "—"}</div>
           )}
         </div>
         <div className="min-w-0">
@@ -512,6 +518,11 @@ function ProductRow({
           )}
         </div>
       </div>
+      {preview[0]?.officialChange && (
+        <div className="col-span-full min-w-0 md:order-last">
+          <OfficialPriceLine change={preview[0].officialChange} />
+        </div>
+      )}
     </li>
   );
 }
@@ -648,7 +659,7 @@ function SaveDialog({
           {w("我已核实开放的来源允许对外提供付费服务", "I verified that the published sources permit paid resupply")}
         </label>
       ) : null}
-      {error ? <Alert status="danger">{error}</Alert> : null}
+      {error ? <Alert status="danger" className="[overflow-wrap:anywhere]">{error}</Alert> : null}
     </Dialog>
   );
 }

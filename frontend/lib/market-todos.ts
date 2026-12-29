@@ -13,6 +13,7 @@ export const consequence = {
   daily_short: "pause",
   lease_short: "pause",
   owner_claims: "waiting",
+  owner_prices: "prices",
   owner_sources: "sources",
   owner_share_termination: "waiver",
   owner_terminations: "waiting",
@@ -70,6 +71,7 @@ export function todoHref({ kind, market, objectId: id, amountUnits }: MarketTodo
     case "daily_short":
     case "lease_short": return walletTopupHref(amountUnits ?? "0", kind === "daily_short" ? shareDailyHref("mine") : "");
     case "owner_claims": return market === "token" ? "/token-market/?view=manage&tab=risk#tm-claims" : "/share-market/?view=manage#daily-claims-0";
+    case "owner_prices": return "/token-market/?view=manage&tab=settings#tm-products";
     case "owner_sources": return "/token-market/?view=manage&tab=settings#tm-custom";
     case "owner_vouchers": return voucherMarketHref({ view: "manage" });
     case "owner_terminations": return financeDeskHref("client-terminations");

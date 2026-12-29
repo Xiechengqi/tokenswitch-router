@@ -52,3 +52,15 @@ test("the source task opens custom sources in settings with a bilingual count", 
   assert.equal(messages["zh-CN"][effect], "核验到期后停止接单");
   assert.equal(messages.en[effect], "Orders stop when verification expires");
 });
+
+test("the missing price task opens model settings and explains the stop in both languages", async () => {
+  const { messages, interpolate } = await import("./i18n-all");
+  const task = { kind: "owner_prices", market: "token", objectId: "token", label: "", count: 2 } as const;
+  assert.equal(todoHref(task), "/token-market/?view=manage&tab=settings#tm-products");
+  const action = `notificationCenter.todo.action.${task.kind}` as const;
+  const effect = `notificationCenter.todo.effect.${consequence[task.kind]}` as const;
+  assert.equal(interpolate(messages["zh-CN"][action], task), "2 个已开放的模型缺官方价，已停售");
+  assert.equal(interpolate(messages.en[action], task), "Sales paused for published models without a list price · 2");
+  assert.match(messages["zh-CN"][effect], /模型与售价/);
+  assert.match(messages.en[effect], /Models and prices/);
+});

@@ -8,7 +8,7 @@ import { chromium } from "playwright";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const stubs = new Map([
-  ["next/navigation", "const initial=new URLSearchParams(location.search);export const useSearchParams=()=>initial"],
+  ["next/navigation", "const initial=new URLSearchParams(location.search);const router={push(){},replace(){},prefetch(){}};export const useSearchParams=()=>initial;export const useRouter=()=>router;export const usePathname=()=>location.pathname"],
   [
     "@/components/auth/auth-provider",
     'export const useAuth=()=>({session:!localStorage.getItem("tokenswitch_router_auth_v2") ? null : {authenticated:true,canManageFinance:true,user:{id:"buyer"}}})',
@@ -23,6 +23,8 @@ const stubs = new Map([
     "@/lib/api",
     "export class ApiError extends Error{};export const parseJson=async r=>r.json();export const getShareUserLimitStatus=async()=>({rows:[]})",
   ],
+  // The dashboard layout provides the console around every page.
+  ["@/components/dashboard/client-console", "export const useClientConsole=()=>({openConsole(){}})"],
   ["./dashboard-data", "export const useDashboardData=()=>({})"],
 ]);
 const bundle = await build({
@@ -624,6 +626,10 @@ try {
         ],
       });
     }
+    // This seller has sold before, so the earnings row is shown.
+    if (pathname.endsWith("/seller-summary"))
+      return json({ ownedClients: 1, onlineClients: 1, clients: [{ id: "client-1", name: "Fixture", url: "https://fixture.test/" }],
+        pendingClients: [], shareCount: 1, hasTokenListings: true, listed: 0, rented: 0, history: 0, canSell: true });
     // Simulate a receipt older than the ledger's first page.
     if (pathname.startsWith("/v1/")) return json({ items: searchParams.get("id") === id ? [order] : [], summary: [] });
     return route.abort();
@@ -861,7 +867,7 @@ try {
   assert.equal(new URL(page.url()).searchParams.get("tab"), "routes");
   const live = page.getByRole("button", { name: /alpha--home.*Share 并发已满.*beta--home.*已等 45 秒/ });
   await live.waitFor();
-  await page.getByRole("button", { name: /暂无可用 Share/ }).getByText("并发已满 ×2、离线").waitFor();
+  await page.getByRole("button", { name: /暂无可用卖家/ }).getByText("并发已满 ×2、离线").waitFor();
   const supplied = page.getByRole("region", { name: /供给状态/ }).getByRole("listitem");
   assert.match(await supplied.nth(0).innerText(), /冷却 · 45 秒 · 上游故障/);
   assert.match(await supplied.nth(1).innerText(), /下一单/);
@@ -1044,10 +1050,9 @@ try {
   await page.getByRole("tab", { name: "挂售", exact: true }).click();
   await button("设置并挂售").click();
   await connection.getByLabel("以后「OpenAI OAuth」新增的模型也自动挂售").waitFor();
-  await connection.getByText(/额度\s*不限 · 并发\s*1/).waitFor();
-  await connection.getByText(/额度\s*不限 · 并发\s*1/).click();
-  await page.getByLabel("并发", { exact: true }).fill("3");
-  await connection.getByText(/额度\s*不限 · 并发\s*3/).waitFor();
+  await connection.getByText(/额度\s*不限 · 并发\s*3/).click();
+  await page.getByLabel("并发", { exact: true }).fill("4");
+  await connection.getByText(/额度\s*不限 · 并发\s*4/).waitFor();
   // The end of a listing is spelled out, and never blocks on a hidden rule.
   const ends = connection.getByRole("group", { name: "自动下架", exact: true });
   await connection.locator("summary", { hasText: "不自动下架" }).click();
@@ -1066,7 +1071,7 @@ try {
   await connection.getByText(/自动下架前只有 1 个时段/).waitFor();
   await connection.getByRole("button", { name: "按时段挂售" }).click();
   await page.getByText("同步中", { exact: true }).waitFor();
-  assert.deepEqual(listed.policy, { parallelLimit: 3, tokenPeriod: "lifetime", expiresAt: expiry });
+  assert.deepEqual(listed.policy, { parallelLimit: 4, tokenPeriod: "lifetime", expiresAt: expiry });
   assert.deepEqual(listed.selected,[{api:"responses",supplier:"codex_oauth",model:"fixture",quote:"fixture",follow:false}]);
   assert.equal(listed.scheduleEdit.expectedScheduleRevision, 0);
   assert.deepEqual(listed.scheduleEdit.plan.rules, [
