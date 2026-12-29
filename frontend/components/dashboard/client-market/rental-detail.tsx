@@ -168,7 +168,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
             />
             {rental.clientUrl && row.activatedAt && <>
               <p className="break-all"><span className="text-muted-foreground">{t("clientMarket.shop.address")} · </span>{rental.clientUrl}</p>
-              <p className="break-all text-xs text-muted-foreground">{t("workspace.setup")}</p>
+              <p className="text-xs leading-5 text-muted-foreground">{t("workspace.setup")}</p>
             </>}
             {rental.holdStatus && <p className="text-xs text-muted-foreground">{t(`lease.hold.${rental.holdStatus}`)}</p>}
             <LeaseActions id={rental.leaseId} interrupted={outage?.startedAt != null}
@@ -272,6 +272,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                     used: detail.trialConsumedSeconds,
                     remaining: row.trialSecondsRemaining,
                   })}
+                  {trialChoice && <span className="block">{t("workspace.trialStart")}</span>}
                 </p>
               ) : null}
               <section className="grid gap-2">

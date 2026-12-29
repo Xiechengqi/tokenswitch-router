@@ -11,6 +11,8 @@ test("workspace navigation keeps lease identity separate from physical Client an
   assert.equal(workspaceIntent(new URL(workspaceHref(id), "https://router.test").search), id);
   assert.equal(workspaceEntry(id), "/client-market/leases/rental%2Fa%26tab%3Dall/open");
   assert.equal(workspaceWindow(lease).clientId, "rented");
+  assert.equal(workspaceWindow(lease).url, lease.clientUrl);
+  assert.equal(new URL(workspaceWindow(lease, true).url).searchParams.get("add"), "1");
   for (const kind of ["client", "share", "request"]) {
     assert.equal(workspaceIntent("?tab=mine&focusKind=" + kind + "&focusId=a&action=workspace"), null);
   }

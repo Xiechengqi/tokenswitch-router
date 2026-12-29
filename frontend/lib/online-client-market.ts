@@ -146,6 +146,7 @@ export type OnlineLease = {
   endingAt?: number | null;
   canOpen?: boolean;
   shareIds?: string[];
+  setup?: { account: boolean; connected: boolean; called: boolean; pending: boolean };
   activationDeadline?: number;
   leaseId: string;
   terminationId: string | null;

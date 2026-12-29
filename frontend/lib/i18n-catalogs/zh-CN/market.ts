@@ -107,7 +107,6 @@ export default {
  "lease.trial": "免费试用 {duration}",
  "lease.unavailable": "当前 Router 账号无法打开此工作区。",
  "lease.unlistFirst": "请先下架 Client，再更改此设置。",
- "lease.usage": "先添加 Provider，再创建 Share，在 CLI 中使用 Share 地址 {host}。",
  "maintenance.active": "维护中，预计 {end} 结束",
  "maintenance.addTime": "延长时长",
  "maintenance.cancel": "取消维护",

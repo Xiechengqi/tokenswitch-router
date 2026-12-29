@@ -10,6 +10,7 @@ import { useShareConnectionToken } from "@/lib/use-share-connection-token";
 import { activeRental, canConnectShare, resolveImageTest } from "@/lib/share-onboarding";
 import { shareImageApi } from "@/lib/share-image-api";
 import { recordShareOnboarding } from "@/lib/api";
+import { recordWorkspaceEvent } from "@/lib/client-workspace";
 import { getClientSeatContext } from "@/lib/client-share-market";
 import { maskKey } from "@/components/market/token/setup";
 import { ShareSetupGuide } from "./share-setup-guide";
@@ -27,12 +28,16 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   share,
   directApiUrl,
   autoImage,
+  clientLeaseId,
+  initialTab = "setup",
   open,
   onOpenChange,
 }: {
   share: ShareView | null;
   directApiUrl?: string;
   autoImage?: import("@/lib/share-onboarding").ImageTestIntent;
+  clientLeaseId?: string;
+  initialTab?: ConnectTab;
   open: boolean;
   onOpenChange: (next: boolean) => void;
 }) {
@@ -79,11 +84,13 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
     : shareApps;
   const shareAppLabel = shareApps.map((app) => SHARE_APP_LABELS[app]).join(" / ");
 
-  const [tab, setTab] = React.useState<ConnectTab>(autoImage ? "test" : "setup");
-  // An image hand-off lands on the test it preselected; every other open starts at setup.
+  const [tab, setTab] = React.useState<ConnectTab>(autoImage ? "test" : initialTab);
   React.useEffect(() => {
-    if (open) setTab(autoImage ? "test" : "setup");
-  }, [open, share?.shareId, autoImage]);
+    if (open) setTab(autoImage ? "test" : initialTab);
+  }, [open, share?.shareId, autoImage, initialTab]);
+  const onCopied = clientLeaseId && canConnect ? () => {
+    if (credentials.isCurrent()) recordWorkspaceEvent(clientLeaseId, "connected");
+  } : undefined;
 
   useOnboarding(open && canConnect ? share?.shareId : undefined, credentials.actor, credentials.error);
   if (!share) return null;
@@ -171,6 +178,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   </p>
                 )}
                 <ConnectionFields
+                  onCopied={onCopied}
                   shareId={share.shareId} baseUrl={baseUrl} credentials={credentials}
                   apps={canConnect ? shareApps : []} runtimes={share.appRuntimes}
                   requestLogin={requestLogin}
@@ -184,7 +192,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   </p>
                 )}
                 {canConnect && (
-                  <ShareImageApiGuide secret={apiTokenPlain} key={share.shareId} share={share} baseUrl={baseUrl} email={session?.user?.email ?? ""} />
+                  <ShareImageApiGuide onCopied={onCopied} secret={apiTokenPlain} key={share.shareId} share={share} baseUrl={baseUrl} email={session?.user?.email ?? ""} />
                 )}
               </div>
               <div
@@ -270,7 +278,7 @@ function useOnboarding(shareId: string | undefined, actor: string, error?: boole
 const FIELD_LABEL = "text-xs font-medium text-slate-600";
 const FIELD_BOX = "flex min-h-10 items-center gap-1 rounded-lg border border-input bg-slate-50 py-1 pl-3 pr-1 text-slate-900";
 
-function ShareImageApiGuide({ share, baseUrl, email, secret }: { share: ShareView; baseUrl: string; email: string; secret: string }) {
+function ShareImageApiGuide({ share, baseUrl, email, secret, onCopied }: { share: ShareView; baseUrl: string; email: string; secret: string; onCopied?: () => void }) {
   const { t } = useLocaleText();
   const [expanded, setExpanded] = React.useState<string>();
   const api = shareImageApi(share, email, baseUrl);
@@ -314,13 +322,13 @@ function ShareImageApiGuide({ share, baseUrl, email, secret }: { share: ShareVie
                 </div>
                 <div className={FIELD_BOX}>
                   <code className="min-w-0 flex-1 text-xs leading-5 [overflow-wrap:anywhere]">{url}</code>
-                  <CopyButton value={url} t={t} subject={`${label} URL`} />
+                  <CopyButton value={url} t={t} subject={`${label} URL`} onCopied={onCopied} />
                 </div>
                 {curl && isOpen && (
                   <>
                     <div className="flex min-w-0 items-start gap-1 rounded-lg border border-slate-300 bg-white py-1 pl-3 pr-1">
                       <pre className="min-w-0 flex-1 whitespace-pre-wrap py-1.5 font-mono text-xs leading-5 text-slate-800 [overflow-wrap:anywhere]">{secret ? curl.replace("<YOUR_API_KEY>",maskKey(secret)) : curl}</pre>
-                      <CopyButton value={secret ? curl.replace("<YOUR_API_KEY>", secret) : ""} t={t} subject={`${label} cURL`} />
+                      <CopyButton value={secret ? curl.replace("<YOUR_API_KEY>", secret) : ""} t={t} subject={`${label} cURL`} onCopied={onCopied} />
                     </div>
                     <p className="break-words text-xs leading-5 text-slate-600">
                       {edit && `${t("onboard.images.file")} `}{t("onboard.images.hint")}
@@ -347,7 +355,8 @@ type ConnectionProps = {
   children?: React.ReactNode;
 };
 
-function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, models, sampleModel, hint, requestLogin, children }: ConnectionProps & {
+function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, models, sampleModel, hint, requestLogin, children, onCopied }: ConnectionProps & {
+  onCopied?: () => void;
   baseUrl: string;
   credentials: ReturnType<typeof useShareConnectionToken>;
   runtimes?: ShareView["appRuntimes"];
@@ -359,14 +368,17 @@ function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, 
   const busy = loading || credentials.loading || (!!session?.authenticated && !credentials.matchesActor);
   return (
     <div className="grid min-w-0 gap-3">
-      <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy}
+      <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy} onCopied={onCopied}
         runtimes={runtimes} models={models} sampleModel={sampleModel} />
       {children}
       <div className="grid min-w-0 gap-1.5">
         <span className={FIELD_LABEL}>{t("dashboard.connectDialog.baseUrl")}</span>
         <div className={FIELD_BOX}>
           <code className="min-w-0 flex-1 break-all text-xs leading-5">{baseUrl || "-"}</code>
-          <CopyButton value={busy ? "" : baseUrl} t={t} onCopied={() => recordShareOnboarding(shareId, "address_copied")} />
+          <CopyButton value={busy ? "" : baseUrl} t={t} onCopied={() => {
+            recordShareOnboarding(shareId, "address_copied");
+            onCopied?.();
+          }} />
         </div>
         {hint && <p className="text-xs leading-5 text-slate-500">{hint}</p>}
       </div>

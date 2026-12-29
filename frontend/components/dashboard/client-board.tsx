@@ -614,7 +614,7 @@ export function ClientBoard({
   const [selectedClientId, setSelectedClientId] = React.useState("");
   const [selectedShareId, setSelectedShareId] = React.useState("");
   const [editingShare, setEditingShare] = React.useState<ShareView | null>(null);
-  const [connectShare, setConnectShare] = React.useState<{ shareId: string; image?: import("@/lib/share-onboarding").ImageTestIntent } | null>(null);
+  const [connectShare, setConnectShare] = React.useState<{ shareId: string; image?: import("@/lib/share-onboarding").ImageTestIntent; test?: boolean } | null>(null);
   const [subdomainChangeTargetId, setSubdomainChangeTargetId] = React.useState("");
   const [logClientId, setLogClientId] = React.useState("");
   const [filtersOpen, setFiltersOpen] = React.useState(false);
@@ -1386,7 +1386,8 @@ export function ClientBoard({
 
       {linkedShare && <FocusBar />}
       {showWorkspaces && (
-        <RentedWorkspaces model={{ ...workspaces, rows: workspaceRows }} clients={clientById} shares={visibleWorkspaceShares} connect={openConnectShare} />
+        <RentedWorkspaces model={{ ...workspaces, rows: workspaceRows }} clients={clientById} shares={visibleWorkspaceShares}
+          connect={(share, test) => setConnectShare({ shareId: share.shareId, test })} />
       )}
 
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4">
@@ -1667,6 +1668,8 @@ export function ClientBoard({
       />
       <ShareConnectDialog
         share={currentConnectShare}
+        initialTab={connectShare?.test ? "test" : "setup"}
+        clientLeaseId={workspaces.rows.find(row => row.shareIds?.includes(connectShareId))?.leaseId}
         autoImage={connectShare?.image}
         directApiUrl={routingShareById.get(connectShareId)?.directApiUrl}
         open={!!currentConnectShare && canConnectShare(currentConnectShare)}

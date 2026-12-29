@@ -1,7 +1,10 @@
 "use client";
 import { MaintenanceLine } from "@/components/market/maintenance";
 // Shared rental card for Client → Mine and the installation-specific dialog.
-import { canEnter, workspaceEntry, workspaceWindow } from "@/lib/client-workspace";
+import { canEnter, workspaceChanged, workspaceEntry, workspaceStep, workspaceWindow } from "@/lib/client-workspace";
+import { bindVisibleInterval } from "@/lib/visible-interval";
+import { useDashboardData } from "../dashboard-data";
+import { ShareConnectDialog } from "../share-connect-dialog";
 import { RentalDetailDrawer, useRentalDrawer } from "./rental-detail-drawer";
 import type { ClientRentalSummary } from "@/lib/client-rentals";
 import { clientTerminationHref } from "@/lib/client-termination";
@@ -11,7 +14,7 @@ import { canConnectShare } from "@/lib/share-onboarding";
 import { offline, type useRentedWorkspaces } from "./use-rented-workspaces";
 import * as React from "react";
 import { Button, toast } from "@heroui/react";
-import { Copy, ExternalLink, Loader2, Settings2, TriangleAlert } from "lucide-react";
+import { Check, Copy, ExternalLink, Loader2, Settings2, TriangleAlert } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useClientConsole } from "@/components/dashboard/client-console";
 import { ClientConsoleIcon } from "@/components/dashboard/client-ops-menu";
@@ -58,10 +61,28 @@ export function MyClientRentals(props: RentalsProps) {
   return actor ? <Rentals key={actor} {...props} /> : null;
 }
 
+type Connect = (share: ShareView, test?: boolean) => void;
+
+export function useWorkspaceConnect(rows: OnlineLease[]) {
+  const { data } = useDashboardData();
+  const clients = new Map(data?.clients.map(client => [client.installation.id, client]));
+  const shares = (data?.shares ?? []).filter(s => canConnectShare(s) && rows.some(row => row.shareIds?.includes(s.shareId)));
+  const [target, setTarget] = React.useState<{ id: string; test?: boolean }>();
+  const share = shares.find(s => s.shareId === target?.id);
+  const connect: Connect = (item, test) => setTarget({ id: item.shareId, test });
+  const dialog = share && <ShareConnectDialog share={share} open initialTab={target?.test ? "test" : "setup"}
+    clientLeaseId={rows.find(row => row.shareIds?.includes(share.shareId))?.leaseId}
+    onOpenChange={open => { if (!open) setTarget(undefined); }} />;
+  return { clients, shares, connect, dialog };
+}
+
 function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installationId, onLoaded }: RentalsProps) {
   const { t } = useLocaleText();
   const [error, setError] = React.useState(false);
   const [leases, setLeases] = React.useState<OnlineLease[] | null>(null);
+  const { openConsole } = useClientConsole();
+  const { clients, shares, connect, dialog } = useWorkspaceConnect(leases ?? []);
+  const settingUp = leases?.some(lease => lease.setup && !lease.setup.called);
   const [local, bump] = React.useReducer((n: number) => n + 1, 0);
   const [afterTrial, setAfterTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const onLoadedRef = React.useRef(onLoaded);
@@ -80,18 +101,14 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
           onLoadedRef.current?.(next.length);
         })
         .catch(() => { if (!control.signal.aborted) { setError(true); onLoadedRef.current?.(null); } });
-    read();
-    const poll = () => {
-      if (document.visibilityState === "visible") read();
-    };
-    const timer = window.setInterval(poll, CLIENT_MARKET_POLL_MS);
-    document.addEventListener("visibilitychange", poll);
+    const stop = bindVisibleInterval(read, settingUp ? 5000 : CLIENT_MARKET_POLL_MS);
+    window.addEventListener(workspaceChanged, bump);
     return () => {
       control.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", poll);
+      stop();
+      window.removeEventListener(workspaceChanged, bump);
     };
-  }, [revision, local, installationId]);
+  }, [revision, local, installationId, settingUp]);
   const scrolled = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (!highlightId || scrolled.current === highlightId) return;
@@ -115,6 +132,10 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
           <RentalCard
             key={lease.leaseId}
             lease={lease}
+            openConsole={openConsole}
+            disconnected={offline(lease, clients)}
+            shares={shares}
+            connect={connect}
             onEnter={onEnter}
             highlighted={lease.leaseId === highlightId}
             onChanged={bump}
@@ -124,12 +145,13 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
         ))}
       </div>
       <ClientAfterTrialDialog target={afterTrial} onClose={() => setAfterTrial(null)} onChanged={bump} />
+      {dialog}
     </section>
   );
 }
 
-function RentalCard({
-  onEnter, board, lease,
+export function RentalCard({
+  onEnter, board, lease, openConsole, disconnected, shares, connect,
   highlighted,
   onChanged,
   onAfterTrial,
@@ -137,14 +159,25 @@ function RentalCard({
 }: {
   lease: OnlineLease;
   onEnter?: () => void;
-  board?: { attention?: ClientRentalSummary["attention"]; manage: () => void; offline: boolean; shares: ShareView[]; connect: (s: ShareView) => void };
+  board?: { attention?: ClientRentalSummary["attention"]; manage: () => void };
+  openConsole: ReturnType<typeof useClientConsole>["openConsole"];
+  disconnected: boolean;
+  shares: ShareView[];
+  connect: Connect;
   highlighted: boolean;
   onChanged: () => void;
   onAfterTrial: (target: ClientAfterTrialTarget) => void;
   onTerminationOpen: (id: string) => void;
 }) {
   const { locale, t } = useLocaleText();
-  const { openConsole } = useClientConsole();
+  const step = workspaceStep(lease, disconnected);
+  const called = lease.setup?.called;
+  const previous = React.useRef(called);
+  React.useEffect(() => {
+    if (previous.current === false && called) toast.success(t("workspace.connected"));
+    previous.current = called;
+  }, [called, t]);
+  const items = (lease.shareIds ?? []).flatMap(id => shares.find(s => s.shareId === id && canConnectShare(s)) ?? []);
   const name = clientDisplayName({ title: lease.title, label: lease.alias });
   const ready = canEnter(lease);
   const active = lease.state === "active";
@@ -162,7 +195,7 @@ function RentalCard({
     : outage ? t(trial ? "clientMarket.outage.trial" : outage.continuousSeconds >= 3600 ? "clientMarket.outage.down" : "clientMarket.outage.recent", {
       duration: outageDuration(outage.continuousSeconds, locale),
     })
-    : board?.offline && active ? t("workspace.offline")
+    : disconnected && active ? t("workspace.offline")
     : active && !ready ? t("lease.unavailable")
     : reclaimAt
     ? t("clientMarket.mine.status.reclaim", { date: date(reclaimAt) })
@@ -175,7 +208,7 @@ function RentalCard({
           : trial
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
-  const tone = outage || reclaimAt || leaving || (active && (!ready || board?.offline)) ? "attention" : starting ? "pending" : "good";
+  const tone = outage || reclaimAt || leaving || (active && (!ready || disconnected)) ? "attention" : starting ? "pending" : "good";
   // The status line already shows the trial time left and that a rental is ending.
   const leaseTerm = clientLeaseTerm(lease);
   const term = leaseTerm?.labelKey === "clientMarket.term.trial" || leaseTerm?.labelKey === "clientMarket.term.ending"
@@ -216,6 +249,8 @@ function RentalCard({
           {lease.cyclePriceMinor > 0 ? <span className="text-[11px] font-normal text-muted-foreground">{t("online.perMonth")}</span> : null}
         </strong>
       </header>
+      {step && <WorkspaceSetup step={step} share={items[0]} connect={connect}
+        add={() => { onEnter?.(); openConsole(workspaceWindow(lease, true)); }} />}
       <MaintenanceLine plan={lease.maintenance} />
 
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
@@ -279,12 +314,12 @@ function RentalCard({
       ) : null}
 
       {board?.attention && board.attention !== "none" && <p className="text-xs text-amber-800">{t(`rentalAudit.attention.${board.attention}`)}</p>}
-      {board && active && ready && <WorkspaceSetup lease={lease} shares={board.shares} connect={board.connect} />}
+      {board && active && ready && <WorkspaceLinks lease={lease} items={step === "connect" ? items.slice(1) : items} connect={connect} />}
       <footer className="flex min-w-0 flex-wrap items-center gap-2 border-t border-slate-200 pt-3 mt-auto">
-        {ready && !board?.offline ? (
+        {ready && !disconnected ? (
           <Button
             size="sm"
-            variant="primary"
+            variant={step ? "outline" : "primary"}
             className={cn("h-9", board && "flex-1")}
             onPress={() => { onEnter?.(); openConsole(workspaceWindow(lease)); }}
           >
@@ -348,15 +383,38 @@ function EgressIp({ lease }: { lease: OnlineLease }) {
   );
 }
 
-function WorkspaceSetup({ lease, shares, connect }: {
-  lease: OnlineLease; shares: ShareView[]; connect: (s: ShareView) => void;
+function WorkspaceSetup({ step, share, connect, add }: {
+  step: NonNullable<ReturnType<typeof workspaceStep>>; share?: ShareView; connect: Connect; add: () => void;
+}) {
+  const { t } = useLocaleText();
+  const current = step === "test" ? 2 : step === "connect" ? 1 : 0;
+  const labels = [t("workspace.account"), t("workspace.tool"), t(step === "test" ? "workspace.waitCall" : "workspace.firstCall")];
+  return <ol aria-live="polite" className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 p-2.5 text-xs">
+    {labels.map((label, index) => (
+      <li key={index} aria-current={index === current ? "step" : undefined}
+        className={cn("flex min-w-0 flex-wrap items-center gap-2", index < current ? "text-slate-500" : index === current && "font-semibold text-slate-900")}>
+        {index < current ? <Check className="size-4 shrink-0" aria-label={t("workspace.done")} /> :
+          <span aria-hidden className="w-4 text-center tabular-nums">{index + 1}</span>}
+        <span className="min-w-0 flex-1 basis-28">{label}</span>
+        {index === current && (step === "pending" ? (
+          <span role="status" className="flex items-center gap-1 font-normal"><Loader2 aria-hidden className="size-3.5 motion-safe:animate-spin" />{t("workspace.generating")}</span>
+        ) : (
+          <Button size="sm" className="h-9 max-w-full" variant={step === "test" ? "outline" : "primary"}
+            isDisabled={step !== "add" && (!share || shareOperationalSummary(share).state === "disabled")}
+            onPress={() => step === "add" ? add() : share && connect(share, step === "test")}>
+            {t(step === "add" ? "workspace.add" : step === "connect" ? "dashboard.connect" : "dashboard.connectDialog.goTest")}
+          </Button>
+        ))}
+      </li>
+    ))}
+  </ol>;
+}
+
+function WorkspaceLinks({ lease, items, connect }: {
+  lease: OnlineLease; items: ShareView[]; connect: Connect;
 }) {
   const { t } = useLocaleText();
   const [all, setAll] = React.useState(false);
-  const [hide, setHide] = React.useState(() => {
-    try { return localStorage.getItem("workspace-guide:" + lease.leaseId) === "hide"; } catch { return false; }
-  });
-  const items = shares.filter(s => lease.shareIds?.includes(s.shareId) && canConnectShare(s));
   return <div className="grid min-w-0 gap-2 rounded-lg bg-slate-50 p-2.5 text-xs">
     <div className="flex min-w-0 items-center gap-1 border-b border-slate-200 pb-2">
       <a href={workspaceEntry(lease.leaseId)} target="_blank" rel="noopener noreferrer"
@@ -380,24 +438,17 @@ function WorkspaceSetup({ lease, shares, connect }: {
           onPress={() => connect(share)}>{t("dashboard.connect")}</Button>
       </div>)}
       {items.length > 2 && <Button variant="ghost" size="sm" onPress={() => setAll(!all)}>{t(all ? "workspace.less" : "workspace.more", { count: items.length })}</Button>}
-    </> : lease.shareIds?.length || lease.shareUrl ? <p role="status">{t("workspace.sync")}</p> :
-      <details open={!hide} onToggle={event => {
-        const closed = !event.currentTarget.open;
-        setHide(closed);
-        try { localStorage.setItem("workspace-guide:" + lease.leaseId, closed ? "hide" : "show"); } catch { /* optional */ }
-      }}>
-        <summary className={cn("cursor-pointer rounded py-1 font-semibold text-slate-800", focusRing)}>{t("workspace.guide")}</summary>
-        <p className="mt-1 leading-5 text-muted-foreground">{t("workspace.setup")}</p>
-      </details>}
+    </> : !lease.setup && <p className="leading-5 text-muted-foreground">{t(lease.shareIds?.length || lease.shareUrl ? "workspace.sync" : "workspace.setup")}</p>}
   </div>;
 }
 
 export function RentedWorkspaces({ model, clients, shares, connect, market }: {
   market?: { index?: ClientRentalSummary[]; missing: ClientRentalSummary[]; onChanged: () => void };
   model: ReturnType<typeof useRentedWorkspaces>; clients: Map<string, DashboardClient>;
-  shares: ShareView[]; connect: (s: ShareView) => void;
+  shares: ShareView[]; connect: Connect;
 }) {
   const { t } = useLocaleText();
+  const { openConsole } = useClientConsole();
   const [trial, setTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const { pending, rows, retry, cancel, highlight } = model;
   const id = pending || highlight;
@@ -437,7 +488,8 @@ export function RentedWorkspaces({ model, clients, shares, connect, market }: {
         <Button variant="outline" className="h-9" onPress={() => drawer.open(row.id)}>{t("clientRentals.manage")}</Button>
       </article>)}
       {rows.map(lease => <RentalCard key={lease.leaseId} lease={lease} highlighted={id === lease.leaseId}
-        board={{ shares, connect, attention: byLease.get(lease.leaseId)?.attention, manage: () => manage(lease.leaseId), offline: offline(lease, clients) }} onEnter={cancel}
+        board={{ attention: byLease.get(lease.leaseId)?.attention, manage: () => manage(lease.leaseId) }} onEnter={cancel}
+        openConsole={openConsole} disconnected={offline(lease, clients)} shares={shares} connect={connect}
         onChanged={retry} onAfterTrial={setTrial} onTerminationOpen={key => location.assign(clientTerminationHref(key))} />)}
     </div>
     {drawer.id && <RentalDetailDrawer key={drawer.id} id={drawer.id} onClose={drawer.close}

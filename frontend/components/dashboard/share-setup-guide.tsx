@@ -11,7 +11,8 @@ import { CORE_SHARE_APPS } from "@/lib/share-app";
 import { shareSetupOrigin } from "@/lib/share-onboarding";
 import type { ShareAppRuntimes } from "@/lib/types";
 
-export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, credentials, loading }: {
+export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, credentials, loading, onCopied }: {
+  onCopied?: () => void;
   apps: readonly string[];
   baseUrl: string;
   runtimes?: ShareAppRuntimes;
@@ -47,9 +48,9 @@ export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, 
         baseUrl={origin} model={model}
         api={apiOf(app)!} apis={supported.map((id) => apiOf(id)!)}
         setApi={(api) => { setApi(api); select(""); }}
-        share={{ loading, keyFor: name => ({
+        share={{ loading, onCopied, keyFor: name => ({
           secret: credentials.secret?.tool === name ? credentials.secret.value : undefined,
-          field: <ToolKey key={credentials.actor + name} name={name} credentials={credentials} />,
+          field: <ToolKey key={credentials.actor + name} name={name} credentials={credentials} onCopied={onCopied} />,
         }), sampleModel: sampleModel ?? (probe && serves(runtime?.modelPolicy, probe) ? probe : null) }}
       />
     </section>

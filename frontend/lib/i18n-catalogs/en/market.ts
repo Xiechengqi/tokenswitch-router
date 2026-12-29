@@ -107,7 +107,6 @@ export default {
  "lease.trial": "Free trial · {duration}",
  "lease.unavailable": "This workspace is unavailable for the current Router account.",
  "lease.unlistFirst": "Unlist the Client before changing this setting.",
- "lease.usage": "Add a Provider and create a Share. Use the Share address {host} in your CLI.",
  "maintenance.active": "Maintenance in progress until {end}",
  "maintenance.addTime": "Extra time",
  "maintenance.cancel": "Cancel maintenance",

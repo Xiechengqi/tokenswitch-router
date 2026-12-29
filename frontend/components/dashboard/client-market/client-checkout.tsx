@@ -414,6 +414,7 @@ export function useClientCheckout({
                 {trialChoice ? (
                   <fieldset className="grid gap-2" disabled={locked}>
                     <legend className="mb-2 text-xs font-medium text-muted-foreground">{t("clientMarket.checkout.mode")}</legend>
+                    <p className="text-xs leading-5 text-slate-700">{t("workspace.trialStart")}</p>
                     <div className="grid grid-cols-2 gap-2">
                       {([
                         ["end", t("clientMarket.checkout.trialOnly"), t("clientMarket.checkout.trialOnlyHint", { duration: trialLength })],

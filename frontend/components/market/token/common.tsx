@@ -615,6 +615,7 @@ export function Risk({ children, more }: { children: React.ReactNode; more: Reac
 }
 export function CopyValue({
   label,
+  onCopied,
   hideLabel = false,
   value,
   secret,
@@ -624,6 +625,7 @@ export function CopyValue({
   label: string;
   /** The label is already next to the box. */
   hideLabel?: boolean;
+  onCopied?: () => void;
   value: string;
   secret?: "hidden" | "visible";
   /** Shown instead of the value until a copy fails and the reader needs the real one. */
@@ -668,6 +670,7 @@ export function CopyValue({
           onPress={async () => {
             try {
               await navigator.clipboard.writeText(value);
+              onCopied?.();
               setError(false);
               setCopied(true);
               setTimeout(() => setCopied(false), 2000);

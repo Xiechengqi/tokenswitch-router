@@ -6,10 +6,44 @@ import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { blockedAiServices, hasAiReach, matchesAiReach, type ClientAiReach } from "@/lib/client-ai-reach";
 import { interpolate, messages } from "@/lib/i18n-all";
 import { ClientAiReachStatus } from "./client-ai-reach";
+import { RentalCard } from "./my-rentals";
+import type { OnlineLease } from "@/lib/online-client-market";
+import type { ShareView } from "@/lib/types";
 
 const ok = { state: "ok", checkedAt: 1_790_000_000 } as const;
 const blocked = { state: "blocked", checkedAt: 1_790_003_600 } as const;
 const unknown = { state: "unknown", checkedAt: null } as const;
+
+test("rental cards have a single next step even when renewal is due", () => {
+  const empty = { account: false, pending: false, connected: false, called: false };
+  const card = (setup?: OnlineLease["setup"], patch: Partial<OnlineLease> = {}, disconnected = false) => {
+    const lease = { leaseId: "lease", alias: "tenant", clientUrl: "https://tenant.test", state: "active",
+      cyclePriceMinor: 100, contractId: "contract", contractStatus: "active", endingAt: Math.floor(Date.now() / 1000) + 3600,
+      shareIds: setup?.account ? ["first", "second"] : [], setup, ...patch } as OnlineLease;
+    const shares = ["second", "first"].map(shareId => ({ shareId, shareName: shareId, canConnect: true,
+      shareStatus: "active", isOnline: true } as ShareView));
+    const noop = () => {};
+    const html = renderToStaticMarkup(<LocaleProvider><RentalCard lease={lease} highlighted={false} board={{ manage: noop }}
+      shares={shares} connect={noop} openConsole={noop} disconnected={disconnected}
+      onChanged={noop} onTerminationOpen={noop} onAfterTrial={noop} /></LocaleProvider>);
+    assert.ok((html.match(/button--primary/g) ?? []).length <= 1);
+    return html;
+  };
+  const account = { ...empty, account: true };
+  const connected = { ...account, connected: true };
+  assert.match(card(empty, { selfRental: true }), /aria-current="step".*button--primary.*Add account/);
+  assert.match(card({ ...empty, pending: true }), /Creating your API URL/);
+  assert.match(card(account), /aria-current="step".*button--primary.*API &amp; Key.*second/);
+  const waiting = card(connected);
+  assert.match(waiting, /Waiting for your first call.*button--outline.*Test connection/);
+  assert.doesNotMatch(waiting, /button--primary/);
+  const done = card({ ...connected, called: true });
+  assert.match(done, /button--primary.*Open workspace/);
+  for (const html of [done, card(), card(empty, {}, true), card(empty, { state: "ending" }),
+    card(empty, { reclaimEffectiveAt: 1 }), card(empty, { cutoffAt: 1 })]) {
+    assert.doesNotMatch(html, /aria-current="step"|Add a model account/);
+  }
+});
 
 function renderReach(reach?: ClientAiReach, mode?: React.ComponentProps<typeof ClientAiReachStatus>["mode"]) {
   return renderToStaticMarkup(<LocaleProvider><ClientAiReachStatus reach={reach} mode={mode} /></LocaleProvider>);

@@ -1481,6 +1481,96 @@ mod tests {
     }
 
     #[test]
+    fn first_call_is_scoped_to_the_active_tenant_and_cached_with_or_without_copy() {
+        for copied in [false, true] {
+            let c = crate::test_support::database().unwrap();
+            let tx = c.transaction().unwrap();
+            listed(&tx);
+            let buyer = actor("alpha");
+            commit_quote(&tx, &offer(&tx, &buyer), &buyer, false).unwrap();
+            let rental = current(&tx, "physical").unwrap().unwrap();
+            let config = crate::store::tests::test_config("first-call");
+            let query = LeaseListQuery {
+                current: true,
+                focus: None,
+                lease_id: None,
+            };
+            let card = || {
+                buyer_leases(&tx, &config, "alpha", &query)
+                    .unwrap()
+                    .remove(0)
+            };
+            let check = |account: bool, connected: bool, called: bool, pending: bool| {
+                assert_eq!(
+                    card()["setup"],
+                    json!({ "account": account, "connected": connected,
+                    "called": called, "pending": pending })
+                );
+            };
+            let record = |who, event| record_onboarding(&tx, who, &rental.id, event).unwrap();
+            assert!(card().get("setup").is_none());
+            let start = stamp();
+            assert!(apply_status(&tx, "physical", 2, &status(2, Some(&rental)), start).unwrap());
+            record("alpha", "connected"); // No binding yet.
+            record("beta", "provider");
+            check(false, false, false, false);
+            if copied {
+                record("alpha", "provider");
+                check(false, false, false, true);
+            }
+            tx.execute(
+                "INSERT INTO online_client_share_bindings VALUES('mine',?1),('second',?1)",
+                params![rental.id],
+            )
+            .unwrap();
+            record("beta", "connected");
+            assert!(record_onboarding(&tx, "alpha", &rental.id, "called").is_err());
+            check(true, false, false, false);
+            if copied {
+                record("alpha", "connected");
+                check(true, true, false, false);
+            }
+
+            let log = |share: &str, email: &str, code: i64, health: i64, at: i64| {
+                tx.execute("INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,
+                    provider_id,provider_name,app_type,model,request_model,user_email,status_code,is_health_check,
+                    created_at,latency_ms,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,is_streaming)
+                    VALUES(?1,'physical',?2,'test','p','test','codex','m','m',?3,?4,?5,?6,1,0,0,0,0,0)",
+                    params![Uuid::new_v4().to_string(), share, email, code, health, at]).unwrap();
+            };
+            log("other", &buyer.email, 200, 0, start + 1);
+            log("mine", "beta@example.org", 200, 0, start + 1);
+            log("mine", &buyer.email, 200, 1, start + 1);
+            log("mine", &buyer.email, 200, 0, start - 1);
+            log("mine", &buyer.email, 403, 0, start + 1);
+            check(true, copied, false, false);
+            log("second", &buyer.email, 201, 0, start + 2);
+            check(true, true, true, false);
+            // A read of any log status now errors. Cached calls must skip the subquery.
+            tx.execute_batch("CREATE TEMP VIEW share_request_logs AS SELECT share_id,user_email,
+                created_at,is_health_check,json('invalid') AS status_code FROM main.share_request_logs;").unwrap();
+            check(true, true, true, false);
+            tx.execute(
+                "UPDATE online_client_leases SET state='ending',cutoff_at=unixepoch()",
+                [],
+            )
+            .unwrap();
+            record("alpha", "load_failed");
+            assert!(card().get("setup").is_none());
+            assert_eq!(
+                tx.query_row(
+                    "SELECT count(*) FROM client_rental_onboarding
+                WHERE event IN ('called','load_failed')",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
     fn checkout_replay_and_fencing_preserve_workspace_identity_until_cleanup() {
         let c = crate::test_support::database().unwrap();
         let tx = c.transaction().unwrap();

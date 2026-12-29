@@ -28,7 +28,7 @@ export function SetupGuide({
   secret?: string;
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
-  share?: { loading: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
+  share?: { loading: boolean; onCopied?: () => void; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
 }) {
   const w = useWords();
   const { t } = useLocaleText();
@@ -122,6 +122,7 @@ export function SetupGuide({
                   : w("写入 ", "Add to ") + step.target)
               }
               value={step.code}
+              onCopied={step.code.includes(baseUrl) || (secret && step.code.includes(secret)) ? share?.onCopied : undefined}
               masked={step.masked}
               disabled={!!share && (share.loading || !secret)}
             />

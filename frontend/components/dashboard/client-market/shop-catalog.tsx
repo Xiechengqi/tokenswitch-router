@@ -376,7 +376,7 @@ function ClientDetailDrawer({
             {listing ? (
               <div className="grid gap-6">
                 <p className="text-sm leading-6 text-muted-foreground">
-                  {t("workspace.setup")} <a className="text-accent hover:underline" href="/share-market/">{t("workspace.direct")}</a>
+                  {t("workspace.setup")}<a className="block text-accent hover:underline" href="/share-market/">{t("workspace.direct")}</a>
                 </p>
                 <section className={section}>
                   <div className="flex min-w-0 items-center gap-1">
@@ -419,6 +419,7 @@ function ClientDetailDrawer({
                 <strong className="text-lg tabular-nums">{terms.price}</strong>
                 {terms.monthly ? <span className="text-xs text-muted-foreground">{t("online.perMonth")}</span> : null}
                 {terms.term ? <p className="text-xs text-muted-foreground">{terms.term}</p> : null}
+                {terms.monthly && listing.trialHours > 0 && <p className="text-xs leading-5 text-slate-700">{t("workspace.trialStart")}</p>}
               </div>
               <ClientOfferAction listing={listing} authenticated={authenticated} busy={busy} onRent={() => onRent(listing)} />
             </div>

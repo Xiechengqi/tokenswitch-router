@@ -3,7 +3,7 @@
 import * as React from "react";
 import { useClientConsole } from "../client-console";
 import { clientOperationalSummary } from "../operational-status";
-import { canEnter, workspaceIntent, workspaceRequested, workspaceWindow } from "@/lib/client-workspace";
+import { canEnter, workspaceChanged, workspaceIntent, workspaceRequested, workspaceWindow } from "@/lib/client-workspace";
 import { getCurrentOnlineLeases, getOnlineLease, type OnlineLease } from "@/lib/online-client-market";
 import { ApiError } from "@/lib/api";
 import { useLoginContextKey } from "@/lib/use-login-context";
@@ -56,6 +56,7 @@ export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Ma
   }, [enabled, login, cancel, catalog]);
 
   const activating = mine && snapshot?.login === login && snapshot.rows.some(row => row.state === "starting");
+  const settingUp = mine && snapshot?.login === login && snapshot.rows.some(row => row.setup && !row.setup.called);
   React.useEffect(() => {
     if (!enabled) { setSnapshot(undefined); return; }
     const controller = new AbortController();
@@ -83,10 +84,16 @@ export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Ma
       } finally { busy = false; }
     }
     void load();
-    const timer = window.setInterval(load, activating ? 4000 : mine || catalog ? CLIENT_MARKET_POLL_MS : 60_000);
+    const timer = window.setInterval(load, activating ? 4000 : settingUp ? 5000 : mine || catalog ? CLIENT_MARKET_POLL_MS : 60_000);
+    window.addEventListener(workspaceChanged, retry);
     document.addEventListener("visibilitychange", load);
-    return () => { controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", load); };
-  }, [enabled, login, revision, mine, focus, activating, catalog, catalogRevision]);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+      window.removeEventListener(workspaceChanged, retry);
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, [enabled, login, revision, mine, focus, activating, settingUp, catalog, catalogRevision]);
 
   React.useEffect(() => {
     if (!focus || !mine) return;

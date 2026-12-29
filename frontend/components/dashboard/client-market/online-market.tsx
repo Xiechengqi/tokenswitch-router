@@ -4,10 +4,8 @@ import { useLoginContextKey } from "@/lib/use-login-context";
 import { useRentedWorkspaces } from "./use-rented-workspaces";
 import type { ClientRentalSummary } from "@/lib/client-rentals";
 import { ClientRentalHistory } from "./rental-records";
-import { RentedWorkspaces } from "./my-rentals";
-import { DashboardDataProvider, useDashboardData } from "../dashboard-data";
-import { ShareConnectDialog } from "../share-connect-dialog";
-import { canConnectShare } from "@/lib/share-onboarding";
+import { RentedWorkspaces, useWorkspaceConnect } from "./my-rentals";
+import { DashboardDataProvider } from "../dashboard-data";
 import type { DashboardClient } from "@/lib/types";
 
 import * as React from "react";
@@ -272,12 +270,13 @@ function OnlineMarketView({
     ? params.get("scope") === "mine"
     : !explicitBrowse && rememberedMine);
   const [recent, setRecent] = React.useState("");
+  const rentals = useRentedWorkspaces(authenticated && view === "catalog", mine, noClients, reloadVersion);
+  const recentState = rentals.rows.find(row => row.leaseId === recent)?.state;
   React.useEffect(() => {
-    if (!recent) return;
+    if (!recent || recentState === "starting") return;
     const timer = setTimeout(() => setRecent(""), 8000);
     return () => clearTimeout(timer);
-  }, [recent]);
-  const rentals = useRentedWorkspaces(authenticated && view === "catalog", mine, noClients, reloadVersion);
+  }, [recent, recentState]);
   const rentedIds = new Set(rentals.rows.map(lease => lease.installationId));
   const [index, setIndex] = React.useState<ClientRentalSummary[]>();
   // The workspace API keeps leases during cleanup. Personal history already
@@ -422,21 +421,17 @@ function MarketWorkspaces({ model, recent, missing, index, onChanged }: {
   recent: string;
 }) {
   const { t } = useLocaleText();
-  const { data } = useDashboardData();
-  const [connectId, setConnectId] = React.useState("");
-  const clients = new Map(data?.clients.map(client => [client.installation.id, client]));
-  const shares = (data?.shares ?? []).filter(share => canConnectShare(share) && model.rows.some(row => row.shareIds?.includes(share.shareId)));
-  const connect = shares.find(share => share.shareId === connectId) ?? null;
+  const { clients, shares, connect, dialog } = useWorkspaceConnect(model.rows);
   const attention = new Set(index?.filter(row => row.attention !== "none").map(row => row.installationId));
   const rank = (id: string) => attention.has(id) ? 2 : Number(id === recent);
   const rows = model.rows.slice().sort((a, b) => rank(b.leaseId) - rank(a.leaseId));
   const empty = !rows.length && !missing.length && !model.loading && !model.failed && !!index;
   return <>
     <RentedWorkspaces market={{ missing, index, onChanged }} model={{ ...model, rows, highlight: recent }} clients={clients}
-      shares={shares} connect={item => setConnectId(item.shareId)} />
+      shares={shares} connect={connect} />
     {empty && <p role="status" className="rounded-md border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-600">
       {t(recent ? "common.loading" : "clientMarket.mine.none")}
     </p>}
-    <ShareConnectDialog share={connect} open={!!connect} onOpenChange={open => { if (!open) setConnectId(""); }} />
+    {dialog}
   </>;
 }

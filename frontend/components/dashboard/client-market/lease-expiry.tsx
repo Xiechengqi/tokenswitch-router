@@ -50,7 +50,7 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer }: {
     <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-950">
       <p role="status" className="min-w-0 basis-full font-medium leading-5 sm:grow sm:basis-auto">{t("clientMarket.expiry.warning", { when })}</p>
       {!reclaimEffectiveAt && contractId && (continueTrial || contractStatus === "active") && (
-        <Button ref={renew} size="sm" variant="primary" className={button} isDisabled={!!busy} isPending={busy === "renew"}
+        <Button ref={renew} size="sm" variant={drawer ? "primary" : "outline"} className={button} isDisabled={!!busy} isPending={busy === "renew"}
           onPress={continueTrial ?? (() => void run("renew"))}>
           {t(continueTrial ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew")}
         </Button>

@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { onlineRequest } from "@/lib/online-client-market";
+import { recordWorkspaceEvent } from "@/lib/client-workspace";
 import { authFetch, readAuthState } from "@/lib/auth";
 import { loginContextKey } from "@/lib/password-auth";
 import type { ConsoleWindowKind } from "./client-console-manager";
@@ -33,7 +33,7 @@ export function useClientFrame(
     const milestone = (event: "ready" | "provider" | "load_failed") => {
       if (!current() || !report || milestones.has(event)) return;
       milestones.add(event);
-      void onlineRequest("leases/" + encodeURIComponent(clientId) + "/onboarding", "POST", { event }).catch(() => {});
+      recordWorkspaceEvent(clientId, event);
     };
     const fail = () => {
       if (!current()) return;

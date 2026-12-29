@@ -2203,7 +2203,7 @@ struct Onboarding {
 
 fn record_onboarding(c: &Connection, buyer: &str, id: &str, event: &str) -> Result<(), AppError> {
     use crate::store::client_web_sessions::WORKSPACE_ACCESS;
-    if !matches!(event, "ready" | "provider" | "load_failed") {
+    if !matches!(event, "ready" | "provider" | "load_failed" | "connected") {
         return Err(conflict("unknown workspace milestone"));
     }
     c.execute(
@@ -2212,7 +2212,8 @@ fn record_onboarding(c: &Connection, buyer: &str, id: &str, event: &str) -> Resu
             SELECT r.id,?3,unixepoch() FROM online_client_leases r
             JOIN online_client_listings l USING(installation_id)
             JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
-            WHERE r.id=?1 AND r.buyer_id=?2 AND {WORKSPACE_ACCESS}"
+            WHERE r.id=?1 AND r.buyer_id=?2 AND {WORKSPACE_ACCESS}
+              AND (?3!='connected' OR EXISTS(SELECT 1 FROM online_client_share_bindings WHERE lease_id=r.id))"
         ),
         params![id, buyer, event],
     )
@@ -2268,17 +2269,32 @@ fn buyer_leases(
         coalesce(i.last_seen_ip!=l.egress_ip,0),
         {LEASE_TERM_COLUMNS},
         EXISTS(SELECT 1 FROM public_hosts p WHERE p.label=r.alias AND p.subject_id=r.id AND {WORKSPACE_ACCESS}),
-        (SELECT json_group_array(b.share_id) FROM online_client_share_bindings b JOIN shares s ON s.share_id=b.share_id
-          WHERE b.lease_id=r.id AND r.state='active' AND r.cutoff_at IS NULL),
+        (SELECT json_group_array(share_id) FROM (
+          SELECT b.share_id FROM online_client_share_bindings b JOIN shares s ON s.share_id=b.share_id
+          WHERE b.lease_id=r.id AND r.state='active' AND r.cutoff_at IS NULL ORDER BY s.created_at,b.share_id)),
         CASE WHEN r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL THEN l.check_json END,
-        {ending_at}
+        {ending_at},
+        CASE WHEN r.state='active' AND r.cutoff_at IS NULL AND r.released_at IS NULL THEN
+          CASE WHEN called.lease_id IS NOT NULL THEN 1 ELSE EXISTS(
+            SELECT 1 FROM online_client_share_bindings b CROSS JOIN share_request_logs log
+            WHERE b.lease_id=r.id AND log.share_id=b.share_id AND log.user_email=r.tenant_email COLLATE NOCASE
+              AND log.created_at>r.activated_at AND log.is_health_check=0 AND log.status_code BETWEEN 200 AND 299
+            LIMIT 1
+          ) END
+        END,
+        called.lease_id IS NOT NULL,
+        EXISTS(SELECT 1 FROM online_client_share_bindings WHERE lease_id=r.id),
+        EXISTS(SELECT 1 FROM client_rental_onboarding WHERE lease_id=r.id AND event='connected'),
+        EXISTS(SELECT 1 FROM client_rental_onboarding WHERE lease_id=r.id AND event='provider')
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
+        LEFT JOIN client_rental_onboarding called ON called.lease_id=r.id AND called.event='called'
         {LEASE_TERM_JOINS}
         LEFT JOIN market_wallet_holds h ON h.id=c.activation_hold_id WHERE r.buyer_id=?1
         AND (NOT ?2 OR r.released_at IS NULL OR r.id=?3)
         AND (?4 IS NULL OR r.id=?4)
         ORDER BY r.released_at IS NULL DESC,r.created_at DESC LIMIT CASE WHEN ?2 THEN -1 ELSE 200 END", ending_at=expiry::ENDING_AT)).market()?;
+    let mut first_calls = Vec::new();
     let mut rows = stmt
         .query_map(params![buyer_id, query.current, query.focus, query.lease_id], |r| {
             let alias: String = r.get(2)?;
@@ -2313,6 +2329,18 @@ fn buyer_leases(
                 "endingAt": r.get::<_,Option<i64>>(37)?,
                 "activationDeadline": r.get::<_, i64>(13)? + 600,
             });
+            if let Some(called) = r.get::<_,Option<bool>>(38)? {
+                if called && !r.get::<_,bool>(39)? {
+                    first_calls.push(r.get::<_,String>(0)?);
+                }
+                let account = called || r.get::<_,bool>(40)?;
+                lease["setup"] = json!({
+                    "account": account,
+                    "connected": called || r.get::<_,bool>(41)?,
+                    "called": called,
+                    "pending": !account && r.get::<_,bool>(42)?,
+                });
+            }
             // paidThrough, nextChargeAt, termEndsAt, endedAt, trialSecondsRemaining.
             if let (Some(fields), Ok(Value::Object(term))) = (
                 lease.as_object_mut(),
@@ -2325,6 +2353,16 @@ fn buyer_leases(
         .market()?
         .collect::<crate::db::Result<Vec<_>>>()
         .market()?;
+    if !first_calls.is_empty() {
+        c.execute(
+            "INSERT OR IGNORE INTO client_rental_onboarding(lease_id,event,occurred_at)
+             SELECT id,'called',unixepoch() FROM online_client_leases
+             WHERE id IN (SELECT value FROM json_each(?1)) AND buyer_id=?2
+               AND state='active' AND cutoff_at IS NULL AND released_at IS NULL",
+            params![json!(first_calls).to_string(), buyer_id],
+        )
+        .market()?;
+    }
     let now = stamp();
     for row in &mut rows {
         if row["state"] == "active"

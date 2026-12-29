@@ -1,7 +1,15 @@
-import type { OnlineLease } from "./online-client-market";
+import { onlineRequest, type OnlineLease } from "./online-client-market";
 import { DASHBOARD_CLIENTS_PATH } from "./dashboard-nav";
 
 export const workspaceRequested = "router-workspace-requested";
+export const workspaceChanged = "router-workspace-changed";
+
+export function recordWorkspaceEvent(id: string, event: "ready" | "provider" | "load_failed" | "connected") {
+  void onlineRequest("leases/" + encodeURIComponent(id) + "/onboarding", "POST", { event })
+    .then(() => {
+      if (event === "provider" || event === "connected") window.dispatchEvent(new Event(workspaceChanged));
+    }).catch(() => {});
+}
 
 export function workspaceHref(id: string) {
   return DASHBOARD_CLIENTS_PATH + "?" + new URLSearchParams({
@@ -35,6 +43,16 @@ export function canEnter(lease: OnlineLease) {
   } catch { return false; }
 }
 
-export function workspaceWindow(lease: OnlineLease) {
-  return { tenant: true, clientId: lease.leaseId, kind: "console" as const, url: lease.clientUrl, title: lease.alias };
+export function workspaceWindow(lease: OnlineLease, add = false) {
+  const target = new URL(lease.clientUrl);
+  if (add) target.searchParams.set("add", "1");
+  return { tenant: true, clientId: lease.leaseId, kind: "console" as const, url: add ? target.href : lease.clientUrl, title: lease.alias, reloadOnOpen: add };
+}
+
+export function workspaceStep(lease: OnlineLease, offline: boolean) {
+  const setup = lease.setup;
+  if (!setup || setup.called || !canEnter(lease) || offline || lease.outage?.startedAt != null ||
+      lease.reclaimed || lease.reclaimEffectiveAt != null) return;
+  if (!setup.account) return setup.pending ? "pending" : "add";
+  return setup.connected ? "test" : "connect";
 }

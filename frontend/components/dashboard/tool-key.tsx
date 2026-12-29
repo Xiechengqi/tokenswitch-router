@@ -9,7 +9,7 @@ import type { useShareConnectionToken } from "@/lib/use-share-connection-token";
 
 export type Credentials = ReturnType<typeof useShareConnectionToken>;
 
-export function ToolKey({ credentials: c, name }: { credentials: Credentials; name: string }) {
+export function ToolKey({ credentials: c, name, onCopied }: { credentials: Credentials; name: string; onCopied?: () => void }) {
   const { locale, t } = useLocaleText();
   const sentences = (...parts: string[]) => parts.join(locale === "zh-CN" ? "" : " ");
   const task = useAction();
@@ -28,10 +28,11 @@ export function ToolKey({ credentials: c, name }: { credentials: Credentials; na
       await navigator.clipboard.writeText(apiToken);
       setCopied(true);
       if (c.shareId) recordShareOnboarding(c.shareId, "key_copied");
+      onCopied?.();
     } catch { setCopied(false); }
   });
   if (secret?.created) return <div className="grid min-w-0 gap-1">
-    <CopyValue label={name + " · API Key"} value={secret.value} secret="visible" />
+    <CopyValue label={name + " · API Key"} value={secret.value} secret="visible" onCopied={onCopied} />
     <p role="status" className={muted}>{!task.busy && sentences(t(copied ? "account.apiKeys.copied" : "account.apiKeys.manual"), t("account.apiKeys.once"))}</p>
   </div>;
   const existing = paste || !!secret;
