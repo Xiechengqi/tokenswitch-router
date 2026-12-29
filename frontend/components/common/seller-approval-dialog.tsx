@@ -8,7 +8,6 @@ import {
   Send,
   ShieldCheck,
 } from "lucide-react";
-import { ProviderContactsList } from "@/components/common/provider-contacts";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, cancelMarketAccessRequest, createMarketAccessRequest } from "@/lib/api";
 import type { MessageKey } from "@/lib/i18n";
@@ -16,7 +15,6 @@ import type {
   MarketAccessRequest,
   MarketEligibility,
   MarketEligibilityStatus,
-  ProviderContact,
 } from "@/lib/types";
 
 const MARKET_ERROR_STATUS: Record<string, MarketEligibilityStatus> = {
@@ -49,7 +47,6 @@ export function MarketAccessDialog({
   product,
   ownerEmail,
   buyerEmail,
-  contacts,
   targetKind,
   targetId,
   currency,
@@ -62,7 +59,6 @@ export function MarketAccessDialog({
   product: "share" | "clientHost";
   ownerEmail: string;
   buyerEmail: string;
-  contacts?: ProviderContact[] | null;
   targetKind: "share_seat" | "client_host";
   targetId: string;
   currency?: string;
@@ -163,7 +159,6 @@ export function MarketAccessDialog({
                   <Mail className="h-4 w-4 shrink-0 text-slate-500" aria-hidden />
                   <span className="min-w-0 break-all">{ownerEmail}</span>
                 </a>
-                <ProviderContactsList contacts={contacts} />
               </div>
             ) : null}
           </Modal.Body>

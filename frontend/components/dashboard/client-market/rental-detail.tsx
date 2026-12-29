@@ -9,6 +9,7 @@ import * as React from "react";
 import { Button } from "@heroui/react";
 import { ChevronDown, Loader2, MessageCircle, TriangleAlert } from "lucide-react";
 import { useClientChat } from "@/components/chat/client-chat";
+import { ProviderContactButton } from "@/components/common/provider-contacts";
 import { InfoHint } from "@/components/common/info-hint";
 import { DetailRows } from "@/components/common/detail-rows";
 import { RecordDetailList } from "@/components/common/expandable-record-table";
@@ -17,6 +18,8 @@ import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { MarketWalletRenewalCard } from "@/components/dashboard/market-wallet-renewal-card";
 import { MarketServiceDisputeControl } from "@/components/dashboard/market-service-dispute-control";
 import { ApiError } from "@/lib/api";
+import { getOnlineLease, type OnlineLease } from "@/lib/online-client-market";
+import { leaseSeller } from "@/lib/seller-contact";
 import { outageDuration } from "@/lib/client-checkout";
 import { clientRentalLabel, getClientRentalDetail, CLIENT_RENTAL_MONEY_FIELDS,
   type ClientRentalRecord, type ClientRentalDetail } from "@/lib/client-rentals";
@@ -29,8 +32,9 @@ import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-af
 import { ClientEgressLine, useBilledTime } from "./online-shop";
 import { ClientAiReachStatus } from "./client-ai-reach";
 
-export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onForbidden }: {
+export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onForbidden, beforeChat }: {
   id: string; refreshKey: string; onChanged: () => void; onTerminationOpen: (id: string) => void; onForbidden: () => void;
+  beforeChat?: () => void;
 }) {
   const { locale, t } = useLocaleText();
   const { openChat } = useClientChat();
@@ -75,6 +79,19 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   }, [opening, live, load]);
   const changed = React.useCallback(() => { void load("refresh"); onChanged(); }, [load, onChanged]);
   const row = detail?.record;
+  // The audit record's installationId identifies the lease. Chat needs the physical Client.
+  const leaseId = row?.installationId;
+  const [lease, setLease] = React.useState<OnlineLease | null>();
+  React.useEffect(() => {
+    if (!leaseId) return;
+    const controller = new AbortController();
+    void getOnlineLease(leaseId, controller.signal).catch(() => null).then(value => {
+      if (!controller.signal.aborted) setLease(value);
+    });
+    return () => controller.abort();
+  }, [leaseId, row?.endedAt, refreshKey]);
+  const seller = leaseSeller(lease);
+  const chatId = lease?.installationId ?? leaseId;
   const rental = detail?.rental;
   const moves = useWorkspaceMoves([], rental?.leaseId);
   const moved = moves.data.moves.find(m => m.oldLeaseId === rental?.leaseId && !m.backup && m.state === "completed");
@@ -362,8 +379,11 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
             <p className="text-xs text-muted-foreground">
               {t(row.provenance === "historical_record" ? "rentalAudit.historical" : "rentalAudit.snapshot")}
             </p>
-            {row.installationId ? (
-              <Button size="sm" variant="ghost" onPress={() => void openChat(row.installationId!)}>
+            {seller ? <ProviderContactButton seller={seller} beforeChat={beforeChat} /> : chatId && lease !== undefined ? (
+              <Button size="sm" variant="ghost" className="h-9 !outline-offset-[-2px]" onPress={() => {
+                beforeChat?.();
+                void openChat(chatId);
+              }}>
                 <MessageCircle aria-hidden className="h-4 w-4" />
                 {t("clientTermination.chat")}
               </Button>

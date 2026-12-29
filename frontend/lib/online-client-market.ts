@@ -3,7 +3,7 @@ import type { ClientLeaseChange } from "./client-lease-change";
 import type { ClientAiReach } from "./client-ai-reach";
 import type { MessageKey } from "@/lib/i18n";
 import { authFetch, type AuthState } from "@/lib/auth";
-import type { MarketWalletQuoteFunding } from "@/lib/types";
+import type { MarketWalletQuoteFunding, ProviderContact } from "@/lib/types";
 
 export type ListingAvailability =
   | "available" | "occupied" | "share_in_use" | "paused" | "upgrade_required" | "offline" | "upgrading"
@@ -180,6 +180,7 @@ export type OnlineLease = {
   shareUrl?: string | null;
   selfRental?: boolean;
   sellerEmail?: string;
+  sellerContacts?: ProviderContact[];
   /** The seller's explanation, before and after the reclaim. */
   reclaimNote?: string | null;
   /** The rental ended because the seller reclaimed it. */

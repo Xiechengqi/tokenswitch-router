@@ -24,14 +24,11 @@ fn money(units: i64, zh: bool) -> String {
     units_usd(units)
 }
 
-pub(super) fn copy(event: &str, p: &Value, ascii: bool) -> LocalizedCopy {
+pub(super) fn copy(event: &str, p: &Value) -> LocalizedCopy {
     let label = |key: &str| {
-        p[key].as_str().filter(|s| {
-            !s.is_empty()
-                && !s.contains('@')
-                && !s.contains(char::is_control)
-                && (!ascii || email::clean_text(s).is_some())
-        })
+        p[key]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains('@') && !s.contains(char::is_control))
     };
     if event == "market_sold" && p["market"] == "client" {
         let name = label("clientLabel").unwrap_or("Client");

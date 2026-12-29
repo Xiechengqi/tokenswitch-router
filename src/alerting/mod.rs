@@ -372,12 +372,15 @@ impl AlertingService {
 
         if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             *last_check = Some(Instant::now());
-            if let Err(error) = self
+            let check_at = Utc::now().timestamp();
+            if let Err(error) = self.store.close_settled(app_store, check_at).await {
+                warn!(%error, "market alert check deferred");
+            } else if let Err(error) = self
                 .store
-                .close_settled(app_store, Utc::now().timestamp())
+                .remind_signals(check_at, settings.repeat_interval_secs, policy)
                 .await
             {
-                warn!(%error, "market alert check deferred");
+                warn!(%error, "market alert reminders deferred");
             }
         }
 

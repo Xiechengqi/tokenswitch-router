@@ -41,6 +41,7 @@ mod delivery_tests;
 mod diagnostics;
 mod email;
 mod email_check;
+mod market_copy;
 mod policy;
 mod renewal;
 mod safety;
@@ -1740,7 +1741,7 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 },
             })
         }
-        "market_sold" | "seller_income_week" => Some(seller::copy(event, p, false)),
+        "market_sold" | "seller_income_week" => Some(seller::copy(event, p)),
         "client_lease_down"
         | "client_lease_back"
         | "client_lease_changed"
@@ -1760,13 +1761,20 @@ fn plan_advice(p: &Value, dashboard: &str) -> Option<(String, String, String)> {
     let units = |key: &str| p[key].as_str()?.parse::<i64>().ok();
     let dollar = 100 * crate::market_common::MONEY_UNITS_PER_MINOR;
     let (offer, daily, days) = (
-        p["offerId"].as_str()?,
+        email::field(p, "offerId")?,
         p["dailyUsd"].as_i64()?,
         p["days"].as_i64()?,
     );
-    let family = crate::market_alerts::provider_family_name(p["family"].as_str()?);
+    let family = crate::market_alerts::provider_family_name(email::field(p, "family")?);
     let spent = crate::token_market::spend::units_usd(units("tokenUnits")?);
     let saving = units("savingUnits")? / dollar;
+    let mut link = reqwest::Url::parse(dashboard)
+        .ok()?
+        .join("/share-market/")
+        .ok()?;
+    link.query_pairs_mut()
+        .append_pair("offer", offer)
+        .append_pair("dailyUsd", &daily.to_string());
     Some((
         format!(
             "最近 {days} 天 {family} 按量花了 {spent}；换成每天 ${daily} 的包月，30 天约省 ${saving}。"
@@ -1774,10 +1782,7 @@ fn plan_advice(p: &Value, dashboard: &str) -> Option<(String, String, String)> {
         format!(
             "You spent {spent} on {family} tokens in the last {days} days. A ${daily}-a-day subscription would save about ${saving} every 30 days."
         ),
-        format!(
-            "{}/share-market/?offer={offer}&dailyUsd={daily}",
-            dashboard.trim_end_matches('/')
-        ),
+        link.into(),
     ))
 }
 
@@ -1807,18 +1812,19 @@ fn bilingual(item: &Claimed) -> Option<(String, String)> {
 }
 
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
+    if let Some(notice) = market_copy::notice(item, dashboard) {
+        let text = notice.text(item.event_kind.starts_with("token_balance_"));
+        return (notice.title, text);
+    }
     if let Some((title, body)) = bilingual(item) {
         let link = email::destination(item, dashboard).unwrap_or_default();
         if let Some(action) = client::action(item) {
             let extra = client::extra(item, &link)
                 .map(|(text, url)| format!("\n{text}\n{url}"))
                 .unwrap_or_default();
-            let shop = client::shop(item, &link)
-                .map(|u| format!("\n选购 Client / Browse Clients\n{u}"))
-                .unwrap_or_default();
             return (
                 title.clone(),
-                format!("{title}\n{body}\n\n{action}\n{link}{extra}{shop}"),
+                format!("{title}\n{body}\n\n{action}\n{link}{extra}"),
             );
         }
         let amount = email::amount(&item.payload)
@@ -1837,18 +1843,6 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
             format!("{title}{amount}\n{body}\n\n{action}{link}{topup}"),
         );
     }
-    if item.event_kind == "voucher_order_updated" {
-        let (zh_title, zh) = email::voucher_order_copy(&item.payload, "zh");
-        let (en_title, en) = email::voucher_order_copy(&item.payload, "en");
-        let title = format!("{zh_title} / {en_title}");
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        let body = [title.as_str(), &zh, &en]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        return (title, format!("{body}\n\n{link}"));
-    }
     let entry = kind(&item.event_kind);
     let subject_en = entry.map_or("Wallet update", |entry| entry.subject_en);
     let subject_zh = entry.map_or("钱包通知", |entry| entry.subject_zh);
@@ -1863,183 +1857,6 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
-    if item.event_kind == "market_alert_matched"
-        && item.payload.get("market").and_then(Value::as_str) == Some("voucher")
-    {
-        let zh = voucher_alert_copy(&item.payload, "zh");
-        let en = voucher_alert_copy(&item.payload, "en");
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        return (
-            format!("{} / {}", zh.0, en.0),
-            format!(
-                "{}
-{}
-
-{link}",
-                zh.1, en.1
-            ),
-        );
-    }
-    if item.event_kind.starts_with("token_listing_") {
-        let label = item.payload["share"].as_str().unwrap_or("Share");
-        let zh = listing_copy(&item.payload, "zh");
-        let en = listing_copy(&item.payload, "en");
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!("{label} · {subject_zh}。{zh}\n{label} · {subject_en}. {en}\n\n{link}"),
-        );
-    }
-    if item.event_kind.starts_with("token_source_") {
-        let label = item.payload["share"].as_str().unwrap_or("Share");
-        let reason = item.payload["reason"]
-            .as_str()
-            .map(|reason| format!("\n原因 / Reason: {reason}"))
-            .unwrap_or_default();
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!("{label} · {subject_zh}\n{label} · {subject_en}{reason}\n\n{link}"),
-        );
-    }
-    if item.event_kind == "client_ai_unreachable" {
-        let label = item.payload["clientLabel"].as_str().unwrap_or("Client");
-        let services = item.payload["services"].as_str().unwrap_or_default();
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!(
-                "{label} 连续两次访问 {services} 都被拒绝。请打开「管理租约」查看最新结果。\n{services} rejected two consecutive checks from {label}. Open Manage rental for the latest results.\n\n{link}"
-            ),
-        );
-    }
-    if item.event_kind.starts_with("token_balance_") {
-        let available_units = item.payload["availableUnits"]
-            .as_str()
-            .unwrap_or("0")
-            .parse::<i64>()
-            .unwrap_or(0);
-        let available = crate::token_market::spend::units_usd(available_units);
-        let per_day = item.payload["perDayUnits"]
-            .as_str()
-            .unwrap_or("0")
-            .parse::<i64>()
-            .unwrap_or(0);
-        let dollars = crate::token_market::spend::suggested_topup_dollars(available_units, per_day);
-        let link = format!(
-            "{}/account/wallet/?amount={}.00&returnTo=%2Ftoken-market%2F%3Fview%3Dkeys",
-            dashboard.trim_end_matches('/'),
-            dollars
-        );
-        let low = item.event_kind == "token_balance_low";
-        let zh = if low {
-            format!("余额 {available}，按最近用量撑不到一天。用完后新请求会被拒绝。")
-        } else {
-            "余额不足 $0.10，新请求正在被拒绝。充值后自动恢复，Key 不用换。".to_owned()
-        };
-        let en = if low {
-            format!(
-                "Balance {available} may run out within a day; new requests are refused when it is gone."
-            )
-        } else {
-            concat!(
-                "Balance is below $0.10; new requests are being refused. ",
-                "Top up to recover automatically; the API key stays the same."
-            )
-            .to_owned()
-        };
-        let advice = plan_advice(&item.payload, dashboard)
-            .map(|(zh, en, link)| format!("\n\n{zh}\n{en}\n{link}"))
-            .unwrap_or_default();
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!(
-                "{zh}
-{en}{advice}
-
-{link}"
-            ),
-        );
-    }
-    if item.event_kind.starts_with("token_key_limit_") {
-        let label = item.payload["label"].as_str().unwrap_or("API key");
-        let limit = item.payload["limitUnits"]
-            .as_str()
-            .unwrap_or("0")
-            .parse::<i64>()
-            .map(crate::token_market::spend::units_usd)
-            .unwrap_or_default();
-        let id = item.payload["keyId"].as_str().unwrap_or_default();
-        let low = item.event_kind == "token_key_limit_low";
-        let zh = if low {
-            format!("{label} 已用到上限 {limit} 的 80%，用完后新请求会被拒绝。可以提高额度。")
-        } else {
-            format!("{label} 已用完上限 {limit}，新请求正在被拒绝。提高额度可马上恢复。")
-        };
-        let en = if low {
-            format!(
-                concat!(
-                    "{label} has used 80% of its {limit} limit; new requests will be refused ",
-                    "when it is gone. You can raise the limit."
-                ),
-                label = label,
-                limit = limit
-            )
-        } else {
-            format!(
-                concat!(
-                    "{label} has used up its {limit} limit; new requests are being refused. ",
-                    "Raise the limit to resume immediately."
-                ),
-                label = label,
-                limit = limit
-            )
-        };
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!(
-                "{zh}
-{en}
-
-{}/token-market/?view=keys&edit={id}",
-                dashboard.trim_end_matches('/')
-            ),
-        );
-    }
-    if matches!(
-        item.event_kind.as_str(),
-        "share_daily_quota_low" | "share_daily_quota_used"
-    ) {
-        let name = item.payload["share"].as_str().unwrap_or("Share");
-        let id = item.payload["subscriptionId"].as_str().unwrap_or_default();
-        let used = item.event_kind == "share_daily_quota_used";
-        let link = format!(
-            "{}/share-market/?view=mine&daily={id}&adjust=1",
-            dashboard.trim_end_matches('/')
-        );
-        let extra = overflow_link(item, &link)
-            .map(|url| format!("\n\n以后自动按量继续 / Set up automatic pay-as-you-go\n{url}"))
-            .unwrap_or_default();
-        let zh = if used {
-            "今日额度已用完，新请求会被拒绝直到重置。打开订阅可加额度，付款确认后马上生效。"
-        } else {
-            "今日额度快用完，用完后新请求会被拒绝。打开订阅可加额度，付款确认后马上生效。"
-        };
-        let en = if used {
-            "Today's quota is used up and new requests are refused until the reset. Open the subscription to add quota; once you confirm payment it starts right away."
-        } else {
-            "Today's quota is nearly used up; new requests will be refused when it is gone. Open the subscription to add quota; once you confirm payment it starts right away."
-        };
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!(
-                "{name} · {zh}
-{name} · {en}
-
-{link}{extra}",
-            ),
-        );
-    }
     if matches!(
         item.event_kind.as_str(),
         "share_quota_low" | "share_quota_exhausted"
@@ -2075,27 +1892,6 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
             dashboard.trim_end_matches('/')
         );
         return (subject, body);
-    }
-    if item.event_kind == "voucher_seller_changed" {
-        let suspended = item.payload.get("suspended").and_then(Value::as_bool) != Some(false);
-        let (zh, en) = if suspended {
-            (
-                "你的卡密出售权限已被平台暂停，挂售已从市场隐藏，不能新建挂售。进行中的订单仍需按订单页处理。",
-                "Your voucher selling access is suspended. Your listings are hidden and new listings are blocked. Open orders still need handling on the order page.",
-            )
-        } else {
-            (
-                "你的卡密出售权限已恢复，可以重新挂售。",
-                "Your voucher selling access is restored. You can list vouchers again.",
-            )
-        };
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!(
-                "{zh}\n{en}\n\n{}/vouchers/?view=selling",
-                dashboard.trim_end_matches('/')
-            ),
-        );
     }
     if item.event_kind == "contract_terminated"
         && item.payload.get("reason").and_then(Value::as_str) == Some("trial_completed")
@@ -2383,7 +2179,7 @@ mod tests {
         };
         assert!(voucher_seller_notice_current_tx(&c, &item).unwrap());
         let (_, text) = render(&item, "https://router.example");
-        assert!(text.contains("已被平台暂停"));
+        assert!(text.contains("卡密出售已暂停"));
         assert!(text.ends_with("/vouchers/?view=selling"));
         c.execute(
             "UPDATE market_voucher_seller_suspensions SET suspended=0",

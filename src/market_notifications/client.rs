@@ -4,7 +4,7 @@ use crate::online_client_market::changes;
 
 // Snapshot of Intl.DisplayNames(type: region) for ISO 3166-1, XK and EU.
 // Mail has no browser locale, so use the same two display names as the catalog.
-fn region(code: &str, lang: usize) -> &str {
+pub(super) fn region(code: &str, lang: usize) -> &str {
     static NAMES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("../../assets/region-names.json")).unwrap()
     });
@@ -302,8 +302,11 @@ pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)
         "client_lease_expiring" => Some((BACKUP, format!("{}backup", link.strip_suffix("renew")?))),
         "client_termination_settled" => Some((
             "再租一台 / Rent another Client",
-            format!("{}?view=catalog&scope=all", link.split_once('?')?.0),
+            catalog(link)?,
         )),
+        changes::CHANGED | "client_lease_exit_free" if item.payload["role"] != "provider" => {
+            Some(("选购 Client / Browse Clients", catalog(link)?))
+        }
         _ => None,
     }
 }
@@ -311,15 +314,7 @@ pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)
 const MOVE_ZH: &str = "可以先租一台新的，把账号搬过去。";
 const MOVE_EN: &str = " You can rent a new Client first and move your accounts there.";
 
-pub(super) fn shop(item: &Claimed, link: &str) -> Option<String> {
-    if item.payload["role"] == "provider"
-        || !matches!(
-            item.event_kind.as_str(),
-            changes::CHANGED | "client_lease_exit_free" | "client_lease_expiring"
-        )
-    {
-        return None;
-    }
+fn catalog(link: &str) -> Option<String> {
     Some(format!(
         "{}?view=catalog&scope=all",
         link.split_once('?')?.0

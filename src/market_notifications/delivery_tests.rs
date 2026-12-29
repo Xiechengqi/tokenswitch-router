@@ -3,7 +3,13 @@ use super::delivery::{
 };
 use super::*;
 
+mod bilingual_market;
 mod market_updates;
+
+fn has_both(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && text.contains(|c: char| c.is_ascii_alphabetic())
+}
 
 const AT: &str = "2026-10-25T12:00:00+00:00";
 fn item(kind: &str, payload: Value) -> Claimed {
@@ -69,9 +75,13 @@ fn client_termination_receipts_have_a_delivery_purpose_exact_amounts_and_role_sp
         );
         assert_eq!(purpose(&i), Some("client_termination_receipt"));
         let (subject, html, text) = render_email(&i, "https://router.example");
-        assert!(subject.is_ascii() && html.is_ascii() && text.is_ascii());
-        assert!(text.contains("Total Provider compensation: USD 0.005"));
-        assert!(text.contains("Total wallet return: USD 0.045"));
+        assert!(has_both(&subject) && has_both(&html) && has_both(&text));
+        assert!(text.contains("Total seller compensation: $0.005"));
+        assert!(text.contains(if role == "provider" {
+            "退给买家 / Total returned to buyer: $0.045"
+        } else {
+            "退回钱包 / Total wallet return: $0.045"
+        }));
         assert!(text.contains("sample-client"));
         assert!(!html.contains("PRIVATE_CLAIM") && !text.contains("PRIVATE_NOTE"));
         assert!(html.contains(if role == "provider" {
@@ -97,7 +107,7 @@ fn client_termination_claim_notices_are_actionable_private_and_have_a_delivery_p
         );
         assert_eq!(purpose(&i), Some("client_termination_claim"));
         let (subject, html, text) = render_email(&i, "https://router.example");
-        assert!(subject.is_ascii() && html.is_ascii() && text.is_ascii());
+        assert!(has_both(&subject) && has_both(&html) && has_both(&text));
         assert!(text.contains("72 hours") && text.contains("2026-10-28T12:00:00Z"));
         assert!(!html.contains("PRIVATE_CLAIM") && !text.contains("PRIVATE_NOTE"));
         assert!(html.contains(if role == "provider" {
@@ -518,7 +528,7 @@ fn a_retry_can_shrink_the_outage_list_without_repeating_a_delivered_channel() {
 }
 
 #[test]
-fn seller_receipts_share_the_bells_bilingual_examples_and_send_ascii_email() {
+fn seller_receipts_share_the_bells_bilingual_examples_on_both_channels() {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("../../frontend/lib/seller-notices.test.json")).unwrap();
     for case in cases {
@@ -534,9 +544,9 @@ fn seller_receipts_share_the_bells_bilingual_examples_and_send_ascii_email() {
         assert_eq!(json!([copy.title_en, copy.en]), case["en"]);
         let (_, telegram) = render(&notice, "https://router.example");
         let (subject, html, mail) = render_email(&notice, "https://router.example");
-        assert!(subject.is_ascii() && html.is_ascii() && mail.is_ascii());
+        assert!(has_both(&subject) && has_both(&html) && has_both(&mail));
         assert!(subject.contains(&copy.title_en) && mail.contains(&copy.en));
-        assert!(telegram.contains(&copy.zh) && telegram.contains(&copy.en));
+        assert!(telegram.contains(&copy.zh.replace("US$", "$")) && telegram.contains(&copy.en));
         for body in [&mail, &telegram] {
             assert!(body.contains(case["href"].as_str().unwrap()));
         }
@@ -568,7 +578,7 @@ fn only_an_active_lease_can_still_announce_a_rental() {
     );
     assert!(notice_current_tx(&c, &token, AT).unwrap());
     let (subject, html, mail) = render_email(&token, "https://router.example");
-    assert!(subject.is_ascii() && html.is_ascii() && mail.is_ascii());
+    assert!(has_both(&subject) && has_both(&html) && has_both(&mail));
     assert!(notice_current_tx(&c, &item("seller_income_week", json!({})), AT).unwrap());
 }
 
@@ -635,7 +645,7 @@ fn client_ai_notice_tracks_one_lease_and_one_confirmed_outage() {
     assert_eq!(purpose(&notice), Some("client_ai_unreachable"));
     let (_, html, text) = render_email(&notice, "https://router.example");
     let link = "https://router.example/client-market/?view=catalog&scope=mine&recordId=lease";
-    assert!(html.is_ascii() && html.contains("Manage rental"));
+    assert!(has_both(&html) && html.contains("Manage rental"));
     assert!(text.contains(link) && text.contains("Claude") && text.contains("my-client"));
     let (_, body) = render(&notice, "https://router.example");
     assert!(body.contains(link) && body.contains("拒绝") && body.contains("Claude"));
@@ -673,7 +683,7 @@ fn quota_notice_links_to_opt_in_or_reports_the_authorized_limit() {
     );
     assert!(render(&notice, host).1.contains("adjust=overflow"));
     notice.payload["overflowLimitUsd"] = json!(5);
-    assert!(render_email(&notice, host).2.is_ascii());
+    assert!(has_both(&render_email(&notice, host).2));
     assert!(
         render(&notice, host)
             .1
@@ -701,10 +711,10 @@ fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
         assert_eq!(purpose(&item), Some("share_daily_quota_notice"));
         let (subject, html, text) = render_email(&item, "https://router.example");
         let link = "https://router.example/share-market/?view=mine&daily=sds_1&adjust=1";
-        assert!(subject.is_ascii() && html.is_ascii() && text.is_ascii());
+        assert!(has_both(&subject) && has_both(&html) && has_both(&text));
         assert!(text.contains(link), "{text}");
         assert!(html.contains(title) && html.contains("demo-share"));
-        assert!(text.contains("Daily quota: USD 30") && text.contains("Used today: USD 24.00"));
+        assert!(text.contains("Daily quota: $30") && text.contains("Used today: $24.00"));
         assert!(text.contains("Requests resume: 2026-10-26 00:00:00 UTC"));
         assert!(html.contains("Review quota"));
         assert!(!html.contains("View wallet"));
@@ -792,19 +802,47 @@ fn client_termination_reports_actual_returns_only_and_does_not_assume_offline_cl
 
 #[test]
 fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
-    for kind in KINDS.iter().filter(|kind| kind.kind != "email_check") {
+    for event in KINDS
+        .iter()
+        .map(|entry| entry.kind)
+        .filter(|event| *event != "email_check")
+        .chain(["refund_status"])
+    {
+        let english = ([
+            "topup_",
+            "wallet_",
+            "earnings_",
+            "contract_",
+            "share_quota_",
+        ]
+        .iter()
+        .any(|prefix| event.starts_with(prefix))
+            || matches!(
+                event,
+                "commission_policy_changed"
+                    | "refund_status"
+                    | "dispute_resolved"
+                    | "service_status_summary"
+                    | "renewal_upcoming_shortfall"
+            ))
+            && !matches!(
+                event,
+                "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+            );
         let item = item(
-            kind.kind,
+            event,
             json!({"amountMinor":1234,"feeMinor":66,"payMinor":1300,"orderId":"order",
             "status":"内部原始状态","note":"中文私密备注","description":"SECRET_CONTACT","code":"SECRET_CODE",
             "reason":"中文详情","recipientEmail":"other@example.test","senderEmail":"sender@example.test",
             "notificationTime":"2026-10-25T12:00:00Z","rateBps":1025,"effectiveAt":"2026-11-01T00:00:00Z"}),
         );
+        let market = market_copy::notice(&item, "https://router.example").is_some();
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
-            let bilingual = updates::action(kind.kind, &item.payload).is_some()
+            let bilingual = market
+                || updates::action(event, &item.payload).is_some()
                 || matches!(
-                    kind.kind,
+                    event,
                     "token_claim"
                         | "finance_hold"
                         | "topup_credited_received"
@@ -823,7 +861,8 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                         | "share_daily_renewal_short"
                         | "share_daily_paused"
                 );
-            assert_eq!(output.is_ascii(), !bilingual, "{}", kind.kind);
+            assert_eq!(output.is_ascii(), !bilingual, "{event}");
+            assert!(!(english && bilingual), "{event}");
             for secret in [
                 "内部原始状态",
                 "中文私密备注",
@@ -837,17 +876,16 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         assert!(html.contains("<html lang=\"en\">"));
         assert!(html.contains("x-apple-disable-message-reformatting"));
         assert!(html.matches("max-width:560px").count() >= 3);
-        assert!(text.contains("USD 12.34"));
-        assert!(text.contains("Maintenance fee: USD 0.66"));
-        assert!(text.contains("Payment total: USD 13.00"));
+        if !market {
+            assert!(text.contains("USD 12.34"));
+            assert!(text.contains("Maintenance fee: USD 0.66"));
+            assert!(text.contains("Payment total: USD 13.00"));
+        }
         assert!(!html.contains("If this email was unexpected, no action is required"));
     }
 }
 #[test]
-fn market_alert_email_stays_ascii_even_when_criteria_data_is_not() {
-    // Model ids, provider keys and country codes are user-influenced data:
-    // like every other field, non-ASCII values are dropped from the email
-    // rather than breaking the all-ASCII layout rule.
+fn market_alert_email_keeps_readable_criteria_in_both_languages() {
     for (market, criteria) in [
         ("token", json!({"model": "模型-π"})),
         (
@@ -867,9 +905,13 @@ fn market_alert_email_stays_ascii_even_when_criteria_data_is_not() {
         );
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
-            assert!(output.is_ascii(), "{market}: {output}");
+            assert!(has_both(output), "{market}: {output}");
         }
-        assert!(!text.contains("模型") && !text.contains("供应商") && !text.contains("日本"));
+        assert!(text.contains(match market {
+            "token" => "模型-π",
+            "share" => "供应商",
+            _ => "日本",
+        }));
         assert!(text.contains("None. First come, first served."), "{text}");
         assert!(html.contains("See what is available") && !html.contains("View wallet"));
     }
@@ -893,7 +935,7 @@ fn share_access_email_keeps_the_request_anchor() {
 }
 
 #[test]
-fn market_access_emails_are_ascii_actionable_and_never_leak_free_text() {
+fn market_access_emails_are_bilingual_actionable_and_never_leak_free_text() {
     for (kind, event) in [
         ("market_access_requested", "requested"),
         ("market_access_approved", "approved"),
@@ -913,12 +955,16 @@ fn market_access_emails_are_ascii_actionable_and_never_leak_free_text() {
         assert_eq!(purpose(&i), Some("market_access"));
         let (subject, html, text) = render_email(&i, "https://router.example/settings/?stale=1");
         for output in [&subject, &html, &text] {
-            assert!(output.is_ascii(), "{kind}: {output}");
-            assert!(!output.contains("中文") && !output.contains("SECRET_CONTACT"));
+            assert!(has_both(output), "{kind}: {output}");
+            if event == "rejected" && output != &subject {
+                assert!(output.contains("中文私密原因 SECRET_CONTACT"));
+            } else {
+                assert!(!output.contains("中文") && !output.contains("SECRET_CONTACT"));
+            }
             assert!(!output.contains("untrusted.example") && !output.contains("stale=1"));
         }
         assert!(text.contains("Client"), "{text}");
-        assert!(text.contains("Price per month: USD 12.00"), "{text}");
+        assert!(text.contains("Price per month: $12.00"), "{text}");
         let wanted = if event == "requested" {
             "https://router.example/client-market/?view=selling"
         } else {
@@ -953,10 +999,12 @@ fn mail_has_escaped_structured_facts_safe_links_and_honest_receipt_instructions(
     let (_, telegram) = render(&i, "https://router.example");
     for part in [
         "买家已付款，请核对后交卡",
-        "查收 CNY 70.00，超过 1 小时没处理会暂停接新单，2026-10-26 12:00 UTC 转为争议",
+        "超过 1 小时没处理会暂停接新单",
+        "订单金额 / Payment total: CNY 70.00",
+        "截止时间 / Deadline: 2026-10-26 12:00 UTC",
         "Buyer says it is paid: check and deliver",
-        "Check your account for CNY 70.00",
-        "the order goes into dispute at 2026-10-26 12:00 UTC",
+        "Check your account for the order total",
+        "the order goes into dispute at the deadline",
         "/vouchers/?view=selling&order=o%26x%3D1",
     ] {
         assert!(telegram.contains(part), "{part}");
@@ -1014,7 +1062,7 @@ fn earnings_credit_explains_voucher_sales_and_links_to_wallet_sell() {
 }
 
 #[test]
-fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
+fn voucher_order_mail_names_each_action_and_uses_bilingual_receipt_facts() {
     let dashboard = "https://router.example";
     for action in [
         "ordered",
@@ -1043,7 +1091,7 @@ fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
             );
             let (subject, html, text) = render_email(&i, dashboard);
             assert!(
-                subject.is_ascii() && html.is_ascii() && text.is_ascii(),
+                has_both(&subject) && has_both(&html) && has_both(&text),
                 "{action} {role}"
             );
             assert!(
@@ -1059,12 +1107,15 @@ fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
             assert!(html.contains(cta) && text.contains(cta));
             if action == "delivered" && role == "buyer" {
                 assert!(
-                    text.contains("2 x $10 vouchers")
+                    text.contains("卡密 / Vouchers: 2 x $10")
                         && text.contains("/vouchers/?view=mine&order=o")
                 );
             }
             if action == "delivered" && role == "seller" {
-                assert!(text.contains("You confirmed receipt of USD 12.34"));
+                assert!(
+                    text.contains("You confirmed receipt of the order total")
+                        && text.contains("Payment total: $12.34")
+                );
             }
         }
     }
@@ -1075,7 +1126,9 @@ fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
     );
     let (subject, _, text) = render_email(&i, dashboard);
     assert!(subject.contains("vouchers awarded to the buyer"));
-    assert!(!text.contains("receipt of") && !text.contains("USD 12.34"));
+    assert!(
+        !text.contains("receipt of") && !text.contains("USD 12.34") && !text.contains("$12.34")
+    );
     i.payload = json!({"action":"paid","role":"seller"});
     let (subject, _, text) = render_email(&i, dashboard);
     assert!(subject.contains("Buyer says it is paid") && !text.contains('{'));
@@ -1951,7 +2004,7 @@ fn price_channels_land_on_the_cap_or_the_subscription() {
 }
 
 #[test]
-fn token_spend_emails_are_ascii_actionable_and_do_not_expose_account_details() {
+fn token_spend_emails_are_bilingual_actionable_and_do_not_expose_account_details() {
     for (kind, button, path) in [
         ("token_balance_low", "Top up", "/account/wallet/?amount="),
         ("token_balance_out", "Top up", "/account/wallet/?amount="),
@@ -1977,12 +2030,16 @@ fn token_spend_emails_are_ascii_actionable_and_do_not_expose_account_details() {
         );
         let (subject, html, text) =
             render_email(&i, "https://router.example/base/?ignored=1#fragment");
-        assert!(subject.is_ascii() && html.is_ascii() && text.is_ascii());
+        assert!(has_both(&subject) && has_both(&html) && has_both(&text));
         assert!(html.contains(button) && text.contains(button));
         assert!(html.contains(&("https://router.example".to_owned() + path)));
         assert!(!html.contains("evil.example") && !text.contains("evil.example"));
         assert!(!html.contains("buyer@example.test") && !text.contains("buyer@example.test"));
-        assert!(!html.contains("买家私有名字") && !text.contains("买家私有名字"));
+        if kind.starts_with("token_key_limit_") {
+            assert!(html.contains("买家私有名字") && text.contains("买家私有名字"));
+        } else {
+            assert!(!html.contains("买家私有名字") && !text.contains("买家私有名字"));
+        }
     }
 }
 
@@ -2049,6 +2106,10 @@ fn rental_outages_use_one_snapshot_and_a_scoped_action_on_both_channels() {
             }
             assert_eq!(
                 text.contains("leaseAction=end"),
+                kind == "client_lease_exit_free"
+            );
+            assert_eq!(
+                text.contains("view=catalog&scope=all"),
                 kind == "client_lease_exit_free"
             );
             if kind == "client_lease_back" {

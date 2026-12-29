@@ -17,7 +17,6 @@ import { readShareCheckoutRecovery } from "@/lib/share-checkout-recovery";
 import { useQuotaActor } from "./seat-value-quota";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useClientChat } from "@/components/chat/client-chat";
-import { ProviderContactsList } from "@/components/common/provider-contacts";
 import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
@@ -562,7 +561,6 @@ export function ShareMarketBuyerCatalog({
                       <span className="break-all text-sm text-slate-700">{detail.ownerEmail}</span>
                       <ViolationBadge count={detail.violations30d} />
                     </span>
-                    <ProviderContactsList contacts={detail.contacts} />
                     <Button size="sm" variant="outline" className="h-9 w-fit" onPress={() => void chat.openClientChat(detail.installationId)}>
                       <MessageCircle className="size-4" aria-hidden />{t("marketApproval.openChat")}
                     </Button>
@@ -594,7 +592,6 @@ export function ShareMarketBuyerCatalog({
         product="share"
         ownerEmail={accessTarget?.listing.ownerEmail || ""}
         buyerEmail={session?.user?.email || ""}
-        contacts={accessTarget?.listing.contacts}
         targetKind="share_seat"
         targetId={accessTarget?.seat.id || ""}
         currency={accessTarget?.seat.currency}
