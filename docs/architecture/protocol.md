@@ -880,6 +880,8 @@ Dashboard Share、Share 直达页和 Share Market listing 共用只读字段 `av
 - 至少 24 个已观测时段且覆盖率不低于 90% 时 `sufficientCoverage=true`。市场可用率排序优先当前健康且样本充分的 Share，再按已验证可用率与观测数降序排列。当前不可用排在末尾。该投影不参与路由、下架、签约或结算。
 - Share 的 `onlineRate24h` 和 listing 的 `reliability.onlineRate24h` 仍表示隧道在线率。含当前分钟在内的最近 1440 分钟按每分钟最后一次有效观测统计，忽略 unknown。没有观测时以 `observedMinutes24h=0` 识别，界面显示「—」。Client 的在线率口径保持不变。
 
+Dashboard Share 的 `outputTps10mByApp` 是 Share 总吞吐。按 App 汇总最近 10 分钟内完成的文本请求，用实测输出 Token 除以 600 秒，包含所有并发请求。进行中的请求完成后才计入，没有请求的 App 不出现。卡片上的 TTFT 和 TPS 则是最近 10 次请求中单个请求的中位数。
+
 Dashboard Share 与 Share Market listing 同时返回 Router 只读投影 `modelHealthStatus`，包含 `state`、可选的 `appType/model/healthFingerprint/checkedAt/staleAt/statusCode`、`reasonCode` 和最新优先的 `recentResults`。两处使用与自动调度相同的代表 App，不用 Share 主 App、信息最丰富的 App 或隧道在线状态代替模型检查。只读取匹配当前配置、当前资格 epoch、installation、容量池和模型的 v2 immutable observation：最近三次实际检查全失败为 `unavailable`（红），存在失败或 degraded 为 `degraded`（黄），已取得的最近检查全成功为 `healthy`（绿）。恢复时保留最近失败的黄色窗口，直到其退出最近三次；控制面 monitoring gap 与 pending 不算实际成功或失败。最新实际检查满 65 分钟、没有当前证据、配置已切换或不支持探针时为 `unknown`（灰），不得按缺失数据默认绿色。`checkedAt/staleAt` 为 Unix 秒；摘要不包含原始上游错误、账号或凭据。
 
 该监测投影与 Server 的调度容错分开：首个瞬态 429 可以暂时保留调度资格，但检查仍为 failed，不可改写为 success。Router 的 runtime 摘要不能覆盖固定槽已有的 canonical 检查，也不能因省略对应模型而删除其状态；历史上被错误 runtime 摘要覆盖的检查展示按 immutable observation 还原读取，不改写原始证据。模型降级或待验证仅为 service readiness 提示，三次确认失败仍为 `provider_unavailable` 阻断提示；不引入新的调度或限流策略，不修改资金结算。
@@ -1029,7 +1031,7 @@ Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imag
 - RPM 统计窗口内开始的文本推理尝试，TPM 统计窗口内完成的实测 Token。完成时刻优先取因果明确的代理终止时间或签名终态时间，旧日志以开始时间加耗时推算。边界桶按 `bucketSecs` 实际覆盖秒数折算。长流的 Token 一次记入完成桶，无法据此还原流内每秒生成量。
 - Share 仅计 `requestKind=text`、`usageState=observed` 且 `usageEstimated=false` 的实测用量。总量包含输入、输出、实测缓存读写。分项均为零且存在正的 `quotaTokens` 时保留实测总量，分项留空。缓存读写的兼容零值不进入缓存命中率。健康检查、非推理和媒体请求排除在文本统计之外。
 - `usage` 给出 `confirmed`、`pending`、`estimated`、`missing`、`unknown`、有分项的 `breakdown` 和已确认合计 `totalTokens`。无实测时 `tpm` 和 `totalTokens` 返回 `null`，明确零值返回 0。部分覆盖时仅计算已确认总量。无分项时 `inputTpm`、`outputTpm` 返回 `null`。
-- 错误率以可判定服务成功与失败为分母。流在 HTTP 200 后超时仍计服务失败。取消、策略拒绝、待定及未知单列。TTFT 仅统计成功完成的流，TPS 用实测输出除以首 Token 后的秒数。限流与本地并发拒绝互斥，趋势分别读取 `rateLimitPerMinute` 和 `concurrencyPerMinute`。
+- 错误率以可判定服务成功与失败为分母。流在 HTTP 200 后超时仍计服务失败。取消、策略拒绝、待定及未知单列。TTFT 仅统计成功完成的流，TPS 是单个请求的速度，用实测输出除以总耗时。上游可能攒好答案再一次发出，所以不按首 Token 之后的时间算。限流与本地并发拒绝互斥，趋势分别读取 `rateLimitPerMinute` 和 `concurrencyPerMinute`。
 - `substitutionSuccessRate` 按请求模型名与实际模型名的差异统计。`retriedRequests` 和 `failoverSuccessRate` 按统一入口实际转发的重试组及最后一次可判定的服务结果统计，包含同模型跨 Share 重试。旧记录没有尝试组时不推断重试。独立快照和总览的 `inflight` 都是当前推理在途数。
 
 **该命名空间对公网封闭**:`/_share-router/*` 的入站 GET 必须携带合法控制签名,否则返回 404(`authorize_internal_share_router_get`,`src/proxy.rs:8080`)。`/_ctl/*` 在 Gateway 与 Share/Client 入口一律 404,不经路由(`src/proxy.rs:2107, 4206`)。

@@ -277,7 +277,7 @@ export default {
  "metrics.panel.recentAlerts": "最近告警",
  "metrics.panel.routerProcess": "Router 进程",
  "metrics.panel.sharePerformance": "Share 性能",
- "metrics.panel.sharePerformanceDesc": "仅统计成功且完整结束的流式请求；TTFT 与 output token TPS 使用各自有效样本。",
+ "metrics.panel.sharePerformanceDesc": "仅统计成功且完整结束的流式请求；TPS 是单个请求的输出 Token ÷ 总耗时，TTFT 与 TPS 使用各自有效样本。",
  "metrics.panel.substitution": "模型替换",
  "metrics.panel.substitutionDesc": "请求模型和实际服务模型名称不同的请求，仅统计可判定服务结果的样本。",
  "metrics.panel.topConsumers": "用量排行",

@@ -46,7 +46,6 @@ const MAX_CONTROL_ATTEMPTS: i64 = 8;
 const MAX_SUBSCRIPTIONS_PER_RECONCILE: usize = 200;
 const MARKET_AGGREGATE_BATCH_SIZE: usize = 200;
 const MARKET_PERFORMANCE_MAX_SAMPLES: i64 = 500;
-const MARKET_PERFORMANCE_MIN_GENERATION_MS: i64 = 100;
 const HEALTH_WINDOW_MINUTES: u32 = 24 * 60;
 const CONTROL_DISPATCH_WAKE_RETRY_SECS: i64 = 30;
 const CONTROL_EDIT_TTL_SECS: i64 = 5 * 60;
@@ -5238,13 +5237,6 @@ pub(crate) fn median(samples: &mut [f64]) -> Option<f64> {
     }
 }
 
-fn reliable_generation_window_ms(latency_ms: i64, first_token_ms: i64) -> Option<i64> {
-    let generation_ms = latency_ms.checked_sub(first_token_ms)?;
-    let one_percent_ms = latency_ms.saturating_add(99) / 100;
-    let minimum_ms = MARKET_PERFORMANCE_MIN_GENERATION_MS.max(one_percent_ms);
-    (generation_ms >= minimum_ms).then_some(generation_ms)
-}
-
 /// Shared by seats and daily offers. Each list chooses its own sample window.
 #[derive(Deserialize)]
 pub(crate) struct PerformanceSample {
@@ -5269,6 +5261,9 @@ impl PerformanceSample {
         .then(|| !streaming || self.stream_status.eq_ignore_ascii_case("completed"))
     }
 
+    /// First token in milliseconds, and output tokens per second of the whole
+    /// request. Upstreams may hold an answer and send it in one burst, so the
+    /// time after the first token says nothing about how fast it was written.
     pub(crate) fn timing(&self) -> Option<(f64, Option<f64>)> {
         let first = self.first_token_ms?;
         if self.is_streaming == 0
@@ -5278,9 +5273,8 @@ impl PerformanceSample {
         {
             return None;
         }
-        let rate = reliable_generation_window_ms(self.latency_ms, first)
-            .filter(|_| self.usage_state.eq_ignore_ascii_case("observed") && self.output_tokens > 0)
-            .map(|ms| self.output_tokens as f64 / (ms as f64 / 1_000.0));
+        let rate = (self.usage_state.eq_ignore_ascii_case("observed") && self.output_tokens > 0)
+            .then(|| self.output_tokens as f64 * 1_000.0 / self.latency_ms as f64);
         Some((first as f64, rate))
     }
 }
@@ -16006,7 +16000,7 @@ mod tests {
             200,
             3_000,
             Some(1_000),
-            40,
+            60,
             "observed",
             true,
             Some("completed"),
@@ -16161,7 +16155,7 @@ mod tests {
         assert_eq!(performance.ttft_sample_count, 4);
         assert_eq!(performance.tps_sample_count, 2);
         assert_eq!(performance.average_ttft_ms, Some(650.0));
-        assert_eq!(performance.average_tps, Some(15.0));
+        assert_eq!(performance.average_tps, Some(14.0));
         assert_eq!(performance.window_hours, 24);
         assert_eq!(
             performance.latest_sample_at,
@@ -16170,11 +16164,18 @@ mod tests {
     }
 
     #[test]
-    fn performance_generation_window_rejects_terminal_flush_timing() {
-        assert_eq!(reliable_generation_window_ms(10_000, 9_999), None);
-        assert_eq!(reliable_generation_window_ms(20_000, 19_850), None);
-        assert_eq!(reliable_generation_window_ms(20_000, 19_800), Some(200));
-        assert_eq!(reliable_generation_window_ms(1_000, 900), Some(100));
+    fn request_speed_uses_the_whole_request_when_output_arrives_in_one_burst() {
+        let sample = |first_token_ms| PerformanceSample {
+            status_code: 200,
+            latency_ms: 10_000,
+            first_token_ms: Some(first_token_ms),
+            output_tokens: 480,
+            usage_state: "observed".into(),
+            is_streaming: 1,
+            stream_status: "completed".into(),
+        };
+        assert_eq!(sample(9_999).timing(), Some((9_999.0, Some(48.0))));
+        assert_eq!(sample(500).timing(), Some((500.0, Some(48.0))));
     }
 
     #[test]

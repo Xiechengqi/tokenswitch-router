@@ -277,7 +277,7 @@ export default {
  "metrics.panel.recentAlerts": "Recent Alerts",
  "metrics.panel.routerProcess": "Router Process",
  "metrics.panel.sharePerformance": "Share Performance",
- "metrics.panel.sharePerformanceDesc": "Successful completed streams only; TTFT and output-token TPS use independent valid samples.",
+ "metrics.panel.sharePerformanceDesc": "Successful completed streams only. TPS is one request’s output tokens ÷ its total time; TTFT and TPS use independent valid samples.",
  "metrics.panel.substitution": "Model Substitution",
  "metrics.panel.substitutionDesc": "Requested and served model names differ. Only requests with a known service result are included.",
  "metrics.panel.topConsumers": "Top Consumers",
