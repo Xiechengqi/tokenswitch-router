@@ -146,15 +146,21 @@ fn reminder_survives_restart_and_the_dispatch_snapshot_only_changes_new_requests
     answers.defer_for_test("rule", names[1]);
     let mut order = VecDeque::from([1, 0]);
     let mut sticky = Some(1);
-    answers.defer("rule", &mut order, &mut sticky, &Default::default(), |i| {
-        names[i]
-    });
+    answers.defer(
+        "rule",
+        None,
+        &mut order,
+        &mut sticky,
+        &Default::default(),
+        |i| names[i],
+    );
     assert_eq!((order[0], sticky), (0, None));
     loaded.defer(&mut order, &mut sticky, |i| names[i], at);
     assert_eq!(order, [1, 0]);
     // Even an exhausted alternative ranks ahead of active maintenance.
     answers.defer(
         "rule",
+        None,
         &mut order,
         &mut sticky,
         &std::collections::HashSet::from([names[1]]),

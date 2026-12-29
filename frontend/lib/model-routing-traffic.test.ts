@@ -67,6 +67,29 @@ test("protocol summary counts only facts the Router recorded", () => {
   assert.equal(protocolTrafficSummary([event(1), event(5, { appType: "claude" })]).total, 2, "without a protocol every request counts");
 });
 
+test("waiting and leaving before headers each count as a forward without a failed answer", () => {
+  for (const stopped of [false, true]) {
+    const row = event(2, {
+      phase: stopped ? "interrupted" : "routing", answerEnd: stopped ? "client_left" : undefined,
+      statusCode: undefined, targetShareId: undefined, position: undefined,
+      attempts: [
+        { targetShareId: "a", position: 0, outcome: "response", statusCode: 504, reason: "no_response", durationMs: 120000 },
+        { targetShareId: "b", position: 1, outcome: stopped ? "response" : "waiting", durationMs: stopped ? 32000 : 0 },
+      ],
+    });
+    const stats = routeShareTraffic([row], "r", now);
+    assert.equal(stats.get("a")?.forwarded, 1);
+    assert.equal(stats.get("a")?.failed, 1);
+    assert.equal(stats.get("b")?.forwarded, 1);
+    assert.equal(stats.get("b")?.failed, 0);
+    assert.equal(stats.get("b")?.landedAfterFailure, 0);
+    const summary = protocolTrafficSummary([event(1), row]);
+    assert.equal(summary.ended, 1);
+    assert.equal(summary.succeeded, 1);
+    assert.equal(summary.inflight, stopped ? 0 : 1);
+  }
+});
+
 test("queue counters attribute forwards, failures and landings per Share and minute", () => {
   const failover = event(2, {
     startedAt: new Date(now - 3 * 60_000).toISOString(), targetShareId: "b", position: 1, continuedSearch: true,

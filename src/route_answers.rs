@@ -1,4 +1,5 @@
 //! A preference for later requests only. Never rejects a target or opens a breaker.
+use crate::route_affinity::SessionKey;
 use crate::route_breaker::{Cooldown, RouteBreakerRegistry};
 use crate::store::{AppStore, UserModelRouteResolution};
 use hashlink::LinkedHashMap;
@@ -12,6 +13,11 @@ const WINDOW: Duration = Duration::from_secs(10 * 60);
 const FIRST_WAIT: Duration = Duration::from_secs(5 * 60);
 const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 const IDLE: Duration = Duration::from_secs(3600);
+/// A tool that left sooner says nothing about the Share.
+const STOP_MIN_WAIT: Duration = Duration::from_secs(30);
+/// One stop is enough from here on. A shorter wait needs two within WINDOW.
+const STOP_IMMEDIATE_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const LARGE_BODY: usize = 1024 * 1024;
 pub(crate) const NO_RESPONSE: &str = "no_response";
 const UNFINISHED: &str = "unfinished";
 
@@ -43,12 +49,62 @@ impl Streak {
     }
 }
 
+/// The user gave up waiting for headers. This moves only the conversation that
+/// was stopped: other sessions, rules and users keep their order, and nothing
+/// is counted against the Share.
+#[derive(Debug, Clone, Copy)]
+struct Stop {
+    at: Instant,
+    deferred: bool,
+}
+
+impl Stop {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) >= WINDOW
+    }
+
+    fn defers(&self, now: Instant) -> bool {
+        self.deferred && now.saturating_duration_since(self.at) < FIRST_WAIT
+    }
+}
+
 #[derive(Debug, Default)]
-pub(crate) struct RouteAnswers(Mutex<LinkedHashMap<Key, Streak>>);
+pub(crate) struct RouteAnswers {
+    streaks: Mutex<LinkedHashMap<Key, Streak>>,
+    // Never locked together with the streaks.
+    stops: Mutex<LinkedHashMap<(Key, SessionKey), Stop>>,
+}
 
 impl RouteAnswers {
     fn lock(&self) -> std::sync::MutexGuard<'_, LinkedHashMap<Key, Streak>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.streaks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stops(&self) -> std::sync::MutexGuard<'_, LinkedHashMap<(Key, SessionKey), Stop>> {
+        self.stops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stopped<'a>(
+        &self,
+        route: &str,
+        session: Option<SessionKey>,
+        targets: impl Iterator<Item = &'a str>,
+        now: Instant,
+    ) -> HashSet<&'a str> {
+        let Some(session) = session else {
+            return HashSet::new();
+        };
+        let stops = self.stops();
+        if stops.is_empty() {
+            return HashSet::new();
+        }
+        targets
+            .filter(|&target| {
+                stops
+                    .get(&((route.into(), target.into()), session))
+                    .is_some_and(|s| s.defers(now))
+            })
+            .collect()
     }
 
     fn unfinished(entries: &mut LinkedHashMap<Key, Streak>, key: &Key, now: Instant) {
@@ -135,6 +191,7 @@ impl RouteAnswers {
     pub(crate) fn defer<'a>(
         &self,
         route: &str,
+        session: Option<SessionKey>,
         order: &mut VecDeque<usize>,
         sticky: &mut Option<usize>,
         exhausted: &HashSet<&str>,
@@ -144,10 +201,11 @@ impl RouteAnswers {
             return Instant::now();
         }
         let (now, deferred) = self.snapshot(route, order.iter().map(|&i| share(i)));
-        if (deferred.is_empty() && exhausted.is_empty())
-            || order
-                .iter()
-                .all(|&i| exhausted.contains(share(i)) || deferred.contains_key(share(i)))
+        let stopped = self.stopped(route, session, order.iter().map(|&i| share(i)), now);
+        if (deferred.is_empty() && exhausted.is_empty() && stopped.is_empty())
+            || order.iter().map(|&i| share(i)).all(|id| {
+                exhausted.contains(id) || deferred.contains_key(id) || stopped.contains(id)
+            })
         {
             return now;
         }
@@ -156,6 +214,8 @@ impl RouteAnswers {
             let id = share(i);
             if exhausted.contains(id) {
                 3
+            } else if stopped.contains(id) {
+                2
             } else {
                 match deferred.get(id) {
                     None => 0,
@@ -173,11 +233,14 @@ impl RouteAnswers {
     pub(crate) fn retain_configuration(&self, old: &HashSet<String>, current: &HashSet<Key>) {
         self.lock()
             .retain_with_order(|key, _| !old.contains(&key.0) || current.contains(key));
+        self.stops()
+            .retain_with_order(|(key, _), _| !old.contains(&key.0) || current.contains(key));
     }
 
     pub(crate) fn sweep(&self) {
         let now = Instant::now();
         self.lock().retain_with_order(|_, s| !s.expired(now));
+        self.stops().retain_with_order(|_, s| !s.expired(now));
     }
 }
 
@@ -203,10 +266,15 @@ pub(crate) struct RouteAnswer {
     user: String,
     revision: u64,
     key: Key,
+    session: Option<SessionKey>,
 }
 
 impl RouteAnswer {
-    pub(crate) fn new(store: &AppStore, route: &UserModelRouteResolution) -> Arc<Self> {
+    pub(crate) fn new(
+        store: &AppStore,
+        route: &UserModelRouteResolution,
+        session: Option<SessionKey>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             end: OnceLock::new(),
             answers: store.model_route_runtime.answers.clone(),
@@ -214,6 +282,7 @@ impl RouteAnswer {
             user: route.user_id.clone(),
             revision: route.revision,
             key: (route.route_id.clone(), route.target_share_id.clone()),
+            session,
         })
     }
 
@@ -257,6 +326,45 @@ impl RouteAnswer {
         {
             entries.remove(&self.key);
         }
+        drop(entries);
+        let Some(session) = self.session else {
+            return;
+        };
+        let mut stops = self.answers.stops();
+        if stops.is_empty() {
+            return;
+        }
+        let key = (self.key.clone(), session);
+        // Any headers dispel a first short stop. Once the Share is deferred,
+        // only a request sent afterwards shows that it answers again.
+        if stops.get(&key).is_some_and(|s| !s.deferred || sent > s.at) && self.current() {
+            stops.remove(&key);
+        }
+    }
+
+    /// The tool left before any headers came. A request without a session key
+    /// names no conversation, so its stop is not remembered.
+    pub(crate) fn stopped(&self, sent: Instant, waited: Duration) {
+        let Some(session) = self.session.filter(|_| waited >= STOP_MIN_WAIT) else {
+            return;
+        };
+        let mut stops = self.answers.stops();
+        if !self.current() {
+            return;
+        }
+        let now = Instant::now();
+        let key = (self.key.clone(), session);
+        let previous = stops.get(&key).filter(|s| !s.expired(now));
+        // Stopping once can end several parallel tasks. Those already sent
+        // when the first was recorded are the same stop.
+        if previous.is_some_and(|s| sent <= s.at) {
+            return;
+        }
+        let deferred = waited >= STOP_IMMEDIATE_WAIT || previous.is_some();
+        stops.insert(key, Stop { at: now, deferred });
+        if stops.len() > CAPACITY {
+            stops.pop_front();
+        }
     }
 
     pub(crate) fn no_response(&self, sent: Instant, body_bytes: usize) {
@@ -271,7 +379,7 @@ impl RouteAnswer {
                 &self.key,
                 Instant::now(),
                 NO_RESPONSE,
-                body_bytes < 1024 * 1024,
+                body_bytes < LARGE_BODY,
             );
         }
     }
@@ -331,6 +439,10 @@ impl RouteAnswers {
         );
     }
 
+    pub(crate) fn remembered_stops(&self) -> usize {
+        self.stops().len()
+    }
+
     pub(crate) fn defer_for_test(&self, route: &str, target: &str) {
         let key = (route.into(), target.into());
         for _ in 0..2 {
@@ -359,7 +471,137 @@ mod tests {
             user: "u".into(),
             revision: 1,
             key: ("r".into(), "a".into()),
+            session: session("ours"),
         }
+    }
+
+    fn session(id: &str) -> Option<SessionKey> {
+        let headers = [(
+            axum::http::HeaderName::from_static("session_id"),
+            axum::http::HeaderValue::from_str(id).unwrap(),
+        )];
+        SessionKey::from_request("u", &headers.into_iter().collect(), b"")
+    }
+
+    fn first(a: &RouteAnswer, route: &str, session: Option<SessionKey>) -> usize {
+        let (mut order, mut sticky) = (VecDeque::from([0, 1]), Some(0));
+        a.answers.defer(
+            route,
+            session,
+            &mut order,
+            &mut sticky,
+            &HashSet::new(),
+            |i| ["a", "b"][i],
+        );
+        assert_eq!(sticky.is_none(), order[0] != 0);
+        order[0]
+    }
+
+    impl RouteAnswer {
+        fn stop(&self, secs: u64) {
+            self.stopped(Instant::now(), Duration::from_secs(secs));
+        }
+
+        fn age(&self, by: Duration) {
+            for (_, s) in self.answers.stops().iter_mut() {
+                s.at -= by;
+            }
+        }
+    }
+
+    #[test]
+    fn short_stops_need_two_sends_in_one_window_and_a_batch_counts_once() {
+        let a = answer();
+        a.stop(29);
+        assert!(a.answers.stops().is_empty());
+        let batch = [(); 5].map(|_| Instant::now());
+        for sent in batch {
+            a.stopped(sent, Duration::from_secs(40));
+        }
+        assert_eq!(first(&a, "r", a.session), 0);
+        a.stop(30);
+        assert_eq!(first(&a, "r", a.session), 1);
+        a.age(FIRST_WAIT);
+        assert_eq!(first(&a, "r", a.session), 0, "the wait ends by itself");
+        a.age(WINDOW);
+        a.stop(59);
+        assert_eq!(first(&a, "r", a.session), 0, "the older stop has expired");
+        a.answers.sweep();
+        assert_eq!(a.answers.stops().len(), 1);
+        a.age(WINDOW);
+        a.answers.sweep();
+        assert!(a.answers.stops().is_empty());
+    }
+
+    #[test]
+    fn a_stop_moves_one_session_of_one_rule_and_leaves_the_shared_record_alone() {
+        let a = answer();
+        for _ in 0..20 {
+            a.stop(119);
+        }
+        assert_eq!(first(&a, "r", a.session), 1);
+        assert_eq!(first(&a, "r", session("theirs")), 0);
+        assert_eq!(first(&a, "r", None), 0);
+        assert_eq!(first(&a, "another user's rule", a.session), 0);
+        assert!(a.answers.lock().is_empty());
+        assert!(a.answers.deferred("r", ["a", "b"].into_iter()).is_empty());
+
+        let mut nameless = answer();
+        nameless.session = None;
+        nameless.stop(119);
+        assert!(nameless.answers.stops().is_empty());
+    }
+
+    #[test]
+    fn headers_dispel_a_first_stop_but_older_ones_cannot_undo_a_deferral() {
+        let a = answer();
+        let old = Instant::now();
+        a.stop(40);
+        a.headers(old);
+        a.stop(40);
+        assert_eq!(first(&a, "r", a.session), 0);
+        a.stop(40);
+        a.headers(old);
+        assert_eq!(first(&a, "r", a.session), 1);
+        a.headers(Instant::now());
+        assert!(a.answers.stops().is_empty());
+    }
+
+    #[test]
+    fn a_stop_leaves_an_unfinished_streak_and_a_trial_as_they_were() {
+        let a = answer();
+        a.record("upstream_error");
+        a.stop(119);
+        assert_eq!(a.answers.lock()[&a.key].reason, UNFINISHED);
+        let a = answer();
+        a.answers.no_response_for_test("r", "a");
+        a.answers.end_wait("r", "a");
+        let sent = a.start(None, FIRST_WAIT).unwrap();
+        a.stopped(sent, Duration::from_secs(119));
+        let entries = a.answers.lock();
+        assert_eq!(entries[&a.key].trial, Some((sent, sent + FIRST_WAIT)));
+        assert_eq!(entries[&a.key].wait, FIRST_WAIT);
+    }
+
+    #[test]
+    fn a_stop_cannot_outlive_its_rule_or_displace_every_choice() {
+        let mut a = answer();
+        a.stop(60);
+        let both = answer();
+        both.stop(60);
+        both.answers.no_response_for_test("r", "b");
+        assert_eq!(first(&both, "r", both.session), 0);
+        a.answers.retain_configuration(
+            &HashSet::from(["r".into()]),
+            &HashSet::from([a.key.clone()]),
+        );
+        assert_eq!(a.answers.stops().len(), 1);
+        a.answers
+            .retain_configuration(&HashSet::from(["r".into()]), &HashSet::new());
+        assert!(a.answers.stops().is_empty());
+        a.revision = 0;
+        a.stop(60);
+        assert!(a.answers.stops().is_empty());
     }
 
     #[test]
@@ -373,16 +615,16 @@ mod tests {
         let mut order = VecDeque::from([5, 3, 4, 1, 2, 0]);
         let mut sticky = Some(5);
         let exhausted = HashSet::from(["f"]);
-        answers.defer("r", &mut order, &mut sticky, &exhausted, |i| ids[i]);
+        answers.defer("r", None, &mut order, &mut sticky, &exhausted, |i| ids[i]);
         assert_eq!(order, [4, 0, 2, 3, 1, 5]);
         assert_eq!(sticky, None);
         sticky = Some(4);
         order.swap(2, 5);
-        answers.defer("r", &mut order, &mut sticky, &exhausted, |i| ids[i]);
+        answers.defer("r", None, &mut order, &mut sticky, &exhausted, |i| ids[i]);
         assert_eq!(order, [4, 0, 2, 3, 1, 5]);
         assert_eq!(sticky, Some(4));
         let mut all = VecDeque::from([5, 1, 2]);
-        answers.defer("r", &mut all, &mut Some(5), &exhausted, |i| ids[i]);
+        answers.defer("r", None, &mut all, &mut Some(5), &exhausted, |i| ids[i]);
         assert_eq!(all, [5, 1, 2]);
     }
 
@@ -458,13 +700,20 @@ mod tests {
         let mut order = VecDeque::from([3, 0, 1, 2, 4, 5]);
         let mut sticky = Some(3);
         let exhausted = HashSet::from(["d", "e"]);
-        answers.defer("rule", &mut order, &mut sticky, &exhausted, |i| ids[i]);
+        answers.defer("rule", None, &mut order, &mut sticky, &exhausted, |i| {
+            ids[i]
+        });
         assert_eq!(order, [1, 5, 0, 2, 3, 4]);
         assert_eq!(sticky, None);
         sticky = Some(1);
-        answers.defer("rule", &mut order, &mut sticky, &HashSet::from(ids), |i| {
-            ids[i]
-        });
+        answers.defer(
+            "rule",
+            None,
+            &mut order,
+            &mut sticky,
+            &HashSet::from(ids),
+            |i| ids[i],
+        );
         assert_eq!(order, [1, 5, 0, 2, 3, 4]);
         assert_eq!(sticky, Some(1));
     }
