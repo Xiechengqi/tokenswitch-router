@@ -214,6 +214,67 @@ async fn ten_minutes_only_for_unhandled_unread_incidents_and_no_extra_bell_event
 }
 
 #[tokio::test]
+async fn read_warning_escalates_on_the_original_clock_and_keeps_the_daily_mail_limit() {
+    let (_dir, s) = fixture().await;
+    let policy = s.alerting.current_delivery_policy().await;
+    let sample = |seconds, severity: &str| {
+        s.alerting.store().reconcile_conditions(
+            "metrics".into(),
+            vec![AlertCondition {
+                fingerprint: "fd_pressure:router:router".into(),
+                scope: "metrics".into(),
+                kind: "fd_pressure".into(),
+                entity_kind: "router".into(),
+                entity_id: None,
+                severity: severity.into(),
+                title: "FD pressure".into(),
+                message: String::new(),
+                details: json!({}),
+            }],
+            START + seconds,
+            3600,
+            policy.clone(),
+        )
+    };
+    sample(0, "warning").await.unwrap();
+    let id = sample(30, "warning").await.unwrap().remove(0).incident_id;
+    mirror(&s, 30).await;
+    read(&s, &id, 31).await;
+
+    // Ten minutes since the warning, with no extra wait after escalation.
+    sample(630, "critical").await.unwrap();
+    mirror(&s, 630).await;
+    queue(&s, 630).await;
+    let rows = outbox(&s).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].1["incidentIds"] == json!([id]));
+    let item = claim(&s, 630).await;
+    assert!(current(&s, &item, 630).await);
+    {
+        let c = s.store.conn.lock().await;
+        let Prepared::Send(sent) = prepare(&c, &item, 630, "original") else {
+            panic!()
+        };
+        finish_attempt_tx(&c, &sent, &Ok("receipt".into()), &time(630)).unwrap();
+    }
+    read(&s, &id, 631).await;
+
+    // Sustain warning pressure for the downgrade, then escalate after the hourly limit.
+    for t in (3300..=4200).step_by(60) {
+        sample(t, "warning").await.unwrap();
+    }
+    let again = sample(4231, "critical").await.unwrap().remove(0);
+    assert_eq!(again.transition, "escalated");
+    assert_eq!(again.incident_id, id);
+    mirror(&s, 4231).await;
+    crate::user_notifications::assert_owner_bell(&*s.store.conn.lock().await, OWNER, 1, 1);
+    for (elapsed, count) in [(3601, 1), (86399, 1), (86400, 2)] {
+        queue(&s, 630 + elapsed).await;
+        assert_eq!(outbox(&s).await.len(), count);
+    }
+}
+
+#[tokio::test]
 async fn every_action_and_money_kind_but_not_cpu_or_the_mail_failure_itself() {
     let (_dir, s) = fixture().await;
     let mut expected = HashSet::new();
