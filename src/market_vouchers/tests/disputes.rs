@@ -135,14 +135,14 @@ fn questions_are_scoped_signed_limited_and_only_the_last_asker_gets_replies() {
     assert!(step(&c, &b, &id, 4, Note, 3).is_err());
     assert!(orders::resolve(&c, &owner, &id, 4, Decision::Return, "old", &at(3)).is_err());
     step(&c, &b, &id, 5, Note, 4).unwrap();
-    order_notices(&c, &id, "note", &["seller", "seller", "owner"]);
+    order_notices(&c, &id, "note", &["seller", "owner", "seller"]);
     orders::ask(&c, &h, &id, 6, Target::Seller, "private", &at(5)).unwrap();
     step(&c, &s, &id, 7, Note, 6).unwrap();
     order_notices(
         &c,
         &id,
         "note",
-        &["seller", "seller", "owner", "buyer", "handler"],
+        &["seller", "owner", "seller", "handler", "buyer"],
     );
     orders::ask(&c, &h, &id, 8, Target::Both, "private", &at(7)).unwrap();
     order_notices(&c, &id, "asked", &["buyer", "seller", "buyer", "seller"]);
@@ -306,7 +306,7 @@ fn late_payment_has_its_own_question_and_can_close_immediately() {
     step(&c, &b, &id, 2, Late, 2).unwrap();
     orders::ask(&c, &h, &id, 3, Target::Both, "private", &at(3)).unwrap();
     step(&c, &s, &id, 4, Note, 4).unwrap();
-    order_notices(&c, &id, "note", &["buyer", "owner"]);
+    order_notices(&c, &id, "note", &["owner", "buyer"]);
     orders::resolve(
         &c,
         &h,

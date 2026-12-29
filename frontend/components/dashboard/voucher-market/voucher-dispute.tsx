@@ -1,7 +1,7 @@
 import type { OrderDetail, VoucherDisputeDetail } from "@/lib/market-vouchers";
 import { voucherDecisionWait, type VoucherText } from "@/lib/voucher-text";
 
-type Detail = Pick<OrderDetail, "role" | "dispute" | "state" | "restricted" | "reopenedAs">;
+type Detail = Pick<OrderDetail, "role" | "dispute" | "state" | "lateState" | "restricted" | "reopenedAs">;
 
 export function canAppeal(order: Detail) {
   const d = order.dispute;
@@ -15,10 +15,27 @@ export function decisionWait(d: Detail["dispute"], t: VoucherText) {
   return { seller, buyer, text: [seller, buyer].filter(Boolean).join(t(" ", "")) };
 }
 
+/** What this party should do now, if the handler still waits for them. */
+export function replyPrompt(order: Detail, t: VoucherText) {
+  const { role, dispute: d } = order;
+  if (!d || role === "handler" || (order.state !== "disputed" && order.lateState !== "open")) return "";
+  const mine = d[role], due = role === "buyer" ? d.buyerDueAt : d.sellerDueAt, q = d.question;
+  const asked = !!q && q.action !== (role === "buyer" ? "askedSeller" : "askedBuyer") && (!mine || mine.at < q.at);
+  if (!asked && !due) return "";
+  const time = due && new Date(due).toLocaleString();
+  return [
+    asked ? t("The handler is waiting for your answer. Reply below.", "处理人在等你回答，请在下方回复。")
+      : role === "buyer" ? t("Add the payment time and transaction ID below.", "请在下方写付款时间和流水号。")
+      : t("Check your account. Deliver if the money arrived. Otherwise, say so below.", "请查收款账户。收到就交卡，没收到就在下方写明。"),
+    time && t(`After ${time}, the handler can decide without your reply.`, `${time} 后处理人可以直接裁决。`),
+  ].filter(Boolean).join(t(" ", ""));
+}
+
 export function VoucherDispute({ order, t }: { order: Detail; t: VoucherText }) {
   const d = order.dispute;
   if (!d) return null;
   const { decision, question, appeal, review } = d;
+  const prompt = replyPrompt(order, t);
   const roles = { buyer: t("Buyer", "买家"), seller: t("Seller", "卖家"), system: t("System", "系统") };
   const result = decision?.action === "delivered" ? t("Vouchers awarded to the buyer", "裁决：卡密交给买家")
     : decision?.action === "lateClosed" ? t("Late payment review closed", "迟到付款核对已结束")
@@ -69,6 +86,7 @@ export function VoucherDispute({ order, t }: { order: Detail; t: VoucherText }) 
         {entry(roles.buyer, d.buyer)}
         {entry(roles.seller, d.seller)}
       </div>
+      {prompt && <p className="font-medium tabular-nums text-amber-800">{prompt}</p>}
     </section>
   );
 }
