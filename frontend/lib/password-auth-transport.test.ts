@@ -461,7 +461,7 @@ test("the Client login page says why a signed-in account cannot open it", async 
   const submit = () => find((f) => !!f.onSubmit)!.onSubmit!({ preventDefault() {} });
   const alert = () => find((f) => f.role === "alert")?.children;
   const location = Object.getOwnPropertyDescriptor(globalThis, "location");
-  Object.defineProperty(globalThis, "location", { configurable: true, value: { host: "router.example", protocol: "https:" } });
+  Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://router.example/client-login/") });
   try {
     await withAuthEnvironment(async (setState) => {
       setState(testDevice());
@@ -484,7 +484,7 @@ test("the Client login page says why a signed-in account cannot open it", async 
       otp()!.onChange!({ target: { value: "123456" } });
       submit();
       await ctx.waitFor(() => assert.equal(alert(), zhCore["accounts.denied"]));
-      assert.ok(requests.includes("/v1/auth/client-web-tickets"));
+      assert.deepEqual(requests.slice(-2), ["/v1/auth/client-activation", "/v1/auth/client-web-tickets"]);
       assert.equal(otp(), undefined);
       assert.ok(email());
 
