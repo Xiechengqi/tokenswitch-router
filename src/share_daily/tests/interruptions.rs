@@ -65,12 +65,14 @@ fn paid_buyers_and_one_seller_get_one_pair_across_restarts_and_short_gaps() {
     let p = payload(&c, "ann", DOWN);
     assert_eq!(p["subscriptionId"], ann);
     assert_eq!(p["reason"], "account");
+    assert!(p.get("outageResetMs").is_none());
     assert!(!p.to_string().contains('@') && !p.to_string().contains("authentication_failed"));
     assert!(current_tx(&c, "ann", DOWN, &p).unwrap());
     assert!(current_tx(&c, "seller", DOWN, &provider).unwrap());
     assert!(!current_tx(&c, "bob", DOWN, &p).unwrap());
     let detail = views::detail(&c, &sub(&c, &ann).unwrap(), false, T + WAIT).unwrap();
     assert_eq!(detail["outageReason"], "account");
+    assert!(detail.get("outageResetMs").is_none());
     assert_eq!(detail["outages"][0]["reason"], "account");
     let offer = &views::selling(&c, "seller", T + WAIT).unwrap()["items"][0];
     assert_eq!(offer["outageSinceMs"], T);
@@ -250,6 +252,12 @@ fn offline_and_opt_out_gate_both_halves_and_ended_buyers_expire() {
     sweep(&c, T + 5 * WAIT);
     let p = payload(&c, "ann", DOWN);
     assert_eq!(p["reason"], "quota");
+    assert_eq!(p["outageResetMs"], reset);
+    let mine = views::mine(&c, &buyer("ann"), T + 5 * WAIT).unwrap();
+    assert_eq!(mine["items"][0]["outageResetMs"], reset);
+    let copy = crate::market_notifications::localized_copy(DOWN, &p).unwrap();
+    assert!(copy.zh.contains("账号额度用完，预计") && copy.zh.contains("11:00 UTC 恢复"));
+    assert!(copy.en.contains("11:00 UTC"));
     c.execute(
         "UPDATE share_daily_subscriptions SET status='ended' WHERE id=?1",
         params![ann],
@@ -258,12 +266,37 @@ fn offline_and_opt_out_gate_both_halves_and_ended_buyers_expire() {
     assert!(!current_tx(&c, "ann", DOWN, &p).unwrap());
     let provider = payload(&c, "seller", DOWN);
     assert_eq!(provider["outageResetMs"], reset);
-    assert!(p.get("outageResetMs").is_none());
     assert!(current_tx(&c, "seller", DOWN, &provider).unwrap());
     recover(&c, T + 6 * WAIT);
     sweep(&c, T + 7 * WAIT);
     assert_eq!(note_count(&c, "ann", BACK), 1);
     assert_eq!(note_count(&c, "bob", BACK), 1);
+}
+
+#[test]
+fn merged_quota_notices_only_give_a_shared_recovery_time() {
+    let (c, _) = renewals::purchases(2, 0);
+    for (share, hours) in [(SHARE, 1), ("extra-1", 2)] {
+        let runtime = json!({"codex":{"app":"codex","kind":"official","quotaBlocked":true,
+            "quota":{"status":"ok","blockedUntil":time(T + hours * HOUR_MS).unwrap()}}});
+        c.execute(
+            "UPDATE shares SET app_runtimes_json=?2 WHERE share_id=?1",
+            params![share, runtime.to_string()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO share_daily_outages(share_id,started_ms,reason) VALUES(?1,?2,'quota_blocked')",
+            params![share,T]).unwrap();
+    }
+    sweep(&c, T + WAIT);
+    let mut p = payload(&c, "cat", DOWN);
+    assert_eq!(p["items"].as_array().unwrap().len(), 2);
+    let mixed = crate::market_notifications::localized_copy(DOWN, &p).unwrap();
+    assert!(!mixed.title_zh.contains("预计"));
+    assert!(!mixed.title_en.contains("UTC"));
+    p["items"][1]["outageResetMs"] = p["items"][0]["outageResetMs"].clone();
+    let same = crate::market_notifications::localized_copy(DOWN, &p).unwrap();
+    assert!(same.title_zh.contains("预计"));
+    assert!(same.title_en.contains("UTC"));
 }
 
 #[test]

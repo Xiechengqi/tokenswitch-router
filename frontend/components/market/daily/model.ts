@@ -53,6 +53,8 @@ export type Speed = {
 };
 export type Offered = {
   speed?: Speed | null;
+  officialLimits?: OfficialLimits | null;
+  outageResetMs?: number | null;
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   shareName: string | null;
   appType: string;
@@ -96,6 +98,7 @@ export type Item = Offered & {
 export type Catalog = { policy: Policy; items: Item[] };
 export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
 export type Quote = {
+  officialLimits?: OfficialLimits | null;
   webSearchPricePicos?: string | null;
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   sellerRecord?: SellerRecord;
@@ -117,6 +120,13 @@ export type Quote = {
 };
 /** One of the provider's own limits. */
 export type Window = { name: string; usedMilli: number; resetsAtMs: number | null };
+export type OfficialLimits = {
+  /** For a warning the first window is the one behind the forecast. */
+  windows: Window[];
+  state: "ok" | "tight" | "full";
+  runsOutMs: number | null;
+  observedMs: number;
+};
 /** What else runs on a rented account. */
 export type Rental = {
   today: {
@@ -287,7 +297,6 @@ export type Offer = Offered &
     outage: boolean;
     outageReason?: string | null;
     outageSinceMs?: number | null;
-    outageResetMs?: number | null;
     affectedBuyers?: number;
     refundedUnits: string;
     creditedUnits: string;

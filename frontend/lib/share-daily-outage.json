@@ -69,6 +69,7 @@
     "quota": { "zh": "账号额度用完", "en": "The seller's account is out of quota" },
     "offline": { "zh": "车主的设备离线", "en": "The seller's device is offline" }
   },
+  "quotaRecovery": { "zh": "，预计 {at} 恢复", "en": ". Service should resume at {at}" },
   "providerDown": {
     "zh": ["{share} 停服：{reason}", "{count} 位买家用不了。停服期间按时长退款，当天收入会减少。{action}"],
     "en": ["{share} is down: {reason}", "Buyers affected: {count}. Refunds for downtime reduce that day's earnings. {action}"]

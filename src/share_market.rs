@@ -1690,6 +1690,10 @@ fn canonical_market_apps(apps: impl IntoIterator<Item = String>) -> Vec<String> 
 fn supported_share_apps(bindings_json: &str, fallback_app: &str) -> Vec<String> {
     let bindings =
         serde_json::from_str::<BTreeMap<String, String>>(bindings_json).unwrap_or_default();
+    supported_apps(&bindings, fallback_app)
+}
+
+fn supported_apps(bindings: &BTreeMap<String, String>, fallback_app: &str) -> Vec<String> {
     let mut apps = ["claude", "codex", "gemini"]
         .into_iter()
         .filter(|app| {
@@ -3439,26 +3443,48 @@ fn public_app_capabilities(
     )
 }
 
+struct AppMetadata {
+    bindings: BTreeMap<String, String>,
+    runtimes: crate::models::ShareAppRuntimes,
+    providers: crate::models::ShareAppProviders,
+}
+
+impl AppMetadata {
+    fn parse(bindings: &str, runtimes: Option<&str>, providers: Option<&str>) -> Self {
+        Self {
+            bindings: serde_json::from_str(bindings).unwrap_or_default(),
+            runtimes: runtimes
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            providers: providers
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn public_identity(&self) -> crate::provider_presentation::PublicProviderIdentity {
+        let mut identity = crate::provider_presentation::aggregate(&self.bindings, &self.providers);
+        let aliases = crate::share_account_identity::AccountAliases::from_metadata(
+            None,
+            &self.runtimes,
+            &self.providers,
+        );
+        identity.display_name = aliases.display_text(&identity.display_name);
+        identity
+    }
+}
+
 fn provider_identity_for_viewer(
     bindings: &str,
     runtimes: Option<&str>,
     providers: Option<&str>,
     reveal_account: bool,
 ) -> crate::provider_presentation::PublicProviderIdentity {
-    let mut identity = crate::provider_presentation::identity_from_json(bindings, providers);
-    if !reveal_account {
-        let runtimes = runtimes
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let providers = providers
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let aliases = crate::share_account_identity::AccountAliases::from_metadata(
-            None, &runtimes, &providers,
-        );
-        identity.display_name = aliases.display_text(&identity.display_name);
+    if reveal_account {
+        crate::provider_presentation::identity_from_json(bindings, providers)
+    } else {
+        AppMetadata::parse(bindings, runtimes, providers).public_identity()
     }
-    identity
 }
 
 fn app_capabilities_for_viewer(
@@ -3468,19 +3494,25 @@ fn app_capabilities_for_viewer(
     fallback_app: &str,
     reveal_account: bool,
 ) -> Vec<ShareMarketAppCapability> {
-    let apps = supported_share_apps(bindings_json, fallback_app);
-    let bindings =
-        serde_json::from_str::<BTreeMap<String, String>>(bindings_json).unwrap_or_default();
-    let runtimes = app_runtimes_json
-        .and_then(|value| serde_json::from_str::<crate::models::ShareAppRuntimes>(value).ok())
-        .unwrap_or_default();
-    let providers = app_providers_json
-        .and_then(|value| serde_json::from_str::<crate::models::ShareAppProviders>(value).ok())
-        .unwrap_or_default();
+    let metadata = AppMetadata::parse(bindings_json, app_runtimes_json, app_providers_json);
+    app_capabilities(&metadata, fallback_app, reveal_account)
+}
+
+fn app_capabilities(
+    metadata: &AppMetadata,
+    fallback_app: &str,
+    reveal_account: bool,
+) -> Vec<ShareMarketAppCapability> {
+    let AppMetadata {
+        bindings,
+        runtimes,
+        providers,
+    } = metadata;
+    let apps = supported_apps(bindings, fallback_app);
     apps.into_iter()
         .map(|app| {
-            let runtime = app_runtime(&runtimes, &app);
-            let candidates = app_provider_candidates(&providers, &app);
+            let runtime = app_runtime(runtimes, &app);
+            let candidates = app_provider_candidates(providers, &app);
             let binding_id = bindings
                 .get(&app)
                 .map(|provider_id| provider_id.trim())

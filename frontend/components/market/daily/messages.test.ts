@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, messages } from "@/lib/i18n-all";
-import { changeText, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
-import { downFirst, HOUR, type ListingReason, type Offer, type Subscription, type Words } from "./model";
+import { changeText, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage } from "./messages";
+import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -56,6 +56,58 @@ test("an interruption explains the seller's problem without repeating an exit or
     { outage: false }, { outageReason: undefined }, { exit: { allowed: true } },
     { status: "renewing" }, { status: "ended" }, { kind: "trial" },
   ]) assert.equal(subscriptionOutage({ ...active, ...change } as Subscription, zh), undefined);
+});
+
+test("official limits include a forecast only when the account is on course to run out", () => {
+  const tight: OfficialLimits = {
+    state: "tight", observedMs: 1, runsOutMs: 2,
+    windows: [{ name: "seven_day", usedMilli: 860, resetsAtMs: 4 }],
+  };
+  const cn = { day: (n: number) => `1月${n}日`, at: (n: number) => `1月${n}日 23:24` };
+  const us = { day: (n: number) => `Jan ${n}`, at: (n: number) => `Jan ${n} 23:24` };
+  assert.equal(limitWarning(tight, zh, cn), "官方每周限额已用 86%，照现在的速度约 1月2日 用完，1月4日 23:24 重置");
+  assert.match(limitWarning(tight, en, us)!, /86%.*weekly.*run out around Jan 2.*Jan 4 23:24/);
+  const late = { ...tight, runsOutMs: null, windows: [{ name: "30_day", usedMilli: 920, resetsAtMs: 4 }] };
+  assert.equal(limitWarning(late, zh, cn), "官方每月限额已用 92%，1月4日 23:24 重置");
+  assert.equal(limitWarning(late, en, us), "92% of the official monthly limit used. Resets at Jan 4 23:24");
+  assert.equal(limitWarning(null, zh, cn), undefined);
+  assert.equal(limitWarning({ ...tight, state: "ok" }, en, us), undefined);
+  assert.match(limitWarning(tight, zh, cn, "daily")!, /重置。用完后要等重置才能用，停用的时间自动退款。$/);
+  assert.match(limitWarning(tight, en, us, "daily")!, /Downtime is refunded automatically/);
+  assert.match(limitWarning(tight, zh, cn, "whole")!, /重置。用完要等重置，不算中断，不退款。$/);
+  assert.match(limitWarning(tight, en, us, "whole")!, /does not count as downtime and is not refunded/);
+  assert.match(limitWarning(tight, zh, cn, "seller")!, /买家在商店里也能看到/);
+  assert.match(limitWarning(tight, en, us, "seller")!, /Buyers can see this in the shop/);
+});
+
+test("full accounts show a known reset without guessing one from a partial window", () => {
+  const full: OfficialLimits = { state: "full", runsOutMs: null, observedMs: 1,
+    windows: [{ name: "five_hour", usedMilli: 1000, resetsAtMs: 4 }] };
+  const clock = { day: String, at: (n: number) => `Jan ${n} 23:24` };
+  assert.equal(shareReason("quota_blocked", zh), "账号的官方限额用完，等上游重置");
+  assert.match(shareReason("quota_blocked", en), /official limit.*Wait for it to reset/);
+  assert.equal(limitWarning(full, zh, clock), "账号的官方限额用完，Jan 4 23:24 重置");
+  assert.match(limitWarning(full, en, clock)!, /official limit.*resets at Jan 4 23:24/);
+  const blocked = { ...full, windows: [{ name: "seven_day", usedMilli: 800, resetsAtMs: 5 }] };
+  for (const w of [zh, en]) {
+    assert.equal(limitWarning(blocked, w, clock), shareReason("quota_blocked", w));
+    assert.match(limitWarning(blocked, w, clock, "seller", 6)!, /Jan 6 23:24/);
+  }
+});
+
+test("the buyer sees the same recovery estimate on the card and in the notice only for quota", () => {
+  const s = { ...active, outageReason: "quota" as const, outageResetMs: 4 };
+  const p = { role: "buyer", reason: "quota", outageResetMs: 4 };
+  for (const w of [zh, en]) {
+    const at = (n: number) => w(`1月${n}日 23:24`, `Jan ${n} 23:24`);
+    const expected = w("账号额度用完，预计 1月4日 23:24 恢复", "The seller's account is out of quota. Service should resume at Jan 4 23:24");
+    const card = subscriptionOutage(s, w, at)!;
+    assert.ok(card.detail.startsWith(expected));
+    assert.equal(card.action, w("先用 Token 市场", "Use the Token Market"));
+    assert.ok(outageMessage("share_daily_down", p, w, at)!.detail.startsWith(expected));
+    assert.doesNotMatch(subscriptionOutage({ ...s, outageResetMs: null }, w, at)!.detail, /预计|resume|未知|unknown/);
+    assert.doesNotMatch(outageMessage("share_daily_down", { ...p, reason: "account" }, w, at)!.detail, /23:24/);
+  }
 });
 
 test("seller cards allow missing fields and use the affected count and known reset", () => {

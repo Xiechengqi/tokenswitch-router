@@ -7,7 +7,7 @@ import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
-import { cost, duration, money, percent, WHOLE, type ListingAdvice, type ListingEdit, type Offer, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, duration, money, percent, WHOLE, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function renewalTopup(short: unknown) {
   if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
@@ -75,9 +75,11 @@ function sellerCause(reason: unknown, reset: unknown, w: Words, at: (ms: number)
   return { label, fix: typeof reset === "number" ? fix + w(`预计 ${at(reset)} 重置。`, ` Expected reset: ${at(reset)}.`) : fix };
 }
 
-function buyerCause(reason: unknown, w: Words) {
+export function buyerCause(reason: unknown, w: Words, reset?: unknown, at?: (ms: number) => string) {
   const cause = outage.buyer[reason === "offline" || reason === "quota" ? reason : "account"];
-  return w(cause.zh, cause.en);
+  const label = w(cause.zh, cause.en);
+  if (reason !== "quota" || typeof reset !== "number" || !at) return label;
+  return label + interpolate(w(outage.quotaRecovery.zh, outage.quotaRecovery.en), { at: at(reset) });
 }
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
@@ -142,26 +144,26 @@ export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) 
   };
 }
 
-export function subscriptionOutage(s: Subscription, w: Words) {
+export function subscriptionOutage(s: Subscription, w: Words, at?: (ms: number) => string) {
   if (s.kind !== "paid" || s.status !== "active" || !s.outage || s.exit?.allowed || !s.outageReason) return;
   return {
     title: w("车主那边出了问题，你的设置没错", "The issue is on the seller's side. Your settings are fine."),
-    detail: buyerCause(s.outageReason, w) + w("。停服期间按时长自动退款，当天结束后结算。", ". Downtime refunds are automatic and settle at the end of each UTC day."),
+    detail: buyerCause(s.outageReason, w, s.outageResetMs, at) + w("。停服期间按时长自动退款，当天结束后结算。", ". Downtime refunds are automatic and settle at the end of each UTC day."),
     action: w("先用 Token 市场", "Use the Token Market"),
   };
 }
 
-export function outageMessage(kind: string, p: Record<string, unknown>, w: Words) {
+export function outageMessage(kind: string, p: Record<string, unknown>, w: Words, at = (ms: number) => new Date(ms).toLocaleString(w("zh-CN", "en"))) {
   if (kind !== "share_daily_down" && kind !== "share_daily_back") return;
   const back = kind === "share_daily_back";
   const seller = p.role === "provider";
   const offline = !seller && !back && typeof p.overflowLimitUsd === "number";
   const template = seller ? (back ? outage.providerBack : outage.providerDown) : back ? outage.buyerBack : offline ? outage.buyerOffline : outage.buyerDown;
   const action = Number(p.overflowLimitUsd) > 0 ? outage.continue : outage.enable;
-  const cause = sellerCause(p.reason, p.outageResetMs, w, (ms) => new Date(ms).toLocaleString(w("zh-CN", "en")));
+  const cause = sellerCause(p.reason, p.outageResetMs, w, at);
   const fill = (i: number) => interpolate(w(template.zh[i], template.en[i]), {
     share: typeof p.share === "string" ? p.share : "Share",
-    reason: seller ? cause.label : buyerCause(p.reason, w),
+    reason: seller ? cause.label : buyerCause(p.reason, w, back ? null : p.outageResetMs, at),
     action: offline ? interpolate(w(action.zh, action.en), { limit: Number(p.overflowLimitUsd) }) : cause.fix,
     count: Number(p.affectedBuyers ?? 0),
     duration: duration(Number(p.downMs ?? 0), w),
@@ -170,8 +172,12 @@ export function outageMessage(kind: string, p: Record<string, unknown>, w: Words
 }
 
 /** Why the Share cannot be used or sold. The server's word for it is stable. */
-export function shareReason(reason: string | null | undefined, w: Words) {
+export function shareReason(reason: string | null | undefined, w: Words, reset?: string) {
   switch (reason) {
+    case "quota_blocked":
+      return reset
+        ? w(`账号的官方限额用完，${reset} 重置`, `The account has reached its official limit. It resets at ${reset}`)
+        : w("账号的官方限额用完，等上游重置", "The account has reached its official limit. Wait for it to reset");
     case "share_offline":
       return w("暂时离线", "Offline right now");
     case "outage":
@@ -212,6 +218,41 @@ export function shareReason(reason: string | null | undefined, w: Words) {
     default:
       return w("暂时不能用", "Not available right now");
   }
+}
+
+export const windowName = (name: string, w: Words) =>
+  name === "five_hour" ? w(" 5 小时", "5-hour") : name === "seven_day" ? w("每周", "weekly") : w("每月", "monthly");
+
+export type LimitContext = "daily" | "whole" | "seller";
+
+export function limitWarning(
+  limits: OfficialLimits | null | undefined,
+  w: Words,
+  clock: { day(ms: number): string; at(ms: number): string },
+  context?: LimitContext,
+  resetMs?: number | null,
+) {
+  if (!limits || limits.state === "ok") return;
+  let line: string;
+  if (limits.state === "full") {
+    const reset = resetMs ?? Math.max(0, ...limits.windows.map(v => v.usedMilli >= 1000 ? v.resetsAtMs ?? 0 : 0));
+    line = shareReason("quota_blocked", w, reset ? clock.at(reset) : undefined);
+  } else {
+    const window = limits.windows[0];
+    if (!window || window.resetsAtMs == null) return;
+    const name = windowName(window.name, w);
+    const used = `${window.usedMilli / 10}%`;
+    const reset = clock.at(window.resetsAtMs);
+    const end = limits.runsOutMs == null ? null : clock.day(limits.runsOutMs);
+    line = w(
+      `官方${name}限额已用 ${used}，${end ? `照现在的速度约 ${end} 用完，` : ""}${reset} 重置`,
+      `${used} of the official ${name} limit used. ${end ? `At this rate it may run out around ${end}. ` : ""}Resets at ${reset}`,
+    );
+  }
+  if (context === "seller") return line + w("。买家在商店里也能看到。", ". Buyers can see this in the shop too.");
+  if (context === "whole") return line + w("。用完要等重置，不算中断，不退款。", ". Once the limit is reached, wait for the reset. This time does not count as downtime and is not refunded.");
+  if (context === "daily") return line + w("。用完后要等重置才能用，停用的时间自动退款。", ". Once the limit is reached, wait for the reset. Downtime is refunded automatically.");
+  return line;
 }
 
 /** What an administrator reads next to a recorded outage. */
