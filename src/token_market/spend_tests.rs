@@ -599,3 +599,102 @@ fn paid_mode_merges_keys_and_models_and_only_a_new_high_after_24_hours_reopens_i
     scan_tx(&c, 6, vec![], T + DAY + 5).unwrap();
     assert_eq!(count(&c, "token_price_up"), 2);
 }
+
+#[test]
+fn list_price_rise_needs_paid_usage_and_a_live_key_but_no_new_order() {
+    use super::tests::set_price;
+    const SOL: &str = "gpt-5.6-sol";
+    for case in ["paid", "unused", "trial", "paused", "expired", "old"] {
+        let c = memory(10000);
+        key(&c, "private-key", units(5), "total");
+        c.execute(
+            "INSERT INTO token_market_products VALUES(?1,?1,1,json_object('codex_oauth',null),1)",
+            params![SOL],
+        )
+        .unwrap();
+        if case != "unused" {
+            payment(
+                &c,
+                if case == "trial" {
+                    "web"
+                } else {
+                    "private-key"
+                },
+                SOL,
+                1,
+                "codex_oauth",
+                100000,
+                CENT,
+            );
+        }
+        match case {
+            "paid" => {
+                key(&c, "other-key", units(5), "total");
+                payment(&c, "other-key", SOL, 2, "codex_oauth", 100000, CENT);
+            }
+            "paused" => {
+                c.execute("UPDATE token_market_keys SET paused=1", [])
+                    .unwrap();
+            }
+            "expired" => {
+                c.execute("UPDATE token_market_keys SET expires_ms=?1", params![T + 1])
+                    .unwrap();
+            }
+            _ => (),
+        }
+        let at = T + if case == "old" { 8 * DAY } else { 60000 };
+        set_price(&c, SOL, 4, 20, T);
+        set_price(&c, SOL, 5, 30, at);
+        set_price(&c, SOL, 4, 20, at + 800000);
+        let catalog = crate::model_price_catalog::load(&c, T / 1000).unwrap();
+        let scan = |ts, watch: Option<&official_prices::Watch>| {
+            atomic(&c, |c| {
+                offer_changes::scan_tx(c, "token@router.test", T, ts, &catalog, watch, || {
+                    Ok(vec![])
+                })
+            })
+            .unwrap()
+        };
+        // A future generation activates without changing the revision.
+        let baseline = scan(T, None);
+        let pending = scan(at, Some(&baseline));
+        scan(at + 599999, Some(&pending));
+        assert_eq!(count(&c, "token_price_up"), 0);
+        scan(at + 600000, None);
+        scan(at + 700000, None);
+        assert_eq!(
+            count(&c, "token_price_up"),
+            i64::from(case == "paid"),
+            "{case}"
+        );
+        if case == "paid" {
+            let payload = price_payload(&c);
+            let copy = price_notices::copy("token_price_up", &payload).unwrap();
+            assert!(
+                copy.zh
+                    .contains("gpt-5.6-sol 官方价从 $4 / $20 涨到 $5 / $30")
+            );
+            assert!(copy.en.contains("$4 / $20 to $5 / $30"));
+            for private in [
+                "@",
+                "private-key",
+                "other-key",
+                "\"s\"",
+                "\"b\"",
+                "buyer",
+                "seller",
+            ] {
+                assert!(!format!("{payload}{}{}", copy.zh, copy.en).contains(private));
+            }
+            assert!(price_notices::current_tx(&c, "b", &payload, at + 600000).unwrap());
+            c.execute("UPDATE token_market_keys SET paused=1", [])
+                .unwrap();
+            assert!(!price_notices::current_tx(&c, "b", &payload, at + 600000).unwrap());
+            c.execute("UPDATE token_market_keys SET paused=0", [])
+                .unwrap();
+            scan(at + 800000, None);
+            scan(at + 1400000, None);
+            assert_eq!(count(&c, "token_price_up"), 1);
+        }
+    }
+}

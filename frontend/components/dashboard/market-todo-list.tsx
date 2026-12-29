@@ -38,7 +38,7 @@ export function MarketTodoList({ page: { total, items } }: { page: MarketTodos }
             <li key={`${kind}:${market}:${item.objectId}`}>
               <a href={todoHref(item)} className="block rounded-lg px-3 py-2 text-slate-900 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                 <div className="flex min-w-0 items-baseline gap-x-1 text-sm font-medium">
-                  <span className={kind === "owner_sources" ? "min-w-0" : "shrink-0"}>{t(`notificationCenter.todo.action.${kind}`, { market, count: item.count ?? 1 })}</span>
+                  <span className={kind === "owner_sources" || kind === "owner_prices" ? "min-w-0 [overflow-wrap:anywhere]" : "shrink-0"}>{t(`notificationCenter.todo.action.${kind}`, { market, count: item.count ?? 1 })}</span>
                   {label && <span className="min-w-0 truncate" title={label}>· {label}</span>}
                 </div>
                 <div className={cn("mt-0.5 break-words text-xs leading-5 tabular-nums", left != null && left <= DAY ? "text-amber-800" : "text-slate-600")}>

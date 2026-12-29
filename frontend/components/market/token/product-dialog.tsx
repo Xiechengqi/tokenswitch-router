@@ -243,10 +243,10 @@ export function ProductDialog({
           </DetailDisclosure>
         </DetailRows>
       ) : checked?.items && live.length ? (
-        <Alert status="warning">
+        <Alert status="warning" className="[overflow-wrap:anywhere]">
           {w(
-            "没有可用的官方价，请改用其他计费模型，或存为不开放。",
-            "No list price. Pick another one, or save it as a draft.",
+            `${id} 缺少官方价。请改用其他计费模型，或保存为未开放。`,
+            `${id} has no list price. Pick another one or save it as a draft.`,
           )}
         </Alert>
       ) : null}

@@ -31,6 +31,8 @@ fn inbox_excludes_open_policy_and_hides_the_buyer_and_non_public_share_name() {
 
 #[test]
 fn counts_every_task_but_only_returns_fifty_in_deadline_order() {
+    let catalog = Default::default();
+    let admin = Some(("token@router.test", &catalog));
     let c = crate::test_support::database().unwrap();
     for n in (1..=53).rev() {
         c.execute("INSERT INTO share_daily_pools (id,provider_user_id,provider_email,plan,
@@ -40,12 +42,12 @@ fn counts_every_task_but_only_returns_fifty_in_deadline_order() {
     }
     c.execute_batch("INSERT INTO market_claim_feedback(market,claim_id,seller,deadline_ms,response) VALUES
         ('token','one','s',0,'manual'),('token','two','s',0,'declined'),('share','three','s',0,'manual');").unwrap();
-    let page = of(&c, "s", Some("token@router.test"), TS).unwrap();
+    let page = of(&c, "s", admin, TS).unwrap();
     assert_eq!((page.total, page.items.len()), (55, 50));
     assert_eq!(page.items[0].deadline_ms, Some(TS + 1));
     assert_eq!(page.items[49].deadline_ms, Some(TS + 50));
     assert_eq!(of(&c, "other", None, TS).unwrap().total, 0);
-    let last = of(&c, "s", Some("token@router.test"), TS + 52).unwrap();
+    let last = of(&c, "s", admin, TS + 52).unwrap();
     assert_eq!(last.items[0].kind, "pool_bind");
     assert_eq!(last.items[1].market, "share");
     assert_eq!(last.items[2].count, Some(2));
@@ -60,6 +62,8 @@ fn counts_every_task_but_only_returns_fifty_in_deadline_order() {
 
 #[test]
 fn client_reply_then_owner_decision_and_no_other_viewers() {
+    let catalog = Default::default();
+    let admin = Some(("token@router.test", &catalog));
     let c = crate::test_support::database().unwrap();
     let at = DateTime::from_timestamp_millis(TS).unwrap().to_rfc3339();
     c.execute("INSERT INTO client_market_terminations(id,installation_id,host_id,buyer_user_id,provider_user_id,
@@ -76,12 +80,7 @@ fn client_reply_then_owner_decision_and_no_other_viewers() {
         of(&c, "s", None, item.deadline_ms.unwrap()).unwrap().total,
         0
     );
-    assert_eq!(
-        of(&c, "owner", Some("token@router.test"), TS)
-            .unwrap()
-            .total,
-        0
-    );
+    assert_eq!(of(&c, "owner", admin, TS).unwrap().total, 0);
     c.execute(
         "UPDATE client_market_terminations SET provider_responded_at=?1",
         params![at],
@@ -91,10 +90,7 @@ fn client_reply_then_owner_decision_and_no_other_viewers() {
     assert_eq!(of(&c, "b", None, TS).unwrap().total, 0);
     assert_eq!(of(&c, "owner", None, TS).unwrap().total, 0);
     assert_eq!(
-        of(&c, "owner", Some("token@router.test"), TS)
-            .unwrap()
-            .items[0]
-            .kind,
+        of(&c, "owner", admin, TS).unwrap().items[0].kind,
         "owner_terminations"
     );
     c.execute(
@@ -102,10 +98,38 @@ fn client_reply_then_owner_decision_and_no_other_viewers() {
         [],
     )
     .unwrap();
-    assert_eq!(
-        of(&c, "owner", Some("token@router.test"), TS)
-            .unwrap()
-            .total,
-        0
-    );
+    assert_eq!(of(&c, "owner", admin, TS).unwrap().total, 0);
+}
+
+#[test]
+fn missing_list_prices_are_one_live_admin_task_and_only_for_published_models() {
+    let c = crate::test_support::database().unwrap();
+    c.execute_batch(
+        "INSERT INTO token_market_products VALUES
+        ('sol','absent',1,'{}',1),('opus','also-absent',0,'{}',1)",
+    )
+    .unwrap();
+    let prices = crate::model_price_catalog::load(&c, TS / 1000).unwrap();
+    let page = |owner: bool| {
+        of(
+            &c,
+            "admin",
+            owner.then_some(("token@router.test", prices.as_ref())),
+            TS,
+        )
+        .unwrap()
+    };
+    assert_eq!(page(false).total, 0);
+    let tasks = page(true);
+    assert_eq!(tasks.items[0].kind, "owner_prices");
+    assert_eq!(tasks.items[0].count, Some(1));
+    c.execute("UPDATE token_market_products SET enabled=0", [])
+        .unwrap();
+    assert_eq!(page(true).total, 0);
+    c.execute(
+        "UPDATE token_market_products SET enabled=1,price_key='gpt-6.3-astra'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(page(true).total, 0);
 }

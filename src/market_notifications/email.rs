@@ -278,6 +278,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         return Some(url.to_string());
     }
     let price = item.event_kind.starts_with("token_price_");
+    if price && item.payload.get("official").is_some() {
+        url.set_path("/token-market/");
+        return Some(url.to_string());
+    }
     if price && let Some(sub) = field(&item.payload, "subscriptionId") {
         url.set_path("/share-market/");
         url.query_pairs_mut()
@@ -886,7 +890,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     } else if item.event_kind == "secret_exposed" {
         "Review keys"
     } else if item.event_kind.starts_with("token_price_") {
-        if p["subscriptionId"].is_string() {
+        if p.get("official").is_some() {
+            "查看模型价格 / View model prices"
+        } else if p["subscriptionId"].is_string() {
             "Review pay-as-you-go"
         } else {
             "Review price cap"

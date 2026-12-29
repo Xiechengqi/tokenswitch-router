@@ -321,6 +321,27 @@ impl PricingCatalog {
             .map(|generation| &generation.price)
     }
 
+    /// A scheduled override can start or end without another catalog reload.
+    pub(crate) fn price_boundaries(&self, key: &str, at: i64) -> (Option<i64>, Option<i64>) {
+        let mut last = None;
+        let mut next = None;
+        for t in self
+            .models
+            .get(key)
+            .into_iter()
+            .flatten()
+            .flat_map(|g| [Some(g.effective_from), g.effective_to])
+            .flatten()
+        {
+            if t <= at {
+                last = last.max(Some(t));
+            } else {
+                next = Some(next.unwrap_or(t).min(t));
+            }
+        }
+        (last, next)
+    }
+
     /// Convenience for the two-step "resolve identity, then price" path.
     pub fn lookup(&self, model_text: &str, at_unix: i64) -> Option<(&str, &ModelPrice)> {
         let key = self.resolve_price_key(model_text)?;

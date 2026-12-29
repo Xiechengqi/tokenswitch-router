@@ -358,10 +358,13 @@ async fn todos(
     let owner = crate::api::is_finance_owner(&state.config, &actor.email);
     let c = state.store.conn.lock().await;
     let tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let catalog = owner.then(|| state.store.pricing_catalog());
     let page = crate::market_todos::of(
         &tx,
         &actor.user_id,
-        owner.then_some(state.store.market_email.as_str()),
+        catalog
+            .as_deref()
+            .map(|v| (state.store.market_email.as_str(), v)),
         chrono::Utc::now().timestamp_millis(),
     )?;
     tx.commit()?;
