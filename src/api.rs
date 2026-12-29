@@ -5440,6 +5440,7 @@ mod tests {
         for n in 0..20 {
             add(end - 4, &format!("share-{n}"), "", "", "client_moved");
         }
+        store.invalidate_llm_windows(); // Fixture changed the same window directly.
         for (limit, shown) in [(50, 20), (1, 1), (0, 0)] {
             let page =
                 serde_json::to_value(get("operator", "15m", end, limit).await.unwrap().0).unwrap();
