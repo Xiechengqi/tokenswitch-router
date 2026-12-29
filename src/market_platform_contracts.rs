@@ -3739,7 +3739,7 @@ fn enforce_suspension_timeout_tx(
     ) = conn
         .query_row(
             "SELECT suspended_at, suspension_cause, buyer_user_id, paid_started_at, trial_seconds_remaining,
-                    product_kind, renewal_policy='automatic'
+                    product_kind, (renewal_policy='automatic' OR billing_model='metered')
              FROM market_platform_contracts WHERE id = ?1",
             params![contract_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
