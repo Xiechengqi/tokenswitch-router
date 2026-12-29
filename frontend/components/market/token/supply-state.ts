@@ -1,6 +1,7 @@
 import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import copy from "@/lib/token-listing.json";
 import type { Supply, Words } from "./common";
+import { apiNames } from "./endpoints";
 import { modelName, requestText } from "./model-groups";
 import { priceBadge, sellerPrice } from "./pricing";
 import { providerName } from "./suppliers";
@@ -87,16 +88,17 @@ export function listingHint(w: Words, s: Supply, list: Supply[], fix: string | u
   const count = requestText(w, n);
   if (!n) {
     let text = w(
-      `最近 ${days || 7} 天没有买家用过这些模型。`,
-      `No buyers used these models in ${period(days || 7)}.`,
+      `最近 ${days || 7} 天没有买家用过你挂的模型和接口。`,
+      `No buyers used your listed models and APIs in ${period(days || 7)}.`,
     );
     const best = byRequests(offersOf(list).filter((r) => !r.selected))[0];
     if (best?.requests7d) {
       const model = modelName(best.model!);
+      const api = apiNames[best.api!];
       const total = requestText(w, best.requests7d);
       text += w(
-        `${model} 有 ${total}，可在挂售设置里加上。`,
-        ` ${model} had ${total}. You can add it in listing settings.`,
+        `${model}（${api}）有 ${total}，可在挂售设置里加上。`,
+        ` ${model} (${api}) had ${total}. You can add it in listing settings.`,
       );
     }
     return { text };
