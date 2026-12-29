@@ -2323,18 +2323,21 @@ export type VersionResponse = {
 
 export type MetricsHealth = "unavailable" | "healthy" | "warning" | "critical";
 
+type AlertCopy = { titleEn: string; titleZh: string; summaryEn: string; summaryZh: string };
+
 export type MetricEvent = {
   id?: number | null;
   timestamp: number;
   severity: "info" | "warning" | "critical" | string;
   kind: string;
   message: string;
+  copy?: AlertCopy;
   details?: Record<string, unknown>;
 };
 
 export type AlertIncident = {
   closeMode: "auto" | "manual" | "record";
-  copy?: { titleEn: string; titleZh: string; summaryEn: string; summaryZh: string };
+  copy?: AlertCopy;
   triggerCopy?: { summaryEn: string; summaryZh: string };
   id: string;
   fingerprint: string;

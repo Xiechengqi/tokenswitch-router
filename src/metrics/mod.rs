@@ -422,6 +422,7 @@ impl MetricsRegistry {
                 severity: incident.severity.clone(),
                 kind: incident.kind.clone(),
                 message: incident.message.clone(),
+                copy: Some(incident.copy.clone()),
                 details: serde_json::json!({
                     "incidentId": incident.id,
                     "status": incident.status,

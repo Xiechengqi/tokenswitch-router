@@ -183,6 +183,12 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
+        if item.category == "system" {
+            crate::notification_compose::repair_legacy_client_alert(
+                &item.event_kind,
+                &mut item.payload,
+            );
+        }
         if item.event_kind == "voucher_order_updated"
             && item.payload["action"] == "paymentReminder"
             && let Some(deadline) = item.payload["dueAt"].as_str()
@@ -528,6 +534,7 @@ pub(crate) async fn store_owner_alerts(
             "title": copy.title_en, "titleZh":copy.title_zh, "summaryZh":copy.summary_zh, "summaryEn":copy.summary_en,
             "severity":alert.severity, "level": level.as_str(), "kind":alert.kind,
             "state":alert.transition, "reason":alert.details["reason"], "ruleVersion":alert.details["ruleVersion"], "sequence":alert.sequence,
+            "durationSecs":alert.details["durationSecs"],
             "clientEventId":alert.related_user_event_id,
         })
         .to_string();

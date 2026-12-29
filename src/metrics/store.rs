@@ -1511,17 +1511,37 @@ fn load_events(
     limit: usize,
     llm_only: bool,
 ) -> Result<Vec<MetricEvent>, AppError> {
-    if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='alert_transitions')",[],|r|r.get::<_,bool>(0)).map_err(metrics_error)?{
-        let mut st=conn.prepare("SELECT t.id,t.incident_id,t.transition,t.occurred_at,t.severity,i.kind,t.message,i.entity_kind,i.entity_id
-            FROM alert_transitions t JOIN alert_incidents i ON i.id=t.incident_id
-            WHERE NOT ?2 OR i.kind GLOB 'llm_*'
-            ORDER BY t.occurred_at DESC,t.rowid DESC LIMIT ?1").map_err(metrics_error)?;
-        let rows=st.query_map(params![limit as i64,llm_only],|r|Ok(MetricEvent{
-            id:None,timestamp:r.get(3)?, severity:r.get(4)?,kind:r.get(5)?,message:r.get(6)?,
-            details:serde_json::json!({"transitionId":r.get::<_,String>(0)?,"incidentId":r.get::<_,String>(1)?,
-                "transition":r.get::<_,String>(2)?,"entityKind":r.get::<_,String>(7)?,"entityId":r.get::<_,Option<String>>(8)?})
-        })).map_err(metrics_error)?;
-        return collect_rows(rows,"alert transitions");
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='alert_transitions')",
+        [], |r| r.get::<_, bool>(0),
+    ).map_err(metrics_error)? {
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.incident_id, t.transition, t.occurred_at, t.severity, i.kind,
+                    t.message, i.entity_kind, i.entity_id, i.title, t.details_json
+             FROM alert_transitions t JOIN alert_incidents i ON i.id = t.incident_id
+             WHERE t.transition <> 'observed' AND (NOT ?2 OR i.kind GLOB 'llm_*')
+             ORDER BY t.occurred_at DESC, t.rowid DESC LIMIT ?1",
+        ).map_err(metrics_error)?;
+        let rows = stmt.query_map(params![limit as i64, llm_only], |r| {
+            let transition: String = r.get(2)?;
+            let kind: String = r.get(5)?;
+            let title: String = r.get(9)?;
+            let facts = serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default();
+            Ok(MetricEvent {
+                id: None,
+                timestamp: r.get(3)?,
+                severity: r.get(4)?,
+                copy: Some(crate::notification_compose::alert_copy(&kind, &title, &transition, &facts)),
+                kind,
+                message: r.get(6)?,
+                details: serde_json::json!({
+                    "transitionId": r.get::<_, String>(0)?, "incidentId": r.get::<_, String>(1)?,
+                    "transition": transition, "entityKind": r.get::<_, String>(7)?,
+                    "entityId": r.get::<_, Option<String>>(8)?
+                }),
+            })
+        }).map_err(metrics_error)?;
+        return collect_rows(rows, "alert transitions");
     }
     let mut stmt = conn
         .prepare(
@@ -1542,6 +1562,7 @@ fn load_events(
                 severity: row.get(2)?,
                 kind: row.get(3)?,
                 message: row.get(4)?,
+                copy: None,
                 details: serde_json::from_str(&details_raw)
                     .unwrap_or_else(|_| serde_json::json!({})),
             })
@@ -2568,12 +2589,26 @@ mod tests {
     fn events_follow_incident_transitions_including_resolution() {
         let conn = test_connection();
         init_metrics_db(&conn).unwrap();
-        conn.execute_batch("CREATE TABLE alert_incidents(id TEXT,kind TEXT,entity_kind TEXT,entity_id TEXT);
-            CREATE TABLE alert_transitions(id TEXT,incident_id TEXT,transition TEXT,severity TEXT,message TEXT,occurred_at INTEGER);
-            INSERT INTO alert_incidents VALUES('a','llm_error_rate','router','router'),('b','offline','client','client');
-            INSERT INTO alert_transitions VALUES('1','a','firing','warning','slow',900),('2','a','resolved','info','ok',901),
-              ('3','b','firing','warning','offline',901);").unwrap();
-        assert_eq!(load_events(&conn, 10, false).unwrap().len(), 3);
+        conn.execute_batch(r#"CREATE TABLE alert_incidents(id TEXT,kind TEXT,entity_kind TEXT,entity_id TEXT,title TEXT);
+            CREATE TABLE alert_transitions(id TEXT,incident_id TEXT,transition TEXT,severity TEXT,message TEXT,occurred_at INTEGER,details_json TEXT);
+            INSERT INTO alert_incidents VALUES('a','llm_error_rate','router','router','LLM'),('b','client_offline','client','client','Offline');
+            INSERT INTO alert_transitions VALUES
+              ('1','a','firing','warning','slow',900,'{}'),('2','a','resolved','info','ok',901,'{}'),
+              ('3','b','firing','warning','offline',901,'{"clientLabel":"X"}'),
+              ('4','b','observed','warning','repeat',902,'{}'),
+              ('5','b','resolved','info','online',961,'{"clientLabel":"X","durationSecs":60}');"#).unwrap();
+        let events = load_events(&conn, 4, false).unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events.iter().all(|e| e.details["transition"] != "observed"));
+        let recovered = events[0].copy.as_ref().unwrap();
+        assert_eq!(recovered.title_zh, "Client 已恢复");
+        assert_eq!(
+            recovered.summary_en,
+            "Client X is back online. The alert lasted 1 minute."
+        );
+        let firing = events[1].copy.as_ref().unwrap();
+        assert_eq!(firing.title_en, "Client offline");
+        assert_eq!(firing.summary_zh, "Client X 已确认离线。");
         let llm = load_events(&conn, 10, true).unwrap();
         assert_eq!(llm.len(), 2);
         assert_eq!(llm[0].details["transitionId"], "2");

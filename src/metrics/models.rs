@@ -237,6 +237,8 @@ pub struct MetricEvent {
     pub severity: String,
     pub kind: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy: Option<crate::notification_compose::AlertCopy>,
     pub details: serde_json::Value,
 }
 
