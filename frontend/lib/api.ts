@@ -135,18 +135,24 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly details?: Record<string, unknown>;
+  readonly errorId?: string;
+  readonly retryAfterSeconds?: number;
 
   constructor(
     status: number,
     message: string,
     code?: string,
     details?: Record<string, unknown>,
+    errorId?: string,
+    retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.errorId = errorId;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -158,6 +164,8 @@ export async function parseJson<T>(response: Response): Promise<T> {
       data?.message || `HTTP ${response.status}`,
       typeof data?.code === "string" ? data.code : undefined,
       data?.details && typeof data.details === "object" ? data.details : undefined,
+      typeof data?.errorId === "string" ? data.errorId : undefined,
+      Number(response.headers.get("Retry-After")) || undefined,
     );
   }
   return data as T;

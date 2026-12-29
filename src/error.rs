@@ -136,7 +136,8 @@ impl AppError {
                     "model_temporarily_unavailable"
                     | "PERPAY_AMOUNT_BUSY"
                     | "PERPAY_UNAVAILABLE"
-                    | "PERPAY_RATE_LIMIT",
+                    | "PERPAY_RATE_LIMIT"
+                    | "PASSWORD_RATE_LIMITED",
                 details,
                 ..
             } => details["retryAfterSeconds"].as_u64(),

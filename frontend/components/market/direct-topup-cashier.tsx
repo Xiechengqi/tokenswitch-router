@@ -9,6 +9,7 @@
  * by the dialog that the top-up form opens (and reopens after a refresh).
  */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import Link from "next/link";
 import { Button, Modal } from "@heroui/react";
@@ -425,7 +426,7 @@ function CancelPayment({ order, onCancelled }: { order: MarketWalletTopup; onCan
         title={t("marketCheckout.cancelTitle")}
         description={<>
           {t("marketCheckout.cancelBody")}
-          {error ? <span role="alert" className="mt-2 block text-destructive">{error}</span> : null}
+          {error ? <span role="alert" className="mt-2 block text-destructive"><MoneyError>{error}</MoneyError></span> : null}
         </>}
         confirmLabel={t("marketCheckout.cancelConfirm")}
         cancelLabel={t("marketCheckout.keepPaying")}

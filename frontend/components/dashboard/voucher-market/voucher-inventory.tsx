@@ -1,4 +1,5 @@
 "use client";
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Plus, Wallet } from "lucide-react";
@@ -178,7 +179,7 @@ export function VoucherInventory({
           )}
         >
           <span className="min-w-0 break-words">
-            {payment.error || own.error}
+            <MoneyError>{payment.error || own.error}</MoneyError>
           </span>
           <Button
             size="sm"

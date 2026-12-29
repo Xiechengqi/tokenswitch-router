@@ -5,6 +5,7 @@
  * Dashboard rules: quiet toolbar headings, h-9 controls, white buttons only.
  */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
 import { ChevronRight, ImageUp, KeyRound, Loader2, Pause, Pencil, Play, Plus, QrCode, RefreshCw, ShieldCheck, SlidersHorizontal } from "lucide-react";
@@ -311,7 +312,7 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
             : rollout === "off" && !channelRow?.stoppedAt ? <p className="text-xs text-slate-500">{t("binancePay.owner.channelOff")}</p> : null}
         </div>
         {!summary && !error ? <p role="status" className="text-sm text-slate-500">{t("common.loading")}</p> : null}
-        {error && !dialog && !confirm ? <Alert status="danger" role="alert">{error}</Alert> : null}
+        {error && !dialog && !confirm ? <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert> : null}
         {notice ? <Alert status="success" role="status">{notice}</Alert> : null}
 
         {summary && channelRow ? (
@@ -472,7 +473,7 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
                       invalid={errors.receiveEmail} onChange={(event) => setDraft({ ...draft, receiveEmail: event.target.value })} />
                   </> : null}
                   {dialog.kind !== "edit" ? <p className="text-xs text-slate-500">{t("binancePay.owner.credentialsNote")}</p> : null}
-                  {dialogError ? <Alert status="danger" role="alert">{dialogError}</Alert> : null}
+                  {dialogError ? <Alert status="danger" role="alert"><MoneyError>{dialogError}</MoneyError></Alert> : null}
                 </Modal.Body>
                 <Modal.Footer>
                   <Button type="button" variant="outline" className="min-h-11" isDisabled={!!busy} onPress={closeDialog}>{t("common.cancel")}</Button>
@@ -503,7 +504,7 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
               <p className="break-all">{t("binancePay.owner.verifyTransfer", { id: confirm.transfer.transferId, buyer: confirm.review.userId })}</p>
             </div>
           ) : confirm && t(`binancePay.owner.${confirm.kind}Body`)}
-          {error && confirm ? <span role="alert" className="mt-2 block text-destructive">{error}</span> : null}
+          {error && confirm ? <span role="alert" className="mt-2 block text-destructive"><MoneyError>{error}</MoneyError></span> : null}
         </>}
         extra={confirm?.kind === "resolve" && <ResolutionOptions value={confirm} onChange={setConfirm} disabled={!!busy} />}
         confirmDisabled={confirm?.kind === "resolve" && confirm.action === "refund" && !validRefundReference(confirm.reference)}

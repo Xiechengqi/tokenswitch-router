@@ -750,7 +750,7 @@ export async function updateLoginPassword(newPassword: string, expectedVersion: 
       body: JSON.stringify({ newPassword, expectedVersion, ...proof }),
     }, started, () => refreshSessionWithState(readAuthState(), typeof navigator !== "undefined" && !!navigator.locks));
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new AuthError(data.message || "Password update failed", data.code || (response.status === 429 ? "password_rate_limited" : undefined));
+    if (!response.ok) throw new AuthError(data.message || "Password update failed", data.code || (response.status === 429 ? "password_rate_limited" : undefined), data.details);
     return acceptAuthResult(data, undefined, started);
   });
 }

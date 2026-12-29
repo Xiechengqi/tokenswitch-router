@@ -6,6 +6,7 @@
  * idempotency and quote rules exist exactly once.
  */
 
+import { MoneyError, useMoneyErrorText } from "@/components/wallet/money-error";
 import * as React from "react";
 import Link from "next/link";
 import Image from "next/image";
@@ -27,7 +28,6 @@ import {
   type BinancePayCashier,
   type BinancePayCurrency,
 } from "@/lib/binance-pay-api";
-import type { MessageKey } from "@/lib/i18n";
 import { defaultPaymentTokenId, paymentTokenLabel } from "@/lib/market-payment-tokens";
 import {
   createMarketWalletTopup,
@@ -51,7 +51,6 @@ import {
 import { voucherMarketHref, WALLET_SELL_HREF } from "@/lib/dashboard-nav";
 import { canContinueTopup, emptyTopupKey, selectTopupChannel, topupHintKey, topupMethodOptions, type TopupMethod } from "@/lib/topup-methods";
 import { quoteWalletTopup, type TopupQuote } from "@/lib/wallet-policy-api";
-import { walletErrorText } from "@/lib/wallet-errors";
 
 const CLOSED_TOPUP_STATUS = new Set(["credited", "expired", "cancelled"]);
 /** Slots free up as other buyers pay; recheck at this cadence while visible. */
@@ -119,32 +118,6 @@ function takeOpenCashierId() {
 /** Still worth showing: unpaid, or late but inside the matching window. */
 function reopenableCashier({ order }: BinancePayCashier) {
   return order.status === "pending" && !order.buyerAbandonedAt;
-}
-
-function errorText(cause: unknown) {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
-/** Localized message for a failed top-up creation. */
-function topupErrorKey(cause: unknown): MessageKey | null {
-  if (!(cause instanceof ApiError)) return null;
-  switch (cause.code) {
-    case "MARKET_TOPUP_PENDING_LIMIT": return "marketWallet.pendingLimit";
-    case "MARKET_TOPUP_ABANDONED_LIMIT": return "marketWallet.abandonedLimit";
-    case "MARKET_TOPUP_REVIEW_LIMIT": return "marketWallet.reviewLimit";
-    case "MARKET_TOPUP_CHECKOUT_UNAVAILABLE": return "marketWallet.checkoutUnavailable";
-    case "MARKET_TOPUP_PAUSED": return "marketWallet.error.topupPaused";
-    case "PERPAY_AMOUNT_BUSY": return "perpay.busy";
-    case "PERPAY_RATE_LIMIT": return "perpay.limited";
-    case "PERPAY_UNAVAILABLE": return "perpay.unavailable";
-    case "PERPAY_FX_STALE": return "perpay.fxStale";
-    case "DUJIAOPAY_RATE_LIMITED": return "marketWallet.error.gatewayRateLimited";
-    case "DUJIAOPAY_NO_CAPACITY": return "marketWallet.error.gatewayNoCapacity";
-    case "DUJIAOPAY_UNAVAILABLE": return "marketWallet.error.gatewayUnavailable";
-    case "DUJIAOPAY_REJECTED": return "marketWallet.error.gatewayRejected";
-    case "DUJIAOPAY_AUTH_FAILED": return "marketWallet.error.gatewayAuthFailed";
-    default: return null;
-  }
 }
 
 function closePaymentWindow(paymentWindow: Window | null) {
@@ -261,6 +234,7 @@ export function WalletTopupForm({
   voucherLink?: boolean;
 }) {
   const { t, locale } = useLocaleText();
+  const errorText = useMoneyErrorText();
   const [channels, setChannels] = React.useState<MarketWalletChannel[] | null>(null);
   const [channelId, setChannelId] = React.useState("");
   const [tokenId, setTokenId] = React.useState("");
@@ -420,7 +394,7 @@ export function WalletTopupForm({
       document.removeEventListener("visibilitychange", refresh);
       channelReloadVersionRef.current++;
     };
-  }, [active, wallet.canTopup, refreshChannels]);
+  }, [active, wallet.canTopup, refreshChannels, errorText]);
 
   React.useEffect(() => {
     let current = true;
@@ -449,10 +423,7 @@ export function WalletTopupForm({
         })
         .catch((cause) => { if (current) {
           setQuote(null);
-          const range = cause instanceof ApiError ? topupBounds(cause.details) : null;
-          setQuoteError(cause instanceof ApiError && cause.code === "MARKET_TOPUP_AMOUNT_OUT_OF_RANGE"
-            ? range ? t("marketWallet.error.amountOutOfRange", { min: formatMinorUsd(range.min), max: formatMinorUsd(range.max) }) : t("marketWallet.amountRangeUnavailable")
-            : cause instanceof ApiError && cause.code === "PERPAY_FX_STALE" ? t("perpay.fxStale") : errorText(cause));
+          setQuoteError(errorText(cause));
           if (cause instanceof ApiError && ["MARKET_TOPUP_AMOUNT_OUT_OF_RANGE", "MARKET_TOPUP_QUOTE_CHANGED", "PERPAY_FX_STALE"].includes(cause.code ?? "")) void refreshChannels().catch(() => {});
         } });
     }, 450);
@@ -480,7 +451,7 @@ export function WalletTopupForm({
     const timer = window.setTimeout(() => {
       void getBinancePayAvailability(channelId, parsedAmount)
         .then((value) => { if (current) { setAvailability({ key: availabilityKey, value }); setAvailabilityError(""); } })
-        .catch((cause) => { if (current) setAvailabilityError(walletErrorText(cause, t)); });
+        .catch((cause) => { if (current) setAvailabilityError(errorText(cause)); });
     }, 300);
     return () => { current = false; window.clearTimeout(timer); };
   // `topups` changes when an own order opens or closes, which frees or takes a slot.
@@ -613,7 +584,7 @@ export function WalletTopupForm({
         idempotencyRef.current = null;
         setQuote(null);
         setQuoteRefresh((value) => value + 1);
-        setTopupError(t("walletPolicy.quoteExpired"));
+        setTopupError(errorText(cause));
         return;
       }
       if (cause instanceof ApiError && cause.code?.startsWith("PERPAY_")) {
@@ -627,7 +598,7 @@ export function WalletTopupForm({
           setRetry({ channel: channelId, amount: cause.code === "PERPAY_AMOUNT_BUSY" ? parsedAmount : null, until: rejectedAt + seconds * 1000 });
         }
       }
-      setTopupError(createErrorText(cause));
+      setTopupError(errorText(cause));
       void onReload().catch(() => {});
     } finally {
       paymentWindowRef.current = null;
@@ -664,7 +635,7 @@ export function WalletTopupForm({
         idempotencyRef.current = null;
         setQuote(null);
         setQuoteRefresh((value) => value + 1);
-        setTopupError(t("walletPolicy.quoteExpired"));
+        setTopupError(errorText(cause));
         return;
       }
       if (cause instanceof ApiError && cause.code === "MARKET_BINANCE_PAY_SLOT_BUSY") {
@@ -672,7 +643,7 @@ export function WalletTopupForm({
         idempotencyRef.current = null;
         setAvailabilityRefresh((value) => value + 1);
       }
-      setTopupError(createErrorText(cause));
+      setTopupError(errorText(cause));
     } finally {
       if (mountedRef.current) setBusyState(false);
     }
@@ -722,23 +693,11 @@ export function WalletTopupForm({
       const value = await getBinancePayOrder(orderId);
       if (mountedRef.current) showCashier(value);
     } catch (cause) {
-      if (mountedRef.current) setTopupError(walletErrorText(cause, t));
+      if (mountedRef.current) setTopupError(errorText(cause));
     } finally {
       if (mountedRef.current) setOpeningCashier(false);
     }
   };
-
-  function createErrorText(cause: unknown) {
-    if (cause instanceof ApiError && cause.code === "MARKET_TOPUP_AMOUNT_OUT_OF_RANGE") {
-      const range = topupBounds(cause.details);
-      return range ? t("marketWallet.error.amountOutOfRange", {
-        min: formatMinorUsd(range.min), max: formatMinorUsd(range.max),
-      }) : t("marketWallet.amountRangeUnavailable");
-    }
-    const key = topupErrorKey(cause);
-    if (key) return t(key);
-    return cause instanceof ApiError && cause.code?.startsWith("MARKET_BINANCE_PAY_") ? walletErrorText(cause, t) : errorText(cause);
-  }
 
   const submitTopup = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -903,7 +862,7 @@ export function WalletTopupForm({
         </div>
       ) : null}
       {directChannel && !channelMethods.length ? <p className="text-xs text-muted-foreground">{t("marketWallet.noPaymentMethods")}</p> : null}
-      {quoteError ? <div className="flex flex-wrap items-center gap-2"><p role="alert" className="text-sm text-destructive">{quoteError}</p><Button size="sm" className="h-9" variant="outline" onPress={() => {
+      {quoteError ? <div className="flex flex-wrap items-center gap-2"><p role="alert" className="text-sm text-destructive"><MoneyError>{quoteError}</MoneyError></p><Button size="sm" className="h-9" variant="outline" onPress={() => {
         // Without the channel list there is nothing to quote yet.
         if (channels) setQuoteRefresh((value) => value + 1);
         else { setQuoteError(""); void refreshChannels(true).catch((cause) => setQuoteError(errorText(cause))); }
@@ -914,11 +873,11 @@ export function WalletTopupForm({
           : alipay && activeQuote?.cnyAmountFen ? t("perpay.pay", { amount: formatCnyFen(activeQuote.cnyAmountFen) })
           : activeQuote && binanceChannel && binanceCurrency ? t("binancePay.form.pay", { amount: String(activeQuote.payMinor / 100), currency: binanceCurrency })
             : activeQuote ? t("walletPolicy.pay", { amount: formatMinorUsd(activeQuote.payMinor) })
-              : parsedAmount != null && methodReady ? t("marketWallet.quotingTotal") : t("marketWallet.pay")}
+              : !quoteError && parsedAmount != null && methodReady ? t("marketWallet.quotingTotal") : t("marketWallet.pay")}
         phase={busy ? "loading" : topupError ? "error" : "default"}
         disabled={!ready || !methodOptions.length || parsedAmount == null || !payReady || !activeQuote || disabled}
       /> : null}
-      {topupError ? <p role="alert" className="text-sm text-destructive">{topupError}</p> : null}
+      {topupError ? <p role="alert" className="text-sm text-destructive"><MoneyError>{topupError}</MoneyError></p> : null}
       {notice ? <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800">{notice}</p> : null}
       {checkoutFallback ? <p role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
         {t("marketWallet.paymentTabBlocked")} <a href={checkoutFallback.url} target="_blank" rel="noopener noreferrer" className="font-semibold underline underline-offset-2">{t("marketWallet.openPaymentTab")}</a>

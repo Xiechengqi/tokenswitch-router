@@ -1,5 +1,6 @@
 "use client";
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { ArrowUpRight, ChevronRight, Copy, Download, Search } from "lucide-react";
@@ -46,7 +47,7 @@ export function CreditInfo({ id, reversedMinor }: { id: string; reversedMinor: n
     }).catch(cause => { if (active) setError(ownerErrorText(t, cause)); });
     return () => { active = false; };
   }, [id, t]);
-  if (error) return <Alert status="danger">{error}</Alert>;
+  if (error) return <Alert status="danger"><MoneyError>{error}</MoneyError></Alert>;
   return <p className="mt-1 break-words text-sm text-slate-700">
     {order?.creditedAt ? t("settings.receipts.credited", {
       time: ownerDateText(order.creditedAt, locale), amount: usd(order.creditMinor),
@@ -83,7 +84,7 @@ function ReceiptSearch({ owner }: { owner: boolean }) {
       </Button>
     </form>
     <p className="text-xs leading-5 text-slate-600">{t("settings.receipts.help")}{owner && t("settings.receipts.ownerHelp")}</p>
-    {error && <Alert status="danger" role="alert">{error}</Alert>}
+    {error && <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert>}
     {busy && <p role="status">{t("common.loading")}</p>}
     {matches && (matches.length ? <ul className="min-w-0 divide-y rounded-xl border bg-white px-3">
       {matches.map(m => <li key={m.orderId} className="grid min-w-0 gap-1 py-3 text-sm">
@@ -150,7 +151,7 @@ function Entries({ period, date, group }: { period: Period; date: string; group:
         {row.hash && <Reference value={row.hash} href={chainTransactionUrl(group.chain, row.hash)} />}
       </li>)}
     </ul>
-    {error && <Alert status="danger">{error}</Alert>}
+    {error && <Alert status="danger"><MoneyError>{error}</MoneyError></Alert>}
     {busy ? <p role="status">{t("common.loading")}</p> : (error || page?.nextCursor) &&
       <Button size="sm" className="h-9 justify-self-start" variant="outline" onPress={() => void load(page?.nextCursor ?? undefined)}>
         {t(error ? "common.reload" : "settings.marketFinance.casesLoadMore")}
@@ -323,7 +324,7 @@ export function MarketFinanceReceipts({ owner, refreshKey }: { owner: boolean; r
       </p>
       {owner && tooMany && <Alert status="warning">{t("settings.receipts.limit")}</Alert>}
     </section>
-    {error && <Alert status="danger" role="alert">{error}</Alert>}
+    {error && <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert>}
     {data ? <ReceiptSummary data={data} period={period} t={t} owner={owner} /> : !error && <p role="status">{t("common.loading")}</p>}
   </div>;
 }
