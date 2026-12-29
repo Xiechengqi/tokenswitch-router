@@ -289,53 +289,37 @@ pub(crate) fn model_unavailable_since_tx(
     .map_err(map_db("read model unavailable start"))
 }
 
-/// The same runtime and bound provider as required_app_hard_failure. A reset
-/// on a different account (or the daily subscription itself) is irrelevant.
-pub(crate) fn quota_reset_tx(
-    conn: &Connection,
-    share: &str,
-    ts: i64,
-) -> Result<Option<i64>, AppError> {
-    let Some(s) = load_share_availability_record_tx(conn, share)? else {
-        return Ok(None);
+/// Both the displayed limits and the recovery time come from one observation.
+/// The hard block, like required_app_hard_failure, can come from either source.
+fn account_quota(
+    metadata: &AppMetadata,
+    app: &str,
+) -> (Option<crate::models::ShareUpstreamQuota>, bool) {
+    let Some(id) = metadata
+        .bindings
+        .get(app)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (None, false);
     };
-    let bindings =
-        serde_json::from_str::<BTreeMap<String, String>>(&s.bindings_json).unwrap_or_default();
-    let runtimes = s
-        .app_runtimes_json
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
-    let providers = s
-        .app_providers_json
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
-    let runtime = app_runtime(&runtimes, &s.app_type).and_then(|r| r.quota.as_ref());
-    let bound = app_provider_candidates(&providers, &s.app_type)
-        .iter()
-        .find(|p| {
-            bindings
-                .get(&s.app_type)
-                .is_some_and(|id| id.trim() == p.id)
-        })
-        .and_then(|p| p.quota.as_ref());
-    let future = |raw: Option<&str>| {
-        parse_optional_runtime_time(raw)
-            .map(|t| t.timestamp_millis())
-            .filter(|&t| t > ts)
-    };
-    Ok([runtime, bound]
-        .into_iter()
-        .flatten()
-        .filter_map(|q| {
-            future(q.blocked_until.as_deref()).or_else(|| {
-                q.tiers
-                    .iter()
-                    .filter(|t| t.utilization >= 100.0 && t.model_family.is_none())
-                    .filter_map(|t| future(t.resets_at.as_deref()))
-                    .max()
-            })
-        })
-        .max())
+    let candidates = app_provider_candidates(&metadata.providers, app);
+    let bound = candidates.iter().find(|p| p.id == id);
+    if !candidates.is_empty() && bound.is_none() {
+        return (None, false);
+    }
+    let runtime = app_runtime(&metadata.runtimes, app);
+    let blocked = runtime.and_then(|p| p.quota_blocked) == Some(true)
+        || bound.and_then(|p| p.quota_blocked) == Some(true);
+    let quota = [
+        bound.and_then(|p| p.quota.as_ref()),
+        runtime.and_then(|p| p.quota.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|q| q.queried_at)
+    .cloned();
+    (quota, blocked)
 }
 
 /// Only the bound runtime's public model ID may appear in a buyer's curl example.
@@ -383,6 +367,8 @@ pub(crate) struct DailyShare {
     pub adopted: bool,
     pub grants: BTreeMap<String, ShareUserGrant>,
     pub capability: Option<ShareMarketAppCapability>,
+    pub quota: Option<crate::models::ShareUpstreamQuota>,
+    pub quota_blocked: bool,
     /// Brand and logo as any visitor may see them.
     pub identity: crate::provider_presentation::PublicProviderIdentity,
 }
@@ -426,10 +412,11 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
     else {
         return Ok(None);
     };
-    let capability =
-        public_app_capabilities(&bindings, runtimes.as_deref(), providers.as_deref(), &app)
-            .into_iter()
-            .find(|capability| capability.app == app);
+    let metadata = AppMetadata::parse(&bindings, runtimes.as_deref(), providers.as_deref());
+    let (quota, quota_blocked) = account_quota(&metadata, &app);
+    let capability = app_capabilities(&metadata, &app, false)
+        .into_iter()
+        .find(|capability| capability.app == app);
     Ok(Some(DailyShare {
         installation,
         owner_email: owner_email.trim().to_ascii_lowercase(),
@@ -438,12 +425,9 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         adopted,
         grants: serde_json::from_str(&grants).unwrap_or_default(),
         capability,
-        identity: provider_identity_for_viewer(
-            &bindings,
-            runtimes.as_deref(),
-            providers.as_deref(),
-            false,
-        ),
+        quota,
+        quota_blocked,
+        identity: metadata.public_identity(),
     }))
 }
 

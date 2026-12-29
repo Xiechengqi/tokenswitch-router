@@ -1261,6 +1261,7 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 .as_str()
                 .unwrap_or_else(|| COPY["buyer"]["account"][lang].as_str().unwrap())
         };
+        let mut label = label.to_owned();
         let overflow = |item: &Value| {
             let limit = item["overflowLimitUsd"].as_i64()?;
             let key = if limit > 0 { "continue" } else { "enable" };
@@ -1281,14 +1282,28 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 .as_i64()
                 .and_then(DateTime::from_timestamp_millis)
         {
-            action.push_str(
-                &at.format(if zh {
-                    "预计 %m-%d %H:%M UTC 重置。"
-                } else {
-                    " Expected reset: %b %d %H:%M UTC."
-                })
-                .to_string(),
-            );
+            if !seller && !back && reason == "quota" {
+                label.push_str(
+                    &COPY["quotaRecovery"][lang].as_str().unwrap().replace(
+                        "{at}",
+                        &at.format(if zh {
+                            "%-m月%-d日 %H:%M UTC"
+                        } else {
+                            "%b %-d %H:%M UTC"
+                        })
+                        .to_string(),
+                    ),
+                );
+            } else if seller {
+                action.push_str(
+                    &at.format(if zh {
+                        "预计 %m-%d %H:%M UTC 重置。"
+                    } else {
+                        " Expected reset: %b %d %H:%M UTC."
+                    })
+                    .to_string(),
+                );
+            }
         }
         if !seller
             && !back
@@ -1377,7 +1392,7 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                     &p["affectedBuyers"].as_u64().unwrap_or(0).to_string(),
                 )
                 .replace("{duration}", &duration)
-                .replace("{reason}", label)
+                .replace("{reason}", &label)
                 .replace("{action}", &action)
         };
         (fill(0), fill(1))

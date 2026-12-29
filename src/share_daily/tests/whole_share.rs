@@ -423,3 +423,27 @@ fn whole_day_explains_only_the_renters_meter_and_requests() {
     assert_eq!(view["models"].as_array().unwrap().len(), 1);
     assert_eq!(view["models"][0]["model"], "mine");
 }
+
+#[test]
+fn whole_share_shows_the_same_windows_before_and_after_checkout() {
+    let (c, offer) = account();
+    let quota = json!({"status":"ok","queriedAt":T,"tiers":[
+        {"label":"30d","utilization":91,"resetsAt":time(T+DAY_MS).unwrap()}]});
+    c.execute("UPDATE shares SET app_providers_json=json_set(app_providers_json,'$.codex[0].quota',json(?1)) WHERE share_id='pro'",
+        params![quota.to_string()]).unwrap();
+    let shop = views::catalog(&c, None, 30, None, T).unwrap();
+    let item = shop["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == offer)
+        .unwrap();
+    let limits = &item["officialLimits"];
+    assert_eq!(limits["state"], "tight");
+    assert!(limits["runsOutMs"].is_null());
+    assert_eq!(item["subscriptionLevel"], PRO);
+    let quote = orders::quote(&c, &buyer("ann"), &offer, 10, 30, false, T).unwrap();
+    assert_eq!(&quote.official_limits, limits);
+    let id = subscribed(&c, &buyer("ann"), &offer, 10, T);
+    assert_eq!(&seen(&c, &id, T)["officialLimits"], limits);
+}

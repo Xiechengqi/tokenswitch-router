@@ -1,4 +1,5 @@
 "use client";
+import { LimitLine } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
@@ -128,6 +129,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
       {chosen ? (
         <>
           <MaintenanceLine plan={quote ? quote.maintenance : chosen.maintenance} shop />
+          <LimitLine source={quote ?? chosen} context={chosen.whole ? "whole" : "daily"} />
           <SellerHistory record={quote?.sellerRecord ?? chosen.sellerRecord} />
           <p className={sub}>{searchTerms(quote ? quote.webSearchPricePicos : chosen.webSearchPricePicos, chosen.whole, w)}</p>
           {chosen.allowSevenDays && <TermPicker value={days} onChange={setTerm} dailyUsd={amount} rate={quote?.rateMilli ?? chosen.rateMilli} />}

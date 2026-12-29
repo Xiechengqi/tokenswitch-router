@@ -4,6 +4,8 @@ import * as React from "react";
 import { cn } from "@/lib/utils";
 import { field } from "@/components/market/token/common";
 import { discountText, label, sub, Tag, useClock, useWords } from "./common";
+import { LimitWindows } from "./limits";
+import { windowName } from "./messages";
 import { money, MONTH_USD_MAX, monthPrice, rateOfMonth, used, usedUp, valueRate, type Capacity, type Rental, type Words } from "./model";
 
 /** What the account can roughly serve, and what that makes of the price. */
@@ -25,9 +27,6 @@ export function PrivateRecord({ days }: { days: number }) {
   return days ? <Tag tone="warn">{w(`近 90 天私用 ${days} 次`, `Used privately on ${days} days`)}</Tag> : null;
 }
 
-export const windowName = (name: string, w: Words) =>
-  name === "five_hour" ? w(" 5 小时", "5-hour") : name === "seven_day" ? w("每周", "weekly") : w("每月", "monthly");
-
 /** The provider's own limits: nobody can go past them, so they are no fault. */
 export function Limits({ rental, now }: { rental: Rental; now: number }) {
   const w = useWords();
@@ -37,23 +36,7 @@ export function Limits({ rental, now }: { rental: Rental; now: number }) {
   const full = usedUp(windows, now);
   return (
     <div className="grid gap-2">
-      {windows.map((window) => {
-        const part = Math.min(100, window.usedMilli / 10);
-        return (
-          <div key={window.name} className="grid gap-1">
-            <p className={cn(sub, "flex justify-between gap-3 tabular-nums")}>
-              <span>{w(`官方${windowName(window.name, w)}限额`, `Official ${windowName(window.name, w)} limit`)}</span>
-              <span>
-                {w(`已用 ${Math.round(part)}%`, `${Math.round(part)}% used`)}
-                {window.resetsAtMs ? w(`，${clock.at(window.resetsAtMs)} 重置`, `, resets ${clock.at(window.resetsAtMs)}`) : null}
-              </span>
-            </p>
-            <div role="progressbar" aria-label={w(`官方${windowName(window.name, w)}限额已用`, `Official ${windowName(window.name, w)} limit used`)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(part)} className="h-1.5 overflow-hidden rounded-full bg-slate-200">
-              <span className={cn("block h-full rounded-full", part >= 90 ? "bg-amber-500" : "bg-accent")} style={{ width: `${part}%` }} />
-            </div>
-          </div>
-        );
-      })}
+      <LimitWindows windows={windows} />
       {full ? (
         <p role="status" className="text-xs leading-5 text-amber-800">
           {w(`官方${windowName(full.name, w)}限额已用完`, `The official ${windowName(full.name, w)} limit is used up`)}

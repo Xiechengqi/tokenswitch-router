@@ -1,4 +1,5 @@
 "use client";
+import { LimitLine } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 
 import * as React from "react";
@@ -24,7 +25,7 @@ import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { SpeedLine } from "./speed";
 import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { changeText, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
+import { buyerCause, changeText, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
 import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, searchStatus, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
@@ -149,6 +150,7 @@ function CardHeader({ s, changed, tag, children }: {
 }) {
   const w = useWords();
   const { t } = useLocaleText();
+  const clock = useClock();
   const [giving,give] = React.useState(false);
   const [open, setOpen] = React.useState(false);
   const [called, setCalled] = React.useState(false);
@@ -177,6 +179,9 @@ function CardHeader({ s, changed, tag, children }: {
         )}
       </p>
       <MaintenanceLine plan={s.maintenance} />
+      {s.outage && s.outageReason === "quota" ? (
+        !subscriptionOutage(s, w, clock.at) && <span className="text-xs leading-5 text-amber-800">{buyerCause("quota", w, s.outageResetMs, clock.at)}</span>
+      ) : <LimitLine source={s} />}
       {connect && !called && firstUse(s) && (
         <Notice compact
           title={s.kind === "trial"
@@ -272,7 +277,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       refresh();
     });
   const active = s.status === "active";
-  const outage = subscriptionOutage(s, w);
+  const outage = subscriptionOutage(s, w, clock.at);
   const interrupted = s.outage && !!s.outageReason;
   const downMs = s.outageSinceMs == null ? s.exit?.continuousMs : now - s.outageSinceMs;
   const overflow = active && !s.whole ? s.overflow : null;

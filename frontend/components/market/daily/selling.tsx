@@ -1,4 +1,5 @@
 "use client";
+import { LimitLine } from "./limits";
 import { MaintenancePanel } from "@/components/market/maintenance";
 import { SellerClaims, type ClaimFeed } from "../claims";
 
@@ -542,6 +543,7 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           </div>
         )}
       </header>
+      <LimitLine source={offer} context="seller" />
       {outage ? <Notice compact tone="danger" title={outage.title}>{outage.fix}</Notice> : null}
       {offer.whole ? (
         renter?.account ? <SelfUse s={renter} /> : offer.buyers ? null : <div className="mt-4"><Estimate rate={offer.rateMilli} capacity={offer.capacity} /></div>

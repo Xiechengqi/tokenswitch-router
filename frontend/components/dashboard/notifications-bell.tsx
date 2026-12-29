@@ -12,6 +12,7 @@ import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
 import { familyKeyName } from "@/components/market/daily/model";
+import { useClock } from "@/components/market/daily/common";
 import { outageMessage, renewalTopup } from "@/components/market/daily/messages";
 import { noticeAdvice } from "@/components/market/token/plan-advice";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
@@ -203,6 +204,7 @@ export function NotificationsBell() {
     countryName: (code: string) => (/^[A-Z]{2}$/.test(code) ? regionNames.of(code) || code : code),
   }), [locale, regionNames]);
   const alertWords = React.useCallback((zhText: string, enText: string) => locale === "zh-CN" ? zhText : enText, [locale]);
+  const clock = useClock();
 
   const badge = notificationBadge(todos.total, unread);
   const label = t("notificationCenter.bellCounts", { total: todos.total, unread });
@@ -240,7 +242,7 @@ export function NotificationsBell() {
             const leaseActions = clientLeaseActions(item);
             const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
             const amount = order || leaseActions || dailyGroup ? null : payloadAmount(item.payload);
-            const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords);
+            const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const alertCopy = localizedNotice(item, locale);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
