@@ -34,7 +34,7 @@ export function requestWorkspace(id: string) {
 }
 
 export function canEnter(lease: OnlineLease) {
-  if (lease.state !== "active" || lease.canOpen === false || lease.cutoffAt != null ||
+  if (lease.state !== "active" || lease.contractStatus === "suspended" || lease.canOpen === false || lease.cutoffAt != null ||
       lease.releasedAt != null || lease.endedAt != null || !lease.alias) return false;
   try {
     const url = new URL(lease.clientUrl);

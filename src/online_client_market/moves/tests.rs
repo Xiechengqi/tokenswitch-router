@@ -5,7 +5,8 @@ fn fixture() -> Connection {
     c.execute_batch("CREATE TABLE online_client_leases(id TEXT PRIMARY KEY,buyer_id TEXT,installation_id TEXT,state TEXT,alias TEXT,host_label TEXT,cutoff_at INTEGER,released_at INTEGER,grant_until INTEGER,management_version INTEGER);
         CREATE TABLE online_client_listings(installation_id TEXT,exclusive_management INTEGER);
         CREATE TABLE public_hosts(subject_id TEXT,label TEXT,lifecycle TEXT);
-        CREATE TABLE market_platform_contracts(product_kind TEXT,product_ref TEXT,status TEXT);
+        CREATE TABLE market_platform_contracts(product_kind TEXT,product_ref TEXT,status TEXT,id TEXT,renewal_policy TEXT,current_period_sequence INTEGER);
+        CREATE TABLE market_platform_periods(contract_id TEXT,sequence INTEGER,period_end TEXT);
         CREATE TABLE online_client_share_bindings(share_id TEXT PRIMARY KEY,lease_id TEXT);
         CREATE TABLE shares(share_id TEXT PRIMARY KEY, installation_id TEXT,subdomain TEXT);
         INSERT INTO online_client_leases VALUES ('old','me','a','active','source',NULL,NULL,NULL,unixepoch()+500,2),
@@ -40,7 +41,7 @@ fn only_live_owned_distinct_leases_one_move_in_either_role() {
         assert!(eligible(&c, "me", a, b, false).is_err());
     }
     assert!(eligible(&c, "me", "old", "new", true).is_err());
-    let contract = "INSERT INTO market_platform_contracts VALUES('client_host','new',?1)";
+    let contract = "INSERT INTO market_platform_contracts(product_kind,product_ref,status) VALUES('client_host','new',?1)";
     c.execute(contract, params!["active"]).unwrap();
     assert!(eligible(&c, "me", "old", "new", false).is_ok());
     c.execute(contract, params!["suspended"]).unwrap();

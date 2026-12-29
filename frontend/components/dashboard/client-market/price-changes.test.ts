@@ -32,6 +32,15 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(t("clientMarket.reclaim.periodEnd"), zh ? "本期结束时" : "End when this month ends");
   });
 
+  test(`both parties see the same suspension deadline in ${locale}`, () => {
+    const date = "2027-02-28 18:00";
+    const buyer = t("clientMarket.price.paused", { date });
+    const seller = t("clientMarket.seller.renewalPaused", { date });
+    assert.ok(buyer.includes(date) && seller.includes(date));
+    assert.match(buyer, zh ? /账号、Share 和 Key/ : /accounts, Shares and API keys/);
+    assert.doesNotMatch(seller, /余额|还差|balance|shortfall|\$/i);
+  });
+
   test(`seller and tenant price lines distinguish all four states in ${locale}`, () => {
     for (const role of ["seller", "buyer"] as const) {
       const line = (priceMinor: number, agreedAt: number | null) =>

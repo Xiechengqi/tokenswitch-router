@@ -134,6 +134,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
+    "contract_suspended", "contract_terminating_soon", "contract_resumed",
     "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
     "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
@@ -176,7 +177,8 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
   if (eventKind === "client_lease_exit_free" || eventKind === "client_lease_changed") {
     return [{ label: "online.end", href: href + "&leaseAction=end" }, shop];
   }
-  if (eventKind === "client_lease_down" || eventKind === "client_lease_back" || eventKind === "renewal_upcoming_shortfall") return [manage];
+  if (["client_lease_down", "client_lease_back", "renewal_upcoming_shortfall",
+    "contract_suspended", "contract_terminating_soon", "contract_resumed"].includes(eventKind)) return [manage];
   if (eventKind === "client_termination_settled" && payload.role === "buyer") {
     return [manage, { label: "clientMarket.expiry.rentAgain", href: "/client-market/?view=catalog&scope=all" }];
   }

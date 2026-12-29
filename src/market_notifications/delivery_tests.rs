@@ -805,8 +805,36 @@ fn client_expiry_links_and_warnings_are_bilingual_and_scoped_to_the_rental() {
     );
     assert_eq!(purpose(&i), Some("client_renewal_shortfall"));
     for text in [render_email(&i, host).2, render(&i, host).1] {
-        assert!(text.contains("扣款失败会立即收回机器并删除数据") && text.contains("$3.20"));
-        assert!(text.contains("reclaimed immediately") && text.contains("recordId=lease%3Alease"));
+        assert!(text.contains("24 小时内没有充值") && text.contains("$3.20"));
+        assert!(text.contains("within 24 hours") && text.contains("recordId=lease%3Alease"));
+    }
+    for (kind, zh, en) in [
+        (
+            "renewal_upcoming_shortfall",
+            "首月还差",
+            "reclaimed immediately",
+        ),
+        (
+            "contract_suspended",
+            "续租没有成功，已停用",
+            "could not be renewed",
+        ),
+        (
+            "contract_terminating_soon",
+            "现在充值还能恢复",
+            "Top up now to keep it",
+        ),
+        ("contract_resumed", "已续租，可以继续使用", "ready to use"),
+    ] {
+        let i = item(
+            kind,
+            json!({"leaseId":"lease","clientLabel":"小王的机器","trialWindow":"short","amountMinor":320,"renewsAt":AT,"terminatesAt":AT}),
+        );
+        for text in [render_email(&i, host).2, render(&i, host).1] {
+            for expected in [zh, en, "小王的机器", "recordId=lease%3Alease"] {
+                assert!(text.contains(expected), "{kind} {expected}");
+            }
+        }
     }
     let share = item(
         "renewal_upcoming_shortfall",
@@ -821,6 +849,11 @@ fn client_termination_reports_actual_returns_only_and_does_not_assume_offline_cl
     let host = "https://router.example";
     for (reason, zh, en) in [
         ("workspace_expired", "到期未续", "expired"),
+        (
+            "client_unreachable",
+            "机器一直连不上，租约已结束。",
+            "stayed offline",
+        ),
         ("insufficient_funds", "余额不足", "balance"),
         ("voluntary", "你已退租", "You ended"),
         ("provider_reclaim", "卖家已收回", "seller reclaimed"),

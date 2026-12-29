@@ -4,6 +4,7 @@ import * as React from "react";
 import { Button, toast } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { DASHBOARD_ACCOUNT_WALLET_PATH } from "@/lib/dashboard-nav";
 import { formatUsdMoney } from "@/lib/market-money";
 import { formatUnitsCentsDown, formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { priceDate, priceLine, walletGap } from "./price-changes";
@@ -11,7 +12,7 @@ import { getMarketWallet, type MarketWallet, updateMarketWalletRenewal } from "@
 import { MoveHint } from "./workspace-move";
 import { downloadWorkspaceBackup, leaseExpiryTime, onlineMarketError, type OnlineLease } from "@/lib/online-client-market";
 
-type Lease = Pick<OnlineLease, "leaseId" | "contractId" | "contractStatus" | "endingAt" | "reclaimEffectiveAt">
+type Lease = Pick<OnlineLease, "leaseId" | "contractId" | "contractStatus" | "suspensionEndsAt" | "endingAt" | "reclaimEffectiveAt">
   & Partial<Pick<OnlineLease, "cyclePriceMinor" | "autoRenew" | "priceChange" | "paidThrough" | "nextPriceMinor">>;
 
 export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hint = true }: {
@@ -28,7 +29,7 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hi
   const [wallet, setWallet] = React.useState<MarketWallet | null>();
   const renew = React.useRef<HTMLButtonElement>(null);
   const backup = React.useRef<HTMLButtonElement>(null);
-  const { leaseId, endingAt, contractId, contractStatus, reclaimEffectiveAt } = lease;
+  const { leaseId, endingAt, contractId, contractStatus, suspensionEndsAt, reclaimEffectiveAt } = lease;
   const when = leaseExpiryTime(endingAt, locale);
   const { priceChange: change, cyclePriceMinor: current = 0, autoRenew } = lease;
   const waiting = change && change.priceMinor > current && change.agreedAt == null;
@@ -51,7 +52,7 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hi
     if (action === "renew") renew.current?.focus();
     if (action === "backup") backup.current?.focus();
   }, [drawer, leaseId]);
-  if (!when && !change) return null;
+  if (!when && !change && !suspensionEndsAt) return null;
   const gap = wallet && change ? walletGap(wallet.availableUnits, wallet.committedUnits ?? "0",
     change.priceMinor + (deferred ? current : 0)) : 0n;
 
@@ -81,13 +82,19 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hi
   return (
     <div className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-2.5 py-2 text-xs leading-5 ${waiting || when || !ready
       ? "border-amber-300 bg-amber-50 text-amber-950" : "border-slate-300 bg-slate-50 text-slate-800"}`}>
+      {suspensionEndsAt && <>
+        <p role="status" className="min-w-0 basis-full font-medium leading-5 sm:grow sm:basis-auto">
+          {t("clientMarket.price.paused", { date: priceDate(suspensionEndsAt, locale) })}
+        </p>
+        <Button size="sm" variant="primary" className={button}
+          onPress={() => window.location.assign(DASHBOARD_ACCOUNT_WALLET_PATH)}>{t("clientMarket.price.topup")}</Button>
+      </>}
       {change && <>
         <p role="status" className="min-w-0 basis-full font-medium leading-5">
           {priceLine("buyer", current, change, locale, t)}
         </p>
-        {!ready ? <p className="basis-full">{t("clientMarket.price.paused")}</p>
-          : !autoRenew && endingAt ? <p className="basis-full">{t("clientMarket.price.ends", { date: priceDate(endingAt, locale) })}</p>
-          : waiting && <p className="basis-full">{t("clientMarket.price.warning")}</p>}
+        {ready && (!autoRenew && endingAt ? <p className="basis-full">{t("clientMarket.price.ends", { date: priceDate(endingAt, locale) })}</p>
+          : waiting && <p className="basis-full">{t("clientMarket.price.warning")}</p>)}
         {ready && (waiting || !autoRenew) && <Button ref={renew} size="sm" variant="primary" className={button}
           isDisabled={!!busy} onPress={() => setReview(true)}>{label}</Button>}
         {ready && autoRenew && (drawer || change.agreedAt != null) &&
@@ -112,9 +119,9 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hi
           {t(continueTrial ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew")}
         </Button>
       )}
-      {!moved && (waiting || when || !autoRenew) && <Button ref={backup} size="sm" variant="outline" className={button} isDisabled={!!busy} isPending={busy === "backup"}
+      {!suspensionEndsAt && !moved && (waiting || when || !autoRenew) && <Button ref={backup} size="sm" variant="outline" className={button} isDisabled={!!busy} isPending={busy === "backup"}
         onPress={() => void run("backup")}>{t("clientMarket.expiry.backup")}</Button>}
-      {!moved && hint && (waiting || when || !autoRenew) && <MoveHint />}
+      {!suspensionEndsAt && !moved && hint && (waiting || when || !autoRenew) && <MoveHint />}
     </div>
   );
 }

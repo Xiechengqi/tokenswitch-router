@@ -97,7 +97,8 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   const moved = moves.data.moves.find(m => m.oldLeaseId === rental?.leaseId && !m.backup && m.state === "completed");
   // A backup taken halfway would carry logins that are about to change machines.
   const moving = moves.data.moves.some(m => pendingMove(m) && [m.oldLeaseId, m.newLeaseId].includes(rental?.leaseId ?? ""));
-  const outage = rental?.outage;
+  const paused = rental?.contractStatus === "suspended";
+  const outage = paused ? null : rental?.outage;
   const change = leaseChangeText(rental?.change, locale, t, "buyer", outage?.exitFree);
   const [afterTrial, setAfterTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const billedTime = useBilledTime();
@@ -157,7 +158,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
           )}
           {row.status === "activation_failed" && <p role="status">{t("lease.activationFailed")}</p>}
           {moved && <p className="break-all text-sm font-medium">{t("workspace.move.old", { new: moved.new })}</p>}
-          {!moved && !moving && (change || outage?.exitFree || rental?.reclaimEffectiveAt) && <MoveHint />}
+          {!paused && !moved && !moving && (change || outage?.exitFree || rental?.reclaimEffectiveAt) && <MoveHint />}
           {rental && <LeaseExpiry key={rental.priceChange?.version} drawer
             lease={{ ...rental, paidThrough: row.periodEnd ? Date.parse(row.periodEnd) / 1000 : null }} moved={!!moved || moving} hint={!change && !outage?.exitFree && !rental.reclaimEffectiveAt} onChanged={changed}
             continueTrial={rental.afterTrial === "end" ? changeTrial : undefined} />}
@@ -198,12 +199,12 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                 }] : []),
               ]}
             />
-            {rental.clientUrl && row.activatedAt && <>
+            {!paused && rental.clientUrl && row.activatedAt && <>
               <p className="break-all"><span className="text-muted-foreground">{t("clientMarket.shop.address")} · </span>{rental.clientUrl}</p>
               <p className="text-xs leading-5 text-muted-foreground">{t("workspace.setup")}</p>
             </>}
             {rental.holdStatus && <p className="text-xs text-muted-foreground">{t(`lease.hold.${rental.holdStatus}`)}</p>}
-            <LeaseActions id={rental.leaseId} moved={!!moved} showConsole={!moved} interrupted={outage?.startedAt != null}
+            <LeaseActions id={rental.leaseId} moved={!!moved} showConsole={!paused && !moved} interrupted={outage?.startedAt != null}
               upgradeTarget={rental.canUpgrade ? clientRentalLabel(row) : undefined}
               active={row.canOpen !== false && !!row.activatedAt && !row.endedAt} canEnd={!row.endedAt} onChanged={changed} />
           </div>}
@@ -258,7 +259,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
           ) : null}
           {rental && row.group === "current" ? (
             <DetailRows>
-              {row.cyclePriceMinor != null && row.contractId && !rental.reclaimEffectiveAt && !rental.priceChange && !(trialChoice && rental.afterTrial === "end") ? (
+              {row.cyclePriceMinor != null && row.contractId && !rental.reclaimEffectiveAt && (!rental.priceChange || paused) && !(trialChoice && rental.afterTrial === "end") ? (
                 <MarketWalletRenewalCard
                   contractId={row.contractId}
                   refreshKey={JSON.stringify([

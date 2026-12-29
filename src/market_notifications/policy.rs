@@ -198,7 +198,19 @@ pub(super) fn notice_current_tx(
         "wallet_low_runway" | "renewal_upcoming_shortfall" => {
             let Some(id)=field("contractId") else{return Ok(false);};
             let at=DateTime::parse_from_rfc3339(time).map_err(|_|AppError::Internal("invalid reminder time".into()))?.with_timezone(&Utc);
-            if field("leaseId").is_some() && crate::online_client_market::price_changes::funding_version_tx(conn,id)?.as_deref()!=field("priceVersion") {return Ok(false)}
+            if let Some(lease) = field("leaseId") {
+                if crate::online_client_market::price_changes::funding_version_tx(conn,id)?.as_deref()!=field("priceVersion")
+                    || !conn.query_row("SELECT EXISTS(SELECT 1 FROM online_client_leases r
+                        JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
+                        WHERE r.id=?1 AND c.id=?2 AND r.buyer_id=?3 AND r.state='active' AND r.cutoff_at IS NULL
+                          AND r.released_at IS NULL AND (c.status='trialing')=?4)",
+                        params![lease,id,item.recipient_user_id,field("trialWindow").is_some()],|r|r.get::<_,bool>(0))? {
+                    return Ok(false);
+                }
+                if field("trialWindow")==Some("72h") || field("notificationEventKey").is_some_and(|key|key.contains(":72h")) {
+                    if field("renewsAt").and_then(|v| DateTime::parse_from_rfc3339(v).ok()).is_none_or(|end|end<=at+chrono::Duration::hours(24)){return Ok(false);}
+                }
+            }
             crate::market_platform_contracts::funding_notice_current_tx(conn,&item.recipient_user_id,id,&item.event_kind,field("renewsAt"),at)
         }
         "market_alert_matched" => conn.query_row(
@@ -339,7 +351,19 @@ pub(super) fn notice_current_tx(
         "share_quota_low" | "share_quota_exhausted" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_market_subscriptions WHERE id=?1 AND renter_user_id=?2 AND status='active_prepaid')",
             params![field("subscriptionId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck Share quota notice")),
+        "client_termination_settled" if field("reason")==Some("client_unreachable") && field("role")==Some("buyer") => {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM client_market_terminations WHERE id=?1 AND installation_id=?2
+                AND buyer_user_id=?3 AND reason='client_unreachable' AND status=?4)",
+                params![field("terminationId"),field("leaseId"),item.recipient_user_id,field("status")],|r|r.get(0))
+                .map_err(db_error("recheck unreachable Client receipt"))
+        }
         "contract_suspended" | "contract_resumed" | "contract_terminating_soon" | "contract_terminated" => {
+            if item.payload["leaseId"].is_string() {
+                let at=DateTime::parse_from_rfc3339(time).map_err(|_|AppError::Internal("invalid Client notice time".into()))?.to_utc();
+                if !crate::market_platform_contracts::client_contract_notice_current_tx(conn,&item.recipient_user_id,&item.payload,at)? {
+                    return Ok(false);
+                }
+            }
             let expected=match item.event_kind.as_str() {"contract_resumed"=>"active","contract_terminated"=>"ended",_=>"suspended"};
             conn.query_row("SELECT EXISTS(SELECT 1 FROM market_platform_contracts WHERE id=?1 AND buyer_user_id=?2 AND status=?3
                 AND (?4 NOT IN ('contract_suspended','contract_terminating_soon') OR ?5=?4||':'||id||':'||suspended_at)
@@ -405,6 +429,7 @@ pub(super) fn related_count_tx(
             ((?2='funding_summary' AND event_kind IN ('wallet_low_runway','renewal_upcoming_shortfall')
                 AND json_extract(payload_json,'$.leaseId') IS NULL AND substr(created_at,1,10)=substr(?3,1,10))
             OR (?2='service_recovery_summary' AND event_kind='contract_resumed'
+                AND json_extract(payload_json,'$.leaseId') IS NULL
                 AND CAST(strftime('%s',created_at) AS INTEGER)/300=CAST(strftime('%s',?3) AS INTEGER)/300))")
             .map_err(db_error("prepare grouped notification"))?;
         statement

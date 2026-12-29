@@ -256,6 +256,13 @@ test("Client deadlines open the exact rental and only offer valid actions", () =
       assert.ok(messages[locale][notificationTypeKey(eventKind)]);
     }
   }
+  for (const eventKind of ["contract_suspended", "contract_terminating_soon", "contract_resumed"]) {
+    const notice = { ...item, eventKind, category: "service" as const, payload };
+    assert.equal(notificationHref(notice), href);
+    assert.equal(localizedNotice(notice, "zh-CN")?.summary, payload.summaryZh);
+    assert.equal(localizedNotice(notice, "en")?.summary, payload.summaryEn);
+    assert.equal(clientLeaseActions({ ...notice, payload: {} }), null);
+  }
   const short = { ...item, eventKind: "renewal_upcoming_shortfall", payload };
   assert.equal(notificationHref(short), href);
   assert.equal(notificationHref({ ...short, payload: {} }), "/account/wallet/");

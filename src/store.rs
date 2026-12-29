@@ -6781,13 +6781,16 @@ impl AppStore {
         let conn = self.conn.lock().await;
         let lease_id = tenant.map(|(lease, _)| lease);
         if let Some((lease, user)) = tenant {
+            use client_web_sessions::LEASE_ACCESS;
             let current: bool = conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM online_client_leases r
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM online_client_leases r
                  JOIN online_client_listings l ON l.installation_id = r.installation_id
                  WHERE r.id = ?1 AND r.installation_id = ?2 AND r.buyer_id = ?3
-                   AND r.tenant_email = ?4 AND r.state = 'active' AND r.grant_until > unixepoch()
-                   AND r.management_version = 2 AND l.exclusive_management)",
+                   AND r.tenant_email = ?4 AND {LEASE_ACCESS}
+                   AND r.management_version = 2 AND l.exclusive_management)"
+                    ),
                     params![lease, installation_id, user, session_email],
                     |row| row.get(0),
                 )
@@ -14473,15 +14476,16 @@ impl AppStore {
                     // The tenant's identity is private to the two parties and
                     // Router administrators; everyone else only sees that the
                     // Client is rented.
-                    let mut stmt = conn.prepare("SELECT r.installation_id,r.state,
+                    use client_web_sessions::LEASE_ACCESS;
+                    let mut stmt = conn.prepare(&format!("SELECT r.installation_id,r.state,
                             CASE WHEN ?2 OR r.buyer_id=?1 OR r.seller_id=?1 THEN r.tenant_email END,r.buyer_id=r.seller_id,
                             r.management_version=2 AND coalesce(l.exclusive_management,0),
-                            CASE WHEN r.buyer_id=?1 AND r.state='active' AND r.grant_until>unixepoch() AND (r.management_version<2 OR l.exclusive_management) THEN r.id END,
-                            CASE WHEN r.buyer_id=?1 AND r.state='active' AND r.grant_until>unixepoch() AND (r.management_version<2 OR l.exclusive_management) THEN coalesce(r.host_label,r.alias) END,
+                            CASE WHEN r.buyer_id=?1 AND {LEASE_ACCESS} AND (r.management_version<2 OR l.exclusive_management) THEN r.id END,
+                            CASE WHEN r.buyer_id=?1 AND {LEASE_ACCESS} AND (r.management_version<2 OR l.exclusive_management) THEN coalesce(r.host_label,r.alias) END,
                             r.management_version=1 AND (r.state='starting' OR (r.state='active' AND r.grant_until>unixepoch())),
                             r.host_label
                         FROM online_client_leases r JOIN online_client_listings l USING(installation_id)
-                        WHERE r.released_at IS NULL").map_err(|e|AppError::Internal(e.to_string()))?;
+                        WHERE r.released_at IS NULL")).map_err(|e|AppError::Internal(e.to_string()))?;
                     stmt.query_map(params![viewer_id, viewer_is_admin], |r| {
                         Ok((
                             r.get::<_, String>(0)?,

@@ -359,12 +359,12 @@ export async function getMarketWalletRenewal(contractId: string) {
   );
 }
 
-export async function updateMarketWalletRenewal(contractId: string, autoRenew: boolean, expectedPolicy: MarketWalletRenewal["renewalPolicy"], priceChange?: Pick<import("./online-client-market").ClientPriceChange, "priceMinor" | "version">) {
+export async function updateMarketWalletRenewal(contractId: string, autoRenew: boolean, expectedPolicy: MarketWalletRenewal["renewalPolicy"], priceChange?: Pick<import("./online-client-market").ClientPriceChange, "priceMinor" | "version">, endNow?: boolean) {
   return parseJson<MarketWalletRenewal>(
     await authFetch(`/v1/market-wallet/contracts/${encodeURIComponent(contractId)}/renewal`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ autoRenew, expectedPolicy, priceChange }),
+      body: JSON.stringify({ autoRenew, expectedPolicy, priceChange, endNow }),
     }),
   );
 }

@@ -239,7 +239,12 @@ async fn list(
         let leases = if q.progress {
             vec![]
         } else {
-            let mut stmt=c.prepare("SELECT id,installation_id FROM online_client_leases WHERE buyer_id=?1 AND state='active' AND grant_until>unixepoch() AND cutoff_at IS NULL")?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT r.id,r.installation_id FROM online_client_leases r
+                JOIN online_client_listings l USING(installation_id)
+                JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
+                WHERE r.buyer_id=?1 AND {WORKSPACE_ACCESS}"
+            ))?;
             stmt.query_map(params![buyer.user_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?

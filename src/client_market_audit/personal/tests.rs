@@ -150,6 +150,30 @@ fn current_attention_priority_and_focused_page_use_the_same_ordering() {
 }
 
 #[test]
+fn personal_detail_shows_the_wallet_deadline_only_for_a_funding_pause() {
+    let (c, contract, id) = paid(0);
+    let now = Utc::now();
+    c.execute(
+        "UPDATE market_platform_contracts SET status='suspended',updated_at=?2 WHERE id=?1",
+        params![contract, now.to_rfc3339()],
+    )
+    .unwrap();
+    let details = || detail_tx(&c, &actor("buyer"), &id, &Default::default()).unwrap();
+    let paused = details();
+    assert_eq!(
+        paused["rental"]["suspensionEndsAt"],
+        now.timestamp() + 86400
+    );
+    assert_eq!(paused["record"]["canOpen"], false);
+    c.execute(
+        "UPDATE market_platform_contracts SET suspension_cause='finance_hold' WHERE id=?1",
+        params![contract],
+    )
+    .unwrap();
+    assert!(details()["rental"]["suspensionEndsAt"].is_null());
+}
+
+#[test]
 fn personal_detail_proves_buyer_identity_before_money_and_redacts_admin_fields() {
     let (conn, _, id) = paid(3600);
     assert!(matches!(

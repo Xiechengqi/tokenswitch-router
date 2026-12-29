@@ -80,12 +80,27 @@ fn change_copy(p: &Value, label: &str, back: bool) -> Option<LocalizedCopy> {
     })
 }
 
+fn notice_time(at: &str) -> Option<String> {
+    Some(
+        DateTime::parse_from_rfc3339(at)
+            .ok()?
+            .with_timezone(&Utc)
+            .format("%Y-%m-%d %H:%M UTC")
+            .to_string(),
+    )
+}
+
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     p.get("leaseId")?.as_str()?;
     let label = p["clientLabel"]
         .as_str()
         .or_else(|| p["clientReference"].as_str())
-        .and_then(email::clean_text)
+        .filter(|s| {
+            !s.trim().is_empty()
+                && s.len() <= 320
+                && s.chars()
+                    .all(|c| (c.is_ascii() && !c.is_control()) || ('一'..='鿿').contains(&c))
+        })
         .unwrap_or("Client");
     if matches!(event, changes::CHANGED | changes::RESTORED) {
         return change_copy(p, label, event == changes::RESTORED);
@@ -257,32 +272,50 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             )
         }
         "renewal_upcoming_shortfall" => {
-            let at = DateTime::parse_from_rfc3339(p["renewsAt"].as_str()?)
-                .ok()?
-                .with_timezone(&Utc)
-                .format("%Y-%m-%d %H:%M UTC")
-                .to_string();
+            let at = notice_time(p["renewsAt"].as_str()?)?;
             let gap = dollars(p)?;
-            if p["priceVersion"].is_string() {
+            if p["trialWindow"].is_string() {
                 (
                     format!(
-                        "{label} 将于 {at} 自动续租，还差 {gap}。请提前充值，余额不足会暂停服务，授权过期后数据会删除。"
+                        "{label} 的试用预计于 {at} 结束，首月还差 {gap}。扣款失败会立即收回机器并删除数据。"
                     ),
                     format!(
-                        "You need {gap} more to renew {label} at {at}. Top up in advance. A failed charge pauses access and data is deleted when the access grant expires."
+                        "The trial for {label} is expected to end at {at}. You need {gap} more for the first month. If the charge fails, the machine is reclaimed immediately and its data deleted."
                     ),
                 )
             } else {
                 (
                     format!(
-                        "{label} 将于 {at} 自动续租，还差 {gap}。扣款失败会立即收回机器并删除数据。"
+                        "{label} 将于 {at} 自动续租，还差 {gap}。扣款失败会停用，24 小时内没有充值就会删除机器上的数据。"
                     ),
                     format!(
-                        "You need {gap} more to renew {label} at {at}. If the charge fails, the machine will be reclaimed immediately and its data deleted."
+                        "You need {gap} more to renew {label} at {at}. If the charge fails, access stops. The data on it is deleted unless you top up within 24 hours."
                     ),
                 )
             }
         }
+        "contract_suspended" => {
+            let at = notice_time(p["terminatesAt"].as_str()?)?;
+            (
+                format!(
+                    "{label} 续租没有成功，已停用。{at} 前充值就会自动恢复，过时会删除机器上的账号、Share 和 Key。"
+                ),
+                format!(
+                    "{label} could not be renewed and is paused. Top up before {at} to resume. After that, its accounts, Shares and API keys are deleted."
+                ),
+            )
+        }
+        "contract_terminating_soon" => {
+            let at = notice_time(p["terminatesAt"].as_str()?)?;
+            (
+                format!("{label} 将在 {at} 删除数据，现在充值还能恢复。"),
+                format!("The data on {label} will be deleted at {at}. Top up now to keep it."),
+            )
+        }
+        "contract_resumed" => (
+            format!("{label} 已续租，可以继续使用。"),
+            format!("{label} is renewed and ready to use."),
+        ),
         "client_termination_settled" if p["role"] == "buyer" => {
             title_zh = "Client 租约已结束";
             title_en = "Your Client rental has ended";
@@ -294,6 +327,10 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 "client_price_increase" => (
                     "卖家提出涨价，退租免补偿",
                     "The seller proposed a higher price. No early exit fee was charged.",
+                ),
+                "client_unreachable" => (
+                    "机器一直连不上，租约已结束",
+                    "The rental ended because the machine stayed offline.",
                 ),
                 "workspace_expired" => ("到期未续租", "The rental expired without renewal."),
                 "insufficient_funds" => (
@@ -383,6 +420,9 @@ pub(super) fn action(item: &Claimed) -> Option<&'static str> {
         "client_lease_down"
         | "client_lease_back"
         | "renewal_upcoming_shortfall"
+        | "contract_suspended"
+        | "contract_terminating_soon"
+        | "contract_resumed"
         | "client_termination_settled" => Some("管理租约 / Manage rental"),
         _ => None,
     }

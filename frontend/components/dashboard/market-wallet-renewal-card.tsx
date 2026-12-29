@@ -5,6 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { Button, Switch } from "@heroui/react";
 import { Loader2, RefreshCw } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { DetailRow } from "@/components/common/detail-rows";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_WALLET_PATH } from "@/lib/dashboard-nav";
@@ -30,6 +31,7 @@ export function MarketWalletRenewalCard({
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [attempt, setAttempt] = React.useState(0);
+  const [ending, setEnding] = React.useState(false);
 
   const contractIdRef = React.useRef(contractId);
   React.useEffect(() => {
@@ -53,7 +55,7 @@ export function MarketWalletRenewalCard({
     setBusy(true);
     setError("");
     try {
-      const next = await updateMarketWalletRenewal(contractId, contract.renewalPolicy !== "automatic", contract.renewalPolicy);
+      const next = await updateMarketWalletRenewal(contractId, contract.renewalPolicy !== "automatic", contract.renewalPolicy, undefined, ending);
       setContract(next);
       await onChanged?.();
     } catch (cause) {
@@ -61,6 +63,7 @@ export function MarketWalletRenewalCard({
       setContract(null);
     } finally {
       setBusy(false);
+      setEnding(false);
     }
   };
 
@@ -77,6 +80,8 @@ export function MarketWalletRenewalCard({
 
   if (contract.cyclePriceMinor == null) return <DetailRow icon={RefreshCw} title={title} hint={t("clientMarket.price.stale")} />;
   const automatic = contract.renewalPolicy === "automatic";
+  // Switching off a paused Client deletes its workspace at once, so ask first.
+  const endsNow = contract.productKind === "client_host" && contract.status === "suspended";
   const canChange = contract.status === "trialing" || contract.status === "active"
     || (contract.status === "suspended" && automatic);
   const date = contract.periodEnd && Number.isFinite(Date.parse(contract.periodEnd))
@@ -95,13 +100,17 @@ export function MarketWalletRenewalCard({
       title={title}
       hint={<>{hint} · <Link className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring" href={DASHBOARD_ACCOUNT_WALLET_PATH}>{t("marketWallet.renewal.wallet")}</Link></>}
       action={canChange ? (
-        <Switch aria-label={title} isSelected={automatic} isDisabled={busy} onChange={() => void toggle()}
+        <Switch aria-label={title} isSelected={automatic} isDisabled={busy} onChange={() => endsNow ? setEnding(true) : void toggle()}
           className="min-h-9 [--switch-control-bg-checked-hover:rgb(4_120_87)] [--switch-control-bg-checked:rgb(5_150_105)]">
           <Switch.Control><Switch.Thumb /></Switch.Control>
         </Switch>
       ) : null}
     >
       {error ? <p role="alert" className="text-xs text-rose-800">{error}</p> : null}
+      <ConfirmAlertDialog open={ending} tone="danger" busy={busy}
+        title={t("clientMarket.price.endTitle")} description={t("clientMarket.price.endHint")}
+        confirmLabel={t("clientMarket.price.endNow")} cancelLabel={t("common.cancel")}
+        onOpenChange={setEnding} onConfirm={() => void toggle()} />
     </DetailRow>
   );
 }
