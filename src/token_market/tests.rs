@@ -140,6 +140,8 @@ pub(crate) fn continue_with_test_offer(
     idem: &str,
 ) -> Result<()> {
     let ts = now();
+    // Reading the catalog opens a transaction of its own.
+    let terms = terms(c);
     atomic(c, |c| {
         grant.verify(c, ts)?;
         let id = begin_tx(
@@ -151,7 +153,7 @@ pub(crate) fn continue_with_test_offer(
                 idem,
                 hash: "fixture",
                 model: MODEL,
-                terms: &terms(c),
+                terms: &terms,
                 deadline: ts + 60_000,
                 bounds: BOUNDS,
             },
