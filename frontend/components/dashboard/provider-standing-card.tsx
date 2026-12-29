@@ -18,7 +18,7 @@ import {
   RankProgressChips,
   useProviderName,
 } from "@/components/dashboard/provider-rank-parts";
-import { formatBasisPointScore, isFormallyRanked } from "@/components/dashboard/providers-page-utils";
+import { formatBasisPointScore, isFormallyRanked, standingDowntime } from "@/components/dashboard/providers-page-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, getMyMarketProvider, updateMyMarketProviderDisplayName } from "@/lib/api";
 import { clientMarketAddHostHref, providerRankingHref, shareMarketHref } from "@/lib/dashboard-nav";
@@ -79,14 +79,14 @@ export function ProviderStandingCard() {
         <div className="flex flex-wrap gap-2">
           <Link
             href={shareMarketHref({ workspace: "selling" })}
-            className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-300 bg-white text-slate-900 shadow-sm hover:border-slate-400 hover:bg-slate-50 active:bg-slate-100 px-4 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+            className="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-300 bg-white text-slate-900 shadow-sm hover:border-slate-400 hover:bg-slate-50 active:bg-slate-100 px-4 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <Share2 className="h-4 w-4" aria-hidden="true" />
             {t("providerStanding.start.share")}
           </Link>
           <Link
             href={clientMarketAddHostHref()}
-            className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-border px-4 text-sm font-medium text-foreground outline-none transition-colors hover:border-primary/30 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-300 px-4 text-sm font-medium text-foreground outline-none transition-colors hover:border-slate-400 hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <Server className="h-4 w-4" aria-hidden="true" />
             {t("providerStanding.start.host")}
@@ -97,6 +97,7 @@ export function ProviderStandingCard() {
   }
 
   const standing = view.standing;
+  const downtime = standingDowntime(view, t);
   const generation = view.generation;
   const ranked = standing ? isFormallyRanked(standing) : false;
   const limits = { min: view.displayNameMinChars, max: view.displayNameMaxChars };
@@ -124,7 +125,7 @@ export function ProviderStandingCard() {
   };
 
   return (
-    <section className="grid gap-4 rounded-xl border border-border bg-card p-5" aria-labelledby="provider-standing-title">
+    <section className="grid min-w-0 grid-cols-1 gap-4 rounded-xl border border-border bg-card p-5" aria-labelledby="provider-standing-title">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-4">
         <div className="grid min-w-0 gap-1.5">
           <h3 id="provider-standing-title" className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
@@ -138,7 +139,7 @@ export function ProviderStandingCard() {
             {profile.official ? <InfoHint>{t("providerStanding.name.officialNote")}</InfoHint> : null}
             {standing ? <ProviderBadges provider={standing} /> : null}
             {!editing && !profile.official ? (
-              <Button variant="ghost" size="sm" className="min-h-9" onPress={startEditing}>
+              <Button variant="ghost" size="sm" className="h-9" onPress={startEditing}>
                 <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                 {t("providerStanding.name.edit")}
               </Button>
@@ -171,13 +172,13 @@ export function ProviderStandingCard() {
               autoFocus
               aria-invalid={!!nameError}
               aria-describedby={`${inputId}-hint`}
-              className="min-h-11 min-w-0 flex-1 basis-60 rounded-lg border border-border bg-card px-3 text-sm outline-2 outline-offset-1 outline-transparent focus-visible:outline-ring"
+              className="h-9 min-w-0 flex-1 basis-60 rounded-lg border border-input bg-card px-3 text-sm outline-2 outline-offset-[-2px] outline-transparent focus-visible:outline-ring"
             />
-            <Button type="submit" variant="primary" className="min-h-11" isDisabled={saving}>
+            <Button type="submit" variant="primary" className="h-9" isDisabled={saving}>
               {saving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
               {t("common.save")}
             </Button>
-            <Button variant="ghost" className="min-h-11" isDisabled={saving} onPress={() => setEditing(false)}>
+            <Button variant="ghost" className="h-9" isDisabled={saving} onPress={() => setEditing(false)}>
               {t("common.cancel")}
             </Button>
           </div>
@@ -202,15 +203,34 @@ export function ProviderStandingCard() {
         </div>
       ) : null}
 
+      {downtime ? (
+        <div className="grid min-w-0 gap-1.5 rounded-lg bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950 [overflow-wrap:anywhere]">
+          <p>
+            {downtime.summary}
+            <InfoHint className="ml-1">{t("providerStanding.downtimeHint")}</InfoHint>
+          </p>
+          <ul className="text-xs leading-5 tabular-nums">
+            {downtime.shares.map((line, index) => <li key={index}>{line}</li>)}
+          </ul>
+        </div>
+      ) : null}
+
       {standing ? (
-        <Link
-          href={providerRankingHref(standing.id)}
-          className="inline-flex min-h-11 w-fit items-center gap-1 text-sm font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {t("providerStanding.viewRanking")}
-          <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
-        </Link>
+        <div className="flex min-w-0 flex-wrap gap-x-4">
+          {downtime ? (
+            <Link href={shareMarketHref({ workspace: "selling" })} className={standingLink}>
+              {t("providerStanding.viewListings")}
+              <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+            </Link>
+          ) : null}
+          <Link href={providerRankingHref(standing.id)} className={standingLink}>
+            {t("providerStanding.viewRanking")}
+            <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+          </Link>
+        </div>
       ) : null}
     </section>
   );
 }
+
+const standingLink = "inline-flex h-9 items-center gap-1 rounded-md text-sm font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
