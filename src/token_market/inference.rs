@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, atomic::AtomicBool, atomic::Ordering},
     time::Duration,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// How long to wait for EOF after a terminal. Some upstreams never close.
@@ -1730,9 +1730,13 @@ fn relay(
     tokio::spawn(async move {
         let mut guard = guard;
         let mut obs = delivery::Observer::new(a.offer.binding.api);
-        let token = guard.token.clone();
-        let stopping = stop(&store, &token, &a.order, deadline);
-        tokio::pin!(stopping);
+        // The stop check needs its own task. In this one it could queue for the
+        // database and then not be polled while the loop queues behind it. The
+        // lock would pass to the check and never come back.
+        let mut stopping = AbortOnDropHandle::new(tokio::spawn({
+            let (store, token, order) = (store.clone(), guard.token.clone(), a.order.clone());
+            async move { stop(&store, &token, &order, deadline).await }
+        }));
         let lifetime = tokio::time::sleep(Duration::from_millis((deadline - now()).max(0) as u64));
         tokio::pin!(lifetime);
         let closing = tokio::time::sleep(CLOSE_GRACE);
@@ -1750,6 +1754,7 @@ fn relay(
                 _=&mut lifetime, if !obs.completed()=>break interrupt(&store,&a,"deadline").await,
                 _=&mut closing, if obs.terminal_seen()=>break delivered(&store,&a,&obs,comparison).await,
                 reason=&mut stopping, if !cancelling && !obs.terminal_seen()=>{
+                    let reason=reason.unwrap_or("unknown");
                     if reason!="explicit_stop"{break interrupt(&store,&a,reason).await}
                     // The upstream may already have a terminal, EOF or an
                     // error queued when the stop arrives. Poll once without
@@ -1866,6 +1871,7 @@ fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token_market::tests as fixtures;
 
     fn market_state() -> ServerState {
         use crate::proxy::tests::{proxy_test_config, proxy_test_state};
@@ -1893,6 +1899,53 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_stream_never_leaves_the_database_locked() {
+        let state = market_state();
+        let store = &state.store;
+        let a = {
+            let mut c = store.conn.lock().await;
+            *c = fixtures::memory(500);
+            fixtures::strict_attempt(&c)
+        };
+        let id = a.order.clone();
+        let (upstream, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
+        let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let _response = relay(
+            store.clone(),
+            a,
+            body,
+            Running::new(store, &id),
+            now() + 600_000,
+            usage_check::Input::new(&json!({})),
+        );
+        // The stop check waits for a busy database, and then so does the text.
+        let busy = store.conn.lock().await;
+        tokio::time::sleep(Duration::from_millis(STOP_POLL_MS as u64 + 100)).await;
+        let text = json!({"type":"response.output_text.delta","item_id":"a","output_index":0,"delta":"hi"});
+        upstream
+            .send(Ok(Bytes::from(format!("data: {text}\n\n"))))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(busy);
+        let c = tokio::time::timeout(Duration::from_secs(30), store.conn.lock())
+            .await
+            .expect("the database is free again");
+        let first_output: Option<i64> = c
+            .query_row(
+                "SELECT output_ms FROM token_market_attempts WHERE order_id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(first_output.is_some(), "the text was recorded");
+        drop(c);
+        let _ = std::fs::remove_file(&state.config.database.path);
     }
 
     #[tokio::test]

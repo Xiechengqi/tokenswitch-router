@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 const T: i64 = 1_800_000_000_000;
 const MODEL: &str = "gpt-6.3-astra";
-fn memory(cents: i64) -> Connection {
+pub(super) fn memory(cents: i64) -> Connection {
     let c = crate::test_support::database().unwrap();
     c.execute("UPDATE token_market_settings SET enabled=1", [])
         .unwrap();
@@ -2445,7 +2445,7 @@ fn independent_review_and_dismissal_are_atomic_and_replayable() {
     }
 }
 
-fn strict_attempt(c: &Connection) -> Attempt {
+pub(super) fn strict_attempt(c: &Connection) -> Attempt {
     let a = start(c, &terms(c), &[offer("pool", "share")], T).unwrap();
     evidence::create(c, &a.order).unwrap();
     a
