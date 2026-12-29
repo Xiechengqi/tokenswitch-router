@@ -236,9 +236,9 @@ fn uploaded_share_ids_are_short_plain_names() {
         let body = json!({"version":1,"leaseId":lease,"shares":shares}).to_string();
         source(body.as_bytes()).and_then(|v| check_source(&lease, &v))
     };
-    assert!(check(json!([{"oldId":"share-1","slug":"mine"}])).is_ok());
+    assert!(check(json!([{"oldId":"share-1","slug":"my-share"}])).is_ok());
     for id in ["", "sk live", &"x".repeat(129), "a/b"] {
-        assert!(check(json!([{"oldId":id,"slug":"mine"}])).is_err());
+        assert!(check(json!([{"oldId":id,"slug":"my-share"}])).is_err());
     }
     assert!(check(json!([{"oldId":"share-1","slug":"not ok"}])).is_err());
 }
