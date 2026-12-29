@@ -1,5 +1,6 @@
 import * as React from "react";
 import type { MessageKey } from "@/lib/i18n";
+import { isAnswerDeferred } from "@/lib/model-routing-view";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
 import type { ModelRouteCooldown, ModelRoutingApp } from "@/lib/types";
 
@@ -7,7 +8,7 @@ type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 
 export function cooldownText(cooldown: ModelRouteCooldown, t: T) {
   const seconds = cooldown.remainingSecs;
-  if (seconds <= 0) return cooldown.reason === "unfinished" ? "" : t("modelHub.cooldown.probe");
+  if (seconds <= 0) return isAnswerDeferred(cooldown) ? "" : t("modelHub.cooldown.probe");
   if (seconds < 60) return t("modelHub.cooldown.seconds", { n: seconds });
   return t("modelHub.cooldown.minutes", { n: Math.ceil(seconds / 60) });
 }
@@ -30,7 +31,7 @@ export function ShareGatewayCooldown({ items, app, t }: {
 }) {
   const grouped = new Map<string, ModelRouteCooldown & { appType: ModelRoutingApp }>();
   for (const item of items ?? []) {
-    if (item.reason === "unfinished" || !item.appType || (app && item.appType !== app)) continue;
+    if (isAnswerDeferred(item) || !item.appType || (app && item.appType !== app)) continue;
     const key = item.appType + "-" + item.scope;
     if ((grouped.get(key)?.remainingSecs ?? -1) < item.remainingSecs) {
       grouped.set(key, { ...item, appType: item.appType });
