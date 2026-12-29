@@ -186,11 +186,26 @@ fn handle_paid_order_tx(
             if !ours {
                 return Ok((false, false));
             }
+            // The list only holds paid orders, so one the Owner has already
+            // dealt with comes back unchanged on every sweep.
+            let object_id = format!("{}:{}", target.merchant_fingerprint, order.order_id);
+            let handled: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases
+                     WHERE code = 'gateway_orphan_paid_order' AND object_kind = 'gateway_order'
+                       AND object_id = ?1 AND status = 'resolved')",
+                    params![object_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error("read handled gateway order"))?;
+            if handled {
+                return Ok((false, false));
+            }
             open_reconciliation_case_tx(
                 conn,
                 "gateway_orphan_paid_order",
                 "gateway_order",
-                &format!("{}:{}", target.merchant_fingerprint, order.order_id),
+                &object_id,
                 time,
             )?;
             enqueue_owner_signal_tx(
@@ -463,6 +478,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cases, 1);
+
+        // Later sweeps list the same paid order again. Once the Owner has
+        // closed the case, it stays closed and sends no further signal.
+        let signals = || -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM operator_alert_signal_outbox
+                 WHERE kind = 'market_gateway_orphan_paid_order'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        conn.execute(
+            "UPDATE market_finance_reconciliation_cases SET status = 'resolved'
+             WHERE code = 'gateway_orphan_paid_order'",
+            [],
+        )
+        .unwrap();
+        let sent = signals();
+        assert!(sent > 0);
+        let later = "2026-10-28T00:00:00Z";
+        assert_eq!(
+            handle_paid_order_tx(&conn, &target(), &orphan, later).unwrap(),
+            (false, false)
+        );
+        let open: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM market_finance_reconciliation_cases WHERE status = 'open'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((open, signals()), (0, sent));
+        // Another order still opens its own case.
+        let other = listed("do_other", Some("router-0000000000000000000000000000000e"));
+        assert_eq!(
+            handle_paid_order_tx(&conn, &target(), &other, later).unwrap(),
+            (false, true)
+        );
     }
 
     #[test]

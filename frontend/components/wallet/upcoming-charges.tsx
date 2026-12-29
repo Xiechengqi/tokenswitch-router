@@ -3,6 +3,8 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { ArrowUpRight } from "lucide-react";
+import { useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
+import { upcomingStatus } from "@/lib/wallet-view";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useCachedResource } from "@/lib/cached-resource";
@@ -45,6 +47,7 @@ export function SpendWarning({ amount }: { amount: bigint }) {
 export function WalletUpcomingCharges({ onTopup }: { onTopup: () => void }) {
   const { t, locale } = useLocaleText();
   const plan = useUpcoming();
+  const { wallet } = useMarketWalletBalance();
   const [expanded, setExpanded] = React.useState(false);
   const visible = !!plan;
   React.useEffect(() => {
@@ -56,20 +59,17 @@ export function WalletUpcomingCharges({ onTopup }: { onTopup: () => void }) {
   if (!plan) return null;
 
   const { items, firstShortfallMs } = plan;
+  const status = upcomingStatus(firstShortfallMs, !!wallet?.financeHold && !wallet.financeHold.earningsOnly);
   const money = (units: string) => formatUnitsCentsUp(units, "$", locale);
   return (
     <section id={WALLET_UPCOMING_ID} aria-labelledby="upcoming-title" className="grid min-w-0 scroll-mt-20 gap-3 rounded-2xl border border-border bg-card p-5 shadow-md sm:p-6">
       <h3 id="upcoming-title" className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("marketWallet.upcoming.title")}</h3>
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 text-sm tabular-nums">
         <strong className="break-all text-lg font-semibold">{money(plan.totalUnits)}</strong>
-        {firstShortfallMs == null ? (
-          <span className="text-emerald-800">{t("marketWallet.upcoming.covered")}</span>
-        ) : (
-          <>
-            <span className="min-w-0 flex-auto text-amber-800">{t("marketWallet.upcoming.short", { date: day(locale, firstShortfallMs), amount: money(plan.shortfallUnits) })}</span>
-            <Button variant="primary" size="sm" className="h-9 shrink-0" onPress={onTopup}>{t("walletPage.topupLabel")}</Button>
-          </>
-        )}
+        <span className={status.key === "marketWallet.upcoming.covered" ? "text-emerald-800" : "min-w-0 flex-auto text-amber-800"}>
+          {t(status.key, firstShortfallMs == null ? undefined : { date: day(locale, firstShortfallMs), amount: money(plan.shortfallUnits) })}
+        </span>
+        {status.showTopup && <Button variant="primary" size="sm" className="h-9 shrink-0" onPress={onTopup}>{t("walletPage.topupLabel")}</Button>}
       </div>
       <ol className="min-w-0 divide-y divide-slate-200 border-t border-slate-200">
         {(expanded ? items : items.slice(0, VISIBLE)).map((item, index) => {

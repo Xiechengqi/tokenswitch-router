@@ -1,6 +1,9 @@
 "use client";
 
 import * as React from "react";
+import { Alert } from "@heroui/react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
+import { financeHoldKey } from "@/lib/wallet-view";
 import { useAuth } from "@/components/auth/auth-provider";
 import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import { getMarketWallet, type MarketWallet } from "@/lib/market-wallet-api";
@@ -81,4 +84,11 @@ export function MarketWalletBalanceProvider({ children }: { children: React.Reac
 
 export function useMarketWalletBalance() {
   return React.useContext(WalletBalanceContext);
+}
+
+export function FinanceHoldNotice() {
+  const { wallet } = useMarketWalletBalance();
+  const { t } = useLocaleText();
+  const key = financeHoldKey(wallet?.financeHold);
+  return key ? <Alert status="warning" role="status">{t(key)}</Alert> : null;
 }

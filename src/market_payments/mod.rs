@@ -13,6 +13,7 @@ mod sweep;
 mod topup_bounds;
 mod wallet_ledger;
 
+pub(crate) use self::admin_finance::{RECHECK_PATH, recheck_cursor_tx};
 use self::wallet_ledger::wallet_transactions_tx;
 
 pub(crate) use self::chains::token_rail;
@@ -372,6 +373,11 @@ pub fn router() -> Router<ServerState> {
             get(get_finance_readiness),
         )
         .route("/v1/admin/market-finance/cases", get(list_finance_cases))
+        .route(
+            "/v1/admin/market-finance/cases/summary",
+            get(admin_finance::case_summary),
+        )
+        .route(RECHECK_PATH, post(admin_finance::recheck_cases))
         .route(
             "/v1/admin/market-finance/cases/:id/resolve",
             post(resolve_finance_case),
@@ -784,7 +790,7 @@ async fn get_wallet(
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = require_session(&state, &headers).await?;
     let owner = crate::api::is_finance_owner(&state.config, &session.email);
-    let (snapshot, mode, can_topup, has_wallet_activity, voucher_orders) = {
+    let (snapshot, mode, can_topup, has_wallet_activity, voucher_orders, finance_hold) = {
         let conn = state.store.conn.lock().await;
         let snapshot = wallet_snapshot_tx(&conn, &session.user_id)?;
         let (mode, cutover_approved, paused): (String, bool, bool) = conn
@@ -816,6 +822,7 @@ async fn get_wallet(
             can_topup,
             has_wallet_activity,
             voucher_orders,
+            crate::market_reconcile::finance_hold_tx(&conn, &session.user_id)?,
         )
     };
     let committed_units = {
@@ -840,6 +847,7 @@ async fn get_wallet(
             "canTopup": can_topup,
             "hasWalletActivity": has_wallet_activity,
             "pendingVoucherOrders": voucher_orders,
+            "financeHold": finance_hold,
         })),
     ))
 }
@@ -2427,6 +2435,8 @@ fn open_reconciliation_case_detail_tx(
 struct FinanceCaseView {
     id: String,
     code: String,
+    critical: bool,
+    user_emails: Vec<String>,
     object_kind: String,
     object_id: String,
     status: String,
@@ -2435,22 +2445,34 @@ struct FinanceCaseView {
     resolved_at: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinanceCasesQuery {
+    cursor: Option<String>,
+    code: Option<String>,
+}
+
 async fn list_finance_cases(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<FinanceCasesQuery>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     crate::api::require_admin_session(&state, &headers).await?;
     let conn = state.store.conn.lock().await;
     Ok((
         no_store(),
-        Json(finance_cases_tx(&conn, query.cursor.as_deref())?),
+        Json(finance_cases_tx(
+            &conn,
+            query.cursor.as_deref(),
+            query.code.as_deref(),
+        )?),
     ))
 }
 
 fn finance_cases_tx(
     conn: &Connection,
     cursor: Option<&str>,
+    code: Option<&str>,
 ) -> Result<Page<FinanceCaseView>, AppError> {
     let cursor_at = cursor
         .map(|id| {
@@ -2465,19 +2487,29 @@ fn finance_cases_tx(
         })
         .transpose()?;
     let mut statement = conn
-        .prepare(
-            "SELECT id, code, object_kind, object_id, status, detail_code, created_at, resolved_at
-             FROM market_finance_reconciliation_cases
-             WHERE status = 'open'
-               AND (?1 IS NULL OR created_at < ?1 OR (created_at = ?1 AND id < ?2))
-             ORDER BY created_at DESC, id DESC LIMIT 51",
-        )
+        .prepare(&format!(
+            "WITH page AS MATERIALIZED (
+                SELECT id, code, object_kind, object_id, status, detail_code, created_at, resolved_at
+                FROM market_finance_reconciliation_cases
+                WHERE status = 'open' AND (?3 IS NULL OR code=?3)
+                  AND (?1 IS NULL OR created_at < ?1 OR (created_at = ?1 AND id < ?2))
+                ORDER BY created_at DESC, id DESC LIMIT 51
+             ), people AS MATERIALIZED ({})
+             SELECT page.*, (SELECT json_group_array(email_normalized) FROM (
+                 SELECT DISTINCT u.email_normalized FROM people p JOIN users u ON u.id=p.user_id
+                 WHERE p.case_id=page.id ORDER BY u.email_normalized LIMIT 2
+             )) FROM page ORDER BY created_at DESC, id DESC",
+            crate::market_reconcile::page_people_sql()
+        ))
         .map_err(db_error("prepare market finance cases"))?;
     let mut items = statement
-        .query_map(params![cursor_at, cursor], |row| {
+        .query_map(params![cursor_at, cursor, code], |row| {
+            let code = row.get::<_, String>(1)?;
             Ok(FinanceCaseView {
                 id: row.get(0)?,
-                code: row.get(1)?,
+                critical: crate::market_reconcile::is_critical(&code),
+                code,
+                user_emails: serde_json::from_str(&row.get::<_, String>(8)?).unwrap_or_default(),
                 object_kind: row.get(2)?,
                 object_id: row.get(3)?,
                 status: row.get(4)?,
@@ -2501,6 +2533,15 @@ struct ResolveFinanceCaseRequest {
     reason_code: String,
 }
 
+fn require_case_owner(owner: bool) -> Result<(), AppError> {
+    if !owner {
+        return Err(AppError::Forbidden(
+            "only the Router owner may close a critical finance case".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn resolve_finance_case(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -2515,10 +2556,8 @@ async fn resolve_finance_case(
         .map_err(db_error("begin finance case resolution"))?;
     crate::market_finance_auth::require_live_session_tx(&tx, &actor, &now())?;
     ensure_general_case_can_resolve_tx(&tx, &id)?;
-    if !owner && crate::market_reconcile::case_is_critical_tx(&tx, &id)? {
-        return Err(AppError::Forbidden(
-            "only the Router owner may close a critical finance case".into(),
-        ));
+    if crate::market_reconcile::case_is_critical_tx(&tx, &id)? {
+        require_case_owner(owner)?;
     }
     crate::market_reconcile::resolve_case_tx(
         &tx,
@@ -2527,6 +2566,7 @@ async fn resolve_finance_case(
         &request.reason_code,
         &now(),
     )?;
+    crate::market_reconcile::sync_hold_notices_tx(&tx, &now())?;
     tx.commit()
         .map_err(db_error("commit finance case resolution"))?;
     Ok((no_store(), Json(serde_json::json!({ "ok": true }))))
@@ -8059,6 +8099,27 @@ pub async fn run_service(
     Ok(())
 }
 
+fn report_finance_audit_tx(conn: &Connection, findings: usize, time: &str) -> Result<(), AppError> {
+    let recovered = crate::market_reconcile::recovered_case_count_tx(conn, time)?;
+    if findings == 0 {
+        return Ok(());
+    }
+    let summary = crate::market_reconcile::case_summary_tx(conn)?;
+    enqueue_owner_signal_tx(
+        conn,
+        "finance_audit_mismatch",
+        "finance_control",
+        "1",
+        serde_json::json!({
+            "findings": findings, "openCases": summary.open_cases,
+            "heldAccounts": summary.held_accounts, "siteWide": summary.site_wide,
+            "recovered": recovered,
+            "summary": format!("{} open mismatches, {} accounts on hold", summary.open_cases, summary.held_accounts),
+        }),
+        time,
+    )
+}
+
 async fn run_finance_audit(state: &ServerState) {
     let result = {
         let conn = state.store.conn.lock().await;
@@ -8066,17 +8127,9 @@ async fn run_finance_audit(state: &ServerState) {
             .map_err(db_error("begin market finance audit"))
             .and_then(|tx| {
                 crate::market_wallet_transfers::prune_unused_tx(&tx, Utc::now())?;
-                let findings = crate::market_reconcile::audit_finance_tx(&tx, &now())?;
-                if findings > 0 {
-                    enqueue_owner_signal_tx(
-                        &tx,
-                        "finance_audit_mismatch",
-                        "finance_control",
-                        "1",
-                        serde_json::json!({ "findings": findings }),
-                        &now(),
-                    )?;
-                }
+                let time = now();
+                let findings = crate::market_reconcile::audit_finance_tx(&tx, &time)?;
+                report_finance_audit_tx(&tx, findings, &time)?;
                 tx.commit()
                     .map_err(db_error("commit market finance audit"))?;
                 Ok(findings)
@@ -11714,6 +11767,48 @@ mod tests {
     }
 
     #[test]
+    fn finance_summary_and_alert_include_older_cases_and_only_the_owner_can_recheck() {
+        let conn = memory();
+        assert!(matches!(
+            require_case_owner(false),
+            Err(AppError::Forbidden(_))
+        ));
+        require_case_owner(true).unwrap();
+        crate::market_finance_auth::test_session(&conn, "customer");
+        conn.execute("INSERT INTO market_wallet_accounts(user_id,created_at,updated_at) VALUES('customer','2026-12-01','2026-12-01')",[]).unwrap();
+        for (code, kind, date) in [
+            ("wallet_projection_mismatch", "wallet", "2026-12-01"),
+            ("provider_liability_mismatch", "provider", "2026-12-02"),
+        ] {
+            crate::market_reconcile::case_tx(&conn, code, kind, "customer", date).unwrap();
+        }
+        let page = finance_cases_tx(&conn, None, Some("wallet_projection_mismatch")).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0].critical);
+        assert_eq!(page.items[0].user_emails, ["customer@example.test"]);
+        assert_eq!(
+            serde_json::to_value(
+                crate::market_reconcile::finance_hold_tx(&conn, "customer").unwrap()
+            )
+            .unwrap()["sinceAt"],
+            "2026-12-01"
+        );
+        report_finance_audit_tx(&conn, 1, &now()).unwrap();
+        let raw: String = conn.query_row("SELECT details_json FROM operator_alert_signal_outbox WHERE kind='market_finance_audit_mismatch'",[],|r|r.get(0)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            serde_json::json!({
+                "findings":1,"openCases":2,"heldAccounts":1,"siteWide":false,"recovered":1,
+                "summary":"2 open mismatches, 1 accounts on hold"
+            })
+        );
+        assert_eq!(
+            crate::market_reconcile::critical_case_count_tx(&conn).unwrap(),
+            2
+        );
+    }
+
+    #[test]
     fn finance_case_pages_do_not_hide_cases_after_the_first_fifty() {
         let conn = memory();
         for index in 0..56 {
@@ -11726,7 +11821,7 @@ mod tests {
             )
             .unwrap();
         }
-        let first = finance_cases_tx(&conn, None).unwrap();
+        let first = finance_cases_tx(&conn, None, None).unwrap();
         assert_eq!(first.items.len(), 50);
         crate::market_reconcile::resolve_case_tx(
             &conn,
@@ -11736,7 +11831,7 @@ mod tests {
             &now(),
         )
         .unwrap();
-        let second = finance_cases_tx(&conn, first.next_cursor.as_deref()).unwrap();
+        let second = finance_cases_tx(&conn, first.next_cursor.as_deref(), None).unwrap();
         assert_eq!(second.items.len(), 6);
         assert!(second.next_cursor.is_none());
         let ids = first
@@ -11746,7 +11841,7 @@ mod tests {
             .map(|item| item.id.as_str())
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(ids.len(), 56);
-        assert!(finance_cases_tx(&conn, Some("unknown-cursor")).is_err());
+        assert!(finance_cases_tx(&conn, Some("unknown-cursor"), None).is_err());
     }
 
     #[test]

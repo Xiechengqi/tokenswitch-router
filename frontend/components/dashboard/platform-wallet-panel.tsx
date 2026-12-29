@@ -7,6 +7,7 @@
  * Security, limits and corrections are fixed rules enforced by the server;
  * nothing here asks people to manage them. */
 
+import { FinanceHoldNotice } from "@/components/market/market-wallet-balance-provider";
 import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -221,6 +222,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
         )}
       />
 
+      <FinanceHoldNotice />
       {showReturned || returnPath || showErrand ? (
         <div role="status" aria-live="polite" className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm">
           {showReturned ? (

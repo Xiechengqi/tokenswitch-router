@@ -337,6 +337,7 @@ pub(super) enum Limit {
     BuyerIncoming,
     OrderSlots,
     Attempts,
+    AccountHold,
     Unavailable,
 }
 impl Limit {
@@ -351,6 +352,7 @@ impl Limit {
             Self::BuyerIncoming => "buyerIncoming",
             Self::OrderSlots => "orderSlots",
             Self::Attempts => "attempts",
+            Self::AccountHold => "accountHold",
             Self::Unavailable => "unavailable",
         }
     }
@@ -376,6 +378,7 @@ impl Limit {
             ),
             Self::OrderSlots => conflict("Too many unfinished purchases"),
             Self::Attempts => AppError::TooManyRequests("Too many purchase attempts".into()),
+            Self::AccountHold => crate::market_reconcile::finance_hold_error(),
             Self::Unavailable => conflict("This listing is temporarily unavailable"),
         }
     }

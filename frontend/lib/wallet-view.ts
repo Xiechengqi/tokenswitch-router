@@ -1,4 +1,4 @@
-import type { MarketWalletTopup } from "@/lib/market-wallet-api";
+import type { MarketWallet, MarketWalletTopup } from "@/lib/market-wallet-api";
 
 /** A top-up that still needs the buyer or is still being confirmed. Stopped
  * top-ups stay out of the way: a late payment still credits on its own. */
@@ -14,4 +14,15 @@ export function unitsToDollarInput(raw: string) {
   try { units = BigInt(raw); } catch { /* invalid input is zero */ }
   const cents = units / 86_400n;
   return `${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")}`;
+}
+
+export function financeHoldKey(hold: MarketWallet["financeHold"]) {
+  if (!hold) return null;
+  if (hold.siteWide) return "marketWallet.hold.siteWide";
+  return hold.earningsOnly ? "marketWallet.hold.earnings" : "marketWallet.hold.account";
+}
+
+export function upcomingStatus(firstShortfallMs: number | null, held: boolean) {
+  if (firstShortfallMs != null) return { key: "marketWallet.upcoming.short", showTopup: !held } as const;
+  return { key: held ? "marketWallet.upcoming.held" : "marketWallet.upcoming.covered", showTopup: false } as const;
 }

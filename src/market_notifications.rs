@@ -396,6 +396,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Provider 平台服务费已更新",
     },
     NotificationKind {
+        kind: "finance_hold",
+        mandatory: true,
+        subject_en: "Account review",
+        subject_zh: "账户核对",
+    },
+    NotificationKind {
         kind: "wallet_transfer_sent",
         mandatory: true,
         subject_en: "Balance sent",
@@ -1560,6 +1566,28 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "finance_hold" => Some(if p["state"] == "ended" {
+            LocalizedCopy {
+                title_zh: "核对完成，账户已恢复".into(),
+                title_en: "Review complete, account restored".into(),
+                zh: "现在付款、收款和续租都恢复正常。".into(),
+                en: "Payments, earnings and renewals are back to normal.".into(),
+            }
+        } else if p["state"] == "earnings" {
+            LocalizedCopy {
+                title_zh: "你的收入正在核对账目".into(),
+                title_en: "We’re checking your earnings".into(),
+                zh: "正在核对你的一笔收入，金额不会变。核对期间收入不会转入余额，Share、Client 和 Token 暂停卖出，买家也不能续租。充值、转账和购买不受影响。核对完会通知你。".into(),
+                en: "We’re checking some of your earnings. The amount won’t change. Until we finish, earnings won’t be added to your balance, your Share, Client and Token listings can’t be sold, and renters can’t renew. Top-ups, transfers and purchases still work. We’ll let you know when the check is complete.".into(),
+            }
+        } else {
+            LocalizedCopy {
+                title_zh: "你的账户正在核对账目".into(),
+                title_en: "We’re checking your account".into(),
+                zh: "正在核对你账户的一笔账目，余额不会变。核对期间不能充值、转账、买卖卡密、使用 Token 市场，也不能新租或续租。已经付过的租期照常使用。不用充值，核对完会通知你。".into(),
+                en: "We’re checking a transaction on your account. Your balance won’t change. Top-ups, transfers, voucher purchases and sales, Token Market access, new rentals and renewals are paused. Paid rental periods continue as usual. No top-up is needed. We’ll let you know when the check is complete.".into(),
+            }
+        }),
         "share_daily_claim" | "token_claim" => claim_copy(p),
         "usage_high" => Some(crate::token_market::usage_check::copy(p)),
         "secret_exposed" => Some(crate::secret_protection::copy(p)),
@@ -2257,6 +2285,34 @@ mod tests {
         assert!(voucher_seller_notice_current_tx(&c, &item).unwrap());
         let (_, text) = render(&item, "https://router.example");
         assert!(text.contains("已恢复"));
+    }
+
+    #[test]
+    fn mandatory_finance_hold_uses_wallet_and_state_copy_on_both_channels() {
+        assert!(kind("finance_hold").unwrap().mandatory);
+        for (state, title) in [
+            ("started", "你的账户正在核对账目"),
+            ("earnings", "你的收入正在核对账目"),
+            ("ended", "核对完成，账户已恢复"),
+        ] {
+            let item = Claimed {
+                id: state.into(),
+                recipient_user_id: "u".into(),
+                event_kind: "finance_hold".into(),
+                payload: json!({"state":state}),
+                attempts: 1,
+            };
+            assert_eq!(delivery::purpose(&item), Some("finance_hold"));
+            let dashboard = "https://example.test/";
+            let (_, telegram) = render(&item, dashboard);
+            let (_, text, html) = render_email(&item, dashboard);
+            for body in [telegram, text, html] {
+                assert!(
+                    body.contains(title) && body.contains("/account/wallet/"),
+                    "{state}"
+                );
+            }
+        }
     }
 
     #[test]

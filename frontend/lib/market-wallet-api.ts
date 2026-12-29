@@ -28,6 +28,8 @@ export type MarketWallet = {
   canTopup: boolean;
   hasWalletActivity: boolean;
   pendingVoucherOrders?: number;
+  /** `earningsOnly`: only the seller side is held; paying still works. */
+  financeHold?: { sinceAt: string; siteWide: boolean; earningsOnly: boolean } | null;
 };
 
 export type MarketWalletPage<T> = { items: T[]; nextCursor: string | null };
@@ -360,7 +362,17 @@ export type MarketServiceDispute = {
   resolvedAt: string | null;
 };
 
+export type MarketFinanceCaseSummary = {
+  openCases: number;
+  criticalCases: number;
+  heldAccounts: number;
+  siteWide: boolean;
+  groups: { code: string; critical: boolean; count: number; heldAccounts: number; siteWide: boolean }[];
+};
+
 export type MarketFinanceCase = {
+  critical: boolean;
+  userEmails: string[];
   id: string;
   code: string;
   objectKind: string;
@@ -619,8 +631,26 @@ export async function getMarketPaymentChannels() {
   );
 }
 
-export async function getMarketFinanceCases(cursor?: string) {
-  const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+export async function getMarketFinanceCaseSummary() {
+  return parseJson<MarketFinanceCaseSummary>(
+    await authFetch("/v1/admin/market-finance/cases/summary", { cache: "no-store" }),
+  );
+}
+
+export async function recheckMarketFinanceCases(cursor: string | null) {
+  return parseJson<{ checked: number; closed: number; nextCursor: string | null }>(
+    await authFetch("/v1/admin/market-finance/cases/recheck", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cursor }),
+    }),
+  );
+}
+
+export async function getMarketFinanceCases(cursor?: string, code?: string) {
+  const params = new URLSearchParams();
+  if (cursor) params.set("cursor", cursor);
+  if (code) params.set("code", code);
+  const query = params.size ? `?${params}` : "";
   return parseJson<MarketWalletPage<MarketFinanceCase>>(
     await authFetch(`/v1/admin/market-finance/cases${query}`, { cache: "no-store" }),
   );
@@ -768,19 +798,6 @@ export async function rewrapMarketPaymentChannelSecrets() {
 
 // ---------------------------------------------------------------------------
 // Owner finance console
-
-export const MARKET_CRITICAL_CASE_CODES = [
-  "wallet_projection_mismatch", "provider_liability_mismatch", "period_unfulfilled_mismatch",
-  "voucher_card_mismatch", "voucher_order_mismatch", "voucher_batch_mismatch", "voucher_export_mismatch", "voucher_orphan_journal",
-  "journal_unsealed", "credited_topup_missing_evidence", "paid_payout_missing_evidence",
-  "wallet_transfer_missing_evidence", "wallet_transfer_orphan_journal",
-  "commission_evidence_mismatch", "commission_orphan_journal",
-  "earning_conversion_missing_evidence", "earning_conversion_allocation_mismatch", "earning_conversion_orphan_journal",
-] as const;
-
-export function isCriticalMarketFinanceCase(code: string) {
-  return (MARKET_CRITICAL_CASE_CODES as readonly string[]).includes(code);
-}
 
 /** Owner audit reason codes: 3–64 characters of [A-Za-z0-9_-]. */
 export function validMarketReasonCode(value: string) {
@@ -932,7 +949,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "market_maintenance", "market_sold", "seller_income_week",
   "contract_terminating_soon", "contract_terminated", "refund_status", "dispute_resolved",
   "earnings_held", "earnings_released", "earnings_converted",
-  "wallet_transfer_sent", "wallet_transfer_received",
+  "finance_hold", "wallet_transfer_sent", "wallet_transfer_received",
   "wallet_transfer_pending", "wallet_transfer_cancelled",
   "commission_policy_changed",
   "client_termination_settled",

@@ -42,6 +42,7 @@ export const walletPolicyMessagesEn = {
     "Wallet credit {credit} · Maintenance fee {fee}",
   "walletPolicy.ownerReverseSplit":
     "Principal reversal {principal} · Fee reversal {fee}",
+  "marketNotifications.kind.finance_hold": "Account review",
   "marketNotifications.kind.wallet_transfer_sent": "Balance sent",
   "marketNotifications.kind.wallet_transfer_received": "Balance received",
   "walletAccess.openHelp":
@@ -63,7 +64,7 @@ export const walletPolicyMessagesEn = {
   "walletPolicy.enabled": "Allow sending balance",
   "walletPolicy.paused": "Pause new balance sends",
   "walletPolicy.transferScope": "Applies to sending balance and to voucher sales and exports. Limits are shared.",
-  "walletTransfer.financeHold": "Sending balance is on a financial hold. Contact the administrator.",
+  "walletTransfer.financeHold": "We’re checking your account, so you can’t send balance right now. Your balance is unchanged.",
   "walletPolicy.invalid":
     "Enter a fee from 0–100%, and positive send limits. The daily limit must cover the per-send limit.",
   "walletPolicy.saved": "Saved. New orders will use this policy.",
@@ -143,6 +144,7 @@ export const walletPolicyMessagesZh: Record<
   "marketNotifications.kind.commission_policy_changed": "Provider 平台服务费已更新",
   "walletPolicy.ownerCreditSplit": "余额到账 {credit} · 维护费 {fee}",
   "walletPolicy.ownerReverseSplit": "本金冲回 {principal} · 维护费冲回 {fee}",
+  "marketNotifications.kind.finance_hold": "账户核对",
   "marketNotifications.kind.wallet_transfer_sent": "余额已转出",
   "marketNotifications.kind.wallet_transfer_received": "余额已转入",
   "walletAccess.openHelp":
@@ -163,7 +165,7 @@ export const walletPolicyMessagesZh: Record<
   "walletPolicy.enabled": "允许余额转出",
   "walletPolicy.paused": "暂停新的余额转出",
   "walletPolicy.transferScope": "同时控制余额转出和卡密出售、导出，两者共享限额。",
-  "walletTransfer.financeHold": "余额转出受财务冻结限制，请联系管理员。",
+  "walletTransfer.financeHold": "你的账户正在核对账目，暂时不能转出。余额不变。",
   "walletPolicy.invalid":
     "维护费应为 0–100%，转出上限应大于零，且每日上限不低于单笔上限。",
   "walletPolicy.saved": "已保存，新订单将使用此设置。",

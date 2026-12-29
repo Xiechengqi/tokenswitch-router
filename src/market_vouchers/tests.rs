@@ -1888,6 +1888,27 @@ fn the_buyer_allowance_matches_what_an_order_may_take() {
 }
 
 #[test]
+fn checkout_distinguishes_own_hold_without_exposing_a_seller_hold() {
+    let (c, seller, buyer) = fixture(10_000);
+    let item = listing(&c, &seller, &issue(&c, &seller, 100));
+    for (id, reason) in [
+        (&seller.user_id, "unavailable"),
+        (&buyer.user_id, "accountHold"),
+    ] {
+        crate::market_reconcile::case_tx(&c, "wallet_projection_mismatch", "wallet", id, AT)
+            .unwrap();
+        let checkout = view(&c, &buyer, "buyLimit", &item, AT).unwrap();
+        assert_eq!(checkout["maxMinor"], 0);
+        assert_eq!(checkout["reason"], reason);
+        c.execute(
+            "UPDATE market_finance_reconciliation_cases SET status='resolved'",
+            [],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn checkout_and_buy_share_the_wallet_limits_of_both_parties() {
     let (c, seller, buyer) = fixture(10_000);
     let mut item = String::new();

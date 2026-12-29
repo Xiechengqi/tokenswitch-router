@@ -549,13 +549,15 @@ pub(super) fn get(
                 .storage()?
                 .ok_or_else(missing)?;
             let unavailable = (0, trust::Limit::Unavailable);
-            let (max, limit) = if !active || stock == 0 || seller == *user
+            let (max, limit) = if !unheld(c, user)? {
+                (0, trust::Limit::AccountHold)
+            } else if !active || stock == 0 || seller == *user
                 || (currency == "CNY" && Pricing::load(c, time)?.rate_micros.is_none())
             {
                 unavailable
             } else {
-                match listings::seller_open(c, &seller, time).and_then(|_| safe(c, user)) {
-                    Ok(()) => orders::purchase_allowance(c, resolvers, user, &seller, ip, time)?,
+                match listings::seller_open(c, &seller, time) {
+                    Ok(_) => orders::purchase_allowance(c, resolvers, user, &seller, ip, time)?,
                     Err(AppError::Forbidden(_) | AppError::Conflict(_)) => unavailable,
                     Err(e) if crate::market_reconcile::is_finance_hold(&e) => unavailable,
                     Err(e) => return Err(e),

@@ -554,7 +554,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         _ if client_action.is_some()
             || update_action.is_some()
             || refund
-            || item.event_kind == "market_maintenance" =>
+            || matches!(
+                item.event_kind.as_str(),
+                "market_maintenance" | "finance_hold"
+            ) =>
         {
             daily = super::bilingual(item).unwrap_or_default();
             (daily.0.as_str(), daily.1.as_str())

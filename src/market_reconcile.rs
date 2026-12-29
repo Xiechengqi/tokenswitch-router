@@ -148,84 +148,146 @@ pub(crate) fn is_finance_hold(error: &AppError) -> bool {
     error.code() == Some(FINANCE_HOLD_CODE)
 }
 
-// Expose the same predicates for set-based read models. Only the bound
-// subject varies. Keep single-scope writes on their short-circuit path.
-fn scope_checks(scope: FinanceScope<'_>) -> ([String; 5], Option<&str>) {
-    let predicate = match scope {
-        FinanceScope::User(_) => "(t.buyer_user_id=?1 OR t.provider_user_id=?1)",
-        FinanceScope::Provider(_) => "t.provider_user_id=?1",
-        FinanceScope::Contract(_) => "t.contract_id=?1",
-        #[cfg(test)]
-        FinanceScope::Payouts => "0",
-    };
-    let termination = |market: &str| {
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
-         JOIN {market}_market_terminations t ON t.id=c.object_id WHERE c.status='open'
-         AND c.code='{market}_termination_evidence_mismatch' AND {predicate} AND ?1 IS NOT NULL)"
+// Every column identifies a person blocked by this case. Use the same joins
+// for the write guard, the wallet and the owner/notification read models.
+#[derive(Clone, Copy)]
+enum Role {
+    User,
+    Provider,
+    Both,
+}
+
+type Rule = (&'static str, &'static str, &'static [(&'static str, Role)]);
+
+const ACCOUNT_RULES: &[Rule] = {
+    use Role::*;
+    const PARTIES: &[(&str, Role)] = &[("t.buyer_user_id", User), ("t.provider_user_id", Both)];
+    const TRANSFERS: &[(&str, Role)] = &[("t.sender_user_id", User), ("t.recipient_user_id", User)];
+    #[rustfmt::skip]
+    const RULES: &[Rule] = &[
+        ("wallet_projection_mismatch", "", &[("c.object_id", User)]),
+        ("provider_liability_mismatch", "", &[("c.object_id", Provider)]),
+        ("credited_topup_missing_evidence", "JOIN market_topup_orders t ON t.id=c.object_id", &[("t.user_id", User)]),
+        ("wallet_transfer_missing_evidence", "JOIN market_wallet_transfers t ON t.id=c.object_id", TRANSFERS),
+        ("wallet_pending_transfer_mismatch", "JOIN market_wallet_pending_transfers t ON t.id=c.object_id", TRANSFERS),
+        ("wallet_transfer_return_missing_evidence", "JOIN market_transfer_returns r ON r.id=c.object_id JOIN market_wallet_transfers t ON t.id=r.transfer_id", TRANSFERS),
+        ("financial_request_proof_invalid", "JOIN market_financial_request_proofs t ON t.id=c.object_id", &[("t.user_id", User)]),
+        ("voucher_card_mismatch", "JOIN market_voucher_cards v ON v.id=c.object_id JOIN market_voucher_batches b ON b.id=v.batch_id",
+            &[("v.holder", User), ("v.redeemed_by", User), ("v.redeemed_from", User), ("b.issuer", User)]),
+        ("voucher_order_mismatch", "JOIN market_voucher_orders t ON t.id=c.object_id", &[("t.buyer", User), ("t.seller", User)]),
+        ("voucher_batch_mismatch", "JOIN market_voucher_batches t ON t.id=c.object_id", &[("t.issuer", User)]),
+        ("voucher_export_mismatch", "JOIN market_voucher_exports t ON t.id=c.object_id", &[("t.holder", User)]),
+        ("commission_evidence_mismatch", "JOIN market_provider_earning_lots t ON t.id=c.object_id", &[("t.provider_user_id", Provider)]),
+        ("earning_conversion_allocation_mismatch", "JOIN market_provider_earning_lots t ON t.id=c.object_id", &[("t.provider_user_id", Both)]),
+        ("earning_conversion_missing_evidence", "JOIN market_earning_wallet_conversions v ON v.id=c.object_id
+             LEFT JOIN market_earning_conversion_allocations a ON a.conversion_id=v.id
+             LEFT JOIN market_provider_earning_lots l ON l.id=a.earning_lot_id", &[("v.user_id", Both), ("l.provider_user_id", Both)]),
+        ("token_order_mismatch", "JOIN token_market_orders t ON t.id=c.object_id", &[("t.buyer", Both), ("t.seller", Both)]),
+        ("share_daily_mismatch", "JOIN share_daily_lots t ON t.id=c.object_id", &[("t.buyer_user_id", Both), ("t.provider_user_id", Both)]),
+        ("share_daily_mismatch", "JOIN share_daily_pool_members m ON m.id=c.object_id JOIN share_daily_pools p ON p.id=m.pool_id",
+            &[("m.buyer_user_id", Both), ("p.provider_user_id", Both)]),
+        ("client_termination_evidence_mismatch", "JOIN client_market_terminations t ON t.id=c.object_id", PARTIES),
+        ("share_termination_evidence_mismatch", "JOIN share_market_terminations t ON t.id=c.object_id", PARTIES),
+        ("share_addon_mismatch", "JOIN share_addon_orders o ON o.id=c.object_id JOIN market_platform_contracts t ON t.id=o.contract_id", PARTIES),
+    ];
+    RULES
+};
+
+impl Role {
+    fn includes(self, other: Role) -> bool {
+        !matches!(
+            (self, other),
+            (Role::User, Role::Provider) | (Role::Provider, Role::User)
         )
-    };
-    let addon = format!(
-        "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
-           JOIN share_addon_orders o ON o.id=c.object_id
-           JOIN (SELECT id AS contract_id,buyer_user_id,provider_user_id FROM market_platform_contracts) t ON t.contract_id=o.contract_id
-           WHERE c.status='open' AND c.code='share_addon_mismatch' AND {predicate} AND ?1 IS NOT NULL)");
-    let token = match scope {
-        FinanceScope::User(_) | FinanceScope::Provider(_) => "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN token_market_orders o ON o.id=c.object_id
-            WHERE c.status='open' AND c.code='token_order_mismatch' AND (o.buyer=?1 OR o.seller=?1))
-             OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_daily_lots l ON l.id=c.object_id
-            WHERE c.status='open' AND c.code='share_daily_mismatch' AND (l.buyer_user_id=?1 OR l.provider_user_id=?1))
-             OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_daily_pool_members m ON m.id=c.object_id
-             JOIN share_daily_pools p ON p.id=m.pool_id
-            WHERE c.status='open' AND c.code='share_daily_mismatch' AND (m.buyer_user_id=?1 OR p.provider_user_id=?1))",
-        _=>""
-    };
-    let (sql, subject): (&str, Option<&str>) = match scope {
-        FinanceScope::User(user) => (
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
-             WHERE c.status = 'open' AND (
-                 (c.code = 'wallet_projection_mismatch' AND c.object_id = ?1)
-                 OR (c.code = 'credited_topup_missing_evidence' AND c.object_id IN
-                     (SELECT id FROM market_topup_orders WHERE user_id = ?1))
-                 OR (c.code = 'wallet_transfer_missing_evidence' AND c.object_id IN
-                     (SELECT id FROM market_wallet_transfers
-                      WHERE sender_user_id = ?1 OR recipient_user_id = ?1))
-                 OR (c.code = 'wallet_transfer_return_missing_evidence' AND c.object_id IN
-                     (SELECT r.id FROM market_transfer_returns r JOIN market_wallet_transfers t ON t.id=r.transfer_id WHERE t.sender_user_id=?1 OR t.recipient_user_id=?1))
-                 OR (c.code = 'wallet_pending_transfer_mismatch' AND c.object_id IN
-                     (SELECT id FROM market_wallet_pending_transfers WHERE sender_user_id = ?1 OR recipient_user_id = ?1))
-                 OR (c.code = 'financial_request_proof_invalid' AND c.object_id IN
-                     (SELECT id FROM market_financial_request_proofs WHERE user_id=?1))
-                 OR (c.code='voucher_card_mismatch' AND EXISTS (SELECT 1 FROM market_voucher_cards v JOIN market_voucher_batches b ON b.id=v.batch_id WHERE v.id=c.object_id AND (v.holder=?1 OR v.redeemed_by=?1 OR v.redeemed_from=?1 OR b.issuer=?1)))
-                 OR (c.code='voucher_order_mismatch' AND c.object_id IN (SELECT id FROM market_voucher_orders WHERE buyer=?1 OR seller=?1))
-                 OR (c.code='voucher_batch_mismatch' AND c.object_id IN (SELECT id FROM market_voucher_batches WHERE issuer=?1))
-                 OR (c.code='voucher_export_mismatch' AND c.object_id IN (SELECT id FROM market_voucher_exports WHERE holder=?1))
-                 OR (c.code = 'earning_conversion_missing_evidence' AND EXISTS
-                     (SELECT 1 FROM market_earning_wallet_conversions v
-                      LEFT JOIN market_earning_conversion_allocations a ON a.conversion_id = v.id
-                      LEFT JOIN market_provider_earning_lots l ON l.id = a.earning_lot_id
-                      WHERE v.id=c.object_id AND (v.user_id = ?1 OR l.provider_user_id = ?1)))
-                 OR (c.code = 'earning_conversion_allocation_mismatch' AND c.object_id IN
-                     (SELECT id FROM market_provider_earning_lots WHERE provider_user_id = ?1))))",
-            Some(user),
-        ),
-        FinanceScope::Provider(provider) => (
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
-             WHERE c.status = 'open' AND c.code = 'provider_liability_mismatch'
-               AND c.object_id = ?1)
+    }
+}
+
+/// One row per held account, for lists and counts.
+fn account_cases_sql(source: &str, role: Role) -> String {
+    let mut selects = Vec::new();
+    for &(code, joins, columns) in ACCOUNT_RULES {
+        for &(column, applies) in columns {
+            if !role.includes(applies) {
+                continue;
+            }
+            selects.push(format!("SELECT c.id AS case_id, c.code, c.created_at, {column} AS user_id
+                FROM {source} c {joins} WHERE c.status='open' AND c.code='{code}' AND {column} IS NOT NULL"));
+        }
+    }
+    selects.join(" UNION ALL ")
+}
+
+/// The open cases that hold one account, bound as `?1`. It reads each case
+/// once however many people the case names; filtering `account_cases_sql` by
+/// user would read it once per person. `payments` is 0 when a case holds only
+/// the seller side.
+fn person_cases_sql(role: Role) -> String {
+    let mut selects = Vec::new();
+    for &(code, joins, columns) in ACCOUNT_RULES {
+        let columns_for = |role: Role| {
+            columns
+                .iter()
+                .filter(|(_, applies)| role.includes(*applies))
+                .map(|(column, _)| *column)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let people = columns_for(role);
+        if people.is_empty() {
+            continue;
+        }
+        let payers = columns_for(Role::User);
+        let payments = if payers.is_empty() {
+            "0".to_string()
+        } else {
+            format!("COALESCE(?1 IN ({payers}),0)")
+        };
+        selects.push(format!(
+            "SELECT c.created_at, {payments} AS payments
+                FROM {CASES} c {joins} WHERE c.status='open' AND c.code='{code}' AND ?1 IN ({people})"
+        ));
+    }
+    selects.join(" UNION ALL ")
+}
+
+const CASES: &str = "market_finance_reconciliation_cases";
+const GLOBAL_CODES: &[&str] = &[
+    "journal_unsealed",
+    "token_order_orphan_journal",
+    "share_daily_orphan_journal",
+    "wallet_transfer_return_orphan_journal",
+    "wallet_transfer_orphan_journal",
+    "commission_orphan_journal",
+    "earning_conversion_orphan_journal",
+    "voucher_orphan_journal",
+    "client_termination_orphan_journal",
+    "share_termination_orphan_journal",
+];
+
+fn global_cases_sql() -> String {
+    format!(
+        "SELECT created_at FROM {CASES} WHERE status='open' AND code IN ('{}')",
+        GLOBAL_CODES.join("','")
+    )
+}
+
+fn scope_checks(scope: FinanceScope<'_>) -> (String, Option<&str>) {
+    match scope {
+        FinanceScope::User(id) | FinanceScope::Provider(id) => {
+            let role = if matches!(scope, FinanceScope::User(_)) { Role::User } else { Role::Provider };
+            (format!("EXISTS({})", person_cases_sql(role)), Some(id))
+        }
+        FinanceScope::Contract(id) => (
+            "EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
+                JOIN client_market_terminations t ON t.id=c.object_id
+                WHERE c.status='open' AND c.code='client_termination_evidence_mismatch' AND t.contract_id=?1)
              OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
-                JOIN market_provider_earning_lots l ON l.id = c.object_id
-                WHERE c.status = 'open' AND c.code IN ('commission_evidence_mismatch','earning_conversion_allocation_mismatch') AND l.provider_user_id = ?1)
-             OR EXISTS (SELECT 1 FROM market_finance_reconciliation_cases c
-                WHERE c.status = 'open' AND c.code = 'earning_conversion_missing_evidence'
-                 AND EXISTS (SELECT 1 FROM market_earning_wallet_conversions v
-                   LEFT JOIN market_earning_conversion_allocations a ON a.conversion_id = v.id
-                   LEFT JOIN market_provider_earning_lots l ON l.id = a.earning_lot_id
-                   WHERE v.id=c.object_id AND (v.user_id = ?1 OR l.provider_user_id = ?1)))",
-            Some(provider),
-        ),
-        FinanceScope::Contract(contract) => (
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
+                JOIN share_market_terminations t ON t.id=c.object_id
+                WHERE c.status='open' AND c.code='share_termination_evidence_mismatch' AND t.contract_id=?1)
+             OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
+                JOIN share_addon_orders o ON o.id=c.object_id JOIN market_platform_contracts t ON t.id=o.contract_id
+                WHERE c.status='open' AND c.code='share_addon_mismatch' AND t.id=?1)
+             OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
              WHERE c.status = 'open' AND c.code = 'period_unfulfilled_mismatch'
                AND c.object_id IN (SELECT id FROM market_platform_periods WHERE contract_id = ?1))
              OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
@@ -236,52 +298,28 @@ fn scope_checks(scope: FinanceScope<'_>) -> ([String; 5], Option<&str>) {
                 JOIN market_earning_conversion_allocations a ON a.conversion_id = c.object_id
                 JOIN market_provider_earning_lots l ON l.id = a.earning_lot_id
                 JOIN market_delivery_slices d ON d.id = l.delivery_slice_id
-                WHERE c.status = 'open' AND c.code = 'earning_conversion_missing_evidence' AND d.contract_id = ?1)",
-            Some(contract),
+                WHERE c.status = 'open' AND c.code = 'earning_conversion_missing_evidence' AND d.contract_id = ?1)".into(),
+            Some(id),
         ),
         #[cfg(test)]
         FinanceScope::Payouts => (
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
-             WHERE c.status = 'open' AND c.code = 'paid_payout_missing_evidence'
-               AND ?1 IS NULL)",
+            "EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
+             WHERE c.status='open' AND c.code='paid_payout_missing_evidence' AND ?1 IS NULL)".into(),
             None,
         ),
-    };
-    (
-        [
-            termination("client"),
-            termination("share"),
-            addon,
-            token.into(),
-            sql.into(),
-        ],
-        subject,
-    )
+    }
 }
 
 fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, AppError> {
-    let (checks, subject) = scope_checks(scope);
-    for sql in checks {
-        if !sql.is_empty()
-            && conn
-                .query_row(&sql, params![subject], |r| r.get::<_, bool>(0))
-                .map_err(db_error("check scoped finance hold"))?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let (sql, subject) = scope_checks(scope);
+    conn.query_row(&format!("SELECT {sql}"), params![subject], |r| r.get(0))
+        .map_err(db_error("check scoped finance hold"))
 }
 
 /// Column expressions here must be static SQL, never an account supplied by a caller.
 pub(crate) fn scope_blocked_sql(scope: FinanceScope<'static>) -> String {
-    let (checks, column) = scope_checks(scope);
-    checks
-        .iter()
-        .filter_map(|s| s.strip_prefix("SELECT "))
-        .collect::<Vec<_>>()
-        .join(" OR ")
-        .replace("?1", column.unwrap())
+    let (sql, column) = scope_checks(scope);
+    sql.replace("?1", column.unwrap())
 }
 
 /// Reject a new financial write when a critical case freezes one of its
@@ -292,8 +330,7 @@ pub(crate) fn ensure_finance_scopes_safe_tx(
 ) -> Result<(), AppError> {
     let global: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases
-             WHERE status = 'open' AND code IN ('journal_unsealed','token_order_orphan_journal','share_daily_orphan_journal', 'wallet_transfer_return_orphan_journal', 'wallet_transfer_orphan_journal', 'commission_orphan_journal', 'earning_conversion_orphan_journal', 'voucher_orphan_journal','client_termination_orphan_journal','share_termination_orphan_journal'))",
+            &format!("SELECT EXISTS({})", global_cases_sql()),
             [],
             |row| row.get(0),
         )
@@ -306,14 +343,18 @@ pub(crate) fn ensure_finance_scopes_safe_tx(
         blocked = scope_blocked_tx(conn, *scope)?;
     }
     if blocked {
-        return Err(AppError::Coded {
-            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            code: FINANCE_HOLD_CODE,
-            message: "market finance reconciliation is required".into(),
-            details: serde_json::json!({}),
-        });
+        return Err(finance_hold_error());
     }
     Ok(())
+}
+
+pub(crate) fn finance_hold_error() -> AppError {
+    AppError::Coded {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            code: FINANCE_HOLD_CODE,
+            message: "Payments are paused while we check the records. Your balance is unchanged. No top-up is needed.".into(),
+            details: serde_json::json!({}),
+        }
 }
 
 /// Scopes of one platform contract: its buyer, Provider and periods.
@@ -338,14 +379,201 @@ pub(crate) fn ensure_contract_finance_safe_tx(
     )
 }
 
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FinanceHold {
+    since_at: String,
+    site_wide: bool,
+    /// Only the seller side is held: earnings and renting out stop, while
+    /// top-ups, transfers and purchases still work.
+    earnings_only: bool,
+}
+
+pub(crate) fn finance_hold_tx(
+    conn: &Connection,
+    user: &str,
+) -> Result<Option<FinanceHold>, AppError> {
+    let sql = format!(
+        "SELECT MIN(created_at), MAX(site_wide), MAX(payments)=0 FROM (
+        SELECT created_at, 1 AS site_wide, 1 AS payments FROM ({})
+        UNION ALL SELECT created_at, 0, payments FROM ({})
+    ) HAVING COUNT(*)>0",
+        global_cases_sql(),
+        person_cases_sql(Role::Both)
+    );
+    conn.query_row(&sql, params![user], |r| {
+        Ok(FinanceHold {
+            since_at: r.get(0)?,
+            site_wide: r.get(1)?,
+            earnings_only: r.get(2)?,
+        })
+    })
+    .optional()
+    .map_err(db_error("read wallet finance hold"))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaseGroup {
+    code: String,
+    critical: bool,
+    count: i64,
+    held_accounts: i64,
+    site_wide: bool,
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CaseSummary {
+    pub open_cases: i64,
+    pub critical_cases: i64,
+    pub held_accounts: i64,
+    pub site_wide: bool,
+    groups: Vec<CaseGroup>,
+}
+
+pub(crate) fn is_critical(code: &str) -> bool {
+    CRITICAL_CODES.contains(&code)
+}
+
+pub(crate) fn case_summary_tx(conn: &Connection) -> Result<CaseSummary, AppError> {
+    let sql = format!("WITH affected AS MATERIALIZED ({}),
+        counts AS (SELECT code, COUNT(*) AS n FROM {CASES} WHERE status='open' GROUP BY code),
+        people AS (SELECT code, COUNT(DISTINCT user_id) AS n FROM affected GROUP BY code)
+        SELECT counts.code, counts.n, COALESCE(people.n,0), (SELECT COUNT(DISTINCT user_id) FROM affected)
+        FROM counts LEFT JOIN people USING(code) ORDER BY counts.n DESC, counts.code",
+        account_cases_sql(CASES, Role::Both));
+    let mut statement = conn.prepare(&sql)?;
+    let mut summary = CaseSummary::default();
+    for row in statement.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get(2)?,
+            r.get(3)?,
+        ))
+    })? {
+        let (code, count, held_accounts, total) = row?;
+        let critical = is_critical(&code);
+        let site_wide = GLOBAL_CODES.contains(&code.as_str());
+        summary.open_cases += count;
+        if critical {
+            summary.critical_cases += count;
+        }
+        summary.site_wide |= site_wide;
+        summary.held_accounts = total;
+        summary.groups.push(CaseGroup {
+            code,
+            critical,
+            count,
+            held_accounts,
+            site_wide,
+        });
+    }
+    if summary.site_wide {
+        summary.held_accounts = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        for group in &mut summary.groups {
+            if group.site_wide {
+                group.held_accounts = summary.held_accounts;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+// Only the current page needs addresses. A related party (e.g. the buyer
+// on a period-only case) isn't necessarily subject to an account hold.
+pub(crate) fn page_people_sql() -> String {
+    format!("SELECT case_id,user_id FROM ({})
+        UNION SELECT c.id,t.user_id FROM page c JOIN market_topup_orders t ON t.id=c.object_id WHERE c.object_kind='topup'
+        UNION SELECT c.id,p.provider_user_id FROM page c JOIN market_payout_requests p ON p.id=c.object_id WHERE c.object_kind='provider_withdrawal'
+        UNION SELECT c.id,p.user_id FROM page c JOIN market_buyer_refund_requests p ON p.id=c.object_id WHERE c.object_kind='buyer_refund'
+        UNION SELECT c.id,u.value FROM page c LEFT JOIN market_platform_periods p ON c.object_kind='period' AND p.id=c.object_id
+          JOIN market_platform_contracts t ON t.id=CASE WHEN c.object_kind='platform_contract' THEN c.object_id ELSE p.contract_id END
+          JOIN json_each(json_array(t.buyer_user_id,t.provider_user_id)) u
+        UNION SELECT c.id,c.object_id FROM page c WHERE c.object_kind IN ('wallet','provider','user')
+        UNION SELECT c.id,l.provider_user_id FROM page c JOIN market_provider_earning_lots l ON l.id=c.object_id WHERE c.object_kind='earning_lot'",
+        account_cases_sql("page", Role::Both))
+}
+
+// Compare states, not individual cases. Keep the first case as the reference
+// through the end of the hold even if that case is resolved before the others.
+// `earnings` is a hold on the seller side only. It is followed by `started` if
+// payments stop too; easing back to `earnings` isn't worth another message.
+pub(crate) fn sync_hold_notices_tx(conn: &Connection, now: &str) -> Result<(), AppError> {
+    if conn.query_row(&format!("SELECT EXISTS({})", global_cases_sql()), [], |r| {
+        r.get::<_, bool>(0)
+    })? {
+        return Ok(());
+    }
+    let sql = format!("WITH held AS (
+            SELECT user_id, MIN(case_id) AS case_id, MAX(payments) AS payments FROM (
+                SELECT user_id, case_id, 1 AS payments FROM ({})
+                UNION ALL SELECT user_id, case_id, 0 FROM ({})
+            ) GROUP BY user_id
+        ), latest AS (
+            SELECT recipient_user_id AS user_id, object_id AS case_id, json_extract(payload_json,'$.state') AS state,
+                   ROW_NUMBER() OVER (PARTITION BY recipient_user_id ORDER BY rowid DESC) AS rn
+            FROM market_notification_outbox WHERE event_kind='finance_hold'
+        ), notified AS (SELECT user_id,case_id,state FROM latest WHERE rn=1 AND state!='ended')
+        SELECT h.user_id,h.case_id,CASE WHEN h.payments THEN 'started' ELSE 'earnings' END
+        FROM held h LEFT JOIN notified n USING(user_id) WHERE n.user_id IS NULL OR (h.payments AND n.state='earnings')
+        UNION ALL
+        SELECT n.user_id,n.case_id,'ended' FROM notified n LEFT JOIN held h USING(user_id) WHERE h.user_id IS NULL",
+        account_cases_sql(CASES, Role::User), account_cases_sql(CASES, Role::Provider));
+    let mut statement = conn.prepare(&sql)?;
+    let changes = statement
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<crate::db::Result<Vec<_>>>()?;
+    for (user, case_id, state) in changes {
+        crate::market_notifications::enqueue_user_notification_tx(
+            conn,
+            "buyer",
+            &user,
+            "finance_hold",
+            "finance_case",
+            &case_id,
+            &format!("finance_hold:{user}:{case_id}:{state}"),
+            serde_json::json!({"state":state}),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 fn critical_case_still_failed_tx(
     conn: &Connection,
     code: &str,
     object_kind: &str,
     object_id: &str,
 ) -> Result<bool, AppError> {
+    // A zero aggregate or an empty mismatch view cannot prove that a missing
+    // source was repaired. Other checks below require positive evidence.
+    let source = match (code, object_kind) {
+        (_, "journal") => Some("SELECT 1 FROM market_journal_transactions WHERE id=?1"),
+        ("wallet_projection_mismatch", "wallet") => Some("SELECT 1 FROM market_wallet_accounts WHERE user_id=?1"),
+        ("provider_liability_mismatch", "provider") => Some("SELECT 1 FROM market_provider_earning_lots WHERE provider_user_id=?1
+            UNION ALL SELECT 1 FROM client_termination_compensations WHERE provider_user_id=?1
+            UNION ALL SELECT 1 FROM share_termination_income WHERE provider_user_id=?1
+            UNION ALL SELECT 1 FROM market_journal_postings WHERE subject_id=?1 AND account_kind IN ('provider_pending','provider_available','provider_held')"),
+        ("wallet_pending_transfer_mismatch", "wallet_transfer") => Some("SELECT 1 FROM market_wallet_pending_transfers WHERE id=?1"),
+        _ => None,
+    };
+    if let Some(sql) = source
+        && !conn.query_row(&format!("SELECT EXISTS({sql})"), params![object_id], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Ok(true);
+    }
     match (code, object_kind) {
-        (code, _) if code.starts_with("voucher_") => crate::market_vouchers::evidence_broken_tx(conn,code,object_id),
+        (code, kind) if code.starts_with("voucher_") && (code.strip_suffix("_mismatch") == Some(kind) || (code == "voucher_orphan_journal" && kind == "journal")) => crate::market_vouchers::evidence_broken_tx(conn,code,object_id),
         ("client_termination_evidence_mismatch","client_termination") => Ok(!crate::client_market_termination::evidence_valid_tx(conn,object_id)?),
         ("client_termination_orphan_journal","journal") => conn.query_row("SELECT EXISTS(SELECT 1 FROM market_journal_transactions j
             WHERE j.id=?1 AND j.source_kind IN ('client_termination','client_compensation')
@@ -713,6 +941,84 @@ pub(crate) fn fair_ids_tx(
     }
     conn.execute("INSERT INTO market_financial_audit_cursors(name,last_id,updated_at) VALUES(?1,?2,?3) ON CONFLICT(name) DO UPDATE SET last_id=excluded.last_id,updated_at=excluded.updated_at",params![name,ids.last().map(String::as_str).unwrap_or(""),time]).map_err(db_error("advance finance audit cursor"))?;
     Ok(ids)
+}
+
+fn recheck_candidates_sql() -> String {
+    format!(
+        "SELECT id FROM {CASES} WHERE status='open' AND object_kind!='topup'
+        AND code!='credited_topup_missing_evidence' AND code IN ('{}')",
+        CRITICAL_CODES.join("','")
+    )
+}
+
+pub(crate) fn recovered_case_count_tx(conn: &Connection, now: &str) -> Result<usize, AppError> {
+    let ids = fair_ids_tx(
+        conn,
+        "finance_recheck",
+        &recheck_candidates_sql(),
+        vec![],
+        now,
+    )?;
+    let mut recovered = 0;
+    for id in ids {
+        let result = conn.query_row(
+            "SELECT code,object_kind,object_id FROM market_finance_reconciliation_cases WHERE id=?1",
+            params![id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)));
+        if let Ok((code, kind, object)) = result
+            && matches!(
+                critical_case_still_failed_tx(conn, &code, &kind, &object),
+                Ok(false)
+            )
+        {
+            recovered += 1;
+        }
+    }
+    Ok(recovered)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecheckPage {
+    pub checked: usize,
+    pub closed: usize,
+    pub next_cursor: Option<String>,
+}
+
+pub(crate) fn recheck_page_tx(
+    conn: &Connection,
+    actor: &str,
+    after: &str,
+    started: &str,
+    now: &str,
+) -> Result<RecheckPage, AppError> {
+    let mut stmt = conn.prepare(&format!(
+        "{} AND id>?1 AND julianday(created_at)<=julianday(?2) ORDER BY id LIMIT 201",
+        recheck_candidates_sql()
+    ))?;
+    let mut ids = stmt
+        .query_map(params![after, started], |r| r.get::<_, String>(0))?
+        .collect::<crate::db::Result<Vec<_>>>()?;
+    let next_cursor = (ids.len() > 200).then(|| ids[199].clone());
+    ids.truncate(200);
+    let mut closed = 0;
+    for id in &ids {
+        // Resolution rechecks the evidence itself. A late failure (including
+        // the audit insert) must roll back the whole case, not the page.
+        conn.execute_batch("SAVEPOINT finance_case")?;
+        match resolve_case_tx(conn, id, actor, "rechecked_ok", now) {
+            Ok(()) => {
+                conn.execute_batch("RELEASE finance_case")?;
+                closed += 1;
+            }
+            Err(_) => conn.execute_batch("ROLLBACK TO finance_case; RELEASE finance_case")?,
+        }
+    }
+    sync_hold_notices_tx(conn, now)?;
+    Ok(RecheckPage {
+        checked: ids.len(),
+        closed,
+        next_cursor,
+    })
 }
 
 pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, AppError> {
@@ -1144,6 +1450,7 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
             )?;
         }
     }
+    sync_hold_notices_tx(conn, now)?;
     Ok(opened)
 }
 
@@ -1154,6 +1461,251 @@ mod tests {
     use crate::market_wallet::{
         Posting, capture_hold_tx, credit_verified_topup_tx, post_journal_tx, reserve_wallet_tx,
     };
+
+    const AT: &str = "2026-12-29T00:00:00Z";
+
+    #[test]
+    fn case_people_match_the_two_write_scopes_for_every_critical_code() {
+        let c = crate::test_support::database().unwrap();
+        // Isolate the join keys from the unrelated payment evidence and
+        // immutability constraints of each market. No real money operations.
+        c.execute_batch("
+            CREATE TEMP VIEW market_topup_orders AS SELECT 'b' id,'b' user_id;
+            CREATE TEMP VIEW market_wallet_transfers AS SELECT 'b' id,'b' sender_user_id,'s' recipient_user_id;
+            CREATE TEMP VIEW market_wallet_pending_transfers AS SELECT * FROM market_wallet_transfers;
+            CREATE TEMP VIEW market_transfer_returns AS SELECT 'b' id,'b' transfer_id;
+            CREATE TEMP VIEW market_financial_request_proofs AS SELECT 'b' id,'b' user_id;
+            CREATE TEMP VIEW market_voucher_batches AS SELECT 'b' id,'s' issuer;
+            CREATE TEMP VIEW market_voucher_cards AS SELECT 'b' id,'b' batch_id,'b' holder,'r' redeemed_by,'a' redeemed_from;
+            CREATE TEMP VIEW market_voucher_orders AS SELECT 'b' id,'b' buyer,'s' seller;
+            CREATE TEMP VIEW market_voucher_exports AS SELECT 'b' id,'b' holder;
+            CREATE TEMP VIEW market_provider_earning_lots AS SELECT 'b' id,'s' provider_user_id,'d' delivery_slice_id;
+            CREATE TEMP VIEW market_earning_wallet_conversions AS SELECT 'b' id,'b' user_id;
+            CREATE TEMP VIEW market_earning_conversion_allocations AS SELECT 'b' conversion_id,'b' earning_lot_id;
+            CREATE TEMP VIEW token_market_orders AS SELECT 'b' id,'b' buyer,'s' seller;
+            CREATE TEMP VIEW share_daily_lots AS SELECT 'b' id,'b' buyer_user_id,'s' provider_user_id;
+            CREATE TEMP VIEW share_daily_pool_members AS SELECT 'pool' id,'pool' pool_id,'a' buyer_user_id;
+            CREATE TEMP VIEW share_daily_pools AS SELECT 'pool' id,'r' provider_user_id;
+            CREATE TEMP VIEW market_platform_contracts AS SELECT * FROM share_daily_lots;
+            CREATE TEMP VIEW share_addon_orders AS SELECT 'b' id,'b' contract_id;
+            CREATE TEMP VIEW client_market_terminations AS SELECT *, 'c' contract_id FROM share_daily_lots;
+            CREATE TEMP VIEW share_market_terminations AS SELECT *, 'c' contract_id FROM share_daily_lots;
+            CREATE TEMP VIEW market_platform_periods AS SELECT 'b' id,'contract' contract_id;").unwrap();
+        for (code, object) in CRITICAL_CODES
+            .iter()
+            .map(|&code| (code, "b"))
+            .chain([("share_daily_mismatch", "pool")])
+        {
+            let (buyers, providers) = match code {
+                "wallet_projection_mismatch"
+                | "credited_topup_missing_evidence"
+                | "financial_request_proof_invalid"
+                | "voucher_export_mismatch" => ("b", ""),
+                "wallet_transfer_missing_evidence"
+                | "wallet_transfer_return_missing_evidence"
+                | "wallet_pending_transfer_mismatch"
+                | "voucher_order_mismatch" => ("bs", ""),
+                "voucher_card_mismatch" => ("bras", ""),
+                "voucher_batch_mismatch" => ("s", ""),
+                "provider_liability_mismatch" => ("", "b"),
+                "commission_evidence_mismatch" => ("", "s"),
+                "earning_conversion_allocation_mismatch" => ("s", "s"),
+                "share_daily_mismatch" if object == "pool" => ("ar", "ar"),
+                "share_daily_mismatch"
+                | "token_order_mismatch"
+                | "earning_conversion_missing_evidence" => ("bs", "bs"),
+                "share_addon_mismatch"
+                | "client_termination_evidence_mismatch"
+                | "share_termination_evidence_mismatch" => ("bs", "s"),
+                "paid_payout_missing_evidence" | "period_unfulfilled_mismatch" => ("", ""),
+                "journal_unsealed" => ("", ""),
+                _ if code.ends_with("_orphan_journal") => ("", ""),
+                _ => panic!("missing finance scope fixture for {code}"),
+            };
+            case_tx(&c, code, "fixture", object, AT).unwrap();
+            let global = code == "journal_unsealed" || code.ends_with("_orphan_journal");
+            let mut q = c
+                .prepare(&format!(
+                    "SELECT DISTINCT user_id FROM ({})",
+                    account_cases_sql(CASES, Role::Both)
+                ))
+                .unwrap();
+            let people = q
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<crate::db::Result<Vec<_>>>()
+                .unwrap();
+            for id in ["b", "a", "s", "r", "other"] {
+                let blocked = |scope| match ensure_finance_scopes_safe_tx(&c, &[scope]) {
+                    Ok(()) => false,
+                    Err(err) => {
+                        assert!(is_finance_hold(&err), "{code}: {err}");
+                        true
+                    }
+                };
+                let user = blocked(FinanceScope::User(id));
+                let provider = blocked(FinanceScope::Provider(id));
+                assert_eq!(
+                    (user, provider),
+                    (
+                        global || buyers.contains(id),
+                        global || providers.contains(id)
+                    ),
+                    "{code} {id}"
+                );
+                assert_eq!(
+                    people.iter().any(|p| p == id),
+                    !global && (user || provider),
+                    "{code} {id}"
+                );
+                let hold = finance_hold_tx(&c, id).unwrap();
+                assert_eq!(hold.is_some(), user || provider);
+                if let Some(hold) = hold {
+                    assert_eq!(hold.site_wide, global);
+                    assert_eq!(hold.earnings_only, provider && !user, "{code} {id}");
+                    assert_eq!(hold.since_at, AT);
+                }
+            }
+            if code == "period_unfulfilled_mismatch" {
+                assert!(is_finance_hold(
+                    &ensure_finance_scopes_safe_tx(&c, &[FinanceScope::Contract("contract")])
+                        .unwrap_err()
+                ));
+            }
+            c.execute("UPDATE market_finance_reconciliation_cases SET status='resolved' WHERE status='open'",[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn hold_notices_follow_transitions_and_wait_for_site_recovery() {
+        let c = crate::test_support::database().unwrap();
+        let open = |code| {
+            case_tx(&c, code, "fixture", "buyer", AT).unwrap();
+        };
+        let close = |code| {
+            c.execute(
+                "UPDATE market_finance_reconciliation_cases SET status='resolved' WHERE code=?1",
+                params![code],
+            )
+            .unwrap();
+        };
+        let states = || {
+            sync_hold_notices_tx(&c, AT).unwrap();
+            sync_hold_notices_tx(&c, AT).unwrap();
+            c.query_row("SELECT COALESCE(group_concat(state,','),'') FROM (
+                SELECT json_extract(payload_json,'$.state') state FROM market_notification_outbox
+                WHERE event_kind='finance_hold' AND mandatory=1 AND recipient_user_id='buyer' ORDER BY rowid)",[], |r| r.get::<_,String>(0)).unwrap()
+        };
+        open("journal_unsealed");
+        assert_eq!(states(), "");
+        close("journal_unsealed");
+        open("wallet_projection_mismatch");
+        assert_eq!(states(), "started");
+        open("provider_liability_mismatch");
+        assert_eq!(states(), "started");
+        close("wallet_projection_mismatch");
+        assert_eq!(states(), "started");
+        close("provider_liability_mismatch");
+        assert_eq!(states(), "started,ended");
+        open("wallet_projection_mismatch");
+        assert_eq!(states(), "started,ended,started");
+        open("token_order_orphan_journal");
+        close("wallet_projection_mismatch");
+        assert_eq!(states(), "started,ended,started");
+        close("token_order_orphan_journal");
+        assert_eq!(states(), "started,ended,started,ended");
+        // A seller-side case leaves payments open, so it reads differently.
+        open("provider_liability_mismatch");
+        assert_eq!(states(), "started,ended,started,ended,earnings");
+        open("wallet_projection_mismatch");
+        assert_eq!(states(), "started,ended,started,ended,earnings,started");
+        close("wallet_projection_mismatch");
+        assert_eq!(states(), "started,ended,started,ended,earnings,started");
+        close("provider_liability_mismatch");
+        assert_eq!(
+            states(),
+            "started,ended,started,ended,earnings,started,ended"
+        );
+    }
+
+    #[test]
+    fn hourly_scan_only_counts_and_owner_pages_isolate_failed_cases() {
+        let c = crate::test_support::database().unwrap();
+        c.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<201)
+            INSERT INTO market_wallet_accounts(user_id,created_at,updated_at) SELECT printf('w%03d',i),'2026-12-01','2026-12-01' FROM n;
+            INSERT INTO market_finance_reconciliation_cases(id,code,object_kind,object_id,status,created_at)
+            SELECT user_id,'wallet_projection_mismatch','wallet',user_id,'open',created_at FROM market_wallet_accounts;
+            CREATE TEMP TRIGGER refuse_one_audit BEFORE INSERT ON market_finance_audit_events WHEN NEW.object_id='w150'
+            BEGIN SELECT RAISE(ABORT,'test audit failure'); END;").unwrap();
+        assert_eq!(recovered_case_count_tx(&c, AT).unwrap(), 100);
+        assert_eq!(recovered_case_count_tx(&c, AT).unwrap(), 100);
+        assert_eq!(recovered_case_count_tx(&c, AT).unwrap(), 1);
+        assert_eq!(critical_case_count_tx(&c).unwrap(), 201);
+        c.execute(
+            "UPDATE market_wallet_accounts SET posted_units=1 WHERE user_id='w002'",
+            [],
+        )
+        .unwrap();
+        for (code, kind) in [
+            ("journal_unsealed", "journal"),
+            ("wallet_projection_mismatch", "wallet"),
+            ("wallet_pending_transfer_mismatch", "wallet_transfer"),
+            ("financial_request_proof_invalid", "financial_request_proof"),
+            ("token_order_orphan_journal", "journal"),
+            ("credited_topup_missing_evidence", "topup"),
+            ("unrelated", "wallet"),
+        ] {
+            case_tx(&c, code, kind, "missing", AT).unwrap();
+        }
+        let first = recheck_page_tx(&c, "owner", "", AT, AT).unwrap();
+        assert_eq!(first.checked, 200);
+        let second =
+            recheck_page_tx(&c, "owner", first.next_cursor.as_deref().unwrap(), AT, AT).unwrap();
+        assert_eq!(second.checked, 6);
+        assert!(second.next_cursor.is_none());
+        assert_eq!(first.closed + second.closed, 199);
+        assert_eq!(critical_case_count_tx(&c).unwrap(), 8);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM market_finance_reconciliation_cases WHERE status='open' AND (id IN ('w002','w150') OR object_id='missing')",[],|r| r.get::<_,i64>(0)).unwrap(),9);
+        assert_eq!(c.query_row("SELECT COUNT(DISTINCT object_id) FROM market_finance_audit_events WHERE action='reconciliation_case_resolved'
+            AND actor_user_id='owner' AND reason_code='rechecked_ok'",[], |r| r.get::<_,i64>(0)).unwrap(),199);
+    }
+
+    #[test]
+    fn ten_thousand_cases_use_set_queries_and_one_notice() {
+        let mut c = crate::test_support::database().unwrap();
+        c.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10005)
+            INSERT INTO market_financial_request_proofs(id,user_id,session_id,device_id,nonce,binding,canonical,signature,public_key,created_at,expires_at)
+            SELECT 'p'||i,'buyer','s','d','n'||i,'','','','','2026-12-01','2027-01-01' FROM n;
+            INSERT INTO market_finance_reconciliation_cases(id,code,object_kind,object_id,status,created_at)
+            SELECT id,'financial_request_proof_invalid','financial_request_proof',id,'open',created_at FROM market_financial_request_proofs;").unwrap();
+        c.query_log = Some(Default::default());
+        let summary = case_summary_tx(&c).unwrap();
+        assert_eq!(
+            (
+                summary.open_cases,
+                summary.critical_cases,
+                summary.held_accounts
+            ),
+            (10005, 10005, 1)
+        );
+        assert_eq!(
+            (summary.groups[0].count, summary.groups[0].held_accounts),
+            (10005, 1)
+        );
+        assert!(finance_hold_tx(&c, "buyer").unwrap().is_some());
+        assert!(finance_hold_tx(&c, "other").unwrap().is_none());
+        sync_hold_notices_tx(&c, AT).unwrap();
+        assert!(c.query_log.as_ref().unwrap().lock().unwrap().len() <= 5);
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM market_notification_outbox WHERE event_kind='finance_hold'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn financial_audit_cursor_reaches_findings_beyond_a_persistent_first_page() {

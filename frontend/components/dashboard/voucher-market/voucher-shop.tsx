@@ -868,6 +868,8 @@ function buyLimitText(
       return t("There are too many unfinished purchases for this transaction.", "相关未完成订单过多，暂无法锁卡。");
     case "attempts":
       return t("Too many purchase attempts. Try again later.", "锁卡操作过于频繁，请稍后重试。");
+    case "accountHold":
+      return t("We’re checking your account. You can’t buy vouchers right now.", "你的账户正在核对账目，暂时不能买卡。");
     case "unavailable":
       return t("This listing is temporarily unavailable.", "该挂售暂不可购。");
     case "restricted": {

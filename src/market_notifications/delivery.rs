@@ -93,6 +93,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             Some("market_access")
         }
         "contract_resumed" => Some("service_recovery_summary"),
+        "finance_hold" => Some("finance_hold"),
         "topup_credited" => Some("topup_receipt"),
         "topup_review_required" => Some("topup_payment_review"),
         "topup_reversed" => Some("topup_adjustment"),

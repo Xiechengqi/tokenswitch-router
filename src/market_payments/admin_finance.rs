@@ -138,6 +138,106 @@ pub(super) async fn finance_overview(
     Ok((no_store(), Json(overview_tx(&conn)?)))
 }
 
+pub(super) async fn case_summary(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    crate::api::require_admin_session(&state, &headers).await?;
+    let conn = state.store.conn.lock().await;
+    Ok((
+        no_store(),
+        Json(crate::market_reconcile::case_summary_tx(&conn)?),
+    ))
+}
+
+pub(crate) const RECHECK_PATH: &str = "/v1/admin/market-finance/cases/recheck";
+
+// The initial signed request consumes an immediate confirmation for one
+// bounded scan. Only its exact next ID can continue it. Check again inside
+// the write transaction to fence concurrent requests using the same cursor.
+pub(crate) fn recheck_cursor_tx<'a>(
+    conn: &Connection,
+    actor: &super::AuthSession,
+    cursor: &'a str,
+    time: &str,
+) -> Result<(&'a str, &'a str, String), AppError> {
+    let invalid = || AppError::Conflict("Finance recheck expired or changed. Start again.".into());
+    let (proof, after) = cursor.split_once(':').ok_or_else(invalid)?;
+    let started = conn
+        .query_row(
+            "SELECT a.updated_at FROM market_financial_audit_cursors a
+         JOIN market_financial_request_proofs p ON a.name='case_recheck:'||p.id
+         JOIN market_password_confirmations c ON c.id=p.stepup_id AND c.used_proof_id=p.id
+         JOIN user_password_credentials u ON u.user_id=c.user_id
+         WHERE p.id=?1 AND a.last_id=?2 AND p.user_id=?3 AND c.user_id=?3
+           AND p.session_id=?4 AND c.session_id=?4 AND p.device_id=?5
+           AND c.risk='immediate' AND c.binding=p.binding AND c.completed_at IS NOT NULL
+           AND julianday(c.expires_at)>julianday(?6)",
+            params![
+                proof,
+                after,
+                actor.user_id,
+                actor.session_id,
+                actor.auth_source_id,
+                time
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(invalid)?;
+    Ok((proof, after, started))
+}
+
+pub(super) async fn recheck_cases(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<super::PageQuery>,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    let actor = crate::market_finance_auth::write_admin_session(&state, &headers).await?;
+    super::require_case_owner(crate::api::is_finance_owner(&state.config, &actor.email))?;
+    let conn = state.store.conn.lock().await;
+    let tx = conn.transaction_with_behavior(crate::db::TransactionBehavior::Immediate)?;
+    let now = super::now();
+    crate::market_finance_auth::require_live_session_tx(&tx, &actor, &now)?;
+    let signed = actor
+        .financial_proof_id
+        .as_deref()
+        .ok_or_else(|| AppError::Forbidden("A signed financial request is required".into()))?;
+    let (proof, after, started) = if let Some(cursor) = &request.cursor {
+        recheck_cursor_tx(&tx, &actor, cursor, &now)?
+    } else {
+        crate::market_security::require_confirmed_tx(
+            &tx,
+            &actor,
+            crate::market_security::Risk::Immediate,
+        )?;
+        tx.execute(
+            "DELETE FROM market_financial_audit_cursors
+            WHERE name GLOB 'case_recheck:*' AND julianday(updated_at)<julianday(?1,'-5 minutes')",
+            params![now],
+        )?;
+        (signed, "", now.clone())
+    };
+    let mut page =
+        crate::market_reconcile::recheck_page_tx(&tx, &actor.user_id, after, &started, &now)?;
+    let key = format!("case_recheck:{proof}");
+    if let Some(next) = &mut page.next_cursor {
+        tx.execute(
+            "INSERT INTO market_financial_audit_cursors(name,last_id,updated_at) VALUES(?1,?2,?3)
+            ON CONFLICT(name) DO UPDATE SET last_id=excluded.last_id",
+            params![key, next.as_str(), started],
+        )?;
+        *next = format!("{proof}:{next}");
+    } else if request.cursor.is_some() {
+        tx.execute(
+            "DELETE FROM market_financial_audit_cursors WHERE name=?1",
+            params![key],
+        )?;
+    }
+    tx.commit()?;
+    Ok((no_store(), Json(page)))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct UserLookupQuery {

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isOpenTopup, unitsToDollarInput } from "./wallet-view";
+import { readFileSync } from "node:fs";
+import { messages } from "./i18n-all";
+import { financeHoldKey, isOpenTopup, unitsToDollarInput, upcomingStatus } from "./wallet-view";
 import type { MarketWalletTopup, MarketWalletTransaction, UpcomingCharge } from "./market-wallet-api";
 import {
   ledgerAmount, ledgerCategory, ledgerEntryKey, ledgerFilters, ledgerHref, ledgerTime, refreshLedger, shortfallAfter,
@@ -159,4 +161,51 @@ test("refresh replaces whole days even when a new journal represents the same bi
   assert.equal(refreshLedger(current, gap), gap);
   const end = { items: [latest], nextCursor: null };
   assert.equal(refreshLedger(current, end), end);
+});
+
+test("account and site-wide holds explain the pause and how it ends", () => {
+  assert.equal(financeHoldKey(null), null);
+  const sinceAt = "2026-12-29T00:00:00Z";
+  const account = financeHoldKey({ sinceAt, siteWide: false, earningsOnly: false });
+  const site = financeHoldKey({ sinceAt, siteWide: true, earningsOnly: false });
+  assert.ok(account && site);
+  assert.match(messages["zh-CN"][account], /^正在核对你账户的一笔账目，余额不会变。.*不用充值，核对完会通知你。$/);
+  assert.match(messages["zh-CN"][site], /^平台正在核对账目，余额不会变。.*不用充值，核对完会自动恢复。$/);
+  assert.match(messages.en[account], /your account.*let you know/);
+  assert.match(messages.en[site], /across the platform.*resume automatically/);
+  for (const key of [site, account] as const) {
+    assert.match(messages["zh-CN"][key], /不能充值、转账、买卖卡密、使用 Token 市场，也不能新租或续租。已经付过的租期照常使用。/);
+    assert.match(messages.en[key], /Paid rental periods continue as usual. No top-up is needed/);
+  }
+  const earnings = financeHoldKey({ sinceAt, siteWide: false, earningsOnly: true });
+  assert.ok(earnings);
+  assert.match(messages["zh-CN"][earnings], /收入不会转入余额.*充值、转账和购买不受影响。核对完会通知你。$/);
+  assert.match(messages.en[earnings], /Top-ups, transfers and purchases still work/);
+});
+
+test("upcoming charges distinguish coverage, a pause and a real shortfall", () => {
+  const zh = messages["zh-CN"];
+  assert.equal(zh[upcomingStatus(null, false).key], "够用");
+  assert.equal(zh[upcomingStatus(null, true).key], "核对结束后再扣");
+  assert.match(messages.en[upcomingStatus(null, true).key], /resume after the review/);
+  for (const held of [true, false]) {
+    const status = upcomingStatus(123, held);
+    assert.match(zh[status.key], /还差\W*\{amount\}/);
+    assert.match(messages.en[status.key], /\{amount\}/);
+    assert.equal(status.showTopup, !held);
+    assert.equal(upcomingStatus(null, held).showTopup, false);
+  }
+});
+
+test("every critical code in the Router has both case labels", () => {
+  const source = readFileSync(new URL("../../src/market_reconcile.rs", import.meta.url), "utf8");
+  const list = source.match(/const CRITICAL_CODES:[^=]+=\s*&\[([^\]]+)\]/)?.[1];
+  assert.ok(list);
+  const codes = [...list.matchAll(/"([a-z_0-9]+)"/g)];
+  assert.ok(codes.length >= 31);
+  for (const [, code] of codes) {
+    const key = `settings.marketFinance.case.${code}` as keyof typeof messages.en;
+    assert.match(messages.en[key], /[a-zA-Z] /, code);
+    assert.match(messages["zh-CN"][key], /[一-龥]/, code);
+  }
 });

@@ -776,6 +776,7 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                 || matches!(
                     kind.kind,
                     "token_claim"
+                        | "finance_hold"
                         | "share_daily_claim"
                         | "usage_high"
                         | "secret_exposed"

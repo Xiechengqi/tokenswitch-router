@@ -5,14 +5,16 @@
 
 import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
-import { Loader2 } from "lucide-react";
+import { ChevronRight, Loader2 } from "lucide-react";
 import { WalletBadge } from "@/components/market/wallet-primitives";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import {
   getMarketFinanceCases,
-  isCriticalMarketFinanceCase,
+  getMarketFinanceCaseSummary,
+  recheckMarketFinanceCases,
+  type MarketFinanceCaseSummary,
   resolveMarketFinanceCase,
   validMarketReasonCode,
   type MarketFinanceCase,
@@ -28,57 +30,132 @@ export function focusTopupRecovery() {
   section.focus({ preventScroll: true });
 }
 
-export function MarketFinanceCaseDesk({ refreshKey, onChanged }: { refreshKey: number; onChanged: () => Promise<unknown> }) {
-  const { locale, t } = useLocaleText();
+type Group = MarketFinanceCaseSummary["groups"][number];
+
+function CaseGroup({ group, busy, openResolve, refreshKey }: {
+  group: Group; busy: boolean; openResolve: (item: MarketFinanceCase) => void; refreshKey: number;
+}) {
+  const { t, locale } = useLocaleText();
+  const [expanded, setExpanded] = React.useState(false);
   const [cases, setCases] = React.useState<MarketFinanceCase[]>([]);
-  const [nextCursor, setNextCursor] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(true);
-  const [loadingMore, setLoadingMore] = React.useState(false);
+  const [next, setNext] = React.useState<string | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const version = React.useRef(0);
+
+  const load = React.useCallback(async (cursor?: string) => {
+    const current = ++version.current;
+    setLoading(true);
+    setError("");
+    try {
+      const page = await getMarketFinanceCases(cursor, group.code);
+      if (current !== version.current) return;
+      setCases((rows) => cursor ? [...rows, ...page.items] : page.items);
+      setNext(page.nextCursor);
+    } catch (cause) {
+      if (current === version.current) setError(ownerErrorText(t, cause));
+    } finally {
+      if (current === version.current) setLoading(false);
+    }
+  }, [group.code, t]);
+
+  React.useEffect(() => {
+    if (!expanded) return;
+    setCases([]);
+    setNext(null);
+    void load();
+    return () => { version.current++; };
+  }, [expanded, load, refreshKey]);
+
+  return (
+    <li className="grid min-w-0 gap-2 rounded-xl border border-slate-300 bg-white p-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+        <Button size="sm" variant="ghost" className="h-9 min-w-0 justify-start whitespace-normal px-1 text-left font-semibold"
+          aria-expanded={expanded} onPress={() => setExpanded(!expanded)}>
+          <ChevronRight className={`size-4 shrink-0 ${expanded ? "rotate-90" : ""}`} aria-hidden />
+          {codeLabel(t, "settings.marketFinance.case.", group.code)}
+        </Button>
+        {group.critical && <WalletBadge tone="danger">{t("settings.marketFinance.cases.critical")}</WalletBadge>}
+        <span className="text-xs tabular-nums text-slate-600 sm:ml-auto">
+          {t("settings.marketFinance.cases.summary", { n: group.count, u: group.heldAccounts })}
+        </span>
+        {group.siteWide && <span className="text-xs font-semibold text-red-700">{t("settings.marketFinance.cases.siteWide")}</span>}
+      </div>
+      {expanded && <>
+        {error && <Alert status="danger" role="alert">{error}</Alert>}
+        <ul className="min-w-0 divide-y divide-slate-200 border-t border-slate-200">
+          {cases.map((item) => (
+            <li key={item.id} className="grid min-w-0 gap-2 py-3 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+              <div className="grid min-w-0 gap-1">
+                {item.userEmails.length > 0 && <span className="break-all font-medium">{item.userEmails.join(" · ")}</span>}
+                {item.detailCode && <span>{codeLabel(t, "settings.marketFinance.caseDetail.", item.detailCode)}</span>}
+                <span className="break-all font-mono text-xs text-slate-600">{item.objectKind} · {item.objectId}</span>
+                <span className="text-xs text-slate-600">{t("settings.marketFinance.cases.opened", { time: ownerDateText(item.createdAt, locale) })}</span>
+              </div>
+              <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" isDisabled={busy}
+                onPress={() => item.objectKind === "topup" ? focusTopupRecovery() : openResolve(item)}>
+                {t(item.objectKind === "topup" ? "settings.marketFinance.cases.openRecovery" : "settings.marketFinance.cases.resolve")}
+              </Button>
+            </li>
+          ))}
+        </ul>
+        {loading ? <Loader2 className="size-4 animate-spin" aria-label={t("common.loading")} /> : (next || error) && (
+          <Button size="sm" variant="outline" className="h-9 justify-self-start" onPress={() => void load(next ?? undefined)}>
+            {t(error ? "common.reload" : "settings.marketFinance.casesLoadMore")}
+          </Button>
+        )}
+      </>}
+    </li>
+  );
+}
+
+export function MarketFinanceCaseDesk({ refreshKey, onChanged, owner }: {
+  refreshKey: number; onChanged: () => Promise<unknown>; owner: boolean;
+}) {
+  const { t } = useLocaleText();
+  const [summary, setSummary] = React.useState<MarketFinanceCaseSummary | null>(null);
   const [selected, setSelected] = React.useState<MarketFinanceCase | null>(null);
   const [reason, setReason] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [dialogError, setDialogError] = React.useState<{ text: string; topup: boolean } | null>(null);
   const [notice, setNotice] = React.useState("");
-  const version = React.useRef(0);
+  const [progress, setProgress] = React.useState<{ checked: number; closed: number; error?: string } | null>(null);
 
-  const load = React.useCallback(async () => {
-    const current = ++version.current;
+  React.useEffect(() => {
+    let active = true;
+    setError("");
+    getMarketFinanceCaseSummary()
+      .then((value) => { if (active) setSummary(value); })
+      .catch((cause) => { if (active) setError(ownerErrorText(t, cause)); });
+    return () => { active = false; };
+  }, [refreshKey, t]);
+
+  const recheck = async () => {
+    if (busy) return;
+    setBusy(true);
+    setNotice("");
+    let checked = 0, closed = 0;
+    let cursor: string | null = null;
+    setProgress({ checked, closed });
     try {
-      const page = await getMarketFinanceCases();
-      if (current !== version.current) return;
-      setCases(page.items);
-      setNextCursor(page.nextCursor);
-      setError("");
+      do {
+        const page = await recheckMarketFinanceCases(cursor);
+        checked += page.checked;
+        closed += page.closed;
+        cursor = page.nextCursor;
+        setProgress({ checked, closed });
+      } while (cursor);
     } catch (cause) {
-      if (current === version.current) setError(cause instanceof Error ? cause.message : String(cause));
+      setProgress({ checked, closed, error: ownerErrorText(t, cause) });
     } finally {
-      if (current === version.current) setLoading(false);
-    }
-  }, []);
-
-  React.useEffect(() => { void load(); }, [load, refreshKey]);
-
-  const loadMore = async () => {
-    if (!nextCursor || loadingMore) return;
-    const current = version.current;
-    setLoadingMore(true);
-    try {
-      const page = await getMarketFinanceCases(nextCursor);
-      if (current !== version.current) return;
-      setCases((items) => {
-        const seen = new Set(items.map((item) => item.id));
-        return [...items, ...page.items.filter((item) => !seen.has(item.id))];
-      });
-      setNextCursor(page.nextCursor);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setLoadingMore(false);
+      setBusy(false);
+      await onChanged();
     }
   };
 
   const openResolve = (item: MarketFinanceCase) => {
+    setProgress(null);
     setSelected(item);
     setReason("");
     setDialogError(null);
@@ -98,7 +175,7 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged }: { refreshKey: n
       await onChanged();
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 403) {
-        setDialogError({ text: t(isCriticalMarketFinanceCase(selected.code) ? "settings.marketFinance.cases.ownerOnlyCritical" : "settings.marketFinance.owner.ownerOnly"), topup: false });
+        setDialogError({ text: t(selected.critical ? "settings.marketFinance.cases.ownerOnlyCritical" : "settings.marketFinance.owner.ownerOnly"), topup: false });
       } else if (cause instanceof ApiError && cause.status === 409 && selected.objectKind === "topup") {
         setDialogError({ text: t("settings.marketFinance.cases.topupConflict"), topup: true });
       } else {
@@ -116,51 +193,38 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged }: { refreshKey: n
 
   return (
     <section className="grid min-w-0 gap-3" aria-labelledby="market-finance-case-desk-title">
-      <div className="flex min-w-0 items-center gap-1">
-        <h4 id="market-finance-case-desk-title" className="text-sm font-semibold">
-          {t("settings.marketFinance.cases.title")} <span className="font-normal text-muted-foreground tabular-nums">({cases.length}{nextCursor ? "+" : ""})</span>
-        </h4>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <h3 id="market-finance-case-desk-title" className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+          {t("settings.marketFinance.cases.title")}
+        </h3>
         <InfoHint>{t("settings.marketFinance.cases.note")}</InfoHint>
+        {owner && <Button variant="outline" size="sm" className="ml-auto h-9 shrink-0"
+          isDisabled={busy || !summary?.criticalCases} onPress={() => void recheck()}>
+          {busy && progress && <Loader2 className="size-4 animate-spin" aria-hidden />}
+          {t("settings.marketFinance.cases.recheck")}
+        </Button>}
       </div>
-      {loading ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" aria-hidden="true" />{t("common.loading")}</p> : null}
-      {error ? <Alert status="danger" role="alert">{error}</Alert> : null}
-      <div aria-live="polite">{notice ? <Alert status="success">{notice}</Alert> : null}</div>
-      {!loading && !cases.length ? <p className="text-sm text-muted-foreground">{t("settings.marketFinance.cases.empty")}</p> : null}
-      {cases.length ? (
-        <ul className="grid gap-2">
-          {cases.map((item) => {
-            const critical = isCriticalMarketFinanceCase(item.code);
-            return (
-              <li key={item.id} className={`grid min-w-0 gap-2 rounded-xl border bg-card p-3 text-sm shadow-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center ${critical ? "border-red-200" : "border-border"}`}>
-                <div className="grid min-w-0 gap-1">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="font-medium">{codeLabel(t, "settings.marketFinance.case.", item.code)}</span>
-                    {critical ? <WalletBadge tone="danger">{t("settings.marketFinance.cases.critical")}</WalletBadge> : null}
-                  </div>
-                  {item.detailCode ? <span className="text-xs text-muted-foreground">{codeLabel(t, "settings.marketFinance.caseDetail.", item.detailCode)}</span> : null}
-                  <span className="break-all font-mono text-[11px] text-muted-foreground">{item.code}{item.detailCode ? ` / ${item.detailCode}` : ""} · {item.objectKind}:{item.objectId}</span>
-                  <span className="text-xs text-muted-foreground">{t("settings.marketFinance.cases.opened", { time: ownerDateText(item.createdAt, locale) })}</span>
-                </div>
-                {item.objectKind === "topup" ? (
-                  <Button size="sm" variant="outline" className="min-h-11 whitespace-nowrap" onPress={focusTopupRecovery}>
-                    {t("settings.marketFinance.cases.openRecovery")}
-                  </Button>
-                ) : (
-                  <Button size="sm" variant="outline" className="min-h-11 whitespace-nowrap" isDisabled={busy} onPress={() => openResolve(item)}>
-                    {t("settings.marketFinance.cases.resolve")}
-                  </Button>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-      {nextCursor ? (
-        <Button size="sm" variant="outline" className="min-h-11 justify-self-start" isDisabled={loadingMore} onPress={() => void loadMore()}>
-          {loadingMore ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
-          {t("settings.marketFinance.casesLoadMore")}
-        </Button>
-      ) : null}
+      {summary && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium tabular-nums">
+          {t("settings.marketFinance.cases.summary", { n: summary.openCases, u: summary.heldAccounts })}
+          {summary.criticalCases > 0 && <WalletBadge tone="danger">{t("settings.marketFinance.cases.critical")} {summary.criticalCases}</WalletBadge>}
+          {summary.siteWide && <strong className="text-red-700">{t("settings.marketFinance.cases.siteWide")}</strong>}
+        </div>
+      )}
+      {!summary && !error && <p className="text-sm text-slate-600">{t("common.loading")}</p>}
+      {error && <Alert status="danger" role="alert">{error}</Alert>}
+      <div aria-live="polite">
+        {notice && <Alert status="success">{notice}</Alert>}
+        {progress && <Alert status={progress.error ? "danger" : busy ? "default" : progress.checked > progress.closed ? "warning" : "success"}>
+          {t(progress.error ? "settings.marketFinance.cases.stopped" : busy ? "settings.marketFinance.cases.progress" : "settings.marketFinance.cases.result",
+            { n: progress.checked, m: progress.closed, k: progress.checked - progress.closed })}
+          {progress.error && <p>{progress.error}</p>}
+        </Alert>}
+      </div>
+      {summary?.openCases === 0 && <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("settings.marketFinance.cases.empty")}</p>}
+      <ul className="grid min-w-0 gap-2">
+        {summary?.groups.map((group) => <CaseGroup key={group.code} group={group} busy={busy} openResolve={openResolve} refreshKey={refreshKey} />)}
+      </ul>
 
       <Modal.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open && !busy) setSelected(null); }}>
         <Modal.Container placement="center">
@@ -188,13 +252,13 @@ export function MarketFinanceCaseDesk({ refreshKey, onChanged }: { refreshKey: n
                 {dialogError ? <Alert status="danger" role="alert">
                   <div className="grid gap-2">
                     <span>{dialogError.text}</span>
-                    {dialogError.topup ? <Button size="sm" variant="outline" className="min-h-11 justify-self-start" onPress={goToRecovery}>{t("settings.marketFinance.cases.openRecovery")}</Button> : null}
+                    {dialogError.topup ? <Button size="sm" variant="outline" className="h-9 justify-self-start" onPress={goToRecovery}>{t("settings.marketFinance.cases.openRecovery")}</Button> : null}
                   </div>
                 </Alert> : null}
               </Modal.Body>
               <Modal.Footer>
-                <Button type="button" variant="outline" isDisabled={busy} onPress={() => setSelected(null)}>{t("common.cancel")}</Button>
-                <Button type="submit" isDisabled={busy || !reasonValid}>
+                <Button type="button" className="min-h-11" variant="outline" isDisabled={busy} onPress={() => setSelected(null)}>{t("common.cancel")}</Button>
+                <Button type="submit" className="min-h-11" isDisabled={busy || !reasonValid}>
                   {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
                   {t("settings.marketFinance.cases.resolve")}
                 </Button>
