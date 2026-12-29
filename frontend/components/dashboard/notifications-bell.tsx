@@ -278,7 +278,8 @@ export function NotificationsBell() {
                 ) : null}
                 {item.objectKind === "token_source_request" && typeof item.payload.share === "string" ? (
                   <p className="mt-1 break-words text-xs leading-5 text-slate-600">
-                    <span className="font-medium">{item.payload.share}</span> · {typeof item.payload.reason === "string" ? item.payload.reason : alertWords("现在可以挂售了", "You can list it now")}
+                    <span className="font-medium">{item.payload.share}</span>
+                    {typeof item.payload.reason === "string" ? ` · ${item.payload.reason}` : alertCopy ? "" : ` · ${alertWords("现在可以挂售了", "You can list it now")}`}
                   </p>
                 ) : null}
                 {item.objectKind === "token_key" && typeof item.payload.label === "string" ? (

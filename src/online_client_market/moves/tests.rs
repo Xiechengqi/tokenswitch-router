@@ -105,6 +105,12 @@ fn reload_receipt_wait_for_binding_then_finish_once_with_scoped_routes_and_keys(
         INSERT INTO user_model_routing_profiles VALUES('me',4,'','');
         INSERT INTO user_api_tokens VALUES('key','me','["one","two"]',NULL,NULL),('bound','me','["one"]','host',NULL),('other','other','["one"]',NULL,NULL);"#).unwrap();
     let job = read(&c);
+    // The address is still reserved for another Share, so nothing can reach it.
+    c.execute_batch("INSERT INTO public_hosts VALUES('gone','prefix--target','tombstoned')")
+        .unwrap();
+    assert!(finish(&c, &job).unwrap().is_none());
+    c.execute_batch("UPDATE public_hosts SET subject_id='share-aaaaaaaaaaaaaaaa',lifecycle='active' WHERE subject_id='gone'")
+        .unwrap();
     let updated = finish(&c, &job).unwrap().unwrap();
     assert_eq!((updated.routes, updated.keys), (2, 1));
     assert_eq!(updated.bound, ["bound"]);

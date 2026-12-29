@@ -110,6 +110,7 @@ pub(crate) fn configure_tx(
         |r| r.get(0),
     )?;
     let rules = keys::Rules {
+        allow_web_search: old.is_none().then_some(false),
         label: format!("Share {share}").chars().take(80).collect(),
         scope: None,
         max_coefficient_ppm: None,

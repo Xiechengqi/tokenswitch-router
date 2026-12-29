@@ -14,6 +14,8 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { apiIds } from "./endpoints";
 import { modelGroups, offerStatus } from "./model-groups";
 import { firstApi } from "./setup";
+import { keySearch, searchRange } from "./search";
+import { SearchToggle } from "./search-toggle";
 import { SetupGuide } from "./setup-guide";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { shareDailyHref } from "@/lib/dashboard-nav";
@@ -69,6 +71,7 @@ function periodText(w: Words, period: KeyRules["limitPeriod"]) {
 /** The saved rules, for a change that is not about them. */
 const rulesOf = (k: KeyInfo): KeyRules => ({
   label: k.label,
+  allowWebSearch: keySearch(k),
   scope: k.scope,
   maxCoefficientPpm: k.maxCoefficientPpm ?? null,
   limitUnits: k.limitUnits == null ? null : Number(k.limitUnits),
@@ -78,6 +81,7 @@ const rulesOf = (k: KeyInfo): KeyRules => ({
 
 type IssuedKey = { id: string; key: string };
 export type KeyAccess = {
+  allowWebSearch?: boolean;
   id: string;
   label: string;
   scope: KeyScope | null;
@@ -469,6 +473,7 @@ export function KeyDialog({
               api={api}
               setApi={setApi}
               secret={value}
+              allowWebSearch={keySearch(access)}
               statusOf={statusOf}
             />
           ) : (
@@ -866,6 +871,7 @@ function Editor({
   // Number of days from now, a chosen date, or no end.
   const [expiry, setExpiry] = React.useState<"never" | "30" | "90" | "date">(saved?.expiresMs ? "date" : "never");
   const [day, setDay] = React.useState(() => dayInput(saved?.expiresMs ?? Date.now() + 30 * DAY));
+  const [allowWebSearch, setSearch] = React.useState(() => keySearch(saved));
   const [consent, agree] = React.useState(false);
   const [confirming, confirm] = React.useState<"rotate" | "revoke" | "">("");
 
@@ -895,6 +901,7 @@ function Editor({
 
   const rules = (): KeyRules => ({
     label: label.trim(),
+    allowWebSearch,
     scope: offer ? { [offer.supplier]: [offer.model] } : all ? null : picked,
     maxCoefficientPpm: offer?.coefficientPpm ?? ceiling,
     limitUnits: period === "none" ? null : (minor ?? 0) * CENT,
@@ -908,6 +915,7 @@ function Editor({
             ? saved.expiresMs
             : expires,
   });
+  const access = rules();
   const put = (value: KeyRules, paused: boolean) =>
     run(async () => {
       await api("me/keys/" + saved!.id, "PUT", { rules: value, paused, revision: saved!.revision });
@@ -923,6 +931,7 @@ function Editor({
             id: made.id,
             initialKey: made.key,
             label: value.label,
+            allowWebSearch: value.allowWebSearch,
             scope: value.scope,
             maxCoefficientPpm: value.maxCoefficientPpm,
           });
@@ -953,7 +962,7 @@ function Editor({
     />
   );
   const legend = "mb-1.5 text-xs font-medium text-slate-700";
-  const typed = JSON.stringify([label, all, picked, period, cap.ppm, badCap, amount, expiry, day, consent]);
+  const typed = JSON.stringify([label, all, picked, period, cap.ppm, badCap, amount, expiry, day, consent, allowWebSearch]);
   const [untouched] = React.useState(typed);
   if (saved?.subscriptionId) {
     return (
@@ -1113,6 +1122,13 @@ function Editor({
                 )}
         </p>
       </fieldset>
+      <SearchToggle
+        label={w("允许联网搜索", "Allow web search")}
+        hint={searchRange(w, catalog.models.filter((m) => allowsOffer(m, access.scope, access.maxCoefficientPpm)))}
+        on={allowWebSearch}
+        disabled={busy}
+        change={setSearch}
+      />
       <DetailRows>
         <DetailDisclosure
           icon={SlidersHorizontal}
@@ -1238,6 +1254,7 @@ function Editor({
                       id: saved.id,
                       initialKey: made.key,
                       label: saved.label,
+                      allowWebSearch: keySearch(saved),
                       scope: saved.scope,
                       maxCoefficientPpm: saved.maxCoefficientPpm,
                     });

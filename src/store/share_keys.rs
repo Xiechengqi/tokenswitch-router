@@ -209,6 +209,7 @@ pub(super) fn lookup(
     c: &Connection,
     hash: &str,
     now: i64,
+    catalog: bool,
 ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
     let day = now / DAY_MS;
     let row = c
@@ -251,7 +252,9 @@ pub(super) fn lookup(
         Some(Err(e)) => return Ok(Err(e)),
         None => return Ok(Err(KeyError::Invalid)),
     };
-    if let Some(limit) = limit
+    // Discovery cannot spend the key's daily budget. All scope checks still apply.
+    if !catalog
+        && let Some(limit) = limit
         && picos(&used)? >= picos(&limit)?
     {
         return Ok(Err(KeyError::DailyLimit((day + 1) * DAY_MS)));
@@ -447,7 +450,9 @@ mod tests {
             )
             .unwrap();
             let hash = hash_token(&raw);
-            let actor = lookup(&c, &hash, now.timestamp_millis()).unwrap().unwrap();
+            let actor = lookup(&c, &hash, now.timestamp_millis(), false)
+                .unwrap()
+                .unwrap();
             let key = actor.key_id.unwrap();
             assert!(
                 c.query_row(
@@ -471,11 +476,16 @@ mod tests {
                 assert!(!save(&log));
             }
             assert!(matches!(
-                lookup(&c, &hash, now.timestamp_millis()).unwrap(),
+                lookup(&c, &hash, now.timestamp_millis(), false).unwrap(),
                 Err(KeyError::DailyLimit(_))
             ));
             assert!(
-                lookup(&c, &hash, now.timestamp_millis() + DAY_MS)
+                lookup(&c, &hash, now.timestamp_millis() + DAY_MS, false)
+                    .unwrap()
+                    .is_ok()
+            );
+            assert!(
+                lookup(&c, &hash, now.timestamp_millis(), true)
                     .unwrap()
                     .is_ok()
             );
@@ -492,7 +502,11 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                lookup(&c, &hash, end).unwrap(),
+                lookup(&c, &hash, end, true).unwrap(),
+                Err(KeyError::Expired)
+            ));
+            assert!(matches!(
+                lookup(&c, &hash, end, false).unwrap(),
                 Err(KeyError::Expired)
             ));
         }

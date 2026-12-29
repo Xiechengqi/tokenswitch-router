@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { notificationBadge, todoHref } from "./market-todos";
+import { consequence, notificationBadge, todoHref } from "./market-todos";
 
 test("the badge counts work even after marking everything read", () => {
   assert.equal(notificationBadge(3, 108), "3");
@@ -31,4 +31,16 @@ test("overdue top-up alerts cover both confirmation waits and manual reviews", a
     assert.ok(messages[locale]["settings.marketFinance.caseDetail.paid_amount_missing"]);
     assert.ok(messages[locale]["settings.marketFinance.caseDetail.paid_confirmations_low"]);
   }
+});
+
+test("the source task opens custom sources in settings with a bilingual count", async () => {
+  const { messages, interpolate } = await import("./i18n-all");
+  const task = { kind: "owner_sources", market: "token", objectId: "token", label: "", count: 3 } as const;
+  assert.equal(todoHref(task), "/token-market/?view=manage&tab=settings#tm-custom");
+  const action = `notificationCenter.todo.action.${task.kind}` as const;
+  const effect = `notificationCenter.todo.effect.${consequence[task.kind]}` as const;
+  assert.equal(interpolate(messages["zh-CN"][action], task), "3 个自定义来源等你核验或快到期");
+  assert.equal(interpolate(messages.en[action], task), "Custom sources awaiting review or expiring soon · 3");
+  assert.equal(messages["zh-CN"][effect], "核验到期后停止接单");
+  assert.equal(messages.en[effect], "Orders stop when verification expires");
 });

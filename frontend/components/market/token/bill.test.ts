@@ -60,3 +60,15 @@ test("no usage or no price gives no bill", () => {
   o.price.price.rates["standard/base"] = { ...rates, cacheRead: undefined as unknown as string };
   assert.equal(billOf(o), null);
 });
+
+test("search and tokens add up to the order charge including a stop adjustment", () => {
+  for (const dueUnits of ["55296", "8640"]) {
+    const o = order({ freshInput: 1000 }, dueUnits);
+    const price = { ...o.price, price: { ...o.price.price, resources: { "tool.web_search": "30000000000" } } };
+    const bill = billOf({ ...o, price, searchCount: 2 })!;
+    const line = bill.lines.find((l) => l.field === "webSearch")!;
+    assert.equal(line.rate, "$0.003");
+    assert.equal(microsText(line.amount), "$0.006");
+    assert.equal(bill.lines.reduce((n, l) => n + l.amount, bill.adjustment), microsOf(dueUnits));
+  }
+});
