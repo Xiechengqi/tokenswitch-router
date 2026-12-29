@@ -61,6 +61,7 @@ import type {
   LlmTopResponse,
   LlmMetricsSnapshot,
   LlmRefusalsResponse,
+  LlmUnservedResponse,
   LlmReliabilityResponse,
   MetricEvent,
   AlertChannelState,
@@ -1339,6 +1340,11 @@ export async function getLlmMetricsFailover(range = "1h", limit = 10, end?: numb
 export async function getLlmMetricsRefusals(range: string, end: number) {
   const params = new URLSearchParams({ range, end: String(end) });
   return parseJson<LlmRefusalsResponse>(await authFetch(`/v1/admin/metrics/llm/refusals?${params}`, { cache: "no-store" }));
+}
+
+export async function getLlmMetricsUnserved(range: string, end: number) {
+  const params = new URLSearchParams({ range, end: String(end) });
+  return parseJson<LlmUnservedResponse>(await authFetch(`/v1/admin/metrics/llm/unserved?${params}`, { cache: "no-store" }));
 }
 
 export async function getMetricEvents(limit = 100) {

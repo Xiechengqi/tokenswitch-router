@@ -2821,6 +2821,20 @@ export type LlmRefusalsResponse = {
   }>;
 };
 
+export type LlmUnservedResponse = {
+  range: string;
+  totalGroups: number;
+  totalRequests: number;
+  items: Array<{
+    share: string | null;
+    model: string;
+    reason: string;
+    requests: number;
+    countsAsFailure: boolean;
+    lastAt: number;
+  }>;
+};
+
 export type LlmReliabilityResponse = {
   range: string;
   totalRequests: number;

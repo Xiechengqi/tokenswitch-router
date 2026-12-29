@@ -746,8 +746,14 @@ fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
             .map_err(|err| AppError::Internal(format!("add LLM service evidence {name}: {err}")))?;
         }
     }
-    conn.execute_batch(include_str!("service_observations.sql"))
+    // Take the write lock first: a read that upgrades later can fail with SQLITE_BUSY.
+    let views =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(metrics_error)?;
+    views
+        .execute_batch(include_str!("service_observations.sql"))
         .map_err(|err| AppError::Internal(format!("initialize LLM service observations: {err}")))?;
+    views.commit().map_err(metrics_error)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_llm_request_metrics_ts
              ON llm_request_metrics(timestamp);
@@ -1004,7 +1010,7 @@ fn insert_llm_request_metric(conn: &Connection, metric: &LlmRequestMetric) -> Re
                 COALESCE(evidence_rank, CASE
                 WHEN service_reason = 'pending' THEN 0 WHEN service_reason = 'unknown' THEN 1
                 WHEN usage_state IS NOT NULL AND route_type = 'direct' THEN 3 ELSE 2 END) AS rank
-            FROM llm_service_observations_v2 WHERE request_id = ?2
+            FROM llm_service_observations_v3 WHERE request_id = ?2
         ), precedence AS MATERIALIZED (
             SELECT ((?32 >= 2), (?32 > 0), ?20, ?32) >=
                    ((rank >= 2), (rank > 0), service_revision, rank) AS incoming_wins,
@@ -1574,6 +1580,7 @@ fn load_events(
 #[cfg(test)]
 mod tests {
     mod target_alerts;
+    mod unserved;
 
     use super::*;
     use crate::alerting::{
@@ -2254,7 +2261,7 @@ mod tests {
                 429,
                 "",
                 Some("value_quota_exhausted"),
-                "policy_rejected",
+                "quota_used",
             ),
             (
                 "auth",
@@ -2294,7 +2301,7 @@ mod tests {
             insert_llm_request_metric(&conn, &m).unwrap();
             let reason: String = conn
                 .query_row(
-                    "SELECT service_reason FROM llm_service_observations_v2 WHERE request_id=?1",
+                    "SELECT service_reason FROM llm_service_observations_v3 WHERE request_id=?1",
                     [id],
                     |r| r.get(0),
                 )

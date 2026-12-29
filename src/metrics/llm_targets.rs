@@ -13,14 +13,15 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const HAS_FAILURE: &str = "SELECT EXISTS(
     SELECT 1 FROM llm_analytics WHERE service_time>=?1 AND service_time<?2 AND service_ok=0
 )";
-pub(super) const GROUPS: &str = "
-    SELECT CASE WHEN share_id!='' THEN COALESCE(NULLIF(subdomain,''),share_id) END,
-           COALESCE(NULLIF(actual_model,''),NULLIF(requested_model,''),'-'),
-           service_reason, COUNT(*), COUNT(*) FILTER (WHERE service_time>=?2-300),
+pub(super) const GROUPS: &str = concat!(
+    "SELECT ",
+    include_str!("llm_target_labels.sql"),
+    ", service_reason, COUNT(*), COUNT(*) FILTER (WHERE service_time>=?2-300),
            MIN(service_time), MAX(service_time)
     FROM llm_analytics
     WHERE service_time>=?1 AND service_time<?2 AND service_ok IS NOT NULL
-    GROUP BY 1,2,3";
+    GROUP BY 1,2,3"
+);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Targets {
@@ -79,7 +80,7 @@ impl Group {
 
 // Only public identifiers belong in incident details, even if a caller supplied
 // free text or a credential in place of a model id.
-fn label(value: &str) -> Option<&str> {
+pub(super) fn label(value: &str) -> Option<&str> {
     (value.len() <= 250
         && value
             .bytes()
