@@ -18,6 +18,7 @@ mod client_web_probe;
 mod clock_health;
 mod config;
 mod ctl_client;
+mod database_lock;
 mod database_watch;
 mod db;
 mod debug_capture;

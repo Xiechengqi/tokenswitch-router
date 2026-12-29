@@ -472,6 +472,14 @@ fn alert_action(
             notification_kinds::entry_reason(facts["reason"].as_str().unwrap_or_default());
         return (Some(zh.into()), Some(en.into()));
     }
+    if entry.kind == crate::database_watch::KIND
+        && let Some((zh, en)) = notification_kinds::database_blocker(facts)
+    {
+        return (
+            Some(format!("{}{zh}", entry.copy.action_zh.unwrap_or_default())),
+            Some(format!("{} {en}", entry.copy.action_en.unwrap_or_default())),
+        );
+    }
     (
         entry.copy.action_zh.map(str::to_owned),
         entry.copy.action_en.map(str::to_owned),
@@ -1982,6 +1990,60 @@ mod tests {
         assert_eq!(done.summary_zh, "充值对账已恢复。");
         assert_eq!(done.summary_en, "Top-up reconciliation is running again.");
         assert!(done.action_en.is_none() && done.action_zh.is_none());
+    }
+
+    #[test]
+    fn database_diagnosis_follows_the_advice_and_never_leaks_into_recovery() {
+        let kind = crate::database_watch::KIND;
+        let base = json!({"since": 1767225600});
+        let plain = alert_copy(kind, "", "firing", &base);
+        assert!(!plain.summary_zh.contains("发给开发者"));
+        assert!(!plain.summary_en.contains("Tell the developer"));
+        for (state, zh, en) in [
+            (
+                "holding",
+                "发给开发者：src/share_daily/routes.rs:614 占着主数据库，已 31 秒。",
+                "has held the main database for 31 seconds.",
+            ),
+            (
+                "waiting",
+                "发给开发者：没有代码占着主数据库，排在最前面的是 src/share_daily/routes.rs:614，已等 31 秒。",
+                "is first in line and has waited 31 seconds.",
+            ),
+        ] {
+            let mut facts = base.clone();
+            facts["blocker"] =
+                json!({"location":"src/share_daily/routes.rs:614", "state":state, "secs":31});
+            let copy = alert_copy(kind, "", "firing", &facts);
+            assert_eq!(copy.summary_zh, format!("{}{zh}", plain.summary_zh));
+            assert!(
+                copy.summary_en
+                    .starts_with(&format!("{} Tell the developer", plain.summary_en))
+            );
+            assert!(copy.summary_en.ends_with(en));
+            let notice = run_notice(kind, "firing", facts.clone());
+            for text in [notice.telegram_plain(), notice.bark_body_with_header()] {
+                assert!(text.contains(zh) && text.contains(en));
+            }
+            let done = run_notice(kind, "resolved", facts.clone());
+            for text in [done.telegram_plain(), done.bark_body_with_header()] {
+                assert!(!text.contains("src/"));
+            }
+            for location in [
+                "",
+                "other.rs:9",
+                "/src/x.rs:4",
+                "src/../x.rs:1",
+                "src/a.rs:x",
+                "src/x.rs:1\nextra",
+                "src/foo.txt:7",
+            ] {
+                facts["blocker"]["location"] = location.into();
+                let rejected = alert_copy(kind, "", "firing", &facts);
+                assert_eq!(rejected.summary_zh, plain.summary_zh);
+                assert_eq!(rejected.summary_en, plain.summary_en);
+            }
+        }
     }
 
     #[test]

@@ -128,7 +128,7 @@ impl Sample {
     }
 }
 
-async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<SpeedBook> {
+async fn collect(conn: &crate::database_lock::DatabaseLock, at: i64) -> Result<SpeedBook> {
     let mut groups = HashMap::<Endpoint, Sample>::new();
     let mut demand = demand::Book::default();
     let mut cursor = (at, i64::MAX);
@@ -291,7 +291,7 @@ mod tests {
             INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
             VALUES('op','quiet','i','email','me','market','pool','[]',900,1000);").unwrap();
         let at = WEEK_MS + 1000;
-        let conn = tokio::sync::Mutex::new(c);
+        let conn = crate::database_lock::DatabaseLock::new(c);
         let book = collect(&conn, at).await.unwrap();
         let c = conn.into_inner();
         assert_eq!(
