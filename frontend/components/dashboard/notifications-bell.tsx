@@ -255,10 +255,12 @@ export function NotificationsBell() {
             const order = item.eventKind === "voucher_order_updated";
             const leaseActions = clientLeaseActions(item);
             const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
-            const amount = order || leaseActions || dailyGroup ? null : payloadAmount(item.payload);
+            const alertCopy = localizedNotice(item, locale);
+            const quotaSummary = (item.eventKind === "share_daily_sold" || item.eventKind === "share_daily_started") && alertCopy?.summary;
+            const buyerEmail = item.payload.role === "provider" && typeof item.payload.buyerEmail === "string" ? item.payload.buyerEmail : null;
+            const amount = order || leaseActions || dailyGroup || quotaSummary ? null : payloadAmount(item.payload);
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
-            const alertCopy = localizedNotice(item, locale);
             const trial = shareTrialAction(item);
             const channelNotice = isChannelNotice(item);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
@@ -312,10 +314,11 @@ export function NotificationsBell() {
                 ) : null}
                 {advice ? <p className="mt-1 break-words text-xs leading-5 text-slate-600 tabular-nums">{alertWords(advice.zh, advice.en)}</p> : null}
                 {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
-                : item.objectKind === "share_daily" && typeof item.payload.share === "string" && !(Number(item.payload.count) > 1) ? (
-                  <p className="mt-1 break-words text-xs text-muted-foreground">
-                    {item.payload.share}
-                    {typeof item.payload.dailyUsd === "number" ? ` · $${item.payload.dailyUsd}${alertWords("/天", " a day")}` : ""}
+                : item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
+                  <p className="mt-1 wrap-anywhere text-xs text-muted-foreground">
+                    {typeof item.payload.share === "string" ? item.payload.share : "Share"}
+                    {buyerEmail ? ` · ${buyerEmail}` : ""}
+                    {!quotaSummary && typeof item.payload.dailyUsd === "number" ? ` · $${item.payload.dailyUsd}${alertWords("/天", " a day")}` : ""}
                   </p>
                 ) : null}
                 {item.objectKind === "market_access_request" && typeof item.payload.targetLabel === "string" ? (

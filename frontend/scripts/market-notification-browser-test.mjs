@@ -329,6 +329,116 @@ try {
   await inbox.getByRole("button", { name: /^通知/ }).waitFor({ state: "hidden" });
   assert.deepEqual(errors, []);
   console.log("PASS unified event categories, scoped account changes, read boundaries, pagination, recovery, keyboard, bilingual copy and four viewport widths");
+
+  actor = "seller";
+  const policy = { salesEnabled: true, minDailyUsd: 5, maxBuyers: 10, trialUsdMicros: 1000000, trialHours: 1 };
+  const buyerEmail = `${"buyer".repeat(12)}@example.test`;
+  const subscriptions = Array.from({ length: 10 }, (_, i) => ({
+    id: `sub-${i}`, kind: "paid", status: "active", buyerEmail: i === 9 ? buyerEmail : `person${i}@example.test`,
+    currentDailyUsd: 20, nextDailyUsd: 20, usedTodayPicos: "0", refundedUnits: "0", periodEndMs: null,
+  }));
+  const offer = { id: "night", shareId: "sh-night", shareName: "night-pro--dailynode", status: "active", revision: 1,
+    providerType: "codex_oauth", appType: "codex", models: [], whole: false, totalDailyUsd: 300, minDailyUsd: 10,
+    rateMilli: 22, buyers: 10, soldParts: subscriptions.map(() => 20), soldDailyUsd: 200, availableDailyUsd: 100,
+    uptimeMilli: null, escrowUnits: "0", creditedUnits: "0", refundedUnits: "0" };
+  const others = Array.from({ length: 6 }, (_, i) => ({ ...offer, id: `offer-${i}`, shareId: `sh-${i}`,
+    shareName: `day-${i}`, buyers: 0, soldParts: [], soldDailyUsd: 0, availableDailyUsd: 300 }));
+  const sale = { ...notice("market:sale", "service", "share_daily_sold", {
+    role: "provider", shareId: offer.shareId, share: offer.shareName, subscriptionId: "sub-9", buyerEmail,
+    dailyUsd: 20, amountUnits: "26611200", title: "Share quota sold", summaryEn: "$20 a day for 7 days. The buyer paid $3.08.",
+  }), objectKind: "share_daily", objectId: "sub-9", readAt: at };
+  let gone = false, details, above;
+  await inbox.route("**/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/v1/notifications") return json(route, { items: [sale], unread: 0 });
+    if (path === "/v1/market-maintenance/clients") return json(route, { items: [] });
+    if (path.startsWith("/v1/share-market/me/")) return json(route, { listings: [], subscriptions: [] });
+    if (!path.startsWith("/v1/share-daily/")) return route.fallback();
+    if (path.endsWith("/me/offers")) return json(route, { items: gone ? [{ ...offer, status: "closed", buyers: 0 }] : [...others, offer] });
+    if (path.endsWith("/me/candidates")) return json(route, { policy, items: [{ ...offer, offerId: gone ? null : offer.id, pricedModels: [] }] });
+    if (path.endsWith("/me/offers/night")) {
+      await details;
+      return json(route, { ...offer, subscriptions });
+    }
+    if (path.endsWith("/me/offers/offer-0")) {
+      await above;
+      return json(route, { ...others[0], subscriptions: subscriptions.map(s => ({ ...s, buyerEmail: "above@example.test" })) });
+    }
+    return json(route, { policy, items: [], subscriptions: [] });
+  });
+  const card = inbox.locator("article.ring-sky-200").filter({ hasText: offer.shareName });
+  const selected = inbox.locator('tr[aria-current="true"]');
+  const listing = base + "/share-market/?view=selling&focus=sh-night";
+  const noOverflow = async () => assert.ok(await inbox.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  for (const [width, height] of [[1360, 900], [390, 844]]) {
+    await inbox.setViewportSize({ width, height });
+    gone = false;
+    let release, releaseAbove;
+    above = new Promise(resolve => { releaseAbove = resolve; });
+    details = new Promise(resolve => { release = resolve; });
+    await inbox.goto(base + "/settings/");
+    await bell().click();
+    const entry = center.locator("li").filter({ hasText: buyerEmail });
+    await entry.getByText(`${offer.shareName} · ${buyerEmail}`, { exact: true }).waitFor();
+    const text = await entry.innerText();
+    assert.equal(text.split("$20").length, 2);
+    assert.equal(text.split("$3.08").length, 2);
+    assert.ok(await entry.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await entry.getByRole("link").click();
+    await inbox.waitForURL(listing + "&buyer=sub-9");
+    await card.waitFor();
+    // Not every browser keeps its place when content above grows.
+    await inbox.addStyleTag({ content: "* { overflow-anchor: none !important }" });
+    assert.equal(await selected.count(), 0);
+    release();
+    await selected.waitFor();
+    assert.equal(await selected.locator("[title]").getAttribute("title"), buyerEmail);
+    assert.ok(await selected.evaluate(el => el.classList.contains("ring-inset") && el.classList.contains("ring-sky-200")));
+    await inbox.waitForFunction(el => {
+      const { top, bottom } = el.getBoundingClientRect();
+      return top >= 0 && bottom <= innerHeight;
+    }, await selected.elementHandle());
+    const before = await inbox.evaluate(() => document.body.scrollHeight);
+    releaseAbove();
+    await inbox.getByTitle("above@example.test").first().waitFor();
+    assert.ok(await inbox.evaluate(() => document.body.scrollHeight) > before + 300);
+    await inbox.waitForFunction(el => {
+      const { top, bottom } = el.getBoundingClientRect();
+      return top >= 0 && bottom <= innerHeight;
+    }, await selected.elementHandle());
+    await noOverflow();
+
+    // Scrolling away while the table is pending is respected. The row is still marked.
+    details = new Promise(resolve => { release = resolve; });
+    await inbox.goto(listing + "&buyer=sub-9");
+    await card.waitFor();
+    await inbox.waitForFunction(() => scrollY > 0);
+    await inbox.mouse.move(width / 2, height / 2);
+    await inbox.mouse.wheel(0, -20000);
+    await inbox.waitForFunction(() => scrollY === 0);
+    release();
+    await selected.waitFor();
+    await inbox.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.ok(await card.evaluate(el => el.getBoundingClientRect().top > innerHeight));
+
+    await inbox.goto(listing + "&buyer=ended");
+    await card.getByTitle(buyerEmail).waitFor();
+    assert.equal(await selected.count(), 0);
+    await inbox.waitForFunction(el => {
+      const { top } = el.getBoundingClientRect();
+      return top >= 0 && top < innerHeight;
+    }, await card.elementHandle());
+    gone = true;
+    await inbox.goto(listing + "&buyer=ended");
+    await inbox.getByRole("status").filter({ hasText: "This listing has been taken down." }).waitFor();
+    await inbox.getByRole("button", { name: "Start a group", exact: true }).waitFor();
+    assert.equal(await inbox.locator("#daily-create").count(), 0);
+    await inbox.getByRole("button", { name: "Sell a Share", exact: true }).click();
+    await inbox.locator("#daily-share").waitFor();
+    await noOverflow();
+  }
+  assert.deepEqual(errors, []);
+  console.log("PASS Share seller notices locate late buyer rows, respect manual scroll and handle ended or delisted subscriptions at both widths");
 } finally {
   await browser?.close();
   await new Promise((closed) => server.close(closed));

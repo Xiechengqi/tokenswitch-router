@@ -164,7 +164,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     "contract_suspended", "contract_terminating_soon", "contract_resumed",
     "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
-    "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
+    "share_daily_sold", "share_daily_started", "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
     "topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed",
     "finance_hold", "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
@@ -285,6 +285,11 @@ export function notificationHref(item: UserNotification): string {
     if (Array.isArray(item.payload.items)) return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine");
     if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back" || item.eventKind === "share_daily_changed")) {
       return shareMarketHref({ workspace: "selling", shareId: item.objectId });
+    }
+    const { shareId } = item.payload;
+    if (item.payload.role === "provider" && typeof shareId === "string" && shareId &&
+        ["share_daily_sold", "share_daily_ended", "share_daily_claim"].includes(item.eventKind)) {
+      return shareMarketHref({ workspace: "selling", shareId }) + `&buyer=${encodeURIComponent(item.objectId)}`;
     }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
     if (hasQuotaFit(item)) return `${href}&adjust=fit`;

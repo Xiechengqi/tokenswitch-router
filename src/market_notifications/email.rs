@@ -442,6 +442,13 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             url.query_pairs_mut().append_pair("view", "selling");
             if let Some(share) = field(&item.payload, "shareId") {
                 url.query_pairs_mut().append_pair("focus", share);
+                if matches!(
+                    item.event_kind.as_str(),
+                    "share_daily_sold" | "share_daily_ended" | "share_daily_claim"
+                ) && let Some(id) = field(&item.payload, "subscriptionId")
+                {
+                    url.query_pairs_mut().append_pair("buyer", id);
+                }
             }
         } else {
             url.query_pairs_mut().append_pair("view", "mine");

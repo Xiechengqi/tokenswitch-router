@@ -1179,6 +1179,16 @@ fn a_short_balance_pauses_for_a_day_and_the_quota_stays_reserved() {
             assert_eq!(client(&c, true, end + 23 * HOUR_MS), ["upsert 30000000"]);
             let s = sub(&c, &id).unwrap();
             assert_eq!((s.status.as_str(), s.seq), ("active", 2));
+            assert_eq!(
+                total(
+                    &c,
+                    "SELECT count(*) FROM market_notification_outbox
+                WHERE event_kind IN ('share_daily_started','share_daily_sold')
+                AND payload_json->>'renewed'=1 AND payload_json NOT LIKE '%cat@example.org%'
+                AND (audience='buyer' OR payload_json->>'shareId'='share-a')"
+                ),
+                2
+            );
             // Paid from the day it runs again.
             assert_eq!(s.first_day, Some(day_of(end + 23 * HOUR_MS)));
             assert_eq!(wallet_of(&c, "cat"), (150 * USD - 2 * MONTH, 0));
@@ -1401,6 +1411,15 @@ fn a_deleted_share_returns_every_day_that_was_not_delivered() {
     assert_eq!(status(&c, &waiting), "ended");
     assert_eq!(note_count(&c, "ann", "share_daily_ended"), 1);
     assert_eq!(note_count(&c, "seller", "share_daily_ended"), 1);
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM market_notification_outbox
+        WHERE event_kind='share_daily_ended' AND audience='provider'
+        AND payload_json->>'shareId'='share-a' AND payload_json NOT LIKE '%ann@example.org%'"
+        ),
+        1
+    );
     assert_eq!(note_count(&c, "bob", "share_daily_ended"), 0);
     // Half of today was served and is paid for like any other half day.
     let kept = 1000 * USD - wallet_of(&c, "ann").0;
@@ -2680,6 +2699,9 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
     assert_eq!(note_count(&c, "ann", "share_daily_refunded"), auto);
     assert_eq!(note_count(&c, "ann", "share_daily_claim"), 1);
     assert_eq!(note_count(&c, "seller", "share_daily_claim"), 2);
+    assert_eq!(total(&c, "SELECT count(*) FROM market_notification_outbox
+        WHERE event_kind='share_daily_claim' AND audience='provider' AND payload_json->>'stage' IN ('refund','reject')
+        AND payload_json->>'shareId'='share-a' AND payload_json NOT LIKE '%ann@example.org%'"), 1);
     sound(&c);
 }
 
