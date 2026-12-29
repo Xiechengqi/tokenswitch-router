@@ -31,9 +31,11 @@ pub struct RunRecord {
     stopped_at: Option<i64>,
     #[serde(default)]
     unexpected_exits: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_exit: Option<UnexpectedExit>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnexpectedExit {
     started_at: i64,
@@ -44,7 +46,7 @@ pub struct UnexpectedExit {
 }
 
 impl RunRecord {
-    fn read(dir: &Path) -> Result<Option<Self>> {
+    pub(crate) fn read(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join("router-run.json");
         let meta = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -81,6 +83,7 @@ impl RunRecord {
             boot_id,
             stopped_at: None,
             unexpected_exits: vec![],
+            pending_exit: None,
         };
         let Some(old) = previous else {
             return (record, RunStatus::default());
@@ -92,21 +95,25 @@ impl RunRecord {
             record.unexpected_exits.push(now);
         }
         record.prune(now);
-        let exit = unexpected.then(|| UnexpectedExit {
-            started_at: now,
-            count: record.unexpected_exits.len(),
-            host_rebooted: old
-                .boot_id
-                .as_ref()
-                .zip(record.boot_id.as_ref())
-                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a != b),
-            downtime_secs: last_sample
-                .and_then(|t| now.checked_sub(t))
-                .filter(|d| *d >= 0),
-        });
+        let exit = unexpected
+            .then(|| UnexpectedExit {
+                started_at: now,
+                count: record.unexpected_exits.len(),
+                host_rebooted: old
+                    .boot_id
+                    .as_ref()
+                    .zip(record.boot_id.as_ref())
+                    .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a != b),
+                downtime_secs: last_sample
+                    .and_then(|t| now.checked_sub(t))
+                    .filter(|d| *d >= 0),
+            })
+            .or(old.pending_exit);
+        record.pending_exit = exit.clone();
         (
             record,
             RunStatus {
+                started_at: now,
                 exit,
                 tasks: vec![],
             },
@@ -121,6 +128,9 @@ impl RunRecord {
 
     pub fn stop(mut self, dir: &Path, now: i64) {
         self.prune(now);
+        if now.saturating_sub(self.started_at) >= STABLE_SECS {
+            self.pending_exit = None;
+        }
         self.stopped_at = Some(now);
         self.write(dir);
     }
@@ -136,6 +146,7 @@ pub struct StoppedTask {
 
 #[derive(Debug, Clone, Default)]
 pub struct RunStatus {
+    started_at: i64,
     exit: Option<UnexpectedExit>,
     pub tasks: Vec<StoppedTask>,
 }
@@ -143,7 +154,7 @@ pub struct RunStatus {
 impl RunStatus {
     pub fn unexpected_exit(&self, now: i64) -> Option<(&'static str, &UnexpectedExit)> {
         let exit = self.exit.as_ref()?;
-        (now.saturating_sub(exit.started_at) < STABLE_SECS).then_some((
+        (now.saturating_sub(self.started_at) < STABLE_SECS).then_some((
             if exit.count >= 3 {
                 "critical"
             } else {
@@ -184,7 +195,8 @@ impl RunHealth {
             .inspect_err(|error| tracing::debug!(%error, "host boot ID unavailable"))
             .map(|id| id.trim().to_owned())
             .ok();
-        let last = if previous.as_ref().is_some_and(|p| p.stopped_at.is_none()) {
+        let unexpected = previous.as_ref().is_some_and(|p| p.stopped_at.is_none());
+        let last = if unexpected {
             store
                 .latest_sample_timestamps()
                 .await
@@ -195,6 +207,13 @@ impl RunHealth {
             None
         };
         let (record, status) = RunRecord::next(previous, now, boot_id, last);
+        if unexpected && let Some(exit) = &status.exit {
+            warn!(
+                downtime_secs = %exit.downtime_secs.map_or_else(|| "unknown".into(), |d| d.to_string()),
+                exits_in_30_minutes = exit.count,
+                "Router restarted after an unexpected exit"
+            );
+        }
         record.write(dir);
         *self.status.lock().unwrap() = status;
         record
@@ -349,10 +368,27 @@ mod tests {
             record = RunRecord::next(Some(record), t, None, None).0;
         }
         assert_eq!(record.unexpected_exits, (6..=25).collect::<Vec<_>>());
-        record.stopped_at = Some(30);
-        let (record, status) = RunRecord::next(Some(record), 1824, None, None);
+        let dir = TestDirectory::new().unwrap();
+        record.stop(dir.path(), 625);
+        let (record, status) =
+            RunRecord::next(RunRecord::read(dir.path()).unwrap(), 1824, None, None);
         assert_eq!(record.unexpected_exits, [25]);
         assert!(status.unexpected_exit(1824).is_none());
+    }
+
+    #[test]
+    fn old_journal_needs_no_pending_exit_field() {
+        let dir = TestDirectory::new().unwrap();
+        for (stop, unexpected) in [("", true), (r#","stoppedAt":99"#, false)] {
+            fs::write(
+                dir.path().join("router-run.json"),
+                format!(r#"{{"startedAt":80,"bootId":"a"{stop}}}"#),
+            )
+            .unwrap();
+            let (_, status) =
+                RunRecord::next(RunRecord::read(dir.path()).unwrap(), 100, None, None);
+            assert_eq!(status.unexpected_exit(100).is_some(), unexpected);
+        }
     }
 
     #[tokio::test(start_paused = true)]

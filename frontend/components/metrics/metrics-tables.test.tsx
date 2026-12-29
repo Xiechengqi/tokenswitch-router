@@ -42,3 +42,21 @@ test("live rows use snapshot status and historical rows prefer their own transit
   assert.match(render("zh-CN", false, row), /触发中/);
   assert.match(render("en", true, { ...row, details: { status: "firing", transition: "escalated" } }), /Escalated/);
 });
+
+test("actions without a summary name the Share or model outside the details", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    for (const [entityKind, entityId, transition] of [
+      ["share", "night-pro", "acknowledged"],
+      ["model", "model-x", "silenced"],
+    ] as const) {
+      const row = {
+        ...event,
+        kind: entityKind === "share" ? "llm_target_failing" : "token_model_unavailable",
+        copy: { ...event.copy!, summaryZh: "", summaryEn: "" },
+        details: { entityKind, entityId, transition },
+      };
+      const label = entityKind === "share" ? "Share" : locale === "en" ? "Model" : "模型";
+      assert.ok(render(locale, true, row).split("<details")[0].includes(`${label} ${entityId}`));
+    }
+  }
+});

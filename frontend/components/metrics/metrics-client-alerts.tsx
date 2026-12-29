@@ -220,12 +220,14 @@ export function AlertsTab({
         <Card.Content className="grid gap-4">
           <div className="grid gap-3 border-b pb-4 md:grid-cols-[minmax(0,1fr)_180px]">
             <Input
+              className="h-9 border-input"
               value={note}
               onChange={(event) => setNote(event.target.value)}
               placeholder={t("metrics.alerts.notePlaceholder")}
               aria-label={t("metrics.alerts.notePlaceholder")}
             />
             <CompactSelect
+              triggerClassName="h-9 border-input"
               value={silenceDuration}
               onChange={setSilenceDuration}
               ariaLabel={t("metrics.alerts.silenceDuration")}
@@ -418,7 +420,8 @@ function IncidentRow({
   } else if (incident.scope === "client" && incident.closeMode === "auto") {
     stateNote = t("metrics.alerts.autoClose");
   } else if (evaluation === "recovering" && typeof recoveryMinutes === "number") {
-    stateNote = t("metrics.alerts.recovering", { minutes: recoveryMinutes });
+    const pending = incident.kind === "llm_target_failing" || incident.kind === "token_model_unavailable";
+    stateNote = t(pending ? "metrics.alerts.confirmingClear" : "metrics.alerts.recovering", { minutes: recoveryMinutes });
   } else if (evaluation === "unavailable") {
     stateNote = t("metrics.alerts.unavailable");
   } else if (typeof evaluation === "string" && ["awaiting_traffic", "sampling_unavailable", "verifying_recovery", "observing"].includes(evaluation)) {
@@ -427,7 +430,7 @@ function IncidentRow({
   const isBusy = busy.startsWith(`incident:${incident.id}:`);
   return (
     <div className="grid gap-3 rounded-md border bg-background p-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
-      <div className="min-w-0">
+      <div className="min-w-0 wrap-anywhere">
         <div className="flex flex-wrap items-center gap-2">
           <Chip color={incident.severity === "critical" ? "danger" : incident.severity === "warning" ? "warning" : "default"} size="sm" variant="soft">
             {t(`metrics.alerts.severity.${incident.severity}` as MessageKey)}
@@ -455,20 +458,20 @@ function IncidentRow({
       </div>
       <div className="flex flex-wrap gap-2 lg:justify-end">
         {incident.status === "firing" ? (
-          <Button variant="outline" size="sm" onClick={() => onAction("acknowledge")} isDisabled={isBusy}>
-            {busy.endsWith(":acknowledge") ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+          <Button variant="outline" size="sm" className="h-9 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => onAction("acknowledge")} isDisabled={isBusy}>
+            {busy === `incident:${incident.id}:acknowledge` ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
             {t("metrics.alerts.acknowledge")}
           </Button>
         ) : null}
         {!incident.resolvedAt && incident.status !== "silenced" ? (
-          <Button variant="outline" size="sm" onClick={() => onAction("silence")} isDisabled={isBusy}>
-            {busy.endsWith(":silence") ? <Loader2 className="h-4 w-4 animate-spin" /> : <BellOff className="h-4 w-4" />}
+          <Button variant="outline" size="sm" className="h-9 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => onAction("silence")} isDisabled={isBusy}>
+            {busy === `incident:${incident.id}:silence` ? <Loader2 className="h-4 w-4 animate-spin" /> : <BellOff className="h-4 w-4" />}
             {t("metrics.alerts.silence")}
           </Button>
         ) : null}
         {incident.status === "acknowledged" || incident.status === "silenced" ? (
-          <Button variant="outline" size="sm" onClick={() => onAction("resume")} isDisabled={isBusy}>
-            {busy.endsWith(":resume") ? <Loader2 className="h-4 w-4 animate-spin" /> : <BellRing className="h-4 w-4" />}
+          <Button variant="outline" size="sm" className="h-9 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => onAction("resume")} isDisabled={isBusy}>
+            {busy === `incident:${incident.id}:resume` ? <Loader2 className="h-4 w-4 animate-spin" /> : <BellRing className="h-4 w-4" />}
             {t("metrics.alerts.resume")}
           </Button>
         ) : null}

@@ -121,7 +121,13 @@ fn reminder_summary(copy: &mut AlertCopy, secs: u64, open_count: Option<u64>) {
     }
 }
 
-fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
+fn alert_name(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().and_then(crate::metrics::alert_label)
+}
+
+fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value) {
+    let duration = facts["durationSecs"].as_u64();
+    let trigger = &facts["trigger"];
     match kind {
         "router_unexpected_exit" => {
             copy.summary_zh = "Router 已稳定运行 10 分钟。".into();
@@ -135,14 +141,73 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
             return;
         }
         "llm_target_failing" => {
-            copy.summary_zh = "不再看到连续失败。".into();
-            copy.summary_en = "We no longer see repeated failures.".into();
-            return;
+            let first = &trigger["targets"][0];
+            let (Some(share), Some(model), Some(count)) = (
+                alert_name(&first["share"]),
+                alert_name(&first["model"]),
+                trigger["targetCount"].as_u64(),
+            ) else {
+                copy.summary_zh = "不再看到连续失败。".into();
+                copy.summary_en = "We no longer see repeated failures.".into();
+                return;
+            };
+            let succeeded = facts["allSucceeded"] == true;
+            if count == 1 {
+                let zh = format!("Share {share} 的 {model}");
+                let en = format!("{model} on Share {share}");
+                if succeeded {
+                    copy.summary_zh = format!("{zh} 已有请求成功。");
+                    copy.summary_en = format!("{en} has had a successful request.");
+                } else {
+                    copy.summary_zh =
+                        format!("{zh} 不再连续失败，但最近没有成功请求，不确定是否修好。");
+                    copy.summary_en = format!(
+                        "{en} is no longer failing repeatedly, but it has had no recent successful request, so we can't tell if it's fixed."
+                    );
+                }
+            } else {
+                // Only the models named in the firing notice were checked.
+                let count = count.min(5);
+                let zh = format!("Share {share} 的 {model} 等 {count} 个模型");
+                let en = format!("{count} models on Share {share}, including {model},");
+                if succeeded {
+                    copy.summary_zh = format!("{zh}均已有请求成功。");
+                    copy.summary_en = format!("{en} have each had a successful request.");
+                } else {
+                    copy.summary_zh =
+                        format!("{zh}不再连续失败，但其中有模型最近没有成功请求，不确定是否修好。");
+                    copy.summary_en = format!(
+                        "{en} are no longer failing repeatedly, but at least one has had no recent successful request, so we can't tell if they're fixed."
+                    );
+                }
+            }
         }
         "token_model_unavailable" => {
-            copy.summary_zh = "买家请求不再因为没有卖家被拒。".into();
-            copy.summary_en = "Requests are no longer being refused for lack of a seller.".into();
-            return;
+            let first = &trigger["models"][0];
+            let (Some(model), Some(count)) =
+                (alert_name(&first["model"]), trigger["modelCount"].as_u64())
+            else {
+                copy.summary_zh = "买家请求不再因为没有卖家被拒。".into();
+                copy.summary_en =
+                    "Requests are no longer being refused for lack of a seller.".into();
+                return;
+            };
+            if first["reason"] != "not_listed" {
+                copy.summary_zh = format!("买家对 {model} 的请求不再因为没有卖家被拒。");
+                copy.summary_en = format!(
+                    "Requests for {model} are no longer being refused for lack of a seller."
+                );
+            } else if count == 1 {
+                copy.summary_zh = format!("没上架的模型 {model} 最近不再被反复请求。");
+                copy.summary_en = format!(
+                    "Buyers have stopped repeatedly requesting the unlisted model {model}."
+                );
+            } else {
+                copy.summary_zh = format!("{model} 等 {count} 个没上架的模型最近不再被反复请求。");
+                copy.summary_en = format!(
+                    "Buyers have stopped repeatedly requesting {count} unlisted models, including {model}."
+                );
+            }
         }
         "llm_error_rate" | "ssh_emfile" => {
             if copy.summary_zh.is_empty() {
@@ -387,8 +452,8 @@ fn append_worst(copy: &mut AlertCopy, worst: &serde_json::Value, failed: u64) {
 fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
     let first = &facts["targets"][0];
     let (Some(share), Some(model), Some(n), Some(total), Some(count)) = (
-        first["share"].as_str(),
-        first["model"].as_str(),
+        alert_name(&first["share"]),
+        alert_name(&first["model"]),
         first["failed"].as_u64(),
         first["eligible"].as_u64(),
         facts["targetCount"].as_u64(),
@@ -407,7 +472,24 @@ fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
         )
     };
     let name = format!("Share {share} 的 {model}");
-    if count > 1 {
+    if count > 1 && facts["failed"].is_u64() {
+        let names: Vec<_> = facts["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(5)
+            .filter_map(|row| alert_name(&row["model"]))
+            .collect();
+        copy.summary_zh = format!(
+            "最近 10 分钟，Share {share} 有 {count} 个模型连续失败，包括{}。其中 {model} {zh}。",
+            names.join("、")
+        );
+        copy.summary_en = format!(
+            "In the last 10 minutes, {count} models on Share {share} had repeated failures, including {}. For {model}, {en} failed.",
+            names.join(", ")
+        );
+    } else if count > 1 {
+        // Older incidents grouped pairs across Shares.
         copy.summary_zh =
             format!("最近 10 分钟，{count} 组 Share 和模型连续失败。其中 {name} {zh}。");
         copy.summary_en = format!(
@@ -502,7 +584,7 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         }
     } else if kind == "token_model_unavailable"
         && let (Some(model), Some(count), Some(refused)) = (
-            facts["models"][0]["model"].as_str(),
+            alert_name(&facts["models"][0]["model"]),
             facts["modelCount"].as_u64(),
             facts["refused"].as_u64(),
         )
@@ -515,9 +597,23 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         } else {
             (format!("{model} "), model.to_owned())
         };
-        copy.summary_zh = format!("最近 10 分钟，{zh}有 {refused} 次请求没有卖家可接。");
-        copy.summary_en =
-            format!("In the last 10 minutes, no seller could take {refused} requests for {en}.");
+        if facts["models"][0]["reason"] == "not_listed" {
+            let these = if count == 1 {
+                "这个模型"
+            } else {
+                "这些模型"
+            };
+            copy.summary_zh =
+                format!("最近 10 分钟，{zh}有 {refused} 次请求被拒。没有卖家上架{these}。");
+            copy.summary_en = format!(
+                "No seller has listed {en}. Buyers had {refused} requests refused in the last 10 minutes."
+            );
+        } else {
+            copy.summary_zh = format!("最近 10 分钟，{zh}有 {refused} 次请求没有卖家可接。");
+            copy.summary_en = format!(
+                "In the last 10 minutes, no seller could take {refused} requests for {en}."
+            );
+        }
     } else if kind == "ssh_emfile" {
         (copy.summary_zh, copy.summary_en) = ssh_fd_summary(facts, resolved);
     } else if kind == "llm_error_rate" {
@@ -562,7 +658,7 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         copy.summary_en
             .push_str(" The previous alert rule was retired.");
     } else if resolved {
-        recovery_summary(&mut copy, kind, facts["durationSecs"].as_u64());
+        recovery_summary(&mut copy, kind, facts);
     }
     copy
 }
@@ -1130,8 +1226,14 @@ mod tests {
             "Router 上次没有正常停止，停了约 7 秒后重新启动。"
         );
         assert!(first.summary_en.contains("about 7 seconds"));
-        assert!(first.action_zh.unwrap().contains("回滚"));
-        assert!(first.action_en.unwrap().contains("roll back"));
+        let zh = first.action_zh.unwrap();
+        let en = first.action_en.unwrap();
+        assert!(zh.contains("回滚") && zh.contains("标准错误") && zh.contains("journalctl -u"));
+        assert!(
+            en.contains("roll back")
+                && en.contains("standard error")
+                && en.contains("journalctl -u")
+        );
         assert!(first.facts.is_empty());
         let third = run_notice(kind, "escalated", json!({"count":3}));
         assert_eq!(
@@ -1291,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn target_warnings_show_only_the_leading_pair_and_never_claim_a_fix() {
+    fn legacy_target_warnings_show_only_the_leading_pair_and_never_claim_a_fix() {
         let kind = "llm_target_failing";
         assert_eq!(
             notification_kinds::alert_level(kind, "critical"),
@@ -1324,7 +1426,7 @@ mod tests {
             for text in [notice.bark_body(), notice.telegram_markdown()] {
                 assert!(!text.contains("private") && !text.contains("。 "));
             }
-            let recovery = resolved_notice(kind, json!({"durationSecs":600, "trigger":facts}));
+            let recovery = resolved_notice(kind, json!({"durationSecs":600}));
             assert_eq!(recovery.summary_zh, "不再看到连续失败。");
             assert_eq!(recovery.summary_en, "We no longer see repeated failures.");
             assert!(
@@ -1375,7 +1477,7 @@ mod tests {
             assert!(notice.action_zh.unwrap().contains("管理 → 路由"));
             assert!(notice.action_en.unwrap().contains("Manage → Routes"));
             assert!(notice.facts.is_empty());
-            let resolved = resolved_notice(kind, json!({"durationSecs":960,"trigger":facts}));
+            let resolved = resolved_notice(kind, json!({"durationSecs":960}));
             assert_eq!(resolved.summary_zh, "买家请求不再因为没有卖家被拒。");
             assert_eq!(
                 resolved.summary_en,
@@ -1386,6 +1488,110 @@ mod tests {
                     && resolved.action_en.is_none()
                     && resolved.facts.is_empty()
             );
+        }
+    }
+
+    fn check_recovery(kind: &str, facts: serde_json::Value, zh: &str, en: &str) {
+        let copy = alert_copy(kind, "", "resolved", &facts);
+        let outgoing = resolved_notice(kind, facts);
+        assert_eq!(copy.summary_zh, format!("{zh}告警持续 5 分钟。"));
+        assert_eq!(copy.summary_en, format!("{en} The alert lasted 5 minutes."));
+        assert_eq!(outgoing.summary_zh, copy.summary_zh);
+        assert_eq!(outgoing.summary_en, copy.summary_en);
+        assert!(outgoing.telegram_plain().contains(&copy.summary_zh));
+        assert!(outgoing.bark_body().contains(&copy.summary_zh));
+        assert!(outgoing.facts.is_empty());
+    }
+
+    #[test]
+    fn share_recovery_names_the_trigger_models_and_distinguishes_missing_successes() {
+        let kind = "llm_target_failing";
+        for (count, success, zh, en) in [
+            (
+                1,
+                true,
+                "Share X 的 M 已有请求成功。",
+                "M on Share X has had a successful request.",
+            ),
+            (
+                1,
+                false,
+                "Share X 的 M 不再连续失败，但最近没有成功请求，不确定是否修好。",
+                "M on Share X is no longer failing repeatedly, but it has had no recent successful request, so we can't tell if it's fixed.",
+            ),
+            (
+                3,
+                true,
+                "Share X 的 M 等 3 个模型均已有请求成功。",
+                "3 models on Share X, including M, have each had a successful request.",
+            ),
+            (
+                3,
+                false,
+                "Share X 的 M 等 3 个模型不再连续失败，但其中有模型最近没有成功请求，不确定是否修好。",
+                "3 models on Share X, including M, are no longer failing repeatedly, but at least one has had no recent successful request, so we can't tell if they're fixed.",
+            ),
+        ] {
+            let models = ["M", "N", "O"]
+                .into_iter()
+                .take(count)
+                .map(|model| json!({"share":"X","model":model,"failed":5,"eligible":5}))
+                .collect::<Vec<_>>();
+            let trigger = json!({"targetCount":count,"targets":models,"failed":5*count});
+            if count > 1 {
+                let notice = run_notice(kind, "firing", trigger.clone());
+                assert!(
+                    notice.summary_zh.contains("Share X") && notice.summary_zh.contains("M、N、O")
+                );
+                assert!(
+                    notice.summary_en.contains("Share X") && notice.summary_en.contains("M, N, O")
+                );
+            }
+            check_recovery(
+                kind,
+                json!({"durationSecs":300,"trigger":trigger,"allSucceeded":success}),
+                zh,
+                en,
+            );
+        }
+    }
+
+    #[test]
+    fn supply_copy_distinguishes_unlisted_models_from_unavailable_sellers() {
+        let kind = "token_model_unavailable";
+        for (count, reason, zh, en) in [
+            (
+                1,
+                "offline",
+                "买家对 M 的请求不再因为没有卖家被拒。",
+                "Requests for M are no longer being refused for lack of a seller.",
+            ),
+            (
+                1,
+                "not_listed",
+                "没上架的模型 M 最近不再被反复请求。",
+                "Buyers have stopped repeatedly requesting the unlisted model M.",
+            ),
+            (
+                3,
+                "not_listed",
+                "M 等 3 个没上架的模型最近不再被反复请求。",
+                "Buyers have stopped repeatedly requesting 3 unlisted models, including M.",
+            ),
+        ] {
+            let trigger =
+                json!({"modelCount":count,"models":[{"model":"M","reason":reason}],"refused":5});
+            let firing = run_notice(kind, "firing", trigger.clone());
+            assert_eq!(firing.title_zh, "有模型买不到");
+            assert_eq!(
+                firing.summary_zh.contains("没有卖家上架"),
+                reason == "not_listed"
+            );
+            assert_eq!(
+                firing.summary_en.contains("No seller has listed"),
+                reason == "not_listed"
+            );
+            check_recovery(kind, json!({"durationSecs":300,"trigger":trigger}), zh, en);
         }
     }
 

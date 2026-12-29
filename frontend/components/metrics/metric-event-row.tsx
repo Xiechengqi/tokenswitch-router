@@ -13,7 +13,10 @@ export function MetricEventRow({ event, full, locale, t }: {
   const { copy, details, severity } = event;
   const zh = locale.startsWith("zh");
   const title = (zh ? copy?.titleZh : copy?.titleEn) || event.message;
-  const summary = zh ? copy?.summaryZh : copy?.summaryEn;
+  const entity = details?.entityKind === "share" ? t("metrics.header.share")
+    : details?.entityKind === "model" ? t("metrics.refusals.model") : null;
+  const summary = (zh ? copy?.summaryZh : copy?.summaryEn)
+    || (entity && typeof details?.entityId === "string" ? `${entity} ${details.entityId}` : null);
   const state = eventStates.find((value) => value === (details?.transition ?? details?.status));
   const dot = severity === "critical" ? "bg-red-500" : severity === "warning" ? "bg-amber-500" : "bg-slate-400";
   return (

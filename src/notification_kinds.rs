@@ -200,9 +200,11 @@ pub const KINDS: &[NoticeKind] = &[
         "Router restarted after an unclean shutdown.",
         "Router 上次没有正常停止，现已重新启动。",
         Some(
-            "Check the system logs for errors before the exit. If it keeps happening, roll back to the previous version.",
+            "Router logs show events before the crash. The cause may appear only in the service's standard error. For systemd, run journalctl -u <service>. If crashes continue, roll back to the previous version.",
         ),
-        Some("查看系统日志里退出前的报错。反复出现时先回滚到上一个版本。"),
+        Some(
+            "「Router 日志」只记录崩溃前的情况。崩溃原因可能只在服务的标准错误里。使用 systemd 时请查 journalctl -u <服务名>。反复崩溃时先回滚到上一个版本。",
+        ),
     ),
     action(
         "router_task_stopped",

@@ -1,5 +1,6 @@
 pub mod collector;
 mod llm_targets;
+pub(crate) use llm_targets::label as alert_label;
 pub mod llm_unserved;
 pub mod market_accounts;
 pub mod market_routes;
@@ -1333,35 +1334,39 @@ fn build_alert_conditions(
     email: crate::email_health::EmailHealth,
 ) -> AlertConditions {
     let mut conditions = AlertConditions::default();
-    // One incident per task: a stop that needs a restart must not stay hidden
-    // behind another task's open incident.
-    for task in &run.tasks {
+    let mut push_entity = |kind: &str,
+                           entity: &str,
+                           id: &str,
+                           severity: &str,
+                           title: &str,
+                           message: &str,
+                           details| {
         conditions.firing.push(AlertCondition {
-            fingerprint: format!("router_task_stopped:task:{}", task.name),
+            fingerprint: format!("{kind}:{entity}:{id}"),
             scope: "metrics".into(),
-            kind: "router_task_stopped".into(),
-            entity_kind: "task".into(),
-            entity_id: Some(task.name.into()),
-            severity: "critical".into(),
-            title: "Background task stopped".into(),
-            message: "A Router background task stopped unexpectedly".into(),
-            details: serde_json::json!(task),
+            kind: kind.into(),
+            entity_kind: entity.into(),
+            entity_id: Some(id.into()),
+            severity: severity.into(),
+            title: title.into(),
+            message: message.into(),
+            details,
         });
+    };
+    for task in &run.tasks {
+        push_entity(
+            "router_task_stopped",
+            "task",
+            task.name,
+            "critical",
+            "Background task stopped",
+            "A Router background task stopped unexpectedly",
+            serde_json::json!(task),
+        );
     }
-    let mut push =
-        |kind: &str, severity: &str, title: &str, message: &str, details: serde_json::Value| {
-            conditions.firing.push(AlertCondition {
-                fingerprint: format!("{kind}:router:router"),
-                scope: "metrics".into(),
-                kind: kind.into(),
-                entity_kind: "router".into(),
-                entity_id: Some("router".into()),
-                severity: severity.into(),
-                title: title.into(),
-                message: message.into(),
-                details,
-            });
-        };
+    let mut push = |kind: &str, severity: &str, title: &str, message: &str, details| {
+        push_entity(kind, "router", "router", severity, title, message, details);
+    };
     if let Some((severity, exit)) = run.unexpected_exit(host.timestamp) {
         push(
             "router_unexpected_exit",
@@ -1611,21 +1616,6 @@ fn build_alert_conditions(
             );
         }
     }
-    if let Some(targets) = &llm.targets {
-        if let Some(details) = &targets.failing {
-            push(
-                "llm_target_failing",
-                "warning",
-                "Repeated model failures on a Share",
-                "A model keeps failing on a Share",
-                details.clone(),
-            );
-        }
-    } else {
-        conditions
-            .unavailable
-            .insert("llm_target_failing:router:router".into());
-    }
     if llm.rate_limit_per_minute >= 5.0 {
         push(
             "llm_rate_limit",
@@ -1634,21 +1624,6 @@ fn build_alert_conditions(
             "LLM rate limits increased",
             serde_json::json!({ "rateLimitPerMinute": llm.rate_limit_per_minute }),
         );
-    }
-    if let Some(rows) = supply {
-        if let Some(details) = market_routes::unavailable_details(rows) {
-            push(
-                "token_model_unavailable",
-                "warning",
-                "A model has no available seller",
-                "No seller could take repeated requests for a model",
-                details,
-            );
-        }
-    } else {
-        conditions
-            .unavailable
-            .insert("token_model_unavailable:router:router".into());
     }
     if email.firing {
         push(
@@ -1676,6 +1651,41 @@ fn build_alert_conditions(
             "Router could not read the Client presence state",
             serde_json::json!({ "error": error.chars().take(500).collect::<String>() }),
         );
+    }
+    if let Some(targets) = &llm.targets {
+        for (share, details) in &targets.failing {
+            push_entity(
+                "llm_target_failing",
+                "share",
+                share,
+                "warning",
+                "Repeated model failures on a Share",
+                "A model keeps failing on a Share",
+                details.clone(),
+            );
+        }
+    } else {
+        conditions
+            .unavailable_kinds
+            .insert("llm_target_failing".into());
+    }
+    if let Some(rows) = supply {
+        for (model, details) in market_routes::unavailable_details(rows) {
+            let (entity, id) = model.map_or(("router", "router"), |id| ("model", id));
+            push_entity(
+                "token_model_unavailable",
+                entity,
+                id,
+                "warning",
+                "A model has no available seller",
+                "No seller could take repeated requests for a model",
+                details,
+            );
+        }
+    } else {
+        conditions
+            .unavailable_kinds
+            .insert("token_model_unavailable".into());
     }
     conditions
 }

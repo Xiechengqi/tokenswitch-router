@@ -26,7 +26,23 @@ pub(super) const GROUPS: &str = concat!(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Targets {
     pub worst: Vec<Value>,
-    pub failing: Option<Value>,
+    pub failing: BTreeMap<String, Value>,
+    last_success: BTreeMap<String, BTreeMap<String, i64>>,
+}
+
+impl Targets {
+    pub(crate) fn succeeded_after(&self, trigger: &Value, started_at: i64) -> bool {
+        trigger["targets"].as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows.iter().all(|row| {
+                    row["share"]
+                        .as_str()
+                        .and_then(|share| self.last_success.get(share))
+                        .and_then(|models| models.get(row["model"].as_str()?))
+                        .is_some_and(|&last| last > started_at)
+                })
+        })
+    }
 }
 
 #[derive(Default)]
@@ -80,11 +96,12 @@ impl Group {
 
 // Only public identifiers belong in incident details, even if a caller supplied
 // free text or a credential in place of a model id.
-pub(super) fn label(value: &str) -> Option<&str> {
-    (value.len() <= 250
+pub(crate) fn label(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value.len() <= 250
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._/:+".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/:+[]".contains(&b))
         && !["sk-", "ccsk_", "ccrt_", "tm_live_", "AIzaSy"]
             .iter()
             .any(|p| value.starts_with(p)))
@@ -93,9 +110,6 @@ pub(super) fn label(value: &str) -> Option<&str> {
 
 pub(super) fn load(conn: &Connection, end: i64) -> rusqlite::Result<Targets> {
     let bounds = [end - WINDOW, end];
-    if !conn.query_row(HAS_FAILURE, bounds, |r| r.get::<_, bool>(0))? {
-        return Ok(Targets::default());
-    }
     let mut groups = BTreeMap::<(Option<String>, String), Group>::new();
     let mut stmt = conn.prepare(GROUPS)?;
     let mut rows = stmt.query(bounds)?;
@@ -117,30 +131,53 @@ pub(super) fn load(conn: &Connection, end: i64) -> rusqlite::Result<Targets> {
         }
     }
 
-    let mut worst = Vec::new();
-    let mut targets = Vec::new();
+    let mut result = Targets::default();
+    let mut failing = BTreeMap::<String, Vec<(String, Group)>>::new();
     for ((share, model), group) in groups {
         let share = share.as_deref().and_then(label);
         let model = label(&model).unwrap_or("-");
         if group.recent.failed > 0 {
-            worst.push(group.recent.details(share, model));
+            result.worst.push(group.recent.details(share, model));
         }
-        if share.is_some() && model != "-" && group.failing(end) {
-            targets.push(group.target.details(share, model));
+        let Some(share) = share.filter(|_| model != "-") else {
+            continue;
+        };
+        if let Some(last) = group.last_success {
+            result
+                .last_success
+                .entry(share.into())
+                .or_default()
+                .insert(model.into(), last);
+        }
+        if group.failing(end) {
+            failing
+                .entry(share.into())
+                .or_default()
+                .push((model.into(), group));
         }
     }
-    for rows in [&mut worst, &mut targets] {
-        rows.sort_by_key(|row| std::cmp::Reverse(row["failed"].as_u64()));
+    result
+        .worst
+        .sort_by_key(|row| std::cmp::Reverse(row["failed"].as_u64()));
+    result.worst.truncate(3);
+    for (share, mut models) in failing {
+        models.sort_by_key(|(_, g)| std::cmp::Reverse(g.target.failed));
+        let failed: u64 = models.iter().map(|(_, g)| g.target.failed).sum();
+        let first = models.iter().filter_map(|(_, g)| g.first_failure).min();
+        let targets: Vec<_> = models
+            .iter()
+            .take(5)
+            .map(|(model, g)| g.target.details(Some(&share), model))
+            .collect();
+        result.failing.insert(
+            share,
+            json!({
+                "windowSeconds":WINDOW, "targetCount":models.len(), "targets":targets,
+                "failed":failed, "firstFailureAt":first,
+            }),
+        );
     }
-    worst.truncate(3);
-    let count = targets.len();
-    targets.truncate(5);
-    let failing = (count > 0).then(|| {
-        json!({
-            "windowSeconds":WINDOW, "targetCount":count, "targets":targets,
-        })
-    });
-    Ok(Targets { worst, failing })
+    Ok(result)
 }
 
 impl MetricsStore {
@@ -151,6 +188,17 @@ impl MetricsStore {
                 conn.busy_timeout(Duration::ZERO)?;
                 conn.pragma_update(None, "query_only", true)?;
                 let read = conn.transaction()?;
+                // A window with only successes can still settle an open Share alert.
+                if !read.query_row(HAS_FAILURE, [end - WINDOW, end], |r| r.get::<_, bool>(0))?
+                    && !read.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM alert_incidents WHERE resolved_at IS NULL
+                         AND fingerprint GLOB 'llm_target_failing:share:*')",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Ok(Targets::default());
+                }
                 load(&read, end)
             })
             .await?;
