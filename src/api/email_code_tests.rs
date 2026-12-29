@@ -129,12 +129,17 @@ async fn delivery_failures_are_private_and_allow_immediate_retry() {
     // The SDK only accepts its base URL via the environment. Isolate it from
     // parallel tests without mutating process-wide variables.
     if std::env::var("RESEND_BASE_URL").as_deref() != Ok("http://mail.test") {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("RESEND_BASE_URL", "http://mail.test")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
         return;
     }
 
