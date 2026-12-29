@@ -356,3 +356,4 @@ separate and is not versioned here.
 | 0224 | `0224_online_client_moves.sql` | Record tenant workspace moves between Client leases: steps, fixed error codes and Share mappings, never credentials. / 记录租客在两份 Client 租约之间搬工作区的进度、固定错误码和 Share 对应关系，不含凭据。 |
 | 0225 | `0225_dujiaopay_outcomes.sql` | Record returned DujiaoPay payments and the confirmation count, and keep the quoted gateway cost per order. / 记录已退回的 DujiaoPay 付款和确认数，按订单保存报价时的通道费率。 |
 | 0226 | `0226_token_market_search.sql` | Add Token Market search support to signed Client reports, Key settings and order counts and status. / 仅加列，记录 Client 上报的搜索能力、Key 开关和订单搜索状态及次数。 |
+| 0227 | `0227_online_client_price_changes.sql` | Hold one pending renewal price per Client lease with its effective month, version and the tenant's consent. / 每份 Client 租约最多保存一条待生效的续租价，含生效月份、版本号和租客是否同意。 |

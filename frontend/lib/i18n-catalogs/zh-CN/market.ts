@@ -329,6 +329,8 @@ export default {
  "marketNotifications.kind.client_lease_exit_free": "Client 租约可免补偿退租",
  "marketNotifications.kind.client_lease_expiring": "租用的 Client 即将到期",
  "marketNotifications.kind.client_lease_restored": "Client 租用条件已恢复",
+ "marketNotifications.kind.client_price_changed": "Client 降价或撤回新价格",
+ "marketNotifications.kind.client_price_increase": "Client 租金上涨",
  "marketNotifications.kind.client_termination_claim": "Client 退租补偿申诉",
  "marketNotifications.kind.client_termination_settled": "Client 退租已结算",
  "marketNotifications.kind.commission_policy_changed": "Provider 平台服务费已更新",

@@ -2,7 +2,7 @@
 /*
  * Rental terms a seller sets on a Client listing: a public title, free or
  * monthly, and the free-day limit (free) or trial hours (monthly). Shared by
- * "add listing" and "change terms"; changed terms apply to the next order only.
+ * "add listing" and "change terms". A running rental requires a separate choice.
  */
 import * as React from "react";
 import { Button, Modal, toast } from "@heroui/react";
@@ -14,6 +14,7 @@ import {
   onlineMarketError,
   updateOnlineListing,
   type OnlineListing,
+  type OnlineSellerItem,
 } from "@/lib/online-client-market";
 import {
   draftFromListing,
@@ -23,10 +24,11 @@ import {
   type ListingTermsDraft,
 } from "./client-listing-terms-draft";
 import { useClientPaidAccessPolicy } from "./use-client-paid-access";
+import { editPrice } from "./price-changes";
 import { cn } from "@/lib/utils";
 
 const numberField =
-  "flex h-9 min-w-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm shadow-sm hover:border-slate-300 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary";
+  "flex h-9 min-w-0 items-center gap-2 rounded-lg border border-input bg-white px-3 text-sm shadow-sm hover:border-slate-300 focus-within:outline focus-within:outline-2 focus-within:outline-offset-[-2px] focus-within:outline-primary";
 
 export function ListingTermsFields({
   draft,
@@ -34,6 +36,7 @@ export function ListingTermsFields({
   disabled,
   idPrefix,
   showPricing = true,
+  tenantPrice,
   accessPolicyAvailable = false,
   sharedPaidAccess = false,
 }: {
@@ -43,6 +46,7 @@ export function ListingTermsFields({
   idPrefix: string;
   /** Hidden while a paid-listing requirement is being resolved. */
   showPricing?: boolean;
+  tenantPrice?: React.ReactNode;
   /** The seller-level policy loaded successfully. */
   accessPolicyAvailable?: boolean;
   /** Another paid listing already uses this same seller-level choice. */
@@ -85,7 +89,7 @@ export function ListingTermsFields({
                 checked={draft.mode === value}
                 onChange={() => set({ mode: value })}
               />
-              <span className="flex h-8 items-center justify-center rounded-md text-sm font-medium text-muted-foreground peer-checked:bg-card peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-60">
+              <span className="flex h-9 items-center justify-center rounded-md text-sm font-medium text-muted-foreground peer-checked:bg-card peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-inset peer-focus-visible:ring-accent peer-disabled:opacity-60">
                 {t(value === "free" ? "online.free" : "clientMarket.listing.monthly")}
               </span>
             </label>
@@ -106,7 +110,7 @@ export function ListingTermsFields({
                   checked={draft.accessPolicy === value}
                   onChange={() => set({ accessPolicy: value })}
                 />
-                <span className="flex h-8 items-center justify-center rounded-md text-sm font-medium text-muted-foreground peer-checked:bg-card peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-60">
+                <span className="flex h-9 items-center justify-center rounded-md text-sm font-medium text-muted-foreground peer-checked:bg-card peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-inset peer-focus-visible:ring-accent peer-disabled:opacity-60">
                   {t(value === "open" ? "clientMarket.listing.accessOpen" : "clientMarket.listing.accessApproval")}
                 </span>
               </label>
@@ -144,6 +148,7 @@ export function ListingTermsFields({
               ) : null}
             </label>
           ) : null}
+          {paid && tenantPrice}
           <label className="grid gap-1.5 text-sm font-medium">
             {t(paid ? "clientMarket.listing.trial" : "clientMarket.listing.freeDays")}
             <span className={numberField}>
@@ -173,19 +178,22 @@ export function ListingTermsFields({
   );
 }
 
-/** Change the title and terms of a listed Client. Signed rentals keep theirs. */
+
 export function ClientListingEditDialog({
   listing,
+  rental,
   onClose,
   onSaved,
   sharedPaidAccess = false,
 }: {
   listing: OnlineListing | null;
+  rental?: OnlineSellerItem;
   onClose: () => void;
   onSaved: () => void;
   sharedPaidAccess?: boolean;
 }) {
-  const { t } = useLocaleText();
+  const { locale, t } = useLocaleText();
+  const [apply, setApply] = React.useState(false);
   const idPrefix = React.useId();
   const [draft, setDraft] = React.useState<ListingTermsDraft>(EMPTY_LISTING_TERMS);
   const [initializedFor, setInitializedFor] = React.useState<string | null>(null);
@@ -200,6 +208,7 @@ export function ClientListingEditDialog({
       return;
     }
     if (initializedFor === listing.installationId) return;
+    setApply(false);
     setDraft(draftFromListing(listing));
     setInitializedFor(listing.installationId);
     setAccessTouched(false);
@@ -211,8 +220,23 @@ export function ClientListingEditDialog({
     setDraft((current) => mergeLoadedAccessPolicy(current, access.policy!.accessPolicy, accessTouched));
   }, [listing, initializedFor, access.policy, accessTouched]);
   const { payload } = listingTermsFrom(draft);
+  const price = editPrice(rental, payload?.cyclePriceMinor ?? 0, apply, Math.floor(Date.now() / 1000), locale, t);
+  const blocked = apply && draft.mode === "monthly" && !price?.proposal;
+  const tenantPrice = price ? (
+    <fieldset className="grid min-w-0 gap-1 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm" disabled={busy}>
+      <legend className="px-1 font-medium">{t("clientMarket.price.tenant")}</legend>
+      {[false, true].map(value => (
+        <label key={String(value)} className="flex min-h-9 min-w-0 cursor-pointer items-center gap-2 rounded-md focus-within:outline-2 focus-within:outline-offset-[-2px] focus-within:outline-ring">
+          <input type="radio" name={idPrefix + "-tenant"} checked={apply === value} onChange={() => setApply(value)} />
+          {value ? t("clientMarket.price.apply") : price.keep}
+        </label>
+      ))}
+      {apply && <p role="status" className="text-xs leading-5 text-slate-700">{price.hint || t("clientMarket.price.different")}</p>}
+    </fieldset>
+  ) : rental?.reclaimable && !rental.reclaimEffectiveAt && rental.cyclePriceMinor > 0 && !rental.paidThrough
+    ? <p className="text-xs text-slate-600">{t("clientMarket.price.afterPaid")}</p> : null;
   async function save() {
-    if (!listing || !payload || busy) return;
+    if (!listing || !payload || busy || blocked) return;
     setBusy(true);
     setError("");
     try {
@@ -232,8 +256,8 @@ export function ClientListingEditDialog({
           return;
         }
       }
-      const result = await updateOnlineListing(listing.installationId, payload);
-      toast.success(t(result?.termsChanged ? "clientMarket.edit.savedTerms" : accessChanged ? "clientMarket.edit.savedAccess" : "clientMarket.edit.saved"));
+      const result = await updateOnlineListing(listing.installationId, { ...payload, priceChange: price?.proposal });
+      toast.success(t(price?.proposal ? "clientMarket.price.saved" : result?.termsChanged ? "clientMarket.edit.savedTerms" : accessChanged ? "clientMarket.edit.savedAccess" : "clientMarket.edit.saved"));
       onSaved();
       onClose();
     } catch (cause) {
@@ -262,9 +286,11 @@ export function ClientListingEditDialog({
               }}
             >
               <ListingTermsFields
+                tenantPrice={tenantPrice}
                 draft={draft}
                 onChange={(next) => {
                   if (next.accessPolicy !== draft.accessPolicy) setAccessTouched(true);
+                  if (next.mode !== draft.mode) setApply(false);
                   setDraft(next);
                 }}
                 disabled={busy}
@@ -277,7 +303,7 @@ export function ClientListingEditDialog({
           </Modal.Body>
           <Modal.Footer className="mt-0! flex shrink-0 justify-end gap-2 border-t border-border px-5 py-3 sm:px-6">
             <Button variant="ghost" isDisabled={busy} onPress={onClose}>{t("common.cancel")}</Button>
-            <Button type="submit" form={`${idPrefix}-form`} variant="primary" isDisabled={busy || !payload}>
+            <Button type="submit" form={`${idPrefix}-form`} variant="primary" isDisabled={busy || !payload || blocked}>
               {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
               {t("common.save")}
             </Button>

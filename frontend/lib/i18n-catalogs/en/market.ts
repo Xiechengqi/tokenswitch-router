@@ -329,6 +329,8 @@ export default {
  "marketNotifications.kind.client_lease_exit_free": "Client rental can end without compensation",
  "marketNotifications.kind.client_lease_expiring": "Client rental ending soon",
  "marketNotifications.kind.client_lease_restored": "Client rental conditions restored",
+ "marketNotifications.kind.client_price_changed": "Client rent reduced or new price withdrawn",
+ "marketNotifications.kind.client_price_increase": "Client rent increase",
  "marketNotifications.kind.client_termination_claim": "Client termination compensation claim",
  "marketNotifications.kind.client_termination_settled": "Client termination settled",
  "marketNotifications.kind.commission_policy_changed": "Provider service fee updated",

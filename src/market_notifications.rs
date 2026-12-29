@@ -378,6 +378,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Client 租约变化，可免费退租",
     },
     NotificationKind {
+        kind: "client_price_increase",
+        mandatory: true,
+        subject_en: "Your Client rent is going up",
+        subject_zh: "你租的 Client 要涨价了",
+    },
+    NotificationKind {
+        kind: "client_price_changed",
+        mandatory: false,
+        subject_en: "Your Client rent has changed",
+        subject_zh: "你租的 Client 租金有调整",
+    },
+    NotificationKind {
         kind: "client_lease_expiring",
         mandatory: true,
         subject_en: "Your Client rental is ending",
@@ -1853,6 +1865,9 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         | "client_lease_restored"
         | "client_lease_exit_free"
         | "client_lease_expiring"
+        | "client_price_increase"
+        | "client_price_changed"
+        | "client_price_decision"
         | "client_termination_settled"
         | "renewal_upcoming_shortfall" => client::copy(event, p),
         _ => renewal::copy(event, p).or_else(|| updates::copy(event, p)),

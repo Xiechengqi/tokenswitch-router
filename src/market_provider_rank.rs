@@ -350,8 +350,9 @@ fn refresh_effective_selections_tx(
             SELECT p.id, r.buyer_id,
                    strftime('%Y-%m-%dT%H:%M:%SZ',r.activated_at,'unixepoch'),
                    strftime('%Y-%m-%dT%H:%M:%SZ',r.activated_at,'unixepoch'), 2,
-                   CASE WHEN q.cycle_price_minor=0 THEN 250 ELSE 1000 END
+                   CASE WHEN coalesce(c.cycle_price_minor,q.cycle_price_minor)=0 THEN 250 ELSE 1000 END
             FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
+            LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
             JOIN market_provider_profiles p ON p.user_id=r.seller_id
             JOIN client_market_rental_identities a ON a.installation_id=r.id
             WHERE r.activated_at>=unixepoch(?1) AND r.buyer_id!=r.seller_id

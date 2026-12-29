@@ -1889,3 +1889,38 @@ fn waiver_cannot_move_money_from_corrupt_award_before_the_periodic_audit() {
     .unwrap();
     assert_clean(&conn, &at);
 }
+
+#[test]
+fn price_increase_waives_early_exit_and_preserves_the_preview() {
+    let (c, id) = fixture(1000, true, 0);
+    let at = deliver(&c, &id, 1);
+    assert!(
+        preview_tx(&c, INSTALL, "buyer", &at)
+            .unwrap()
+            .compensation_units
+            > 0
+    );
+    c.execute("INSERT INTO online_client_price_changes(lease_id,price_minor,proposed_at,effective_sequence,version)
+        VALUES(?1,1200,unixepoch(?2),2,'v1')",params![INSTALL,at]).unwrap();
+    let p = preview_tx(&c, INSTALL, "buyer", &at).unwrap();
+    assert!(p.price_waiver);
+    assert_eq!(p.compensation_units, 0);
+    c.execute("DELETE FROM online_client_price_changes", [])
+        .unwrap();
+    accept_tx(
+        &c,
+        INSTALL,
+        Some("buyer"),
+        "client_release",
+        Some(&TerminationRequest {
+            preview_id: p.preview_id,
+            reason: "voluntary".into(),
+            claim: String::new(),
+        }),
+        &at,
+    )
+    .unwrap();
+    let t = read_tx(&c, INSTALL).unwrap().unwrap();
+    assert_eq!(t.reason, PRICE_REASON);
+    assert_eq!(t.compensation_cap_units, 0);
+}

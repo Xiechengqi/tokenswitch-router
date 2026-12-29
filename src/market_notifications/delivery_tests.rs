@@ -2461,3 +2461,37 @@ fn dujiaopay_outcomes_are_bilingual_without_binance_wording() {
         }
     }
 }
+
+#[test]
+fn client_price_notices_explain_consent_and_link_to_review_then_backup() {
+    let host = "https://router.example";
+    let price = item(
+        "client_price_increase",
+        json!({"leaseId":"r","clientLabel":"demo","oldPriceMinor":900,"priceMinor":1200,"effectiveAt":1792886400,"action":"increase"}),
+    );
+    assert!(kind("client_price_increase").unwrap().mandatory);
+    let warning = item(
+        "client_lease_expiring",
+        json!({"leaseId":"r","clientLabel":"demo","term":"price","endsAt":1792886400}),
+    );
+    for i in [&price, &warning] {
+        let (_, html, mail) = render_email(i, host);
+        for text in [html, mail, render(i, host).1] {
+            for word in [
+                "demo",
+                "UTC",
+                "查看新价",
+                "View new price",
+                "leaseAction=renew",
+                "leaseAction=backup",
+            ] {
+                assert!(text.contains(word), "{word}");
+            }
+            if i.event_kind == "client_price_increase" {
+                assert!(text.contains("$9.00") && text.contains("$12.00"));
+            } else {
+                assert!(text.contains("新价还没同意") && text.contains("deleted"));
+            }
+        }
+    }
+}

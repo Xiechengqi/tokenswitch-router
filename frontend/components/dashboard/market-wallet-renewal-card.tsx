@@ -75,6 +75,7 @@ export function MarketWalletRenewalCard({
     );
   }
 
+  if (contract.cyclePriceMinor == null) return <DetailRow icon={RefreshCw} title={title} hint={t("clientMarket.price.stale")} />;
   const automatic = contract.renewalPolicy === "automatic";
   const canChange = contract.status === "trialing" || contract.status === "active"
     || (contract.status === "suspended" && automatic);

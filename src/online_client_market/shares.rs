@@ -98,7 +98,9 @@ pub(crate) fn allow_traffic(
     let matched:bool=c.query_row("SELECT CASE
      WHEN EXISTS(SELECT 1 FROM online_client_share_bindings WHERE share_id=?2)
       THEN EXISTS(SELECT 1 FROM online_client_share_bindings b JOIN online_client_leases r ON r.id=b.lease_id
-         WHERE b.share_id=?2 AND r.installation_id=?1 AND r.state='active' AND r.grant_until>unixepoch())
+         WHERE b.share_id=?2 AND r.installation_id=?1 AND r.state='active' AND r.grant_until>unixepoch()
+         AND NOT EXISTS(SELECT 1 FROM market_platform_contracts k WHERE k.product_kind='client_host'
+              AND k.product_ref=r.id AND k.status='suspended'))
       ELSE NOT EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?1 AND released_at IS NULL) END",params![installation,share],|r|r.get(0)).market()?;
     Ok(matched)
 }

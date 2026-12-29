@@ -17,7 +17,7 @@ use crate::{
     market_wallet::{Posting, credit_wallet_from_liability_tx, post_journal_tx, serialize_units},
     market_wallet_policy::db_error,
     models::AuthSession,
-    online_client_market::{changes, outage},
+    online_client_market::{changes, outage, price_changes},
 };
 
 #[cfg(test)]
@@ -190,6 +190,8 @@ fn share_impact_tx(conn: &Connection, lease_id: &str) -> Result<ShareImpact, App
 
 // Only the exact, unexpired database token is accepted. Keep its waiver
 // through the two-minute confirmation window even if the rolling week moves.
+const PRICE_WAIVER: &str = "price:";
+pub(crate) const PRICE_REASON: &str = "client_price_increase";
 const WAIVER: &str = "outage:";
 const NO_FEE: &str = "free:";
 pub(crate) const OUTAGE_REASON: &str = "client_outage";
@@ -201,6 +203,7 @@ struct ExitTerms {
     cap: i64,
     outage: Option<outage::Status>,
     outage_waiver: bool,
+    price_waiver: bool,
     change_waiver: Option<changes::Status>,
 }
 
@@ -208,6 +211,8 @@ impl ExitTerms {
     fn reason(&self) -> Option<&'static str> {
         if self.outage_waiver {
             Some(OUTAGE_REASON)
+        } else if self.price_waiver {
+            Some(PRICE_REASON)
         } else {
             self.change_waiver.as_ref().map(|s| {
                 if s.country.is_some() {
@@ -242,7 +247,12 @@ fn exit_terms_tx(
     } else {
         None
     };
-    let cap = if eligible && !outage_waiver && change_waiver.is_none() {
+    let price_waiver = eligible
+        && !outage_waiver
+        && change_waiver.is_none()
+        && (validated_preview.is_some_and(|id| id.starts_with(PRICE_WAIVER))
+            || price_changes::increase_tx(conn, lease, now)?);
+    let cap = if eligible && !outage_waiver && change_waiver.is_none() && !price_waiver {
         compensation(b.amount, b.remaining, b.rate)?
     } else {
         0
@@ -256,6 +266,7 @@ fn exit_terms_tx(
         cap,
         outage,
         outage_waiver,
+        price_waiver,
         change_waiver,
     })
 }
@@ -266,6 +277,7 @@ struct Preview {
     preview_id: String,
     outage: Option<outage::Status>,
     outage_waiver: bool,
+    price_waiver: bool,
     change_waiver: Option<changes::Status>,
     expires_at: String,
     policy_version: i64,
@@ -312,11 +324,14 @@ fn preview_tx(
     let ExitTerms {
         cap,
         outage_waiver,
+        price_waiver,
         outage,
         change_waiver,
     } = exit_terms_tx(conn, installation, &b, at, None, None)?;
     let prefix = if outage_waiver {
         WAIVER
+    } else if price_waiver {
+        PRICE_WAIVER
     } else if cap == 0 {
         NO_FEE
     } else {
@@ -350,6 +365,7 @@ fn preview_tx(
         preview_id: id,
         outage,
         outage_waiver,
+        price_waiver,
         change_waiver,
         expires_at: expires,
         policy_version: b.policy,
@@ -510,6 +526,7 @@ pub(crate) fn accept_tx(
     } else {
         ExitTerms::default()
     };
+    price_changes::finish_tx(conn, installation, time(at)?.timestamp())?;
     let cap = terms.cap;
     let (reason, claim, responsibility) = if let Some(waiver) = terms.reason() {
         (waiver, "", "none")

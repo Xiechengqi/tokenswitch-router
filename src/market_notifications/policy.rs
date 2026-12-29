@@ -177,6 +177,7 @@ pub(super) fn notice_current_tx(
         "wallet_low_runway" | "renewal_upcoming_shortfall" => {
             let Some(id)=field("contractId") else{return Ok(false);};
             let at=DateTime::parse_from_rfc3339(time).map_err(|_|AppError::Internal("invalid reminder time".into()))?.with_timezone(&Utc);
+            if field("leaseId").is_some() && crate::online_client_market::price_changes::funding_version_tx(conn,id)?.as_deref()!=field("priceVersion") {return Ok(false)}
             crate::market_platform_contracts::funding_notice_current_tx(conn,&item.recipient_user_id,id,&item.event_kind,field("renewsAt"),at)
         }
         "market_alert_matched" => conn.query_row(
@@ -192,6 +193,10 @@ pub(super) fn notice_current_tx(
         "market_access_rejected" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2 AND status='rejected')",
             params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access rejection notice")),
+        "client_price_increase" | "client_price_changed" => {
+            let at=DateTime::parse_from_rfc3339(time).map_err(|_|AppError::Internal("invalid price notice time".into()))?;
+            crate::online_client_market::price_changes::current_tx(conn,&item.recipient_user_id,&item.payload,at.timestamp())
+        }
         "client_lease_changed" => {
             let at = DateTime::parse_from_rfc3339(time).map_err(|_| AppError::Internal("invalid Client notice time".into()))?;
             crate::online_client_market::changes::current_tx(conn, &item.recipient_user_id, &item.payload, at.timestamp())

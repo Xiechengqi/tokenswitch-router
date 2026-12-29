@@ -90,6 +90,36 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     if matches!(event, changes::CHANGED | changes::RESTORED) {
         return change_copy(p, label, event == changes::RESTORED);
     }
+    if event == "client_price_decision" {
+        let price = dollars(&json!({"amountMinor":p["priceMinor"]}))?;
+        let at =
+            DateTime::from_timestamp(p["effectiveAt"].as_i64()?, 0)?.format("%Y-%m-%d %H:%M UTC");
+        let agreed = p["agreed"] == true;
+        return Some(LocalizedCopy {
+            title_zh: if agreed {
+                "租客已同意新价格"
+            } else {
+                "租客已关闭自动续费"
+            }
+            .into(),
+            title_en: if agreed {
+                "New price accepted"
+            } else {
+                "Auto-renewal turned off"
+            }
+            .into(),
+            zh: if agreed {
+                format!("{label} 的租客已同意从 {at} 起每月付 {price}。")
+            } else {
+                format!("{label} 的租客已改主意，不再按 {price} 续租。")
+            },
+            en: if agreed {
+                format!("The tenant of {label} agreed to pay {price} a month from {at}.")
+            } else {
+                format!("The tenant of {label} will no longer renew at {price}.")
+            },
+        });
+    }
     let entry = kind(event)?;
     let (mut title_zh, mut title_en) = (entry.subject_zh, entry.subject_en);
     let (mut zh, mut en) = match event {
@@ -158,11 +188,50 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 )
             }
         }
+        "client_price_increase" | "client_price_changed" => {
+            let at = DateTime::from_timestamp(p["effectiveAt"].as_i64()?, 0)?
+                .format("%Y-%m-%d %H:%M UTC");
+            let old = dollars(&json!({"amountMinor":p["oldPriceMinor"]}))?;
+            let new = dollars(&json!({"amountMinor":p["priceMinor"]}))?;
+            if p["revised"] == true {
+                title_zh = "卖家调整了新价格";
+                title_en = "The seller revised the new price";
+            }
+            match p["action"].as_str()? {
+                "increase" => (
+                    format!(
+                        "{label} 现在每月 {old}，{at} 起每月 {new}。要继续租，请先同意新价格。不同意就到期结束，不扣款，数据会删除。"
+                    ),
+                    format!(
+                        "{label} costs {old} a month now. From {at} it will cost {new}. Agree to the new price to continue. Otherwise the rental ends that day without a charge and your data will be deleted."
+                    ),
+                ),
+                "decrease" => (
+                    format!("{label} 现在每月 {old}，{at} 起降到 {new}，自动生效。"),
+                    format!(
+                        "{label} costs {old} a month now. The lower price of {new} applies automatically from {at}."
+                    ),
+                ),
+                "withdraw" => (
+                    format!("{label} 原定 {at} 起每月 {new}，卖家已撤回。月租仍是 {old}。"),
+                    format!(
+                        "The seller withdrew the {new} price for {label} due on {at}. Rent stays at {old} a month."
+                    ),
+                ),
+                _ => return None,
+            }
+        }
         "client_lease_expiring" => {
             let at = DateTime::from_timestamp(p["endsAt"].as_i64()?, 0)?
                 .format("%Y-%m-%d %H:%M UTC")
                 .to_string();
             let (zh, en) = match p["term"].as_str()? {
+                "price" => (
+                    format!("{label} 的新价还没同意，租约将在 {at} 结束，不扣款"),
+                    format!(
+                        "You have not agreed to the new price for {label}. The rental ends at {at} without a charge"
+                    ),
+                ),
                 "free" => (
                     format!("{label} 的免费期将于 {at} 结束"),
                     format!("The free term for {label} ends at {at}"),
@@ -194,19 +263,38 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 .format("%Y-%m-%d %H:%M UTC")
                 .to_string();
             let gap = dollars(p)?;
-            (
-                format!(
-                    "{label} 将于 {at} 自动续租，还差 {gap}。扣款失败会立即收回机器并删除数据。"
-                ),
-                format!(
-                    "You need {gap} more to renew {label} at {at}. If the charge fails, the machine will be reclaimed immediately and its data deleted."
-                ),
-            )
+            if p["priceVersion"].is_string() {
+                (
+                    format!(
+                        "{label} 将于 {at} 自动续租，还差 {gap}。请提前充值，余额不足会暂停服务，授权过期后数据会删除。"
+                    ),
+                    format!(
+                        "You need {gap} more to renew {label} at {at}. Top up in advance. A failed charge pauses access and data is deleted when the access grant expires."
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "{label} 将于 {at} 自动续租，还差 {gap}。扣款失败会立即收回机器并删除数据。"
+                    ),
+                    format!(
+                        "You need {gap} more to renew {label} at {at}. If the charge fails, the machine will be reclaimed immediately and its data deleted."
+                    ),
+                )
+            }
         }
         "client_termination_settled" if p["role"] == "buyer" => {
             title_zh = "Client 租约已结束";
             title_en = "Your Client rental has ended";
             let (reason_zh, reason_en) = match p["reason"].as_str()? {
+                "client_price_unconfirmed" => (
+                    "未同意新价格，租约已到期，未扣款",
+                    "The rental ended without a charge because the new price was not accepted.",
+                ),
+                "client_price_increase" => (
+                    "卖家提出涨价，退租免补偿",
+                    "The seller proposed a higher price. No early exit fee was charged.",
+                ),
                 "workspace_expired" => ("到期未续租", "The rental expired without renewal."),
                 "insufficient_funds" => (
                     "余额不足，扣款失败",
@@ -283,7 +371,10 @@ pub(super) fn action(item: &Claimed) -> Option<&'static str> {
     match item.event_kind.as_str() {
         changes::CHANGED if item.payload["role"] == "provider" => Some("查看挂售 / View listing"),
         changes::CHANGED => Some("免费退租 / End rental for free"),
+        "client_price_increase" => Some("查看新价 / View new price"),
+        "client_price_changed" => Some("管理租约 / Manage rental"),
         "client_lease_expiring" => Some(match item.payload["term"].as_str()? {
+            "price" => "查看新价 / View new price",
             "monthly" => "开启自动续租 / Enable auto-renewal",
             "trial" => "试用后继续租用 / Continue after trial",
             _ => BACKUP,
@@ -299,7 +390,9 @@ pub(super) fn action(item: &Claimed) -> Option<&'static str> {
 
 pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)> {
     match item.event_kind.as_str() {
-        "client_lease_expiring" => Some((BACKUP, format!("{}backup", link.strip_suffix("renew")?))),
+        "client_lease_expiring" | "client_price_increase" => {
+            Some((BACKUP, format!("{}backup", link.strip_suffix("renew")?)))
+        }
         "client_termination_settled" => Some(("再租一台 / Rent another Client", catalog(link)?)),
         changes::CHANGED | "client_lease_exit_free" if item.payload["role"] != "provider" => {
             Some(("选购 Client / Browse Clients", catalog(link)?))
