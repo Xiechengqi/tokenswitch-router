@@ -3030,7 +3030,15 @@ pub(crate) fn is_user_model_api_host(host: &str, tunnel_domain: &str) -> bool {
     subdomain_for_host(host, tunnel_domain).as_deref() == Some("api")
 }
 
-pub async fn user_model_proxy_handler(
+pub fn user_model_proxy_handler(
+    state: State<ServerState>,
+    peer: ConnectInfo<SocketAddr>,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(user_model_proxy_handler_unboxed(state, peer, req))
+}
+
+pub(crate) async fn user_model_proxy_handler_unboxed(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
@@ -3044,7 +3052,15 @@ pub async fn user_model_proxy_handler(
     context.finish(with_unified_api_cors(response))
 }
 
-async fn user_model_proxy_handler_inner(
+fn user_model_proxy_handler_inner(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(user_model_proxy_handler_inner_unboxed(state, peer, req))
+}
+
+pub(crate) async fn user_model_proxy_handler_inner_unboxed(
     state: ServerState,
     peer: SocketAddr,
     req: Request,
@@ -5196,7 +5212,15 @@ pub(crate) async fn is_direct_share_model_api_request(
         .unwrap_or(false)
 }
 
-pub async fn proxy_handler(
+pub fn proxy_handler(
+    state: State<ServerState>,
+    peer: ConnectInfo<SocketAddr>,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(proxy_handler_unboxed(state, peer, req))
+}
+
+pub(crate) async fn proxy_handler_unboxed(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
@@ -5605,7 +5629,19 @@ fn dashboard_test(peer: SocketAddr, headers: &HeaderMap) -> bool {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request) -> Response {
+fn proxy_handler_inner(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(proxy_handler_inner_unboxed(state, peer, req))
+}
+
+pub(crate) async fn proxy_handler_inner_unboxed(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> Response {
     let (mut parts, mut body) = req.into_parts();
     let display_agent = request_display_agent(&state, &parts);
     let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
@@ -11238,7 +11274,7 @@ pub(crate) mod tests {
 
     mod client_web_login;
     mod lifecycle_ops;
-    mod model_routing;
+    pub(crate) mod model_routing;
     mod request_moderation;
     mod router_upgrade;
     mod share_error_history;

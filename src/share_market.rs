@@ -9935,7 +9935,7 @@ impl AppStore {
     }
 
     #[cfg(test)]
-    async fn rent_fixture_share(
+    pub(crate) async fn rent_fixture_share(
         &self,
         session: &AuthSession,
         seat_id: &str,
@@ -10778,7 +10778,7 @@ impl AppStore {
         Ok(subscription_id)
     }
 
-    async fn share_market_request_release(
+    pub(crate) async fn share_market_request_release(
         &self,
         session: &AuthSession,
         subscription_id: &str,
@@ -14379,7 +14379,14 @@ pub async fn terminate_for_billing(
     Ok(())
 }
 
-async fn try_apply_dispatched_edit_via_ctl(
+fn try_apply_dispatched_edit_via_ctl<'a>(
+    state: &'a ServerState,
+    event: &'a ShareEditAvailableEvent,
+) -> futures_util::future::BoxFuture<'a, Result<bool, AppError>> {
+    Box::pin(try_apply_dispatched_edit_via_ctl_unboxed(state, event))
+}
+
+pub(crate) async fn try_apply_dispatched_edit_via_ctl_unboxed(
     state: &ServerState,
     event: &ShareEditAvailableEvent,
 ) -> Result<bool, AppError> {
@@ -14457,7 +14464,11 @@ async fn try_apply_dispatched_edit_via_ctl(
     }
 }
 
-async fn run_once(state: &ServerState) -> Result<(), AppError> {
+fn run_once(state: &ServerState) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
+    Box::pin(run_once_unboxed(state))
+}
+
+pub(crate) async fn run_once_unboxed(state: &ServerState) -> Result<(), AppError> {
     let events = state
         .store
         .share_market_reconcile_and_dispatch(Utc::now())
@@ -14503,7 +14514,7 @@ pub async fn run_service(state: ServerState) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     mod account_identity_tests;
     mod client_entries_tests;
@@ -14724,7 +14735,7 @@ mod tests {
         assert_ne!(response.headers().get(header::ETAG), Some(&etag));
     }
 
-    fn session(user_id: &str, email: &str) -> AuthSession {
+    pub(crate) fn session(user_id: &str, email: &str) -> AuthSession {
         let now = Utc::now();
         AuthSession {
             financial_proof_id: None,
@@ -14742,7 +14753,7 @@ mod tests {
         }
     }
 
-    fn free_seat() -> SeatInput {
+    pub(crate) fn free_seat() -> SeatInput {
         SeatInput {
             plan: None,
             early_termination: None,
@@ -14786,7 +14797,7 @@ mod tests {
         }
     }
 
-    async fn insert_share(
+    pub(crate) async fn insert_share(
         store: &AppStore,
         share_id: &str,
         owner_email: &str,
@@ -14823,7 +14834,7 @@ mod tests {
             .expect("insert Share");
     }
 
-    async fn create_listing(
+    pub(crate) async fn create_listing(
         store: &AppStore,
         owner: &AuthSession,
         share_id: &str,
@@ -14992,7 +15003,11 @@ mod tests {
             .expect("clear managed grant descriptor");
     }
 
-    async fn activate_subscription(store: &AppStore, subscription_id: &str, now: DateTime<Utc>) {
+    pub(crate) async fn activate_subscription(
+        store: &AppStore,
+        subscription_id: &str,
+        now: DateTime<Utc>,
+    ) {
         let dispatched = store
             .share_market_reconcile_and_dispatch(now)
             .await

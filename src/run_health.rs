@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinHandle, time::sleep};
 use tracing::{error, warn};
@@ -264,6 +264,7 @@ impl RunHealth {
         name: &'static str,
         task: impl Future<Output = Result<()>> + Send + 'static,
     ) -> JoinHandle<Result<()>> {
+        let task: BoxFuture<'static, _> = Box::pin(task);
         tokio::spawn(async move { self.monitor(name, task).await })
     }
 
@@ -272,6 +273,7 @@ impl RunHealth {
         name: &'static str,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> JoinHandle<Result<()>> {
+        let task: BoxFuture<'static, _> = Box::pin(task);
         self.clone().spawn(name, async move {
             task.await;
             Ok(())
@@ -283,6 +285,8 @@ impl RunHealth {
         name: &'static str,
         mut start: impl FnMut() -> F + Send + 'static,
     ) -> JoinHandle<Result<()>> {
+        // Keep start() itself inside monitor's panic boundary on every retry.
+        let mut start = move || -> BoxFuture<'static, _> { Box::pin(start()) };
         let health = self.clone();
         crate::spawn_background_task(name, self.clone(), async move {
             let mut restarted = false;

@@ -412,6 +412,8 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 
 ## 7. 后台任务
 
+**工作线程栈预算**　逐层按值等待大型 future 会放大调用方的状态和栈帧。Router 在任务、代理和控制请求的入口装箱，断开请求时仍会立即丢弃正在等待的 future。Tokio 工作线程预留 4 MiB，已有更大的 `RUST_MIN_STACK` 时沿用该值。`src/stack_budget.rs` 用 1.25 MiB 工作线程跑真实路径，并将装箱前的异步函数体限制在 32 KiB。发布时 `scripts/audit/audit-stack-frames.mjs` 检查带符号的 x86-64 文件，每个函数的栈帧上限为 160 KiB。检查报错时，按函数名找到大对象或子 future，把大对象移到堆上，或用普通函数返回 `BoxFuture`，在里面调用 `Box::pin(实际异步函数(...))`，由原调用方继续等待。
+
 Router 拿到进程锁后，`src/run_health.rs` 先读数据目录的 `router-run.json`，再用临时文件改名写入本次启动时间和可用的 Linux 主机启动编号。收到 SIGTERM 或 Ctrl-C 时立即写 `stoppedAt`，所以关停超时被 systemd 强制结束也不算异常退出。首次启动或记录损坏时不推断上次异常退出。读写失败只记日志。
 
 `main.rs` 在监听器绑定后启动下列任务。
