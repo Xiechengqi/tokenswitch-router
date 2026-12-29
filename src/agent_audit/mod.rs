@@ -14,7 +14,7 @@ pub mod store;
 mod tests;
 
 use crate::agent_detect::AgentDetection;
-use crate::db::Connection;
+use crate::database_lock::DatabaseLock;
 use crate::error::AppError;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
@@ -311,10 +311,7 @@ pub(crate) fn aggregate(samples: Vec<CaptureSample>) -> Vec<PendingSignature> {
 
 /// Reloads the active session from the database (another instance may have
 /// started, stopped or filled it) after ending any expired session.
-pub async fn refresh(
-    conn: &tokio::sync::Mutex<Connection>,
-    runtime: &AgentAuditRuntime,
-) -> Result<(), AppError> {
+pub async fn refresh(conn: &DatabaseLock, runtime: &AgentAuditRuntime) -> Result<(), AppError> {
     let active = {
         let conn = conn.lock().await;
         store::expire_sessions(&conn, Utc::now())?;
@@ -326,7 +323,7 @@ pub async fn refresh(
 
 /// The single writer. Runs until the process shuts down.
 pub async fn run_writer(
-    conn: Arc<tokio::sync::Mutex<Connection>>,
+    conn: Arc<DatabaseLock>,
     runtime: Arc<AgentAuditRuntime>,
 ) -> anyhow::Result<()> {
     let Some(mut receiver) = runtime.take_receiver() else {

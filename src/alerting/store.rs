@@ -2147,10 +2147,14 @@ fn observe_condition_tx(
     };
 
     // A restart can reset the in-memory streak during the same outage.
-    if matches!(
-        condition.kind.as_str(),
-        crate::entry_health::KIND | crate::database_watch::KIND
-    ) {
+    if condition.kind == crate::database_watch::KIND {
+        // The original holder (or queue head) cannot be reconstructed later.
+        condition.details = incident
+            .trigger
+            .as_ref()
+            .unwrap_or(&incident.details)
+            .clone();
+    } else if condition.kind == crate::entry_health::KIND {
         condition.details["since"] = incident.details["since"].clone();
     }
     if condition_severity == "warning"

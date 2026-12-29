@@ -70,7 +70,7 @@ import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
 import { RefusalsTable } from "./refusals-table";
 import { UnservedTable } from "./unserved-table";
 import { StoppedTasks } from "./stopped-tasks";
-import { DatabaseHealth, PublicEntries } from "./entry-health";
+import { DatabaseHealth, DatabaseLockDetails, PublicEntries } from "./entry-health";
 import { AlertStatus, NeedsAttention } from "./incident-summary";
 import { replaceCurrentSearch } from "@/lib/url-search";
 
@@ -780,10 +780,11 @@ function RouterTab({
   const sshFdTotal = router && router.sshForwardEmfileErrorsTotal + (mainListener?.emfile ?? 0) + (mainListener?.enfile ?? 0);
   const sshFdAlert = snapshot?.incidents?.some((incident) => incident.kind === "ssh_emfile" && !incident.resolvedAt);
   return (
-    <div className="grid animate-fade-in-up gap-5">
+    <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-5">
       <StoppedTasks stoppedTasks={snapshot?.stoppedTasks} locale={locale} t={t} />
       <PublicEntries entries={snapshot?.entries} locale={locale} t={t} />
       <DatabaseHealth database={snapshot?.database} locale={locale} t={t} />
+      <DatabaseLockDetails databaseLock={snapshot?.databaseLock} locale={locale} t={t} />
       <KpiGrid>
         <MetricKpiCard
           label={t("metrics.kpi.activeRoutes")}
