@@ -1,5 +1,6 @@
 //! Resend receipts are observations, never instructions to send another email.
 use super::*;
+use crate::models::EmailIssue;
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -93,29 +94,67 @@ fn error_code(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn email_issue_tx(
+    conn: &Connection,
+    user_id: &str,
+    email: &str,
+    now: &str,
+) -> Result<Option<EmailIssue>, AppError> {
+    let latest = conn
+        .query_row(
+            "SELECT provider_status, provider_status_at FROM market_notification_deliveries
+         WHERE recipient_user_id=?1 AND channel='email'
+           AND provider_status IN ('delivered','bounced','suppressed','complained')
+           AND julianday(provider_status_at) >= julianday(?3,'-30 days')
+           AND json_extract(envelope_json,'$.target')=?2
+         ORDER BY julianday(provider_status_at) DESC, rowid DESC LIMIT 1",
+            params![user_id, email, now],
+            |row| {
+                Ok(EmailIssue {
+                    code: row.get(0)?,
+                    at: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_error("read recent account email receipts"))?;
+    Ok(latest.filter(|issue| issue.code != "delivered"))
+}
+
 fn apply_status_tx(
     conn: &Connection,
     message: &str,
     status: &str,
     at: &str,
+    now: &str,
     error: Option<&str>,
 ) -> Result<(), AppError> {
-    let old: Option<(Option<String>, Option<String>)> = conn
+    let old = conn
         .query_row(
-            "SELECT provider_status,provider_status_at FROM market_notification_deliveries
-         WHERE channel='email' AND status='sent' AND provider_message_id=?1 LIMIT 1",
+            "SELECT d.provider_status,d.provider_status_at,d.recipient_user_id,u.email_normalized
+             FROM market_notification_deliveries d LEFT JOIN users u ON u.id=d.recipient_user_id
+                AND u.email_normalized=json_extract(d.envelope_json,'$.target')
+             WHERE d.channel='email' AND d.status='sent' AND d.provider_message_id=?1 LIMIT 1",
             params![message],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .optional()
         .map_err(db_error("read provider delivery projection"))?;
-    let Some((prior, prior_at)) = old else {
+    let Some((prior, prior_at, user_id, email)) = old else {
         return Ok(());
     };
     if rank(status) < rank(prior.as_deref().unwrap_or("")) {
         return Ok(());
     }
-    if rank(status) == rank(prior.as_deref().unwrap_or(""))
+    if (rank(status) == rank(prior.as_deref().unwrap_or(""))
+        || prior.as_deref() == Some("delivered"))
         && prior_at
             .as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -123,10 +162,33 @@ fn apply_status_tx(
     {
         return Ok(());
     }
+    // An early webhook can predate acceptance. Compare at processing time,
+    // using the frozen target and the same window as the settings page.
+    let candidate = email.filter(|_| matches!(status, "bounced" | "suppressed" | "complained"));
+    let should_notify = match &candidate {
+        // Addresses that failed before this reminder existed still need one.
+        Some(email) => {
+            email_issue_tx(conn, &user_id, email, now)?.is_none()
+                || !crate::user_notifications::email_unreachable_seen_tx(conn, email)?
+        }
+        None => false,
+    };
     conn.execute("UPDATE market_notification_deliveries SET provider_status=?2,provider_status_at=?3,
         provider_error=?4,provider_next_check_at=CASE WHEN ?2 IN ('accepted','delayed') THEN provider_next_check_at ELSE NULL END
         WHERE channel='email' AND status='sent' AND provider_message_id=?1",params![message,status,at,error])
         .map_err(db_error("project provider delivery state"))?;
+    if should_notify
+        && let Some(email) = candidate
+        && let Some(issue) = email_issue_tx(conn, &user_id, &email, now)?
+    {
+        crate::user_notifications::channel_unreachable_tx(
+            conn,
+            &email,
+            "email",
+            json!({"code":issue.code}),
+            now,
+        )?;
+    }
     Ok(())
 }
 
@@ -157,7 +219,7 @@ pub(super) fn accepted_tx(conn: &Connection, id: &str, time: &str) -> Result<(),
             .map_err(db_error("read early provider events"))?
         };
         for (status, at, error) in rows {
-            apply_status_tx(conn, &message, &status, &at, error.as_deref())?;
+            apply_status_tx(conn, &message, &status, &at, time, error.as_deref())?;
         }
     }
     Ok(())
@@ -177,7 +239,7 @@ fn record_event_tx(
         (id,provider_message_id,status,occurred_at,received_at,source,error_code) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![id,message,status,occurred,received,source,error]).map_err(db_error("record provider delivery event"))?;
     if changed == 1 {
-        apply_status_tx(conn, message, status, occurred, error)?;
+        apply_status_tx(conn, message, status, occurred, received, error)?;
     }
     Ok(changed == 1)
 }

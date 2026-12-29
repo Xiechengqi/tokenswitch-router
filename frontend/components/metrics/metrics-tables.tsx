@@ -4,6 +4,7 @@ import { Card, ScrollShadow } from "@heroui/react";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { LlmReliabilityResponse, LlmTopResponse, MetricEvent, MetricsSnapshot } from "@/lib/types";
+import { MetricEventRow } from "./metric-event-row";
 import { compactTokens, fixed, formatNumber, percent, eventKey } from "./metrics-utils";
 import { formatDateTime } from "@/lib/utils";
 
@@ -241,9 +242,7 @@ export function ModelSubstitutionPanel({ data }: { data: LlmReliabilityResponse 
 }
 
 export function MetricEventsList({ events, full = false }: { events: MetricEvent[]; full?: boolean }) {
-  const { t } = useLocaleText();
-  const dotFor = (severity: string) =>
-    severity === "critical" ? "bg-red-500" : severity === "warning" ? "bg-amber-500" : "bg-slate-400";
+  const { locale, t } = useLocaleText();
   return (
     <Card className="rounded-2xl">
       <Card.Header>
@@ -260,28 +259,7 @@ export function MetricEventsList({ events, full = false }: { events: MetricEvent
             <ol className="relative grid gap-1 pr-2">
               <span className="absolute bottom-2 left-[5px] top-2 w-px bg-border" aria-hidden />
               {events.map((event) => (
-                <li
-                  key={eventKey(event)}
-                  className="relative grid grid-cols-[16px_1fr] gap-3 rounded-lg py-2 pl-0.5 pr-2 transition-colors hover:bg-accent/[0.04]"
-                >
-                  <span className={`relative z-10 mt-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-card ${dotFor(event.severity)}`} />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono text-xs uppercase text-foreground/80">
-                        {event.kind}{typeof event.details?.transition === "string" ? " · " + event.details.transition : ""}
-                      </span>
-                      <span className="text-xs text-muted-foreground">
-                        {formatDateTime(event.timestamp * 1000)}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-sm">{event.message}</p>
-                    {full ? (
-                      <pre className="mt-2 overflow-auto rounded-lg bg-muted p-2 text-xs text-muted-foreground">
-                        {JSON.stringify(event.details || {}, null, 2)}
-                      </pre>
-                    ) : null}
-                  </div>
-                </li>
+                <MetricEventRow key={eventKey(event)} event={event} full={full} locale={locale} t={t} />
               ))}
             </ol>
           )}
