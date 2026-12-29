@@ -91,20 +91,17 @@ export function BillTable({
                   </tr>
                 </thead>
                 <tbody>
-                  {bill.lines.map((line) => line.field === "webSearch" ? (
-                    <tr key={line.field} className="border-t border-slate-200">
-                      <th scope="row" colSpan={4} className="px-3 py-2 text-right font-normal">
-                        <span className="float-left">{line.rate}{w("/次", " per search")}</span>
-                        <span className="text-slate-900">{search} · {microsText(line.amount)}</span>
-                      </th>
-                    </tr>
-                  ) : (
+                  {bill.lines.map((line) => (
                     <tr key={line.field} className="border-t border-slate-200">
                       <th scope="row" className="py-2 pl-3 text-left font-normal">
-                        {labels[line.field]}
+                        {line.field === "webSearch" ? w("联网搜索", "Web search") : labels[line.field]}
                       </th>
-                      <td className="py-2 pl-2 text-right">{line.tokens.toLocaleString()}</td>
-                      <td className="py-2 pl-2 text-right">{line.rate}</td>
+                      <td className="py-2 pl-2 text-right">
+                        {line.field === "webSearch" ? w(`${o.searchCount} 次`, `${o.searchCount}`) : line.tokens.toLocaleString()}
+                      </td>
+                      <td className="py-2 pl-2 text-right">
+                        {line.rate}{line.field === "webSearch" ? w("/次", " each") : null}
+                      </td>
                       <td className="py-2 pl-2 pr-3 text-right text-slate-900">{microsText(line.amount)}</td>
                     </tr>
                   ))}
