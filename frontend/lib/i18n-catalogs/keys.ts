@@ -7775,6 +7775,7 @@ export type MessageKey =
   | "shareMarket.tokens"
   | "shareMarket.tokensMillions"
   | "shareMarket.unavailable"
+  | "shareMarket.uptime.excludesPlatform"
   | "shareMarket.usage.byKey"
   | "shareMarket.usage.unattributed"
   | "shareMarket.workspace.catalog"

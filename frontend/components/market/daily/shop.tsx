@@ -19,14 +19,14 @@ import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, p
 import { cn } from "@/lib/utils";
 import { Block, choice, chosen, Discount, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
 import { BuyerAccess } from "./access";
-import { shareReason } from "./messages";
+import { shareReason, weekUptime } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { Estimate, PrivateRecord } from "./whole";
 import {
-  choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, searchTerms, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
+  choices, cost, family, familyKeyName, familyName, filterFamilies, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, searchTerms, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
 } from "./model";
 
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
@@ -410,7 +410,6 @@ export function Shop({
 function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: number; reset: string }) {
   const w = useWords();
   const { t } = useLocaleText();
-  const down = item.uptimeMilli === null ? 0 : ((1000 - item.uptimeMilli) / 1000) * 7 * 24 * HOUR;
   const parts: [string, React.ReactNode][] = [
     [w("工具", "Tools"), searchTerms(item.webSearchPricePicos, item.whole, w)],
     [w("可用模型", "Models"), <>{item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")}<FixedModel model={item.fixedModel} /></>],
@@ -426,14 +425,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
             {t("shareMarket.queue.atOnce", parallelRange(item, wanted))}
           </>,
     ],
-    [
-      w("近 7 天", "Last 7 days"),
-      item.uptimeMilli === null
-        ? w("刚上架，还没有记录。", "Just listed; nothing recorded yet.")
-        : down < HOUR
-          ? w("基本没有中断。", "Hardly any downtime.")
-          : w(`累计约 ${duration(Math.round(down / HOUR) * HOUR, w)}用不了。`, `Down for about ${duration(Math.round(down / HOUR) * HOUR, w)} in all. `) + (item.whole ? w("中断多久退多久的钱。", "The price of that time is refunded.") : w("中断当天没用完的额度，按时长比例退款。", "Unused quota of such days is refunded in proportion.")),
-    ],
+    [w("近 7 天", "Last 7 days"), weekUptime(item.uptimeMilli, item.whole, t, w)],
   ];
   return (
     <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
