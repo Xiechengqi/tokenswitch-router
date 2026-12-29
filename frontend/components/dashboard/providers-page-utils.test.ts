@@ -26,6 +26,8 @@ import {
   shareSupplyGroups,
   sortedDailySupply,
   standingDowntime,
+  tokenSupplyDetail,
+  tokenSupplySummary,
 } from "./providers-page-utils";
 
 test("private snapshots are hidden synchronously when the authenticated actor changes", () => {
@@ -274,6 +276,33 @@ test("the market filter from the address falls back to every market", () => {
   assert.equal(providerMarketFilter("client"), "client");
   assert.equal(providerMarketFilter("hosts"), "all");
   assert.equal(providerMarketFilter(null), "all");
+});
+
+test("Token summaries and details distinguish accepting orders from listed Shares in both languages", () => {
+  const base = { ...provider("seller").inventory, hasTokenMarket: true, tokenShareCount: 4 };
+  for (const ready of [3, 1, 0, undefined]) {
+    const inventory = { ...base, tokenReadyCount: ready };
+    const seller = provider("seller", { inventory });
+    const cn = tokenSupplySummary(inventory, zh);
+    const us = tokenSupplySummary(inventory, en);
+    assert.equal(cn.available, ready ?? 4);
+    assert.equal(us.available, ready ?? 4);
+    assert.equal(cn.label, ready == null ? "Token · 4 个" : `Token · ${ready} 个能接单`);
+    assert.equal(us.label, ready == null ? "Token · 4 listed" : `Token · ${ready} accepting orders`);
+    assert.equal(tokenSupplyDetail(inventory, zh), ready == null
+      ? "4 个 Share 在 Token 市场挂售。由系统分配卖家。"
+      : `4 个 Share 在 Token 市场挂售，${ready} 个现在能接单。由系统分配卖家。`);
+    assert.equal(tokenSupplyDetail(inventory, en), ready == null
+      ? "Shares on the Token market · 4. The system picks a seller for each request."
+      : `4 Shares on the Token market, ${ready} accepting orders now. The system picks a seller for each request.`);
+    assert.equal(hasAvailableSupply(seller, "token"), ready !== 0);
+    assert.equal(hasAvailableSupply(seller), ready !== 0);
+    assert.deepEqual(filterMarketProviders([seller], { market: "token" }), [seller]);
+    assert.deepEqual(filterMarketProviders([seller], { market: "token", availableOnly: true }), ready === 0 ? [] : [seller]);
+  }
+  const single = { ...base, tokenShareCount: 1, tokenReadyCount: 1 };
+  assert.equal(tokenSupplyDetail(single, en), "1 Share on the Token market, 1 accepting orders now. The system picks a seller for each request.");
+  assert.equal(tokenSupplyDetail(single, zh), "1 个 Share 在 Token 市场挂售，1 个现在能接单。由系统分配卖家。");
 });
 
 test("daily and Token supplies filter independently, including sold-out daily offers", () => {

@@ -241,6 +241,11 @@ async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
     let (shares, products) = {
         let c = state.store.conn.lock().await;
         if !network.open(&c, &state.store)? {
+            drop(c);
+            state
+                .store
+                .token_market_readiness
+                .replace(ts, Default::default());
             return Ok(());
         }
         listing_notices::ended_tx(&c, &state.store.market_email, ts, ends)?;
@@ -286,10 +291,50 @@ async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
         drop(c);
         samples.merge(s.samples);
     }
+    state
+        .store
+        .token_market_readiness
+        .replace(ts, samples.take_ready());
     samples
         .observe(state, network, &shares, &products, ts)
         .await
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_sampling_preserves_the_last_set_and_a_pause_clears_it() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    let state = proxy_test_state(&proxy_test_config("token-sampling"), Default::default());
+    let readiness = &state.store.token_market_readiness;
+    readiness.sample(now(), vec![("previous".into(), "ready")]);
+    // Valid JSON, but the coefficient cannot be decoded during sampling.
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            r#"
+        UPDATE token_market_settings SET enabled=1;
+        UPDATE market_finance_control SET new_orders_paused=0;
+        INSERT INTO token_market_products(model,price_key,enabled,sources_json,revision)
+        VALUES('bad-sample','bad-sample',1,'{"codex_oauth":"bad"}',1);"#,
+        )
+        .unwrap();
+    let mut ends = None;
+    assert!(maintain(&state, &mut ends).await.is_err());
+    assert!(readiness.snapshot(now()).unwrap().contains("previous"));
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
+    maintain(&state, &mut ends).await.unwrap();
+    assert!(readiness.snapshot(now()).unwrap().is_empty());
+}
+
 /// The streams of the previous process are gone. Give their buyers the hold
 /// back and free the seller's slots now, not at each order's own deadline.
 async fn recover(state: &ServerState, before: i64) -> Result<()> {

@@ -15,6 +15,7 @@ use crate::db::{OptionalExtension, params};
 use crate::error::AppError;
 use crate::market_provider_rank as rank;
 use crate::share_daily::supply::{self, DailySupply};
+use crate::token_market::listing_notices::ReadyShares;
 
 const PUBLIC_CACHE_CONTROL: &str = "public, max-age=60, stale-while-revalidate=300";
 const GENERATION_STALE_AFTER_SECS: i64 =
@@ -69,6 +70,8 @@ pub struct MarketProviderInventoryView {
     pub daily_share_count: i64,
     pub daily_available_count: i64,
     pub token_share_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ready_count: Option<i64>,
     pub has_token_market: bool,
     pub active_share_count: i64,
     pub available_share_seats: i64,
@@ -224,33 +227,37 @@ fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
+pub(crate) fn latest_generation_row(
+    conn: &crate::db::Connection,
+) -> Result<Option<(String, String, String)>, AppError> {
+    conn.query_row(
+        "SELECT id, algorithm_version, published_at
+             FROM market_provider_rank_generations
+             WHERE state = 'published'
+             ORDER BY published_at DESC, created_at DESC LIMIT 1",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(map_db("read public Market Provider generation"))
+}
+
 fn latest_generation_view(
     conn: &crate::db::Connection,
     now: DateTime<Utc>,
 ) -> Result<MarketProviderRankGenerationView, AppError> {
-    let row = conn
-        .query_row(
-            "SELECT id, algorithm_version, published_at
-             FROM market_provider_rank_generations
-             WHERE state = 'published'
-             ORDER BY published_at DESC, created_at DESC LIMIT 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(map_db("read public Market Provider generation"))?
-        .ok_or_else(|| AppError::Coded {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "provider_rank_not_ready",
-            message: "Market Provider rank is not ready".into(),
-            details: serde_json::Value::Null,
-        })?;
+    let row = latest_generation_row(conn)?.ok_or_else(|| AppError::Coded {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "provider_rank_not_ready",
+        message: "Market Provider rank is not ready".into(),
+        details: serde_json::Value::Null,
+    })?;
     let stale = parse_timestamp(&row.2)
         .is_none_or(|published| now - published > Duration::seconds(GENERATION_STALE_AFTER_SECS));
     Ok(MarketProviderRankGenerationView {
@@ -709,7 +716,8 @@ async fn get_market_provider(
     .cloned()
     .ok_or_else(provider_not_found)?;
     let ts = Utc::now().timestamp_millis();
-    let detail = live_supply(&conn, Some(&id), ts)?
+    let ready = state.store.token_market_readiness.snapshot(ts);
+    let detail = live_supply(&conn, Some(&id), ts, ready.as_deref())?
         .remove(&id)
         .ok_or_else(provider_not_found)?
         .detail(&conn, provider, ts)?;
@@ -764,6 +772,7 @@ pub(crate) fn live_supply(
     conn: &crate::db::Connection,
     only: Option<&str>,
     ts: i64,
+    ready: Option<&ReadyShares>,
 ) -> Result<HashMap<String, LiveSupply>, AppError> {
     let mut stmt = conn.prepare(
         "WITH listed(profile,share_id,daily,token) AS (
@@ -782,7 +791,7 @@ pub(crate) fn live_supply(
             FROM listed GROUP BY profile,share_id
         )
         SELECT p.id,p.user_id,MAX(i.daily),
-               COUNT(DISTINCT CASE WHEN i.token THEN i.share_id END),
+               json_group_array(DISTINCT i.share_id) FILTER (WHERE i.token),
                COUNT(DISTINCT CASE WHEN i.token AND NOT i.daily THEN i.share_id END),
                GROUP_CONCAT(DISTINCT b.app_type)
         FROM market_provider_profiles p
@@ -804,12 +813,15 @@ pub(crate) fn live_supply(
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?,
             r.get::<_, Option<bool>>(2)?,
-            r.get::<_, i64>(3)?,
+            r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?,
             r.get::<_, Option<String>>(5)?,
         ))
     })? {
-        let (id, seller, has_daily, token_share_count, token_only, apps) = row?;
+        let (id, seller, has_daily, token_ids, token_only, apps) = row?;
+        let tokens: Vec<String> = serde_json::from_str(&token_ids)
+            .map_err(|e| AppError::Internal(format!("decode listed Token Shares failed: {e}")))?;
+        let token_share_count = tokens.len() as i64;
         let seats = share_supply(conn, &id)?;
         let clients = client_supply(conn, &id)?;
         let daily = match seller.as_deref().filter(|_| has_daily == Some(true)) {
@@ -828,6 +840,8 @@ pub(crate) fn live_supply(
             daily_share_count: daily.len() as i64,
             daily_available_count: daily.iter().filter(|d| d.available).count() as i64,
             token_share_count,
+            token_ready_count: ready
+                .map(|set| tokens.iter().filter(|id| set.contains(*id)).count() as i64),
             ..Default::default()
         };
         apply_live_inventory(&mut inventory, &seats, &clients, apps.as_deref());
@@ -1283,8 +1297,77 @@ mod tests {
         assert_eq!(inventory.daily_share_count, 0);
         assert_eq!(inventory.daily_available_count, 0);
         assert_eq!(inventory.token_share_count, 0);
+        assert_eq!(inventory.token_ready_count, None);
         assert!(!inventory.has_token_market);
         assert!(inventory.has_share_market && inventory.has_client_market);
+    }
+
+    #[test]
+    fn token_counts_are_public_but_samples_and_stopped_shares_are_private() {
+        use crate::token_market::listing_notices::Readiness;
+        let c = database();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let ts = now.timestamp_millis();
+        rank::tests::insert_profile(&c, "mp_tokens", Some("seller"));
+        c.execute("UPDATE token_market_settings SET enabled=1", [])
+            .unwrap();
+        for id in ["token-a", "token-b", "stopped-secret", "offline-secret"] {
+            rank::tests::token_listing(&c, "seller", id);
+        }
+        let samples = Readiness::default();
+        let detail = |at| {
+            let ready = samples.snapshot(at);
+            let live = live_supply(&c, Some("mp_tokens"), at, ready.as_deref())
+                .unwrap()
+                .remove("mp_tokens")
+                .unwrap();
+            let detail = live
+                .detail(&c, provider("mp_tokens", "collecting").public, at)
+                .unwrap();
+            serde_json::to_value(detail).unwrap()
+        };
+        assert!(detail(ts)["inventory"].get("tokenReadyCount").is_none());
+        samples.sample(
+            ts,
+            vec![
+                ("token-a".into(), "ready"),
+                ("token-b".into(), "busy"),
+                ("stopped-secret".into(), "usage_rejected"),
+                ("offline-secret".into(), "offline"),
+                ("unlisted".into(), "ready"),
+            ],
+        );
+        rank::generate_conn(&c, now, samples.snapshot(ts).as_deref()).unwrap();
+        let generation = latest_generation_view(&c, now).unwrap();
+        let list = published_providers(&c, &generation.id, None).unwrap();
+        for public in [
+            serde_json::to_value(&list[0]).unwrap(),
+            detail(ts + 300_000),
+        ] {
+            assert_eq!(public["inventory"]["tokenShareCount"], 4);
+            assert_eq!(public["inventory"]["tokenReadyCount"], 2);
+            let json = public.to_string();
+            for private in [
+                "stopped-secret",
+                "offline-secret",
+                "usage_rejected",
+                "token-a",
+                "token-b",
+                "reason",
+            ] {
+                assert!(!json.contains(private), "{private}");
+            }
+        }
+        assert!(
+            detail(ts + 300_001)["inventory"]
+                .get("tokenReadyCount")
+                .is_none()
+        );
+        samples.sample(ts + 300_001, vec![("token-b".into(), "offline")]);
+        let inventory = &detail(ts + 300_001)["inventory"];
+        assert_eq!(inventory["tokenReadyCount"], 0);
+        assert_eq!(inventory["hasTokenMarket"], true);
+        assert_eq!(list[0].inventory.token_ready_count, Some(2));
     }
 
     #[test]
@@ -1306,7 +1389,7 @@ mod tests {
             INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
             VALUES('private-operation','token-secret','device','owner@example.org','private-user','market','pool','[]',0,1);").unwrap();
         let detail = |ts| {
-            live_supply(&c, Some("mp_public"), ts)
+            live_supply(&c, Some("mp_public"), ts, None)
                 .unwrap()
                 .remove("mp_public")
                 .unwrap()
@@ -1403,7 +1486,7 @@ mod tests {
         let check =
             |second, expected: Option<i64>| {
                 let at = now + Duration::seconds(second);
-                rank::generate_conn(&c, at).unwrap();
+                rank::generate_conn(&c, at, None).unwrap();
                 let generation = latest_generation_view(&c, at).unwrap();
                 let provider = internal_provider_views(&c, &generation.id, None)
                     .unwrap()
@@ -1425,7 +1508,7 @@ mod tests {
                     metrics.get("forcedRefunds")
                 );
                 assert!(list.get("sellerRecord").is_none());
-                let live = live_supply(&c, Some("mp_shop"), at.timestamp_millis())
+                let live = live_supply(&c, Some("mp_shop"), at.timestamp_millis(), None)
                     .unwrap()
                     .remove("mp_shop")
                     .unwrap();
@@ -1530,7 +1613,7 @@ mod tests {
             1,
             (86_400, 86_400),
         );
-        assert_eq!(rank::generate_conn(&c, now).unwrap(), 3);
+        assert_eq!(rank::generate_conn(&c, now, None).unwrap(), 3);
 
         let mine = |user| my_market_provider_view(&c, user, None).unwrap();
         let a = mine("private-a");
@@ -1564,7 +1647,7 @@ mod tests {
             generation,
             providers: &providers,
         };
-        let detail = live_supply(&c, Some("mp_a"), now.timestamp_millis())
+        let detail = live_supply(&c, Some("mp_a"), now.timestamp_millis(), None)
             .unwrap()
             .remove("mp_a")
             .unwrap()
@@ -1700,6 +1783,7 @@ mod tests {
             &conn,
             Some("mp_client_supply"),
             Utc::now().timestamp_millis(),
+            None,
         )
         .unwrap()
         .remove("mp_client_supply")

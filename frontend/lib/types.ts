@@ -3339,6 +3339,7 @@ export type MarketProvider = {
     dailyShareCount: number;
     dailyAvailableCount: number;
     tokenShareCount: number;
+    tokenReadyCount?: number;
     hasTokenMarket: boolean;
     hostTotal: number;
     idleHostTotal: number;

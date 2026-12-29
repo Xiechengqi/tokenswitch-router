@@ -64,7 +64,7 @@ Share 检测、观测日和速度共用同一组半开区间，含开始秒，�
 
 ### 供给广度
 
-三类 Share 合并统计已启用且绑定的 App 类型。另计 Client 所在国家和可用件数。件数为可买的每日挂售、旧空闲车位、空闲 Client 和仅在 Token 市场挂售的 Share 之和。同一 Share 正按每日额度出售时，Token 挂售不额外增加件数。
+三类 Share 合并统计已启用且绑定的 App 类型。另计 Client 所在国家和可用件数。件数为可买的每日挂售、旧空闲车位、空闲 Client 和仅在 Token 市场挂售的 Share 之和。同一 Share 正按每日额度出售时，Token 挂售不额外增加件数。Token 仍按挂售数计分，能接单的数量不影响分数和名次。
 
 [每日供给](../../src/share_daily/supply.rs)与商店共用可售检查。设备与 Share 必须可接单，买家数未满，剩余额度达到最低购买量。整租只可整份购买。具体账户的购买资格仍由商店检查。Client 可用数沿用[市场供给视图](../../schema/0131_client_market_seller_controls.sql)。
 
@@ -78,7 +78,13 @@ Share 检测、观测日和速度共用同一组半开区间，含开始秒，�
 
 ## 发布与查询
 
-后台在启动后首次刷新。一个 `IMMEDIATE` 事务校验旧车位时间窗和生命周期、刷新买家、写入所有条目，最后原子发布。失败时保留上次完整结果，只写脱敏诊断。没有已发布代次时返回 503（`provider_rank_not_ready`）。超过 30 分钟标记 `stale`。成功发布后清理 30 天前的旧代次。`rankChange` 只和同一算法版本约 24 小时前的正式名次比较，缺少可比数据时省略。
+Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代已发布的排名，按以下时间发布，之后每 15 分钟一次。
+
+- 算法版本相同时，等到上次发布满 15 分钟且本次启动满 3 分钟后再发布。等待期间继续显示上一代。
+- 没有已发布代次或算法版本变更时，立即发布一次，启动满 3 分钟后补发一次。
+- 同版本的上次发布时间在未来，或读取上一代失败时，启动满 3 分钟后发布。读取失败会记录警告。
+
+一个 `IMMEDIATE` 事务校验旧车位时间窗和生命周期、刷新买家、写入所有条目，最后原子发布。失败时保留上次完整结果，只写脱敏诊断。没有已发布代次时返回 503（`provider_rank_not_ready`）。超过 30 分钟标记 `stale`。成功发布后清理 30 天前的旧代次。`rankChange` 只和同一算法版本约 24 小时前的正式名次比较，缺少可比数据时省略。
 
 刷新占用共享连接。按挂售的 Share 和时间范围查找检测与请求，再按卖家汇总。订单和结算批量汇总，详情只读取目标卖家的实时供给和记录。性能单测在测试库写入 200 个卖家、10 万条检测、每个卖家 90 天的结算和共 600 条申诉，通过 `EXPLAIN QUERY PLAN` 检查订阅、申诉等查询使用索引，检查单次刷新不超过 2 秒。造数不计时。
 
@@ -93,7 +99,9 @@ Share 检测、观测日和速度共用同一组半开区间，含开始秒，�
 | `GET /v1/account/market-provider` | 登录账户的供应商资料、最新名次、门槛和中断明细 |
 | `PUT /v1/account/market-provider/display-name` | 修改公开名称，留空恢复默认名 |
 
-- `inventory.dailyShareCount` 是每日挂售数，`dailyAvailableCount` 是其中可买数。`activeShareCount`、`availableShareSeats` 保留旧车位口径。`hasShareMarket` 表示每日额度或旧车位任一在售。`tokenShareCount` 按 Share 去重，非零时 `hasTokenMarket` 为真。旧代次缺少的计数按 0 读取。
+- `inventory.dailyShareCount` 是每日挂售数，`dailyAvailableCount` 是其中可买数。`activeShareCount`、`availableShareSeats` 保留旧车位口径。`hasShareMarket` 表示每日额度或旧车位任一在售。`tokenShareCount` 按 Share 去重，非零时 `hasTokenMarket` 为真。旧代次缺少的这些计数按 0 读取。
+- `inventory.tokenReadyCount` 是在售 Token Share 中能接单的个数。Router 每分钟采样，同一 Share 只要有一个报价为 `ready` 或 `busy` 就计一次。其他状态和未采到的挂售都不计。市场未开放或暂停接新单时，采样结果为空，能接单数为 0。只公开数量，不公开 Share 标识或停单原因。
+- 采样结果只保存在内存中，采样失败保留上一次结果。发布时将数量写入 `metrics_json` 供列表使用，详情按请求时的在售挂售和最近采样统计。读取采样时还没有结果或结果已超过 5 分钟，就省略该字段。旧代次也省略。字段缺省时页面沿用挂售数，已知为 0 时列表显示灰点。Token 筛选始终按是否有挂售判断。
 - 列表和详情的 `quality.shareServiceSeconds`、`quality.shareDownSeconds` 是该代次的付费服务和卖家断线秒数。累计不足 24 小时或旧代次缺少字段时两者都为 0。此时不显示可用率，正式排名行仍显示服务质量。v5 只和 v5 比较名次升降。
 - `dailySupply` 每行提供挂售 `id`、`shareName`、`providerIdentity`、`availableDailyUsd`、`totalDailyUsd`、`minDailyUsd`、`rateMilli`、`whole` 和 `available`。新增的 `uptimeMilli` 是商店[近 7 天可用率](../../src/share_daily/outage.rs)的千分值，平台断线视为可用，观测不足一小时为 `null`。`steady` 沿用商店的 `STEADY`，无数据时为真，为假时显示“常中断”。这两个字段仅用于详情展示和排序。旧车位和 Client 仍分别使用 `shareSupply`、`clientSupply`。Token 只给数量。
 - 个人接口的 `downtime` 仅含登录卖家近 90 天扣除平台停机和重启后仍有断线的 Share，按卖家断线秒数降序取前 3 个。每行只含 `shareName`、`downSeconds` 和 `serviceSeconds`。排名无中断数据时返回空数组。“我的排名”在卖家可用率低于 99.5% 时显示总时长和明细，并链接到 Share 市场的挂售页。

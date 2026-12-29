@@ -907,13 +907,17 @@ async fn run() -> Result<()> {
         "Market Provider rank",
         background_task_health.clone(),
         async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(
-                crate::market_provider_rank::REFRESH_INTERVAL_SECS,
-            ));
+            let (immediate, next) = market_provider_rank_store
+                .market_provider_rank_start()
+                .await;
+            let mut interval = tokio::time::interval_at(
+                next,
+                Duration::from_secs(crate::market_provider_rank::REFRESH_INTERVAL_SECS),
+            );
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume Tokio's immediate first tick, then publish once before
-            // waiting for the normal refresh interval.
-            interval.tick().await;
+            if !immediate {
+                interval.tick().await;
+            }
             loop {
                 match market_provider_rank_store
                     .refresh_market_provider_rank(chrono::Utc::now())

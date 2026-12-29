@@ -8,10 +8,12 @@ use crate::db::{Connection, Transaction, TransactionBehavior, params};
 use crate::error::AppError;
 use crate::share_daily::outage::{ROUTER_GAP, ROUTER_RESTART};
 use crate::store::AppStore;
+use crate::token_market::listing_notices::ReadyShares;
 
 /// Only compare positions from generations scored the same way.
 pub(crate) const ALGORITHM_VERSION: &str = "provider-rank-v5";
 pub(crate) const REFRESH_INTERVAL_SECS: u64 = 15 * 60;
+const STARTUP_GRACE: Duration = Duration::minutes(3);
 pub(crate) const SELECTION_WINDOW_DAYS: i64 = 90;
 pub(crate) const SHARE_QUALITY_WINDOW_DAYS: i64 = SELECTION_WINDOW_DAYS;
 pub(crate) const HOST_QUALITY_WINDOW_DAYS: i64 = 30;
@@ -524,8 +526,9 @@ fn candidates_tx(
     tx: &Transaction<'_>,
     now: DateTime<Utc>,
     only: Option<&str>,
+    ready: Option<&ReadyShares>,
 ) -> Result<Vec<Candidate>, AppError> {
-    let mut supply = crate::market_providers::live_supply(tx, only, now.timestamp_millis())?;
+    let mut supply = crate::market_providers::live_supply(tx, only, now.timestamp_millis(), ready)?;
     if supply.is_empty() {
         return Ok(Vec::new());
     }
@@ -615,6 +618,7 @@ fn generate_tx(
     tx: &Transaction<'_>,
     now: DateTime<Utc>,
     generation_id: &str,
+    ready: Option<&ReadyShares>,
 ) -> Result<usize, AppError> {
     let observed_from = (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).to_rfc3339();
     let observed_to = now.to_rfc3339();
@@ -628,7 +632,7 @@ fn generate_tx(
     .map_err(map_db("start Market Provider rank generation"))?;
     validate_share_windows_tx(tx)?;
     refresh_effective_selections_tx(tx, now)?;
-    let mut candidates = candidates_tx(tx, now, None)?;
+    let mut candidates = candidates_tx(tx, now, None, ready)?;
     candidates.sort_by(|left, right| {
         right
             .signals
@@ -704,12 +708,16 @@ fn generate_tx(
 
 /// Build the complete generation inside one IMMEDIATE transaction. Readers see
 /// either the previous published generation or the new one, never a partial set.
-pub(crate) fn generate_conn(conn: &Connection, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub(crate) fn generate_conn(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    ready: Option<&ReadyShares>,
+) -> Result<usize, AppError> {
     let generation_id = Uuid::new_v4().to_string();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_db("begin Market Provider rank generation"))?;
-    match generate_tx(&tx, now, &generation_id) {
+    match generate_tx(&tx, now, &generation_id, ready) {
         Ok(count) => {
             tx.commit()
                 .map_err(map_db("commit Market Provider rank generation"))?;
@@ -748,14 +756,59 @@ pub(crate) fn generate_conn(conn: &Connection, now: DateTime<Utc>) -> Result<usi
     }
 }
 
+// Keep a compatible generation visible while Clients reconnect. A new
+// ranking needs an immediate publication as well as the post-reconnect one.
+fn startup_schedule(
+    last: Option<(DateTime<Utc>, &str)>,
+    started: DateTime<Utc>,
+) -> (bool, DateTime<Utc>) {
+    let after_grace = started + STARTUP_GRACE;
+    match last {
+        Some((published, ALGORITHM_VERSION)) if published <= started => (
+            false,
+            after_grace.max(published + Duration::seconds(REFRESH_INTERVAL_SECS as i64)),
+        ),
+        Some((_, ALGORITHM_VERSION)) => (false, after_grace),
+        _ => (true, after_grace),
+    }
+}
+
+fn schedule_conn(conn: &Connection, started: DateTime<Utc>) -> (bool, DateTime<Utc>) {
+    crate::market_providers::latest_generation_row(conn)
+        .and_then(|last| {
+            let Some((_, version, published)) = last else {
+                return Ok(startup_schedule(None, started));
+            };
+            let at = published.parse().map_err(|_| {
+                AppError::Internal("invalid Market Provider publication time".into())
+            })?;
+            Ok(startup_schedule(Some((at, &version)), started))
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read last Market Provider rank, waiting for Clients to reconnect");
+            (false, started + STARTUP_GRACE)
+        })
+}
+
 impl AppStore {
+    pub(crate) async fn market_provider_rank_start(&self) -> (bool, tokio::time::Instant) {
+        let start = tokio::time::Instant::now();
+        let started = Utc::now();
+        let (immediate, next) = schedule_conn(&*self.conn.lock().await, started);
+        (
+            immediate,
+            start + (next - started).to_std().unwrap_or_default(),
+        )
+    }
+
     pub(crate) async fn refresh_market_provider_rank(
         &self,
         now: DateTime<Utc>,
     ) -> Result<usize, AppError> {
         let conn = self.conn.lock().await;
         crate::market_provider_identity::reconcile_conn(&conn, now)?;
-        generate_conn(&conn, now)
+        let ready = self.token_market_readiness.snapshot(now.timestamp_millis());
+        generate_conn(&conn, now, ready.as_deref())
     }
 }
 
@@ -770,12 +823,47 @@ pub(crate) mod tests {
         conn
     }
 
+    #[test]
+    fn first_publications_allow_clients_to_reconnect() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let grace = start + Duration::minutes(3);
+        assert_eq!(startup_schedule(None, start), (true, grace));
+        assert_eq!(
+            startup_schedule(Some((start, "provider-rank-v4")), start),
+            (true, grace)
+        );
+        for (age, wait) in [(2, 13), (14, 3), (60, 3), (-1, 3)] {
+            let last = start - Duration::minutes(age);
+            assert_eq!(
+                startup_schedule(Some((last, ALGORITHM_VERSION)), start),
+                (false, start + Duration::minutes(wait))
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_publication_waits_three_minutes() {
+        let c = database();
+        let start = Utc::now();
+        c.execute(
+            "INSERT INTO market_provider_rank_generations
+            (id,algorithm_version,state,observed_from,observed_to,created_at,published_at)
+            VALUES('bad',?1,'published','now','now','now','invalid')",
+            params![ALGORITHM_VERSION],
+        )
+        .unwrap();
+        assert_eq!(
+            schedule_conn(&c, start),
+            (false, start + Duration::minutes(3))
+        );
+    }
+
     fn candidate_tx(
         tx: &Transaction<'_>,
         profile_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Candidate, AppError> {
-        Ok(candidates_tx(tx, now, Some(profile_id))?
+        Ok(candidates_tx(tx, now, Some(profile_id), None)?
             .pop()
             .expect("test profile"))
     }
@@ -874,7 +962,7 @@ pub(crate) mod tests {
             params![buyer,first,days,service,down,ts]).unwrap();
     }
 
-    fn token_listing(c: &Connection, seller: &str, share: &str) {
+    pub(crate) fn token_listing(c: &Connection, seller: &str, share: &str) {
         insert_backing_share(c, share, share);
         c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
             VALUES(?1,?1,?1,'owner@example.com',?2,'market','pool','[]',0,1000)",params![share,seller]).unwrap();
@@ -1056,7 +1144,7 @@ pub(crate) mod tests {
             UPDATE token_market_settings SET enabled=1;",
         )
         .unwrap();
-        assert_eq!(generate_conn(&c, now).unwrap(), 2);
+        assert_eq!(generate_conn(&c, now, None).unwrap(), 2);
         let tx = c.transaction().unwrap();
         for (id, daily, token) in [("mp_daily", 1, 0), ("mp_token", 0, 1)] {
             let candidate = candidate_tx(&tx, id, now).unwrap();
@@ -1070,7 +1158,10 @@ pub(crate) mod tests {
         drop(tx);
         c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
             .unwrap();
-        assert_eq!(generate_conn(&c, now + Duration::minutes(1)).unwrap(), 1);
+        assert_eq!(
+            generate_conn(&c, now + Duration::minutes(1), None).unwrap(),
+            1
+        );
         assert!(
             !latest_rank_projections(&c)
                 .unwrap()
@@ -1078,7 +1169,10 @@ pub(crate) mod tests {
         );
         c.execute("UPDATE token_market_settings SET enabled=0", [])
             .unwrap();
-        assert_eq!(generate_conn(&c, now + Duration::minutes(2)).unwrap(), 0);
+        assert_eq!(
+            generate_conn(&c, now + Duration::minutes(2), None).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1202,7 +1296,7 @@ pub(crate) mod tests {
                 VALUES(?1,?2,'key',?1,'req','m','{}',?1,?3,?3,'success','seller','token',0,1,1,1,?4,?5,?5,?3,'credited')",
                 params![id,buyer,ts-days*86_400_000_i64,i as i64+1,paid]).unwrap();
         }
-        assert_eq!(generate_conn(&c, now).unwrap(), 1);
+        assert_eq!(generate_conn(&c, now, None).unwrap(), 1);
         assert_eq!(
             latest_rank_projections(&c).unwrap()["mp_seller"].rank_position,
             Some(1)
@@ -1390,7 +1484,7 @@ pub(crate) mod tests {
         c.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
             .unwrap();
         observe_shares(&c, now.timestamp(), 7, 86_400);
-        assert_eq!(generate_conn(&c, now).unwrap(), 2);
+        assert_eq!(generate_conn(&c, now, None).unwrap(), 2);
         let before = latest_rank_projections(&c).unwrap();
         assert_eq!(ALGORITHM_VERSION, "provider-rank-v5");
         assert_eq!(before["mp_a"].score_bps, Some(4668));
@@ -1398,8 +1492,87 @@ pub(crate) mod tests {
         assert_eq!(before["mp_b"].rank_position, Some(2));
 
         add_admin_refunds(&c, Some("a"));
-        assert_eq!(generate_conn(&c, now + Duration::seconds(1)).unwrap(), 2);
+        assert_eq!(
+            generate_conn(&c, now + Duration::seconds(1), None).unwrap(),
+            2
+        );
         assert_eq!(latest_rank_projections(&c).unwrap(), before);
+    }
+
+    #[test]
+    fn token_readiness_never_changes_v5_scores_or_tied_positions() {
+        let c = database();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let (_, today) = paid_days(now);
+        c.execute_batch(
+            "UPDATE share_daily_policy SET sales_enabled=0;
+            UPDATE token_market_settings SET enabled=1;",
+        )
+        .unwrap();
+        for seller in ["a", "b"] {
+            insert_profile(&c, &format!("mp_{seller}"), Some(seller));
+            daily_listing(&c, seller, seller);
+            for i in 0..3 {
+                settled_days(
+                    &c,
+                    seller,
+                    &format!("{seller}-{i}"),
+                    "paid",
+                    today - 7,
+                    7,
+                    (86_400, 0),
+                );
+            }
+            for i in 0..4 {
+                token_listing(&c, seller, &format!("{seller}-token-{i}"));
+            }
+        }
+        observe_shares(&c, now.timestamp(), 7, 86_400);
+        assert_eq!(generate_conn(&c, now, None).unwrap(), 2);
+        let before = latest_rank_projections(&c).unwrap();
+        assert_eq!(ALGORITHM_VERSION, "provider-rank-v5");
+        assert!(before["mp_a"].score_bps.is_some());
+        assert_eq!(before["mp_a"].rank_position, Some(1));
+        assert_eq!(before["mp_b"].rank_position, Some(2));
+
+        // Only b can take orders. Both still supply four Token-only Shares.
+        let ready = ["b-token-0".into(), "b-token-1".into()].into();
+        assert_eq!(
+            generate_conn(&c, now + Duration::seconds(1), Some(&ready)).unwrap(),
+            2
+        );
+        assert_eq!(latest_rank_projections(&c).unwrap(), before);
+        for (id, expected) in [("mp_a", 0), ("mp_b", 2)] {
+            let mut stmt = c
+                .prepare(
+                    "SELECT g.algorithm_version, e.supply_breadth_bps, e.metrics_json
+                 FROM market_provider_rank_entries e JOIN market_provider_rank_generations g
+                   ON e.generation_id=g.id WHERE e.market_provider_id=?1 ORDER BY g.published_at",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<crate::db::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            for ((version, breadth, json), ready) in rows.into_iter().zip([None, Some(expected)]) {
+                assert_eq!(version, "provider-rank-v5");
+                assert_eq!(breadth, 2667); // one app and four units
+                let metrics: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(metrics["tokenShareCount"], 4);
+                assert_eq!(
+                    metrics.get("tokenReadyCount").map(|v| v.as_i64().unwrap()),
+                    ready
+                );
+            }
+        }
     }
 
     #[test]
@@ -1452,7 +1625,7 @@ pub(crate) mod tests {
             && line.contains("started_ms")));
         crate::share_daily::assert_record_indexes(&c, now.timestamp_millis());
         let start = std::time::Instant::now();
-        assert_eq!(generate_conn(&c, now).unwrap(), 200);
+        assert_eq!(generate_conn(&c, now, None).unwrap(), 200);
         let mut elapsed = start.elapsed();
         eprintln!("200 sellers, 100000 probes, 18000 settlements, 600 claims: {elapsed:?}");
         assert_eq!(
@@ -1473,7 +1646,7 @@ pub(crate) mod tests {
                 break;
             }
             let start = std::time::Instant::now();
-            generate_conn(&c, now + Duration::seconds(retry)).unwrap();
+            generate_conn(&c, now + Duration::seconds(retry), None).unwrap();
             elapsed = elapsed.min(start.elapsed());
         }
         assert!(elapsed <= std::time::Duration::from_secs(2), "{elapsed:?}");
@@ -1939,7 +2112,7 @@ pub(crate) mod tests {
         )
         .expect("pause backing Share");
         assert_eq!(
-            generate_conn(&conn, Utc::now()).expect("generate without live Share"),
+            generate_conn(&conn, Utc::now(), None).expect("generate without live Share"),
             0
         );
 
@@ -1950,7 +2123,7 @@ pub(crate) mod tests {
         )
         .expect("retire the only Share seat");
         assert_eq!(
-            generate_conn(&conn, Utc::now()).expect("generate without visible seat"),
+            generate_conn(&conn, Utc::now(), None).expect("generate without visible seat"),
             0
         );
 
@@ -1975,7 +2148,7 @@ pub(crate) mod tests {
         assert_eq!(metrics["appCount"], 0);
         drop(tx);
         assert_eq!(
-            generate_conn(&conn, Utc::now()).expect("generate live Share supply"),
+            generate_conn(&conn, Utc::now(), None).expect("generate live Share supply"),
             1
         );
     }
@@ -1987,10 +2160,10 @@ pub(crate) mod tests {
         crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
         conn.execute("UPDATE online_client_listings SET state='unlisted'", [])
             .unwrap();
-        assert_eq!(generate_conn(&conn, Utc::now()).unwrap(), 0);
+        assert_eq!(generate_conn(&conn, Utc::now(), None).unwrap(), 0);
         conn.execute("UPDATE online_client_listings SET state='listed'", [])
             .unwrap();
-        assert_eq!(generate_conn(&conn, Utc::now()).unwrap(), 1);
+        assert_eq!(generate_conn(&conn, Utc::now(), None).unwrap(), 1);
         let tx = conn.transaction().unwrap();
         tx.execute("INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id)
             VALUES('physical','',1,unixepoch(),0,'seller')",[]).unwrap();
@@ -2051,7 +2224,10 @@ pub(crate) mod tests {
             params![ALGORITHM_VERSION, expired_at],
         )
         .expect("insert expired diagnostic generation");
-        assert_eq!(generate_conn(&conn, now).expect("publish generation"), 1);
+        assert_eq!(
+            generate_conn(&conn, now, None).expect("publish generation"),
+            1
+        );
         let expired_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM market_provider_rank_generations
@@ -2160,7 +2336,7 @@ pub(crate) mod tests {
         )
         .expect("insert corrupt overlapping Provider window");
 
-        assert!(generate_conn(&conn, Utc::now()).is_err());
+        assert!(generate_conn(&conn, Utc::now(), None).is_err());
         let states: (i64, i64) = conn
             .query_row(
                 "SELECT
@@ -2189,7 +2365,7 @@ pub(crate) mod tests {
         );
 
         assert_eq!(
-            generate_conn(&conn, Utc::now()).expect("publish public supply generation"),
+            generate_conn(&conn, Utc::now(), None).expect("publish public supply generation"),
             1
         );
         let projections = latest_rank_projections(&conn).expect("read public supply projection");
