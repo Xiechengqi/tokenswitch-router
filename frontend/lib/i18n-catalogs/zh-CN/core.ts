@@ -44,7 +44,7 @@ export default {
  "auth.password.changeTitle": "修改登录密码",
  "auth.password.changedElsewhere": "密码已在其他位置修改，请刷新登录状态后重试。",
  "auth.password.confirm": "确认新密码",
- "auth.password.emailNotice": "修改后会发送通知邮件（不含密码）。登录密码也用于确认转账，新密码 24 小时后才能确认 500 美元及以上的付款。",
+ "auth.password.emailNotice": "修改后会发送通知（不含密码）。登录密码也用于确认转账。",
  "auth.password.emailTab": "验证码登录",
  "auth.password.forgot": "忘记密码？",
  "auth.password.invalid": "邮箱或密码不正确。",

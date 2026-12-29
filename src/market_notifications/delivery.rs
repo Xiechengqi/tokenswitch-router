@@ -91,6 +91,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_daily_claim" | "token_claim" => Some("market_claim"),
         "usage_high" => Some("usage_comparison"),
         "secret_exposed" => Some("secret_exposure"),
+        "login_password_changed" => Some("login_password_changed"),
         "token_key_limit_low"
         | "token_key_limit_used"
         | "token_price_blocked"
@@ -383,6 +384,18 @@ fn prepare_in_tx(
             return Ok(Prepared::Done("uncertain".into()));
         }
     }
+    let password_email = channel == "email" && item.event_kind == "login_password_changed";
+    if !ready && password_email && envelope["target"].is_string() {
+        // Keep a verified recipient's security notice while mail is unconfigured.
+        let later = (parse(time)? + chrono::Duration::minutes(10)).min(deadline);
+        conn.execute(
+            "UPDATE market_notification_deliveries SET status='queued',next_attempt_at=?2,
+             last_error='notification channel is not configured' WHERE id=?1",
+            params![id, later.to_rfc3339()],
+        )
+        .map_err(db_error("defer password notification"))?;
+        return Ok(Prepared::Deferred(later));
+    }
     if !ready {
         // Explicitly unconfigured email is feed-only, not a successful email.
         // Configuring mail later does not flood users with historical receipts.
@@ -409,6 +422,7 @@ fn prepare_in_tx(
     }
     // Only a definitive refusal leaves an error on a row that was never attempted.
     if channel == "email"
+        && !password_email
         && status == "queued"
         && first.is_none()
         && refused

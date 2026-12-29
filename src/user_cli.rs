@@ -955,28 +955,11 @@ mod tests {
         assert_eq!(recovered.status.unwrap().version, 1);
         {
             let conn = fixture.store.conn.lock().await;
-            // The confirmation email no longer carries the password.
-            let sealed: Option<String> = conn
-                .query_row(
-                    "SELECT envelope_json FROM auth_password_notifications",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(sealed, None);
+            password_auth::tests::assert_password_notices(&conn, &["local_cli"]);
             assert_eq!(
                 conn.query_row("SELECT COUNT(*) FROM auth_password_events", [], |r| r
                     .get::<_, i64>(0))
                     .unwrap(),
-                1
-            );
-            assert_eq!(
-                conn.query_row(
-                    "SELECT COUNT(*) FROM auth_password_notifications",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
                 1
             );
             assert_eq!(
@@ -1039,6 +1022,7 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         assert_eq!(result.version, 1);
+        password_auth::tests::assert_password_notices(&conn, &["local_cli"]);
         assert!(
             call_online(
                 &fixture.config,

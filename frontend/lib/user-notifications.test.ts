@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n-all";
+import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
 import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, shareTrialAction, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
@@ -74,6 +75,23 @@ test("delivery history translates market and legacy reasons without displaying u
   }
   assert.equal(historyReasonKey({ status: "sent" }), null);
   assert.equal(historyReasonKey({ status: "pending" }), null);
+});
+
+test("password notices use the localized bell copy and always open account security", () => {
+  const eventKind = "login_password_changed";
+  const payload = { titleZh: "登录密码已设置", title: "Login password set",
+    summaryZh: "所有旧登录已退出。如果不是你改的，请立即用邮箱验证码登录并重设密码。",
+    summaryEn: "All previous sessions were signed out. If this wasn't you, sign in with an email code and reset your password now.",
+    href: "https://example.test" };
+  const entry: UserNotification = { ...item, category: "service", eventKind, objectKind: "auth_password_event", payload };
+  assert.ok(MARKET_NOTIFICATION_KINDS.includes(eventKind));
+  assert.equal(notificationHref(entry), "/account/security/");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+  for (const key of [notificationKindKey(eventKind), notificationTypeKey(eventKind)]) {
+    assert.equal(messages["zh-CN"][key], "登录密码已修改");
+    assert.equal(messages.en[key], "Login password changed");
+  }
 });
 
 test("exposure notices use the masked summary and a local key management page", () => {
@@ -211,7 +229,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];

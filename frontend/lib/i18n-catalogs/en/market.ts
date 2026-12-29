@@ -341,6 +341,7 @@ export default {
  "marketNotifications.kind.earnings_held": "Earnings placed on hold",
  "marketNotifications.kind.earnings_released": "Earnings released",
  "marketNotifications.kind.finance_hold": "Account review",
+ "marketNotifications.kind.login_password_changed": "Login password changed",
  "marketNotifications.kind.market_maintenance": "Planned maintenance",
  "marketNotifications.kind.market_sold": "Sale notifications",
  "marketNotifications.kind.refund_status": "Balance refund updated",

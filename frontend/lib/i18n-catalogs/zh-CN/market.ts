@@ -341,6 +341,7 @@ export default {
  "marketNotifications.kind.earnings_held": "收入已冻结",
  "marketNotifications.kind.earnings_released": "收入已解冻",
  "marketNotifications.kind.finance_hold": "账户核对",
+ "marketNotifications.kind.login_password_changed": "登录密码已修改",
  "marketNotifications.kind.market_maintenance": "计划维护",
  "marketNotifications.kind.market_sold": "卖出通知",
  "marketNotifications.kind.refund_status": "余额退款状态更新",

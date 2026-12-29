@@ -9,7 +9,7 @@ import { faceLabel, money } from "./market-vouchers";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
-import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH } from "./dashboard-nav";
+import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, DASHBOARD_ACCOUNT_SECURITY_PATH } from "./dashboard-nav";
 
 export type UserNotification = {
   id: string;
@@ -126,7 +126,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
-    "share_daily_claim", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
+    "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
     "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
@@ -266,6 +266,7 @@ export function notificationHref(item: UserNotification): string {
     }
     return shareMarketHref({ workspace: "selling", shareId: String(item.payload.shareId ?? "") });
   }
+  if (item.eventKind === "login_password_changed") return DASHBOARD_ACCOUNT_SECURITY_PATH;
   if (item.eventKind === "secret_exposed") {
     if (item.payload.tokenMarket === true) return "/token-market/?view=keys";
     return item.payload.shareKey === true ? "/account/security/#api-token-title" : "/account/security/#secret-protection";

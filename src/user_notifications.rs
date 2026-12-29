@@ -32,7 +32,7 @@ const VISIBLE: &str = "WITH visible AS (
             'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
-            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed'
+            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
@@ -235,6 +235,7 @@ fn feed_tx(
                     | "token_price_up"
                     | "token_offer_changed"
                     | "secret_exposed"
+                    | "login_password_changed"
                     | "usage_high"
             ))
             && let Some(copy) =
@@ -629,6 +630,57 @@ mod tests {
             email: "owner@example.com",
             owner: true,
         }
+    }
+
+    #[test]
+    fn only_the_account_holder_sees_both_password_changes_even_after_supersession() {
+        let c = memory();
+        c.execute("INSERT INTO users(id,email_normalized,status,created_at,last_login_at,email_verified_at)
+            VALUES('buyer',?1,'active',?2,?2,?2)", params![buyer().email, Utc::now().to_rfc3339()]).unwrap();
+        for (version, source) in [(0, "web"), (1, "local_cli")] {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            crate::store::password_auth::replace_tx(
+                &tx,
+                buyer().email,
+                "hash",
+                version,
+                source,
+                "actor",
+                source,
+                Utc::now() + chrono::Duration::seconds(version),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        c.execute("UPDATE market_notification_outbox SET status='suppressed',delivered_channels='superseded'
+            WHERE object_id='web'", []).unwrap();
+        let feed = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(feed.items.len(), 2);
+        assert_eq!(feed.unread, 2);
+        assert!(
+            feed.items
+                .iter()
+                .all(|i| i.category == "service" && i.event_kind == "login_password_changed")
+        );
+        let changed = &feed.items[0].payload;
+        let set = &feed.items[1].payload;
+        assert_eq!(set["titleZh"], "登录密码已设置");
+        assert_eq!(set["title"], "Login password set");
+        assert_eq!(changed["titleZh"], "登录密码已修改");
+        assert_eq!(changed["title"], "Login password changed");
+        let zh = "所有旧登录已退出。如果不是你改的，请立即用邮箱验证码登录并重设密码。";
+        let en = "All previous sessions were signed out. If this wasn't you, sign in with an email code and reset your password now.";
+        assert_eq!(set["summaryZh"], zh);
+        assert_eq!(set["summaryEn"], en);
+        assert_eq!(changed["summaryZh"], format!("由站长在服务器上修改。{zh}"));
+        assert_eq!(
+            changed["summaryEn"],
+            format!("Changed by the operator on the server. {en}")
+        );
+        assert!(feed_tx(&c, &owner(), None).unwrap().items.is_empty());
+        assert_eq!(unread_tx(&c, &owner()).unwrap(), 0);
     }
 
     #[test]
