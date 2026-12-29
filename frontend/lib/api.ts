@@ -1078,8 +1078,8 @@ export async function removeUnrecognizedSettingsKeys(expectedRevision: string, k
   );
 }
 
-export async function getVersion() {
-  return parseJson<VersionResponse>(await authFetch("/v1/admin/version", { cache: "no-store" }));
+export async function getVersion(signal?: AbortSignal) {
+  return parseJson<VersionResponse>(await authFetch("/v1/admin/version", { cache: "no-store", signal }));
 }
 
 export async function restartService() {
