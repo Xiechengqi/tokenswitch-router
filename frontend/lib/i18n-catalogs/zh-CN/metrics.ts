@@ -43,6 +43,7 @@ export default {
  "metrics.alerts.occurrences": "观察到 {count} 次",
  "metrics.alerts.offsiteDisabled": "站外告警没开。网站打不开时，你收不到提醒。",
  "metrics.alerts.offsiteEmail": "Telegram 和 Bark 没开，严重告警会晚约 10 分钟发到邮箱。",
+ "metrics.alerts.offsiteEmailDown": "Telegram 和 Bark 没开，平台邮件也发不出去。严重告警只能进站看到。",
  "metrics.alerts.openAccounts": "打开用户与收益冻结",
  "metrics.alerts.openAudit": "打开审计",
  "metrics.alerts.openClients": "打开 Client 指标",

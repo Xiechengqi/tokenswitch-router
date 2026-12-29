@@ -84,7 +84,7 @@ function ShareSettingsDialog({ share, policyClient, onClose, onSaved }: ShareEdi
                       </Alert>
                     ) : null}
                     <ShareEditFormBody share={liveShare} t={t} form={form} />
-                    {form.grantConfirmDialog}
+                    {form.confirmDialogs}
                     <ShareRecentErrorsPanel shareId={liveShare.shareId} t={t} />
                     <ShareClientBansPanel
                       shareId={liveShare.shareId}

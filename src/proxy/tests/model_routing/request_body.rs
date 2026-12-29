@@ -17,7 +17,7 @@ fn peer() -> ConnectInfo<SocketAddr> {
 }
 
 /// The usage estimate reads the body in the background and lets go of it last.
-async fn body_memory_released(f: &QueueFixture) {
+pub(super) async fn body_memory_released(f: &QueueFixture) {
     for _ in 0..200 {
         if f.state.proxy.request_body_metrics().memory_used_bytes == 0 {
             return;

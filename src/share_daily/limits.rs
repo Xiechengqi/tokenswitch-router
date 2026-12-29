@@ -90,6 +90,30 @@ pub(super) fn account_tx(
     }))
 }
 
+/// When the account's official limit ends, for people who use a Share without
+/// buying it: the owner and callers the owner invited. The inner value is
+/// `None` while the end is unknown. Only call this for an online Share that a
+/// rate limit is holding back.
+pub(crate) fn unbought_limit_tx(
+    c: &Connection,
+    share: &str,
+    email: &str,
+    app: &str,
+    ts: i64,
+) -> Result<Option<Option<i64>>> {
+    use crate::{models::ShareGrantManager, share_account_identity as identity};
+    let Some(s) = daily::share_tx(c, share)?.filter(|s| s.app == app) else {
+        return Ok(None);
+    };
+    if !identity::is_share_owner(Some(&s.owner_email), Some(email))
+        && identity::active_share_grant(&s.grants, email, ts)
+            .is_none_or(|g| g.manager != ShareGrantManager::Manual)
+    {
+        return Ok(None);
+    }
+    Ok(account_tx(c, share, ts, AccountCheck::Refusal(429))?.map(|a| a.reset))
+}
+
 pub(super) fn view(share: &daily::DailyShare, ts: i64) -> Limits {
     share
         .quota

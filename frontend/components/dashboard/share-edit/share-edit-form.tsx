@@ -28,6 +28,7 @@ import {
   type ShareEditDraft,
 } from "./share-edit-draft";
 import type { useSharePolicyEditors } from "./share-policy-editors";
+import { usePolicyConfirm } from "./share-policy-confirm";
 import { ShareEditMarketFields } from "./share-edit-market-fields";
 import {
   formatShareCeilingParallel,
@@ -82,7 +83,7 @@ export type ShareEditFormApi = {
   handleParallelUnlimited: (checked: boolean) => void;
   resetDraft: () => void;
   save: () => Promise<void>;
-  grantConfirmDialog: React.ReactNode;
+  confirmDialogs: React.ReactNode;
 };
 
 export function useShareEditForm({
@@ -99,6 +100,7 @@ export function useShareEditForm({
   onClose: () => void;
 }): ShareEditFormApi | null {
   const { locale, t: translate } = useLocaleText();
+  const policyConfirm = usePolicyConfirm();
   const grantConfirm = useGrantCapabilityConfirm({
     title: translate("dashboard.grantCapability.confirmTitle"),
     confirm: translate("dashboard.grantCapability.confirmAction"),
@@ -368,6 +370,7 @@ export function useShareEditForm({
     savingRef.current = true;
     const session = sessionRef.current;
     const auth = readAuthState();
+    const stillCurrent = () => session === sessionRef.current && sameLoginContext(auth, readAuthState());
     const login = auth.loginEpoch ? loginContextKey(auth) : JSON.stringify([auth.accessToken, auth.refreshToken]);
     const revision = (baseShare || liveShare).configRevision;
     setBusy(true);
@@ -375,6 +378,12 @@ export function useShareEditForm({
     setNotice("");
     let operationId: string | undefined;
     try {
+      const review = policies?.review(baseDraft.enabledApps, draft.enabledApps);
+      if (review) {
+        const impact = await review;
+        if (!stillCurrent()) return;
+        if (impact && (!await policyConfirm.confirm(impact) || !stillCurrent())) return;
+      }
       let attempt: SettingsAttempt | undefined;
       if (capabilityReviewNeeded) {
         const reviewed = await prepareGrantSettingsAttempt({
@@ -382,14 +391,14 @@ export function useShareEditForm({
           shareId: liveShare.shareId, revision: revision ?? 0, patch: currentPatch, login, zh: locale.startsWith("zh"),
           confirm: grantConfirm.confirm,
         });
-        if (!reviewed || session !== sessionRef.current || !sameLoginContext(auth, readAuthState())) return;
+        if (!reviewed || !stillCurrent()) return;
         attempt = settingsAttempt.current = reviewed;
       }
       if (policies?.dirty) {
         await policies.save((bundles) => {
           if (session === sessionRef.current) setSavedPolicyBundles((previous) => Array.from(new Set([...previous, ...bundles])));
         });
-        if (session !== sessionRef.current || !sameLoginContext(auth, readAuthState())) return;
+        if (!stillCurrent()) return;
         if (!settingsDirty) {
           onClose();
           await onSaved({ appliedSynchronously: true }).catch(() => undefined);
@@ -469,7 +478,7 @@ export function useShareEditForm({
     save,
     handleTokenUnlimited,
     handleParallelUnlimited,
-    grantConfirmDialog: grantConfirm.dialog,
+    confirmDialogs: <>{policyConfirm.dialog}{grantConfirm.dialog}</>,
   };
 }
 

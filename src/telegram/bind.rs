@@ -249,6 +249,7 @@ fn selected_channel(rows: &[UserChannelRow]) -> String {
 fn settings_response(
     email: &str,
     email_issue: Option<crate::models::EmailIssue>,
+    email_down: bool,
     rows: &[UserChannelRow],
     runtime: &TelegramBotRuntime,
 ) -> NotificationSettingsResponse {
@@ -292,6 +293,7 @@ fn settings_response(
     NotificationSettingsResponse {
         email: email.to_string(),
         email_issue,
+        email_down,
         delivery_channel: selected_channel(rows),
         channels,
         telegram_bot_runtime_fingerprint: runtime.config_fingerprint.clone(),
@@ -871,7 +873,13 @@ impl AppStore {
             &email,
             &Utc::now().to_rfc3339(),
         )?;
-        Ok(settings_response(&email, issue, &rows, &runtime))
+        Ok(settings_response(
+            &email,
+            issue,
+            self.platform_email.down(),
+            &rows,
+            &runtime,
+        ))
     }
 
     pub async fn update_notification_settings(
@@ -1929,7 +1937,7 @@ mod tests {
             last_failure_at: Some("2026-01-01T00:00:00Z".into()),
             verified_at: Some("2026-01-01T00:00:00Z".into()),
         };
-        let response = settings_response("owner@example.com", None, &[], &runtime);
+        let response = settings_response("owner@example.com", None, false, &[], &runtime);
         let telegram = response
             .channels
             .iter()
@@ -1959,7 +1967,7 @@ mod tests {
             channel_row(EMAIL_CHANNEL, false, "ready"),
             channel_row(TELEGRAM_CHANNEL, true, "ready"),
         ];
-        let response = settings_response("owner@example.com", None, &rows, &runtime);
+        let response = settings_response("owner@example.com", None, false, &rows, &runtime);
         assert_eq!(response.delivery_channel, TELEGRAM_CHANNEL);
         assert_eq!(
             response

@@ -118,6 +118,8 @@ export default {
  "settings.alertChannels.diagnostic.title": "连接诊断",
  "settings.alertChannels.diagnostic.tls_handshake_failed": "TCP 已连接，但 TLS 握手失败。请检查系统时间、CA 证书和 TLS 拦截。",
  "settings.alertChannels.diagnostic.transport_error": "Telegram 网络传输失败，请检查 Router 主机网络后重试。",
+ "settings.alertChannels.emailDown": "平台邮件现在发不出去，严重告警只能进站看到。请先修好邮件，或开启 Telegram 或 Bark。",
+ "settings.alertChannels.emailDownWithPush": "平台邮件现在发不出去。Telegram 和 Bark 没送到时，严重告警只能进站看到。",
  "settings.alertChannels.empty": "此渠道暂无验证状态。",
  "settings.alertChannels.lastSuccess": "最近成功投递：{time}",
  "settings.alertChannels.neverSucceeded": "尚无成功投递记录。",

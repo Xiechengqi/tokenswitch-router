@@ -1958,7 +1958,9 @@ impl AppStore {
             agent_audit: Arc::new(agent_audit),
             database_health,
             database_sync,
-            platform_email: Arc::default(),
+            platform_email: Arc::new(crate::email_health::PlatformEmail::new(
+                crate::market_notifications::owner_alert::OwnerMail::new(config).configured,
+            )),
             auth_email_send_locks: Arc::new(Mutex::new(HashMap::new())),
             ip_hash_salt: Arc::new(salt),
             geo_lookup_base_url: Arc::new("https://ip.im".to_string()),
