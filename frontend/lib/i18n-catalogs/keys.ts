@@ -4273,6 +4273,7 @@ export type MessageKey =
   | "metrics.refusals.reason.token_market_balance_low"
   | "metrics.refusals.reason.token_market_key_limit"
   | "metrics.refusals.reason.token_market_price_limit"
+  | "metrics.refusals.reason.token_market_search_unavailable"
   | "metrics.refusals.reason.upstream_error"
   | "metrics.refusals.reason.upstream_timeout"
   | "metrics.refusals.reason.window_exhausted"

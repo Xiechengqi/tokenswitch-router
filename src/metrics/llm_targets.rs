@@ -14,11 +14,13 @@ pub(super) const HAS_FAILURE: &str = "SELECT EXISTS(
     SELECT 1 FROM llm_analytics WHERE service_time>=?1 AND service_time<?2 AND service_ok=0
 )";
 pub(super) const GROUPS: &str = concat!(
+    include_str!("llm_share_names.sql"),
     "SELECT ",
-    include_str!("llm_target_labels.sql"),
-    ", service_reason, COUNT(*), COUNT(*) FILTER (WHERE service_time>=?2-300),
+    include_str!("llm_share_label.sql"),
+    " AS share, COALESCE(NULLIF(actual_model,''),NULLIF(requested_model,''),'-') AS model,
+           service_reason, COUNT(*), COUNT(*) FILTER (WHERE service_time>=?2-300),
            MIN(service_time), MAX(service_time)
-    FROM llm_analytics
+    FROM llm_analytics LEFT JOIN share_names USING(share_id)
     WHERE service_time>=?1 AND service_time<?2 AND service_ok IS NOT NULL
     GROUP BY 1,2,3"
 );

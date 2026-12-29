@@ -982,7 +982,10 @@ pub(crate) fn gateway_metric(
         estimated_cost_usd: None,
     }
 }
-pub(crate) fn share_metric(log: &ShareRequestLogEntry) -> Option<LlmRequestMetric> {
+pub(crate) fn share_metric(
+    log: &ShareRequestLogEntry,
+    subdomain: Option<String>,
+) -> Option<LlmRequestMetric> {
     if log.is_health_check {
         return None;
     }
@@ -1055,7 +1058,7 @@ pub(crate) fn share_metric(log: &ShareRequestLogEntry) -> Option<LlmRequestMetri
         route_type: "direct".into(),
         gateway_id: None,
         share_id: Some(log.share_id.clone()),
-        subdomain: None,
+        subdomain: subdomain.filter(|name| !name.is_empty()),
         app_type: Some(log.app_type.clone()).filter(|value| !value.is_empty()),
         provider: Some(log.provider_name.clone()).filter(|value| !value.is_empty()),
         requested_model: Some(log.requested_model.clone()).filter(|value| !value.is_empty()),
