@@ -1,4 +1,5 @@
 "use client";
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import { CircleDot } from "lucide-react";
@@ -94,7 +95,7 @@ export function SellingDialog({
               {children}
               {error ? (
                 <p role="alert" className={cn(errorLine, "break-words")}>
-                  {error}
+                  <MoneyError>{error}</MoneyError>
                 </p>
               ) : null}
             </Modal.Body>

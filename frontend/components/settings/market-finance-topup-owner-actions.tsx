@@ -2,6 +2,7 @@
 
 /* The wallet and finance desk share this authenticated payment preview. */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
 import { ArrowUpRight, Loader2 } from "lucide-react";
@@ -247,7 +248,7 @@ export function MarketFinanceTopupOwnerActionDialog({ action, topup, onClose, on
                   </div>
                 </Alert> : null}
                 {hasPreview && !previewCurrent ? <p className="text-xs text-amber-800">{t("settings.marketFinance.owner.previewStale")}</p> : null}
-                {error ? <Alert status="danger" className="[overflow-wrap:anywhere]">{error}</Alert> : null}
+                {error ? <Alert status="danger" className="[overflow-wrap:anywhere]"><MoneyError>{error}</MoneyError></Alert> : null}
               </div>
             </Modal.Body>
             <Modal.Footer>

@@ -3,6 +3,7 @@
 /* Owner view of active Provider earning holds: release manual/legacy holds and
  * place a manual hold on a contract. */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
 import { Loader2, RefreshCw } from "lucide-react";
@@ -99,7 +100,7 @@ export function MarketFinanceEarningHolds({ refreshKey, onChanged }: { refreshKe
         </Button>
       </div>
       {loading ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" aria-hidden="true" />{t("common.loading")}</p> : null}
-      {error ? <Alert status="danger" role="alert">{error}</Alert> : null}
+      {error ? <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert> : null}
       <div aria-live="polite">{notice ? <Alert status="success">{notice}</Alert> : null}</div>
       {!loading && !holds.length ? <p className="text-sm text-muted-foreground">{t("settings.marketFinance.holds.empty")}</p> : null}
       {holds.length ? <ul className="grid gap-2">{holds.map((hold) => (
@@ -143,7 +144,7 @@ export function MarketFinanceEarningHolds({ refreshKey, onChanged }: { refreshKe
                 {releasing ? <p><span className="font-medium">{codeLabel(t, "settings.marketFinance.holds.reason.", releasing.reasonKind)}</span> · <span className="tabular-nums">{formatWalletUnits(releasing.heldUnits, "$", locale)}</span></p> : null}
                 <p className="text-xs text-muted-foreground">{t("settings.marketFinance.holds.releaseNote")}</p>
                 <OwnerField autoFocus label={t("settings.marketFinance.owner.reasonCode")} help={t("settings.marketFinance.owner.reasonCodeHelp")} value={releaseReason} onChange={(event) => setReleaseReason(event.target.value)} invalid={!!releaseReason && !validMarketReasonCode(releaseReason)} maxLength={64} inputClassName="font-mono" />
-                {dialogError ? <Alert status="danger" role="alert">{dialogError}</Alert> : null}
+                {dialogError ? <Alert status="danger" role="alert"><MoneyError>{dialogError}</MoneyError></Alert> : null}
               </Modal.Body>
               <Modal.Footer>
                 <Button type="button" variant="outline" isDisabled={busy} onPress={() => setReleasing(null)}>{t("common.cancel")}</Button>

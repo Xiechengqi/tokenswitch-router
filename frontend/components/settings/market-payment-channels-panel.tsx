@@ -6,6 +6,7 @@
  * contrast: inherited Router tokens
  */
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { ChevronRight, KeyRound, Loader2, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { Alert, Button, Modal } from "@heroui/react";
@@ -235,7 +236,7 @@ export function MarketPaymentChannelsPanel({ canEdit, active, source }: { canEdi
       </header>
       <div id={bodyId} hidden={!open} className="grid min-w-0 gap-4 border-t border-border px-4 py-4 sm:px-5">
       {!loaded && !error && <p role="status" className="text-sm text-slate-500">{t("common.loading")}</p>}
-      {error && !dialog && !settingsChannel && <Alert status="danger" role="alert">{error}</Alert>}
+      {error && !dialog && !settingsChannel && <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert>}
       {notice && <Alert status="success" role="status">{notice}</Alert>}
       {showCreate ? (
         <form className="grid min-w-0 gap-3" onSubmit={(event) => void submitCreate(event)} aria-label={t("settings.marketFinance.addChannel")}>
@@ -342,7 +343,7 @@ export function MarketPaymentChannelsPanel({ canEdit, active, source }: { canEdi
                 {dialog && dialog.kind !== "archive" ? <ChannelFields kind={dialog.kind} form={form} setForm={setForm} channel={dialog.channel} /> : null}
                 {dialog?.kind === "api" ? <p className="text-xs text-muted-foreground">{t("settings.marketFinance.apiRotationNote")}</p> : null}
                 {dialog?.kind === "archive" ? <p className="text-sm text-muted-foreground">{t(dialog.channel?.archivedAt ? "settings.marketFinance.restoreNote" : "settings.marketFinance.archiveNote", { count: dialog.channel?.unresolvedTopups ?? 0 })}</p> : null}
-                {error ? <Alert status="danger" role="alert">{error}</Alert> : null}
+                {error ? <Alert status="danger" role="alert"><MoneyError>{error}</MoneyError></Alert> : null}
               </Modal.Body>
               <Modal.Footer>
                 <Button type="button" variant="outline" isDisabled={!!busy} onPress={closeDialog}>{t("common.cancel")}</Button>

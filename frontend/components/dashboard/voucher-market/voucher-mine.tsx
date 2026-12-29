@@ -5,6 +5,7 @@
  * its own card, its state on its face (flip an unused one for its code, or
  * select several to export or redeem). Issuing and listing live under the
  * Selling tab. */
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { money, VOUCHER_CODES_PER_SUBMIT } from "@/lib/market-vouchers";
@@ -196,9 +197,7 @@ function RedeemForm({ work }: { work: Actions }) {
       </form>
       {error ? (
         <p role="alert" className={cn(errorLine, "max-w-2xl break-words")}>
-          {run.failed
-            ? t(`${run.failed}: ${error}`, `${run.failed}：${error}`)
-            : error}
+          <MoneyError>{run.failed ? t(`${run.failed}: ${error}`, `${run.failed}：${error}`) : error}</MoneyError>
         </p>
       ) : null}
       {run.result ? (

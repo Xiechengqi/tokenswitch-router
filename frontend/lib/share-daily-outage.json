@@ -41,6 +41,11 @@
       "en": ["The Router restarted and the Client was reconnecting", "No action is needed."]
     },
     {
+      "reasons": ["router_entry"],
+      "zh": ["网站入口连不上，你的 Client 正常", "无需操作。"],
+      "en": ["The site could not be reached. Your Client was fine", "No action is needed."]
+    },
+    {
       "reasons": ["requests_failing"],
       "zh": ["请求连续失败", "在 Client 里测试请求。提示登录失效就重新登录，请求成功后自动恢复。"],
       "en": ["Repeated request failures", "Test a request in the Client. Sign in again if the sign-in has expired. A success restores service."]

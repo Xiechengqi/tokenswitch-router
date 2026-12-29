@@ -12,6 +12,7 @@ import {
   type MarketWalletTopup,
   type MarketWalletTransaction,
 } from "@/lib/market-wallet-api";
+import { useMoneyErrorText } from "@/components/wallet/money-error";
 import { rememberView } from "@/lib/cached-resource";
 import { refreshLedger } from "@/lib/wallet-ledger";
 import { isOpenTopup } from "@/lib/wallet-view";
@@ -57,6 +58,7 @@ export function useWalletData(actorId: string, initialWallet: MarketWallet, reme
   const [awaitingReturns, setAwaitingReturns] = React.useState<AwaitingReturn[]>([]);
   const [ready, setReady] = React.useState(false);
   const [error, setError] = React.useState("");
+  const errorText = useMoneyErrorText();
   const version = React.useRef(0);
   const rechecked = React.useRef(new Map<string, number>());
   // Once older pages were loaded, a refresh only merges the newest page and
@@ -84,8 +86,8 @@ export function useWalletData(actorId: string, initialWallet: MarketWallet, reme
   }, []);
 
   React.useEffect(() => {
-    void reload().catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)));
-  }, [reload]);
+    void reload().catch((cause) => setError(errorText(cause)));
+  }, [reload, errorText]);
 
   React.useEffect(() => {
     if (rememberKey) rememberView(rememberKey, wallet);

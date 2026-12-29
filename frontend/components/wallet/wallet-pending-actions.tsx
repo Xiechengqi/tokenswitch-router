@@ -1,5 +1,6 @@
 "use client";
 
+import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight, Clock3 } from "lucide-react";
@@ -72,7 +73,7 @@ export function WalletPendingActions({
       <h2 id="wallet-pending-title" className="sr-only">{t("walletPage.pendingLabel")}</h2>
       <WalletSectionLabel pulse={count > 0}>{t("walletPage.pendingLabel")}</WalletSectionLabel>
       {notice ? <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800">{notice}</p> : null}
-      {error ? <p role="alert" className="rounded-lg bg-destructive/5 px-3 py-2 text-sm text-destructive">{error}</p> : null}
+      {error ? <p role="alert" className="rounded-lg bg-destructive/5 px-3 py-2 text-sm text-destructive"><MoneyError>{error}</MoneyError></p> : null}
       <ul className="divide-y divide-border">
         {open.map((order) => {
           const amount = order.perpay ? t("perpay.due", { amount: formatCnyFen(order.perpay.cnyAmountFen) }) : formatMinorUsd(order.amountMinor);

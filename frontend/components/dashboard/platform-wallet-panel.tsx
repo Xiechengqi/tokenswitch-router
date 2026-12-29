@@ -32,6 +32,7 @@ import { WalletLedger, unitsToDollarInput } from "@/components/wallet/wallet-led
 import { WalletOwnerAudit, WALLET_AUDIT_ID } from "@/components/wallet/wallet-owner-audit";
 import { WalletPendingActions } from "@/components/wallet/wallet-pending-actions";
 import { useWalletData } from "@/components/wallet/use-wallet-data";
+import { MoneyError } from "@/components/wallet/money-error";
 import { ApiError } from "@/lib/api";
 import { voucherMarketHref, WALLET_ACTIONS_ID } from "@/lib/dashboard-nav";
 import { saveBalanceErrand } from "@/lib/balance-errand";
@@ -240,7 +241,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
           ) : null}
         </div>
       ) : null}
-      {refreshError || data.error ? <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">{refreshError || data.error}</p> : null}
+      {refreshError || data.error ? <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive"><MoneyError>{refreshError || data.error}</MoneyError></p> : null}
 
       <div className="grid min-w-0 gap-6 lg:grid-cols-[0.9fr_1.1fr] lg:items-start">
         <div className="grid min-w-0 gap-6">

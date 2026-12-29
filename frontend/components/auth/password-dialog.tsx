@@ -8,6 +8,7 @@ import { PasswordField } from "./password-field";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { AuthError, requestEmailCode, updateLoginPassword } from "@/lib/auth";
 import { loginErrorText, validLoginPassword } from "@/lib/password-auth";
+import { passwordLimitText } from "@/lib/password-limit";
 
 export function PasswordDialog({
   open,
@@ -96,7 +97,8 @@ export function PasswordDialog({
       if (reason === "current_password_invalid") setCurrent("");
       if (action === "save" && reason?.startsWith("email_code_")) setCode("");
       if (reason === "password_changed") void refresh();
-      const text = reason === "password_rate_limited" ? t("auth.password.updateRateLimited")
+      const text = reason === "PASSWORD_RATE_LIMITED" ? passwordLimitText(err, t)
+        : reason === "password_rate_limited" ? t("auth.password.updateRateLimited")
         : err instanceof AuthError ? loginErrorText(err, t) : undefined;
       setError(text ?? (err instanceof Error ? err.message : String(err)));
     } finally {
