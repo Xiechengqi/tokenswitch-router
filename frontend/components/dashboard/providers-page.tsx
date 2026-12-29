@@ -27,7 +27,8 @@ import {
   X,
 } from "lucide-react";
 import { CountryFlag } from "@/components/common/country-flag";
-import { Discount } from "@/components/market/daily/common";
+import { Discount, InterruptionTag, useWords } from "@/components/market/daily/common";
+import { percent } from "@/components/market/daily/model";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
@@ -61,6 +62,8 @@ import {
   isFormallyRanked,
   providerLoadError,
   providerMarketFilter,
+  providerUptime,
+  rowQuality,
   shareSupplyGroups,
   sortedDailySupply,
   type ProviderLoadError,
@@ -153,10 +156,7 @@ function SupplySummary({ provider }: { provider: MarketProvider }) {
   );
 }
 
-/**
- * One line per Provider: rank, name, then what it offers and its score. The
- * middle facts drop out as the screen narrows; the whole row opens the details.
- */
+/** On small screens quality and supply wrap below the name and score. */
 function ProviderRankRow({
   provider,
   generation,
@@ -169,6 +169,7 @@ function ProviderRankRow({
   const { locale, t } = useLocaleText();
   const nameOf = useProviderName();
   const ranked = isFormallyRanked(provider);
+  const quality = rowQuality(provider, locale);
   return (
     <button
       type="button"
@@ -190,27 +191,19 @@ function ProviderRankRow({
           <ProviderBadges provider={provider} />
         </span>
       </span>
-      <span className="hidden min-w-0 shrink items-center overflow-hidden xl:flex">
-        {ranked ? (
-          <span className="flex items-center gap-3 whitespace-nowrap text-xs text-muted-foreground">
-            <span>
-              {t("providers.component.serviceQuality")}{" "}
-              <strong className="font-mono font-semibold tabular-nums text-foreground">
-                {formatBasisPointScore(provider.components.serviceQualityBps, locale)}
-              </strong>
-            </span>
-            <span>
-              {t("providers.fulfillmentValue", {
-                successes: provider.quality.fulfillmentSuccesses,
-                total: provider.quality.fulfillmentTotal,
-              })}
-            </span>
+      <span className="order-last flex min-w-0 basis-full flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground md:order-none md:max-w-[48%] md:basis-auto xl:max-w-[60%]">
+        {quality ? (
+          <span>
+            {t(quality.label)}{" "}
+            <strong className="font-mono font-semibold tabular-nums text-foreground">{quality.value}</strong>
           </span>
-        ) : (
-          <RankProgressChips provider={provider} generation={generation} />
-        )}
-      </span>
-      <span className="order-last min-w-0 basis-full md:order-none md:max-w-[43%] md:basis-auto">
+        ) : null}
+        <span className="hidden min-w-0 xl:inline-flex">
+          {ranked ? t("providers.fulfillmentValue", {
+            successes: provider.quality.fulfillmentSuccesses,
+            total: provider.quality.fulfillmentTotal,
+          }) : <RankProgressChips provider={provider} generation={generation} />}
+        </span>
         <SupplySummary provider={provider} />
       </span>
       {ranked ? (
@@ -346,19 +339,26 @@ const SUPPLY_CHIP = "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-md bg-
 
 function DailyShareRow({ item }: { item: MarketProviderDailySupply }) {
   const { t } = useLocaleText();
+  const w = useWords();
   const href = dailySupplyHref(item);
   const row = (
     <>
-      <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
-      <span className="min-w-0 flex-1 truncate font-medium" title={item.shareName}>{item.shareName}</span>
-      {item.whole ? <span>{t("providers.detail.whole")}</span> : <Discount rate={item.rateMilli} />}
-      <span className="shrink-0 tabular-nums">
-        {!href ? t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable") : !item.whole ? t("providers.detail.left", { amount: item.availableDailyUsd }) : null}
+      <span className="flex min-w-0 flex-1 basis-28 items-center gap-2">
+        <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
+        <span className="truncate font-medium" title={item.shareName}>{item.shareName}</span>
       </span>
-      {href ? <ArrowUpRight className="size-3.5 shrink-0 text-primary" aria-hidden /> : null}
+      {item.whole ? <span>{t("providers.detail.whole")}</span> : <Discount rate={item.rateMilli} />}
+      {item.uptimeMilli != null ? (
+        <span className="tabular-nums">{t("providers.uptimeDays", { days: 7 })} {percent(item.uptimeMilli)}</span>
+      ) : null}
+      <InterruptionTag steady={item.steady} w={w} />
+      <span className="ml-auto flex items-center gap-1 tabular-nums">
+        {!href ? t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable") : !item.whole ? t("providers.detail.left", { amount: item.availableDailyUsd }) : null}
+        {href ? <ArrowUpRight className="size-3.5 shrink-0 text-primary" aria-hidden /> : null}
+      </span>
     </>
   );
-  const layout = "flex min-h-9 min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-xs";
+  const layout = "flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-1.5 py-1 text-xs";
   return (
     <li className="min-w-0 py-0.5">
       {href ? (
@@ -403,10 +403,12 @@ function ProviderDetailDialog({
   const shareGroups = React.useMemo(() => shareSupplyGroups(detail?.shareSupply ?? []), [detail]);
   const performance = provider?.performance;
   const hasPerformance = performance?.averageTtftMs != null || performance?.averageTps != null;
+  const uptime = provider && providerUptime(provider.quality);
   const facts = provider ? [
     [t("providers.independentBuyers"), String(provider.independentBuyerCount)],
     [t("providers.observationDays"), String(provider.observationDays)],
     [t("providers.quality"), `${provider.quality.fulfillmentSuccesses}/${provider.quality.fulfillmentTotal}`],
+    ...(uptime ? [[t("providers.uptimeDays", { days: generation?.windows?.shareQualityDays ?? 90 }), uptime]] : []),
     [t("providers.joinedAt"), formatDate(provider.joinedAt, locale)],
   ] as const : [];
   return (
@@ -454,10 +456,10 @@ function ProviderDetailDialog({
                   {generation ? <RankProgressChips provider={provider} generation={generation} /> : null}
                 </div>
               )}
-              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-border/70 pt-2.5 sm:grid-cols-4">
+              <dl className={cn("grid min-w-0 grid-cols-2 gap-x-3 gap-y-2 border-t border-border/70 pt-2.5", uptime ? "sm:grid-cols-5" : "sm:grid-cols-4")}>
                 {facts.map(([label, value]) => (
-                  <div key={label} className="flex min-w-0 items-baseline justify-between gap-2 sm:grid sm:justify-start sm:gap-0.5">
-                    <dt className="truncate text-[11px] text-muted-foreground">{label}</dt>
+                  <div key={label} className="grid min-w-0 content-start gap-0.5 [overflow-wrap:anywhere]">
+                    <dt className="text-[11px] text-muted-foreground">{label}</dt>
                     <dd className="font-mono text-sm font-semibold tabular-nums">{value}</dd>
                   </div>
                 ))}
@@ -916,7 +918,7 @@ export function ProvidersPage() {
                 title={t("providers.notReady.title")}
                 body={t("providers.notReady.body")}
                 action={(
-                  <Button variant="outline" size="sm" className="mt-2 min-h-11 whitespace-nowrap" onClick={() => void loadProviders()}>
+                  <Button variant="outline" size="sm" className="mt-2 h-9 whitespace-nowrap" onClick={() => void loadProviders()}>
                     {t("common.reload")}
                   </Button>
                 )}
@@ -927,7 +929,7 @@ export function ProvidersPage() {
                 tone="danger"
                 title={t("providers.error.load")}
                 action={(
-                  <Button variant="outline" size="sm" className="mt-2 min-h-11 whitespace-nowrap" onClick={() => void loadProviders()}>
+                  <Button variant="outline" size="sm" className="mt-2 h-9 whitespace-nowrap" onClick={() => void loadProviders()}>
                     {t("common.retry")}
                   </Button>
                 )}
@@ -939,7 +941,7 @@ export function ProvidersPage() {
               icon={Search}
               title={filtersActive ? t("providers.empty.filtered") : t("providers.empty.all")}
               action={filtersActive ? (
-                <Button variant="ghost" size="sm" className="mt-2 min-h-11 whitespace-nowrap" onClick={resetFilters}>
+                <Button variant="ghost" size="sm" className="mt-2 h-9 whitespace-nowrap" onClick={resetFilters}>
                   {t("providers.filters.clear")}
                 </Button>
               ) : undefined}

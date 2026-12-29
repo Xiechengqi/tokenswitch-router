@@ -83,6 +83,7 @@ test("retired account addresses keep their role, market and focus", () => {
 });
 
 test("seller links keep daily Share focus separate from legacy seats", () => {
+  assert.equal(shareMarketHref({ workspace: "selling" }), "/share-market/?view=selling");
   assert.equal(shareMarketHref({ workspace: "selling", shareId: "s/a+b" }), "/share-market/?view=selling&focus=s%2Fa%2Bb");
   assert.equal(shareMarketHref({ workspace: "selling", seats: true }), "/share-market/?legacy=1&view=selling");
   assert.equal(legacyAccountHref("/account/share/", "?tab=provider&focus=l%2F1"),

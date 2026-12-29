@@ -11,7 +11,7 @@ import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { modelName } from "@/components/market/token/model-groups";
 import { explain } from "./messages";
-import { percent, planName, STEP, type Offered, type Policy, type Subscription } from "./model";
+import { percent, planName, STEP, type Offered, type Policy, type Subscription, type Words } from "./model";
 
 export { discountText, useWords };
 /** The checkout receipt and subscription list share the buyer's live quota snapshot. */
@@ -176,6 +176,10 @@ export function Tag({ tone = "sky", children }: { tone?: "sky" | "ok" | "warn" |
     </span>
   );
 }
+export function InterruptionTag({ steady, w }: { steady: boolean; w: Words }) {
+  return steady === false ? <Tag tone="warn">{w("常中断", "Often down")}</Tag> : null;
+}
+
 /** 28 reads "0.28 折" in Chinese and "97.2% off" in English. */
 export function Discount({ rate }: { rate: number }) {
   return <Tag>{discountText(rate, useWords())}</Tag>;

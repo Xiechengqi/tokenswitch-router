@@ -3332,6 +3332,8 @@ export type MarketProvider = {
   quality: {
     shareProbeSuccesses: number;
     shareProbeTotal: number;
+    shareServiceSeconds: number;
+    shareDownSeconds: number;
     hostOnlineSamples: number;
     hostObservedSamples: number;
     fulfillmentSuccesses: number;
@@ -3363,6 +3365,8 @@ export type MarketProviderDailySupply = {
   rateMilli: number;
   whole: boolean;
   available: boolean;
+  uptimeMilli: number | null;
+  steady: boolean;
 };
 
 export type MarketProviderDetail = MarketProvider & {
@@ -3393,6 +3397,7 @@ export type MyMarketProvider = {
     official: boolean;
   } | null;
   standing: MarketProvider | null;
+  downtime: Array<{ shareName: string; downSeconds: number; serviceSeconds: number }>;
   generation: MarketProviderRankGeneration | null;
   displayNameMinChars: number;
   displayNameMaxChars: number;

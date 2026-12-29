@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError } from "@/lib/api";
+import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { MarketProvider, MarketProviderDailySupply } from "@/lib/types";
+import { InterruptionTag } from "@/components/market/daily/common";
+import { percent, type Words } from "@/components/market/daily/model";
 import { isSeatLink, marketTarget } from "@/components/market/daily/route";
 import {
   actorBoundValue,
@@ -9,6 +14,7 @@ import {
   basisPointsScore,
   dailySupplyHref,
   dailySupplySoldOut,
+  downtimeHours,
   filterMarketProviders,
   formatBasisPointScore,
   hasAvailableSupply,
@@ -16,8 +22,10 @@ import {
   providerLoadError,
   providerMarketFilter,
   rankProgress,
+  rowQuality,
   shareSupplyGroups,
   sortedDailySupply,
+  standingDowntime,
 } from "./providers-page-utils";
 
 test("private snapshots are hidden synchronously when the authenticated actor changes", () => {
@@ -62,6 +70,8 @@ function provider(
     quality: {
       shareProbeSuccesses: 0,
       shareProbeTotal: 0,
+      shareServiceSeconds: 0,
+      shareDownSeconds: 0,
       hostOnlineSamples: 0,
       hostObservedSamples: 0,
       fulfillmentSuccesses: 0,
@@ -113,6 +123,62 @@ test("basis point scores are clamped and formatted as scores, not percentages", 
   assert.equal(formatBasisPointScore(8_640, "en"), "86.4 / 100");
   assert.equal(formatBasisPointScore(undefined, "en"), "—");
   assert.equal(formatBasisPointScore(8_640, "en").includes("%"), false);
+});
+
+const translate = (locale: "en" | "zh-CN") => (key: MessageKey, values?: MessageValues) =>
+  interpolate(messages[locale][key], values);
+const zh = translate("zh-CN");
+const en = translate("en");
+
+function seller(service: number, down: number) {
+  const row = provider("seller", { rankState: "ranked", rankPosition: 1, scoreBps: 8040 });
+  row.components.serviceQualityBps = 9740;
+  row.quality.shareServiceSeconds = service;
+  row.quality.shareDownSeconds = down;
+  return row;
+}
+
+test("paid uptime replaces the row score only when the ranking has enough data", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    const text = (row: MarketProvider) => {
+      const quality = rowQuality(row, locale);
+      return quality && `${translate(locale)(quality.label)} ${quality.value}`;
+    };
+    assert.equal(text(seller(18_760_100, 1_119_427)), locale === "en" ? "Uptime 94.0%" : "可用 94.0%");
+    assert.equal(text(seller(0, 0)), locale === "en" ? "Service quality 97.4 / 100" : "服务质量 97.4 / 100");
+    assert.equal(text(provider("collecting")), null);
+  }
+  assert.equal(rowQuality(seller(86_400, 86_400), "en")?.value, "0.0%");
+  assert.equal(zh("providers.uptimeDays", { days: 90 }), "近 90 天可用");
+  assert.match(zh("providers.method.window.serviceQuality"), /买家付费期间的可用时长.*。断线会扣分。/);
+  assert.match(en("providers.method.window.serviceQuality"), /Downtime lowers the score/);
+});
+
+test("seller downtime stays hidden without data and at or above 99.5% uptime", () => {
+  for (const standing of [null, seller(0, 0), seller(100_000, 0), seller(100_000, 499), seller(100_000, 500)]) {
+    assert.equal(standingDowntime({ standing, downtime: [] }, zh), null);
+  }
+  assert.ok(standingDowntime({ standing: seller(100_000, 501), downtime: [] }, en));
+});
+
+test("seller downtime uses the overall totals and each Share's own denominator in both languages", () => {
+  const view = {
+    standing: seller(18_760_100, 1_119_427),
+    downtime: [{ shareName: "night-pro", serviceSeconds: 3_000_000, downSeconds: 771_840 }],
+  };
+  assert.deepEqual(standingDowntime(view, zh), {
+    summary: "近 90 天买家付费期间断线 311 小时，可用 94.0%。断线会拉低服务质量。",
+    shares: ["night-pro · 断 214 小时 · 可用 74.3%"],
+  });
+  assert.match(standingDowntime(view, en)!.summary, /311 hours.*94.0%/);
+  assert.deepEqual(standingDowntime(view, en)!.shares, ["night-pro · Down for 214 hours · 74.3% uptime"]);
+  assert.equal(zh("providerStanding.downtimeHint"), "几个买家同时受影响时分别计算，和退款一致。");
+  assert.equal(zh("providerStanding.viewListings"), "查看挂售");
+  assert.equal(en("providerStanding.viewListings"), "View listings");
+  assert.equal(downtimeHours(59, zh), "不到 1 小时");
+  assert.equal(downtimeHours(3599, en), "less than 1 hour");
+  assert.equal(downtimeHours(3600, en), "1 hour");
+  assert.equal(downtimeHours(5400, zh), "2 小时");
 });
 
 test("formal rank presentation fails closed when rank fields disagree", () => {
@@ -201,12 +267,23 @@ const offer: MarketProviderDailySupply = {
   rateMilli: 100,
   whole: false,
   available: true,
+  uptimeMilli: null,
+  steady: true,
 };
 
-test("buyable offers come first, with each group ordered by price", () => {
+test("the shop's interruption tag follows the server flag and displays both languages", () => {
+  const tag = (steady: boolean, w: Words) => renderToStaticMarkup(createElement(InterruptionTag, { steady, w }));
+  assert.match(tag(false, (zh) => zh), /bg-amber-100.*常中断/);
+  assert.match(tag(false, (_, en) => en), /Often down/);
+  assert.equal(tag(true, (zh) => zh), "");
+  assert.equal(`${zh("providers.uptimeDays", { days: 7 })} ${percent(820)}`, "近 7 天可用 82.0%");
+});
+
+test("buyable offers come first, steady before often down, then cheapest first", () => {
   const sold = { ...offer, available: false, rateMilli: 10 };
-  const items = [{ ...sold, rateMilli: 20 }, { ...offer, rateMilli: 200 }, sold, offer];
-  assert.deepEqual(sortedDailySupply(items).map((item) => item.rateMilli), [100, 200, 10, 20]);
+  const down = { ...offer, steady: false, uptimeMilli: 820, rateMilli: 40 };
+  const items = [down, { ...sold, rateMilli: 20 }, { ...offer, rateMilli: 200 }, sold, offer, { ...down, rateMilli: 30 }];
+  assert.deepEqual(sortedDailySupply(items).map((item) => item.rateMilli), [100, 200, 30, 40, 10, 20]);
   assert.equal(dailySupplyHref(sold), null);
   assert.equal(dailySupplySoldOut(sold), false);
   assert.equal(dailySupplySoldOut({ ...sold, availableDailyUsd: 10 }), true);

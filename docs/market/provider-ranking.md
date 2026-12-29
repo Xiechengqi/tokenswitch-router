@@ -1,6 +1,6 @@
-# 供应商排名 v3
+# 供应商排名 v4
 
-Router 每 15 分钟发布一次 `provider-rank-v3`。同一个卖家在 Share、Token 和 Client 市场共用一个公开身份。供应商页、供应商中心的“我的排名”和 Client 详情都读取同一代排名。排名不改变市场准入、定价、授权或结算。
+Router 每 15 分钟发布一次 `provider-rank-v4`。同一个卖家在 Share、Token 和 Client 市场共用一个公开身份。供应商页、供应商中心的“我的排名”和 Client 详情都读取同一代排名。排名不改变市场准入、定价、授权或结算。
 
 ## 身份与上榜条件
 
@@ -30,7 +30,7 @@ Router 每 15 分钟发布一次 `provider-rank-v3`。同一个卖家在 Share�
 
 ### Share 归属、质量与速度
 
-质量、观测日和速度共用同一组半开区间，含开始秒，不含结束秒。安装 ID 必须一致。暂停销售期间仍可能服务老买家，销售开关也不会抹去历史记录。
+Share 检测、观测日和速度共用同一组半开区间，含开始秒，不含结束秒。安装 ID 必须一致。暂停销售期间仍可能服务老买家，销售开关也不会抹去历史记录。
 
 | 来源 | 开始 | 结束 |
 |---|---|---|
@@ -39,7 +39,9 @@ Router 每 15 分钟发布一次 `provider-rank-v3`。同一个卖家在 Share�
 | Token | `token_market_listings.applied_ms`，未生效的行不计 | `retired_ms`、`expires_ms` 中较早的非空时间 |
 
 - Share 检测须由 `share_model_health_slots` 关联同一时段的 `share_model_probe_observations`。每位卖家每个观测编号只算一次，即使多个挂售、市场或 Share 命中。
-- Client 取 `online_client_probes` 记录的卖家和健康结果。两类样本分别算 95% Wilson 置信下界。两者都有时 Share 占 70%，Client 占 30%。只有一类时用该类。观测日取两类样本所在 UTC 日期的并集。
+- 卖家可用率取[按天结算](../../src/share_daily/settle.rs)写入的 `share_daily_settlements`，和买家退款共用一份记录。按订阅的卖家汇总含今天在内的近 90 个 UTC 日，只计 `kind='paid'`、买家与卖家不同、`service_seconds > 0` 的行。全程中断也算。几个买家同时受影响时分别累计。中断秒数包含 Router 自己停机的时间。
+- 服务秒数合计满 24 小时，才计算可用率 `1 − SUM(down_seconds) / SUM(service_seconds)`。Share 得分为检测成功率的 95% Wilson 置信下界乘以可用率。断线时即使没有检测结果，也会扣分。只有结算时直接用可用率。没有足够结算时只用检测下界。仅在 Token 市场挂售的 Share 没有按天中断记录，仍只提供检测样本。
+- Client 使用 `online_client_probes` 在线率的 95% Wilson 置信下界。两类得分都有时 Share 占 70%，Client 占 30%。只有一类时用该类。观测日仍取 Share 检测和 Client 探测所在 UTC 日期的并集，结算不增加观测日。
 - TTFT 和 TPS 使用近 30 天成功、完整结束的流式请求，排除健康检查，按请求编号去重。TPS 是单个请求的输出 Token 除以总耗时，还要求实际用量。`sampleCount` 是 TTFT 样本数。两项仅供参考，不影响排名。
 
 ### 买家
@@ -67,7 +69,7 @@ Router 每 15 分钟发布一次 `provider-rank-v3`。同一个卖家在 Share�
 
 后台在启动后首次刷新。一个 `IMMEDIATE` 事务校验旧车位时间窗和生命周期、刷新买家、写入所有条目，最后原子发布。失败时保留上次完整结果，只写脱敏诊断。没有已发布代次时返回 503（`provider_rank_not_ready`）。超过 30 分钟标记 `stale`。成功发布后清理 30 天前的旧代次。`rankChange` 只和同一算法版本约 24 小时前的正式名次比较，缺少可比数据时省略。
 
-刷新占用共享连接。按挂售的 Share 和时间范围查找检测与请求，再按卖家汇总。订单批量汇总，详情只读取目标卖家的实时供给。性能单测在测试库写入 200 个卖家、10 万条检测，输出 `EXPLAIN QUERY PLAN` 和刷新耗时，检查单次刷新不超过 2 秒。造数不计时。
+刷新占用共享连接。按挂售的 Share 和时间范围查找检测与请求，再按卖家汇总。订单和结算批量汇总，详情只读取目标卖家的实时供给。性能单测在测试库写入 200 个卖家、10 万条检测和每个卖家 90 天的结算，输出 `EXPLAIN QUERY PLAN` 和刷新耗时，检查单次刷新不超过 2 秒。造数不计时。
 
 旧车位的推荐顺序由 `TOKENSWITCH_ROUTER_MARKET_PROVIDER_RECOMMENDATION_MODE` 控制。`off` 保留原顺序，默认的 `shadow` 只记录变化，`on` 使用正式名次。显式排序不变。
 
@@ -77,17 +79,19 @@ Router 每 15 分钟发布一次 `provider-rank-v3`。同一个卖家在 Share�
 |---|---|
 | `GET /v1/market-providers` | 最新已发布代次、供应商排名、各项分数和库存快照 |
 | `GET /v1/market-providers/:id` | 单个供应商详情，实时库存覆盖快照 |
-| `GET /v1/account/market-provider` | 登录账户的供应商资料、最新名次与门槛 |
+| `GET /v1/account/market-provider` | 登录账户的供应商资料、最新名次、门槛和中断明细 |
 | `PUT /v1/account/market-provider/display-name` | 修改公开名称，留空恢复默认名 |
 
 - `inventory.dailyShareCount` 是每日挂售数，`dailyAvailableCount` 是其中可买数。`activeShareCount`、`availableShareSeats` 保留旧车位口径。`hasShareMarket` 表示每日额度或旧车位任一在售。`tokenShareCount` 按 Share 去重，非零时 `hasTokenMarket` 为真。旧代次缺少的计数按 0 读取。
-- `dailySupply` 每行提供挂售 `id`、`shareName`、`providerIdentity`、`availableDailyUsd`、`totalDailyUsd`、`minDailyUsd`、`rateMilli`、`whole` 和 `available`。旧车位和 Client 仍分别使用 `shareSupply`、`clientSupply`。Token 只给数量。
-- 公开 Share 名取不含邮箱的子域名，缺失或含 `@` 时由挂售编号派生匿名标签。公开响应不含邮箱、用户 ID、买家明细、余额、合同金额或收入。
+- 列表和详情的 `quality.shareServiceSeconds`、`quality.shareDownSeconds` 是该代次的付费服务和中断秒数。累计不足 24 小时或旧代次缺少字段时两者都为 0。此时不显示可用率，正式排名行仍显示服务质量。v3 与 v4 之间不显示名次升降。
+- `dailySupply` 每行提供挂售 `id`、`shareName`、`providerIdentity`、`availableDailyUsd`、`totalDailyUsd`、`minDailyUsd`、`rateMilli`、`whole` 和 `available`。新增的 `uptimeMilli` 是商店[近 7 天可用率](../../src/share_daily/outage.rs)的千分值，观测不足一小时为 `null`。`steady` 沿用商店的 `STEADY`，无数据时为真，为假时显示“常中断”。这两个字段仅用于详情展示和排序。旧车位和 Client 仍分别使用 `shareSupply`、`clientSupply`。Token 只给数量。
+- 个人接口的 `downtime` 仅含登录卖家近 90 天有中断的 Share，按中断秒数降序取前 3 个。每行只含 `shareName`、`downSeconds` 和 `serviceSeconds`。排名无中断数据时返回空数组。“我的排名”在卖家可用率低于 99.5% 时显示总时长和明细，并链接到 Share 市场的挂售页。
+- 公开 Share 名取不含邮箱的子域名，缺失或含 `@` 时由挂售编号派生匿名标签。公开响应不含邮箱、用户 ID、买家明细、中断原因、余额、合同金额或收入。
 - 公开接口使用强 ETag 和 `public, max-age=60, stale-while-revalidate=300`。列表缓存按代次、官方配置、档案数量和更新时间失效。个人接口使用 `private, no-store`。
 - 公开名仍为 2–32 个字符，折叠空白，忽略大小写判重。不能包含邮箱、链接、控制字符或冒用官方及系统名称。改名写入身份事件。
 
 ## 前端导航
 
-`/providers/?market=share|token|client` 记录市场筛选，搜索词只在页面内使用。`/providers/?provider=<公开编号>` 打开详情。每日额度可买的排在前面，同组按价格升序。每行通过 [offerParams](../../frontend/components/market/daily/route.ts) 定位挂售，默认购买最低额度。若剩余不足再买一单，取全部剩余。整租使用 `whole=1`。已卖完的行没有链接。
+`/providers/?market=share|token|client` 记录市场筛选，搜索词只在页面内使用。`/providers/?provider=<公开编号>` 打开详情。每日额度可买的排在前面，其中稳定的优先，再按价格升序。每行通过 [offerParams](../../frontend/components/market/daily/route.ts) 定位挂售，默认购买最低额度。若剩余不足再买一单，取全部剩余。整租使用 `whole=1`。已卖完的行没有链接。
 
 仅旧车位保留 `/share-market/?provider=…`。Client 沿用 `/client-market/?provider=…`。Token 入口打开市场，由系统分配卖家。
