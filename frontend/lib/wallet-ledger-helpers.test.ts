@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { messages } from "./i18n-all";
-import { financeHoldKey, isOpenTopup, unitsToDollarInput, upcomingStatus } from "./wallet-view";
+import { financeHoldKey, isOpenTopup, isUncreatedTopup, unitsToDollarInput, upcomingStatus } from "./wallet-view";
 import type { MarketWalletTopup, MarketWalletTransaction, UpcomingCharge } from "./market-wallet-api";
 import {
   ledgerAmount, ledgerCategory, ledgerEntryKey, ledgerFilters, ledgerHref, ledgerTime, refreshLedger, shortfallAfter,
@@ -14,6 +14,16 @@ test("send-back prefill converts ledger units to a dollar amount", () => {
   assert.equal(unitsToDollarInput("8640000"), "1.00");
   assert.equal(unitsToDollarInput(String(86_400n * 1234n)), "12.34");
   assert.equal(unitsToDollarInput("86399"), "0.00");
+});
+
+test("a top-up the gateway never confirmed is not shown as a payment being confirmed", () => {
+  const order = (status: string) => ({ status }) as MarketWalletTopup;
+  assert.equal(isUncreatedTopup(order("create_unknown")), true);
+  for (const status of ["creating", "pending", "verifying", "review_required", "credited", "expired"]) assert.equal(isUncreatedTopup(order(status)), false, status);
+  for (const catalog of [messages.en, messages["zh-CN"]]) for (const key of ["walletPage.topupUncreated", "walletPage.topupUncreatedNote", "walletPage.topupState.uncreated"] as const) {
+    assert.ok(catalog[key]);
+    assert.doesNotMatch(catalog[key], /automatically once|确认后自动到账/);
+  }
 });
 
 test("only top-ups that need the buyer or are still confirming are open", () => {
