@@ -8,7 +8,7 @@ import {
   agentLayerFor, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, sharesForProtocol,
   type DraftAgentLayer, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
-import { trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
+import { answerFailed, is2xx, trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
 import type {
   AgentKey, ModelRouteCooldown, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
   UserModelRoutingShareCapability,
@@ -33,10 +33,11 @@ export type RouteTargetView = {
   shareId: string; share?: UserModelRoutingShare; state: RouteTargetState; cooldown?: ModelRouteCooldown;
 };
 
-/** The breaker holding `shareId` back for this rule. An account-level cooldown
+/** What holds `shareId` back for this rule. An account-level cooldown
  * covers every rule of the protocol, so an unsaved rule sees it too. */
 export function targetCooldown(profile: RoutingProfile | null, app: ModelRoutingApp, routeId: string, shareId: string) {
-  const held = profile?.routeCooldowns?.filter(item => item.targetShareId === shareId) || [];
+  const held = profile?.routeCooldowns?.filter(item => item.targetShareId === shareId
+    && (item.reason !== "unfinished" || item.remainingSecs > 0)) || [];
   const own = held.find(item => item.routeId === routeId);
   if (own || !held.length) return own;
   const saved = [...profile!.routes, ...(profile!.agentLayers || []).flatMap(layer => layer.routes)];
@@ -44,13 +45,18 @@ export function targetCooldown(profile: RoutingProfile | null, app: ModelRouting
 }
 
 export function routeTargetViews(profile: RoutingProfile | null, route: DraftModelRoute): RouteTargetView[] {
-  return modelRouteTargets(route).map(shareId => {
+  const targets = modelRouteTargets(route).map<RouteTargetView>(shareId => {
     const share = profile?.eligibleShares.find(item => item.shareId === shareId && item.apps.includes(route.appType));
     if (!share) return { shareId, state: "unavailable" };
     if (!share.isOnline) return { shareId, share, state: "offline" };
     const cooldown = targetCooldown(profile, route.appType, route.clientId, shareId);
     return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
   });
+  // Offline or cooling alternatives (and unsaved removals) can leave only
+  // deferred targets. They still answer in the original order.
+  if (targets.some(target => target.state === "ready")) return targets;
+  return targets.map(target => target.cooldown?.reason === "unfinished"
+    ? { shareId: target.shareId, share: target.share, state: "ready" } : target);
 }
 
 export type ProtocolOutlet = {
@@ -246,10 +252,8 @@ export function requestTool(event: ModelRouteTrafficEvent): AgentKey | null {
   return info.conflict ? null : info.agentKey;
 }
 
-const is2xx = (status?: number) => !!status && status >= 200 && status < 300;
-
 /** Ended badly, or needed more than one Share. */
 export function requestHadFailure(event: ModelRouteTrafficEvent) {
-  return event.phase === "interrupted" || trafficEnded(event) && !is2xx(event.statusCode)
-    || event.attempts.some(attempt => attempt.outcome === "response" && !!attempt.statusCode && !is2xx(attempt.statusCode));
+  const failed = event.answerEnd ? answerFailed(event) : event.phase === "interrupted" || trafficEnded(event) && !is2xx(event.statusCode);
+  return failed || event.attempts.some(attempt => attempt.outcome === "response" && !!attempt.statusCode && !is2xx(attempt.statusCode));
 }

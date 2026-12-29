@@ -141,6 +141,15 @@ fn reminder_survives_restart_and_the_dispatch_snapshot_only_changes_new_requests
     assert_eq!(dispatch(&loaded, at - 1, 4).0, [0, 1, 2, 3]);
     assert_eq!(dispatch(&loaded, at, 4), (vec![1, 3, 0, 2], None, Some(0)));
     assert_eq!(dispatch(&loaded, at, 1), (vec![0], Some(0), None));
+    // A healthy but maintained Share stays behind the unfinished alternative.
+    let answers = crate::route_answers::RouteAnswers::default();
+    answers.defer_for_test("rule", names[1]);
+    let mut order = VecDeque::from([1, 0]);
+    let mut sticky = Some(1);
+    answers.defer("rule", &mut order, &mut sticky, |i| names[i]);
+    assert_eq!((order[0], sticky), (0, None));
+    loaded.defer(&mut order, &mut sticky, |i| names[i], at);
+    assert_eq!(order, [1, 0]);
     assert_eq!(dispatch(&loaded, at + HOUR_MS, 4).0, [0, 1, 2, 3]);
     assert!(!loaded.switched("client-a", "cat"));
     loaded.redirected("share-a", "elsewhere", "cat", at);

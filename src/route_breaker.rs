@@ -516,7 +516,6 @@ impl RouteBreakerRegistry {
 
     /// Whether a result for this route, revision and target still belongs to
     /// the saved configuration.
-    #[cfg(test)]
     pub fn route_is_current(
         &self,
         route: &str,

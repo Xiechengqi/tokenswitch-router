@@ -59,7 +59,7 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
             {open ? null : <span className="ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden text-xs text-slate-500 max-sm:hidden">
               {targets.length ? targets.map((target, index) => <React.Fragment key={target.shareId}>
                 {index ? balanced ? <Plus className="size-3 shrink-0" aria-hidden /> : <ChevronRight className="size-3 shrink-0" aria-hidden /> : null}
-                <span className={cn("truncate font-mono", target.state !== "ready" && "text-slate-400 line-through")}>{shareDisplayName(target.share, target.shareId)}</span>
+                <span className={cn("truncate font-mono", target.cooldown?.reason === "unfinished" ? "text-amber-700" : target.state !== "ready" && "text-slate-400 line-through")}>{shareDisplayName(target.share, target.shareId)}</span>
               </React.Fragment>) : t("gateway.rule.noTargets")}
             </span>}
           </button>

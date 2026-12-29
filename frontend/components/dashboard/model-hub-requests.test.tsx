@@ -45,6 +45,22 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.doesNotMatch(html, /role="note"/, "no capture notice by default");
   });
 
+  test(`${locale}: a 200 keeps its code and explains how the answer ended`, () => {
+    const row = { ...events[0], phase: "complete" as const };
+    for (const answerEnd of ["upstream_error", "timeout", "connection_lost", "ended_early", "client_left"] as const) {
+      const left = answerEnd === "client_left";
+      for (const initialOpen of [null, row.sequence]) {
+        const html = render({ events: [{ ...row, answerEnd }], initialOpen });
+        assert.ok(html.includes(">200<") && html.includes(t(`gateway.why.answer.${answerEnd}`)));
+        assert.ok(html.includes(left ? "text-slate-600" : "text-rose-700"));
+        assert.ok(!html.includes(t("gateway.why.answered")));
+        assert.equal(html.includes(t("gateway.requests.success", { rate: 0 })), !left);
+      }
+    }
+    const legacy = render({ events: [row], initialOpen: row.sequence });
+    assert.ok(legacy.includes(t("gateway.why.answered")) && legacy.includes(t("gateway.requests.success", { rate: 100 })));
+  });
+
   test(`${locale}: an opened request explains tool, rule, attempts and time`, () => {
     const pinned = render({ initialOpen: "2" });
     assert.ok(pinned.includes(t("gateway.why.recognized", { agent: "pi" })));

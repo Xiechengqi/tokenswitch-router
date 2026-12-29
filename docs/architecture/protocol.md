@@ -1062,7 +1062,7 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 | `agentLayers[]` | 固定 6 项、按 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi` 排序的 Agent 层：`{agentKey, routes[]}`。顶层 `routes[]` 始终只是默认层；旧客户端忽略此字段即保持原语义 |
 | `agentDetection` | `{mode, ruleset}`：Owner 全局识别模式（`off` / `observe` / `route`）与当前指纹规则集版本 |
 | `agentCapture` | 仅当 Owner 采集会话覆盖当前用户时出现，`{until}` 为采集结束时间（见 9.6） |
-| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，优先显示仍在拒绝的层级，剩余时间长者优先，同等条件取账号级。`reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`。`remainingSecs` 为 0 表示等待或正在进行半开探测。数据来自当前 Router 进程，无冷却时省略。 |
+| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，优先显示仍在拒绝的层级，剩余时间长者优先，同等条件取账号级。熔断的 `reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`，`remainingSecs` 为 0 表示等待或正在进行半开探测。`scope: "route"`、`reason: "unfinished"` 表示最近没答完，排后期间仍可用，剩余秒数向上取整，到期直接移除。同一目标有熔断时只返回熔断。单个目标或全部排后时省略排后记录。数据来自当前 Router 进程，列表为空时省略。 |
 
 `eligibleShares[]` 顶层的 `modelHealthStatus`、`liveModelHealthStatus` 与「全部」Share 卡片投影同一份 Share 级健康证据，路由中 Claude/Codex/Gemini 的账号背景统一采用该状态（live 优先，canonical 回退），状态文字标明 Share，详情保留实际观测 App、来源和时间；这不代表各协议均独立测试成功。`appCapabilities[]` 仍按协议投影账号信息，兼容字段 `healthFingerprint`、`modelHealthStatus`、`liveModelHealthStatus` 只包含与该 capability 的 App 和当前执行指纹匹配的证据，不跨协议伪造观测。未观察、指纹不匹配、过期时显示灰色；旧 Router 无 Share 级字段时，仅使用严格匹配的本协议证据。读此接口不启动探测，不修改探测记录，不扩大 Share 访问权限。
 
@@ -1125,9 +1125,15 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 无论命中哪一级，转发给 Share 的模型名**恒等于**客户端请求的模型名——Router 不改写请求体中的 `model`，由目标 Share 自行决定固定上游或继续透传。除用户显式写入的 `*` 记录外，绝不做模型改写、系统推断的默认 Share、按在线状态选 Share、前缀/后缀/正则/大小写不敏感匹配。`*` 命中的请求与精确命中走完全相同的 Share 存在性、App 开启状态、用户 ACL 与活动路由校验，同样 fail closed。找到映射后仍在当前数据库快照中对队列里每个目标重新检查 Share 存在性、App 开启状态和用户 ACL，转发前再确认该目标 Share ID 的活动内存路由，最后把请求交给既有 `proxy_handler`（队列语义见下文“候选切换”）。后者会再次执行 Share edge ACL、并发、请求体限制、IngressContext、流式生命周期和响应清洗。
 
-**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。
+**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。
 
-**队列顺序与会话粘性**——Router 从请求头 `x-claude-code-session-id`、`session_id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id` 等，或正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`，以及含 `_session_` 的 `metadata.user_id`（Claude Code 格式）取客户端会话标识，与用户 ID 一起做 SHA-256 后作为键，不保存原值。某目标成功服务过该会话后，同一规则下该会话优先去它，即使首选已恢复，保持上游提示词缓存命中；它失败时仍按队列切换，成功的新目标成为新的粘性目标。粘性表在进程内存中，空闲 1 小时过期，最多 16384 个会话、每用户最多 2048 个，满额先淘汰该用户、再淘汰全局最久未用者，重启清空，保存时随删除的规则或目标一起移除。`strategy: balanced` 时，没有粘性目标的新会话从未被熔断的可用目标中选活跃会话最少者开始（并列时轮转），无会话标识的请求在这些目标间轮转；之后仍按保存顺序切换。`priority` 时新会话从首选开始。
+**队列顺序与会话粘性**——Router 从请求头 `x-claude-code-session-id`、`session_id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id` 等，或正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`，以及含 `_session_` 的 `metadata.user_id`（Claude Code 格式）取客户端会话标识，与用户 ID 一起做 SHA-256 后作为键，不保存原值。目标返回 2xx 或重定向响应头后，同一规则下该会话优先去它，即使首选已恢复，保持上游提示词缓存命中；它失败时仍按队列切换，成功的新目标成为新的粘性目标。粘性表在进程内存中，空闲 1 小时过期，最多 16384 个会话、每用户最多 2048 个，满额先淘汰该用户、再淘汰全局最久未用者，重启清空，保存时随删除的规则或目标一起移除。`strategy: balanced` 时，没有粘性目标的新会话从未被熔断的可用目标中选活跃会话最少者开始（并列时轮转），无会话标识的请求在这些目标间轮转；之后仍按保存顺序切换。`priority` 时新会话从首选开始。
+
+**最近没答完的 Share**——只看实际转发后收到 2xx 的请求。按规则 ID 和 Share 分别记录。10 分钟内连续两次没答完，接下来 5 分钟将它移到队尾。保留每组内的顺序，只有第一名变化时才取消本次的粘性优先。先按粘性或均衡策略排序并限定 WebSocket 续接的原目标，再将没答完的目标排后，最后处理维护，维护优先。只有一个目标或全部排后时顺序不变。其他目标离线、冷却或失败时仍可尝试它。换到备选后会话沿用新的 Share，原目标恢复后也不主动切回。
+
+- 上游报错、等待内容超时、协议错误、传输错误（含非流式正文中断）算没答完。Responses 和 Messages 流结束却没有结束事件也算没答完。
+- 正常答完或收到明确的 `response.incomplete`（如达到输出上限）立即清零。工具断开、请求错误（含审核拦截、额度或并发限制）、取消、请求中断、达到最长时限和其他协议缺少结束事件均不加也不清。每次请求只记一次。计算 Token 数的请求和经过压缩的事件流不参与。
+- 排后期间再次失败不续时。到期恢复原顺序，此后再有一次没答完就重新排后，时长依次为 10、20、30 分钟，最长 30 分钟。到期后一小时内没有新的结果就忘记这次退避。状态仅在当前进程保存，最多 16384 项，定期清理，重启清空。保存规则时同步移除已删除的规则和目标。`saved_route` 测试沿用同一流程。
 
 **切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。收到不可继续切换的响应头（包括 2xx）即锁定目标，不等待首个正文 byte；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
@@ -1240,7 +1246,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 
 ### 9.4 模型路由测试与最近结果
 
-Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用户对可连接 Share 的统一入口冷却，字段与 `routeCooldowns[]` 相同。「连接」模型测试直接访问 Share，成功仅说明所测模型的直连可用。要验证 Claude Code 使用的规则和熔断状态，可选择相同 Agent、协议和模型执行 `saved_route` 测试。
+Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用户对可连接 Share 的统一入口熔断冷却，字段与 `routeCooldowns[]` 相同，不含 `unfinished`。「连接」模型测试直接访问 Share，成功仅说明所测模型的直连可用。要验证 Claude Code 使用的规则和熔断状态，可选择相同 Agent、协议和模型执行 `saved_route` 测试。
 
 `GET /v1/me/model-routing` 通过 `testCapabilities` 协商测试能力。没有能力字段时，前端仅发送旧的 `{appType, requestedModel}` 首选测试请求，不自动降级或重放诊断请求。`POST /v1/me/model-routing/test` 的 `mode` 缺省为 `primary`；`saved_route` 必须带 `expectedRevision`，并与生产请求共用候选执行器和熔断状态。版本校验和选路读取同一快照，冲突返回外层 409，不调用上游。saved_route 每用户每实例 60 秒最多 3 次，限流返回 429 和 `Retry-After`，最多保留 4096 个窗口。
 
@@ -1274,6 +1280,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - 规则：`appType`、`requestedModel`、`routeId`、`revision`、`matchedWildcard`。
 - Agent：`agentKey`（识别出的 Agent，仅观察时也填写）、`variant`、`conflict`、`matchedLayer`（`agent` / `default`，未命中规则时为 null）、`inherited`、`ruleset`、`observed`（指纹识别出 Agent 但 Owner 模式不是 `route`，未参与选层）。旧 Router 不返回这些字段，客户端按缺省值（null / false / `none`）解析。
 - 进度：`startedAt`、`phase`，以及最终 `statusCode`、`errorCode`。
+- 可选的 `answerEnd` 说明收到 2xx 后的回答结果。`upstream_error` 表示回答到一半失败，`timeout` 表示等待内容超时，`connection_lost` 表示和 Share 的连接断开，`ended_early` 表示协议错误或缺少必要的结束事件。这四种都计入失败，保留原状态码。`client_left` 表示工具先断开（包括等响应头时），不算失败，也不计入成功率分母。答完时省略该字段。旧 Router 缺少该字段时，页面沿用原来的阶段和状态码判断。
 - 落点：`targetShareId`、`position`、`continuedSearch`，以及 `attempts`（与 `/test` saved_route 结构相同，最多 6 项）。
 - 耗时：`headersMs`（到最终响应头）、`durationMs`（到正文结束）。
 
@@ -1286,7 +1293,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - `complete`：Router 看到正文正常结束。
 - `interrupted`：正文出错，或调用方在结束前断开。
 
-阶段只前进不回退。`complete` 只说明字节流正常结束，不保证模型输出完整。为跟踪正文结束，Router 用一个仅透传数据帧的包装体替换最终响应体，状态码、响应头和数据都不变。
+阶段只前进不回退。`complete` 只说明字节流正常结束，不保证模型输出完整。Router 在发出终帧前记录回答结果。工具收到失败事件后立即断开时，`phase` 可为 `interrupted`，`answerEnd` 仍保留失败原因。为跟踪正文结束，Router 用一个仅透传数据帧的包装体替换最终响应体，状态码、响应头和数据都不变。
 
 **增量读取：** 响应为 `{ instanceId, cursor, reset, windowSeconds, perUserCapacity, events }`。每次写入（创建、收到响应头、正文结束）都会推进全局版本号。
 

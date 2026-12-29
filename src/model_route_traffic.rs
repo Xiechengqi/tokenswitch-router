@@ -4,6 +4,7 @@
 //! schema: a restart or another Router instance starts empty.
 use crate::agent_detect::{AGENT_DETECT_RULESET, AgentDetection, AgentKey};
 use crate::models::ModelRouteAttempt;
+use crate::route_answers::{AnswerEnd, RouteAnswer};
 use axum::body::{Body, Bytes};
 use chrono::{DateTime, Utc};
 use http_body::{Body as _, Frame, SizeHint};
@@ -52,6 +53,8 @@ pub struct ModelRouteTrafficEvent {
     pub agent: ModelRouteTrafficAgent,
     pub started_at: DateTime<Utc>,
     pub phase: ModelRouteTrafficPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_end: Option<AnswerEnd>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -354,6 +357,7 @@ impl ModelRouteTraffic {
             agent: start.agent,
             started_at: Utc::now(),
             phase,
+            answer_end: None,
             status_code: None,
             error_code: None,
             target_share_id: None,
@@ -381,6 +385,7 @@ impl ModelRouteTraffic {
                 user: user.to_string(),
                 sequence,
                 started: now,
+                answer: None,
                 done: false,
             })
     }
@@ -429,7 +434,14 @@ impl ModelRouteTraffic {
         state.version = version;
     }
 
-    fn finish(&self, user: &str, sequence: u64, phase: ModelRouteTrafficPhase, elapsed: Duration) {
+    fn finish(
+        &self,
+        user: &str,
+        sequence: u64,
+        phase: ModelRouteTrafficPhase,
+        elapsed: Duration,
+        answer_end: Option<AnswerEnd>,
+    ) {
         let mut state = self.lock();
         let version = state.version + 1;
         let Some(entry) = state.find(user, sequence) else {
@@ -440,6 +452,7 @@ impl ModelRouteTraffic {
             return;
         }
         entry.event.phase = phase;
+        entry.event.answer_end = answer_end;
         entry.event.duration_ms = Some(elapsed.as_millis() as u64);
         entry.ended = Some(Instant::now());
         entry.version = version;
@@ -487,6 +500,7 @@ pub struct ModelRouteTrafficGuard {
     user: String,
     sequence: u64,
     started: Instant,
+    answer: Option<Arc<RouteAnswer>>,
     done: bool,
 }
 
@@ -496,23 +510,42 @@ impl ModelRouteTrafficGuard {
             .headers(&self.user, self.sequence, headers, self.started.elapsed());
     }
 
-    fn finish(mut self, phase: ModelRouteTrafficPhase) {
+    fn finish(mut self, mut phase: ModelRouteTrafficPhase) {
         self.done = true;
-        self.traffic
-            .finish(&self.user, self.sequence, phase, self.started.elapsed());
+        let (finished, end) = self
+            .answer
+            .as_ref()
+            .map(|a| a.end(phase == ModelRouteTrafficPhase::Interrupted))
+            .unwrap_or_default();
+        if finished {
+            phase = ModelRouteTrafficPhase::Complete;
+        }
+        self.traffic.finish(
+            &self.user,
+            self.sequence,
+            phase,
+            self.started.elapsed(),
+            end,
+        );
     }
 
     /// Hands the guard to the response body so the record follows the stream.
     /// Frames, size hint and headers pass through untouched.
-    pub fn attach(self, response: axum::response::Response) -> axum::response::Response {
-        let (parts, body) = response.into_parts();
+    pub fn attach(mut self, response: axum::response::Response) -> axum::response::Response {
+        let (mut parts, body) = response.into_parts();
+        self.answer = parts.extensions.remove::<Arc<RouteAnswer>>();
         if http_body::Body::is_end_stream(&body) {
             self.finish(ModelRouteTrafficPhase::Complete);
             return axum::response::Response::from_parts(parts, body);
         }
+        let remaining = parts
+            .headers
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse().ok());
         axum::response::Response::from_parts(
             parts,
             Body::new(TrafficBody {
+                remaining,
                 inner: body,
                 guard: Some(self),
             }),
@@ -520,6 +553,7 @@ impl ModelRouteTrafficGuard {
     }
 }
 
+/// Dropped before any response headers: the tool stopped waiting.
 impl Drop for ModelRouteTrafficGuard {
     fn drop(&mut self) {
         if !self.done {
@@ -528,6 +562,7 @@ impl Drop for ModelRouteTrafficGuard {
                 self.sequence,
                 ModelRouteTrafficPhase::Interrupted,
                 self.started.elapsed(),
+                Some(AnswerEnd::ClientLeft),
             );
         }
     }
@@ -536,6 +571,9 @@ impl Drop for ModelRouteTrafficGuard {
 struct TrafficBody {
     inner: Body,
     guard: Option<ModelRouteTrafficGuard>,
+    /// Bytes left of a declared Content-Length. HTTP/1 drops the body at the
+    /// last one without polling for the end.
+    remaining: Option<u64>,
 }
 
 impl TrafficBody {
@@ -561,6 +599,17 @@ impl http_body::Body for TrafficBody {
             // A sized body can report its end without a trailing `None` poll.
             Poll::Ready(Some(Ok(_))) if self.inner.is_end_stream() => {
                 self.end(ModelRouteTrafficPhase::Complete)
+            }
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(left), Some(data)) = (&mut self.remaining, frame.data_ref()) {
+                    *left = left.saturating_sub(data.len() as u64);
+                    if *left == 0 {
+                        if let Some(answer) = self.guard.as_ref().and_then(|g| g.answer.as_ref()) {
+                            answer.record("completed");
+                        }
+                        self.end(ModelRouteTrafficPhase::Complete);
+                    }
+                }
             }
             _ => {}
         }
@@ -638,7 +687,13 @@ mod tests {
         guard.headers(headers(200));
         assert_eq!(phase(&traffic, "u", 1), ModelRouteTrafficPhase::Streaming);
         guard.finish(ModelRouteTrafficPhase::Complete);
-        traffic.finish("u", 1, ModelRouteTrafficPhase::Interrupted, Duration::ZERO);
+        traffic.finish(
+            "u",
+            1,
+            ModelRouteTrafficPhase::Interrupted,
+            Duration::ZERO,
+            None,
+        );
         traffic.headers("u", 1, headers(500), Duration::ZERO);
         let event = traffic.lock().find("u", 1).unwrap().event.clone();
         assert_eq!(event.phase, ModelRouteTrafficPhase::Complete);
@@ -650,7 +705,31 @@ mod tests {
         assert_eq!(event.attempts.len(), 2);
 
         drop(traffic.begin("u", 2, start(Some("r"))).unwrap());
-        assert_eq!(phase(&traffic, "u", 2), ModelRouteTrafficPhase::Interrupted);
+        let event = traffic.lock().find("u", 2).unwrap().event.clone();
+        assert_eq!(event.phase, ModelRouteTrafficPhase::Interrupted);
+        assert_eq!(event.answer_end, Some(AnswerEnd::ClientLeft));
+    }
+
+    #[tokio::test]
+    async fn a_sized_body_ends_at_its_last_byte() {
+        let traffic = Arc::new(ModelRouteTraffic::default());
+        for (sequence, length, expected) in [
+            (1, "2", ModelRouteTrafficPhase::Complete),
+            (2, "3", ModelRouteTrafficPhase::Interrupted),
+        ] {
+            let guard = traffic.begin("u", sequence, start(Some("r"))).unwrap();
+            guard.headers(headers(200));
+            let body = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from("ok"))]);
+            let mut response = axum::response::Response::new(Body::from_stream(body));
+            response
+                .headers_mut()
+                .insert(axum::http::header::CONTENT_LENGTH, length.parse().unwrap());
+            let mut body = guard.attach(response).into_body();
+            // HTTP/1 never polls past the declared length.
+            assert!(body.frame().await.unwrap().is_ok());
+            drop(body);
+            assert_eq!(phase(&traffic, "u", sequence), expected);
+        }
     }
 
     #[test]

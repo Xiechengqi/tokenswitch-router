@@ -2,7 +2,7 @@
 use crate::models::ModelRouteRecentResult;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ struct Observation {
 }
 #[derive(Debug, Default)]
 pub struct ModelRouteRuntime {
+    pub(crate) answers: Arc<crate::route_answers::RouteAnswers>,
     sequence: AtomicU64,
     recent: Mutex<HashMap<String, Observation>>,
     last_error_warning: Mutex<Option<Instant>>,
@@ -101,6 +102,7 @@ impl ModelRouteRuntime {
         });
     }
     pub fn sweep(&self) {
+        self.answers.sweep();
         Self::sweep_entries(
             &mut self.recent.lock().unwrap_or_else(|e| e.into_inner()),
             Instant::now(),

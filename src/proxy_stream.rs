@@ -256,7 +256,11 @@ fn parse_event(
     }
 }
 
-fn terminal_status(declared: Option<&str>, value: &Value, has_policy: bool) -> &'static str {
+pub(crate) fn terminal_status(
+    declared: Option<&str>,
+    value: &Value,
+    has_policy: bool,
+) -> &'static str {
     let event = value
         .get("type")
         .and_then(Value::as_str)
