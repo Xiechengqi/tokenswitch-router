@@ -1,5 +1,6 @@
 export default {
  "moneyError.accountChanged": "钱包账号已切换，请刷新后核对账号。",
+ "moneyError.confirmLater": "一分钟内确认的操作太多，请一分钟后再试。",
  "moneyError.conflict": "状态刚刚变了，请刷新后再看。",
  "moneyError.forbidden": "当前账号不能做这个操作。",
  "moneyError.frequent": "操作太频繁，请稍后再试。",

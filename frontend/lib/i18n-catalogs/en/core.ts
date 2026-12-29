@@ -1,5 +1,6 @@
 export default {
  "moneyError.accountChanged": "The wallet account changed. Refresh and check the account.",
+ "moneyError.confirmLater": "Too many confirmations in one minute. Try again in a minute.",
  "moneyError.conflict": "The status just changed. Refresh to check it.",
  "moneyError.forbidden": "This account cannot perform this action.",
  "moneyError.frequent": "Too many requests. Try again later.",

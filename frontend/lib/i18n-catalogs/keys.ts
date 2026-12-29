@@ -18,6 +18,7 @@ export type MessageKey =
   | "marketWallet.error.rateQuote"
   | "marketWallet.error.rateUser"
   | "moneyError.accountChanged"
+  | "moneyError.confirmLater"
   | "moneyError.conflict"
   | "moneyError.forbidden"
   | "moneyError.frequent"

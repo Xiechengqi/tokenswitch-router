@@ -88,6 +88,7 @@ function moneySources() {
     functions(payments + "perpay/orders.rs", "prepare create refusal finish_create preflight load"),
     functions(payments + "perpay/mod.rs", "conflict unavailable new"),
     functions(payments + "binance_pay.rs", "reject_channel_tx availability idempotency_key create_order cashier_view_tx"),
+    functions("market_security.rs", "confirmation_tx"),
     functions("market_risk.rs", "require_topup_admission_tx require_incoming_tx"),
     ...[rust(payments + "dujiaopay.rs"), rust("market_reconcile.rs")].flatMap(source =>
       source.match(/const (?:ERR_\w+|FINANCE_HOLD_CODE): &str = "[^"]+";/g) ?? []),
@@ -235,6 +236,8 @@ test("API errors retain the reference and retry advice without exposing other de
   assert.equal(moneyErrorText(busy, zh), "操作太频繁，请 2 分钟后再试。\nTry again");
   const short = new ApiError(429, "Slow down", undefined, { retryAfterSeconds: 5 });
   assert.match(moneyErrorText(short, zh), /5 秒后/);
+  const hold = new ApiError(503, "Paused", "MARKET_FINANCE_HOLD", {}, "ref-123");
+  assert.equal(moneyErrorText(hold, zh), zh("walletError.MARKET_FINANCE_HOLD"));
   const server = await failure(500);
   assert.ok(server instanceof ApiError);
   assert.equal(server.errorId, "ref-123");

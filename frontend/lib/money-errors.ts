@@ -17,6 +17,7 @@ const known: Record<string, MessageKey> = {
   "login session is no longer valid": "moneyError.login",
   "Too many password attempts.": "moneyError.passwordLater",
   "Too many password attempts. Try again later or use an email code.": "moneyError.passwordLater",
+  "too many confirmation requests; retry in a minute": "moneyError.confirmLater",
   "Wallet account changed; reload before continuing": "moneyError.accountChanged",
   "An active verified wallet account is required": "moneyError.verified",
   "This listing is temporarily unavailable": "walletVoucher.error.unavailable",
@@ -262,9 +263,10 @@ export function moneyErrorText(cause: unknown, t: Translate): string {
   const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
   let text = code && codeText(cause, code, t);
   if (!text && Object.hasOwn(known, message)) text = t(known[message]);
+  // A refusal we can explain is not a fault, so it carries no error ID.
+  if (text) return text;
   const id = api && api.status >= 500 ? api.errorId : undefined;
   const reference = id && /^[\w-]{1,80}$/.test(id) ? " " + t("moneyError.reference", { id }) : "";
-  if (text) return text + reference;
   const reason = statusText(api?.status ?? 0, retrySeconds(cause), t);
   if (!api || !message || !safeOriginal(message)) return reason + reference;
   return t("moneyError.original", { reason, original: message }) + reference;
