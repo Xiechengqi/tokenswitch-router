@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 
 use crate::alerting::{
     AlertingService,
-    models::{AlertCondition, AlertConditions},
+    models::{AlertCondition, AlertConditions, AlertIncident},
 };
 use crate::clock_health::{ClockHealthService, ClockHealthStatus};
 use crate::config::{Config, MetricsConfig};
@@ -38,6 +38,20 @@ use self::models::{
 use self::store::MetricsStore;
 
 const CPU_WINDOW_SECS: i64 = 300;
+
+pub(crate) fn metrics_health(incidents: &[AlertIncident], unavailable: bool) -> MetricsHealth {
+    // The list is limited only after firing incidents and their highest severity come first.
+    match incidents
+        .iter()
+        .find(|i| i.status == "firing")
+        .map(|i| i.severity.as_str())
+    {
+        Some("critical") => MetricsHealth::Critical,
+        Some("warning") => MetricsHealth::Warning,
+        _ if unavailable => MetricsHealth::Unavailable,
+        _ => MetricsHealth::Healthy,
+    }
+}
 
 /// A bounded, one-second resolution window of actual retry forwards after
 /// failures. It does not establish fallback success and is never persisted.
@@ -431,11 +445,12 @@ impl MetricsRegistry {
             .await
             .map_err(|_| unavailable.push("clients"))
             .ok();
-        let incidents = alerting
+        let active = alerting
             .active_incidents()
             .await
             .map_err(|_| unavailable.push("incidents"))
             .unwrap_or_default();
+        let incidents = active.incidents;
         let alerts = incidents
             .iter()
             .map(|incident| MetricEvent {
@@ -453,15 +468,6 @@ impl MetricsRegistry {
                 }),
             })
             .collect::<Vec<_>>();
-        let mut status = incidents
-            .iter()
-            .fold(MetricsHealth::Healthy, |current, incident| {
-                match (current, incident.severity.as_str()) {
-                    (_, "critical") => MetricsHealth::Critical,
-                    (MetricsHealth::Healthy, "warning") => MetricsHealth::Warning,
-                    (other, _) => other,
-                }
-            });
         let projection = self.writer.status();
         let (last_persisted_at, last_client_sample_at) = if self.enabled {
             let times = self
@@ -482,9 +488,7 @@ impl MetricsRegistry {
         } else {
             (None, None)
         };
-        if matches!(status, MetricsHealth::Healthy) && (!self.enabled || !unavailable.is_empty()) {
-            status = MetricsHealth::Unavailable;
-        }
+        let status = metrics_health(&incidents, !self.enabled || !unavailable.is_empty());
         Ok(MetricsSnapshot {
             stopped_tasks: self
                 .run_health
@@ -508,6 +512,9 @@ impl MetricsRegistry {
             llm,
             alerts,
             incidents,
+            firing_count: active.firing_count,
+            handled_count: active.handled_count,
+            first_handled_id: active.first_handled_id,
         })
     }
 

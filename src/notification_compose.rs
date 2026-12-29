@@ -43,6 +43,10 @@ pub struct AlertCopy {
     pub title_en: String,
     pub summary_zh: String,
     pub summary_en: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_zh: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_en: Option<String>,
 }
 
 fn decimal(value: f64) -> String {
@@ -401,17 +405,67 @@ fn email_action(
     )
 }
 
-// In-app views have only a summary. Outbound channels render the action separately.
+fn alert_action(
+    entry: Option<&notification_kinds::NoticeKind>,
+    state: &str,
+    facts: &serde_json::Value,
+) -> (Option<String>, Option<String>) {
+    let Some(entry) = entry else {
+        return (None, None);
+    };
+    if state == "resolved"
+        || (entry.kind == "router_task_stopped"
+            && facts["name"]
+                .as_str()
+                .is_some_and(crate::run_health::auto_restart))
+    {
+        return (None, None);
+    }
+    if entry.kind == "platform_email_failing" {
+        let (zh, en) = email_action(entry, facts);
+        return (Some(zh), Some(en));
+    }
+    (
+        entry.copy.action_zh.map(str::to_owned),
+        entry.copy.action_en.map(str::to_owned),
+    )
+}
+
+// The bell and event history have only a summary. Preserve their inline email advice.
 pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let mut copy = alert_summary(kind, title, state, facts);
+    let actions = (copy.action_zh.take(), copy.action_en.take());
     if kind == "platform_email_failing"
-        && state != "resolved"
-        && let Some(entry) = notification_kinds::describe(kind)
+        && let (Some(zh), Some(en)) = actions
     {
-        let (zh, en) = email_action(entry, facts);
         copy.summary_zh.push_str(&zh);
         copy.summary_en.push(' ');
         copy.summary_en.push_str(&en);
+    }
+    copy
+}
+
+// Audits recorded before the case totals were added only have the number of findings.
+pub(crate) fn incident_copy(
+    kind: &str,
+    title: &str,
+    state: &str,
+    facts: &serde_json::Value,
+) -> AlertCopy {
+    let mut copy = alert_summary(kind, title, state, facts);
+    if matches!(
+        kind,
+        "market_finance_audit_mismatch" | "finance_audit_mismatch"
+    ) && state != "resolved"
+        && copy.summary_zh.is_empty()
+    {
+        (copy.summary_zh, copy.summary_en) = match facts["findings"].as_u64() {
+            Some(n) => (
+                format!("发现 {n} 处不一致。"),
+                format!("Found {n} mismatch{}.", if n == 1 { "" } else { "es" }),
+            ),
+            None => ("发现不一致。".into(), "The audit found a mismatch.".into()),
+        };
     }
     copy
 }
@@ -513,7 +567,10 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
     };
     let entry = notification_kinds::describe(kind);
     let kind = entry.map_or(kind, |e| e.kind);
+    let (action_zh, action_en) = alert_action(entry, state, facts);
     let mut copy = AlertCopy {
+        action_zh,
+        action_en,
         title_zh: entry.map_or(title, |e| e.copy.title_zh).into(),
         title_en: entry.map_or(title, |e| e.copy.title_en).into(),
         summary_zh: String::new(),
@@ -770,28 +827,9 @@ impl ComposedNotice {
             title_en,
             summary_zh,
             summary_en,
+            action_zh,
+            action_en,
         } = alert_summary(kind, raw_title, state, facts);
-        let actionable = registered.filter(|_| {
-            state != "resolved"
-                && !(kind == "router_task_stopped"
-                    && facts["name"]
-                        .as_str()
-                        .is_some_and(crate::run_health::auto_restart))
-        });
-        let (action_zh, action_en) =
-            if let Some(entry) = actionable.filter(|e| e.kind == "platform_email_failing") {
-                let (zh, en) = email_action(entry, facts);
-                (Some(zh), Some(en))
-            } else {
-                (
-                    actionable
-                        .and_then(|e| e.copy.action_zh)
-                        .map(str::to_string),
-                    actionable
-                        .and_then(|e| e.copy.action_en)
-                        .map(str::to_string),
-                )
-            };
         Self {
             level,
             kind: kind.to_string(),
@@ -1213,6 +1251,61 @@ mod tests {
             String::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn incident_advice_matches_both_channels_and_is_absent_after_resolution() {
+        let facts = json!({"since": 1767225600, "count": 7, "reason": "credentials", "name": crate::run_health::METRICS});
+        for entry in notification_kinds::KINDS {
+            let kind = entry.kind;
+            let notice = run_notice(kind, "firing", facts.clone());
+            for state in ["firing", "acknowledged", "silenced"] {
+                let copy = incident_copy(kind, "", state, &facts);
+                assert_eq!(copy.action_zh, notice.action_zh, "{kind}");
+                assert_eq!(copy.action_en, notice.action_en, "{kind}");
+                if let Some(action) = copy.action_zh {
+                    assert!(notice.telegram_plain().contains(&action));
+                    assert!(notice.bark_body_with_header().contains(&action));
+                }
+            }
+            let closed = incident_copy(kind, "", "resolved", &facts);
+            assert!(
+                closed.action_zh.is_none() && closed.action_en.is_none(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_incidents_always_explain_mismatches_without_internal_codes() {
+        for (facts, zh, en) in [
+            (
+                json!({"findings": 5, "openCases": 3, "heldAccounts": 1, "recovered": 2,
+                    "summary": "Open mismatches: 3 · accounts on hold: 1"}),
+                "3 条未处理，1 个账户被冻结。本次抽查有 2 条已对上。",
+                "Open mismatches: 3 · accounts on hold: 1. 2 matched on the latest check.",
+            ),
+            (
+                json!({"findings": 1}),
+                "发现 1 处不一致。",
+                "Found 1 mismatch.",
+            ),
+            (
+                json!({"findings": 2}),
+                "发现 2 处不一致。",
+                "Found 2 mismatches.",
+            ),
+            (json!({}), "发现不一致。", "The audit found a mismatch."),
+        ] {
+            let copy = incident_copy(
+                "market_finance_audit_mismatch",
+                "finance_control 1",
+                "firing",
+                &facts,
+            );
+            assert_eq!(copy.summary_zh, zh);
+            assert_eq!(copy.summary_en, en);
+        }
     }
 
     #[test]

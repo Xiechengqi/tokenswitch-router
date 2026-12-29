@@ -892,6 +892,7 @@ export default {
  "version.current": "Current",
  "version.description": "Build, service status, and binary lifecycle.",
  "version.latestBinary": "Latest binary",
+ "version.latestUnavailable": "Can't check the latest version right now. GitHub may be unreachable.",
  "version.refresh": "Refresh version",
  "version.restartScheduledHealth": "Restart scheduled. Waiting for service health...",
  "version.rollbackUnavailable": "No rollback backup found.",

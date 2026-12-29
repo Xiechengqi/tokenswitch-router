@@ -20,8 +20,8 @@ use crate::error::AppError;
 use crate::store::AppStore;
 
 use self::models::{
-    AlertChannelPolicy, AlertChannelState, AlertChannelTestResponse, AlertConditions,
-    AlertDeliveryPolicy, AlertIncident, AlertingOverview,
+    ActiveIncidents, AlertChannelPolicy, AlertChannelState, AlertChannelTestResponse,
+    AlertConditions, AlertDeliveryPolicy, AlertingOverview,
 };
 use self::store::{AlertDeliveryResult, AlertStore};
 
@@ -115,8 +115,8 @@ impl AlertingService {
         Ok(())
     }
 
-    pub async fn active_incidents(&self) -> Result<Vec<AlertIncident>, AppError> {
-        self.store.list_incidents(500, true).await
+    pub async fn active_incidents(&self) -> Result<ActiveIncidents, AppError> {
+        self.store.active_incidents(500).await
     }
 
     pub async fn overview(&self, limit: usize) -> Result<AlertingOverview, AppError> {

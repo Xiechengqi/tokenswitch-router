@@ -25,6 +25,9 @@ pub struct MetricsSnapshot {
     pub llm: Option<LlmMetricsSnapshot>,
     pub alerts: Vec<MetricEvent>,
     pub incidents: Vec<AlertIncident>,
+    pub firing_count: u64,
+    pub handled_count: u64,
+    pub first_handled_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

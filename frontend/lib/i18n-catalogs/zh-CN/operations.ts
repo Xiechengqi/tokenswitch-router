@@ -892,6 +892,7 @@ export default {
  "version.current": "当前版本",
  "version.description": "构建信息、服务状态和二进制生命周期。",
  "version.latestBinary": "最新二进制",
+ "version.latestUnavailable": "暂时查不到最新版本，可能是连不上 GitHub。",
  "version.refresh": "刷新版本信息",
  "version.restartScheduledHealth": "已安排重启，正在等待服务健康检查...",
  "version.rollbackUnavailable": "没有找到可回滚的备份。",
