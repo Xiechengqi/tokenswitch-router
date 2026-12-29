@@ -1,6 +1,6 @@
 "use client";
 import * as React from "react";
-import { Button } from "@heroui/react";
+import { Button, Modal } from "@heroui/react";
 import {
   ExpandableRecordTable,
   type RecordTableColumn,
@@ -13,12 +13,15 @@ import {
   money,
   voucherPriceLine,
   voucherNow,
+  voucherEvidenceHint,
   voucherOrderLane,
+  voucherOrderNext,
   voucherRead,
   voucherRecovery,
   voucherReopenReason,
   voucherSellerWait,
   voucherWaiting,
+  voucherWithdrawal,
   type Order,
   type OrderDetail,
   type OrderEvent,
@@ -208,7 +211,7 @@ export function VoucherOrders({
       header: t("Status", "状态"),
       className: role === "buyer" ? "w-24 sm:w-52 lg:w-72" : "w-24 sm:w-32",
       cell: (o) => {
-        const wait = !admin && voucherSellerWait(o, translate);
+        const wait = !admin && o.id !== opened?.id && voucherSellerWait(o, translate);
         const label = status(o.reopenedAs ? "reopened" : o.state);
         return (
           <div className={cn("text-xs leading-4 sm:text-sm sm:leading-5",
@@ -545,6 +548,8 @@ function OrderView({
   const t = useVText();
   const { t: translate } = useLocaleText();
   const [showHistory, setShowHistory] = React.useState(false);
+  const [withdrawVersion, setWithdrawVersion] = React.useState<number | null>(null);
+  const hintId = React.useId(), checkId = React.useId();
   const [note, setNote] = React.useState(""),
     [checkedVersion, setCheckedVersion] = React.useState<number | null>(null),
     [clock, setClock] = React.useState(voucherNow);
@@ -584,7 +589,7 @@ function OrderView({
         orderId: id,
         version: order.version,
         operation,
-        note: note.trim() || undefined,
+        note: operation === "withdraw" ? undefined : note.trim() || undefined,
       });
   };
   const resolve = (
@@ -654,18 +659,17 @@ function OrderView({
   const deadline = Date.parse(order.deadline);
   const reviewable = ["paid", "disputed"].includes(order.state);
   const late = order.lateState === "open";
-  const linked = order.reopenedAs || order.reopenedFrom;
   const independent = admin && order.role === "handler";
-  // On a phone the narrow status column leaves no room for this line.
-  const wait = !admin && voucherSellerWait(order, translate);
+  const next = !admin && voucherOrderNext(order, voucherSellerWait(order, translate), t);
+  const withdrawal = !admin && voucherWithdrawal(order, clock, t);
+  const hint = voucherEvidenceHint(buyer, t);
   const checked = checkedVersion === order.version;
   // A failed refresh leaves the last good order: acting on it is safe, as
   // every write carries its version and a stale one is refused.
   const confirmed = checked && !work.busy;
   return (
-    <article className="grid min-w-0 gap-3">
+    <article className="grid min-w-0 grid-cols-1 gap-3 wrap-anywhere">
       {readError}
-      {wait ? <p className="text-sm tabular-nums text-slate-700 sm:hidden">{wait}</p> : null}
       <dl className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3">
         <div>
           <dt className="text-xs text-slate-500">
@@ -695,15 +699,20 @@ function OrderView({
           </dd>
         </div>
       </dl>
+      {next && (
+        <p className="text-sm leading-5 tabular-nums text-slate-700">
+          <strong className="me-2 font-semibold">{t("Next", "接下来")}</strong>{next}
+        </p>
+      )}
       <p className="break-all text-xs text-slate-500">
         {t("Order", "订单")} {id}
       </p>
-      {linked && (
-        <Button size="sm" variant="outline" className={cn(actionButton, "justify-self-start")}
+      {[order.reopenedFrom, order.reopenedAs].map(linked => linked && (
+        <Button key={linked} size="sm" variant="outline" className={cn(actionButton, "justify-self-start")}
           onPress={() => onSelect(linked)}>
-          {order.reopenedAs ? t("Restored order", "查看恢复订单") : t("Original order", "查看原订单")} {linked.slice(-8)}
+          {order.reopenedAs === linked ? t("Restored order", "查看恢复订单") : t("Original order", "查看原订单")} {linked.slice(-8)}
         </Button>
-      )}
+      ))}
       {!order.instructions && !awaiting && (
         <p className="break-all text-xs text-slate-600">
           {t("Payment reference", "付款备注")} <span className="font-mono">{order.reference}</span>
@@ -849,12 +858,13 @@ function OrderView({
       {recovery && recovery.operation !== "deliver" && (
         <section className="grid min-w-0 gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
           <h3 className="font-semibold">{t("Already paid?", "已经转账了？")}</h3>
-          <label className="grid min-w-0 gap-1.5">
+          <label id={hintId} className="grid min-w-0 gap-1.5">
             {t("Payment time and last digits of the transaction ID", "付款时间和流水尾号")}
             <input required maxLength={800} className={cn(field, "h-9")}
               value={note} onChange={(e) => setNote(e.target.value)} />
           </label>
           <Button size="sm" variant="primary" className={cn(actionButton, "justify-self-start")}
+            aria-describedby={!note.trim() ? hintId : undefined}
             isDisabled={work.busy || !note.trim()} onPress={() => handle(recovery.operation)}>
             {recovery.operation === "paid"
               ? t("I paid, restore order", "我已转账，恢复订单")
@@ -869,10 +879,11 @@ function OrderView({
       {(reviewable ||
         late ||
         (independent && order.restricted)) && (
-        <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+        <label className="grid min-w-0 gap-1.5 text-sm font-medium text-slate-700">
           {t("Evidence or explanation", "凭据或说明")}
           <textarea
             maxLength={800}
+            placeholder={admin ? undefined : hint.field}
             rows={3}
             className={cn(field, "py-2 font-normal")}
             value={note}
@@ -884,7 +895,7 @@ function OrderView({
         (seller && (reviewable || recovery?.operation === "deliver")) ||
         (independent &&
           (order.state === "disputed" || late || order.restricted))) && (
-        <label className="flex items-start gap-2 text-sm text-slate-700">
+        <label id={checkId} className="flex items-start gap-2 text-sm text-slate-700">
           <input
             type="checkbox"
             className="mt-0.5 size-4 shrink-0"
@@ -938,7 +949,7 @@ function OrderView({
           )}
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         {!admin && buyer && awaiting && (
           <>
             <Button
@@ -946,6 +957,7 @@ function OrderView({
               variant="primary"
               className={actionButton}
               isDisabled={!confirmed || clock > deadline + 120000}
+              aria-describedby={!checked ? checkId : undefined}
               onPress={() => handle("paid")}
             >
               {t("I have paid", "我已付款")}
@@ -955,6 +967,7 @@ function OrderView({
               variant="outline"
               className={actionButton}
               isDisabled={!confirmed}
+              aria-describedby={!checked ? checkId : undefined}
               onPress={() => handle("cancel")}
             >
               {t("Unpaid · cancel", "未付款，取消订单")}
@@ -967,21 +980,26 @@ function OrderView({
             variant="primary"
             className={actionButton}
             isDisabled={!confirmed}
+            aria-describedby={!checked ? checkId : undefined}
             onPress={() => handle("deliver")}
           >
             {t("Payment received · deliver cards", "确认收款并交卡")}
           </Button>
         )}
         {!admin && order.state === "paid" && (
-          <Button
-            size="sm"
-            variant="outline"
-            className={actionButton}
-            isDisabled={work.busy || !note.trim()}
-            onPress={() => handle("dispute")}
-          >
-            {t("Open dispute", "发起争议")}
-          </Button>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className={actionButton}
+              aria-describedby={!note.trim() ? hintId : undefined}
+              isDisabled={work.busy || !note.trim()}
+              onPress={() => handle("dispute")}
+            >
+              {t("Open dispute", "发起争议")}
+            </Button>
+            {!note.trim() && <span id={hintId} className="text-xs text-slate-600">{hint.button}</span>}
+          </div>
         )}
         {!admin && (reviewable || late) && (
           <Button
@@ -989,9 +1007,16 @@ function OrderView({
             variant="outline"
             className={actionButton}
             isDisabled={work.busy || !note.trim()}
+            aria-describedby={!note.trim() && order.state === "paid" ? hintId : undefined}
             onPress={() => handle("note")}
           >
             {t("Add evidence", "补充证据")}
+          </Button>
+        )}
+        {withdrawal && (
+          <Button size="sm" variant="outline" className={cn(actionButton, "max-w-full whitespace-normal")}
+            isDisabled={work.busy} onPress={() => setWithdrawVersion(order.version)}>
+            {withdrawal.trigger}
           </Button>
         )}
         {independent && order.state === "disputed" && (
@@ -1051,6 +1076,31 @@ function OrderView({
           </Button>
         )}
       </div>
+      {withdrawal && withdrawVersion === order.version && (
+        <Modal.Backdrop isOpen onOpenChange={open => { if (!open) setWithdrawVersion(null); }}>
+          <Modal.Container placement="center" className="p-4">
+            <Modal.Dialog className="light flex max-h-[calc(100dvh-2rem)] w-full min-w-0 max-w-md flex-col overflow-hidden rounded-xl bg-card text-card-foreground">
+              <Modal.CloseTrigger />
+              <Modal.Header className="pe-14">
+                <Modal.Heading>{t("Withdraw your payment report?", "撤回付款声明？")}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body className="grid min-h-0 gap-2 overflow-y-auto text-sm text-slate-700">
+                <p>{withdrawal.warning}</p>
+                <p role="status" className="font-medium text-amber-800">{withdrawal.record}</p>
+              </Modal.Body>
+              <Modal.Footer className="flex-wrap justify-end gap-2">
+                <Button variant="ghost" className="min-h-11" onPress={() => setWithdrawVersion(null)}>
+                  {t("Go back", "返回")}
+                </Button>
+                <Button variant="primary" className="min-h-11 max-w-full whitespace-normal" isDisabled={work.busy}
+                  onPress={() => { setWithdrawVersion(null); handle("withdraw"); }}>
+                  {withdrawal.confirm}
+                </Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
+      )}
       <details onToggle={(e) => setShowHistory(e.currentTarget.open)}>
         <summary className="cursor-pointer rounded text-sm font-medium text-slate-700 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
           {t("Order history", "订单记录")}

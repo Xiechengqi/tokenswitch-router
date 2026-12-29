@@ -325,6 +325,9 @@ test("voucher notices tell each party and the handler what happened in both lang
     ["paymentReminder", "buyer", "还没确认付款", "Payment not confirmed"],
     ["reopened", "seller", "买家说已付款（订单曾超时）", "Buyer reports payment on an expired order"],
     ["paid", "seller", "买家已付款，请核对后交卡", "Buyer says it is paid: check and deliver"],
+    ["overdue", "buyer", "卖家超过 1 小时没处理", "The seller hasn’t responded in an hour"],
+    ["overdue", "seller", "你的挂售已暂停接新单", "Your listings are paused"],
+    ["withdrawn", "seller", "买家撤回了付款声明", "The buyer withdrew their payment report"],
     ["reminder", "seller", "还没交卡", "Still waiting for your cards"],
     ["delivered", "buyer", "卡密已到，去兑换", "Your vouchers have arrived"],
     ["delivered", "seller", "已交卡", "You delivered the vouchers"],
@@ -356,6 +359,11 @@ test("voucher notices tell each party and the handler what happened in both lang
         if (action === "expired" && role === "buyer")
           assert.match(text, locale === "en" ? /24 hours/ : /24 小时/);
         if (action === "reopened") assert.match(text, /¥72\.00/);
+        if (action === "overdue") {
+          assert.ok(text.includes(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(voucher.dueAt))));
+          assert.equal(text.includes("¥72.00"), role === "seller");
+        }
+        if (action === "withdrawn") assert.match(text, locale === "en" ? /refund the buyer/ : /请退给买家/);
         if (action === "paid" || action === "reminder") {
           assert.ok(text.includes(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(voucher.dueAt))));
           assert.equal(text.split("¥72.00").length, 2);

@@ -3,6 +3,8 @@ import test from "node:test";
 import { interpolate, messages, type AppLocale, type MessageKey, type MessageValues } from "./i18n-all";
 import {
   buyQuantityLimit,
+  voucherCheckoutOrders,
+  voucherEvidenceHint,
   issueCapacity,
   parseVoucherPercent,
   voucherPercent,
@@ -11,6 +13,7 @@ import {
   voucherPriceLine,
   voucherMaxBatch,
   voucherOrderLane,
+  voucherOrderNext,
   voucherOrderOpen,
   validVoucherOrderLinks,
   voucherRecovery,
@@ -21,6 +24,7 @@ import {
   voucherSellQuote,
   voucherUnitPrice,
   voucherWaiting,
+  voucherWithdrawal,
   type Order,
   type VoucherOrderLimitReason,
   type VoucherOrderStage,
@@ -186,6 +190,9 @@ test("voucher reads accept either link and older records, and reject invalid lin
   assert.ok(validVoucherOrderLinks({ id, reopenedAs: other, reopenedFrom: null }));
   assert.ok(validVoucherOrderLinks({ id, reopenedFrom: other, reopenedAs: null }));
   assert.ok(!validVoucherOrderLinks({ id, reopenedFrom: other, reopenedAs: other }));
+  const chain = { id, reopenedFrom: other, reopenedAs: "c".repeat(48) };
+  assert.ok(validVoucherOrderLinks({ ...chain, state: "cancelled" }));
+  assert.ok(!validVoucherOrderLinks({ ...chain, state: "paid" }));
   for (const bad of [id, "", "abc", "../orders", "g".repeat(48)]) {
     assert.ok(!validVoucherOrderLinks({ id, reopenedAs: bad }));
     assert.ok(!validVoucherOrderLinks({ id, reopenedFrom: bad }));
@@ -225,6 +232,93 @@ test("only buyers waiting within the seller's window get an estimate", () => {
   assert.equal(voucherSellerWait({ ...paid, stage: "seller_overdue" }, zh), null);
   assert.equal(voucherSellerWait({ ...paid, stage: "handler" }, zh), null);
 });
+
+for (const locale of ["zh-CN", "en"] as const) {
+  const zh = locale === "zh-CN";
+  const t = (en: string, cn: string) => zh ? cn : en;
+  const checkDueAt = "2026-12-29T01:00:00Z", escalatesAt = "2026-12-30T00:00:00Z";
+  const freeCancelUntil = "2026-12-29T00:05:00Z";
+
+  test(`order guidance, deadlines and dispute hint in ${locale}`, () => {
+    for (const role of ["buyer", "seller"] as const) {
+      const buyer = role === "buyer";
+      const current = { ...order(role, "seller_check"), checkDueAt, escalatesAt, releaseMinutes: 3 };
+      const wait = voucherSellerWait(current, translate(locale));
+      const next = (stage: VoucherOrderStage, canBuyElsewhere = false, otherOverdue = false) =>
+        voucherOrderNext({ ...current, stage, canBuyElsewhere, otherOverdue }, wait, t);
+      assert.equal(next("awaiting_payment"), null);
+      assert.equal(next("late_review"), null);
+      const onTime = next("seller_check")!;
+      assert.ok(onTime.includes(new Date(checkDueAt).toLocaleString()));
+      if (buyer) {
+        assert.equal(onTime.split(wait!).length, 2);
+        assert.match(onTime, zh ? /卡密已锁住/ : /vouchers are locked/);
+      } else assert.match(onTime, zh ? /暂停接新单/ : /stop taking orders/);
+      const late = next("seller_overdue")!;
+      assert.match(late, zh ? /暂停接新单/ : /can’t take new orders|listings are paused/);
+      if (buyer) {
+        assert.ok(late.includes(new Date(escalatesAt).toLocaleString()));
+        assert.match(late, zh ? /发起争议/ : /dispute/);
+        assert.ok(!late.includes(wait!));
+      } else {
+        assert.match(late, zh ? /处理这一单/ : /this order/);
+        assert.match(next("seller_overdue", false, true)!, zh ? /处理完逾期订单/ : /all overdue orders/);
+      }
+      const review = next("handler")!;
+      assert.match(review, zh ? /独立处理人.*补充凭据/ : /independent handler.*add evidence/);
+      if (buyer) assert.match(review, zh ? /卖家拿不走/ : /can’t take them back/);
+      for (const stage of ["seller_overdue", "handler"] as const) {
+        const relief = zh ? "不占名额" : "another seller";
+        assert.ok(!next(stage)!.includes(relief));
+        assert.equal(next(stage, true)!.includes(relief), buyer);
+        if (zh) assert.doesNotMatch(next(stage, true)!, /。 /);
+      }
+    }
+    const [forBuyer, forSeller] = [voucherEvidenceHint(true, t), voucherEvidenceHint(false, t)];
+    assert.match(forBuyer.button, zh ? /先在上面写付款时间和流水尾号/ : /payment time.*last digits.*above/);
+    assert.doesNotMatch(forBuyer.field, zh ? /上面/ : /above/);
+    // A seller disputes because the money is missing; they have no transaction ID.
+    assert.match(forSeller.button, zh ? /先在上面写明情况/ : /Describe the problem above/);
+    assert.doesNotMatch(forSeller.field + forSeller.button, zh ? /流水/ : /transaction ID/);
+  });
+
+  test(`withdrawal confirmation and unpaid records in ${locale}`, () => {
+    const paid = { role: "buyer", state: "paid", checkDueAt, freeCancelUntil } as const;
+    const grace = Date.parse(freeCancelUntil);
+    const confirmation = voucherWithdrawal(paid, grace + 1, t)!;
+    assert.match(confirmation.trigger, zh ? /没转账，或卖家已退款/ : /didn’t pay.*refund/);
+    assert.match(confirmation.confirm, zh ? /撤回付款声明/ : /Withdraw payment report/);
+    assert.match(confirmation.warning, zh ? /退回到你账上.*卡密还给卖家.*不会退款/ : /in your account.*returns the vouchers.*won’t refund/);
+    assert.match(confirmation.record, zh ? /会记一次未付款/ : /counts as one unpaid/);
+    for (const when of [grace, Date.parse(checkDueAt)]) {
+      assert.match(voucherWithdrawal(paid, when, t)!.record, zh ? /不记未付款/ : /won’t count/);
+    }
+    assert.match(voucherWithdrawal({ ...paid, reopenedFrom: "old" }, grace + 1, t)!.record, zh ? /原单/ : /original/);
+    for (const state of ["awaiting_payment", "disputed", "delivered", "cancelled"])
+      assert.equal(voucherWithdrawal({ ...paid, state }, grace, t), null);
+    assert.equal(voucherWithdrawal({ ...paid, role: "seller" }, grace, t), null);
+  });
+
+  test(`blocked checkout explains the counted order and links all sellers in ${locale}`, () => {
+    const checkout = { reason: "openOrders", maxMinor: 0, stock: 5, restriction: null } as const;
+    const exempt = { id: "free", listingId: "elsewhere", state: "paid" };
+    for (const [state, pattern] of [
+      ["awaiting_payment", zh ? /付款完成或取消订单/ : /Pay or cancel/],
+      ["paid", zh ? /等卖家交卡/ : /seller to deliver/],
+      ["disputed", zh ? /等独立处理人/ : /independent handler/],
+    ] as const) {
+      const held = { id: "blocked", listingId: "another", state };
+      const result = voucherCheckoutOrders({ ...checkout, openOrders: [exempt, held], exemptOrderId: exempt.id }, "new", 0, t);
+      assert.match(result.reason, pattern);
+      assert.deepEqual(result.links.map(o => o.id), ["free", "blocked"]);
+      assert.ok(result.links.every(o => o.label === t("View order", "查看订单")));
+    }
+    const openOrders = ["a", "b", "c"].map(id => ({ id, listingId: id, state: "awaiting_payment" })).concat(exempt);
+    assert.deepEqual(voucherCheckoutOrders({ ...checkout, openOrders }, "a", 0, t).links.map(o => o.id), ["free", "a", "b"]);
+    const normal = voucherCheckoutOrders({ ...checkout, openOrders, reason: "perOrder", maxMinor: 10_000 }, "a", 1, t);
+    assert.deepEqual(normal.links, [{ id: "a", label: t("Open unpaid order", "查看本挂售的待付款订单") }]);
+  });
+}
 
 test("orders group by who they wait on", () => {
   assert.equal(voucherOrderLane(order("buyer", "awaiting_payment")), "pay");

@@ -298,6 +298,7 @@ pub(super) struct Allowance {
     pub(super) slots: i64,
     pub(super) open_count: i64,
     pub(super) open_minor: i64,
+    pub(super) exempt_order: Option<String>,
     pub(super) restriction: Option<Restriction>,
 }
 impl Allowance {
@@ -328,7 +329,7 @@ pub(super) enum Limit {
     /// No one independent of buyer and seller could settle a dispute.
     NoResolver,
     /// The buyer's open orders fill their slots or their total.
-    OpenOrders,
+    OpenOrders(Option<String>),
     /// The account tier's per-order cap.
     PerOrder,
     /// The seller's open reservations for new buyers are full.
@@ -345,7 +346,7 @@ impl Limit {
         match self {
             Self::Restricted(_) => "restricted",
             Self::NoResolver => "noResolver",
-            Self::OpenOrders => "openOrders",
+            Self::OpenOrders(_) => "openOrders",
             Self::PerOrder => "perOrder",
             Self::SellerExposure => "sellerExposure",
             Self::SellerOutflow => "sellerOutflow",
@@ -363,7 +364,7 @@ impl Limit {
                 "VOUCHER_NO_INDEPENDENT_HANDLER",
                 "No independent dispute handler is available for this seller",
             ),
-            Self::OpenOrders | Self::PerOrder => problem(
+            Self::OpenOrders(_) | Self::PerOrder => problem(
                 "VOUCHER_ORDER_LIMIT",
                 "Purchase exceeds the account's available order limit",
             ),
@@ -389,7 +390,11 @@ impl Limit {
             Self::Restricted(restriction) => restriction.details(),
             _ => Value::Null,
         };
-        json!({ "reason": self.name(), "restriction": restriction })
+        let mut view = json!({ "reason": self.name(), "restriction": restriction });
+        if let Self::OpenOrders(Some(id)) = self {
+            view["exemptOrderId"] = json!(id);
+        }
+        view
     }
 }
 /// The buyer's allowance; `check_buyer_tx` refuses any order above it.
@@ -402,12 +407,42 @@ pub(super) fn buyer_allowance_tx(
     let (age,trades,peers,volume):(f64,i64,i64,i64)=c.query_row("SELECT MAX(0,COALESCE(julianday(?2)-julianday(u.created_at),0)),COUNT(DISTINCT p.order_id),COUNT(DISTINCT p.seller),COALESCE(SUM(p.minor),0)
         FROM users u LEFT JOIN market_voucher_redeemed_purchases p ON p.buyer=u.id WHERE u.id=?1 GROUP BY u.id",params![user,time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().storage()?.unwrap_or((0.0,0,0,0));
     let (per_order_minor, slots) = tier(age, volume, trades, peers);
-    let (open_count,open_minor):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(face_minor*quantity),0) FROM market_voucher_orders WHERE buyer=?1 AND state IN {OPEN}"),params![user],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
+    let (mut open_count,mut open_minor):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(face_minor*quantity),0) FROM market_voucher_orders WHERE buyer=?1 AND state IN {OPEN}"),params![user],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
+    // Only the buyer's tier budget changes. A buyer dispute qualifies at the
+    // instant it was opened, never just because it aged in the handler queue.
+    let mut exempt_order = None;
+    if slots == 1
+        && open_count > 0
+        && let Some((id, minor)) = c
+            .query_row(
+                &format!(
+                    "SELECT o.id,o.face_minor*o.quantity FROM market_voucher_orders o
+                WHERE o.buyer=?1 AND o.state IN ('paid','disputed') AND {expired}
+                  AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events
+                      WHERE subject_id=?1 AND kind=?3)
+                  AND (o.state='paid' OR EXISTS(SELECT 1 FROM market_voucher_events e
+                      WHERE e.object_kind='order' AND e.object_id=o.id AND (e.action='escalated'
+                          OR (e.action='disputed' AND e.actor=o.buyer AND {late_dispute}))))
+                ORDER BY o.paid_at,o.id LIMIT 1",
+                    expired = check_expired_sql("?2"),
+                    late_dispute = check_expired_sql("e.created_at")
+                ),
+                params![user, time, FALSE_PAYMENT],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .storage()?
+    {
+        open_count -= 1;
+        open_minor -= minor;
+        exempt_order = Some(id);
+    }
     Ok(Allowance {
         per_order_minor,
         slots,
         open_count,
         open_minor,
+        exempt_order,
         restriction,
     })
 }
@@ -434,7 +469,7 @@ pub(super) fn order_allowance_tx(
     let available = allowance.available_minor();
     let buyer_limit =
         if allowance.open_count >= allowance.slots || available < allowance.per_order_minor {
-            Limit::OpenOrders
+            Limit::OpenOrders(allowance.exempt_order)
         } else {
             Limit::PerOrder
         };
