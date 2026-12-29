@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
+import Module from "node:module";
 import test, { type TestContext } from "node:test";
 import React from "react";
 import {
@@ -294,6 +295,22 @@ type Field = {
   onSubmit?: (event: { preventDefault: () => void }) => void;
 };
 
+/** HeroUI ships ES modules only, which tsx cannot require here. These tests never render its parts, so names are enough. */
+async function withoutHeroUi<T>(load: () => Promise<T>): Promise<T> {
+  const loader = Module as unknown as { _load: (request: string, ...rest: unknown[]) => unknown };
+  const original = loader._load;
+  const parts = Object.fromEntries(["Alert", "Button", "Form", "Input", "InputOTP", "Modal", "REGEXP_ONLY_DIGITS"]
+    .map((name) => [name, Object.assign(() => null, { Group: () => null, Slot: () => null })]));
+  loader._load = function (request, ...rest) {
+    return request === "@heroui/react" ? parts : original.call(this, request, ...rest);
+  };
+  try {
+    return await load();
+  } finally {
+    loader._load = original;
+  }
+}
+
 /** Runs a page's own handlers without mounting a browser or rendering HeroUI internals. */
 function formHarness(ctx: TestContext, render: () => React.ReactNode, state: unknown[] = []) {
   const refs: { current: unknown }[] = [];
@@ -324,7 +341,7 @@ function formHarness(ctx: TestContext, render: () => React.ReactNode, state: unk
 }
 
 test("the login form keeps the email on password fallback and the code on failed resend", async (ctx) => {
-  const { LoginForm } = await import("../components/auth/login-dialog");
+  const { LoginForm } = await withoutHeroUi(() => import("../components/auth/login-dialog"));
   const find = formHarness(ctx, () => LoginForm({ inline: true }));
   const email = () => find((f) => f.name === "email");
   const otp = () => find((f) => f["aria-label"] === "验证码");
@@ -369,7 +386,7 @@ test("the login form keeps the email on password fallback and the code on failed
 });
 
 test("the Client login page explains a failed code the same way", async (ctx) => {
-  const { default: ClientLogin } = await import("../app/client-login/page");
+  const { default: ClientLogin } = await withoutHeroUi(() => import("../app/client-login/page"));
   const target = { installationId: "one", subdomain: "one", claim: true, password: false };
   const find = formHarness(ctx, ClientLogin, [target, "form"]);
   const email = () => find((f) => f.type === "email");
