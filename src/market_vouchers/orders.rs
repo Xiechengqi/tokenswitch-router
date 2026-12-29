@@ -2,6 +2,8 @@ use super::*;
 use crate::market_notifications::enqueue_user_notification_tx;
 
 pub(crate) const ESCALATION_MINUTES: i64 = 24 * 60;
+const REMINDER_MINUTES: i64 = 20 * 60;
+const OVERDUE_KEY: &str = "voucher:overdue:";
 const REMINDER_KEY: &str = "voucher:reminder:";
 const PAYMENT_REMINDER_KEY: &str = "voucher:paymentReminder:";
 
@@ -10,6 +12,7 @@ const PAYMENT_REMINDER_KEY: &str = "voucher:paymentReminder:";
 pub(super) enum Operation {
     Paid,
     Cancel,
+    Withdraw,
     Deliver,
     Dispute,
     Note,
@@ -84,7 +87,7 @@ fn notice(
             payload["dueAt"] = json!(o.deadline);
             payload["minutes"] = json!(payment_minutes_left(&o.deadline, time)?);
         }
-        "paid" | "reopened" | "reminder" => {
+        "paid" | "reopened" | "overdue" | "reminder" => {
             if let Some(at) = &o.paid_at {
                 payload["dueAt"] = json!(after(at, ESCALATION_MINUTES)?);
             }
@@ -101,6 +104,7 @@ fn notice(
     let mut send = |user: &str, role: &str| {
         payload["role"] = json!(role);
         let key = match (event, role) {
+            ("overdue", _) => format!("{OVERDUE_KEY}{}:{role}", o.id),
             ("reminder", _) => format!("{REMINDER_KEY}{}", o.id),
             ("paymentReminder", _) => format!("{PAYMENT_REMINDER_KEY}{}", o.id),
             (_, "handler") => format!("voucher:{}:{}:handler:{user}", o.id, o.version),
@@ -121,7 +125,9 @@ fn notice(
     for (user, role) in [(&o.buyer, "buyer"), (&o.seller, "seller")] {
         let skip = match event {
             "paymentReminder" => role != "buyer",
-            "ordered" | "paid" | "reopened" | "cancelled" | "late" | "reminder" => role == "buyer",
+            "ordered" | "paid" | "reopened" | "cancelled" | "withdrawn" | "late" | "reminder" => {
+                role == "buyer"
+            }
             "disputed" | "note" => actor == Some(user),
             _ => false,
         };
@@ -474,7 +480,17 @@ fn finish(c: &Connection, o: &Order, next: &str, by: Closer, time: &str) -> Resu
             listing_id=CASE WHEN (SELECT active FROM market_voucher_listings WHERE id=market_voucher_cards.listing_id)=1 THEN listing_id ELSE NULL END,order_id=NULL,version=version+1
             WHERE order_id=?1 AND state='locked' AND holder=?2",params![o.id,o.seller]).storage()?,o.quantity)?;
     }
-    changed(c.execute("UPDATE market_voucher_orders SET state=?2,version=version+1,delivered_at=CASE WHEN ?2='delivered' THEN ?3 END WHERE id=?1 AND version=?4",params![o.id,next,time,o.version]).storage()?,1)
+    // A withdrawal closes as cancelled. Its signed paid event stays in history.
+    changed(
+        c.execute(
+            "UPDATE market_voucher_orders SET state=?2,version=version+1,
+        paid_at=CASE WHEN ?2!='cancelled' THEN paid_at END,
+        delivered_at=CASE WHEN ?2='delivered' THEN ?3 END WHERE id=?1 AND version=?4",
+            params![o.id, next, time, o.version],
+        )
+        .storage()?,
+        1,
+    )
 }
 /// A party's step on their order. `owner` (as for `buy`) decides whether the
 /// order still has an independent resolver: an unpaid order without one may
@@ -521,17 +537,30 @@ pub(super) fn act(
             c.execute("UPDATE market_voucher_orders SET state='paid',paid_at=?2,version=version+1 WHERE id=?1",params![id,time]).storage()?;
             "paid"
         }
-        Operation::Cancel if buyer && o.state == "awaiting_payment" => {
-            finish(c, &o, "cancelled", Closer::Party, time)?;
-            // Backing out right after locking is a change of mind, not an
-            // unpaid order; nor is leaving an order no one could adjudicate.
-            if parse_time(time)?
+        Operation::Cancel | Operation::Withdraw
+            if buyer
+                && matches!(
+                    (op, o.state.as_str()),
+                    (Operation::Cancel, "awaiting_payment") | (Operation::Withdraw, "paid")
+                ) =>
+        {
+            // A cancelled recovery already restores the original unpaid strike.
+            let withdraw = op == Operation::Withdraw;
+            let charge = parse_time(time)?
                 > parse_time(&o.created_at)? + Duration::minutes(trust::FREE_CANCEL_MINUTES)
-                && trust::has_independent_resolver_tx(c, resolvers, &o.buyer, &o.seller)?
-            {
+                && if withdraw {
+                    c.query_row(
+                        &format!("SELECT reopened_from IS NULL AND NOT ({}) FROM market_voucher_orders o WHERE id=?1", check_expired_sql("?2")),
+                        params![id,time], |r| r.get::<_,bool>(0)
+                    ).storage()?
+                } else {
+                    trust::has_independent_resolver_tx(c, resolvers, &o.buyer, &o.seller)?
+                };
+            finish(c, &o, "cancelled", Closer::Party, time)?;
+            if charge {
                 strike(c, &o, trust::UNPAID_STRIKE, None, "", time)?;
             }
-            "cancelled"
+            if withdraw { "withdrawn" } else { "cancelled" }
         }
         Operation::Deliver if !buyer && matches!(o.state.as_str(), "paid" | "disputed") => {
             finish(c, &o, "delivered", Closer::Party, time)?;
@@ -715,6 +744,20 @@ pub(super) fn expire_orders(c: &Connection, time: &str) -> Result<(), AppError> 
         strike(c, &o, trust::UNPAID_STRIKE, None, "", time)?;
         updated(c, &id, "expired", None, "", time)?;
     }
+    // The two recipients have independent durable keys. Never backfill this
+    // notice once the existing seller reminder is due.
+    let reminder_cutoff = after(time, -REMINDER_MINUTES)?;
+    let overdue = c.prepare(&format!(
+        "SELECT o.id FROM market_voucher_orders o INDEXED BY market_voucher_orders_due
+         WHERE o.state='paid' AND {} AND julianday(o.paid_at)>julianday(?2)
+           AND (NOT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?3||o.id||':buyer')
+             OR NOT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?3||o.id||':seller'))
+         ORDER BY o.paid_at LIMIT 100",check_expired_sql("?1")
+    )).storage()?.query_map(params![time,reminder_cutoff,OVERDUE_KEY],|r|r.get::<_,String>(0))
+        .storage()?.collect::<crate::db::Result<Vec<_>>>().storage()?;
+    for id in overdue {
+        notice(c, &order(c, &id)?, "overdue", None, time)?;
+    }
     // Skip already reminded orders before the batch limit, but always escalate overdue ones.
     let paid = c.prepare(
         "SELECT id, julianday(paid_at)<=julianday(?1) AS overdue
@@ -723,7 +766,7 @@ pub(super) fn expire_orders(c: &Connection, time: &str) -> Result<(), AppError> 
            AND (overdue OR NOT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?3||o.id))
          ORDER BY overdue DESC, paid_at LIMIT 100",
     ).storage()?.query_map(
-        params![after(time, -ESCALATION_MINUTES)?, after(time, -20 * 60)?, REMINDER_KEY],
+        params![after(time, -ESCALATION_MINUTES)?, reminder_cutoff, REMINDER_KEY],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
     ).storage()?.collect::<crate::db::Result<Vec<_>>>().storage()?;
     for (id, overdue) in paid {
