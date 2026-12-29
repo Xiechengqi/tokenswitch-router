@@ -48,7 +48,7 @@ WITH starts AS (
         COUNT(*) FILTER (WHERE limitation='rate') AS rate_limited,
         COUNT(*) FILTER (WHERE limitation='concurrency') AS concurrent,
         AVG(ttft) AS average_ttft_ms, COUNT(ttft) AS ttft_sample_count,
-        AVG(output*1000.0/(latency-ttft)) FILTER (WHERE latency>ttft AND output>0) AS average_tps,
+        AVG(output*1000.0/latency) FILTER (WHERE latency>ttft AND output>0) AS average_tps,
         COUNT(*) FILTER (WHERE latency>ttft AND output>0) AS tps_sample_count,
         COUNT(tokens) AS confirmed, SUM(coverage='pending') AS pending,
         SUM(coverage='estimated') AS estimated, SUM(coverage='missing') AS missing,

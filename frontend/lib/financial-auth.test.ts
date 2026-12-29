@@ -12,6 +12,9 @@ test("financial writes include webhook-secret rotation and preserve read-only/pu
   assert.equal(isFinancialWrite("https://router.invalid/v1/admin/market-payment-channels/c/webhook-secret", { method: "POST" }), true);
   assert.equal(isFinancialWrite("https://router.invalid/v1/market-wallet/transfers", { method: "POST" }), true);
   assert.equal(isFinancialWrite("https://router.invalid/v1/market-wallet/transfers"), false);
+  assert.equal(isFinancialWrite("https://router.invalid/v1/admin/binance-pay/accounts/a/credentials", { method: "PUT" }), true);
+  assert.equal(isFinancialWrite("https://router.invalid/v1/admin/binance-pay/orders/o/resolve", { method: "POST" }), true);
+  assert.equal(isFinancialWrite("https://router.invalid/v1/admin/binance-pay"), false);
   assert.equal(isFinancialWrite("https://router.invalid/v1/payment-webhooks/dujiaopay", { method: "POST" }), false);
 });
 

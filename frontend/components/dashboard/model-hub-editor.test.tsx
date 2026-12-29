@@ -61,6 +61,20 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(html.includes(t("gateway.queue.current")) && !html.includes(t("modelHub.cooldown.probe")));
   });
 
+  test(`${locale}: missing headers explain the choice under the heading and beside the silent Share`, () => {
+    const item = { routeId: "r", targetShareId: "a", appType: "codex", remainingSecs: 299, scope: "route", reason: "no_response" } as const;
+    const targets = routeTargetViews({ ...profile, routeCooldowns: [item] }, rule);
+    const when = t("modelHub.cooldown.minutes", { n: 5 });
+    const full = locale === "en" ? `No response lately, using others first, ${when}` : `最近没有回应，先用别的，${when}`;
+    const short = locale === "en" ? `No response lately, ${when}` : `最近没回应，${when}`;
+    const html = editor(rule, { targets });
+    assert.ok(html.includes(short) && html.includes(full));
+    assert.ok(html.slice(html.indexOf("b-share")).includes(t("gateway.queue.current")));
+    const collapsed = editor(rule, { targets, open: false });
+    assert.ok(collapsed.includes(full) && collapsed.includes("text-amber-700"));
+    assert.equal(renderToStaticMarkup(<ShareGatewayCooldown items={[item]} t={t} />), "");
+  });
+
   const daily = { limitUsd: 20, usedPicos: "7700000000000", resetsAtMs: Date.UTC(2030, 0, 2), exhausted: false, subscriptionId: "sub/1" };
   const queue = (items: UserModelRoutingShare[]) => {
     const route = { ...rule, candidates: items.slice(1).map(s => s.shareId) };

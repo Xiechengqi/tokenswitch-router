@@ -31,7 +31,8 @@ import {
   type MarketTopupPaymentInstructions,
   type MarketWalletTopup,
 } from "@/lib/market-wallet-api";
-import { formatTopupCountdown } from "@/lib/market-wallet-money";
+import { formatMinorUsd, formatTopupCountdown, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { chainReviewText } from "@/lib/dujiaopay-review";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { cn } from "@/lib/utils";
 
@@ -168,6 +169,10 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
         if (cause instanceof ApiError && cause.status === 429) {
           setPollState("rate_limited");
           delayMs = retryAfterMs(cause) ?? Math.min(delayMs * 2, MAX_BACKOFF_MS);
+        } else if (cause instanceof ApiError && cause.status === 409) {
+          // A review or settlement can land while instructions are in flight.
+          setInstructions(null);
+          tick = ORDER_REFRESH_EVERY - 1;
         } else if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408) {
           // The order is gone or not ours: polling cannot recover.
           setPollState("error");
@@ -249,6 +254,8 @@ function notPayableText(t: Translate, view: CheckoutView) {
 /** Loading line, or why the order cannot be paid right now. */
 function NotPayableNotice({ view }: { view: CheckoutView }) {
   const { t } = useLocaleText();
+  const review = chainReviewText(view.order, t);
+  if (review) return <p role="status" className="break-words text-sm text-slate-700">{review}</p>;
   if (view.pollState === "checking" && !view.instructions) {
     return (
       <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -336,6 +343,11 @@ function ConfirmationProgress({ instructions }: { instructions: MarketTopupPayme
 }
 
 function closedText(t: Translate, order: MarketWalletTopup) {
+  if (order.refundReference) return chainReviewText(order, t);
+  if (order.correctionOrderId) return t("walletPage.corrected");
+  if (order.correctsOrderId) return t("marketWallet.chainCredited", {
+    credit: formatMinorUsd(order.creditAmountMinor), fee: formatMinorUsd(order.platformFeeMinor),
+  });
   if (order.status === "credited") return t("marketCheckout.credited");
   if (order.localCloseReason === "never_created") return t("marketCheckout.closedNeverCreated");
   return order.status === "expired" ? t("marketCheckout.closedExpired") : t("marketCheckout.closedCancelled");
@@ -344,6 +356,7 @@ function closedText(t: Translate, order: MarketWalletTopup) {
 function ClosedState({ order, action, className }: { order: MarketWalletTopup; action: React.ReactNode; className?: string }) {
   const { t } = useLocaleText();
   const credited = order.status === "credited";
+  const related = order.correctsOrderId ?? order.correctionOrderId;
   return (
     <section className={cn(
       "relative grid gap-4 rounded-2xl border p-6 sm:p-8",
@@ -354,9 +367,12 @@ function ClosedState({ order, action, className }: { order: MarketWalletTopup; a
         {credited
           ? <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-emerald-700" aria-hidden="true" />
           : <XCircle className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />}
-        <span role="status">{closedText(t, order)}</span>
+        <span role="status" className="min-w-0 break-words">{closedText(t, order)}</span>
       </p>
-      {!credited ? <p className="text-sm text-muted-foreground">{t("marketCheckout.closedHelp")}</p> : null}
+      {related ? <Link href={walletTopupCheckoutHref(related)} className="inline-flex h-9 items-center justify-self-start text-sm text-accent hover:underline focus-visible:outline-offset-[-2px]">
+        {t(order.correctsOrderId ? "walletPage.viewOriginal" : "walletPage.viewCorrection")}
+      </Link> : null}
+      {!credited && !related && !order.refundReference ? <p className="text-sm text-muted-foreground">{t("marketCheckout.closedHelp")}</p> : null}
       {action}
     </section>
   );
@@ -453,7 +469,7 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
               ? t("marketCheckout.closedTitle")
               : <>{t("marketCheckout.title")}{" "}<span className="bg-gradient-to-r from-[#0052FF] to-[#4D7CFF] bg-clip-text text-transparent">{usdText(fiatMinor, locale)}</span></>}
         </h1>
-        {!closed ? <p className="max-w-2xl text-base leading-relaxed text-muted-foreground">{t("marketCheckout.subtitle")}</p> : null}
+        {!closed && order.status !== "review_required" ? <p className="max-w-2xl text-base leading-relaxed text-muted-foreground">{t("marketCheckout.subtitle")}</p> : null}
       </header>
 
       {closed ? (

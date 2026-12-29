@@ -168,7 +168,11 @@ fn handle_paid_order_tx(
         .optional()
         .map_err(db_error("match swept gateway order"))?;
     match local {
-        Some((_, status, _)) if status == "credited" => Ok((false, false)),
+        Some((id, status, _))
+            if status == "credited" || super::owner_payment_resolved_tx(conn, &id)? =>
+        {
+            Ok((false, false))
+        }
         Some((order_id, _, close_reason)) => {
             if close_reason.as_deref() == Some("never_created") {
                 reopen_contradicted_never_created_tx(conn, &order_id, &order.order_id, time)?;

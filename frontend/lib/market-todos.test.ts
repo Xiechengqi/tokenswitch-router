@@ -21,3 +21,14 @@ test("the bell links to the acting party's workspace and encodes object IDs", ()
   assert.equal(todoHref({ ...item, kind: "daily_confirm", market: "share" }), "/share-market/?view=mine&daily=a%2Fb");
   assert.equal(todoHref({ ...item, kind: "pool_bind", market: "share" }), "/share-market/?view=pools&pool=a%2Fb");
 });
+
+test("overdue top-up alerts cover both confirmation waits and manual reviews", async () => {
+  const { messages } = await import("./i18n-all");
+  for (const locale of ["zh-CN", "en"] as const) {
+    const label = messages[locale]["settings.marketFinance.staleTopupReviews"];
+    assert.match(label, /\{count\}/);
+    assert.doesNotMatch(label, /24/);
+    assert.ok(messages[locale]["settings.marketFinance.caseDetail.paid_amount_missing"]);
+    assert.ok(messages[locale]["settings.marketFinance.caseDetail.paid_confirmations_low"]);
+  }
+});

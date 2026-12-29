@@ -91,6 +91,17 @@ test("queue counters attribute forwards, failures and landings per Share and min
   assert.equal(stats.get("a")!.buckets[TRAFFIC_BUCKETS - 4], 1, "the three-minute-old request lands three buckets back");
 });
 
+test("a header timeout counts against the silent Share even if the next one answers", () => {
+  const timeout = { ...event(1).attempts[0], reason: "no_response" as const, statusCode: 504 };
+  const backup = { ...event(1).attempts[0], targetShareId: "b", position: 1 };
+  const rows = [event(1, { targetShareId: "b", continuedSearch: true, attempts: [timeout, backup] }),
+    event(2, { statusCode: 504, attempts: [timeout] })];
+  const traffic = routeShareTraffic(rows, "r", now);
+  assert.equal(traffic.get("a")?.failed, 2);
+  assert.equal(traffic.get("b")?.landedAfterFailure, 1);
+  assert.equal(protocolTrafficSummary(rows).succeeded, 1);
+});
+
 test("quota counts as a try, only the final answer determines the request success rate", () => {
   const quota = { ...event(1).attempts[0], reason: "quota" as const, statusCode: 403 };
   const backup = { ...event(1).attempts[0], targetShareId: "b", position: 1 };

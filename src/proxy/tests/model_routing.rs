@@ -6,6 +6,7 @@ mod agent_layers;
 mod answers;
 mod codex_catalog;
 mod daily_queue;
+mod no_response;
 mod quota;
 mod request_body;
 mod responses;
@@ -56,6 +57,7 @@ struct QueueFixture {
     route_id: String,
     hits: Vec<Arc<AtomicUsize>>,
     primary_status: Arc<std::sync::atomic::AtomicU16>,
+    primary_headers_gate: Arc<tokio::sync::RwLock<()>>,
     /// Every forwarded request as `(target index, path and query, carried the
     /// Agent declaration header)`.
     seen: Arc<std::sync::Mutex<Vec<(usize, String, bool)>>>,
@@ -122,6 +124,7 @@ impl QueueFixture {
         let mut servers = Vec::new();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let primary_status = Arc::new(std::sync::atomic::AtomicU16::new(statuses[0].as_u16()));
+        let primary_headers_gate = Arc::new(tokio::sync::RwLock::new(()));
         for (index, status) in statuses.into_iter().enumerate() {
             let count = Arc::new(AtomicUsize::new(0));
             hits.push(count.clone());
@@ -130,15 +133,20 @@ impl QueueFixture {
                 .unwrap();
             let address = listener.local_addr().unwrap();
             let primary_status = primary_status.clone();
+            let gate = primary_headers_gate.clone();
             let primary_headers = primary_headers.clone();
             let seen = seen.clone();
             let upstream = axum::Router::new().fallback(any(move |req: Request| {
                 let count = count.clone();
                 let seen = seen.clone();
                 let primary_status = primary_status.clone();
+                let gate = gate.clone();
                 let primary_headers = primary_headers.clone();
                 async move {
                     count.fetch_add(1, AtomicOrdering::SeqCst);
+                    if index == 0 {
+                        drop(gate.read().await);
+                    }
                     let path = req
                         .uri()
                         .path_and_query()
@@ -262,6 +270,7 @@ impl QueueFixture {
             route_id: profile.routes[0].id.clone(),
             hits,
             primary_status,
+            primary_headers_gate,
             seen,
             servers,
         }

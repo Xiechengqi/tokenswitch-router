@@ -22,6 +22,10 @@ use super::{
 use crate::db::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::error::AppError;
 
+mod chain;
+#[cfg(test)]
+mod chain_tests;
+
 const MANUAL_SOURCES: &[&str] = &["merchant_claim", "platform_manual", "merchant_manual"];
 
 pub(super) fn valid_reference(value: &str) -> bool {
@@ -113,6 +117,9 @@ pub(super) struct ManualCreditRequest {
     #[serde(default)]
     reason_code: String,
     dry_run: bool,
+    expected_evidence: Option<String>,
+    decision: Option<String>,
+    refund_reference: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -130,26 +137,21 @@ pub(super) struct ManualCreditView {
     credited: bool,
 }
 
-/// Credit a top-up whose gateway order is paid through a merchant claim or
-/// manual reconciliation.
-#[allow(clippy::too_many_arguments)]
-fn apply_manual_credit_tx(
+fn validated_snapshot_tx(
     conn: &Connection,
     order_id: &str,
-    actor: &str,
     input: &ManualCreditRequest,
     loaded: &LoadedRevision,
     gateway: &GatewayOrder,
-    time: &str,
-) -> Result<ManualCreditView, AppError> {
+) -> Result<OrderSnapshot, AppError> {
     let snapshot = snapshot_tx(conn, order_id)?;
     if snapshot.updated_at != input.expected_updated_at {
         return Err(AppError::Conflict(
             "top-up changed; reload before crediting".into(),
         ));
     }
-    if snapshot.status == "credited" {
-        return Err(AppError::Conflict("top-up is already credited".into()));
+    if snapshot.status == "credited" || super::owner_payment_resolved_tx(conn, order_id)? {
+        return Err(AppError::Conflict("top-up is already settled".into()));
     }
     let gateway_id = snapshot
         .gateway_order_id
@@ -164,6 +166,22 @@ fn apply_manual_credit_tx(
         gateway_id,
         gateway,
     )?;
+    Ok(snapshot)
+}
+
+/// Credit a top-up whose gateway order is paid through a merchant claim or
+/// manual reconciliation.
+#[allow(clippy::too_many_arguments)]
+fn apply_manual_credit_tx(
+    conn: &Connection,
+    order_id: &str,
+    actor: &str,
+    input: &ManualCreditRequest,
+    loaded: &LoadedRevision,
+    gateway: &GatewayOrder,
+    time: &str,
+) -> Result<ManualCreditView, AppError> {
+    let snapshot = validated_snapshot_tx(conn, order_id, input, loaded, gateway)?;
     if gateway.status != "paid" {
         return Err(AppError::Conflict(
             "DujiaoPay does not report this order paid".into(),
@@ -176,6 +194,11 @@ fn apply_manual_credit_tx(
     {
         return Err(AppError::Conflict(
             "only merchant-claimed or manually reconciled payments use this action".into(),
+        ));
+    }
+    if manual_amount_short_tx(conn, order_id, loaded, gateway)? {
+        return Err(AppError::Conflict(
+            "received less than the amount due; review the chain payment".into(),
         ));
     }
     let token = gateway
@@ -200,22 +223,9 @@ fn apply_manual_credit_tx(
             "transfer hash differs from the gateway's recorded hash".into(),
         ));
     }
-    let receipt_fingerprint = hex::encode(sha2::Sha256::digest(
-        format!("{}:{chain}:{token}:{tx_hash}", loaded.merchant_fingerprint).as_bytes(),
-    ));
-    let reused: Option<String> = conn
-        .query_row(
-            "SELECT order_id FROM market_topup_receipts WHERE receipt_fingerprint = ?1",
-            params![receipt_fingerprint],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db_error("check manual receipt reuse"))?;
-    if reused.is_some() {
-        return Err(AppError::Conflict(
-            "this transfer was already credited".into(),
-        ));
-    }
+    let receipt_fingerprint =
+        super::chain_fingerprint(&loaded.merchant_fingerprint, &chain, &token, &tx_hash);
+    super::ensure_unused_receipt_tx(conn, order_id, &chain, &tx_hash, &receipt_fingerprint)?;
     let (credit_minor, fee_minor) =
         crate::market_wallet::topup_credit_terms_tx(conn, order_id, snapshot.amount_minor)?;
     let view = ManualCreditView {
@@ -233,6 +243,48 @@ fn apply_manual_credit_tx(
     if input.dry_run {
         return Ok(view);
     }
+    post_manual_credit_tx(
+        conn,
+        order_id,
+        actor,
+        gateway,
+        &chain,
+        &token,
+        &tx_hash,
+        &receipt_fingerprint,
+        &input.evidence_reference,
+        &input.reason_code,
+        time,
+    )?;
+    resolve_order_cases_tx(conn, order_id, actor, &input.reason_code, time)?;
+    audit_tx(
+        conn,
+        actor,
+        "topup_manual_claim_credited",
+        "topup",
+        order_id,
+        Some(&input.reason_code),
+        time,
+    )?;
+    notify_topup_tx(conn, order_id, "topup_credited", time)?;
+    Ok(view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_manual_credit_tx(
+    conn: &Connection,
+    order_id: &str,
+    actor: &str,
+    gateway: &GatewayOrder,
+    chain: &str,
+    token: &str,
+    tx_hash: &str,
+    receipt_fingerprint: &str,
+    evidence: &str,
+    reason: &str,
+    time: &str,
+) -> Result<(), AppError> {
+    let snapshot = snapshot_tx(conn, order_id)?;
     let settled = format!(
         "{}.{:02}",
         snapshot.amount_minor / 100,
@@ -260,7 +312,7 @@ fn apply_manual_credit_tx(
         &snapshot.user_id,
         order_id,
         snapshot.amount_minor,
-        &receipt_fingerprint,
+        receipt_fingerprint,
         time,
     )?;
     if !journal.inserted {
@@ -288,7 +340,6 @@ fn apply_manual_credit_tx(
             "top-up changed during manual credit".into(),
         ));
     }
-    resolve_order_cases_tx(conn, order_id, actor, &input.reason_code, time)?;
     record_action_tx(
         conn,
         order_id,
@@ -296,22 +347,12 @@ fn apply_manual_credit_tx(
         actor,
         snapshot.amount_minor,
         0,
-        &input.evidence_reference,
-        &input.reason_code,
+        evidence,
+        reason,
         &journal.id,
         time,
     )?;
-    audit_tx(
-        conn,
-        actor,
-        "topup_manual_claim_credited",
-        "topup",
-        order_id,
-        Some(&input.reason_code),
-        time,
-    )?;
-    notify_topup_tx(conn, order_id, "topup_credited", time)?;
-    Ok(view)
+    super::finish_buyer_recheck_tx(conn, order_id, Some("credited"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -397,6 +438,112 @@ fn fill_manual_credit_defaults(input: &mut ManualCreditRequest, gateway: &Gatewa
     }
 }
 
+fn manual_amount_short_tx(
+    conn: &Connection,
+    id: &str,
+    loaded: &LoadedRevision,
+    gateway: &GatewayOrder,
+) -> Result<bool, AppError> {
+    let Some(received) = gateway.settled_amount.as_deref() else {
+        return Ok(false);
+    };
+    let terms = super::order_payment_terms_tx(conn, id, loaded)?;
+    let fiat = format!(
+        "{}.{:02}",
+        gateway.fiat_amount_minor / 100,
+        gateway.fiat_amount_minor % 100
+    );
+    let due = gateway
+        .payable_amount
+        .as_deref()
+        .or(terms.payable_amount.as_deref())
+        .unwrap_or(&fiat);
+    Ok(!super::valid_positive_decimal(due)
+        || super::dujiaopay::compare_decimal(received, due).is_none_or(|v| v.is_lt()))
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PaymentReview {
+    Manual(ManualCreditView),
+    Chain(chain::Preview),
+}
+
+#[derive(Serialize)]
+struct PaymentView {
+    evidence: String,
+    #[serde(flatten)]
+    review: PaymentReview,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn payment_tx(
+    conn: &Connection,
+    order_id: &str,
+    actor: &str,
+    input: &ManualCreditRequest,
+    loaded: &LoadedRevision,
+    gateway: &GatewayOrder,
+    independent: Option<super::chain_verifier::Evidence>,
+    time: &str,
+) -> Result<PaymentView, AppError> {
+    // Confirmations may advance while the dialog is open. Recheck their floor
+    // below, but bind every other money field to the authenticated preview.
+    let facts = serde_json::json!([
+        order_id,
+        input.expected_updated_at,
+        gateway.order_id,
+        gateway.status,
+        gateway.paid_source,
+        gateway.chain,
+        gateway.token_id,
+        gateway.tx_id,
+        gateway.payable_amount,
+        gateway.settled_amount,
+        input.tx_hash,
+        input.token_id
+    ]);
+    let evidence = hex::encode(sha2::Sha256::digest(facts.to_string()));
+    if !input.dry_run && input.expected_evidence.as_ref() != Some(&evidence) {
+        return Err(AppError::coded_conflict(
+            "MARKET_TOPUP_PREVIEW_CHANGED",
+            "payment changed; preview again",
+            serde_json::json!({}),
+        ));
+    }
+    let manual = gateway.status == "paid"
+        && gateway
+            .paid_source
+            .as_deref()
+            .is_some_and(|s| MANUAL_SOURCES.contains(&s));
+    let review = if manual && !manual_amount_short_tx(conn, order_id, loaded, gateway)? {
+        if input.decision.is_some()
+            || !valid_reason_code(&input.reason_code)
+            || !valid_reference(&input.evidence_reference)
+            || !valid_reference(&input.tx_hash)
+        {
+            return Err(AppError::BadRequest(
+                "enter a verified transfer hash and reference".into(),
+            ));
+        }
+        PaymentReview::Manual(apply_manual_credit_tx(
+            conn, order_id, actor, input, loaded, gateway, time,
+        )?)
+    } else {
+        PaymentReview::Chain(chain::resolve_tx(
+            conn,
+            order_id,
+            actor,
+            input,
+            loaded,
+            gateway,
+            independent,
+            time,
+        )?)
+    };
+    Ok(PaymentView { evidence, review })
+}
+
 pub(super) async fn credit_manual_claim(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -404,28 +551,30 @@ pub(super) async fn credit_manual_claim(
     Json(mut input): Json<ManualCreditRequest>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = crate::market_finance_auth::write_owner_session(&state, &headers).await?;
-    let (_, loaded, gateway) = authenticated_gateway(&state, &order_id).await?;
+    let (snapshot, loaded, gateway) = authenticated_gateway(&state, &order_id).await?;
     fill_manual_credit_defaults(&mut input, &gateway);
-    if !valid_reason_code(&input.reason_code)
-        || !valid_reference(&input.evidence_reference)
-        || !valid_reference(&input.tx_hash)
-    {
-        return Err(AppError::BadRequest(
-            "DujiaoPay recorded no transfer hash; enter the one you verified".into(),
-        ));
-    }
+    let verify_chain = gateway.paid_source.as_deref() == Some("chain")
+        && input.decision.as_deref() != Some("refund")
+        && crate::market_risk::policy_tx(&*state.store.conn.lock().await)?
+            .chain_verification_required;
+    let evidence = if verify_chain {
+        chain::verify_received(&snapshot, &gateway).await
+    } else {
+        None
+    };
     let conn = state.store.conn.lock().await;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin manual top-up credit"))?;
     crate::market_finance_auth::require_live_session_tx(&tx, &session, &now())?;
-    let view = apply_manual_credit_tx(
+    let view = payment_tx(
         &tx,
         &order_id,
         &session.user_id,
         &input,
         &loaded,
         &gateway,
+        evidence,
         &now(),
     )?;
     tx.commit()
@@ -634,7 +783,7 @@ mod tests {
         crate::test_support::database().unwrap()
     }
 
-    fn seed(conn: &Connection, status: &str) {
+    pub(super) fn seed(conn: &Connection, status: &str) {
         seed_terms(conn, status, 500, 0);
     }
 
@@ -669,7 +818,7 @@ mod tests {
         .unwrap();
     }
 
-    fn loaded() -> LoadedRevision {
+    pub(super) fn loaded() -> LoadedRevision {
         LoadedRevision {
             merchant_id: "merchant".into(),
             merchant_fingerprint: "merchant-fingerprint".into(),
@@ -682,7 +831,7 @@ mod tests {
         }
     }
 
-    fn claimed_gateway() -> GatewayOrder {
+    pub(super) fn claimed_gateway() -> GatewayOrder {
         GatewayOrder {
             order_id: "gateway-1".into(),
             merchant_order_id: "router-00000000000000000000000000000001".into(),
@@ -705,7 +854,7 @@ mod tests {
         }
     }
 
-    fn credit_request(dry_run: bool) -> ManualCreditRequest {
+    pub(super) fn credit_request(dry_run: bool) -> ManualCreditRequest {
         ManualCreditRequest {
             expected_updated_at: "v1".into(),
             tx_hash: "claimedtransfer01".into(),
@@ -713,6 +862,9 @@ mod tests {
             evidence_reference: "djp-claim-123".into(),
             reason_code: "merchant_claim_verified".into(),
             dry_run,
+            expected_evidence: None,
+            decision: None,
+            refund_reference: None,
         }
     }
 

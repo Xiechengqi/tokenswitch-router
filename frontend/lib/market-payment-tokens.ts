@@ -24,10 +24,14 @@ export function splitPaymentTokenId(tokenId: string) {
   return { chain: tokenId.slice(0, index), symbol: tokenId.slice(index + 1) };
 }
 
+export function paymentChainName(chain: string) {
+  return CHAIN_NAMES[chain] ?? chain;
+}
+
 /** "tron-usdt" → { symbol: "USDT", chainName: "TRON", label: "USDT · TRON" }. */
 export function paymentTokenLabel(tokenId: string) {
   const { chain, symbol } = splitPaymentTokenId(tokenId);
-  const chainName = CHAIN_NAMES[chain] ?? chain;
+  const chainName = paymentChainName(chain);
   const shownSymbol = SYMBOLS[symbol] ?? symbol.toUpperCase();
   return { symbol: shownSymbol, chainName, label: shownSymbol ? `${shownSymbol} · ${chainName}` : chainName };
 }

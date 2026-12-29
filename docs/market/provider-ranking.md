@@ -40,7 +40,7 @@ Router 每 15 分钟发布一次 `provider-rank-v3`。同一个卖家在 Share�
 
 - Share 检测须由 `share_model_health_slots` 关联同一时段的 `share_model_probe_observations`。每位卖家每个观测编号只算一次，即使多个挂售、市场或 Share 命中。
 - Client 取 `online_client_probes` 记录的卖家和健康结果。两类样本分别算 95% Wilson 置信下界。两者都有时 Share 占 70%，Client 占 30%。只有一类时用该类。观测日取两类样本所在 UTC 日期的并集。
-- TTFT 和 TPS 使用近 30 天成功、完整结束的流式请求，排除健康检查，按请求编号去重。TPS 还要求实际用量和可信的生成时长。`sampleCount` 是 TTFT 样本数。两项仅供参考，不影响排名。
+- TTFT 和 TPS 使用近 30 天成功、完整结束的流式请求，排除健康检查，按请求编号去重。TPS 是单个请求的输出 Token 除以总耗时，还要求实际用量。`sampleCount` 是 TTFT 样本数。两项仅供参考，不影响排名。
 
 ### 买家
 
