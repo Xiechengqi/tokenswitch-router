@@ -54,7 +54,57 @@ pub(super) fn annotate(c: &Connection, buyer: &str, now: i64, summary: &mut [Val
 }
 
 pub(super) fn raised(price: i64, baseline: i64) -> bool {
-    price * 5 > baseline * 6
+    i128::from(price) * 5 > i128::from(baseline) * 6
+}
+
+fn has_live_key(c: &Connection, buyer: &str, now: i64) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM token_market_keys k JOIN users u ON u.id=k.buyer
+         WHERE k.buyer=?1 AND k.revoked_ms IS NULL AND NOT k.paused
+         AND (k.expires_ms IS NULL OR k.expires_ms>?2) AND u.status='active' AND k.auth_version=u.auth_version)",
+        params![buyer,now], |r|r.get(0))?)
+}
+
+// Usage identifies recipients only. A list price change need not have been
+// charged yet and is independent of the key's coefficient cap.
+pub(super) fn official_tx(
+    c: &Connection,
+    changes: &official_prices::Changes,
+    seq: i64,
+    now: i64,
+) -> Result<()> {
+    let mut recipients = BTreeMap::new();
+    let mut paid = c.prepare(
+        "SELECT DISTINCT buyer FROM token_market_orders INDEXED BY token_market_orders_product
+        WHERE model=?1 AND started_ms>=?2 AND settled_ms BETWEEN ?3 AND ?4 AND key_id!='web'
+        AND status='success' AND paid_units>0 AND payout IS NOT 'refunded'",
+    )?;
+    for (model, change) in changes.iter().filter(|(_, v)| v.raised) {
+        for buyer in paid.query_map(params![model, now - WEEK - DAY, now - WEEK, now], |r| {
+            r.get::<_, String>(0)
+        })? {
+            recipients
+                .entry(buyer?)
+                .or_insert_with(BTreeMap::new)
+                .insert(model, change);
+        }
+    }
+    for (buyer, official) in recipients {
+        if has_live_key(c, &buyer, now)? {
+            market_notifications::enqueue_user_notification_tx(
+                c,
+                "buyer",
+                &buyer,
+                "token_price_up",
+                "token_price",
+                &seq.to_string(),
+                &format!("token-list-price:{buyer}:{seq}"),
+                json!({"official":official,"atMs":now}),
+                &time(now)?,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 impl Change {
@@ -266,6 +316,9 @@ fn enqueue(c: &Connection, buyer: &str, mut items: Vec<Item>, now: i64) -> Resul
     )?;
     for row in stmt.query_map(params![buyer], |r| r.get::<_, String>(0))? {
         let previous: Value = decode(&row?)?;
+        if previous.get("official").is_some() {
+            continue;
+        }
         let age = now - previous["atMs"].as_i64().unwrap_or_default();
         // A price that fell and rose again a week later is news again.
         if age >= WEEK {
@@ -313,6 +366,30 @@ fn items(payload: &Value) -> Result<Vec<Item>> {
 
 pub(crate) fn copy(event: &str, payload: &Value) -> Option<market_notifications::LocalizedCopy> {
     let kind = market_notifications::kind(event)?;
+    if let Some(official) = payload.get("official") {
+        let changes: official_prices::Changes = serde_json::from_value(official.clone()).ok()?;
+        let lines = |zh| {
+            let mut lines: Vec<_> = changes
+                .iter()
+                .take(5)
+                .filter_map(|(model, v)| v.line(model, zh, false, false))
+                .collect();
+            if let Some(n) = changes.len().checked_sub(5).filter(|&n| n > 0) {
+                lines.push(if zh {
+                    format!("另有 {n} 个模型的官方价也涨了。")
+                } else {
+                    format!("List prices also rose for {n} more.")
+                });
+            }
+            lines.join(if zh { "" } else { " " })
+        };
+        return Some(market_notifications::LocalizedCopy {
+            title_zh: "Token 市场官方价上涨".into(),
+            title_en: "Token Market list price increase".into(),
+            zh: lines(true),
+            en: lines(false),
+        });
+    }
     let items = items(payload).unwrap_or_default();
     let summary = |zh| {
         let mut lines: Vec<_> = items.iter().take(5).map(|i| i.text(zh)).collect();
@@ -348,6 +425,24 @@ pub(crate) fn copy(event: &str, payload: &Value) -> Option<market_notifications:
 // A settled fallback is real even when a cheaper supplier is still listed.
 // Compare the *paid supplier's* current terms and the latest paid order.
 pub(crate) fn current_tx(c: &Connection, buyer: &str, payload: &Value, now: i64) -> Result<bool> {
+    if let Some(official) = payload.get("official") {
+        if !has_live_key(c, buyer, now)? {
+            return Ok(false);
+        }
+        let Some(rows) = official.as_object().filter(|rows| !rows.is_empty()) else {
+            return Ok(false);
+        };
+        let products = supply::products(c)?
+            .into_iter()
+            .filter(|p| p.enabled && rows.contains_key(&p.model))
+            .collect::<Vec<_>>();
+        let (_, recent) = official_prices::read(c, &products, now, None)?;
+        // Drop the notice only when every price in it has moved on. One model
+        // that changed again must not silence the others.
+        return Ok(rows
+            .iter()
+            .any(|(m, v)| recent.get(m).is_some_and(|r| v["atMs"] == r.at_ms)));
+    }
     let items = items(payload)?;
     let products = if items.iter().any(|i| i.previous.is_some()) {
         supply::products(c)?
@@ -422,6 +517,27 @@ fn blocked_current_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_sync_with_many_raised_models_stays_one_short_message() {
+        let official: serde_json::Map<String, Value> = (0..30)
+            .map(|n| {
+                let row = json!({"from":{"base":"$4 / $20"},"to":{"base":"$5 / $30"},"atMs":0});
+                (format!("m{n:02}"), row)
+            })
+            .collect();
+        let copy = copy("token_price_up", &json!({"official":official,"atMs":0})).unwrap();
+        assert_eq!(copy.zh.matches("官方价从").count(), 5);
+        assert!(copy.zh.ends_with("另有 25 个模型的官方价也涨了。"));
+        assert!(copy.en.ends_with("List prices also rose for 25 more."));
+        let prices: Vec<_> = official
+            .iter()
+            .map(|(m, v)| json!({"model":m,"official":v,"shares":["s"]}))
+            .collect();
+        let (zh, en) = offer_changes::text(&json!({"items":[],"more":2,"prices":prices}));
+        assert_eq!(zh.matches("官方价从").count(), 5);
+        assert!(zh.contains("另有 27 项。") && en.contains("27 more."));
+    }
 
     #[test]
     fn a_return_to_the_cap_retracts_the_unsent_notice() {

@@ -140,6 +140,8 @@ test("a renewal result names its deadline and a first review keeps its plain lab
 });
 
 test("price notices open the price cap or the matching subscription", () => {
+  assert.equal(notificationHref({ ...item, eventKind: "token_price_up", objectKind: "token_price",
+    payload: { official: { astra: {} } } }), "/token-market/");
   for (const eventKind of ["token_price_blocked", "token_price_up"]) {
     const entry = { ...item, eventKind, objectKind: "token_price", objectId: "k/1",
       payload: { summaryZh: "1 折 → 5 折", summaryEn: "90% off → 50% off" } };

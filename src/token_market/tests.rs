@@ -39,6 +39,58 @@ fn terms(c: &Connection) -> pricing::Terms {
     )
     .unwrap()
 }
+
+pub(super) fn set_price(c: &Connection, key: &str, input: i64, output: i64, at: i64) {
+    crate::model_price_catalog::upsert_admin_price(
+        c,
+        &crate::model_price_catalog::AdminModelPriceInput {
+            price_key: key.into(),
+            display_name: key.into(),
+            input: input * 1_000_000,
+            output: output * 1_000_000,
+            cache_read: 500000,
+            cache_write_5m: 0,
+            cache_write_1h: None,
+            expected_effective_from: None,
+            expect_unpriced: false,
+        },
+        at / 1000,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_catalog_reload_cannot_reprice_an_inflight_order() {
+    let c = memory(200);
+    set_price(&c, MODEL, 4, 20, T);
+    let old = terms(&c);
+    let a = start(&c, &old, &[offer("1", "a")], T).unwrap();
+    set_price(&c, MODEL, 5, 30, T + 1000);
+    let catalog = crate::model_price_catalog::load(&c, T / 1000 + 1).unwrap();
+    assert_ne!(
+        old.price,
+        pricing::tariff(
+            &catalog,
+            MODEL,
+            crate::model_pricing::ServiceTier::Standard,
+            T + 1000
+        )
+        .unwrap()
+    );
+    atomic(&c, |c| settle_tx(c, &a.order, complete(5000), T + 2000)).unwrap();
+    assert_eq!(
+        billed(&c, &a.order).1,
+        old.units(
+            &ValueTokens {
+                output: 5000,
+                ..Default::default()
+            },
+            0
+        )
+        .unwrap()
+        .0
+    );
+}
 fn offer(pool: &str, share: &str) -> Offer {
     Offer {
         search: None,

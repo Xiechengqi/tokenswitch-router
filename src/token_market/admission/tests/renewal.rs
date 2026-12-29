@@ -153,6 +153,9 @@ async fn saving_a_renewal_preserves_consent_and_replaces_the_expiration_atomical
         "sources":{"router_verified":500000},"enabled":true}))
     .unwrap();
     p.effective.insert(VERIFIED.into(), [Api::Responses].into());
+    // Losing the price stops sales, but must not block the existing verification.
+    p.price_key = "missing-list-price".into();
+    assert!(supply::terms(&c, &store, &p, TS).is_err());
     let end = TS + 30 * DAY;
     let d = Decision {
         share_id: s.share_id.clone(),

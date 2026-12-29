@@ -500,7 +500,13 @@ impl Batch<'_> {
                     {
                         return Err(changed());
                     }
-                    supply::terms(c, self.store, product, self.ts)?;
+                    // Renewing an existing scope does not put an unpriced model back on sale.
+                    if v.review.retired.is_some()
+                        || !v.review.models.contains(model)
+                        || !v.review.apis.contains(&api)
+                    {
+                        supply::require_price(c, self.store, product, self.ts)?;
+                    }
                     if matches!(p.model_policy, Some(Policy::Passthrough { .. })) {
                         match self.store.catalogs.market_support(
                             &s.share_id,

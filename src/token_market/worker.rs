@@ -339,6 +339,7 @@ pub(crate) fn start(state: ServerState) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut spend_cursor = None;
+        let mut price_watch = None;
         let mut listing_ends = None;
         loop {
             interval.tick().await;
@@ -348,12 +349,19 @@ pub(crate) fn start(state: ServerState) {
                 if let Err(e) = atomic(&c, |c| admission::expiry::scan_tx(c, market, now())) {
                     tracing::warn!(error=%e,"source verification reminder scan failed");
                 }
-                if let Err(e) = atomic(&c, |c| {
-                    offer_changes::scan_tx(c, market, booted, now(), || {
-                        crate::store::matching_shares(c, None, Some(market))
-                    })
+                match atomic(&c, |c| {
+                    offer_changes::scan_tx(
+                        c,
+                        market,
+                        booted,
+                        now(),
+                        &metrics.store.pricing_catalog(),
+                        price_watch.as_ref(),
+                        || crate::store::matching_shares(c, None, Some(market)),
+                    )
                 }) {
-                    tracing::warn!(error=%e,"seller offer notice scan failed");
+                    Ok(watch) => price_watch = Some(watch),
+                    Err(e) => tracing::warn!(error=%e,"market price notice scan failed"),
                 }
             }
             if let Err(e) = spend_notices(&metrics, &mut spend_cursor).await {

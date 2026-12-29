@@ -28,6 +28,7 @@ export type Config = Policy & {
   apiBlocks?: Record<string, string>;
 };
 export type Preview = {
+  officialChange?: import("./pricing").OfficialChange | null;
   api: Api;
   priceStamp?: string;
   removed?: boolean;
