@@ -777,6 +777,12 @@ export async function getMyNotificationSettings() {
   );
 }
 
+export async function sendMyTestEmail() {
+  return parseJson<{ ok: boolean }>(
+    await authFetch("/v1/me/notifications/email-test", { method: "POST" }),
+  );
+}
+
 export async function getMyNotificationHistory(params: {
   cursor?: string;
   limit?: number;

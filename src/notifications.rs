@@ -1560,7 +1560,9 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
 
 /// Telegram reports `retry_after` as a wall-clock unix timestamp; the delivery
 /// pipeline speaks `DateTime<Utc>`.
-fn telegram_delivery_failure(failure: crate::telegram::TelegramFailure) -> DeliveryFailure {
+pub(crate) fn telegram_delivery_failure(
+    failure: crate::telegram::TelegramFailure,
+) -> DeliveryFailure {
     DeliveryFailure {
         retryable: failure.retryable,
         retry_at: failure

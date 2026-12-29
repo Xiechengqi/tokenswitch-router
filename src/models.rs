@@ -2999,9 +2999,16 @@ pub struct NotificationChannelSettingsResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct EmailIssue {
+    pub code: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationSettingsResponse {
     pub email: String,
+    pub email_issue: Option<EmailIssue>,
     /// The one channel every notification for this account is delivered on.
     /// Channels the account cannot currently use never appear here; the
     /// per-channel `channels` entries carry why.

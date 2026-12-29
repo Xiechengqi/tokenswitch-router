@@ -9,6 +9,7 @@ import { faceLabel, money } from "./market-vouchers";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
+import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH } from "./dashboard-nav";
 
 export type UserNotification = {
   id: string;
@@ -104,9 +105,23 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   };
 }
 
+export function isChannelNotice({ eventKind }: UserNotification) {
+  return eventKind === "email_unreachable" || eventKind === "telegram_unreachable";
+}
+
 /** The Router renders notices from the same snapshot as Telegram. */
 export function localizedNotice(item: UserNotification, locale: string) {
   const { eventKind, category, payload } = item;
+  if (isChannelNotice(item)) {
+    const copy = messages[locale.startsWith("zh") ? "zh-CN" : "en"];
+    const { code } = payload;
+    const summary = eventKind === "telegram_unreachable"
+      ? copy[payload.emailFallback === false ? "notificationCenter.telegramRebind" : "notificationCenter.telegramFallback"]
+      : code === "bounced" || code === "suppressed" || code === "complained"
+        ? copy[`account.notifications.emailIssue.${code}`]
+        : null;
+    return { title: copy[notificationKindKey(eventKind)], summary };
+  }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored",
@@ -162,6 +177,7 @@ export function hasQuotaFit({ eventKind, objectKind, payload }: UserNotification
 
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
+  if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
   if (item.eventKind === "market_maintenance" && Array.isArray(item.payload.items)) {
     const product = item.payload.items[0];
     if (typeof product?.id === "string") {

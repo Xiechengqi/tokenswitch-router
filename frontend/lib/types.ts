@@ -1022,6 +1022,7 @@ export type NotificationChannelSettings = {
 /** GET/PATCH /v1/me/notifications */
 export type NotificationSettings = {
   email: string;
+  emailIssue: { code: "bounced" | "suppressed" | "complained"; at: string } | null;
   /** The single channel notifications are delivered on. */
   deliveryChannel: string;
   channels: NotificationChannelSettings[];

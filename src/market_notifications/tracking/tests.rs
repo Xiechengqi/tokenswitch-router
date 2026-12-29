@@ -339,3 +339,173 @@ async fn polling_uses_get_and_checks_response_identity_and_permissions() {
         server.abort();
     }
 }
+
+const ADDRESS: &str = "buyer@example.test";
+
+fn tracked_mail(c: &Connection, message: &str) -> super::super::delivery::Attempt {
+    let mut item = task(c);
+    item.payload["notificationEventKey"] = json!(message);
+    let Prepared::Send(a) = prepare_tx(
+        c,
+        &item,
+        "email",
+        "receipt",
+        json!({"target":ADDRESS}),
+        true,
+        AT,
+    )
+    .unwrap() else {
+        panic!("expected email")
+    };
+    a
+}
+
+fn buyer_db() -> Connection {
+    let c = crate::test_support::database().unwrap();
+    c.execute(
+        "INSERT INTO users(id,email_normalized,status,created_at,last_login_at)
+        VALUES('buyer',?1,'active',?2,?2)",
+        params![ADDRESS, AT],
+    )
+    .unwrap();
+    c
+}
+
+#[test]
+fn only_recent_decisive_receipts_for_this_account_and_address_count() {
+    let c = buyer_db();
+    let issue = |user, email, now: &str| {
+        email_issue_tx(&c, user, email, now)
+            .unwrap()
+            .map(|i| (i.code, i.at))
+    };
+    assert_eq!(issue("buyer", ADDRESS, AT), None);
+    for (second, status, expected) in [
+        (1, "bounced", Some(("bounced", 1))),
+        (2, "accepted", Some(("bounced", 1))),
+        (3, "delayed", Some(("bounced", 1))),
+        (4, "failed", Some(("bounced", 1))),
+        (5, "suppressed", Some(("suppressed", 5))),
+        (6, "complained", Some(("complained", 6))),
+        (7, "delivered", None),
+    ] {
+        let a = tracked_mail(&c, status);
+        finish_attempt_tx(&c, &a, &Ok(status.into()), AT).unwrap();
+        record_event_tx(
+            &c,
+            status,
+            status,
+            status,
+            &time(second),
+            &time(10),
+            "webhook",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            issue("buyer", ADDRESS, &time(10)),
+            expected.map(|(s, t)| (s.to_string(), time(t)))
+        );
+        if status == "bounced" {
+            assert_eq!(issue("other", ADDRESS, &time(10)), None);
+            assert_eq!(issue("buyer", "new@example.test", &time(10)), None);
+            assert_eq!(issue("buyer", ADDRESS, &time(31 * 86400)), None);
+        }
+    }
+}
+
+#[test]
+fn only_the_first_bad_receipt_after_recovery_notifies_even_on_early_and_late_replays() {
+    let c = buyer_db();
+    let count = || {
+        c.query_row("SELECT COUNT(*) FROM user_notification_events
+        WHERE scope='user' AND category='system' AND event_kind='email_unreachable' AND recipient_email=?1",
+        params![ADDRESS], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    for (message, status, second, expected) in [
+        ("first", "bounced", 1, 1),
+        ("again", "bounced", 2, 1),
+        ("recovery", "delivered", 4, 1),
+        ("out-of-order", "bounced", 3, 1),
+        ("new", "bounced", 5, 2),
+    ] {
+        let a = tracked_mail(&c, message);
+        let record = || {
+            record_event_tx(
+                &c,
+                message,
+                message,
+                status,
+                &time(second),
+                &time(10),
+                "webhook",
+                None,
+            )
+            .unwrap()
+        };
+        if message == "first" {
+            assert!(record());
+            assert_eq!(count(), 0);
+        }
+        finish_attempt_tx(&c, &a, &Ok(message.into()), &time(10)).unwrap();
+        if message != "first" {
+            assert!(record());
+        }
+        assert!(!record());
+        assert_eq!(count(), expected);
+    }
+    c.execute(
+        "UPDATE users SET email_normalized='new@example.test' WHERE id='buyer'",
+        [],
+    )
+    .unwrap();
+    let old = tracked_mail(&c, "old");
+    finish_attempt_tx(&c, &old, &Ok("old".into()), &time(11)).unwrap();
+    record_event_tx(
+        &c,
+        "old",
+        "old",
+        "bounced",
+        &time(12),
+        &time(12),
+        "webhook",
+        None,
+    )
+    .unwrap();
+    assert!(
+        email_issue_tx(&c, "buyer", "new@example.test", &time(13))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn an_address_that_failed_before_the_reminder_existed_is_notified_once() {
+    let c = buyer_db();
+    let bounce = |message: &str, second| {
+        let a = tracked_mail(&c, message);
+        finish_attempt_tx(&c, &a, &Ok(message.into()), &time(10)).unwrap();
+        record_event_tx(
+            &c,
+            message,
+            message,
+            "bounced",
+            &time(second),
+            &time(10),
+            "webhook",
+            None,
+        )
+        .unwrap();
+        c.query_row("SELECT COUNT(*) FROM user_notification_events", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(bounce("legacy", 1), 1);
+    // An upgraded database holds the bad receipt but no reminder.
+    c.execute("DELETE FROM user_notification_events", [])
+        .unwrap();
+    assert_eq!(bounce("next", 2), 1);
+    assert_eq!(bounce("later", 3), 1);
+}
