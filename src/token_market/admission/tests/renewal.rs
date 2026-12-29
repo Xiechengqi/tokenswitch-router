@@ -10,6 +10,8 @@ fn fixture(c: &Connection, seller: &str, id: &str, listed: bool) -> Share {
     s.subdomain = id.into();
     s.owner_email = Some(email.clone());
     s.market_source.as_mut().unwrap().listing = Some(id.into());
+    // Shares read back from the database are checked against the v14 contract.
+    s.user_grants.get_mut(MARKET).unwrap().effective_operations = Some(vec![]);
     let at = time(TS).unwrap();
     c.execute("INSERT OR IGNORE INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
         VALUES(?1,?2,?3,?3,?3)",params![seller,email,at]).unwrap();
