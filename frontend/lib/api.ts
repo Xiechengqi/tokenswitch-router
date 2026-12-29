@@ -1558,6 +1558,7 @@ export async function getZenObservations(shareId: string, app: "codex" | "claude
   const started = readAuthState();
   const snapshot = await parseJson<import("./zen-observations").ZenSnapshot>(
     await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/zen-observations?${params}`, {
+      headers: { Accept: "application/vnd.tokenswitch.zen-observations.v2+json" },
       cache: "no-store", signal, redirect: "error",
     }, started),
   );

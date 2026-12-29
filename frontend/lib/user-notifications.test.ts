@@ -330,8 +330,10 @@ test("notification links use existing local routes and cannot follow payload URL
     assert.equal(notificationHref({ ...notice, payload: { role: "provider" } }), "/share-market/?view=selling&focus=one%2Ftwo");
   }
   for (const overflowLimitUsd of [0, 3]) {
-    const notice = { ...item, eventKind: "share_daily_down", objectKind: "share_daily", objectId: "sub/1", payload: { role: "buyer", overflowLimitUsd } };
-    assert.equal(notificationHref(notice), "/share-market/?view=mine&daily=sub%2F1&adjust=overflow");
+    for (const reason of ["offline", "quota"]) {
+      const notice = { ...item, eventKind: "share_daily_down", objectKind: "share_daily", objectId: "sub/1", payload: { role: "buyer", reason, overflowLimitUsd } };
+      assert.equal(notificationHref(notice), "/share-market/?view=mine&daily=sub%2F1&adjust=overflow");
+    }
   }
   for (const eventKind of ["share_daily_renewal", "share_daily_renewal_short", "share_daily_paused"]) {
     assert.equal(notificationHref({ ...item, eventKind, objectKind: "share_daily", objectId: "sds_1", payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1");

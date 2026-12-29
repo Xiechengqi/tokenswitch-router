@@ -193,27 +193,156 @@ fn an_outage_dated_before_the_last_recovery_notice_is_still_announced() {
     assert_eq!(payload(&c, "ann", BACK)["downMs"], 2 * WAIT);
 }
 
+fn block_account(c: &Connection, until: Option<i64>) {
+    let runtime = json!({"codex":{"app":"codex","kind":"official","quotaBlocked":true,
+        "quota":{"status":"ok","blockedUntil":until.map(|at|time(at).unwrap())}}});
+    c.execute(
+        "UPDATE shares SET app_runtimes_json=?1",
+        params![runtime.to_string()],
+    )
+    .unwrap();
+}
+
 #[test]
-fn offline_notices_report_only_the_limit_authorized_for_outages() {
+fn account_continuation_needs_a_current_block_and_an_open_interval() {
+    let (c, _) = market();
+    let limit = |ts| {
+        limits::account_limit_tx(&c, SHARE, ts)
+            .unwrap()
+            .filter(|l| l.interrupted)
+    };
+    block_account(&c, Some(T + HOUR_MS));
+    assert!(limit(T).is_none());
+    stop(&c, T, "share_offline");
+    assert_eq!(limit(T).unwrap().reset, Some(T + HOUR_MS));
+    assert!(limit(T + HOUR_MS).is_none());
+    assert!(limit(T + HOUR_MS + 1).is_none());
+    block_account(&c, None);
+    assert_eq!(limit(T).unwrap().reset, None);
+    recover(&c, T + 1);
+    assert!(limit(T + 2).is_none());
+    stop(&c, T + 3, "share_tokens_exhausted");
+    c.execute("UPDATE shares SET token_limit=1,tokens_used=1", [])
+        .unwrap();
+    assert!(limit(T + 4).is_none());
+    c.execute(
+        "UPDATE shares SET token_limit=-1,app_runtimes_json='{}'",
+        [],
+    )
+    .unwrap();
+    assert!(limit(T + 4).is_none());
+    let runtime = json!({"codex":{"app":"codex","kind":"official","quotaBlocked":true,
+        "quota":{"status":"ok","queriedAt":T,"tiers":[{"label":"5h","utilization":100,
+        "resetsAt":time(T+5).unwrap()}]}}});
+    c.execute(
+        "UPDATE shares SET app_runtimes_json=?1",
+        params![runtime.to_string()],
+    )
+    .unwrap();
+    assert_eq!(limit(T + 4).unwrap().reset, Some(T + 5));
+    assert!(limit(T + 6).is_none());
+}
+
+#[test]
+fn account_consent_is_separate_preserved_on_edit_and_rechecked_at_purchase() {
     use crate::token_market::{KeyVault, overflow};
     let (c, offer) = market();
+    let who = buyer("ann");
+    let id = subscribed(&c, &who, &offer, 30, T);
+    let vault = KeyVault::for_test();
     c.execute("UPDATE token_market_settings SET enabled=1", [])
         .unwrap();
-    for name in ["ann", "bob"] {
-        let id = subscribed(&c, &buyer(name), &offer, 30, T);
-        let input = serde_json::from_value(json!({"limitUsd":3, "revision":0,
-            "acceptPaidThirdParty":true, "outage":name=="ann"}))
+    let configure = |v| {
+        overflow::configure_tx(
+            &c,
+            &vault,
+            "ann",
+            &id,
+            sub(&c, &id).unwrap().overflow_key.as_deref(),
+            serde_json::from_value(v).unwrap(),
+            T,
+        )
+        .unwrap()
+    };
+    let get = || {
+        usage::overflow_tx(&c, SHARE, "ann", &who.email, usage::Reason::Account, T)
+            .unwrap()
+            .grant
+    };
+    assert!(!sub(&c, &id).unwrap().overflow_account);
+    configure(json!({"limitUsd":3,"revision":0,"acceptPaidThirdParty":true}));
+    assert!(sub(&c, &id).unwrap().overflow_outage);
+    assert!(!sub(&c, &id).unwrap().overflow_account);
+    block_account(&c, None);
+    stop(&c, T, "quota_blocked");
+    assert!(get().is_none());
+    configure(json!({"limitUsd":3,"revision":1,"account":true}));
+    let grant = get().unwrap();
+    configure(json!({"limitUsd":5,"revision":2,"outage":false}));
+    assert_eq!(get().unwrap().key, grant.key);
+    let quota = usage::overflow_tx(&c, SHARE, "ann", &who.email, usage::Reason::Quota, T)
+        .unwrap()
+        .grant
         .unwrap();
-        overflow::configure_tx(&c, &KeyVault::for_test(), name, &id, None, input, T).unwrap();
-        assert_eq!(
-            views::overflow(&c, &sub(&c, &id).unwrap(), T).unwrap()["outage"],
-            name == "ann"
-        );
+    assert_eq!(quota.key, grant.key);
+    recover(&c, T + 1);
+    c.execute("UPDATE shares SET app_runtimes_json='{}'", [])
+        .unwrap();
+    assert!(get().is_none());
+    grant.verify(&c, T + 2).unwrap();
+    configure(json!({"limitUsd":5,"revision":3,"account":false}));
+    assert!(grant.verify(&c, T + 3).is_err());
+    configure(json!({"limitUsd":5,"revision":4,"account":true,"outage":true}));
+    overflow::revoke_tx(&c, "ann", &grant.key, T + 4).unwrap();
+    let s = sub(&c, &id).unwrap();
+    assert!(!s.overflow_account && !s.overflow_outage && s.overflow_key.is_none());
+    assert!(grant.verify(&c, T + 5).is_err());
+}
+
+#[test]
+fn notices_only_report_the_limit_authorized_for_the_current_cause() {
+    use crate::token_market::{KeyVault, overflow};
+    for account in [false, true] {
+        let (c, offer) = market();
+        user(&c, "cat", T);
+        fund(&c, "cat", 1000);
+        subscribed(&c, &buyer("cat"), &offer, 30, T);
+        c.execute("UPDATE token_market_settings SET enabled=1", [])
+            .unwrap();
+        for name in ["ann", "bob"] {
+            let id = subscribed(&c, &buyer(name), &offer, 30, T);
+            let input = serde_json::from_value(json!({"limitUsd":3, "revision":0,
+            "acceptPaidThirdParty":true, "outage":name=="ann", "account":name=="bob"}))
+            .unwrap();
+            overflow::configure_tx(&c, &KeyVault::for_test(), name, &id, None, input, T).unwrap();
+            assert_eq!(
+                views::overflow(&c, &sub(&c, &id).unwrap(), T).unwrap()["outage"],
+                name == "ann"
+            );
+        }
+        stop(&c, T, "share_offline");
+        if account {
+            block_account(&c, Some(T + HOUR_MS));
+        }
+        sweep(&c, T + WAIT);
+        for name in ["ann", "bob", "cat"] {
+            let p = payload(&c, name, DOWN);
+            let enabled = if account {
+                name == "bob"
+            } else {
+                name == "ann"
+            };
+            assert_eq!(p["overflowLimitUsd"], if enabled { 3 } else { 0 });
+            assert_eq!(p["reason"], if account { "quota" } else { "offline" });
+            let view = &views::mine(&c, &buyer(name), T + WAIT).unwrap()["items"][0];
+            assert_eq!(view["overflow"]["accountLimited"], account);
+            assert_eq!(view["overflow"]["account"], name == "bob");
+            if account {
+                assert_eq!(view["outageResetMs"], T + HOUR_MS);
+                assert_eq!(p["outageResetMs"], T + HOUR_MS);
+            }
+        }
     }
-    stop(&c, T, "share_offline");
-    sweep(&c, T + WAIT);
-    assert_eq!(payload(&c, "ann", DOWN)["overflowLimitUsd"], 3);
-    assert_eq!(payload(&c, "bob", DOWN)["overflowLimitUsd"], 0);
 }
 
 #[test]

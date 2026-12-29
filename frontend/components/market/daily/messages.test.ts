@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, messages } from "@/lib/i18n-all";
-import { accessMessage, changeText, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage } from "./messages";
+import { accessMessage, changeText, continuationMessage, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage } from "./messages";
 import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -148,6 +148,39 @@ test("seller disconnect notices distinguish quota-only and outage consent", () =
   assert.match(outageMessage("share_daily_down", p, zh)!.detail, /打开按量继续，断线时程序不停/);
   assert.match(outageMessage("share_daily_down", p, en)!.detail, /Turn on pay-as-you-go/);
   assert.doesNotMatch(outageMessage("share_daily_back", p, zh)!.detail, /按量继续/);
+});
+
+test("account limit cards and notices show the recovery, refund and actual consent in both languages", () => {
+  const s = { ...active, outageResetMs: 8, overflow: { accountLimited: true, revision: 1, limitUsd: 3, spentUnits: "8640000" } };
+  for (const locale of ["zh-CN", "en"] as const) {
+    const cn = locale === "zh-CN";
+    const w = cn ? zh : en;
+    const at = (ms: number) => `${ms}:00 UTC`;
+    const t: Parameters<typeof continuationMessage>[2] = (key, values) => interpolate(messages[locale][key], values);
+    for (const [state, expected] of [
+      ["running", cn ? /正在按量继续.*\$1.*\$3/ : /Paying as you go.*\$1.*\$3/],
+      ["off", cn ? /请求会失败/ : /Requests will fail/],
+      ["limit", cn ? /按量已达上限/ : /spending limit reached/],
+      ["balance", cn ? /余额不足/ : /Balance too low/],
+      ["unsold", cn ? /暂无货源/ : /No supplier/],
+    ] as const) {
+      const card = continuationMessage(s, state, t, w, at);
+      assert.match(card.title, cn ? /卖家账号的官方限额用完/ : /official limit/);
+      assert.match(card.title, expected);
+      assert.match(card.detail, cn ? /预计 8:00 UTC 恢复。停用期间按时长退款/ : /resume at 8:00 UTC.*refunded/);
+      const unknown = continuationMessage({ ...s, outageResetMs: null }, state, t, w, at);
+      assert.doesNotMatch(unknown.detail, /预计|resume|UTC/);
+    }
+    for (const overflowLimitUsd of [3, 0]) {
+      const p = { role: "buyer", share: "studio", reason: "quota", overflowLimitUsd, outageResetMs: 8 };
+      const notice = outageMessage("share_daily_down", p, w, at)!;
+      assert.match(notice.title, cn ? /studio 卖家账号的限额用完/ : /studio.*official limit/);
+      assert.match(notice.detail, /8:00 UTC/);
+      assert.doesNotMatch(notice.detail, /离线|断线|offline|reconnect/);
+      assert.match(notice.detail, overflowLimitUsd ? /\$3/ : cn ? /打开按量继续，程序不停/ : /Turn on pay-as-you-go/);
+      assert.doesNotMatch(outageMessage("share_daily_down", { ...p, outageResetMs: null }, w, at)!.detail, /预计|resume at|8:00/);
+    }
+  }
 });
 
 test("what is down comes first and the rest keeps its order", () => {

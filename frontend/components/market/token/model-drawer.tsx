@@ -33,6 +33,7 @@ import { apiNames } from "./endpoints";
 import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
 import { estimate100M, priceBadge } from "./pricing";
 import { firstToken, outputRate, seconds } from "./speed";
+import { marketSearchText } from "./setup";
 import { SetupGuide } from "./setup-guide";
 import { TrialPane } from "./trial";
 
@@ -591,12 +592,7 @@ export function ModelDrawer({
                           "Claude Messages (subscription or API key), OpenAI Responses and Chat (API key only), and the Gemini API can read PDFs. Other sources skip the PDF and tell the model it hasn’t seen the file.",
                         )}
                       </li>
-                      <li>
-                        {w(
-                          "联网搜索、生成图片等托管工具会被移除，其余照常执行。",
-                          "Hosted tools such as web search and image generation are removed. The rest runs as usual.",
-                        )}
-                      </li>
+                      <li>{marketSearchText(w).details}</li>
                       <li>
                         {w(
                           "每次请发送完整上下文，不支持 previous_response_id。",

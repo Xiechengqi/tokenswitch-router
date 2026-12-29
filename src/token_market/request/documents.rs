@@ -562,8 +562,22 @@ mod tests {
             }),
         )
         .unwrap_err();
+        assert_eq!(error.code(), Some("token_market_search_unavailable"));
+    }
+
+    #[test]
+    fn other_forced_hosted_tools_still_name_the_unsupported_tool() {
+        let error = read(
+            "/messages",
+            json!({"model":"m","max_tokens":100,
+                "messages":[{"role":"user","content":"fetch it"}],
+                "tools":[{"type":"web_fetch_20250910","name":"web_fetch"}],
+                "tool_choice":{"type":"tool","name":"web_fetch"}
+            }),
+        )
+        .unwrap_err();
         assert_eq!(error.code(), Some("token_market_unsupported"));
-        assert!(error.to_string().contains("the hosted tool `web_search`"));
+        assert!(error.to_string().contains("the hosted tool `web_fetch`"));
     }
 
     fn compressed(objects: &[u8]) -> Vec<u8> {

@@ -8,26 +8,28 @@ import { modelName } from "../token/model-groups";
 import { priceBadge } from "../token/pricing";
 import { KeyConsent } from "../token/trial";
 import { choice, chosen, daily, label, Notice, other, sub, useTask, useWords } from "./common";
-import { outageDefault, overflowLimit, overflowPrices, unsoldModels, type Subscription } from "./model";
+import { continuationReason, outageDefault, overflowLimit, overflowPrices, unsoldModels, type Subscription } from "./model";
 
 export function OverflowSettings({ s, close, done }: { s: Subscription; close: () => void; done: () => void }) {
   const { t } = useLocaleText();
   const w = useWords();
   const { busy, run, error } = useTask();
   const [saved] = React.useState(s.overflow!);
-  const [enabled, enable] = React.useState(!!saved.limitUsd || (s.outage && s.outageReason === "offline"));
+  const [enabled, enable] = React.useState(!!saved.limitUsd || !!continuationReason(s));
   const [outage, setOutage] = React.useState(outageDefault(saved));
+  const [account, setAccount] = React.useState(outageDefault(saved, "account"));
   const [amount, setAmount] = React.useState(String(saved.limitUsd ?? 5));
   const [consent, agree] = React.useState(false);
   const limit = enabled ? overflowLimit(amount) : null;
-  const dirty = (saved.limitUsd ?? null) !== limit || enabled !== !!saved.limitUsd || (enabled && outage !== outageDefault(saved));
+  const dirty = (saved.limitUsd ?? null) !== limit || enabled !== !!saved.limitUsd
+    || (enabled && (outage !== outageDefault(saved) || account !== outageDefault(saved, "account")));
   const creating = enabled && !saved.limitUsd;
   const market = useData<Catalog>("models");
   const unsold = unsoldModels(s.models, market.data?.models);
   const prices = overflowPrices(s.models, market.data?.models);
   const save = () => run(async () => {
     await daily(`me/subscriptions/${s.id}/overflow`, "PUT", {
-      limitUsd: limit, outage, revision: saved.revision, acceptPaidThirdParty: consent,
+      limitUsd: limit, outage, account, revision: saved.revision, acceptPaidThirdParty: consent,
     });
     done();
   });
@@ -54,6 +56,10 @@ export function OverflowSettings({ s, close, done }: { s: Subscription; close: (
           <input type="checkbox" className="size-4 shrink-0 border-input" disabled={busy} checked={outage} onChange={(e) => setOutage(e.target.checked)} />
           {t("shareMarket.overflow.outage")}
         </label>
+        <label className="flex min-h-9 cursor-pointer items-center gap-2 text-sm text-slate-900">
+          <input type="checkbox" className="size-4 shrink-0 border-input" disabled={busy} checked={account} onChange={(e) => setAccount(e.target.checked)} />
+          {t("shareMarket.overflow.account")}
+        </label>
         <div className="grid gap-2">
           <span className={label}>{t("shareMarket.overflow.limit")}</span>
           <div className="flex flex-wrap items-center gap-2">
@@ -66,7 +72,7 @@ export function OverflowSettings({ s, close, done }: { s: Subscription; close: (
             </label>
           </div>
           {!limit && <p className="text-xs text-rose-800">{t("shareMarket.overflow.invalid")}</p>}
-          <p className={sub}>{t(outage ? "shareMarket.overflow.shared" : "shareMarket.overflow.reset")}</p>
+          <p className={sub}>{t(outage || account ? "shareMarket.overflow.shared" : "shareMarket.overflow.reset")}</p>
         </div>
         {creating && <KeyConsent consent={consent} agree={agree} busy={busy} />}
       </>}

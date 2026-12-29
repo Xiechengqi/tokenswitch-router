@@ -1273,7 +1273,12 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
     let template = &COPY[match (seller, back) {
         (true, false) => "providerDown",
         (true, true) => "providerBack",
-        (false, false) if p["overflowLimitUsd"].is_number() => "buyerOffline",
+        (false, false) if p["overflowLimitUsd"].is_number() && p["reason"] == "quota" => {
+            "buyerLimit"
+        }
+        (false, false) if p["overflowLimitUsd"].is_number() && p["reason"] == "offline" => {
+            "buyerOffline"
+        }
         (false, false) => "buyerDown",
         (false, true) => "buyerBack",
     }];
@@ -1298,14 +1303,25 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 "The seller's Client is offline"
             }
         } else {
-            COPY["buyer"][reason][lang]
+            let label = if reason == "quota" && p["overflowLimitUsd"].is_number() {
+                "official"
+            } else {
+                reason
+            };
+            COPY["buyer"][label][lang]
                 .as_str()
                 .unwrap_or_else(|| COPY["buyer"]["account"][lang].as_str().unwrap())
         };
         let mut label = label.to_owned();
         let overflow = |item: &Value| {
             let limit = item["overflowLimitUsd"].as_i64()?;
-            let key = if limit > 0 { "continue" } else { "enable" };
+            let key = match (item["reason"].as_str()?, limit > 0) {
+                ("quota", true) => "continueLimit",
+                ("quota", false) => "enableLimit",
+                ("offline", true) => "continue",
+                ("offline", false) => "enable",
+                _ => return None,
+            };
             Some(
                 COPY[key][lang]
                     .as_str()?
@@ -1316,25 +1332,27 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
             .as_str()
             .unwrap_or_else(|| listing_copy(&json!({"reason": cause["listing"]}), lang))
             .to_owned();
-        if items
+        let recovery = |at: DateTime<Utc>| {
+            COPY["quotaRecovery"][lang].as_str().unwrap().replace(
+                "{at}",
+                &at.format(if zh {
+                    "%-m月%-d日 %H:%M UTC"
+                } else {
+                    "%b %-d %H:%M UTC"
+                })
+                .to_string(),
+            )
+        };
+        let same_reset = items
             .iter()
-            .all(|v| v["outageResetMs"] == p["outageResetMs"])
+            .all(|v| v["outageResetMs"] == p["outageResetMs"]);
+        if same_reset
             && let Some(at) = p["outageResetMs"]
                 .as_i64()
                 .and_then(DateTime::from_timestamp_millis)
         {
             if !seller && !back && reason == "quota" {
-                label.push_str(
-                    &COPY["quotaRecovery"][lang].as_str().unwrap().replace(
-                        "{at}",
-                        &at.format(if zh {
-                            "%-m月%-d日 %H:%M UTC"
-                        } else {
-                            "%b %-d %H:%M UTC"
-                        })
-                        .to_string(),
-                    ),
-                );
+                label.push_str(&recovery(at));
             } else if seller {
                 action.push_str(
                     &at.format(if zh {
@@ -1354,6 +1372,10 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
         }
         if !items.is_empty() {
             let n = items.len();
+            let mixed = !seller && !back && items.iter().any(|v| v["reason"] != p["reason"]);
+            if mixed {
+                label = COPY["buyer"]["account"][lang].as_str().unwrap().into();
+            }
             let list = daily_list(items, zh, |v| {
                 let share = daily_share(v);
                 if seller && !back {
@@ -1367,7 +1389,25 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                     && !back
                     && let Some(message) = overflow(v)
                 {
-                    format!("{share} · {message}")
+                    let mut text = share.to_owned();
+                    if mixed {
+                        let cause = if v["reason"] == "quota" {
+                            "official"
+                        } else {
+                            "offline"
+                        };
+                        text.push_str(" · ");
+                        text.push_str(COPY["buyer"][cause][lang].as_str().unwrap());
+                    }
+                    if (!same_reset || mixed)
+                        && v["reason"] == "quota"
+                        && let Some(at) = v["outageResetMs"]
+                            .as_i64()
+                            .and_then(DateTime::from_timestamp_millis)
+                    {
+                        text.push_str(&recovery(at));
+                    }
+                    format!("{text} · {message}")
                 } else {
                     share.to_owned()
                 }

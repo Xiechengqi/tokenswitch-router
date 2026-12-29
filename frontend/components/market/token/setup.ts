@@ -1,7 +1,17 @@
-import type { Api } from "./common";
+import type { Api, Words } from "./common";
 import { AGENT_ACCESS_API_KEY_ENV, codexAccessConfig } from "../../../lib/agent-access";
 import type { ShareProviderModelPolicy } from "../../../lib/types";
 import { samplePath, sampleRequest } from "./endpoints";
+
+export function marketSearchText(w: Words) {
+  return {
+    notice: w("暂不支持联网搜索。", "Web search is currently unavailable."),
+    details: w(
+      "暂不支持联网搜索，只为搜索的请求会被拒绝，不收费。其他请求照常执行，搜索、图片生成等托管工具会被移除。",
+      "Web search is not available: requests that only search are refused at no charge. Everything else runs as usual, without hosted tools such as search and image generation.",
+    ),
+  };
+}
 
 /** What the buyer connects. `other` lists the values any other client asks for. */
 export type Tool = "claude" | "codex" | "gemini" | "curl" | "other";
@@ -94,6 +104,7 @@ export function setupSteps(
       const keyName = share ? AGENT_ACCESS_API_KEY_ENV : "TOKEN_MARKET_KEY";
       const provider = share ? codexAccessConfig(baseUrl + "/v1", responsesWebsocket, allowWebSearch) : [
         'model_provider = "tokenswitch"',
+        'web_search = "disabled"',
         "",
         "[model_providers.tokenswitch]",
         'name = "TokenSwitch"',

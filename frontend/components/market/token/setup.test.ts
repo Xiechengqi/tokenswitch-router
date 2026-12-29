@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apiOf, firstApi, pasteSteps, policyModels, setupSteps, toolOf, toolsFor } from "./setup";
+import { apiOf, firstApi, marketSearchText, pasteSteps, policyModels, setupSteps, toolOf, toolsFor } from "./setup";
 
 const target = { baseUrl: "https://token.example.org", model: "m-1", key: "tm_live_x", api: "messages" as const };
 
@@ -126,13 +126,22 @@ test("commands show only a mask and copy the full key, or a placeholder on a leg
   }
 });
 
-test("Token Market default commands stay byte for byte identical", () => {
+test("Token Market explains search refusals and local tools in both languages", () => {
+  const zh = marketSearchText((text) => text);
+  const en = marketSearchText((_, text) => text);
+  assert.equal(zh.notice, "暂不支持联网搜索。");
+  assert.equal(en.notice, "Web search is currently unavailable.");
+  assert.match(zh.details, /只为搜索的请求会被拒绝，不收费。其他请求照常执行/);
+  assert.match(en.details, /only search are refused at no charge.*runs as usual/);
+});
+
+test("Token Market commands disable Codex web search above the provider table", () => {
   const code = (tool: "claude" | "codex" | "gemini" | "curl") => setupSteps(tool, target).map((s) => s.code);
   assert.deepEqual(code("claude"), [
     "export ANTHROPIC_BASE_URL='https://token.example.org'\nexport ANTHROPIC_AUTH_TOKEN='tm_live_x'\nexport ANTHROPIC_MODEL='m-1'\nexport ANTHROPIC_DEFAULT_HAIKU_MODEL='m-1'\nclaude",
   ]);
   assert.deepEqual(code("codex"), [
-    'model = "m-1"\nmodel_provider = "tokenswitch"\n\n[model_providers.tokenswitch]\nname = "TokenSwitch"\nbase_url = "https://token.example.org/v1"\nenv_key = "TOKEN_MARKET_KEY"\nwire_api = "responses"',
+    'model = "m-1"\nmodel_provider = "tokenswitch"\nweb_search = "disabled"\n\n[model_providers.tokenswitch]\nname = "TokenSwitch"\nbase_url = "https://token.example.org/v1"\nenv_key = "TOKEN_MARKET_KEY"\nwire_api = "responses"',
     "export TOKEN_MARKET_KEY='tm_live_x'\ncodex",
   ]);
   assert.deepEqual(code("gemini"), [

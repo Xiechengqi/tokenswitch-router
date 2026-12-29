@@ -77,6 +77,7 @@ pub(super) fn read(m: &mut Map<String, Value>, r: &mut Reader) -> Result<Head> {
     if let Some(v) = m.get_mut("tools") {
         tools(v, r)?
     }
+    r.check_search(m)?;
     if let Some(v) = m.get_mut("tool_choice") {
         if !matches!(v["type"].as_str(), Some("auto" | "any" | "none" | "tool")) {
             return Err(unsupported("this `tool_choice`"));
