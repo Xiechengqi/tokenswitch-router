@@ -3241,6 +3241,7 @@ export type MessageKey =
   | "gateway.why.next"
   | "gateway.why.noAccess"
   | "gateway.why.noResponse"
+  | "gateway.why.no_model"
   | "gateway.why.notRecognized"
   | "gateway.why.observed"
   | "gateway.why.openRule"

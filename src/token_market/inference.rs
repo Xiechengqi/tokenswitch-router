@@ -1601,11 +1601,7 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
     {
         return verdict(effect, reason, true, after);
     }
-    if status == 400
-        && document["detail"].as_str().is_some_and(|s| {
-            s.ends_with("model is not supported when using Codex with a ChatGPT account.")
-        })
-    {
+    if crate::models::is_codex_model_denied(status, &document) {
         return verdict(Effect::Denied, "model_denied", true, 0);
     }
     let raw_code = failure::code(&document);

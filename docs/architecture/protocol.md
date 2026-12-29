@@ -531,7 +531,7 @@ Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POS
 
 当前安装的健康检查成功且只返回一个 `x-tokenswitch-internal-responses-session: v1` 时，才向该物理隧道发送可选的 `responsesSession`。V2 的签名覆盖连接号、路由代次、递增轮号及可选的 `interruptRequest`，沿用原来的身份、目标、时效、请求号和正文摘要。未协商时省略整个字段。外部请求不能用头部授予能力。旧服务器仍可处理完整请求。要升级现有安装，先升级 Client，再升级 Router 并完成隧道协商。
 
-直连和统一入口都在每轮复核授权。使用上轮 ID 的增量只允许原 Share、安装和路由代次。统一入口在新连接的首轮无法确认旧 ID 归属，直接返回 409。直连可以向握手时已确定的 Share 请求校验。其他 ID、模型变更或目标消失时返回 409，调用者应去掉父 ID，发送完整历史。未携带父 ID 的新链可以重新选路。已经派发的 WebSocket 轮次即使首事件之前遇到 502、超时或断线，也不自动转投另一 Share。上游可能已经产生用量，先核对请求记录。
+直连和统一入口都在每轮复核授权。使用上轮 ID 的增量只允许原 Share、安装和路由代次。统一入口在新连接的首轮无法确认旧 ID 归属，直接返回 409。直连可以向握手时已确定的 Share 请求校验。其他 ID、模型变更或目标消失时返回 409，调用者应去掉父 ID，发送完整历史。未携带父 ID 的新链可以重新选路。统一入口派发一轮后，只有无上文且 Client 在开始回答前用 HTTP 明确拒绝该模型时，才可换同一队列的下一份 Share（见 9.2「没有这个模型」）。带上文的续接始终留在原目标。首事件之前遇到 502、超时或断线，以及流中报错，都不换目标、不重放。上游可能已经产生用量，先核对请求记录。
 
 `response.cancel` 可省略 ID，携带时必须匹配活动响应。`response.interrupt` 只接受该响应 ID 和 `mode=discard_partial_items`。Router 通过签名的 `POST /_share-router/responses/interrupt` 在原 Client 上定位同一轮。请求正文只包含 `response_id`，控制操作使用新的请求号，`interruptRequest` 指向生成请求号。控制通道只转发真实确认，生成终态仍从原 SSE 传递。不支持时返回 `interrupt_not_supported`，确认丢失返回 `interrupt_acknowledgement_missing`。不能据此认定上游停止或免费。当前仍为单流，不开放 steer。
 
@@ -1161,7 +1161,18 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 无论命中哪一级，转发给 Share 的模型名**恒等于**客户端请求的模型名——Router 不改写请求体中的 `model`，由目标 Share 自行决定固定上游或继续透传。除用户显式写入的 `*` 记录外，绝不做模型改写、系统推断的默认 Share、按在线状态选 Share、前缀/后缀/正则/大小写不敏感匹配。`*` 命中的请求与精确命中走完全相同的 Share 存在性、App 开启状态、用户 ACL 与活动路由校验，同样 fail closed。找到映射后仍在当前数据库快照中对队列里每个目标重新检查 Share 存在性、App 开启状态和用户 ACL，转发前再确认该目标 Share ID 的活动内存路由，最后把请求交给既有 `proxy_handler`（队列语义见下文“候选切换”）。后者会再次执行 Share edge ACL、并发、请求体限制、IngressContext、流式生命周期和响应清洗。
 
-**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。
+**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。实际转发收到 2xx 响应头就锁定 Share。此后即使回答失败也不中途切换、不拼接、不重放。2xx 正文结果只影响之后的请求，不计入熔断，也不改变探测和重置。
+
+**没有这个模型**——统一网关实际转发推理请求后，只有 HTTP 400、403、404、422 且符合以下任一条件，才判为这份 Share 没有请求的模型。审核等请求级拒绝、额度用完和内置工具被拒仍按原规则处理。
+
+- `error.code`、顶层 `code`、`error.subreason` 或 `x-tokenswitch-error-code` 等于 `invalid_model`、`model_not_found`、`model_not_supported`、`model_access_denied`、`model_not_in_accessible_catalog` 之一，且 `error.param` 缺省、为 `null` 或为 `model`。
+- 400 的 `detail` 以 `model is not supported when using Codex with a ChatGPT account.` 结尾。
+- 404 的 `error.type` 为 `not_found_error`，且 `error.message` 以 `model:` 开头。
+- 404 的 `error.status` 为 `NOT_FOUND`，且 `error.message` 以 `models/` 开头并包含 `is not found for API version`。
+
+只读取没有 `Content-Encoding` 的 JSON 正文，最多 64 KiB，最多等 1 秒。超限、超时或读取出错时放弃判断，保留已读内容、错误和剩余流。其他文字不参与匹配。未命中时沿用原处理，普通 400、404、422 不换，普通 403 仍可换。
+
+命中后只在当前精确规则或「其余模型」规则的队列里继续，沿用切换时限和候选检查。即使是 403，账号和规则两级熔断也都记中性，不因此排后。会话照常固定到接手成功的 Share。没有可用备选时，最后一次实际响应的状态码、响应头和正文原样返回。
 
 **额度用完**——HTTP 403 只有一个 `x-tokenswitch-error-code` 且值为 `value_quota_exhausted`，同时 `x-tokenswitch-upstream-sent` 缺省或为 `0` 时，照常尝试下一份 Share，账号和规则两级熔断均记中性。其他 403、429 和账号限额仍按原规则处理。仅当其他 Share 都未能接手时才尝试已获授权的按量继续。
 
@@ -1183,7 +1194,7 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 - **到期试一次**只用于没有回应。到期后第一个实际发给该 Share 的请求占用试用机会，时长等于该次响应头等待时间，其间其他请求先用别的。占用到时自动失效，取消或断开无须释放。收到任何响应头就清除记录，之后的 2xx 正文按没答完的规则重新计算。计算 Token 数的请求既不占用试用机会，也不清除记录。超时前发出的请求即使迟到成功也不能清除记录。再次等满仍没有回应就重新排后。WebSocket 发出后不重发，新一轮按新顺序选，带上文的续接留在原目标。
 - 两种原因首次排后均为 5 分钟，期间迟到的失败不续时。到期后再次发生，依次排后 10、20、30 分钟，最长 30 分钟。到期后一小时内没有新的结果就忘记这次退避。状态仅在当前进程保存，最多 16384 项，定期清理，重启清空。保存规则时同步移除已删除的规则和目标。`saved_route` 测试沿用同一流程。
 
-**切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。收到不可继续切换的响应头（包括 2xx）即锁定目标，不等待首个正文 byte；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
+**切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。除上述判断模型拒绝所需的有限读取外，收到不可切换的响应头（包括 2xx）即锁定目标，不等待首个正文字节；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
 实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
@@ -1334,6 +1345,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - 落点：`targetShareId`、`position`、`continuedSearch`，以及 `attempts`（与 `/test` saved_route 结构相同，最多 6 项）。
 - `attempts[].reason` 可选。Router 等待响应头超时为 `no_response`，保留 `statusCode: 504`，计入该 Share 的失败数。请求页按这一步的 `durationMs` 显示等待秒数。非流式请求和缩短等待的尝试也标明原因，Client 或上游返回的 504 不标记。
 - `quota` 表示额度用完（403），`tools` 表示不提供请求里的内置工具，`rejected` 表示上游拒绝了请求本身，`own_limit` 表示用户同时发出的请求已达上限。这四种尝试和状态码为 400、413、422 的尝试均不计入 Share 失败数。原因不明时省略 `reason`，旧记录仍可按状态码判断。
+- `no_model` 表示没有这个模型，最后一次尝试也标明。请求页和测试抽屉仅在后面还有尝试时加「，换下一个」。这次尝试不计入 Share 失败数。仅因此切换后成功的请求不出现在「只看有失败的」中，整条请求最终失败时仍显示。
 - `busy` 表示正忙、没有空位。收到正忙响应（`outcome: "response"`）算 Share 失败。排队后仍未发出（`outcome: "busy"`）可带 `own_limit` 或 `busy`，和其他跳过项一样，不计入 Share 的转发数和失败数。
 - 耗时：`headersMs`（到最终响应头）、`durationMs`（到正文结束）。
 
