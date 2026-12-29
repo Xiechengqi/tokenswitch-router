@@ -158,7 +158,7 @@ test("password update can retry normal token rotation within the same login", as
   });
 });
 
-test("password updates send only two-field form data and its version, never an old password", async () => {
+test("recent email logins send only the new password and version", async () => {
   await withAuthEnvironment(async () => {
     globalThis.fetch = async (_url, options) => {
       assert.deepEqual(JSON.parse(String(options?.body)), {
@@ -283,6 +283,8 @@ test("email requests and verification preserve the API code, message and cooldow
 type Field = {
   children?: React.ReactNode;
   name?: string;
+  label?: string;
+  isDisabled?: boolean;
   type?: string;
   role?: string;
   value?: string;
@@ -301,6 +303,9 @@ async function withoutHeroUi<T>(load: () => Promise<T>): Promise<T> {
   const original = loader._load;
   const parts = Object.fromEntries(["Alert", "Button", "Form", "Input", "InputOTP", "Modal", "REGEXP_ONLY_DIGITS"]
     .map((name) => [name, Object.assign(() => null, { Group: () => null, Slot: () => null })]));
+  Object.assign(parts.Modal, Object.fromEntries(
+    ["Backdrop", "Container", "Dialog", "CloseTrigger", "Header", "Heading", "Body", "Footer"].map((part) => [part, () => null]),
+  ));
   loader._load = function (request, ...rest) {
     return request === "@heroui/react" ? parts : original.call(this, request, ...rest);
   };
@@ -312,7 +317,7 @@ async function withoutHeroUi<T>(load: () => Promise<T>): Promise<T> {
 }
 
 /** Runs a page's own handlers without mounting a browser or rendering HeroUI internals. */
-function formHarness(ctx: TestContext, render: () => React.ReactNode, state: unknown[] = []) {
+function formHarness(ctx: TestContext, render: () => React.ReactNode, state: unknown[] = [], context: object = {}) {
   const refs: { current: unknown }[] = [];
   let index = 0;
   let refIndex = 0;
@@ -326,6 +331,7 @@ function formHarness(ctx: TestContext, render: () => React.ReactNode, state: unk
   ctx.mock.method(React, "useSyncExternalStore", (_subscribe: unknown, snapshot: () => unknown) => snapshot());
   ctx.mock.method(React, "useRef", (current: unknown) => refs[refIndex++] ??= { current });
   ctx.mock.method(React, "useContext", () => ({
+    ...context,
     locale: "zh-CN",
     t: (key: keyof typeof zhCore, values?: MessageValues) => interpolate(zhCore[key], values),
   }));
@@ -442,4 +448,213 @@ test("the Client login page explains a failed code the same way", async (ctx) =>
     if (location) Object.defineProperty(globalThis, "location", location);
     else Reflect.deleteProperty(globalThis, "location");
   }
+});
+
+test("the Client login page says why a signed-in account cannot open it", async (ctx) => {
+  const { default: ClientLogin } = await withoutHeroUi(() => import("../app/client-login/page"));
+  const { loginContextKey } = await import("./password-auth");
+  const target = { installationId: "one", subdomain: "one", claim: false, password: false };
+  const state: unknown[] = [target, "form"];
+  const find = formHarness(ctx, ClientLogin, state);
+  const email = () => find((f) => f.type === "email");
+  const otp = () => find((f) => f.autoComplete === "one-time-code");
+  const submit = () => find((f) => !!f.onSubmit)!.onSubmit!({ preventDefault() {} });
+  const alert = () => find((f) => f.role === "alert")?.children;
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://router.example/client-login/") });
+  try {
+    await withAuthEnvironment(async (setState) => {
+      setState(testDevice());
+      // AuthProvider does this on the real page.
+      window.addEventListener("router-auth-changed", () => syncLoginRequests(readAuthState()));
+      const requests: string[] = [];
+      globalThis.fetch = async (url) => {
+        requests.push(String(url));
+        if (url === "/v1/auth/accounts") return Response.json({ accounts: [], revision: "1" });
+        if (url === "/v1/auth/email/request-code") return Response.json({ maskedDestination: "l***@example.test" });
+        if (url === "/v1/auth/email/verify-code") return Response.json({
+          user: { id: "me", email: "login@example.test" }, accessToken: "access", refreshToken: "refresh",
+          expiresAt: "2099-01-01T00:00:00Z", refreshExpiresAt: "2099-01-01T00:00:00Z",
+        });
+        return Response.json({ message: "forbidden" }, { status: 403 });
+      };
+      email()!.onChange!({ target: { value: "login@example.test" } });
+      submit();
+      await ctx.waitFor(() => assert.ok(otp()));
+      otp()!.onChange!({ target: { value: "123456" } });
+      submit();
+      await ctx.waitFor(() => assert.equal(alert(), zhCore["accounts.denied"]));
+      assert.deepEqual(requests.slice(-2), ["/v1/auth/client-activation", "/v1/auth/client-web-tickets"]);
+      assert.equal(otp(), undefined);
+      assert.ok(email());
+
+      // The account list replaces the form once it has loaded. The reason stays.
+      state[state.indexOf(target) + 5] = {
+        actor: loginContextKey(readAuthState()),
+        list: { revision: "2", accounts: [
+          { id: "me", email: "login@example.test", active: true, expired: false },
+          { id: "other", email: "other@example.test", active: false, expired: false },
+        ] },
+      };
+      assert.equal(email(), undefined);
+      assert.ok(find((f) => f.children === zhCore["accounts.client"]));
+      assert.equal(alert(), zhCore["accounts.denied"]);
+    });
+  } finally {
+    if (location) Object.defineProperty(globalThis, "location", location);
+    else Reflect.deleteProperty(globalThis, "location");
+  }
+});
+
+test("password proof failures send exactly one PUT without refreshing the session", async () => {
+  await withAuthEnvironment(async () => {
+    syncLoginRequests(initial);
+    const password = { currentPassword: "current" };
+    const otp = { emailCode: "123456", authDeviceId: "issued-to" };
+    for (const [code, status, proof] of [
+      ["password_proof_required", 403, undefined],
+      ["current_password_invalid", 403, password],
+      ["email_code_invalid", 403, otp],
+      ["email_code_expired", 403, otp],
+      ["email_code_attempts", 429, otp],
+      ["password_rate_limited", 429, password],
+    ] as const) {
+      const requests: string[] = [];
+      globalThis.fetch = async (url, init) => {
+        requests.push(String(url));
+        assert.equal(init?.method, "PUT");
+        assert.deepEqual(JSON.parse(String(init.body)), { newPassword: "second", expectedVersion: 3, ...proof });
+        return Response.json(code === "password_rate_limited" ? {} : { code }, { status });
+      };
+      await assert.rejects(updateLoginPassword("second", 3, proof), (err) => err instanceof AuthError && err.code === code);
+      assert.deepEqual(requests, ["/v1/auth/password"]);
+    }
+  });
+});
+
+async function passwordForm(ctx: TestContext, hasPassword: boolean, proofRequired?: boolean) {
+  const { PasswordDialog } = await withoutHeroUi(() => import("../components/auth/password-dialog"));
+  syncLoginRequests(initial);
+  const session = {
+    user: { id: "one", email: initial.email },
+    password: { hasPassword, version: 3, proofRequired },
+  };
+  const find = formHarness(ctx, () => PasswordDialog({ open: true, onOpenChange() {} }), [], {
+    session, refresh: async () => {},
+  });
+  const field = (label: string) => find((f) => f.label === label || f["aria-label"] === label);
+  const button = (label: string) => find((f) => !!f.onClick && React.Children.toArray(f.children).includes(label));
+  return {
+    field, button,
+    alert: () => find((f) => f.role === "alert")?.children,
+    fill() {
+      field("新密码")!.onChange!("second");
+      field("确认新密码")!.onChange!("second");
+    },
+    save: () => find((f) => !!f.onSubmit)!.onSubmit!({ preventDefault() {} }),
+  };
+}
+
+test("a recent email login needs only two fields and expiry keeps both new passwords", async (ctx) => {
+  const { field, button, alert, fill, save } = await passwordForm(ctx, true, false);
+  await withAuthEnvironment(async () => {
+    const updates: unknown[] = [];
+    globalThis.fetch = async (_url, options) => {
+      updates.push(JSON.parse(String(options?.body)));
+      return Response.json({ code: updates.length === 1 ? "password_proof_required" : "current_password_invalid" }, { status: 403 });
+    };
+    assert.equal(field("当前密码"), undefined);
+    assert.equal(button("发送验证码"), undefined);
+    fill();
+    save();
+    save();
+    await ctx.waitFor(() => assert.equal(alert(), zhCore["auth.password.proof"]));
+    assert.equal(field("当前密码")?.autoComplete, "current-password");
+    assert.equal(field("新密码")?.value, "second");
+    assert.equal(field("确认新密码")?.value, "second");
+    field("当前密码")!.onChange!("wrong");
+    save();
+    await ctx.waitFor(() => assert.equal(alert(), "当前密码不对。"));
+    assert.equal(field("当前密码")?.value, "");
+    assert.equal(field("新密码")?.value, "second");
+    assert.equal(field("确认新密码")?.value, "second");
+    assert.deepEqual(updates, [
+      { newPassword: "second", expectedVersion: 3 },
+      { newPassword: "second", expectedVersion: 3, currentPassword: "wrong" },
+    ]);
+  });
+});
+
+for (const hasPassword of [false, true]) {
+  test(`password dialog requires proof with hasPassword=${hasPassword} and handles mail failure`, async (ctx) => {
+    const { field, button, alert, save, fill } = await passwordForm(ctx, hasPassword, true);
+    await withAuthEnvironment(async (setState) => {
+      setState({ ...initial, ...testDevice() });
+      let sends = 0;
+      globalThis.fetch = async () => {
+        sends++;
+        return Response.json({ code: "email_code_unavailable" }, { status: 503 });
+      };
+      if (hasPassword) {
+        assert.equal(field("当前密码")?.autoComplete, "current-password");
+        assert.equal(button("发送验证码"), undefined);
+        button("忘记了？用邮箱验证码")!.onClick!();
+      }
+      assert.equal(field("当前密码"), undefined);
+      assert.equal(field("验证码"), undefined);
+      assert.equal(!!button("用当前密码"), hasPassword);
+      fill();
+      save();
+      assert.equal(sends, 0);
+      const send = button("发送验证码")!;
+      await Promise.all([send.onClick!(), send.onClick!()]);
+      assert.equal(sends, 1);
+      assert.equal(alert(), zhCore[hasPassword ? "auth.password.sendFailed" : "auth.password.setupSendFailed"]);
+      assert.equal(field("验证码"), undefined);
+      save();
+      assert.equal(sends, 1);
+      if (hasPassword) {
+        button("用当前密码")!.onClick!();
+        assert.ok(field("当前密码"));
+        assert.equal(alert(), undefined);
+      }
+      assert.equal(field("新密码")?.value, "second");
+    });
+  });
+}
+
+test("a missing flag requires proof and failed resend preserves the code and issuing device until save", async (ctx) => {
+  const { field, button, alert, fill, save } = await passwordForm(ctx, false);
+  await withAuthEnvironment(async (setState) => {
+    const identity = testDevice();
+    setState({ ...initial, ...identity });
+    const updates: unknown[] = [];
+    let sends = 0;
+    globalThis.fetch = async (url, options) => {
+      const body = JSON.parse(String(options?.body));
+      if (url === "/v1/auth/email/request-code") {
+        assert.equal(body.email, initial.email);
+        return ++sends === 1 ? Response.json({ maskedDestination: "o***@example.test" })
+          : Response.json({ code: "email_code_unavailable" }, { status: 503 });
+      }
+      updates.push(body);
+      return Response.json({ code: "email_code_invalid" }, { status: 403 });
+    };
+    fill();
+    await button("发送验证码")!.onClick!();
+    field("验证码")!.onChange!("123456");
+    setState({ ...initial, ...identity, authDeviceId: "different-device" });
+    await button("重新发送")!.onClick!();
+    assert.equal(alert(), zhCore["auth.emailCode.resendFailed"]);
+    assert.equal(field("验证码")?.value, "123456");
+    assert.equal(updates.length, 0);
+    save();
+    await ctx.waitFor(() => assert.equal(alert(), zhCore["auth.emailCode.invalid"]));
+    assert.deepEqual(updates, [
+      { newPassword: "second", expectedVersion: 3, authDeviceId: identity.authDeviceId, emailCode: "123456" },
+    ]);
+    assert.equal(field("验证码")?.value, "");
+    assert.equal(field("新密码")?.value, "second");
+    assert.equal(field("确认新密码")?.value, "second");
+  });
 });

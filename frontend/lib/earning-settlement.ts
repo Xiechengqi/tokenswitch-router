@@ -80,6 +80,7 @@ export function incomeText(locale: string, t: Translate) {
       return { date: date.format(new Date(day.day)), parts: parts.join(" · "), ...state(day) };
     },
     source({ kind, market }: MarketProviderIncomeDayItem) {
+      if (kind === "platform_cover") return t("market.platformCover");
       if (kind === "share_daily") return t("marketProviderFinance.shareDaily");
       if (kind === "token_order") return t("marketProviderFinance.tokenOrder");
       if (kind === "share_termination") return t("shareTermination.income");
@@ -87,6 +88,7 @@ export function incomeText(locale: string, t: Translate) {
       return [market && markets[market], t("clientTermination.serviceIncome")].filter(Boolean).join(" · ");
     },
     formula(item: MarketProviderIncomeDayItem, format: (raw: string) => string) {
+      if (item.kind === "platform_cover") return `+${format(item.netUnits)}`;
       return t(item.market === "token" ? "marketProviderFinance.tokenFormula" : "marketProviderFinance.itemFormula", {
         gross: format(item.grossUnits), refunds: format(item.refundedUnits), fee: format(item.commissionUnits), net: format(item.netUnits),
       });

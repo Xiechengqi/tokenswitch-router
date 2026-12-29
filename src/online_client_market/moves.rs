@@ -624,7 +624,7 @@ pub(super) async fn resume_due(s: &ServerState) {
     }
 }
 
-async fn drive(s: &ServerState, id: &str, mut data: Option<Bytes>) -> ResultOf<()> {
+pub(crate) async fn drive(s: &ServerState, id: &str, mut data: Option<Bytes>) -> ResultOf<()> {
     loop {
         let (job, old_ended, new_ended) = {
             let c = s.store.conn.lock().await;

@@ -32,6 +32,8 @@ import {
   type MarketWalletTopup,
 } from "@/lib/market-wallet-api";
 import { formatMinorUsd, formatTopupCountdown, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { TopupPaymentReport } from "@/components/market/topup-payment-report";
+import { reportState } from "@/lib/topup-report";
 import { chainReviewText } from "@/lib/dujiaopay-review";
 import { topupReversalText } from "@/lib/topup-reversal";
 import { perpayStatus } from "@/lib/perpay-review";
@@ -132,12 +134,12 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
           current = await refreshOrder();
           if (!active) return;
         }
-        if (CLOSED_STATUS.has(current.status)) {
+        if (CLOSED_STATUS.has(current.status) && reportState(current) !== "pending") {
           setInstructions(null);
           setPollState("live");
           return; // Terminal: stop polling.
         }
-        const payableOrder = !current.perpay && current.status === "pending" && !current.buyerAbandonedAt
+        const payableOrder = isDirectTopup(current) && current.status === "pending" && !current.buyerAbandonedAt
           && current.hasPaymentInstructions !== false;
         if (payableOrder) {
           const next = await getMarketWalletTopupPaymentInstructions(topupId);
@@ -165,7 +167,7 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
         }
         setPollState("live");
         setLastCheckedAt(Date.now());
-        delayMs = INSTRUCTIONS_INTERVAL_MS;
+        delayMs = CLOSED_STATUS.has(current.status) ? 15_000 : INSTRUCTIONS_INTERVAL_MS;
       } catch (cause) {
         if (!active) return;
         if (cause instanceof ApiError && cause.status === 429) {
@@ -193,7 +195,7 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
       active = false;
       if (timeout) clearTimeout(timeout);
     };
-  }, [topupId, acceptOrder]);
+  }, [topupId, acceptOrder, order.paymentReport?.count]);
 
   const serverNowMs = nowMs + serverOffsetMs;
   const expiresMs = instructions?.expiresAt ? Date.parse(instructions.expiresAt) : Number.NaN;
@@ -225,7 +227,7 @@ function statusLineText(t: Translate, locale: string, view: CheckoutView) {
   if (pollState === "checking") return t("marketCheckout.poll.checking");
   if (pollState === "rate_limited") return t("marketCheckout.poll.rateLimited");
   if (pollState === "error") return t("marketCheckout.poll.error");
-  if (closed) return t("marketCheckout.poll.stopped");
+  if (closed && reportState(view.order) !== "pending" && !view.order.perpay?.review) return t("marketCheckout.poll.stopped");
   return lastCheckedAt
     ? t("marketCheckout.poll.live", { time: new Intl.DateTimeFormat(locale, { timeStyle: "medium" }).format(lastCheckedAt) })
     : t("marketCheckout.poll.checking");
@@ -243,9 +245,10 @@ function StatusLine({ view }: { view: CheckoutView }) {
 
 function notPayableText(t: Translate, view: CheckoutView) {
   const { order, instructions, windowEnded, pollState } = view;
+  if (order.perpay?.review || (order.perpay && order.status === "review_required")) return t("perpay.reviewHelp");
+  if (order.status === "review_required") return t("marketWallet.reviewHelp");
   if (order.buyerAbandonedAt) return payabilityText(t, "buyer_stopped");
   if (order.status === "verifying") return t("marketCheckout.verifying");
-  if (order.status === "review_required") return t("marketWallet.reviewHelp");
   if (["created", "creating", "create_unknown"].includes(order.status)) return t("marketCheckout.creating");
   if (windowEnded) return payabilityText(t, "deadline_passed");
   if (instructions) return payabilityText(t, instructions.payabilityReason);
@@ -356,8 +359,9 @@ function closedText(t: Translate, order: MarketWalletTopup) {
   return order.status === "expired" ? t("marketCheckout.closedExpired") : t("marketCheckout.closedCancelled");
 }
 
-function ClosedState({ order, action, className }: { order: MarketWalletTopup; action: React.ReactNode; className?: string }) {
+function ClosedState({ view, action, className }: { view: CheckoutView; action: React.ReactNode; className?: string }) {
   const { t } = useLocaleText();
+  const { order } = view;
   const credited = order.status === "credited";
   const reversal = topupReversalText(order, t);
   const related = order.correctsOrderId ?? order.correctionOrderId;
@@ -377,7 +381,8 @@ function ClosedState({ order, action, className }: { order: MarketWalletTopup; a
       {related ? <Link href={walletTopupCheckoutHref(related)} className="inline-flex h-9 items-center justify-self-start text-sm text-accent hover:underline focus-visible:outline-offset-[-2px]">
         {t(order.correctsOrderId ? "walletPage.viewOriginal" : "walletPage.viewCorrection")}
       </Link> : null}
-      {!credited && !related && !order.refundReference && !order.perpay ? <p className="text-sm text-muted-foreground">{t("marketCheckout.closedHelp")}</p> : null}
+      {reportState(order) === "new" && !order.perpay ? <p className="text-sm text-muted-foreground">{t("marketCheckout.closedHelp")}</p> : null}
+      <TopupPaymentReport order={order} onChange={view.acceptOrder} />
       {action}
     </section>
   );
@@ -472,14 +477,15 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
             ? t("marketCheckout.creditedTitle")
             : closed
               ? t("marketCheckout.closedTitle")
+              : order.status === "review_required" || order.perpay?.review ? t("marketWallet.status.review_required")
               : <>{t("marketCheckout.title")}{" "}<span className="bg-gradient-to-r from-[#0052FF] to-[#4D7CFF] bg-clip-text text-transparent">{usdText(fiatMinor, locale)}</span></>}
         </h1>
-        {!closed && order.status !== "review_required" ? <p className="max-w-2xl text-base leading-relaxed text-muted-foreground">{t("marketCheckout.subtitle")}</p> : null}
+        {!closed && order.status !== "review_required" && !order.perpay?.review ? <p className="max-w-2xl text-base leading-relaxed text-muted-foreground">{t("marketCheckout.subtitle")}</p> : null}
       </header>
 
       {closed ? (
         <ClosedState
-          order={order}
+          view={view}
           className="max-w-2xl shadow-[0_4px_6px_rgba(0,0,0,0.07)]"
           action={
             <Link href={backHref} className={`${order.status === "credited" ? WALLET_PRIMARY_BUTTON : WALLET_SECONDARY_BUTTON} justify-self-start`}>
@@ -529,11 +535,13 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
         <section className="relative grid max-w-2xl gap-4 rounded-2xl border border-border bg-card p-6 shadow-[0_4px_6px_rgba(0,0,0,0.07)] sm:p-8">
           {confirming && instructions ? <ConfirmationProgress instructions={instructions} /> : null}
           <NotPayableNotice view={view} />
+          <TopupPaymentReport order={order} onChange={view.acceptOrder} />
           {backLink}
         </section>
       )}
 
-      <footer className="relative flex flex-wrap items-center justify-between gap-3 border-t border-border pt-5">
+      {/* "Status is final" would contradict the "Already paid?" form. */}
+      {closed && order.canReportPayment && reportState(order) !== "pending" ? null : <footer className="relative flex flex-wrap items-center justify-between gap-3 border-t border-border pt-5">
         <StatusLine view={view} />
         <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
           {payable ? (
@@ -543,7 +551,7 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
           ) : null}
           {canCancel(view) ? <CancelPayment order={order} onCancelled={view.acceptOrder} /> : null}
         </div>
-      </footer>
+      </footer>}
     </main>
   );
 }
@@ -565,7 +573,7 @@ function DialogCashier({ topupId, initialOrder, onOrderChange, onDone, onCancell
   if (closed) {
     return (
       <ClosedState
-        order={order}
+        view={view}
         className="animate-fade-in-up"
         action={
           <button type="button" className={cn(WALLET_PRIMARY_BUTTON, "w-full sm:w-auto sm:justify-self-start")} onClick={onDone}>
@@ -621,6 +629,7 @@ function DialogCashier({ topupId, initialOrder, onOrderChange, onDone, onCancell
         <div className="grid gap-4 rounded-xl border border-slate-300 bg-slate-50 p-4">
           {confirming && instructions ? <ConfirmationProgress instructions={instructions} /> : null}
           <NotPayableNotice view={view} />
+          <TopupPaymentReport order={order} onChange={view.acceptOrder} />
         </div>
       )}
 

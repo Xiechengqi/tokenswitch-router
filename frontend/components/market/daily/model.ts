@@ -2,6 +2,7 @@
  * price moves with the finger. The server prices every order again. */
 import { resourceRateInput } from "../../../lib/resource-prices";
 import type { Feedback } from "../claims";
+import type { MessageKey, MessageValues } from "@/lib/i18n";
 import type { PublicProviderIdentity } from "@/lib/types";
 import type { SellerContact } from "@/lib/seller-contact";
 
@@ -44,12 +45,27 @@ export type SellerRecord = {
     medianResponseMs: number | null;
   };
 };
+
+export function forcedRefundCount(claims: SellerRecord["claims"]) {
+  return "total" in claims ? claims.adminRefunds + claims.timeouts : undefined;
+}
+
+export function forcedRefundText(
+  count: number | undefined,
+  t: (key: MessageKey, values?: MessageValues) => string,
+  section: "shareMarket.record" | "providerStanding" = "shareMarket.record",
+) {
+  if (count == null || count <= 0) return null;
+  return t(`${section}.${count === 1 ? "oneRefund" : "refunds"}`, { count });
+}
+
 export type Speed = {
   model: string | null;
   firstMsP50: number | null;
   tokensPerSecP50: number | null;
   successMilli: number | null;
   samples: number;
+  timingSamples?: number;
   slow: boolean;
 };
 export type Offered = {
@@ -162,6 +178,7 @@ type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
 export type ServiceChange = { kind: "provider" | "plan" | "model" | "removed"; before: string; after: string };
 export type Subscription = Offered & {
+  ownLimits?: number;
   seller?: SellerContact;
   allowWebSearch?: boolean;
   /** Null while the seller's account cannot search. */
@@ -240,6 +257,7 @@ export type SettledDay = {
   day: number;
   feeUnits: string;
   refundUnits: string;
+  coverUnits?: string;
   downSeconds: number;
   quotaUsd: number;
   settledUsedPicos: string | null;
@@ -301,6 +319,7 @@ export type Offer = Offered &
     capacity: Capacity | null;
     uptimeMilli: number | null;
     failures?: { code: "429" | "5xx"; count: number }[];
+    ownLimits?: number;
     outage: boolean;
     outageReason?: string | null;
     outageSinceMs?: number | null;
@@ -308,6 +327,7 @@ export type Offer = Offered &
     refundedUnits: string;
     creditedUnits: string;
     escrowUnits: string;
+    coverUnits?: string;
     advice?: ListingAdvice | null;
     load?: OfferLoad | null;
     contentImpact?: { changes: ServiceChange[]; buyers: number; exitAtMs: number | null; refundUnits: string } | null;

@@ -873,7 +873,9 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
             ))
             && !matches!(
                 event,
-                "topup_credited_received"
+                "topup_review_required"
+                    | "topup_payment_not_found"
+                    | "topup_credited_received"
                     | "topup_refunded"
                     | "topup_duplicate_payment"
                     | "topup_reversed"
@@ -900,6 +902,8 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                     event,
                     "token_claim"
                         | "finance_hold"
+                        | "topup_review_required"
+                        | "topup_payment_not_found"
                         | "topup_credited_received"
                         | "topup_refunded"
                         | "topup_reversed"
@@ -2413,6 +2417,30 @@ fn market_telegram_preserves_new_bindings_and_other_failures_never_unbind() {
             AND (SELECT status FROM market_notification_deliveries WHERE id=?2)=?3",
             params![rebound.unwrap_or("42"), a.id, status], |row| row.get(0)).unwrap();
         assert!(unchanged, "{code:?}");
+    }
+}
+
+#[test]
+fn review_and_missing_payment_notices_are_bilingual_and_open_the_order() {
+    for (event, zh, en) in [
+        (
+            "topup_review_required",
+            "站长正在核对",
+            "checking this payment",
+        ),
+        ("topup_payment_not_found", "站长没查到", "find this payment"),
+    ] {
+        let i = item(
+            event,
+            json!({"orderId":"order/a","amountMinor":500,"reportCount":1}),
+        );
+        assert!(kind(event).unwrap().mandatory && purpose(&i).is_some());
+        let (_, html, text) = render_email(&i, "https://router.example");
+        let (_, telegram) = render(&i, "https://router.example");
+        for output in [html, text, telegram] {
+            assert!(output.contains(zh) && output.contains(en));
+            assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
+        }
     }
 }
 

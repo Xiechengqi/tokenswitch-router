@@ -426,9 +426,12 @@ impl AlertingService {
                 &delivery.payload_text,
                 &delivery.id,
                 &format!(
-                    "{}/metrics/?tab=alerts&incident={}",
+                    "{}{}",
                     self.dashboard_url.trim_end_matches('/'),
-                    delivery.incident_id
+                    delivery.report_path.as_deref().unwrap_or(&format!(
+                        "/metrics/?tab=alerts&incident={}",
+                        delivery.incident_id
+                    ))
                 ),
             )
             .await;

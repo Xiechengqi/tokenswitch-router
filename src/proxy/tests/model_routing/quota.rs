@@ -17,7 +17,7 @@ pub(super) fn rule(model: &str, backup: bool) -> UserModelRouteInput {
     }
 }
 
-pub(super) async fn fixture(backup: StatusCode, overflow_enabled: bool) -> QueueFixture {
+pub(crate) async fn fixture(backup: StatusCode, overflow_enabled: bool) -> QueueFixture {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-tokenswitch-error-code",

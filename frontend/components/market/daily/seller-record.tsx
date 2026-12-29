@@ -3,7 +3,7 @@
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { cn } from "@/lib/utils";
 import { Facts, label, sub, useWords } from "./common";
-import { duration, type SellerRecord } from "./model";
+import { duration, forcedRefundCount, forcedRefundText, type SellerRecord } from "./model";
 
 export function SellerHistory({ record, compact, className }: { record?: SellerRecord; compact?: boolean; className?: string }) {
   const { t } = useLocaleText();
@@ -15,11 +15,9 @@ export function SellerHistory({ record, compact, className }: { record?: SellerR
     ? t("shareMarket.record.terms", { completed: renewals.completed, renewed: renewals.renewed })
     : t(renewals.sellerStopped ? "shareMarket.record.noEligible" : "shareMarket.record.noTerms");
   if (compact) {
-    const count = "total" in claims ? claims.adminRefunds + claims.timeouts : 0;
-    const line = count
-      ? t(count === 1 ? "shareMarket.record.oneRefund" : "shareMarket.record.refunds", { count })
-      : sellingDays !== null && terms ? `${age} · ${terms}` : age;
-    return <span title={line} className={cn(sub, "block min-w-0 truncate tabular-nums", count > 0 && "font-medium text-amber-800", className)}>{line}</span>;
+    const refunds = forcedRefundText(forcedRefundCount(claims), t);
+    const line = refunds ?? (sellingDays !== null && terms ? `${age} · ${terms}` : age);
+    return <span title={line} className={cn(sub, "block min-w-0 truncate tabular-nums", refunds && "font-medium text-amber-800", className)}>{line}</span>;
   }
   const renewalText = !renewals ? t("shareMarket.record.hidden") : [
     terms,

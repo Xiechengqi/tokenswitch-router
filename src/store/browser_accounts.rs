@@ -345,7 +345,7 @@ impl AppStore {
                     email: session.email.clone(),
                 };
                 retire(&tx, &session.session_id, false, now)?;
-                let login = Self::renew_login(&tx, config, session, user, now)?;
+                let mut login = Self::renew_login(&tx, config, session, user, now)?;
                 let replacement =
                     get_session_by_access_hash(&tx, &hash_token(&login.access_token))?
                         .ok_or_else(expired)?;
@@ -356,6 +356,7 @@ impl AppStore {
                     "UPDATE user_sessions SET auth_method='account_switch' WHERE id=?1",
                     params![replacement.session_id],
                 )?;
+                login.password = Some(password_auth::session_state(&tx, &replacement.session_id)?);
                 save(&tx, &hash, &replacement, true)?;
                 result.login = Some(login);
             }

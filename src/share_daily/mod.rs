@@ -26,6 +26,7 @@ pub(crate) mod concurrency;
 mod content;
 pub(crate) mod content_notices;
 pub(crate) mod control;
+pub(crate) mod covers;
 mod fit;
 mod limits;
 mod listing_advice;
@@ -46,6 +47,7 @@ pub(crate) mod renewal_plan;
 mod restart;
 mod routes;
 pub(crate) mod search;
+pub(crate) mod service_counts;
 mod settle;
 mod speed;
 pub(crate) mod supply;
@@ -59,6 +61,9 @@ pub(crate) mod worker;
 
 use money::*;
 pub(crate) use money::{EXIT_MS, WEEK_MS, monthly_units_to_cents};
+#[cfg(test)]
+pub(crate) use record::assert_record_indexes;
+pub(crate) use record::{Record as SellerRecord, forced_refunds, provider_record};
 pub(crate) use renewal::{retire_installation_tx, retire_share_tx};
 pub(crate) use routes::router;
 
@@ -633,9 +638,12 @@ pub(crate) fn occupied_error() -> AppError {
 pub(crate) fn lot_mismatched_tx(c: &Connection, lot: &str) -> Result<bool> {
     exists(
         c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_mismatches WHERE id=?1)
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM ({}) WHERE id=?1)
              OR NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE id=?1
                 UNION ALL SELECT 1 FROM share_daily_pool_members WHERE id=?1)",
+            covers::MISMATCHES
+        ),
         params![lot],
     )
 }

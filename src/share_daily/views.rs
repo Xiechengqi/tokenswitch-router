@@ -313,7 +313,7 @@ fn summary(
     ts: i64,
     due: Option<&renewal_plan::Due>,
     week: Option<&load::Week>,
-    speed: Option<&speed::Speed>,
+    performance: Option<&speed::Summary>,
 ) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let outage = outage::current(c, &s.share)?;
@@ -439,7 +439,8 @@ fn summary(
             view["usage"] = week.usage();
         }
     } else {
-        view["speed"] = json!(speed);
+        view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
+        view["ownLimits"] = json!(performance.map_or(0, |row| row.own_limits));
         if s.status != "ended" {
             view["officialLimits"] = shown.limits.official;
             if outage
@@ -559,17 +560,7 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
     let speeds = speed::mine(c, &subs, ts)?;
     let mut items = subs
         .iter()
-        .map(|s| {
-            summary(
-                c,
-                s,
-                false,
-                ts,
-                plan.get(&s.id),
-                None,
-                speeds[&s.id].speed.as_ref(),
-            )
-        })
+        .map(|s| summary(c, s, false, ts, plan.get(&s.id), None, speeds.get(&s.id)))
         .collect::<Result<Vec<_>>>()?;
     attach_sellers(c, &buyer.id, &mut items, ts)?;
     Ok(json!({"items": items, "renewalSummary": plan.summary()}))
@@ -640,16 +631,21 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
     )?;
     let days = rows(
         c,
-        "SELECT day,SUM(fee_units),SUM(refund_units),SUM(commission_units),MAX(down_seconds),MAX(quota_usd),MAX(used_picos),
-            MIN(usage_source),MIN(unlock_ms),SUM(payout='pending'),SUM(payout='disputed'),SUM(payout='refunded')
-         FROM share_daily_settlements WHERE subscription_id=?1 GROUP BY day ORDER BY day DESC LIMIT 120",
-        params![s.id],
+        "SELECT d.day,SUM(fee_units),SUM(refund_units),SUM(commission_units),MAX(down_seconds),MAX(quota_usd),MAX(used_picos),
+            MIN(usage_source),MIN(unlock_ms),SUM(payout='pending'),SUM(payout='disputed'),SUM(payout='refunded'),SUM(x.cover_units)
+         FROM share_daily_settlements d LEFT JOIN share_daily_covers x ON ?2 AND x.lot_id=d.lot_id AND x.day=d.day AND x.status!='void'
+         WHERE subscription_id=?1 GROUP BY d.day ORDER BY d.day DESC LIMIT 120",
+        params![s.id, seller],
         |r| {
-            Ok(json!({"day": r.get::<_, i64>(0)?, "feeUnits": number(r.get(1)?), "refundUnits": number(r.get(2)?),
+            let mut day = json!({"day": r.get::<_, i64>(0)?, "feeUnits": number(r.get(1)?), "refundUnits": number(r.get(2)?),
                 "commissionUnits": number(r.get(3)?), "downSeconds": r.get::<_, i64>(4)?, "quotaUsd": r.get::<_, i64>(5)?,
                 "settledUsedPicos": r.get::<_, Option<String>>(6)?, "usageSource": r.get::<_, String>(7)?,
                 "claimableUntilMs": r.get::<_, i64>(8)?, "claimable": r.get::<_, i64>(9)? > 0,
-                "disputed": r.get::<_, i64>(10)? > 0, "claimRefunded": r.get::<_, i64>(11)? > 0}))
+                "disputed": r.get::<_, i64>(10)? > 0, "claimRefunded": r.get::<_, i64>(11)? > 0});
+            if seller {
+                day["coverUnits"] = json!(number(r.get(12)?));
+            }
+            Ok(day)
         },
     )?;
     let usage = if s.whole {
@@ -699,7 +695,7 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
         ts,
         plan.as_ref().and_then(|p| p.get(&s.id)),
         None,
-        speeds.as_ref().and_then(|book| book[&s.id].speed.as_ref()),
+        speeds.as_ref().and_then(|book| book.get(&s.id)),
     )?;
     view["lots"] = lots.into();
     view["days"] = days.into();
@@ -938,7 +934,8 @@ fn offer_view(
     speeds: &speed::Book,
 ) -> Result<Value> {
     let shown = shown(c, &o.share, ts)?;
-    let (fees, refunds, commissions, credited, waiting): (
+    let (fees, refunds, commissions, credited, waiting, cover): (
+        Option<i64>,
         Option<i64>,
         Option<i64>,
         Option<i64>,
@@ -947,11 +944,14 @@ fn offer_view(
     ) = c.query_row(
         "SELECT SUM(d.fee_units),SUM(d.refund_units+CASE WHEN d.payout='refunded' THEN d.fee_units-d.refund_units ELSE 0 END),
             SUM(CASE WHEN d.payout='credited' THEN d.commission_units ELSE 0 END),
-            SUM(CASE WHEN d.payout='credited' THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END),
-            SUM(CASE WHEN d.payout IN ('pending','disputed') THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END)
-         FROM share_daily_settlements d JOIN share_daily_subscriptions s ON s.id=d.subscription_id WHERE s.offer_id=?1",
+            SUM(CASE WHEN d.payout='credited' THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END
+                + CASE WHEN x.status='credited' THEN x.cover_units ELSE 0 END),
+            SUM(CASE WHEN d.payout IN ('pending','disputed') THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END
+                + CASE WHEN x.status='pending' THEN x.cover_units ELSE 0 END), SUM(x.cover_units)
+         FROM share_daily_settlements d JOIN share_daily_subscriptions s ON s.id=d.subscription_id
+         LEFT JOIN share_daily_covers x ON x.lot_id=d.lot_id AND x.day=d.day AND x.status!='void' WHERE s.offer_id=?1",
         params![o.id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;
     let since = o.created;
     let (parts, capacity, load) = match loads.view(o, policy, !advice.is_null()) {
@@ -1013,12 +1013,14 @@ fn offer_view(
         "escrowUnits": number(waiting),
         "createdMs": since,
     });
+    view["coverUnits"] = json!(number(cover));
     view["officialLimits"] = shown.limits.official;
     view["allowWebSearch"] = json!(o.allow_web_search);
     view["webSearch"] = json!(shown.search);
     let performance = speeds.get(&o.id);
     view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
     view["failures"] = json!(performance.map_or(&[][..], |row| row.failures.as_slice()));
+    view["ownLimits"] = json!(performance.map_or(0, |row| row.own_limits));
     Ok(view)
 }
 
@@ -1096,7 +1098,7 @@ pub(super) fn admin(c: &Connection) -> Result<Value> {
         "activeOffers": count("SELECT COUNT(*) FROM share_daily_offers WHERE status='active'")?,
         "paidSubscriptions": count("SELECT COUNT(*) FROM share_daily_subscriptions WHERE kind='paid' AND status!='ended'")?,
         "openOutages": count("SELECT COUNT(*) FROM share_daily_outages WHERE ended_ms IS NULL")?,
-        "mismatches": rows(c, "SELECT id FROM share_daily_mismatches LIMIT 100", [], |r| r.get::<_, String>(0))?,
+        "mismatches": rows(c, &format!("SELECT DISTINCT id FROM ({}) LIMIT 100", covers::MISMATCHES), [], |r| r.get::<_, String>(0))?,
     }))
 }
 

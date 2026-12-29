@@ -93,6 +93,16 @@ A change the buyer was told about stops automatic charging at expiry. One still 
 
 没有任何原因时说明价格和条件没有明显问题，并提供分享链接。没有同类可比时只说没有可比的同类，不评价价格。
 
+## 请求表现 / Request performance
+
+Router 按小时统计近 7 天转发的文字请求。成功率为成功次数除以成功次数与卖家侧失败次数之和。上游限流、卖家账号额度用完和 Client 离线都算卖家侧失败。买家自己的额度或并发已满、取消、坏请求和测试均不计入成功率。公开页和卖家页排除卖家自己的调用。我的订阅只看自己的请求。仅买家和卖家能看到各自范围内因买家限额排除的次数。
+
+上线时从空表开始，累计满 20 次有效请求才显示成功率，不回填，也不沿用旧算法。Router 每分钟合并计数，保留 8 天。最常用模型、首字时间和输出速度仍来自卖家设备上报的日志，单独计算样本数。旧租用市场沿用 24 小时窗口。
+
+The Router counts forwarded text requests by hour over the last 7 days. The success rate divides successful requests by successes plus seller-side failures, including provider limits and offline devices. Buyer limits, cancellations, bad requests and tests are excluded. Public and seller views omit the seller’s calls. Subscribers see only their own calls. Only buyers and sellers see the number excluded for buyer limits in their respective views.
+
+Counts start empty at launch. The rate appears after 20 eligible requests, with no backfill or fallback. The Router saves counts every minute and keeps 8 days. The most used model, time to first token and output speed still use separate samples reported by the seller’s device. The rental market keeps its 24-hour window.
+
 ## 并发与排队
 
 一个 Share 上多名按天付费的买家共用总并发。上表的个人上限 N 不变，卖出量不受并发限制。Router 用已验证的按天授权，在进程内的 `ShareRequestRegistry` 中分配名额。整租、总并发为 `-1` 或只有一个付费买家时沿用原有准入方式。
@@ -108,13 +118,14 @@ A change the buyer was told about stops automatic charging at expiry. One still 
 
 购买先冻结全额，Client 确认授权后扣到托管（`unfulfilled`），确认失败或 10 分钟无回应原路退回。每个 UTC 日结束后按批次逐日结算：
 
-- 自动退款 = 当日费用 × min(不可用时长 / 服务时长, 未用额度 / 每日额度)。两个条件都满足才退，当天已经用满就不退。
-- 其余部分托管 7 天后转给卖家，并扣除平台佣金。7 天内买家可对某一天申诉，该日暂停放款，每个买家只涉及自己的批次。
+- 买家自动退款 = 当日费用 × min(全部不可用时长 / 服务时长, 未用额度 / 每日额度)。当天已经用满就不退。整租只按时间算。退款向上取整到一个记账单位。
+- 扣除退款后，余款托管 7 天，再扣佣金转给卖家。平台停机造成的退款由平台承担。系统用同一份用量和同一公式，只计卖家中断，再算一次退款。两次分别按批次费率算出扣佣后的净收入，平台补足差额，不再对补款收佣金。未用额度已限制退款时，差额可能为零。
+- [补款](../../src/share_daily/covers.rs)与结算同时记录。每批每天最多一笔，只记正数。即使当天费用全部退给买家，补款也在结算满 7 天后进卖家钱包。申诉期间暂停放款，买家胜诉则补款作废，卖家胜诉或买家撤回则按原到期日放款。
 - 连续 48 小时不可用，或最近 7 天累计不可用满 48 小时，买家可以退出，当天之后的费用全额退回。
 
 能退出时也可以直接“换一个”（`switch.rs`）：同一个事务里先按退出规则退款，再买另一个商品，退款可以抵新订单。任何一步不成立就整体回滚，旧订阅不变。新订阅按对方现价，从当天开始。可选 7 天或 30 天，默认和旧订阅本期一样。新挂售不支持 7 天时，只能选 30 天。新 Client 没有确认时，新订单照常不扣款，退款留在钱包，旧订阅不恢复。`switch-quotes` 用一次会回滚的真实退出和报价算出退款额，因此和下单结果一致。
 
-每次扩容和续订都是独立批次，退款总是退回该批次自己的价格。视图 `share_daily_mismatches` 逐批核对托管余额和总账，市场对账任务会读取它，异常进入既有告警。
+每次扩容和续订都是独立批次，退款总是退回该批次自己的价格。视图 `share_daily_mismatches` 逐批核对托管余额和总账。补款由平台损失科目 `owner_loss` 支出，单独核对 `share_daily_covers` 和 `share_daily_day` 的 `platform_cover` 流水。异常进入既有告警。站长看到的停机补款已计入平台损失合计。
 
 ## 续订资金计划
 
@@ -168,7 +179,9 @@ A change the buyer was told about stops automatic charging at expiry. One still 
 
 同一事务追加 `router_start_checked`，用 `startSeq` 对应启动事件。每次启动只判一次，中途重启由下一个进程补判。历史 `router_gap` 立即按平台停机处理，没有启动记录的历史离线不补判。
 
-买家在断线记录里看到的两种原因都归为 `platform`（平台停机或重启）。[供应商排名](../market/provider-ranking.md)和商店近 7 天可用率把这段时间视为可用，分母不变。“常中断”和挂售建议沿用同一可用率。结算、退款、佣金、提前退出、整租和内容变更仍按原规则计算全部中断。
+启动还没判完时，可能受影响的 UTC 日等到判完再结算，最多等到启动满 5 分钟。没有启动记录时照常结算。买家当场退出或切换商品时，按当时已知的原因结算，之后几天全额退款，不补卖家。卖家看到的退出损失已扣除当日平台补款。
+
+买家在断线记录里看到的两种原因都归为 `platform`（平台停机或重启）。买家退款和提前退出计入全部中断。只有 `router_gap` 和 `router_restart` 对应的净收入差额由平台补给卖家，重叠时长归卖家。整租同样处理。上线前已结算的日期不补。[供应商排名](../market/provider-ranking.md)和商店近 7 天可用率仍把平台停机视为可用，分母不变。“常中断”和挂售建议沿用同一可用率。
 
 ## 停服与恢复通知
 

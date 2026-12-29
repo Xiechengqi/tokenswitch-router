@@ -357,3 +357,6 @@ separate and is not versioned here.
 | 0225 | `0225_dujiaopay_outcomes.sql` | Record returned DujiaoPay payments and the confirmation count, and keep the quoted gateway cost per order. / 记录已退回的 DujiaoPay 付款和确认数，按订单保存报价时的通道费率。 |
 | 0226 | `0226_token_market_search.sql` | Add Token Market search support to signed Client reports, Key settings and order counts and status. / 仅加列，记录 Client 上报的搜索能力、Key 开关和订单搜索状态及次数。 |
 | 0227 | `0227_online_client_price_changes.sql` | Hold one pending renewal price per Client lease with its effective month, version and the tenant's consent. / 每份 Client 租约最多保存一条待生效的续租价，含生效月份、版本号和租客是否同意。 |
+| 0228 | `0228_topup_payment_reports.sql` | Record a buyer's report of a payment that did not arrive, with its reference, count and result. / 仅加列，记录买家上报的未到账付款、付款编号、上报次数和处理结果。 |
+| 0229 | `0229_share_service_hours.sql` | Store eight days of hourly Router counts by Share and caller. / 按 Share 和调用者汇总 Router 每小时的请求结果，保留 8 天。 |
+| 0230 | `0230_share_daily_covers.sql` | Track the platform's downtime payment to the seller once per Share lot and UTC day. / 按批次和 UTC 日记录平台停机给卖家的补款，不补历史结算。 |

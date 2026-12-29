@@ -267,6 +267,26 @@ const METRIC_FLAP_SECS: i64 = 15 * 60;
 
 // Buyer receipts use the same wording in the bell, email and Telegram.
 // They are dispatched by the wallet outbox, never as operator incidents.
+pub(crate) const TOPUP_REVIEW: NoticeKind = record(
+    "topup_review_required",
+    NO_FLAP,
+    "Top-up needs review",
+    "充值需要人工核对",
+    "The site owner is checking this payment. Open the top-up to check progress. Do not pay again.",
+    "站长正在核对付款。打开充值单查看进度。不要重复付款。",
+    None,
+    None,
+);
+pub(crate) const TOPUP_NOT_FOUND: NoticeKind = record(
+    "topup_payment_not_found",
+    NO_FLAP,
+    "Payment not found",
+    "没查到付款",
+    "The site owner couldn’t find this payment. Check the reference and submit it again.",
+    "站长没查到这笔付款。请检查编号，可以再交一次。",
+    None,
+    None,
+);
 pub(crate) const TOPUP_RECEIVED: NoticeKind = record(
     "topup_credited_received",
     NO_FLAP,
@@ -316,6 +336,8 @@ pub(crate) const TOPUP_DUPLICATE: NoticeKind = record(
 /// health (`clock_health.rs`), plus market Owner signals
 /// (`market_notifications.rs`) and client-presence signals (`store.rs`).
 pub const KINDS: &[NoticeKind] = &[
+    TOPUP_REVIEW,
+    TOPUP_NOT_FOUND,
     TOPUP_RECEIVED,
     TOPUP_REFUNDED,
     TOPUP_REVERSED,
@@ -741,6 +763,16 @@ pub const KINDS: &[NoticeKind] = &[
         "{summary}",
         Some("Check gateway reachability and recent top-up orders."),
         Some("检查支付网关连通性与近期充值订单。"),
+    ),
+    attention(
+        "market_topup_payment_reported",
+        NO_FLAP,
+        "Buyer reported a payment",
+        "买家说已付款",
+        "Buyer {buyer} reported a {channel} payment of {amount}.",
+        "买家 {buyer} 说已通过 {channel} 付了 {amount}。",
+        Some("Check the receipt against the order before crediting."),
+        Some("先对照充值单核对收款记录。"),
     ),
     attention(
         "market_topup_review_stale",
@@ -1274,6 +1306,7 @@ mod tests {
             "payment_channel_auth_failed",
             "topup_reconcile_failing",
             "topup_review_stale",
+            "topup_payment_reported",
             "gateway_identity_conflict",
             "gateway_orphan_paid_order",
             "gateway_external_refund",

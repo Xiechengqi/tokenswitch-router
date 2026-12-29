@@ -33,6 +33,8 @@ pub(super) struct FinanceOverview {
     buyer_refund_held_units: i64,
     #[serde(serialize_with = "serialize_units")]
     owner_loss_units: i64,
+    #[serde(serialize_with = "serialize_units")]
+    platform_cover_units: i64,
     /// Fee estimate from channel settings over credited top-ups, in cents.
     estimated_gateway_cost_minor: i64,
     credited_topup_minor: i64,
@@ -101,6 +103,12 @@ fn overview_tx(conn: &Connection) -> Result<FinanceOverview, AppError> {
         buyer_refund_held_units: ledger("buyer_refund_held")?,
         // owner_loss is a debit balance (cost), so it is not negated.
         owner_loss_units: -ledger("owner_loss")?,
+        platform_cover_units: conn.query_row(
+            "SELECT coalesce(sum(p.signed_units),0) FROM market_journal_postings p
+             JOIN market_journal_transactions j ON j.id=p.journal_id
+             WHERE p.account_kind='owner_loss' AND j.source_kind='share_daily_day' AND j.action='platform_cover'",
+            [], |r| r.get(0),
+        ).map_err(db_error("sum daily platform covers"))?,
         estimated_gateway_cost_minor: cost,
         credited_topup_minor: credited,
         gross_topup_minor: gross,
@@ -294,6 +302,26 @@ pub(super) async fn user_finance_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_cover_is_a_subset_of_platform_losses_and_is_counted_once() {
+        let c = crate::test_support::database().unwrap();
+        for _ in 0..2 {
+            crate::market_wallet::credit_daily_cover_tx(
+                &c,
+                "seller",
+                123,
+                "lot:42",
+                "2026-12-29T00:00:00Z",
+            )
+            .unwrap();
+        }
+        let overview = overview_tx(&c).unwrap();
+        assert_eq!(overview.platform_cover_units, 123);
+        assert_eq!(overview.owner_loss_units, 123);
+        assert_eq!(overview.wallet_posted_units, 123);
+        assert_eq!(overview.commission_revenue_units, 0);
+    }
 
     #[test]
     fn overview_reads_liabilities_from_the_ledger() {

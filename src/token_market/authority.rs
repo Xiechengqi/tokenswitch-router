@@ -259,7 +259,11 @@ fn cleanup_signal(
         resolved,
     )
 }
-pub(super) async fn cleanup(state: &ServerState) -> Result<()> {
+pub(super) fn cleanup(state: &ServerState) -> futures_util::future::BoxFuture<'_, Result<()>> {
+    Box::pin(cleanup_unboxed(state))
+}
+
+async fn cleanup_unboxed(state: &ServerState) -> Result<()> {
     let email = state.store.market_email.as_str();
     let job = {
         let c = state.store.conn.lock().await;

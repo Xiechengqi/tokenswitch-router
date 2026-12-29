@@ -3,6 +3,7 @@ use crate::token_market::usage_check;
 pub(crate) mod client_connection;
 pub(crate) mod model_list;
 use model_list::ModelList;
+pub(crate) mod long_answer;
 mod overflow;
 mod refusals;
 pub(crate) mod responses_trace;
@@ -1123,6 +1124,7 @@ struct ShareLlmProxyMetricsGuard {
     share_id: String,
     /// Set when a signed-in user called the Share directly.
     caller_email: Option<String>,
+    count_service: bool,
     subdomain: String,
     app_type: Option<String>,
     status: u16,
@@ -1261,6 +1263,7 @@ impl Drop for ShareLlmProxyMetricsGuard {
             self.status,
             terminal,
             self.failure_code.as_deref(),
+            self.count_service,
         );
         if success && (200..300).contains(&self.status) {
             let store = self.health_store.0.clone();
@@ -1360,6 +1363,7 @@ fn share_llm_proxy_metrics_guard(
         request_id,
         share_id,
         caller_email: None,
+        count_service: false,
         subdomain: route.subdomain.clone(),
         app_type,
         gateway_id,
@@ -3030,7 +3034,15 @@ pub(crate) fn is_user_model_api_host(host: &str, tunnel_domain: &str) -> bool {
     subdomain_for_host(host, tunnel_domain).as_deref() == Some("api")
 }
 
-pub async fn user_model_proxy_handler(
+pub fn user_model_proxy_handler(
+    state: State<ServerState>,
+    peer: ConnectInfo<SocketAddr>,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(user_model_proxy_handler_unboxed(state, peer, req))
+}
+
+pub(crate) async fn user_model_proxy_handler_unboxed(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
@@ -3039,12 +3051,20 @@ pub async fn user_model_proxy_handler(
     let response = if responses_ws::requested(&req) {
         responses_ws::upgrade(state, peer, req, true).await
     } else {
-        user_model_proxy_handler_inner(state, peer, req).await
+        long_answer::run(state, peer, req, true).await
     };
     context.finish(with_unified_api_cors(response))
 }
 
-async fn user_model_proxy_handler_inner(
+fn user_model_proxy_handler_inner(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(user_model_proxy_handler_inner_unboxed(state, peer, req))
+}
+
+pub(crate) async fn user_model_proxy_handler_inner_unboxed(
     state: ServerState,
     peer: SocketAddr,
     req: Request,
@@ -3460,16 +3480,20 @@ impl ResolvedModelRouteExecution {
     }
 }
 
-/// The response-header wait of one forward: the configured default, or the
-/// shorter wait the Model Hub failover loop set for this attempt.
+/// Use the same header budget for a direct forward and the gateway's failover
+/// clock. Apply the remaining budget or a shorter probe *after* the long wait.
 fn model_route_header_timeout(
-    state: &ServerState,
-    dispatch: Option<&ModelRouteDispatch>,
+    config: &ProxyStreamConfig,
+    long_wait: bool,
+    remaining: Option<Duration>,
 ) -> Duration {
-    let default = Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
-    dispatch
-        .and_then(|dispatch| dispatch.header_timeout)
-        .map_or(default, |timeout| timeout.min(default))
+    let mut timeout = Duration::from_secs(config.response_header_timeout_secs);
+    if long_wait {
+        timeout = timeout
+            .max(PERSISTENT_START)
+            .min(Duration::from_secs(config.max_request_lifetime_secs));
+    }
+    remaining.map_or(timeout, |left| left.min(timeout))
 }
 
 /// Marks the 504 the Router itself returns when a Share sent no response
@@ -3814,9 +3838,10 @@ async fn execute_resolved_model_route(
         (at, maintenance.defer(queue, sticky, share, dispatch_ms))
     };
     let (mut ordered_at, mut deferred_for_maintenance) = order(&mut queue, &mut sticky);
-    let streaming = model_route_request_streams(parts.uri.path(), &body_bytes);
+    let long_wait = long_answer::wait(&parts).is_some_and(long_answer::Wait::enabled);
+    let streaming = !long_wait && model_route_request_streams(parts.uri.path(), &body_bytes);
     let default_header_timeout =
-        Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
+        model_route_header_timeout(&state.config.proxy_stream, long_wait, None);
     // Set when the first forwarded answer sends the request on to the next
     // target. A hung primary still leaves the backups one full header wait.
     let mut failover_started: Option<Instant> = None;
@@ -4145,7 +4170,23 @@ async fn execute_resolved_model_route(
         }
         let purchase = response.extensions().get::<overflow::Pending>().is_some();
         let capacity = matches!(attempt.reason, Some("busy" | "own_limit"));
-        let transport = response.extensions().get::<TunnelFailure>().is_some();
+        let quota_busy = status == StatusCode::TOO_MANY_REQUESTS
+            && code == Some("value_quota_busy")
+            && response
+                .headers()
+                .get_all("x-tokenswitch-error-code")
+                .iter()
+                .count()
+                == 1
+            && response
+                .headers()
+                .get("x-tokenswitch-upstream-sent")
+                .is_none_or(|v| v == "0");
+        let transport = response.extensions().get::<TunnelFailure>().is_some()
+            || response
+                .extensions()
+                .get::<long_answer::Failure>()
+                .is_some();
         let refusal = if did_forward && !purchase && !transport && attempt.reason.is_none() {
             refusals::queue_refusal(&parts, &mut response).await
         } else {
@@ -4215,12 +4256,25 @@ async fn execute_resolved_model_route(
                 )
                 .await;
         }
-        if purchase {
+        // Full slots and queue refusals already continued above. Once the
+        // client has a 200, only explicit pre-output refusals, or a Share the
+        // request never reached, can still move.
+        let stop = long_answer::committed(&parts)
+            && did_forward
+            && !status.is_success()
+            && !quota
+            && !quota_busy
+            && refusal.is_none();
+        let failoverable = failoverable && !stop;
+        if stop {
+            response.extensions_mut().remove::<overflow::Pending>();
+        } else if purchase {
             pending.get_or_insert(response);
             continued_search |= has_next;
             continue;
         }
         if let Some(original) = deferred_for_maintenance
+            && !stop
             && did_forward
             && (status.is_success() || status.is_redirection())
         {
@@ -4232,6 +4286,7 @@ async fn execute_resolved_model_route(
             );
         }
         if let Some(session) = session
+            && !stop
             && did_forward
             && (status.is_success() || status.is_redirection())
         {
@@ -4280,6 +4335,7 @@ async fn execute_resolved_model_route(
     // Only consider an offline or rate-limited purchase after both passes.
     if busy.is_none()
         && pending.is_none()
+        && !long_answer::committed(&parts)
         && parts.extensions.get::<UnifiedIdentity>().is_some()
         && !dashboard_test(peer, &parts.headers)
         && parts.extensions.get::<responses_ws::Turn>().is_none()
@@ -5105,9 +5161,16 @@ pub(crate) fn with_unified_api_cors(mut response: Response) -> Response {
     response
         .headers_mut()
         .remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    // A kept-open answer must also stay uncompressed on its way out, or a proxy
+    // in front may hold back the blanks that keep it alive.
+    let cache = if response.extensions().get::<long_answer::Open>().is_some() {
+        long_answer::CACHE
+    } else {
+        "no-store"
+    };
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     response.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -5196,7 +5259,15 @@ pub(crate) async fn is_direct_share_model_api_request(
         .unwrap_or(false)
 }
 
-pub async fn proxy_handler(
+pub fn proxy_handler(
+    state: State<ServerState>,
+    peer: ConnectInfo<SocketAddr>,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(proxy_handler_unboxed(state, peer, req))
+}
+
+pub(crate) async fn proxy_handler_unboxed(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
@@ -5205,8 +5276,7 @@ pub async fn proxy_handler(
     if responses_ws::requested(&req) {
         return context.finish(responses_ws::upgrade(state, peer, req, false).await);
     }
-    let response = proxy_handler_inner(state.clone(), peer, req).await;
-    context.finish(Box::pin(refusals::finish(&state, peer, response)).await)
+    context.finish(long_answer::run(state, peer, req, false).await)
 }
 
 /// A Token order already has a dispatch. It must never re-enter the WebSocket
@@ -5605,7 +5675,19 @@ fn dashboard_test(peer: SocketAddr, headers: &HeaderMap) -> bool {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request) -> Response {
+fn proxy_handler_inner(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
+    Box::pin(proxy_handler_inner_unboxed(state, peer, req))
+}
+
+pub(crate) async fn proxy_handler_inner_unboxed(
+    state: ServerState,
+    peer: SocketAddr,
+    req: Request,
+) -> Response {
     let (mut parts, mut body) = req.into_parts();
     let display_agent = request_display_agent(&state, &parts);
     let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
@@ -7164,6 +7246,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             )
             .map(|mut guard| {
                 guard.caller_email = api_user_email.clone();
+                guard.count_service = request_source == "user" && service_request(&parts);
                 guard
             })
         } else {
@@ -7218,18 +7301,18 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             &state.proxy.request_body_budget,
         )
         .await;
-    let mut header_timeout = model_route_header_timeout(&state, model_route_dispatch.as_ref());
-    // A buyer pays per answer, so long reasoning gets the same patience.
     let slow_market = market.is_some_and(|d| d.slow);
-    if (persistent_candidate || slow_market)
-        && let Some(permit) = &share_permit
-    {
+    let long_wait = share_permit.is_some()
+        && (persistent_candidate
+            || slow_market
+            || long_answer::wait(&parts).is_some_and(long_answer::Wait::enabled));
+    let header_timeout = model_route_header_timeout(
+        &state.config.proxy_stream,
+        long_wait,
+        model_route_dispatch.as_ref().and_then(|d| d.header_timeout),
+    );
+    if long_wait && let Some(permit) = &share_permit {
         permit.persistent_reasoning(true);
-        header_timeout = header_timeout
-            .max(PERSISTENT_START)
-            .min(Duration::from_secs(
-                state.config.proxy_stream.max_request_lifetime_secs,
-            ));
     }
     if let Some(d) = market {
         if let Err(e) = crate::token_market::authority::permit(&state, d).await {
@@ -7354,6 +7437,21 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream-response-header-timeout",
             );
+            if long_answer::user_text(&parts, peer)
+                && let (Some(id), Some(buyer), Some(email)) = (
+                    route.share_id(),
+                    api_user_id.as_deref(),
+                    api_user_email.as_deref(),
+                )
+            {
+                // The original reason was captured above for the seller.
+                response = refusals::tag(
+                    response,
+                    &parts,
+                    (id, buyer, email),
+                    refusals::Cause::Timeout(header_timeout),
+                );
+            }
             response.extensions_mut().insert(RouterHeaderTimeout);
             return tunnel_failure(response, &state.proxy.request_body_budget);
         }
@@ -7431,17 +7529,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     api_user_email.as_deref(),
                 )
             {
-                if let Some(guard) = &mut share_llm_metrics_guard {
-                    guard.failure_code = Some(overflow::OFFLINE.into());
-                } else {
-                    crate::share_daily::outage::observe(
-                        share,
-                        Some(email),
-                        503,
-                        None,
-                        Some(overflow::OFFLINE),
-                    );
-                }
+                overflow::observe_offline(share_llm_metrics_guard.as_mut(), &parts, share, email);
                 // The ingress context retains the original wire bytes. Only
                 // this send error, before headers, may replay them.
                 let response = Box::pin(overflow::disconnected(
@@ -7515,9 +7603,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         && upstream_status.is_success()
         && persistent_candidate;
     let confirmed = confirmed || slow_market;
-    if (persistent_candidate || slow_market)
-        && let Some(permit) = &share_permit
-    {
+    if long_wait && let Some(permit) = &share_permit {
         permit.persistent_reasoning(confirmed);
     }
     let mut response_timeouts = ProxyResponseTimeouts::from(&state.config.proxy_stream);
@@ -7550,6 +7636,62 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .as_ref()
         .map(Response::status)
         .unwrap_or(upstream_status);
+    let response_length = upstream.content_length();
+    let upstream_body = upstream.bytes_stream().inspect({
+        let capture = debug_capture.clone();
+        let mut timing = body_context.stream_timing(live_request_id.as_deref());
+        move |chunk| {
+            if let Ok(bytes) = chunk {
+                if let Some(timing) = timing.as_mut() {
+                    timing.first();
+                }
+                capture.chunk("client-response", bytes);
+            } else {
+                capture.incomplete("client_read_error");
+            }
+        }
+    });
+    let upstream_body = if status.is_success()
+        && long_answer::committed(&parts)
+        && let Some(permit) = &share_permit
+    {
+        match long_answer::validated(
+            &state,
+            upstream_body,
+            &response_headers,
+            permit,
+            response_timeouts,
+        )
+        .await
+        {
+            Ok(bytes) => {
+                response_headers.remove(header::CONTENT_ENCODING);
+                response_headers.remove(header::CONTENT_LENGTH);
+                futures_util::future::Either::Left(futures_util::stream::iter([Ok(bytes)]))
+            }
+            Err(failure) => {
+                let (status, terminal) = match failure {
+                    long_answer::Failure::Invalid => (StatusCode::BAD_GATEWAY, "protocol_error"),
+                    long_answer::Failure::Broken => (StatusCode::BAD_GATEWAY, "transport_error"),
+                    long_answer::Failure::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+                };
+                if let Some(guard) = recent_traffic_guard.as_mut() {
+                    guard.set_status(status);
+                }
+                state.metrics.record_proxy_status(status);
+                if let Some(guard) = &mut share_llm_metrics_guard {
+                    guard.status = status.as_u16();
+                    guard.error_kind = Some(terminal.into());
+                    guard.terminal = Some(terminal);
+                }
+                let mut response = simple_response(status, terminal);
+                response.extensions_mut().insert(failure);
+                return response;
+            }
+        }
+    } else {
+        futures_util::future::Either::Right(upstream_body)
+    };
     if let Some(guard) = recent_traffic_guard.as_mut() {
         guard.set_status(status);
     }
@@ -7638,7 +7780,6 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         return tunnel_failure(response, &state.proxy.request_body_budget);
     }
     let is_event_stream = is_event_stream_response(&response_headers);
-    let response_length = upstream.content_length();
     // Token counts are not answers, and an encoded stream hides its last event.
     let answer = model_route_dispatch
         .filter(|_| {
@@ -7677,20 +7818,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // This is critical for SSE (text/event-stream) responses so that
     // downstream clients receive chunks in real time.
     let body_stream = proxy_response_body_stream(
-        upstream.bytes_stream().inspect({
-            let capture = debug_capture.clone();
-            let mut timing = body_context.stream_timing(live_request_id.as_deref());
-            move |chunk| {
-                if let Ok(bytes) = chunk {
-                    if let Some(timing) = timing.as_mut() {
-                        timing.first();
-                    }
-                    capture.chunk("client-response", bytes);
-                } else {
-                    capture.incomplete("client_read_error");
-                }
-            }
-        }),
+        upstream_body,
         is_event_stream
             .then(|| ProxyStreamProtocol::from_path(&path))
             .flatten(),
@@ -7972,6 +8100,12 @@ async fn read_proxy_request_body(
         .await;
     if result.as_ref().is_err_and(|error| error.kind.is_timeout()) {
         state.metrics.record_proxy_request_body_timeout();
+    }
+    if let Ok(wire) = &result
+        && let Some(wait) = context.answer_wait.get()
+    {
+        wait.inspect(state, context, headers, wire, path, surface)
+            .await;
     }
     result
 }
@@ -8357,7 +8491,11 @@ async fn handle_image_generation_stream_submit(
     ));
 
     let request_started = Instant::now();
-    let header_timeout = model_route_header_timeout(state, model_route_dispatch.as_ref());
+    let header_timeout = model_route_header_timeout(
+        &state.config.proxy_stream,
+        false,
+        model_route_dispatch.as_ref().and_then(|d| d.header_timeout),
+    );
     if let Some(dispatch) = &model_route_dispatch
         && let Err(reorder) = dispatch.start(&state.metrics, &share_cancellation, header_timeout)
     {
@@ -9824,6 +9962,19 @@ fn is_token_count_path(path: &str) -> bool {
             .any(|part| matches!(part, "count_tokens" | "input_tokens"))
 }
 
+// The offline paths have no text-only guard. Dashboard model tests also
+// arrive here as ordinary POSTs, sometimes with a real user's credentials.
+fn service_request(parts: &axum::http::request::Parts) -> bool {
+    let path = parts.uri.path();
+    is_text_metric_request(&parts.method, path)
+        && !is_token_count_path(path)
+        && parts.extensions.get::<DashboardProbe>().is_none()
+        && parts.extensions.get::<ModelList>().is_none()
+        && parts.extensions.get::<responses_ws::Probe>().is_none()
+        && !crate::api::extract_router_api_token(&parts.headers)
+            .is_some_and(|t| t.starts_with(diagnostic::PREFIX))
+}
+
 fn is_text_metric_request(method: &axum::http::Method, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     is_llm_inference_request(method, path)
@@ -11238,7 +11389,7 @@ pub(crate) mod tests {
 
     mod client_web_login;
     mod lifecycle_ops;
-    mod model_routing;
+    pub(crate) mod model_routing;
     mod request_moderation;
     mod router_upgrade;
     mod share_error_history;

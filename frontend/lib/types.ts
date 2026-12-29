@@ -1,3 +1,4 @@
+import type { SellerRecord } from "@/components/market/daily/model";
 import type { ShareOperation, ShareCapabilityPolicy, CapabilityConsent } from "@/lib/share-capabilities";
 import type { MessageKey } from "@/lib/i18n";
 export type AuthUser = {
@@ -7,6 +8,7 @@ export type AuthUser = {
 
 export type PasswordState = {
   hasPassword: boolean;
+  proofRequired?: boolean;
   version: number;
   loginEventId?: string | null;
 };
@@ -3366,6 +3368,7 @@ export type MarketProvider = {
     hostObservedSamples: number;
     fulfillmentSuccesses: number;
     fulfillmentTotal: number;
+    forcedRefunds?: number;
   };
   performance: {
     averageTtftMs?: number;
@@ -3398,6 +3401,7 @@ export type MarketProviderDailySupply = {
 };
 
 export type MarketProviderDetail = MarketProvider & {
+  sellerRecord?: SellerRecord;
   dailySupply: MarketProviderDailySupply[];
   shareSupply: Array<{
     listingId: string;

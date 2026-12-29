@@ -125,7 +125,11 @@ pub(super) fn amount(payload: &Value) -> Option<String> {
 fn review_receipt(item: &Claimed) -> bool {
     matches!(
         item.event_kind.as_str(),
-        "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment"
+        "topup_credited_received"
+            | "topup_refunded"
+            | "topup_duplicate_payment"
+            | "topup_review_required"
+            | "topup_payment_not_found"
     ) || (item.event_kind == "topup_closed_unpaid" && item.payload["channel"] == "perpay")
         || (item.event_kind == "topup_reversed" && item.payload["fromWalletMinor"].is_i64())
 }
@@ -601,10 +605,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "topup_closed_unpaid" => (
             "Top-up closed",
             "This order closed without a confirmed payment. No credit was added to your wallet.",
-        ),
-        "topup_review_required" => (
-            "Payment needs review",
-            "Payment evidence for this order needs checking. Do not pay for this order again. Review the order or contact your Router administrator.",
         ),
         "topup_reversed" => {
             daily = super::bilingual(item).unwrap_or_else(|| (

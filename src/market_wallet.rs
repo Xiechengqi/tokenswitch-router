@@ -893,19 +893,69 @@ pub(crate) fn credit_wallet_from_liability_tx(
             "refundable market liability is insufficient".into(),
         ));
     }
+    post_wallet_credit_tx(
+        conn,
+        user_id,
+        Posting {
+            kind: liability_kind,
+            subject_id: liability_id,
+            signed_units: amount_units,
+        },
+        source_kind,
+        source_id,
+        action,
+        &fingerprint,
+        now,
+    )
+}
+
+/// Unlike a refund, a platform expense draws on no pre-existing liability.
+pub(crate) fn credit_daily_cover_tx(
+    conn: &Connection,
+    user_id: &str,
+    units: i64,
+    source_id: &str,
+    now: &str,
+) -> Result<JournalResult, AppError> {
+    if units <= 0 {
+        return Err(AppError::Internal("invalid daily cover".into()));
+    }
+    post_wallet_credit_tx(
+        conn,
+        user_id,
+        Posting {
+            kind: "owner_loss",
+            subject_id: "owner",
+            signed_units: units,
+        },
+        "share_daily_day",
+        source_id,
+        "platform_cover",
+        &format!("{user_id}:{units}:owner_loss:owner"),
+        now,
+    )
+}
+
+fn post_wallet_credit_tx(
+    conn: &Connection,
+    user_id: &str,
+    debit: Posting<'_>,
+    source_kind: &str,
+    source_id: &str,
+    action: &str,
+    fingerprint: &str,
+    now: &str,
+) -> Result<JournalResult, AppError> {
+    let amount_units = debit.signed_units;
     ensure_wallet_tx(conn, user_id, now)?;
     let result = post_journal_tx(
         conn,
         source_kind,
         source_id,
         action,
-        &fingerprint,
+        fingerprint,
         &[
-            Posting {
-                kind: liability_kind,
-                subject_id: liability_id,
-                signed_units: amount_units,
-            },
+            debit,
             Posting {
                 kind: "wallet_available",
                 subject_id: user_id,
@@ -914,16 +964,16 @@ pub(crate) fn credit_wallet_from_liability_tx(
         ],
         now,
     )?;
-    debug_assert!(result.inserted);
-    if conn
-        .execute(
-            "UPDATE market_wallet_accounts
+    if result.inserted
+        && conn
+            .execute(
+                "UPDATE market_wallet_accounts
              SET posted_units = posted_units + ?2, version = version + 1, updated_at = ?3
              WHERE user_id = ?1 AND asset_code = 'USD' AND posted_units <= ?4",
-            params![user_id, amount_units, now, i64::MAX - amount_units],
-        )
-        .map_err(db_error("credit refunded market wallet"))?
-        != 1
+                params![user_id, amount_units, now, i64::MAX - amount_units],
+            )
+            .map_err(db_error("credit refunded market wallet"))?
+            != 1
     {
         return Err(AppError::Internal("market wallet refund overflow".into()));
     }

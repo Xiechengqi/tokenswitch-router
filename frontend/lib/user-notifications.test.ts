@@ -610,6 +610,17 @@ test("DujiaoPay outcomes use the channel receipt in the bell and open the local 
   }
 });
 
+test("old and new payment notices use the exact top-up even with no orderId in the payload", () => {
+  for (const eventKind of ["topup_review_required", "topup_payment_not_found"]) {
+    const notice = { ...item, eventKind, objectId: "one/two" };
+    assert.equal(notificationHref(notice), "/wallet-checkout/?topup=one%2Ftwo");
+    const payload = { titleZh: "充值", title: "Top-up", summaryZh: "等站长核对", summaryEn: "Waiting for review", orderId: "other" };
+    assert.equal(notificationHref({ ...notice, payload }), notificationHref(notice));
+    assert.equal(localizedNotice({ ...notice, payload }, "zh-CN")?.summary, payload.summaryZh);
+    assert.equal(localizedNotice({ ...notice, payload }, "en")?.summary, payload.summaryEn);
+  }
+});
+
 test("reversal receipts open the exact order and keep the fallback for older receipts", () => {
   const old = { ...item, eventKind: "topup_reversed", objectId: "refund/1", payload: { amountMinor: 500 } };
   assert.equal(localizedNotice(old, "zh-CN"), null);

@@ -61,7 +61,7 @@ impl Fixture {
                 requests_count: None,
                 share_status: None,
                 support: self.support.clone(),
-                app_runtimes: self.runtimes.clone(),
+                app_runtimes: Box::new(self.runtimes.clone()),
                 app_providers: Default::default(),
                 model_health: Default::default(),
                 manual_model_health: vec![evidence],
@@ -490,7 +490,7 @@ async fn canonical_health_ignores_runtime_success_overwrite_and_repairs_historic
         requests_count: None,
         share_status: None,
         support: f.support.clone(),
-        app_runtimes: ShareAppRuntimes::default(),
+        app_runtimes: Default::default(),
         app_providers: ShareAppProviders::default(),
         model_health: ShareModelHealthSummary {
             codex: vec![ModelHealthSummary {
