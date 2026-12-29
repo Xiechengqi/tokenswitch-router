@@ -2087,6 +2087,15 @@ fn resolve_incident_tx(
     if incident.resolved_at.is_some() {
         return Ok(None);
     }
+    if !details.is_object() {
+        details = serde_json::json!({"original": details});
+    }
+    details["durationSecs"] = now.saturating_sub(incident.started_at).max(0).into();
+    // An external resolution can contain just an ID or a new summary of the outcome.
+    // Local closures already carry the incident's original facts.
+    if source_event_id.is_some() && crate::notification_compose::is_market_alert(&incident.kind) {
+        details["trigger"] = incident.details.clone();
+    }
     if incident.kind == "ssh_emfile" {
         let mut evidence = trigger_evidence(tx, &HashMap::from([(incident.id.clone(), now)]))?;
         if let Some(trigger) = evidence.remove(&incident.id) {
@@ -2989,6 +2998,47 @@ mod tests {
         let historic = store.incident(event.incident_id).await.unwrap().unwrap();
         assert!(historic.copy.summary_zh.contains("3 次"));
         assert!(!historic.copy.summary_zh.contains("转发监听接入"));
+    }
+
+    #[test]
+    fn resolution_keeps_the_trigger_summary_and_nonnegative_duration_on_both_rows() {
+        let mut conn = test_connection();
+        init_alert_db(&conn).unwrap();
+        let policy = no_delivery();
+        let alert = AlertCondition {
+            kind: "market_finance_critical_case".into(),
+            scope: "client".into(),
+            details: serde_json::json!({"summary":"Review order X."}),
+            ..condition()
+        };
+        for (now, duration) in [(90, 0), (250, 150)] {
+            let tx = conn.transaction().unwrap();
+            let id = create_incident_tx(&tx, &alert, Some("open"), 100, &policy)
+                .unwrap()
+                .incident_id;
+            let incident = load_incident_by_id_tx(&tx, &id).unwrap().unwrap();
+            let resolution = resolve_incident_tx(
+                &tx,
+                &incident,
+                Some("close"),
+                "Closed",
+                serde_json::json!({"summary":"Closed."}),
+                now,
+                &policy,
+            )
+            .unwrap()
+            .unwrap();
+            let stored: AlertIncident = load_incident_by_id_tx(&tx, &id).unwrap().unwrap().into();
+            assert_eq!(resolution.details["durationSecs"], duration);
+            assert_eq!(stored.details, resolution.details);
+            assert_eq!(stored.details["summary"], "Closed.");
+            assert!(
+                stored
+                    .copy
+                    .summary_en
+                    .starts_with("Original alert: Review order X. Handled.")
+            );
+        }
     }
 
     #[tokio::test]

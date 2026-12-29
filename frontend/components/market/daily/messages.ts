@@ -7,7 +7,7 @@ import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
-import { cost, duration, money, percent, WHOLE, type DailyAccess, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, duration, money, percent, WHOLE, type DailyAccess, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function renewalTopup(short: unknown) {
   if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
@@ -76,9 +76,9 @@ function sellerCause(reason: unknown, reset: unknown, w: Words, at: (ms: number)
 }
 
 export function buyerCause(reason: unknown, w: Words, reset?: unknown, at?: (ms: number) => string) {
-  const cause = outage.buyer[reason === "offline" || reason === "quota" ? reason : "account"];
+  const cause = outage.buyer[reason === "offline" || reason === "quota" || reason === "official" ? reason : "account"];
   const label = w(cause.zh, cause.en);
-  if (reason !== "quota" || typeof reset !== "number" || !at) return label;
+  if ((reason !== "quota" && reason !== "official") || typeof reset !== "number" || !at) return label;
   return label + interpolate(w(outage.quotaRecovery.zh, outage.quotaRecovery.en), { at: at(reset) });
 }
 
@@ -155,6 +155,18 @@ export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) 
   };
 }
 
+export function continuationMessage(s: Subscription, state: Exclude<ReturnType<typeof outageContinuation>, "prompt" | undefined>,
+  t: Translate, w: Words, at: (ms: number) => string) {
+  const kind = s.overflow?.accountLimited ? "account" : "offline";
+  const values = { spent: money(s.overflow?.spentUnits ?? 0), limit: s.overflow?.limitUsd ?? 0 };
+  const title = state === "running" ? t(`shareMarket.overflow.${kind}Spending`, values)
+    : state === "off" ? t(`shareMarket.overflow.${kind}Stop`)
+    : t(`shareMarket.overflow.${kind}Halt`, { ...values, reason: t(`shareMarket.overflow.halt.${state}`) });
+  const reset = s.outageResetMs ? w(`预计 ${at(s.outageResetMs)} 恢复。`, `Service should resume at ${at(s.outageResetMs)}. `) : "";
+  const detail = kind === "account" ? reset + w("停用期间按时长退款。", "You'll be refunded for downtime.") : "";
+  return { title, detail };
+}
+
 export function subscriptionOutage(s: Subscription, w: Words, at?: (ms: number) => string) {
   if (s.kind !== "paid" || s.status !== "active" || !s.outage || s.exit?.allowed || !s.outageReason) return;
   return {
@@ -168,14 +180,17 @@ export function outageMessage(kind: string, p: Record<string, unknown>, w: Words
   if (kind !== "share_daily_down" && kind !== "share_daily_back") return;
   const back = kind === "share_daily_back";
   const seller = p.role === "provider";
-  const offline = !seller && !back && typeof p.overflowLimitUsd === "number";
-  const template = seller ? (back ? outage.providerBack : outage.providerDown) : back ? outage.buyerBack : offline ? outage.buyerOffline : outage.buyerDown;
-  const action = Number(p.overflowLimitUsd) > 0 ? outage.continue : outage.enable;
+  const overflow = !seller && !back && typeof p.overflowLimitUsd === "number";
+  const limited = overflow && p.reason === "quota";
+  const offline = overflow && p.reason === "offline";
+  const template = seller ? (back ? outage.providerBack : outage.providerDown) : back ? outage.buyerBack
+    : limited ? outage.buyerLimit : offline ? outage.buyerOffline : outage.buyerDown;
+  const action = Number(p.overflowLimitUsd) > 0 ? (limited ? outage.continueLimit : outage.continue) : (limited ? outage.enableLimit : outage.enable);
   const cause = sellerCause(p.reason, p.outageResetMs, w, at);
   const fill = (i: number) => interpolate(w(template.zh[i], template.en[i]), {
     share: typeof p.share === "string" ? p.share : "Share",
-    reason: seller ? cause.label : buyerCause(p.reason, w, back ? null : p.outageResetMs, at),
-    action: offline ? interpolate(w(action.zh, action.en), { limit: Number(p.overflowLimitUsd) }) : cause.fix,
+    reason: seller ? cause.label : buyerCause(limited ? "official" : p.reason, w, back ? null : p.outageResetMs, at),
+    action: offline || limited ? interpolate(w(action.zh, action.en), { limit: Number(p.overflowLimitUsd) }) : cause.fix,
     count: Number(p.affectedBuyers ?? 0),
     duration: duration(Number(p.downMs ?? 0), w),
   });

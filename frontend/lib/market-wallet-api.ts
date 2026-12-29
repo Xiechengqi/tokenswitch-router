@@ -107,7 +107,20 @@ export type MarketWalletTransaction = {
 
 export type MarketTopupOrderMode = "cashier" | "direct";
 
+export type BinanceBuyerPayment = {
+  state: "review" | "matched" | "credited_received" | "refunded";
+  reason: string | null;
+  received?: string;
+  receivedAt?: string;
+  refundReference?: string;
+  creditMinor?: number;
+  feeMinor?: number;
+};
+
 export type MarketWalletTopup = {
+  correctsOrderId?: string;
+  correctionOrderId?: string;
+  binancePayments?: BinanceBuyerPayment[];
   perpay?: { cnyAmountFen: number; receivedFen: number | null; expiresAt: string | null; review: boolean } | null;
   id: string;
   channelId: string;
@@ -937,6 +950,7 @@ export async function reverseMarketFinanceTopup(id: string, input: {
 // Buyer / Provider notifications
 
 export const MARKET_NOTIFICATION_KINDS = [
+  "topup_credited_received", "topup_refunded", "topup_duplicate_payment",
   "topup_credited", "topup_closed_unpaid", "topup_review_required", "topup_reversed",
   "wallet_low_runway", "renewal_upcoming_shortfall", "contract_suspended", "contract_resumed",
   "share_quota_low", "share_quota_exhausted",

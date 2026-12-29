@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{AppError, Connection, Page, db_error, params};
-use crate::db::{self, Row};
+use crate::db::{self, OptionalExtension, Row};
 
 pub(super) mod statement;
 #[cfg(test)]
@@ -488,6 +488,13 @@ fn entry(
     let mut detail = Detail::default();
     let mut daily = Daily::default();
     let subject = match source_kind.as_str() {
+        "topup" => Subject {
+            target_id: conn.query_row(
+                "SELECT id FROM market_topup_orders WHERE id = ?1 AND user_id = ?2 AND gateway_chain = 'binance_pay'",
+                params![row.get::<_, String>(2)?, user], |r| r.get(0),
+            ).optional()?,
+            ..Subject::default()
+        },
         "token_order" | "token_market" => {
             if !raw {
                 detail.requests = Some(row.get(7)?);

@@ -369,6 +369,7 @@ pub(crate) struct DailyShare {
     pub capability: Option<ShareMarketAppCapability>,
     pub quota: Option<crate::models::ShareUpstreamQuota>,
     pub quota_blocked: bool,
+    pub tokens_exhausted: bool,
     /// Brand and logo as any visitor may see them.
     pub identity: crate::provider_presentation::PublicProviderIdentity,
 }
@@ -379,7 +380,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
             "SELECT installation_id, owner_email, app_type, parallel_limit,
                     capability_policy_json IS NOT NULL OR COALESCE(share_access_policy_version, 0) >= ?2,
                     COALESCE(user_grants_json, '{}'), COALESCE(bindings_json, '{}'),
-                    app_runtimes_json, app_providers_json
+                    app_runtimes_json, app_providers_json, token_limit>=0 AND tokens_used>=token_limit
              FROM shares WHERE share_id = ?1",
             params![share_id, crate::models::GRANT_CAPABILITY_CONTRACT_VERSION],
             |row| {
@@ -393,6 +394,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, bool>(9)?,
                 ))
             },
         )
@@ -408,6 +410,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         bindings,
         runtimes,
         providers,
+        tokens_exhausted,
     )) = row
     else {
         return Ok(None);
@@ -427,6 +430,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         capability,
         quota,
         quota_blocked,
+        tokens_exhausted,
         identity: metadata.public_identity(),
     }))
 }

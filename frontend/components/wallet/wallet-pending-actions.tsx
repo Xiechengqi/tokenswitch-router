@@ -11,6 +11,7 @@ import { closeMarketWalletTopup, type MarketWalletTopup } from "@/lib/market-wal
 import { formatCnyFen, formatMinorUsd, formatWalletUnits, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { decideTransferReturn, type AwaitingReturn } from "@/lib/wallet-transfer-returns";
+import { binancePaymentText, binanceReviewReason } from "@/lib/binance-pay-review";
 import { isOpenTopup } from "./use-wallet-data";
 
 const ROW = "flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3 first:pt-0 last:pb-0";
@@ -75,6 +76,7 @@ export function WalletPendingActions({
           const canPay = order.buyerView?.canPay ?? awaiting;
           const canClose = order.buyerView?.canClose ?? awaiting;
           const until = order.buyerView?.payUntil ?? order.autoCloseAt;
+          const payment = order.binancePayments?.find(p => p.state === "review");
           const reviewing = order.status === "review_required" || order.perpay?.review;
           return (
             <li key={order.id} className={ROW}>
@@ -84,7 +86,8 @@ export function WalletPendingActions({
                   {t(awaiting ? "walletPage.topupAwaiting" : reviewing ? "walletPage.topupReviewing" : "walletPage.topupConfirming", { amount })}
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  {awaiting && until ? t("walletPage.topupAwaitingUntil", { time: time(until) }) : t(reviewing ? "walletPage.topupReviewingNote" : "walletPage.topupConfirmingNote")}
+                  {payment ? [t(binanceReviewReason(payment.reason)), binancePaymentText(payment, t)].join(" · ")
+                    : awaiting && until ? t("walletPage.topupAwaitingUntil", { time: time(until) }) : t(reviewing ? "walletPage.topupReviewingNote" : "walletPage.topupConfirmingNote")}
                 </p>
               </div>
               {awaiting ? (
@@ -100,6 +103,8 @@ export function WalletPendingActions({
                     </button>
                   ) : null}
                 </div>
+              ) : payment ? (
+                <a className={LINK_BUTTON} href={walletTopupCheckoutHref(order.id)}>{t("walletPage.viewPayment")}<ArrowRight className="size-4" aria-hidden /></a>
               ) : reviewing && auditHref ? (
                 <a className={LINK_BUTTON} href={auditHref}>{t("walletPage.topupAudit")}<ArrowRight className="size-4" aria-hidden /></a>
               ) : null}

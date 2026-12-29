@@ -63,7 +63,7 @@ export const marketOwnerMessagesEn = {
   "settings.marketFinance.cases.result": "Checked {n} cases. {m} matched and were closed. {k} still don’t match.",
   "settings.marketFinance.cases.siteWide": "Payments are paused site-wide",
   "settings.marketFinance.cases.stopped": "Recheck stopped after {n} cases. {m} are closed. You can try again.",
-  "settings.marketFinance.cases.summary": "{n} open cases, {u} accounts on hold",
+  "settings.marketFinance.cases.summary": "Open cases: {n} · Accounts on hold: {u}",
   "settings.marketFinance.case.wallet_projection_mismatch": "Wallet balance doesn’t match the ledger",
   "settings.marketFinance.case.provider_liability_mismatch": "Seller earnings don’t match the ledger",
   "settings.marketFinance.case.period_unfulfilled_mismatch": "Prepaid rent doesn’t match the remaining term",

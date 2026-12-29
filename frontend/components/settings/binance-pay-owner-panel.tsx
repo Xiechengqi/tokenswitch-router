@@ -36,8 +36,10 @@ import {
   type BinancePayAccount,
   type BinancePayOwnerSummary,
   type BinancePayReview,
+  type BinanceResolution,
   type BinancePayTransfer,
 } from "@/lib/binance-pay-api";
+import { binanceDecision, validRefundReference } from "@/lib/binance-pay-review";
 import { getMarketPaymentChannels, setMarketPaymentChannelEnabled, type MarketPaymentChannel } from "@/lib/market-wallet-api";
 import { formatMinorUsd } from "@/lib/market-wallet-money";
 import { decodeQrImage } from "@/lib/qr-image-decode";
@@ -60,7 +62,7 @@ type AccountDialog =
 
 type Confirm =
   | { kind: "archive"; account: BinancePayAccount }
-  | { kind: "credit"; review: BinancePayReview; transfer: BinancePayTransfer }
+  | { kind: "resolve"; review: BinancePayReview; transfer: BinancePayTransfer; action: BinanceResolution; reference: string }
   | { kind: "dismiss"; review: BinancePayReview }
   | { kind: "ignore"; transfer: BinancePayTransfer };
 
@@ -255,8 +257,9 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
     const ok = await perform("confirm", () => {
       switch (confirm.kind) {
         case "archive": return archiveBinancePayAccount(confirm.account.id, confirm.account.version);
-        case "credit": return resolveBinancePayOrder(confirm.review.orderId, {
-          action: "credit", transferId: confirm.transfer.transferId, expectedUpdatedAt: confirm.review.updatedAt,
+        case "resolve": return resolveBinancePayOrder(confirm.review.orderId, {
+          action: confirm.action, transferId: confirm.transfer.transferId, expectedUpdatedAt: confirm.review.updatedAt,
+          outcomeReference: confirm.action === "refund" ? confirm.reference : undefined,
         });
         case "dismiss": return resolveBinancePayOrder(confirm.review.orderId, {
           action: "dismiss", expectedUpdatedAt: confirm.review.updatedAt,
@@ -347,7 +350,7 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
               <ul className="grid min-w-0 gap-2">
                 {reviews.map((review) => (
                   <ReviewItem key={review.orderId} review={review} disabled={disabled}
-                    onCredit={(transfer) => setConfirm({ kind: "credit", review, transfer })}
+                    onResolve={(transfer) => setConfirm({ kind: "resolve", review, transfer, action: binanceDecision(transfer.credit!).action, reference: "" })}
                     onDismiss={() => setConfirm({ kind: "dismiss", review })} />
                 ))}
               </ul>
@@ -483,13 +486,24 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
       <ConfirmAlertDialog
         open={!!confirm}
         busy={busy === "confirm"}
-        title={confirm ? t(confirm.kind === "archive" ? "binancePay.owner.archiveTitle" : confirm.kind === "credit" ? "binancePay.owner.creditTitle" : confirm.kind === "dismiss" ? "binancePay.owner.dismissTitle" : "binancePay.owner.ignoreTitle") : ""}
+        title={confirm && t(`binancePay.owner.${confirm.kind}Title`)}
         description={<>
-          {confirm ? t(confirm.kind === "archive" ? "binancePay.owner.archiveBody" : confirm.kind === "dismiss" ? "binancePay.owner.dismissBody" : confirm.kind === "ignore" ? "binancePay.owner.ignoreBody" : "binancePay.owner.creditBody",
-            confirm.kind === "credit" ? { id: confirm.transfer.transferId } : undefined) : null}
+          {confirm?.kind === "resolve" ? (
+            <div className="grid gap-1">
+              <p className="break-words text-base font-semibold tabular-nums text-slate-900">
+                {t("binancePay.owner.compare", {
+                  ordered: `${confirm.review.amountMinor / 100} ${confirm.review.currency}`,
+                  received: `${confirm.transfer.amount} ${confirm.transfer.currency}`,
+                })}
+              </p>
+              <p className="break-all">{t("binancePay.owner.verifyTransfer", { id: confirm.transfer.transferId, buyer: confirm.review.userId })}</p>
+            </div>
+          ) : confirm && t(`binancePay.owner.${confirm.kind}Body`)}
           {error && confirm ? <span role="alert" className="mt-2 block text-destructive">{error}</span> : null}
         </>}
-        confirmLabel={confirm ? t(confirm.kind === "archive" ? "binancePay.owner.archive" : confirm.kind === "credit" ? "binancePay.owner.credit" : confirm.kind === "dismiss" ? "binancePay.owner.dismiss" : "binancePay.owner.ignore") : ""}
+        extra={confirm?.kind === "resolve" && <ResolutionOptions value={confirm} onChange={setConfirm} disabled={!!busy} />}
+        confirmDisabled={confirm?.kind === "resolve" && confirm.action === "refund" && !validRefundReference(confirm.reference)}
+        confirmLabel={confirm && t(`binancePay.owner.${confirm.kind === "resolve" ? confirm.action : confirm.kind}`)}
         cancelLabel={t("common.cancel")}
         onConfirm={() => void runConfirm()}
         onOpenChange={(next) => { if (!next && !busy) { setConfirm(null); setError(""); } }}
@@ -687,14 +701,55 @@ function AccountCard({ account, canEdit, busy, onEdit, onCredentials, onVerify, 
   );
 }
 
-function ReviewItem({ review, disabled, onCredit, onDismiss }: {
+type Resolution = Extract<Confirm, { kind: "resolve" }>;
+
+function ResolutionOptions({ value, onChange, disabled }: {
+  value: Resolution;
+  onChange: (next: Resolution) => void;
+  disabled: boolean;
+}) {
+  const { t } = useLocaleText();
+  const credit = value.transfer.credit!;
+  const { reason } = binanceDecision(credit);
+  const option = (action: BinanceResolution, blocked = false) => (
+    <label className={cn("flex min-h-9 items-center gap-2 rounded-lg border border-input px-3 py-2 focus-within:outline-2 focus-within:outline-offset-[-2px] focus-within:outline-ring",
+      blocked ? "bg-slate-50 text-slate-500" : "cursor-pointer bg-white text-slate-900")}>
+      <input type="radio" name="resolution" className="accent-slate-600" disabled={blocked}
+        checked={value.action === action} onChange={() => onChange({ ...value, action })} />
+      {t(`binancePay.owner.${action}`)}
+    </label>
+  );
+  return (
+    <fieldset className="grid min-w-0 gap-2" disabled={disabled}>
+      {option(credit.action === "credit" ? "credit" : "credit_received", !!reason)}
+      {reason ? <p className="text-xs text-amber-800">{t(reason)}</p> : null}
+      {credit.action === "credit_received" && value.action === "credit_received" ? (
+        <p className="text-xs leading-5">{t("binancePay.owner.net", { credit: formatMinorUsd(credit.creditMinor), fee: formatMinorUsd(credit.feeMinor) })}</p>
+      ) : null}
+      {option("refund")}
+      <p className="text-xs leading-5">{t("binancePay.owner.refundHint")}</p>
+      {value.action === "refund" ? (
+        <label className="grid gap-1 text-xs">
+          {t("binancePay.owner.reference")}
+          <input required autoComplete="off" maxLength={64} pattern="[A-Za-z0-9\-]{1,64}"
+            className={cn(WALLET_INPUT, "h-9 w-full focus-visible:outline-offset-[-2px]")}
+            value={value.reference} onChange={(e) => onChange({ ...value, reference: e.target.value })}
+            aria-invalid={!!value.reference && !validRefundReference(value.reference)} />
+        </label>
+      ) : null}
+      {value.review.status !== "credited" && value.review.status !== "expired" ? option("detach") : null}
+      {value.action === "detach" ? <p className="text-xs leading-5">{t("binancePay.owner.detachHint")}</p> : null}
+    </fieldset>
+  );
+}
+
+function ReviewItem({ review, disabled, onResolve, onDismiss }: {
   review: BinancePayReview;
   disabled: boolean;
-  onCredit: (transfer: BinancePayTransfer) => void;
+  onResolve: (transfer: BinancePayTransfer) => void;
   onDismiss: () => void;
 }) {
   const { t, locale } = useLocaleText();
-  const creditable = review.transfers.filter((transfer) => transfer.status === "unmatched" || transfer.status === "review");
   return (
     <li className="grid min-w-0 gap-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
       <p className="text-sm font-semibold tabular-nums text-slate-900">
@@ -713,18 +768,18 @@ function ReviewItem({ review, disabled, onCredit, onDismiss }: {
                 <span className="truncate tabular-nums text-slate-900">{t("binancePay.owner.transfer", { amount: transfer.amount, currency: transfer.currency, id: transfer.transferId, time: ownerDateText(transfer.transactionTime ?? transfer.firstSeenAt, locale) })}</span>
                 {transfer.reviewReason ? <span className="truncate text-slate-500">{codeLabel(t, "binancePay.reason.", transfer.reviewReason)}</span> : null}
               </span>
-              {creditable.includes(transfer) ? (
-                <Button size="sm" variant="outline" className="h-9 shrink-0" isDisabled={disabled} onPress={() => onCredit(transfer)}>
-                  {t("binancePay.owner.creditWith", { id: transfer.transferId.slice(-6) })}
+              {transfer.credit ? (
+                <Button size="sm" variant="outline" className="h-9 shrink-0" isDisabled={disabled} onPress={() => onResolve(transfer)}>
+                  {t("binancePay.owner.resolveWith", { id: transfer.transferId.slice(-6) })}
                 </Button>
               ) : null}
             </li>
           ))}
         </ul>
       ) : null}
-      <div>
-        <Button size="sm" variant="ghost" className="h-9" isDisabled={disabled} onPress={onDismiss}>{t("binancePay.owner.dismiss")}</Button>
-      </div>
+      {!review.transfers.some((transfer) => transfer.credit) ? (
+        <div><Button size="sm" variant="ghost" className="h-9" isDisabled={disabled} onPress={onDismiss}>{t("binancePay.owner.dismiss")}</Button></div>
+      ) : null}
     </li>
   );
 }

@@ -2083,6 +2083,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_only_requests_stop_before_admission_on_every_api() {
+        let state = market_state();
+        let (_, key) = issue(&state).await;
+        let messages = json!({"model":"m","max_tokens":16,
+            "messages":[{"role":"user","content":"find it"}],
+            "tools":[{"type":"web_search_20250305","name":"web_search"}]});
+        let responses = json!({"model":"m","input":"find it","stream":true,
+            "tools":[{"type":"web_search_preview"}]});
+        let mut forced_messages = messages.clone();
+        forced_messages["tool_choice"] = json!({"type":"tool","name":"web_search"});
+        let mut forced_responses = responses.clone();
+        forced_responses["tool_choice"] = json!({"type":"web_search_preview"});
+        let chat = json!({"model":"m","web_search_options":{},
+            "messages":[{"role":"user","content":"find it"}]});
+        let gemini = json!({"tools":[{"google_search":{}}],
+            "contents":[{"role":"user","parts":[{"text":"find it"}]}]});
+        for (api, body, language) in [
+            (Api::Messages, messages, "zh-CN,en"),
+            (Api::Messages, forced_messages, "en"),
+            (Api::Responses, responses, "en"),
+            (Api::Responses, forced_responses, "zh-CN,en"),
+            (Api::Chat, chat, "en"),
+            (Api::Gemini, gemini, "zh-CN,en"),
+        ] {
+            let request = Request::builder()
+                .uri(api.path("m", false))
+                .method("POST")
+                .header("x-api-key", &key)
+                .header(header::ACCEPT_LANGUAGE, language)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = handle(state.clone(), request).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{api:?}");
+            assert!(!response.headers().contains_key("x-tokenswitch-order-id"));
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            let error = payload(response).await;
+            let message = if language == "en" {
+                "Token Market cannot search the web yet, so this request was not charged. Turn web search off, or use a Share that supports it."
+            } else {
+                "Token 市场暂时不能联网搜索，这次没有收费。请关闭联网搜索，或改用支持搜索的 Share。"
+            };
+            assert_eq!(error["code"], "token_market_search_unavailable");
+            assert_eq!(error["message"], message);
+            assert_eq!(error["error"]["message"], message);
+            if api == Api::Gemini {
+                assert_eq!(error["error"]["code"], 400);
+                assert_eq!(error["error"]["status"], "INVALID_ARGUMENT");
+            } else {
+                assert_eq!(error["error"]["code"], error["code"]);
+                assert_eq!(error["error"]["type"], "invalid_request_error");
+                if api == Api::Messages {
+                    assert_eq!(error["type"], "error");
+                }
+            }
+        }
+        assert_no_search_purchase(&state).await;
+    }
+
+    #[tokio::test]
+    async fn paid_web_trial_refuses_search_before_admission() {
+        let state = market_state();
+        let token = "market-trial-session";
+        {
+            let c = state.store.conn.lock().await;
+            let session = auth::test_session(&c, "buyer");
+            c.execute(
+                "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+                params![crate::store::hash_token(token), session.session_id],
+            )
+            .unwrap();
+        }
+        let request = Request::builder()
+            .uri("/v1/token-market/me/try?api=responses")
+            .method("POST")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-token-market-consent", "paid")
+            .body(Body::from(
+                r#"{"model":"m","input":"find it","tools":[{"type":"web_search"}]}"#,
+            ))
+            .unwrap();
+        let app = control::router().with_state(state.clone());
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = payload(response).await;
+        assert_eq!(error["code"], "token_market_search_unavailable");
+        assert!(error["message"].as_str().unwrap().contains("not charged"));
+        assert!(error.get("error").is_none());
+        assert_no_search_purchase(&state).await;
+    }
+
+    async fn assert_no_search_purchase(state: &ServerState) {
+        let c = state.store.conn.lock().await;
+        for sql in [
+            "SELECT count(*) FROM token_market_orders",
+            "SELECT count(*) FROM market_wallet_holds WHERE user_id='buyer'",
+            "SELECT count(*) FROM token_market_attempts",
+            "SELECT count(*) FROM token_market_refusals",
+        ] {
+            assert_eq!(
+                c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+                0,
+                "{sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unknown_market_model_is_a_bounded_protocol_error() {
         let state = market_state();
         let (_, key) = issue(&state).await;

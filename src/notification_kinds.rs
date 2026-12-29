@@ -140,10 +140,46 @@ const NO_FLAP: i64 = 0;
 /// Resource metrics flap around thresholds; fold re-fires inside 15 minutes.
 const METRIC_FLAP_SECS: i64 = 15 * 60;
 
+// Buyer receipts use the same wording in the bell, email and Telegram.
+// They are dispatched by the wallet outbox, never as operator incidents.
+pub(crate) const TOPUP_RECEIVED: NoticeKind = record(
+    "topup_credited_received",
+    NO_FLAP,
+    "Top-up corrected",
+    "充值已更正",
+    "We received {received} for an order of {ordered}. We credited {credit} after a {fee} maintenance fee.",
+    "收到 {received}，和订单的 {ordered} 不同。已按实收入账 {credit}（扣维护费 {fee}）。",
+    None,
+    None,
+);
+pub(crate) const TOPUP_REFUNDED: NoticeKind = record(
+    "topup_refunded",
+    NO_FLAP,
+    "Payment returned on Binance",
+    "付款已在币安退回",
+    "We returned {received} on Binance. No wallet credit was added. Refund reference {reference}.",
+    "收到的 {received} 已在币安退回，没有入账。退款编号或备注为 {reference}。",
+    None,
+    None,
+);
+pub(crate) const TOPUP_DUPLICATE: NoticeKind = record(
+    "topup_duplicate_payment",
+    NO_FLAP,
+    "Extra payment under review",
+    "重复付款核对中",
+    "We received another payment for this order and are checking it. Please don’t pay again.",
+    "这笔订单多收到一次付款，正在核对。不用再付。",
+    None,
+    None,
+);
+
 /// Operator alert kinds produced from metrics (`metrics/mod.rs`) and clock
 /// health (`clock_health.rs`), plus market Owner signals
 /// (`market_notifications.rs`) and client-presence signals (`store.rs`).
 pub const KINDS: &[NoticeKind] = &[
+    TOPUP_RECEIVED,
+    TOPUP_REFUNDED,
+    TOPUP_DUPLICATE,
     action(
         "market_topup_risk_circuit",
         NO_FLAP,

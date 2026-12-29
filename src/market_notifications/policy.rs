@@ -132,7 +132,14 @@ pub(super) fn notice_current_tx(
         ).map_err(db_error("verify voucher order notice")),
         "voucher_seller_changed" => super::voucher_seller_notice_current_tx(conn, item),
         "wallet_transfer_return_requested" => conn.query_row("SELECT EXISTS(SELECT 1 FROM market_transfer_returns r JOIN market_wallet_transfers t ON t.id=r.transfer_id WHERE r.id=?1 AND r.status='requested' AND t.recipient_user_id=?2)",params![field("returnId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck return request")),
-        "topup_credited" => conn.query_row(
+        "topup_duplicate_payment" | "topup_refunded" => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_topup_orders o JOIN market_binance_pay_transfers t ON t.order_id=o.id
+             WHERE o.id=?1 AND o.user_id=?2 AND ?3=?4 || ':' || t.account_id || ':' || t.binance_order_id
+             AND ((?4='topup_refunded' AND t.outcome='refunded')
+               OR (?4='topup_duplicate_payment' AND t.status='review' AND t.review_reason='binance_duplicate_payment')))",
+            params![field("orderId"),item.recipient_user_id,field("notificationEventKey"),item.event_kind], |r|r.get(0))
+            .map_err(db_error("recheck Binance Pay transfer notice")),
+        "topup_credited" | "topup_credited_received" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_topup_orders t JOIN market_completed_topup_evidence e ON e.id=t.id WHERE t.id=?1 AND t.user_id=?2 AND t.status='credited')",
             params![field("orderId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck top-up receipt")),
         "topup_review_required" => conn.query_row(

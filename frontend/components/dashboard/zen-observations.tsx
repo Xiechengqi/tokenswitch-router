@@ -99,6 +99,16 @@ export function ZenObservations({ app, model, providerId, shareId, isCurrentActo
                       {row.upstreamStatus != null && <> · HTTP {row.upstreamStatus}</>}
                       {row.firstTokenMs != null && <> · {t(`${prefix}first`, { ms: row.firstTokenMs })}</>}
                     </p>
+                    {row.diagnostics?.reason && <p className="text-amber-900">{t(`${prefix}${row.diagnostics.reason}`)}</p>}
+                    {row.diagnostics && <p className="text-slate-600">
+                      {[
+                        row.diagnostics.wire && t(`${prefix}wire`, { wire: row.diagnostics.wire }),
+                        ...(["runtimeMs", "queueMs", "headersMs", "firstOutputMs", "totalMs"] as const).map(key => {
+                          const ms = row.diagnostics?.[key];
+                          return ms != null ? t(`${prefix}${key}`, { ms }) : null;
+                        }),
+                      ].filter(Boolean).join(" · ")}
+                    </p>}
                     {row.retryable === false && (row.outcome === "free_lane_gate" || row.cause === "free_lane_gate") &&
                       <p>{t("dashboard.connectDialog.zenHistory.noRetry")}</p>}
                     {row.waitUntilMs != null && row.waitUntilMs > now &&

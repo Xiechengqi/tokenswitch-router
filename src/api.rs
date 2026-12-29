@@ -12625,7 +12625,15 @@ async fn zen_observations(
     let actor = require_user_email(&state, &headers, "share:read").await?;
     let data = state
         .store
-        .zen_observations(&state.config, &share_id, &actor, query)
+        .zen_observations(
+            &state.config,
+            &share_id,
+            &actor,
+            query,
+            headers
+                .get(header::ACCEPT)
+                .is_some_and(|h| h == crate::store::catalog::ZEN_DIAGNOSTICS_V2),
+        )
         .await?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
 }

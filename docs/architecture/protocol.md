@@ -921,13 +921,17 @@ OpenCode Zen 的个人请求记录按需读取。连接弹窗展开对应面板�
 
 Router 检查封禁、调用权、安装实例、目录代次、模型策略和模型禁用规则，再向 Client 签名发送 `POST /_share-router/zen-observations`。正文含 `shareId`、`actor`、`app`、`providerId`、`model`、`scope`。Router 从当前认证信息取得 `actor`。两端在返回前复核授权和绑定。每用户每 10 秒最多 6 次读取，最多 16 个并发控制请求，控制请求超时为 5 秒，回执上限为 32 KiB。
 
-成功返回 `private, no-store`，正文为 `{version:1, app, model, windowMs:600000, observations:[…]}`。记录只包含最近请求的时间、客户端类别与可选版本、协议、操作、终态、原因、上游状态和尝试数、模型核验、首个输出耗时、可选等待截止时间与重试建议。时间戳均为 UTC 毫秒。调用程序仅为识别线索，标题与主对话可能同类。一次工具调用返回无法证明调用端已执行工具。个人结果不进入公共目录、健康日历和共享缓存。刷新只读内存记录，不触发模型调用。
+成功返回 `private, no-store`，默认正文为 `{version:1, app, model, windowMs:600000, observations:[…]}`。记录只包含最近请求的时间、客户端类别与可选版本、协议、操作、终态、原因、上游状态和尝试数、模型核验、首个输出耗时、可选等待截止时间与重试建议。时间戳均为 UTC 毫秒。调用程序仅为识别线索，标题与主对话可能同类。一次工具调用返回无法证明调用端已执行工具。个人结果不进入公共目录、健康日历和共享缓存。刷新只读内存记录，不触发模型调用。
+
+新面板用 `Accept: application/vnd.tokenswitch.zen-observations.v2+json` 请求个人记录。Router 仅在收到此值时向 Client 请求 v2，也可接受旧 Client 返回的 v1。v2 的可选 `diagnostics` 包含上游协议 `wire`、固定原因 `reason` 和毫秒耗时 `runtimeMs`、`queueMs`、`headersMs`、`firstOutputMs`、`totalMs`。首语义事件与首次可交付输出分开记录。原因包含用量冲突、拒绝参数、上下文上限、工具冲突、纯推理空答、缺少终态等。Router 校验字段、枚举与时间范围，不转发上游原文。未采集值保持为空，读取时不补发测试。
 
 无调用权返回 403，目录代次或绑定不一致时返回 409 并清空视图。旧 Client、控制链路故障或非法回执显示暂无诊断。空记录表示当前窗口没有证据。以上情况均保留连接、目录与原有测试方式。回滚可先撤下 Router 入口，再撤回 Client 记录和内部接口，原有模型绑定和上游冷却规则保持不变。
 
 OpenCode Zen 的 Claude 连接配置从绑定 Share 的 `GET /v1/models?app=claude&expectedShareId=…&expectedProviderId=…` 读取。Server 返回的可选 `claudeCode` 包含 `{fixed, models:[{id,displayName,maxOutputTokens,effort}]}`，值来自同一目录快照和该 Provider 的实际模型策略。Router 使用当前用户的 Share API Key 请求，绑定和来源校验通过后才生成命令，命令从 `TOKENSWITCH_API_KEY` 读取凭据。缺少扩展、目录过期或无推荐模型时只提示配置不可用。Share descriptor 和 `modelProbe` 继续用原有版本，Claude Code 验证由用户在终端运行。
 
 Codex CLI 同样从绑定 Share 的 `GET /v1/models?app=codex&expectedShareId=…&expectedProviderId=…` 读取可选的 `codexCli`，格式为 `{fixed, models:[{id,displayName,effort}]}`。命令选用目录里的实际模型 ID、HTTP Responses 和声明的推理档位，设置中性 verbosity 并关闭托管 Web 搜索。运行时从 `TOKENSWITCH_API_KEY` 取凭据。终端验证走实际 Codex CLI。
+
+两份 CLI 清单均可增加 `alternativesV2`，与原有正档位 `models` 的模型 ID 互斥。每项包含 `id`、`displayName`、`mode`。Codex 的 `none` 显式关闭推理，`omit` 省略档位设置。两款 CLI 遇到 `unavailable` 均展示 `reason` 对应的工具、协议、输出上限或档位限制。该扩展不改变模型策略和请求过滤。建议先升级支持双读的 Router，再升级 Client。旧 Router 继续读取正档位与 v1 个人记录，旧 Client 缺少的备选项和阶段信息保持为空。
 
 完整成功的文字连接测试可记为 `router_connection_test` 实时展示证据，慢响应阈值使用 Server 经控制面提供的配置；旧 Server 未提供阈值时，成功结果不提升实时健康状态。测试前后须核对配置 revision、epoch、绑定和健康指纹，配置或阈值已变化则不记入展示证据。只有当前代表 App 影响概览颜色，其他接口成功不证明代表接口正常。失败不按 HTTP 状态直接归罪 Provider：用户自身余额、授权、配额、并发及控制链路错误不写全局健康失败；仅明确归属于当前 Provider 的账号限流可写失败。媒体测试和外部“本地测试”不写文字模型健康。健康记录为 best-effort，不得阻断连接测试或把已完成推理变成失败。测试完成后刷新 Dashboard，不伪造前端成功颜色。
 

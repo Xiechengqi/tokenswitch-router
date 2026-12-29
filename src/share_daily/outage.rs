@@ -99,6 +99,15 @@ fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bo
     }
 }
 
+pub(crate) fn account_refusal(status: u16, code: Option<&str>) -> bool {
+    matches!(status, 402 | 429)
+        && verdict(status, None, code) == Some(false)
+        && !code.is_some_and(|code| {
+            let code = code.to_ascii_lowercase();
+            code.ends_with("concurrency_limit_exceeded") || code.ends_with("share_tokens_exhausted")
+        })
+}
+
 /// The account ran into one of its provider's limits, or the renter into the
 /// Share's own ceiling on concurrent requests.
 fn limited(status: u16, code: Option<&str>) -> bool {

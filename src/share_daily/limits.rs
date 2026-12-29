@@ -1,4 +1,4 @@
-//! The account's own limits are information, never an admission or billing rule.
+//! Account windows and the Client's explicit account-wide block.
 use super::*;
 use crate::{models::ShareUpstreamQuota, share_market::daily};
 
@@ -7,6 +7,34 @@ pub(super) struct Limits {
     pub official: Value,
     // A hard block can have an explicit end even without a usable percentage.
     pub reset: Option<i64>,
+    // An elapsed reset must not turn into an unknown wait while the Client syncs.
+    expired: bool,
+}
+
+pub(super) struct AccountLimit {
+    pub reset: Option<i64>,
+    pub interrupted: bool,
+}
+
+/// A refusal can explain a block immediately. Paying also requires the
+/// worker's open interval, regardless of what first opened it.
+pub(super) fn account_limit_tx(
+    c: &Connection,
+    share: &str,
+    ts: i64,
+) -> Result<Option<AccountLimit>> {
+    let Some(s) = daily::share_tx(c, share)?.filter(|s| s.quota_blocked && !s.tokens_exhausted)
+    else {
+        return Ok(None);
+    };
+    let limits = view(&s, ts);
+    if limits.expired {
+        return Ok(None);
+    }
+    Ok(Some(AccountLimit {
+        reset: limits.reset,
+        interrupted: outage::open(c, share)?,
+    }))
 }
 
 pub(super) fn view(share: &daily::DailyShare, ts: i64) -> Limits {
@@ -21,22 +49,20 @@ pub(super) fn quota_reset_tx(c: &Connection, share: &str, ts: i64) -> Result<Opt
 }
 
 fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
-    let future = |raw: Option<&str>| {
+    let timestamp = |raw: Option<&str>| {
         DateTime::parse_from_rfc3339(raw?)
             .ok()
             .map(|t| t.timestamp_millis())
-            .filter(|&at| at > ts)
     };
+    let until = timestamp(q.blocked_until.as_deref());
     let mut result = Limits {
-        reset: future(q.blocked_until.as_deref()),
+        reset: until.filter(|&at| at > ts),
+        expired: until.is_some_and(|at| at <= ts),
         ..Default::default()
     };
-    let Some(observed) = q
+    let observed = q
         .queried_at
-        .filter(|at| q.status == "ok" && (ts - 2 * HOUR_MS..=ts).contains(at))
-    else {
-        return result;
-    };
+        .filter(|at| q.status == "ok" && (ts - 2 * HOUR_MS..=ts).contains(at));
     let mut windows = Vec::new();
     let mut full_reset = None;
     let mut tightest = None;
@@ -54,10 +80,16 @@ fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
             "30d" => ("30_day", 30 * DAY_MS),
             _ => continue,
         };
-        let Some(reset) = future(tier.resets_at.as_deref()) else {
+        let Some(reset) = timestamp(tier.resets_at.as_deref()) else {
             continue;
         };
         let used = tier.utilization;
+        if used >= 100.0 {
+            full_reset = full_reset.max(Some(reset));
+        }
+        let Some(observed) = observed.filter(|_| reset > ts) else {
+            continue;
+        };
         let milli = (used * 10.0).round().clamp(1.0, 1000.0) as i64;
         let index = windows.len();
         windows.push(whole::Window {
@@ -65,9 +97,7 @@ fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
             used_milli: milli,
             resets_at_ms: Some(reset),
         });
-        if used >= 100.0 {
-            full_reset = full_reset.max(Some(reset));
-        } else if length > 0 {
+        if used < 100.0 && length > 0 {
             if used >= 90.0 {
                 tightest = tightest.max(Some((milli, index)));
             }
@@ -82,9 +112,13 @@ fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
             }
         }
     }
+    if until.is_none() {
+        result.expired = full_reset.is_some_and(|at| at <= ts);
+    }
     if windows.is_empty() {
         return result;
     }
+    let full_reset = full_reset.filter(|&at| at > ts);
     result.reset = result.reset.or(full_reset);
     // Put the window the warning describes first so clients need no second forecast.
     let (state, runs_out) = if blocked || full_reset.is_some() {

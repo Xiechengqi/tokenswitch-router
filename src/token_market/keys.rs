@@ -700,7 +700,7 @@ pub(super) async fn revoke(
 
 pub(crate) fn revoke_tx(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<()> {
     if c.execute("UPDATE token_market_keys SET revoked_ms=?3 WHERE buyer=?1 AND id=?2 AND revoked_ms IS NULL", params![buyer,id,ts])? == 1 {
-        c.execute("UPDATE share_daily_subscriptions SET overflow_key_id=NULL,overflow_outage=0 WHERE overflow_key_id=?1 AND buyer_user_id=?2", params![id,buyer])?;
+        c.execute("UPDATE share_daily_subscriptions SET overflow_key_id=NULL,overflow_outage=0,overflow_account=0 WHERE overflow_key_id=?1 AND buyer_user_id=?2", params![id,buyer])?;
         audit(c, buyer, "revoke_paid_key", id, json!({}), ts)?;
     }
     Ok(())

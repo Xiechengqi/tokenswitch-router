@@ -497,6 +497,10 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 
 告警接口返回 `closeMode`。能核对状态或已有恢复信号的事故、客户端离线、指标和时钟告警为 `auto`，上述四类记录为 `record`。其余市场事故为 `manual`，管理员可通过 `POST /v1/admin/alerting/incidents/:incident_id/close` 标记已处理，可附备注。其他类型或已关闭的事故返回 409。核对关闭和手动关闭保留原详情，在详情里分别记录 `closedBy=settled` 和 `closedBy=owner`，记录类满时收起为 `closedBy=age`。两者都会作废未发出的旧投递，不新发渠道消息。除上述四类记录外，站内通知更新为已恢复。业务方发来的恢复信号仍按原有规则处理。
 
+恢复时，事故和流转的 `details.durationSecs` 记录恢复时间减去事故开始时间的秒数，最小为 0。站长站内通知、Telegram、Bark 和告警页共用 `alert_copy` 的中英文文案。Client 恢复在线和移除分别使用「Client 已恢复」和「Client 监控已结束」，手机标题不再重复标注恢复。指标和时钟告警显示已恢复正常，市场和 Share 告警显示已处理，触发字段齐全时附原告警摘要。外部市场和 Share 恢复信号在 `trigger` 中保留原详情，买家填写的 `reason` 保持原样。恢复通知不附处理建议。Client 移除、LLM 错误率、SSH 监听文件描述符耗尽、规则停用以及缺少时长的旧记录均不展示持续时间。
+
+站内通知读取时，仅修正缺少 `durationSecs` 且已恢复的站长 `client_offline` 通知。按旧英文摘要的固定格式提取 Client 名称，取不到时只显示标题，不回写数据库。指标概览和事件页共用 `MetricEvent.copy`，快照使用事故当前状态，历史事件按各自流转的状态和详情生成文案。列表跳过 `observed`，缺少文案时显示原消息。事件页的类型代码和 JSON 默认折叠在「详情」中。
+
 确认与静默不伪造恢复；严重级别升级会重新唤醒已确认事故，静默到期仍异常时自动回到 firing，真实恢复始终产生 recovery transition。warning 不产生周期提醒；未确认 critical 的提醒以配置间隔为起点指数退避，最长 24 小时。每次可通知 transition 在同一 metrics SQLite 事务内冻结渠道 payload 并创建 delivery；同一事故尚未发送的旧 delivery 会先进入不可重试的 `superseded`，且曾接收高等级 firing 的当前启用渠道不会因事故降级而漏掉 recovery。worker 使用 60 秒 claim lease、带稳定 jitter 的指数退避和 12 次自动尝试；attempt number 防止过期 worker 覆盖已被重新认领的投递。
 
 渠道适配器通过稳定的字符串 ID 注册，投递 policy、outbox、渠道状态和管理 API 均不依赖具体供应商。当前注册 Telegram adapter（Bot `sendMessage`）与独立的运维 Bark adapter（`POST /push`）；未来渠道可在不改动事故状态机和存储模型的前提下加入。所有渠道错误在持久化和 API 返回前截断并清除换行或 Token/Device Key，Secret Settings 只返回 `hasValue`。

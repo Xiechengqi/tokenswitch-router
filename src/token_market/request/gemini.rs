@@ -137,17 +137,23 @@ pub(super) fn read(
     if let Some(v) = m.get_mut("tools") {
         tools(v, r)?
     }
-    if m.get("tools")
-        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-    {
-        m.remove("tools");
-        m.remove("toolConfig");
-    }
     if let Some(v) = m.get_mut("toolConfig") {
         camel(v);
         if let Some(o) = v.as_object_mut() {
             o.retain(|k, _| k == "functionCallingConfig");
         }
+    }
+    if m.get("tools")
+        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    {
+        if r.web_search
+            && m.get("toolConfig")
+                .is_none_or(|v| v["functionCallingConfig"]["mode"] != "NONE")
+        {
+            return Err(search_unavailable());
+        }
+        m.remove("tools");
+        m.remove("toolConfig");
     }
     Ok(Head {
         model,
