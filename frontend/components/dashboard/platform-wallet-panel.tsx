@@ -102,15 +102,16 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
 
   const linkedTask = params.get("task");
   const linkedTab = linkedTask === "transfer" ? "send" : linkedTask === "sell" ? "sell" : null;
-  const [tab, setTab] = React.useState<WalletTab>(() =>
-    // A transfer whose result is still unknown is settled there first.
-    linkedTab ?? (actorId && pendingTransferQuote(actorId) ? "send" : "topup"));
+  // After a reload, a transfer whose result is still unknown comes first.
+  const [unsettled] = React.useState(() => !!actorId && !!pendingTransferQuote(actorId));
+  const [tab, setTab] = React.useState<WalletTab>(linkedTab ?? (unsettled ? "send" : "topup"));
   const [prefill, setPrefill] = React.useState<TransferPrefill>(null);
   const [formBusy, setFormBusy] = React.useState(false);
   // A transfer under review: changing its prefill would drop the quote.
   const [transferBusy, setTransferBusy] = React.useState(false);
   const [refreshError, setRefreshError] = React.useState("");
 
+  React.useEffect(() => { if (unsettled) focusActions(); }, [unsettled]);
   // Links from notifications and other pages land on the matching card.
   React.useEffect(() => {
     if (linkedTab) { setTab(linkedTab); focusActions(); }
