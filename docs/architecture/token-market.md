@@ -78,6 +78,20 @@ Share 所有者须在本站注册并验证邮箱，收款身份与 Share 所有�
 
 Owner 在「自定义来源」顶部看到 `GET /v1/admin/token-market/verifications` 返回的 `requests` 队列（最多 100 条，旧的在前；身份已变化的行在同一读取中关闭为 `stale`）。「核验」仍进入原有设置草稿和保存事务，批准提交时同一事务把该 Share 的未结申请关闭为 `approved`；「不通过」调用 `POST /v1/admin/token-market/verifications/requests/{id}/decline`，填写 1–300 字原因并写入审计。新申请只给 Owner 发一次 `token_source_review_requested` 信号；批准和拒绝分别给卖家发送可按请求 ID 去重的 `token_source_verified`、`token_source_declined`。没有申请的核验不发送卖家通知。卖家说明不进入给 Owner 的邮件正文，页面始终按纯文本显示。
 
+### 卖家看到的请求数
+
+`GET /v1/token-market/me/supply` 的每个模型与 API 组合都有 `requests7d`，统计最近 7 天全市场的成功请求。不同 API 分开计数。挂售弹窗在各 API 内按次数从多到少展示，价格仍是扣除服务费后的到手价。「可挂售」按每个 Share 可售组合的请求总数排序。
+
+需求和速度共用每分钟一次的分页读取。只计成功订单最终选中的那次尝试，按它的开始时间从快照时刻往前分成 7 个连续的 24 小时段。失败和重试不重复计数。没有首字时间也计入需求，需求不受速度统计的样本数限制。没有快照或快照已满两分钟时，接口省略需求字段。
+
+已确认挂售的 `schedules[shareId]` 包含 `dailyListed` 和 `demand`。`dailyListed` 沿用 Share 市场的出租占用判断。`demand` 只汇总这个 Share 当前勾选的模型与 API，包含自动跟随的模型。
+
+- `days` 是截至快照时连续挂售的整天数，最多 7 天。从设置生效时算起，到期前确认的连续修改沿用原起点。下架、过期后重新挂售从新确认时算起。不满一天时为 0，各计数为 0，页面改用所选组合的 `requests7d` 介绍市场需求。
+- `requests` 是这几天的全市场总数。`mine` 只计当前卖家的这个 Share。同一来源的其他 Share 价格总是一样，接到的请求一律计入 `same`，站长调过价也不变。别的来源按下单时的 `decision_json.coefficientPpm` 与这个 Share 对应组合当前的买家价比较。较低计入 `lower`，相同计入 `same`，较高或价格不明计入 `other`。四项之和等于 `requests`。
+- `topLower` 给出低价请求最多的来源 `supplier`、其中最常见的成交系数 `coefficientPpm` 和该来源按这个价格接到的 `requests`。没有低价请求时为 `null`。接口不列出其他卖家的身份、Share 或个人接单数。
+
+行内优先提示如何恢复接单，其次提示全忙时可调高并发。只有接单中、并发已满或等待时段才显示需求提示。自己接到的请求不足总数的五分之一，且低价来源接到其他请求的至少一半时，显示来源和买家价。尚未按天出租时提供 Share 市场的文字链接。否则，自己不足五分之一且有同价请求时说明轮流接单和会话保留规则。这些统计不参与分单。
+
 ### 停止接单与恢复通知
 
 卖家在挂售页查看每个 Share 的接单状态。`GET /v1/token-market/me/supply` 用以下 `reason` 区分平台侧的三种暂停。不会向卖家返回站长填写的备注。

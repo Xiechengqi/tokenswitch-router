@@ -11,7 +11,7 @@ import { formatWalletUnits, roundWalletUnits, suggestedTokenTopupUnits, walletTo
 import { ApiError, parseJson } from "@/lib/api";
 import type { ShareUserPolicy } from "@/lib/types";
 import type { OfferStatus } from "./model-groups";
-export { modelName } from "./model-groups";
+export { modelName, requestText } from "./model-groups";
 import { rate, type EstimateMix } from "./pricing";
 import { providerName, supplierIcon } from "./suppliers";
 import { lowRunwayText } from "./spend-copy";
@@ -108,6 +108,7 @@ export type Product = {
   revision?: number;
 };
 export type Supply = {
+  requests7d?: number;
   speed?: { firstMsP50: number; sourceFirstMsP50?: number };
   verification?: import("@/lib/types").MarketVerification;
   review?: { state: "open" | "declined"; createdMs: number; reason?: string | null; retryMs?: number | null };
@@ -377,9 +378,6 @@ export const money = (v: bigint | string | number = 0) => formatWalletUnits(Stri
 /** For totals read at a glance. Put `money` in the title. */
 export const money2 = (v: bigint | string | number = 0) => roundWalletUnits(String(v), 2);
 /** For a column of small amounts, so that the decimal points line up. */
-/** "1 request", "2 requests". */
-export const requestText = (w: Words, n: number) =>
-  n.toLocaleString() + w(" 次请求", n === 1 ? " request" : " requests");
 export const money4 = (v: bigint | string | number = 0) => roundWalletUnits(String(v), 4);
 export const date = (ms?: number) =>
   ms ? new Date(ms).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) : "—";

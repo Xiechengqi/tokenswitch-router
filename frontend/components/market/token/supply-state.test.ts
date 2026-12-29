@@ -1,13 +1,122 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import type { Supply } from "./common";
-import { busyHint, lead, listingMessage, listingParallel, supplyState } from "./supply-state";
+import type { Supply, Words } from "./common";
+import type { Schedule } from "./schedule";
+import {
+  availableText, busyHint, byAvailableRequests, byRequests, demandDetail, lead, listingHint,
+  listingMessage, listingParallel, listingSelection, offerNote, offerText, supplyState, targetId,
+} from "./supply-state";
 
 const zh = (text: string) => text;
 const en = (_: string, text: string) => text;
 const row = (reason: string, patch: Partial<Supply> = {}) =>
   ({ authorized: true, selected: true, reason, ...patch }) as Supply;
+
+const offer = (model: string, requests7d?: number) => row("eligible", {
+  model, requests7d, api: "chat", supplier: "openai", quote: model, coefficientPpm: 50000,
+  available: true, eligible: true, selected: false,
+});
+const listed = (demand: Partial<NonNullable<Schedule["demand"]>> = {}, dailyListed = false) =>
+  row("ready", { schedule: {
+    scheduleRevision: 1, plan: null, open: true, windows: [], dailyListed,
+    demand: { days: 7, requests: 120, mine: 3, lower: 0, same: 117, other: 0, topLower: null, ...demand },
+  } });
+const hint = (w: Words, s: Supply, others: Supply[] = []) =>
+  listingHint(w, s, [s, ...others], supplyState(w, s.reason, s).fix, true);
+const topLower = { supplier: "openai", coefficientPpm: 50000, requests: 100 };
+
+test("a partial first day uses the selected APIs' week, without a zero-day share", () => {
+  const s = { ...listed({ days: 0, requests: 0, mine: 0, same: 0 }), requests7d: 200 };
+  const more = [row("ready", { requests7d: 27 }), offer("other", 900)];
+  assert.equal(hint(zh, s, more)?.text, "刚挂出不到一天。最近 7 天市场上这些模型有 227 次请求。");
+  assert.match(hint(en, s, more)!.text, /less than a day.*227 requests.*last 7 days/);
+  assert.equal(demandDetail(zh, s), undefined);
+  assert.equal(hint(zh, { ...s, requests7d: 0 })?.text, "最近 7 天没有买家用过这些模型。");
+  assert.equal(hint(en, row("ready")), undefined);
+});
+
+test("no buyers suggests only the busiest available offer left out", () => {
+  const s = listed({ days: 2, requests: 0, mine: 0, same: 0 });
+  const more = [
+    offer("smaller", 100), offer("gpt-6.3-astra", 227),
+    { ...offer("not-for-sale", 500), eligible: false }, { ...offer("already", 900), selected: true },
+  ];
+  assert.equal(hint(zh, s, more)?.text, "最近 2 天没有买家用过这些模型。GPT-6.3 Astra 有 227 次请求，可在挂售设置里加上。");
+  assert.equal(hint(en, s, more)?.text, "No buyers used these models in the last 2 days. GPT-6.3 Astra had 227 requests. You can add it in listing settings.");
+  assert.equal(hint(en, s, [offer("quiet", 0)])?.text, "No buyers used these models in the last 2 days.");
+});
+
+test("lower prices use the buyer discount and link to daily sales only when needed", () => {
+  const lower = { lower: 100, same: 17, topLower };
+  const s = listed(lower);
+  const text = "最近 7 天有 120 次请求，100 次由价格更低的「OpenAI」（0.5 折）接走。";
+  assert.deepEqual(hint(zh, s), {
+    text: text + "价格由站长统一定，想自己定价可去 ",
+    link: { label: "Share 市场", href: "/share-market/?view=selling" }, after: "按天出租。",
+  });
+  assert.match(hint(en, s)!.text, /120 requests.*OpenAI handled 100.*95% off.*site owner/);
+  assert.equal(hint(en, s)?.link?.label, "Share Market");
+  assert.deepEqual(hint(zh, listed(lower, true)), { text });
+  assert.equal(hint(en, listed(lower, true))?.link, undefined);
+});
+
+test("half of the other requests qualifies, exactly one fifth of all requests does not", () => {
+  const split = (mine: number, lower: number) => listed({
+    mine, lower, same: 120 - mine - lower, topLower: { ...topLower, requests: 30 },
+  });
+  assert.match(hint(zh, split(20, 50))!.text, /30 次由价格更低/);
+  assert.match(hint(zh, split(20, 49))!.text, /同价来源轮流/);
+  assert.match(hint(zh, split(23, 60))!.text, /价格更低/);
+  assert.equal(hint(zh, split(24, 60)), undefined);
+  assert.equal(hint(zh, split(24, 0)), undefined);
+  assert.equal(hint(zh, listed({ same: 0, other: 117 })), undefined);
+  assert.equal(hint(zh, listed())?.text, "最近 7 天有 120 次请求，你接了 3 次。同价来源轮流接单，离线时分不到单，进行中的对话会留在原来的账号。");
+  assert.match(hint(en, listed())!.text, /3 of 120 requests.*same price take turns.*same account/);
+  assert.deepEqual(demandDetail(zh, listed()), ["最近 7 天请求", "3 / 120 次"]);
+  assert.deepEqual(demandDetail(en, listed({ days: 1 })), ["Requests in the last day", "3 / 120"]);
+});
+
+test("a fix takes precedence over busy advice, then demand is limited to selling states", () => {
+  const s = listed();
+  const small = { ...s, busyToday: 5, policy: { tokenPeriod: "day" as const, parallelLimit: 1 } };
+  assert.equal(hint(zh, { ...small, reason: "offline" })?.text, supplyState(zh, "offline").fix);
+  assert.equal(hint(en, small)?.text, busyHint(en, small));
+  for (const reason of ["ready", "busy", "schedule_waiting"])
+    assert.match(hint(zh, { ...s, reason })!.text, /同价来源/);
+  for (const reason of ["syncing", "eligible", "paused", "cooldown"])
+    assert.equal(hint(zh, { ...s, reason }), undefined);
+});
+
+test("listing and offer counts use available APIs and after-fee prices, omitting zero counts", () => {
+  const a = [offer("a", 200), offer("b", 27), { ...offer("off", 500), available: false }];
+  const b = [offer("c", 210)];
+  const empty = [offer("none", 0), offer("unknown")];
+  assert.deepEqual([empty, b, a].sort(byAvailableRequests), [a, b, empty]);
+  assert.equal(availableText(zh, a), "最近 7 天市场上有 227 次请求");
+  assert.equal(availableText(en, a), "227 requests across the market in the last 7 days");
+  assert.equal(availableText(zh, empty), undefined);
+  assert.equal(offerText(zh, a[0], 1000), "到手 0.45 折 · 200 次");
+  assert.equal(offerText(en, offer("m", 1), 1000), "4.5% of list · 1 request");
+  assert.equal(offerText(zh, empty[0], 1000), "到手 0.45 折");
+  assert.equal(offerNote(zh, a), "价格是扣除服务费后的到手价，次数是最近 7 天全市场的请求数。");
+  assert.match(offerNote(en, b), /after the service fee.*last 7 days/);
+  assert.equal(offerNote(zh, empty), "各模型显示的是扣除服务费后的到手价。");
+  assert.equal(offerNote(en, empty), "Each model shows what you receive after the service fee.");
+});
+
+test("sorting and reselecting offers leaves the quote payload and unchanged flag intact", () => {
+  const rows = [offer("a", 0), offer("b", 227), offer("c", 3)];
+  const initial = rows.map(targetId);
+  const sorted = byRequests(rows);
+  assert.deepEqual(sorted.map((r) => r.model), ["b", "c", "a"]);
+  const original = listingSelection(rows, initial, initial, []);
+  assert.deepEqual(listingSelection(rows, initial, sorted.map(targetId), []), original);
+  assert.deepEqual(original.choices.map((r) => r.quote), ["a", "b", "c"]);
+  assert.equal(original.changed, false);
+  assert.equal(listingSelection(rows, initial, initial.slice(1), []).changed, true);
+  assert.equal(listingSelection(rows, initial, initial, ["chat"]).changed, true);
+});
 
 test("only a new listing starts at three or the Share's lower limit", () => {
   for (const [limit, expected] of [[0, "3"], [1, "1"], [2, "2"], [8, "3"]] as const)

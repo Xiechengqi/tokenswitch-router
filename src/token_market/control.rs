@@ -554,6 +554,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         .token_market_speed
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    speeds.add_demand(&c, &user.user_id, &mut rows, &mut schedules, ts)?;
     for row in &mut rows {
         if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
             if let Some(own) = speeds.own(&user.user_id, row, ts) {

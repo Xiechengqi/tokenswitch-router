@@ -1,5 +1,8 @@
-import type { Model } from "./common";
+import type { Model, Words } from "./common";
 import { estimate100M } from "./pricing";
+
+export const requestText = (w: Words, n: number) =>
+  n.toLocaleString() + w(" 次请求", n === 1 ? " request" : " requests");
 
 export type OfferStatus = "ready" | "busy" | "offline" | "unpriced" | "paused";
 export type ModelSort = "default" | "price" | "first";

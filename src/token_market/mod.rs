@@ -13,6 +13,7 @@ pub(crate) mod admission;
 pub(crate) mod authority;
 mod billing;
 pub(crate) use billing::MATURITY_MS;
+mod demand;
 mod estimates;
 mod evidence;
 mod stops;

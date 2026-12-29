@@ -3,19 +3,20 @@ use super::*;
 use crate::store::AppStore;
 use std::collections::{HashMap, HashSet};
 
-const WEEK_MS: i64 = 7 * 86_400_000;
+const WEEK_MS: i64 = 7 * demand::DAY_MS;
 const REFRESH_MS: i64 = 60_000;
 const PAGE: i64 = 256;
 const LIMIT: usize = 200;
 const MIN: usize = 5;
 
-type Endpoint = (String, String, String); // model, supplier, API
-type Share = (String, String); // seller, Share
+pub(super) type Endpoint = (String, String, String); // model, supplier, API
+pub(super) type Share = (String, String); // seller, Share
 
 #[derive(Default)]
 pub(crate) struct SpeedBook {
     at: i64,
     entries: HashMap<Endpoint, Summary>,
+    demand: demand::Book,
 }
 
 struct Summary {
@@ -24,8 +25,26 @@ struct Summary {
 }
 
 impl SpeedBook {
+    fn fresh(&self, ts: i64) -> bool {
+        self.at > 0 && (0..2 * REFRESH_MS).contains(&(ts - self.at))
+    }
+
+    pub(super) fn add_demand(
+        &self,
+        c: &Connection,
+        seller: &str,
+        rows: &mut [Value],
+        schedules: &mut serde_json::Map<String, Value>,
+        ts: i64,
+    ) -> Result<()> {
+        if self.fresh(ts) {
+            self.demand.apply(c, seller, rows, schedules, self.at)?;
+        }
+        Ok(())
+    }
+
     fn get(&self, model: &str, supplier: &str, api: &str, ts: i64) -> Option<&Summary> {
-        if !(0..2 * REFRESH_MS).contains(&(ts - self.at)) {
+        if !self.fresh(ts) {
             return None;
         }
         self.entries
@@ -111,6 +130,7 @@ impl Sample {
 
 async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<SpeedBook> {
     let mut groups = HashMap::<Endpoint, Sample>::new();
+    let mut demand = demand::Book::default();
     let mut cursor = (at, i64::MAX);
     loop {
         // Walk token_market_attempts_recent backwards with its rowid tie-breaker.
@@ -118,10 +138,12 @@ async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<Speed
         let c = conn.lock().await;
         let mut stmt = c.prepare(
             "SELECT a.started_ms,a.seq,a.model,o.supplier,o.api,a.seller,a.share_id,
-                    a.output_ms-a.started_ms,a.finished_ms-a.output_ms,
-                    CASE WHEN json_valid(o.usage_json) THEN CAST(json_extract(o.usage_json,'$.output') AS INTEGER) END
+                    CASE WHEN a.effect='success' AND a.output_ms>=a.started_ms THEN a.output_ms-a.started_ms END,
+                    a.finished_ms-a.output_ms,
+                    CASE WHEN json_valid(o.usage_json) THEN CAST(json_extract(o.usage_json,'$.output') AS INTEGER) END,
+                    o.status IS 'success', CASE WHEN o.status='success' THEN a.decision_json->>'coefficientPpm' END
              FROM token_market_attempts a LEFT JOIN token_market_orders o
-               ON o.id=a.order_id AND o.attempt_id=a.id AND a.effect='success' AND a.output_ms>=a.started_ms
+               ON o.id=a.order_id AND o.attempt_id=a.id AND (o.status='success' OR a.effect='success')
              WHERE a.started_ms>=?1 AND (a.started_ms,a.seq)<(?2,?3)
              ORDER BY a.started_ms DESC,a.seq DESC LIMIT ?4",
         )?;
@@ -130,9 +152,11 @@ async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<Speed
                 Some(supplier) => Some((
                     (r.get(2)?, supplier, r.get(4)?),
                     (r.get(5)?, r.get(6)?),
-                    r.get(7)?,
+                    r.get::<_, Option<i64>>(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get::<_, bool>(10)?,
+                    r.get(11)?,
                 )),
                 None => None,
             };
@@ -144,11 +168,16 @@ async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<Speed
             let (next, sample) = row?;
             cursor = next;
             count += 1;
-            if let Some((key, share, first, elapsed, output)) = sample {
-                groups
-                    .entry(key)
-                    .or_default()
-                    .observe(share, first, elapsed, output);
+            if let Some((key, share, first, elapsed, output, success, rate)) = sample {
+                if success {
+                    demand.observe(&key, &share, rate, at - cursor.0);
+                }
+                if let Some(first) = first {
+                    groups
+                        .entry(key)
+                        .or_default()
+                        .observe(share, first, elapsed, output);
+                }
             }
         }
         if count < PAGE {
@@ -160,7 +189,11 @@ async fn collect(conn: &tokio::sync::Mutex<Connection>, at: i64) -> Result<Speed
         .into_iter()
         .filter_map(|(k, s)| Some((k, s.finish()?)))
         .collect();
-    Ok(SpeedBook { at, entries })
+    Ok(SpeedBook {
+        at,
+        entries,
+        demand,
+    })
 }
 
 pub(super) fn start(store: AppStore) {
@@ -241,15 +274,24 @@ mod tests {
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300)
             INSERT INTO token_market_attempts(seq,id,order_id,model,seller,share_id,started_ms,output_ms,finished_ms,effect)
             SELECT i,i,i,'m','me',iif(i<=5,'quiet','busy'),1000,1000+i,2000+i,'success' FROM n;
-            INSERT INTO token_market_orders(id,attempt_id,supplier,api,usage_json)
-            SELECT id,id,'one','chat',json_object('output',85) FROM token_market_attempts;
+            INSERT INTO token_market_orders(id,attempt_id,supplier,api,usage_json,status)
+            SELECT id,id,'one','chat',json_object('output',85),'success' FROM token_market_attempts;
             UPDATE token_market_orders SET supplier='two' WHERE rowid BETWEEN 6 AND 12;
             UPDATE token_market_orders SET api='responses' WHERE rowid BETWEEN 13 AND 16;
             UPDATE token_market_attempts SET output_ms=NULL WHERE seq=6;
             UPDATE token_market_attempts SET effect='neutral' WHERE seq=7;
-            UPDATE token_market_attempts SET started_ms=999 WHERE seq=8;").unwrap();
+            UPDATE token_market_orders SET status='failed' WHERE rowid=7;
+            UPDATE token_market_attempts SET started_ms=999 WHERE seq=8;
+            UPDATE token_market_attempts SET order_id=6 WHERE seq=9;
+            UPDATE token_market_attempts SET seller='another',share_id='private' WHERE seq BETWEEN 10 AND 12;
+            UPDATE token_market_attempts SET decision_json=json_object('coefficientPpm',
+                CASE WHEN seq IN (5,17) THEN 100000 WHEN seq=18 THEN 200000 ELSE 50000 END) WHERE seq<=18;
+            INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
+            VALUES('op','quiet','i','email','me','market','pool','[]',900,1000);").unwrap();
         let at = WEEK_MS + 1000;
-        let book = collect(&tokio::sync::Mutex::new(c), at).await.unwrap();
+        let conn = tokio::sync::Mutex::new(c);
+        let book = collect(&conn, at).await.unwrap();
+        let c = conn.into_inner();
         assert_eq!(
             book.public("m", "one", Api::Chat, at),
             Some(&json!({
@@ -262,5 +304,38 @@ mod tests {
         assert_eq!(book.own("me", &row, at), Some(&json!({"firstMsP50":3})));
         assert!(book.own("another", &row, at).is_none());
         assert!(book.own("me", &row, at + 2 * REFRESH_MS).is_none());
+
+        let supply = |ts| {
+            let mut rows = [
+                json!({"shareId":"quiet","model":"m","api":"chat","selected":true,"coefficientPpm":100000}),
+                json!({"shareId":"quiet","model":"m","api":"responses","selected":false}),
+                json!({"shareId":"quiet","model":"other","api":"chat","selected":true}),
+            ];
+            let mut schedules =
+                serde_json::Map::from_iter([("quiet".into(), json!({"confirmed":true}))]);
+            book.add_demand(&c, "me", &mut rows, &mut schedules, ts)
+                .unwrap();
+            (rows, schedules.remove("quiet").unwrap())
+        };
+        let (rows, listing) = supply(at);
+        // Includes the non-streaming order. Excludes a failure, an earlier attempt
+        // of the same order, the old row and the four orders through another API.
+        assert_eq!(rows[0]["requests7d"], 293);
+        assert_eq!(rows[1]["requests7d"], 4);
+        assert_eq!(rows[2]["requests7d"], 0);
+        assert_eq!(
+            listing,
+            json!({"confirmed":true,"dailyListed":false,"demand":{
+                "days":7,"requests":293,"mine":5,"lower":4,"same":1,"other":283,
+                "topLower":{"supplier":"two","coefficientPpm":50000,"requests":4}
+            }})
+        );
+        let response = json!([rows, listing]).to_string();
+        for private in ["seller", "another", "private", "busy"] {
+            assert!(!response.contains(private));
+        }
+        let (rows, listing) = supply(at + 2 * REFRESH_MS);
+        assert!(rows.iter().all(|r| r.get("requests7d").is_none()));
+        assert_eq!(listing, json!({"confirmed":true}));
     }
 }

@@ -1,7 +1,21 @@
 "use client";
 import { SellerClaims, type ClaimFeed } from "../claims";
 
-import { busyHint, lead, listingParallel, supplyState } from "./supply-state";
+import {
+  availableText,
+  byAvailableRequests,
+  byRequests,
+  demandDetail,
+  lead,
+  listingHint,
+  listingParallel,
+  listingSelection,
+  offerNote,
+  offersOf,
+  offerText,
+  supplyState,
+  targetId,
+} from "./supply-state";
 import { apiIds, apiNames } from "./endpoints";
 import { firstToken, seconds } from "./speed";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -327,7 +341,6 @@ function EndRow({ s, end, set }: { s: Supply; end: End; set: (end: End) => void 
 }
 
 type Selection = Pick<Supply, "api" | "supplier" | "model" | "quote" | "follow">;
-const targetId = (r: Supply) => JSON.stringify([r.api, r.supplier, r.model]);
 type Send = (
   s: Supply,
   remove: boolean,
@@ -472,8 +485,6 @@ const rowsBox = "divide-y divide-slate-200 overflow-hidden rounded-xl border bg-
 const mustRenew = (s: Supply) =>
   s.authorized &&
   ((!!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now())) || s.schedule?.confirmed === false);
-/** What this Share can sell now, at a price the seller has seen. */
-const offersOf = (list: Supply[]) => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote);
 
 function UsageEvidence({ s }: { s: Supply }) {
   const w = useWords();
@@ -524,10 +535,9 @@ function ListedRow({
   const plan = s.schedule?.plan;
   // With nothing to sell, only a confirmed listing can still change its limits or hours.
   const settable = offersOf(list).length > 0 || (!!s.schedule?.confirmed && s.authorized && !s.needsConsent);
-  const demand = settable && !mustRenew(s) && busyHint(w, s);
   // Offers the seller left out are no problem of this listing.
   const chosen = list.filter((x) => x.selected);
-  const hint = s.stopped
+  const fix = s.stopped
     ? s.syncState === "changed"
       ? w(
           "授权已变化，仍暂停接单。请确认要移除当前授权。",
@@ -539,6 +549,7 @@ function ListedRow({
     : s.reason === "cooldown" && s.cooldownUntil && list.length === 1
       ? w("最早重新检查 ", "Next check from ") + date(s.cooldownUntil)
       : state.fix;
+  const hint = listingHint(w, s, list, fix, settable && !mustRenew(s));
   const endText = !ends
     ? w("不自动下架", "Stays listed")
     : ends <= now
@@ -618,17 +629,25 @@ function ListedRow({
           {ends ? <span className="truncate text-slate-600">{date(ends)}</span> : null}
         </div>
         {hint ? (
-          <div className={`break-words text-xs leading-5 max-lg:mt-1 lg:order-last lg:col-span-full lg:mt-1 ${stuck ? "text-amber-800" : "text-slate-600"}`}>
-            {hint}
-            <UsageEvidence s={s} />
-            <SourceReview s={s} suggestions={suggestions} done={reload} />
+          <div className={`mt-1 min-w-0 text-xs leading-5 [overflow-wrap:anywhere] lg:order-last lg:col-span-full ${stuck ? "text-amber-800" : "text-slate-600"}`}>
+            {hint.text}
+            {hint.link && (
+              <a
+                href={hint.link.href}
+                className="rounded text-sky-800 underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                {hint.link.label}
+              </a>
+            )}
+            {hint.after}
+            {fix && <UsageEvidence s={s} />}
+            {fix && <SourceReview s={s} suggestions={suggestions} done={reload} />}
           </div>
         ) : null}
-        {demand ? <p className={`mt-1 lg:order-last lg:col-span-full ${muted}`}>{demand}</p> : null}
         <div
           className={
             "flex items-center justify-end max-lg:-mr-11 max-lg:mt-2 max-lg:empty:hidden" +
-            (stuck || open || demand ? "" : " max-lg:hidden")
+            (stuck || open || (hint && !fix) ? "" : " max-lg:hidden")
           }
         >
           {settable ? (
@@ -725,6 +744,8 @@ function ListingDetails({
     ...(s.resetMs ? [[w("上游额度重置", "Upstream resets"), date(s.resetMs)] as [string, string]] : []),
     ...(disputed > 0n ? [[w("争议冻结", "On hold"), money(disputed), true] as [string, string, boolean]] : []),
   ];
+  const demand = demandDetail(w, s);
+  if (demand) rows.push(demand);
   return (
     <div id={id} className="mt-3 grid min-w-0 gap-3 rounded-lg bg-slate-50 p-3">
       <span className="empty:hidden sm:hidden">
@@ -739,7 +760,7 @@ function ListingDetails({
         {rows.map(([label, value, warn]) => (
           <div key={label} className="min-w-0">
             <dt className={warn ? "text-amber-800" : "text-slate-600"}>{label}</dt>
-            <dd className={"font-medium tabular-nums " + (warn ? "text-amber-800" : "text-slate-900")}>{value}</dd>
+            <dd className={"font-medium tabular-nums [overflow-wrap:anywhere] " + (warn ? "text-amber-800" : "text-slate-900")}>{value}</dd>
           </div>
         ))}
       </dl>
@@ -759,6 +780,7 @@ function ListingDetails({
 function EligibleRow({ list, busy, edit }: { list: Supply[]; busy: boolean; edit: (s: Supply) => void }) {
   const w = useWords();
   const s = list.find((x) => x.available) ?? list[0];
+  const note = (s.schedule?.ended && supplyState(w, lead(list).reason).fix) || availableText(w, list);
   return (
     <li className="flex min-w-0 items-center gap-3 px-4 py-3">
       <div className="grid min-w-0 flex-1 gap-1">
@@ -766,7 +788,7 @@ function EligibleRow({ list, busy, edit }: { list: Supply[]; busy: boolean; edit
         <p className={"flex min-w-0 " + muted}>
           <ModelLine list={list.filter((x) => x.available)} />
         </p>
-        {s.schedule?.ended && <p className={muted}>{supplyState(w, lead(list).reason).fix}</p>}
+        {note && <p className={`min-w-0 [overflow-wrap:anywhere] ${muted}`}>{note}</p>}
       </div>
       <Button
         className="h-9 shrink-0"
@@ -891,7 +913,7 @@ export function Selling({
   });
   const healthy = mine.filter((g) => !stuck.includes(g));
   const rest = all.filter((g) => !isListed(g));
-  const eligible = rest.filter((g) => g.some((x) => x.available));
+  const eligible = rest.filter((g) => g.some((x) => x.available)).sort(byAvailableRequests);
   const blocked = rest.filter((g) => !eligible.includes(g));
   const totals = earnings.data?.summary;
   const hasShares = !!all.length || !!Object.keys(feed?.schedules ?? {}).length;
@@ -1273,12 +1295,7 @@ function Limits({
   const initial = (!s.authorized || (renew && !sold.length) ? offers : sold).map(targetId);
   const [chosen, choose] = React.useState(initial);
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
-  const choices = offers
-    .filter((r) => chosen.includes(targetId(r)))
-    .map(({ api, supplier, model, quote }) => ({ api, supplier, model, quote, follow: follow.includes(api) }));
-  const changed = offers.some(
-    (r) => initial.includes(targetId(r)) !== chosen.includes(targetId(r)) || !!r.follow !== follow.includes(r.api),
-  );
+  const { choices, changed } = listingSelection(offers, initial, chosen, follow);
   const preserve = !!s.schedule?.confirmed && s.authorized && !s.needsConsent && !changed;
   const omitted =
     s.schedule?.listedScope?.filter(
@@ -1385,7 +1402,7 @@ function Limits({
             </Alert>
           )}
           {apiIds.map((api) => {
-            const rows = offers.filter((x) => x.api === api);
+            const rows = byRequests(offers.filter((x) => x.api === api));
             if (!rows.length) return null;
             const on = rows.filter((r) => chosen.includes(targetId(r))).length;
             const following = follow.includes(api);
@@ -1409,7 +1426,7 @@ function Limits({
                         type="button"
                         aria-pressed={picked}
                         title={row.model + " · " + providerName(row.supplier!, w)}
-                        className={tab(picked) + " max-w-full"}
+                        className={tab(picked) + " !h-auto min-h-9 min-w-0 max-w-full py-1"}
                         onClick={() => {
                           choose(picked ? chosen.filter((x) => x !== id) : [...chosen, id]);
                           if (picked && on === 1) setFollow(follow.filter((x) => x !== api));
@@ -1417,8 +1434,8 @@ function Limits({
                       >
                         <Provider id={row.supplier!} logoOnly />
                         <span className="min-w-0 truncate">{modelName(row.model!)}</span>
-                        <span className={"min-w-0 whitespace-normal tabular-nums " + (picked ? "text-sky-700" : "text-slate-500")}>
-                          {w("到手 ", "")}{sellerPrice(row.coefficientPpm ?? 0, fee, w)}
+                        <span className={"min-w-0 whitespace-normal tabular-nums [overflow-wrap:anywhere] " + (picked ? "text-sky-700" : "text-slate-600")}>
+                          {offerText(w, row, fee)}
                         </span>
                       </button>
                     );
@@ -1441,14 +1458,7 @@ function Limits({
               {w("至少选择一个模型。", "Choose at least one model.")}
             </p>
           ) : null}
-          {offers.length ? (
-            <p className={"-mt-2 " + muted}>
-              {w(
-                "各模型显示的是扣除服务费后的到手价。",
-                "Each model shows what you receive after the service fee.",
-              )}
-            </p>
-          ) : null}
+          {offers.length ? <p className={"-mt-2 " + muted}>{offerNote(w, offers)}</p> : null}
           <DetailRows>
             <DetailDisclosure
               group={LISTING_ROWS}

@@ -1,6 +1,9 @@
 import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import copy from "@/lib/token-listing.json";
 import type { Supply, Words } from "./common";
+import { modelName, requestText } from "./model-groups";
+import { priceBadge, sellerPrice } from "./pricing";
+import { providerName } from "./suppliers";
 
 export function listingParallel(s: Supply) {
   if (s.policy) return String(s.policy.parallelLimit ?? "");
@@ -12,10 +15,116 @@ export function busyHint(w: Words, s: Supply) {
   const n = s.busyToday ?? 0;
   const limit = s.policy?.parallelLimit;
   if (!s.authorized || s.stopped || n <= 0 || (limit !== 1 && limit !== 2)) return;
+  const count = requestText(w, n);
   return w(
-    `今天市场上这些模型有 ${n} 次请求因为卖家都在忙没接上，可以调高并发。`,
-    `Today the market missed ${n} ${n === 1 ? "request" : "requests"} for these models because all sellers were busy. You can raise your parallel limit.`,
+    `今天市场上这些模型有 ${count}因为卖家都在忙没接上，可以调高并发。`,
+    `Today the market missed ${count} for these models because all sellers were busy. You can raise your parallel limit.`,
   );
+}
+
+export const offersOf = (list: Supply[]) => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote);
+export const targetId = (r: Supply) => JSON.stringify([r.api, r.supplier, r.model]);
+
+/** Keep the original quote order for submission, regardless of display or click order. */
+export function listingSelection(offers: Supply[], initial: string[], chosen: string[], follow: Supply["api"][]) {
+  const choices = offers
+    .filter((r) => chosen.includes(targetId(r)))
+    .map(({ api, supplier, model, quote }) => ({ api, supplier, model, quote, follow: follow.includes(api) }));
+  const changed = offers.some(
+    (r) => initial.includes(targetId(r)) !== chosen.includes(targetId(r)) || !!r.follow !== follow.includes(r.api),
+  );
+  return { choices, changed };
+}
+
+export const byRequests = (rows: Supply[]) =>
+  [...rows].sort((a, b) => (b.requests7d ?? 0) - (a.requests7d ?? 0));
+
+const weekTotal = (rows: Supply[]) => rows.reduce((sum, r) => sum + (r.requests7d ?? 0), 0);
+export const availableRequests = (list: Supply[]) => weekTotal(list.filter((r) => r.available));
+export const byAvailableRequests = (a: Supply[], b: Supply[]) => availableRequests(b) - availableRequests(a);
+
+export function availableText(w: Words, list: Supply[]) {
+  const n = availableRequests(list);
+  if (n) return w(`最近 7 天市场上有 ${requestText(w, n)}`, `${requestText(w, n)} across the market in the last 7 days`);
+}
+
+export function offerText(w: Words, row: Supply, fee: number) {
+  const price = w("到手 ", "") + sellerPrice(row.coefficientPpm ?? 0, fee, w);
+  const n = row.requests7d;
+  return n ? price + " · " + w(`${n.toLocaleString()} 次`, requestText(w, n)) : price;
+}
+
+export function offerNote(w: Words, offers: Supply[]) {
+  return offers.some((r) => r.requests7d)
+    ? w(
+        "价格是扣除服务费后的到手价，次数是最近 7 天全市场的请求数。",
+        "Prices show what you receive after the service fee. Counts cover all market requests in the last 7 days.",
+      )
+    : w("各模型显示的是扣除服务费后的到手价。", "Each model shows what you receive after the service fee.");
+}
+
+const period = (days: number) => days === 1 ? "the last day" : `the last ${days} days`;
+
+export function demandDetail(w: Words, s: Supply): [string, string] | undefined {
+  const d = s.schedule?.demand;
+  if (!d?.days) return;
+  return [
+    w(`最近 ${d.days} 天请求`, `Requests in ${period(d.days)}`),
+    `${d.mine.toLocaleString()} / ${d.requests.toLocaleString()}` + w(" 次", ""),
+  ];
+}
+
+type Hint = { text: string; link?: { label: string; href: string }; after?: string };
+
+export function listingHint(w: Words, s: Supply, list: Supply[], fix: string | undefined, canAdjust: boolean): Hint | undefined {
+  if (fix) return { text: fix };
+  const busy = canAdjust && busyHint(w, s);
+  if (busy) return { text: busy };
+  const d = s.schedule?.demand;
+  if (!d || !["ready", "busy", "schedule_waiting"].includes(s.reason)) return;
+  const { days, requests, mine, lower, same, topLower } = d;
+  const n = days ? requests : weekTotal(list.filter((r) => r.selected));
+  const count = requestText(w, n);
+  if (!n) {
+    let text = w(
+      `最近 ${days || 7} 天没有买家用过这些模型。`,
+      `No buyers used these models in ${period(days || 7)}.`,
+    );
+    const best = byRequests(offersOf(list).filter((r) => !r.selected))[0];
+    if (best?.requests7d) {
+      const model = modelName(best.model!);
+      const total = requestText(w, best.requests7d);
+      text += w(
+        `${model} 有 ${total}，可在挂售设置里加上。`,
+        ` ${model} had ${total}. You can add it in listing settings.`,
+      );
+    }
+    return { text };
+  }
+  if (!days) return { text: w(
+    `刚挂出不到一天。最近 7 天市场上这些模型有 ${count}。`,
+    `Listed less than a day ago. These models had ${count} across the market in the last 7 days.`,
+  ) };
+  if (mine * 5 >= requests) return;
+  if (lower * 2 >= requests - mine && topLower) {
+    const source = providerName(topLower.supplier, w);
+    const price = priceBadge(topLower.coefficientPpm, w);
+    const taken = topLower.requests.toLocaleString();
+    const text = w(
+      `最近 ${days} 天有 ${count}，${taken} 次由价格更低的「${source}」（${price}）接走。`,
+      `Of ${count} in ${period(days)}, ${source} handled ${taken} at a lower price (${price}).`,
+    );
+    if (s.schedule?.dailyListed) return { text };
+    return {
+      text: text + w("价格由站长统一定，想自己定价可去 ", " The site owner sets prices. To set your own daily rate, list on the "),
+      link: { label: w("Share 市场", "Share Market"), href: "/share-market/?view=selling" },
+      after: w("按天出租。", "."),
+    };
+  }
+  if (same) return { text: w(
+    `最近 ${days} 天有 ${count}，你接了 ${mine.toLocaleString()} 次。同价来源轮流接单，离线时分不到单，进行中的对话会留在原来的账号。`,
+    `You handled ${mine.toLocaleString()} of ${count} in ${period(days)}. Sources at the same price take turns while online. Ongoing chats stay with the same account.`,
+  ) };
 }
 
 export function listingMessage(w: Words, reason: unknown, allShares = false) {
