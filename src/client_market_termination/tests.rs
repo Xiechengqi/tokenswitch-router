@@ -404,6 +404,40 @@ fn timeout_reverses_an_awarded_dispute_even_after_its_original_maturity() {
 }
 
 #[test]
+fn owner_compensation_signals_include_the_cap_and_full_days_waiting() {
+    let (c, contract) = fixture(10000, true, 0);
+    let at = deliver(&c, &contract, 20);
+    let t = accept(&c, &at, "provider_issue");
+    let check = |kind, zh, en| {
+        crate::notification_compose::check_owner_signal(&c, kind, &t.id, "$10.00", zh, en)
+    };
+    check(
+        "market_client_compensation_dispute",
+        "责任待定，等你裁决",
+        "Please decide who is responsible",
+    );
+    cleanup_confirmed_tx(&c, INSTALL, HOST, &at).unwrap();
+    respond_tx(
+        &c,
+        &t.id,
+        "provider",
+        &ProviderResponse {
+            expected_version: by_id_tx(&c, &t.id).unwrap().version,
+            note: "private-reply provider@example.test".into(),
+        },
+        &at,
+    )
+    .unwrap();
+    let later = (time(&at).unwrap() + Duration::hours(97)).to_rfc3339();
+    recover_cleanup_isolated(&c, &later).unwrap();
+    check(
+        "market_client_compensation_dispute_overdue",
+        "已等 4 天，裁决已逾期",
+        "overdue after 4 days",
+    );
+}
+
+#[test]
 fn formal_provider_response_or_partial_waiver_stops_timeout_but_never_awards_disputed_money() {
     for partial in [false, true] {
         let (conn, id) = fixture(10000, true, 0);

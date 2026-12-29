@@ -1523,6 +1523,108 @@ fn a_trial_that_never_ran_can_be_tried_again_and_slots_are_limited() {
 }
 
 #[test]
+fn owner_claim_signal_names_the_day_and_keeps_the_conversation_private() {
+    for manual in [false, true] {
+        let (c, offer) = market();
+        let day = day_of(T);
+        let ts = (day + 2) * DAY_MS;
+        let ann = buyer("ann");
+        let sub = subscribed(&c, &ann, &offer, 30, day * DAY_MS);
+        pass(&c, (day + 1) * DAY_MS + HOUR_MS);
+        if manual {
+            c.execute("UPDATE users SET status='disabled' WHERE id='seller'", [])
+                .unwrap();
+        }
+        let id = claims::open(
+            &c,
+            &ann,
+            &sub,
+            day,
+            "slow",
+            "private-claim ann@example.org",
+            ts,
+        )
+        .unwrap();
+        if !manual {
+            Share
+                .respond(
+                    &c,
+                    &id,
+                    "seller",
+                    market_claims::Action::Decline,
+                    "private-reply seller@example.org",
+                    ts + 1,
+                )
+                .unwrap();
+        }
+        let copy = crate::notification_compose::check_owner_signal(
+            &c,
+            "market_share_daily_claim",
+            &id,
+            "$1.50",
+            "share-a 1 月 15 日（UTC）「太慢」",
+            "share-a on Jan 15 (UTC), citing “Too slow”",
+        );
+        assert!(copy.summary_zh.contains(if manual {
+            "等你裁决。"
+        } else {
+            "卖家不同意退款。"
+        }));
+        assert!(copy.summary_en.contains(if manual {
+            "Your decision is needed."
+        } else {
+            "The seller declined the refund."
+        }));
+    }
+}
+
+#[test]
+fn missing_share_keeps_the_claim_and_owner_signal_but_a_failed_query_is_an_error() {
+    let (c, offer) = market();
+    let day = day_of(T);
+    let ts = (day + 2) * DAY_MS;
+    let ann = buyer("ann");
+    let sub = subscribed(&c, &ann, &offer, 30, day * DAY_MS);
+    pass(&c, (day + 1) * DAY_MS + HOUR_MS);
+    let id = claims::open(&c, &ann, &sub, day, "slow", "private-claim", ts).unwrap();
+    // Hide only the optional Share lookup without touching the actual listing.
+    c.execute_batch("CREATE TEMP VIEW shares AS SELECT * FROM main.shares WHERE 0")
+        .unwrap();
+    atomic(&c, |c| {
+        Share.respond(
+            c,
+            &id,
+            "seller",
+            market_claims::Action::Decline,
+            "private-reply",
+            ts + 1,
+        )
+    })
+    .unwrap();
+    let raw: String = c.query_row(
+        "SELECT details_json FROM operator_alert_signal_outbox WHERE kind='market_share_daily_claim' AND entity_id=?1",
+        params![id],|r| r.get(0)).unwrap();
+    let facts: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(facts["shareId"], SHARE);
+    assert_eq!(facts["subscriptionId"], sub);
+    let copy =
+        crate::notification_compose::alert_copy("market_share_daily_claim", "", "firing", &facts);
+    assert_eq!(
+        copy.summary_zh,
+        format!("有一笔每日额度申诉等你裁决。编号 {id}。")
+    );
+    assert_eq!(
+        copy.summary_en,
+        format!("A daily quota claim needs your decision. ID {id}.")
+    );
+    c.execute_batch(
+        "DROP VIEW temp.shares; CREATE TEMP VIEW shares AS SELECT * FROM missing_table",
+    )
+    .unwrap();
+    assert!(claims::escalate(&c, &id, ts + 2).is_err());
+}
+
+#[test]
 fn a_disputed_day_is_not_paid_out_until_someone_decides() {
     for refund in [true, false] {
         let (c, offer) = market();

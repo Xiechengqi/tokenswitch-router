@@ -291,6 +291,62 @@ fn voucher_reminder_keeps_the_locked_total_and_escalation_time_across_notes_and_
 }
 
 #[test]
+fn voucher_owner_alerts_use_the_locked_card_price_and_no_payment_evidence() {
+    use orders::Operation::{Dispute, Late, Paid};
+    for (action, zh, en) in [
+        (
+            "late",
+            "订单关闭后说已付款",
+            "reported payment after the order closed",
+        ),
+        ("disputed", "付款有争议", "The payment is disputed"),
+        (
+            "escalated",
+            "24 小时仍未解决",
+            "reported payment 24 hours ago",
+        ),
+    ] {
+        let (c, seller, buyer) = fixture(1000);
+        let listing = listing(&c, &seller, &issue(&c, &seller, 1000));
+        let id = buy(&c, &buyer, &listing);
+        let r = resolvers(OWNER);
+        if action != "late" {
+            orders::act(&c, &buyer, &r, &id, 1, Paid, None, AT).unwrap();
+        }
+        let later = after(AT, 25 * 60).unwrap();
+        if action != "disputed" {
+            orders::expire_orders(&c, &later).unwrap();
+        }
+        if action != "escalated" {
+            let op = if action == "late" { Late } else { Dispute };
+            orders::act(
+                &c,
+                &buyer,
+                &r,
+                &id,
+                2,
+                op,
+                Some("private-receipt"),
+                if action == "late" { &later } else { AT },
+            )
+            .unwrap();
+        }
+        let copy = crate::notification_compose::check_owner_signal(
+            &c,
+            "market_voucher_dispute",
+            &id,
+            "$5.00",
+            zh,
+            en,
+        );
+        assert!(
+            copy.summary_zh.contains("$10 卡密订单")
+                && copy.summary_en.contains("$10 voucher order")
+        );
+    }
+}
+
+#[test]
 fn delivery_or_dispute_before_twenty_hours_prevents_a_reminder() {
     use orders::Operation::{Deliver, Dispute, Paid};
     for op in [Deliver, Dispute] {

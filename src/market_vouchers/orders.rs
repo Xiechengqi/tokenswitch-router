@@ -155,7 +155,8 @@ fn case_signal(
         "voucher_dispute",
         "voucher_order",
         &o.id,
-        json!({"orderId":o.id,"action":event}),
+        json!({"orderId":o.id,"action":event,"faceMinor":o.face_minor,"quantity":o.quantity,
+            "payMinor":o.pay_minor,"currency":o.currency}),
         time,
         resolved,
     )

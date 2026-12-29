@@ -139,12 +139,32 @@ fn signal(c: &Connection, claim: &str, s: &Sub, ts: i64, resolved: bool) -> Resu
 }
 
 fn send_signal(c: &Connection, claim: &str, s: &Sub, ts: i64, resolved: bool) -> Result<()> {
+    let mut facts = json!({"claimId":claim,"subscriptionId":s.id,"shareId":s.share});
+    // The Share and the feedback snapshot may be gone. Never fetch the claim text or reply.
+    if !resolved {
+        c.query_row(
+            "SELECT k.day,h.subdomain,f.problem,f.response,
+                    CASE WHEN json_valid(f.facts_json) THEN CAST(json_extract(f.facts_json,'$.amountUnits') AS TEXT) END
+             FROM share_daily_claims k LEFT JOIN shares h ON h.share_id=?2
+             LEFT JOIN market_claim_feedback f ON f.market='share' AND f.claim_id=k.id
+             WHERE k.id=?1",
+            params![claim,s.share],
+            |r| {
+                facts["day"] = r.get::<_,Option<i64>>(0)?.into();
+                facts["share"] = r.get::<_,Option<String>>(1)?.into();
+                facts["problem"] = r.get::<_,Option<String>>(2)?.into();
+                facts["response"] = r.get::<_,Option<String>>(3)?.into();
+                facts["amountUnits"] = r.get::<_,Option<String>>(4)?.into();
+                Ok(())
+            },
+        ).optional()?;
+    }
     crate::market_notifications::owner_signal_tx(
         c,
         "share_daily_claim",
         "share_daily_claim",
         claim,
-        json!({"subscriptionId": s.id, "shareId": s.share}),
+        facts,
         &time(ts)?,
         resolved,
     )

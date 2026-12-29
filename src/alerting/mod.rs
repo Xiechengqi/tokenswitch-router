@@ -425,14 +425,7 @@ impl AlertingService {
                 &delivery.channel,
                 &delivery.payload_text,
                 &delivery.id,
-                &format!(
-                    "{}{}",
-                    self.dashboard_url.trim_end_matches('/'),
-                    delivery.report_path.as_deref().unwrap_or(&format!(
-                        "/metrics/?tab=alerts&incident={}",
-                        delivery.incident_id
-                    ))
-                ),
+                &alert_url(&self.dashboard_url, &delivery.path),
             )
             .await;
             let result = match send_result {
@@ -514,6 +507,16 @@ pub async fn run_alerting_service(
             }
             last_prune = Instant::now();
         }
+    }
+}
+
+/// Without a dashboard address there is nothing to open.
+fn alert_url(dashboard: &str, path: &str) -> String {
+    let base = dashboard.trim().trim_end_matches('/');
+    if base.is_empty() {
+        String::new()
+    } else {
+        format!("{base}{path}")
     }
 }
 

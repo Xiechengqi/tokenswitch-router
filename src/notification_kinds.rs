@@ -794,8 +794,8 @@ pub const KINDS: &[NoticeKind] = &[
         FINANCE,
         "Buyer reported a payment",
         "买家说已付款",
-        "Buyer {buyer} reported a {channel} payment of {amount}.",
-        "买家 {buyer} 说已通过 {channel} 付了 {amount}。",
+        "A buyer reported a {channel} payment of {amount}.",
+        "买家说已通过 {channel} 付了 {amount}。",
         Some("Check the receipt against the order before crediting."),
         Some("先对照充值单核对收款记录。"),
     ),
@@ -904,8 +904,8 @@ pub const KINDS: &[NoticeKind] = &[
         VOUCHERS,
         "Voucher payment needs review",
         "卡密付款需要复核",
-        "{summary}",
-        "{summary}",
+        "A voucher order needs a payment check.",
+        "有一笔卡密订单需要核对付款。",
         Some("Review the order and payment evidence in the finance desk."),
         Some("请在财务工作台核对订单及付款凭证。"),
     ),
@@ -926,8 +926,8 @@ pub const KINDS: &[NoticeKind] = &[
         TOKEN_RISK,
         "Token Market review due",
         "Token 市场订单需复核",
-        "Review order {orderId}",
-        "请复核订单 {orderId}",
+        "An item in the Token Market risk queue needs review.",
+        "Token 市场有一项风控记录待复核。",
         Some("Open Token Market risk management."),
         Some("请在 Token 市场风控队列中查看。"),
     ),
@@ -937,12 +937,12 @@ pub const KINDS: &[NoticeKind] = &[
         TOKEN_CLAIMS,
         "Token Market order disputed by its buyer",
         "Token 市场买家申请复核订单",
-        "Order {orderId}: {reason}",
-        "订单 {orderId}：{reason}",
+        "A buyer's Token order claim needs your decision.",
+        "有一笔 Token 订单申诉等你裁决。",
         Some(
-            "Open Token Market > Manage > Risk. Refund it before the seller is credited, or dismiss the claim.",
+            "Refund the order or dismiss the claim. The seller's payout stays on hold until then.",
         ),
-        Some("请在 Token 市场「管理 → 风控」中处理：在卖家到账前冻结或退款，或驳回申请。"),
+        Some("请决定退款或驳回。裁决前这笔钱不会付给卖家。"),
     ),
     action(
         "market_token_usage_rejected",
@@ -963,8 +963,8 @@ pub const KINDS: &[NoticeKind] = &[
         SHARE_CLAIMS,
         "Daily quota day disputed by its buyer",
         "买家对每日额度的某一天提出申诉",
-        "Subscription {subscriptionId} on Share {shareId}",
-        "订阅 {subscriptionId}（Share {shareId}）",
+        "A daily quota claim needs your decision.",
+        "有一笔每日额度申诉等你裁决。",
         Some("Refund the day or reject the claim; its income stays locked until then."),
         Some("请决定退款或驳回，处理前该日收益不会发给卖家。"),
     ),
@@ -1020,8 +1020,8 @@ pub const KINDS: &[NoticeKind] = &[
         TERMINATIONS,
         "Client termination compensation needs review",
         "Client 退租补偿需要复核",
-        "{summary}",
-        "{summary}",
+        "A Client rental compensation claim needs your decision.",
+        "有一笔 Client 退租补偿等你裁决。",
         Some("Decide the compensation claim before it goes overdue."),
         Some("在逾期前裁决补偿申诉。"),
     ),
@@ -1031,8 +1031,8 @@ pub const KINDS: &[NoticeKind] = &[
         TERMINATIONS,
         "Client termination compensation decision is overdue",
         "Client 退租补偿裁决已逾期",
-        "{summary}",
-        "{summary}",
+        "A Client rental compensation claim is past its decision deadline.",
+        "有一笔 Client 退租补偿已过裁决期限。",
         Some("Rule now; the renter's funds are frozen while undecided."),
         Some("请立即裁决；未决期间租用方资金处于冻结状态。"),
     ),
@@ -1125,6 +1125,21 @@ pub fn describe(kind: &str) -> Option<&'static NoticeKind> {
     KINDS
         .iter()
         .find(|entry| entry.kind.strip_prefix("market_") == Some(kind))
+}
+
+/// Only open market alerts bypass the incident page. Keep the destinations
+/// and ID validation in the same registry used by Metrics.
+pub(crate) fn market_alert_path(
+    kind: &str,
+    state: &str,
+    entity: &str,
+    id: Option<&str>,
+    facts: &serde_json::Value,
+) -> Option<String> {
+    if state == "resolved" || !kind.starts_with("market_") {
+        return None;
+    }
+    Some(describe(kind)?.alert_link(entity, id, facts)?.href)
 }
 
 /// The level of a kind; unregistered kinds default to `Record` for the
