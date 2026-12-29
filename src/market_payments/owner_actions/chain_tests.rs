@@ -493,5 +493,8 @@ fn refusals_tell_the_owner_what_to_fix_at_the_gateway() {
     assert_eq!(code(&g), Some("topup_hash_differs"));
     g.tx_id = hash;
     assert_eq!(code(&g), None);
-    check(&c, 0);
+    // Previews only: nothing was credited.
+    for table in ["market_topup_receipts", "market_topup_owner_actions"] {
+        assert_eq!(count(&c, &format!("SELECT COUNT(*) FROM {table}")), 0);
+    }
 }

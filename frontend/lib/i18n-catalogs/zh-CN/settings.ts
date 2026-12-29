@@ -863,7 +863,7 @@ export default {
  "settings.marketFinance.topupRecovery.mode.cashier": "托管",
  "settings.marketFinance.topupRecovery.mode.direct": "站内",
  "settings.marketFinance.topupRecovery.moreObservations": "加载更早观测",
- "settings.marketFinance.topupRecovery.needsHash": "DujiaoPay 没有记录交易哈希。请填写你核对过的哈希，再预览。",
+ "settings.marketFinance.topupRecovery.needsHash": "填写你核对过的交易哈希，再预览。",
  "settings.marketFinance.topupRecovery.noObservations": "尚无脱敏观测记录；核实网关后会记录当前状态。",
  "settings.marketFinance.topupRecovery.noPaymentMarkers": "此次观测没有额外付款字段",
  "settings.marketFinance.topupRecovery.note": "逐笔向 DujiaoPay 核实；关闭未支付订单仍会保留付款与审计记录。",

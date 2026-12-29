@@ -863,7 +863,7 @@ export default {
  "settings.marketFinance.topupRecovery.mode.cashier": "Hosted",
  "settings.marketFinance.topupRecovery.mode.direct": "Direct",
  "settings.marketFinance.topupRecovery.moreObservations": "Load older observations",
- "settings.marketFinance.topupRecovery.needsHash": "DujiaoPay recorded no transfer hash. Enter the hash you verified, then preview.",
+ "settings.marketFinance.topupRecovery.needsHash": "Enter the transfer hash you verified, then preview.",
  "settings.marketFinance.topupRecovery.noObservations": "No redacted observations recorded yet; verify the gateway to capture the current state.",
  "settings.marketFinance.topupRecovery.noPaymentMarkers": "No additional payment fields in this observation",
  "settings.marketFinance.topupRecovery.note": "Verify each order with DujiaoPay. Closing an unpaid order preserves its payment and audit history.",
