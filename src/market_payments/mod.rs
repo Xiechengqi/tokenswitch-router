@@ -11,6 +11,7 @@ mod owner_actions;
 mod payment_report;
 mod perpay;
 mod quotes;
+mod receipts_report;
 mod sweep;
 mod topup_bounds;
 mod wallet_ledger;
@@ -293,6 +294,7 @@ pub fn router() -> Router<ServerState> {
     Router::new()
         .route("/v1/market-wallet", get(get_wallet))
         .merge(wallet_ledger::statement::routes())
+        .merge(receipts_report::routes())
         .route("/v1/market-wallet/upcoming", get(get_upcoming))
         .route(
             "/v1/market-wallet/transactions",

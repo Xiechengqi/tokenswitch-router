@@ -8,6 +8,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketFinanceCaseDesk } from "@/components/settings/market-finance-case-desk";
 import { MarketFinanceDisputesPanel } from "@/components/settings/market-finance-disputes-panel";
 import { MarketFinanceEarningHolds } from "@/components/settings/market-finance-earning-holds";
+import { MarketFinanceReceipts } from "./market-finance-receipts";
 import { MarketFinanceOverviewSection } from "@/components/settings/market-finance-overview";
 import { MarketFinanceTopupRecoveryPanel } from "@/components/settings/market-finance-topup-recovery-panel";
 import { MarketFinanceUserLookup } from "@/components/settings/market-finance-user-lookup";
@@ -33,7 +34,9 @@ export function MarketFinanceDesk() {
     return () => window.removeEventListener("popstate", read);
   }, []);
   function navigate(view: FinanceView, orderId: string | null = null) {
-    window.history.replaceState(window.history.state, "", financeDeskHref(view, orderId ?? undefined));
+    const href = financeDeskHref(view, orderId ?? undefined);
+    if (location?.view === "receipts" || view === "receipts") window.history.pushState(window.history.state, "", href);
+    else window.history.replaceState(window.history.state, "", href);
     setLocation({ view, orderId });
   }
   const view = location && OWNER_FINANCE_VIEWS.includes(location.view) && !canManage ? "overview" : location?.view;
@@ -44,18 +47,19 @@ export function MarketFinanceDesk() {
           <h2 id="market-finance-desk-title" className="text-lg font-semibold">{t("operations.finance.title")}</h2>
           <InfoHint>{t("operations.finance.description")}</InfoHint>
         </div>
-        {view && view !== "disputes" && view !== "client-terminations" && <Button variant="ghost" size="sm" onPress={() => void refresh()}>
+        {view && view !== "disputes" && view !== "client-terminations" && <Button variant="ghost" size="sm" className="h-9" onPress={() => void refresh()}>
           <RefreshCw className="size-4" /> {t("settings.marketFinance.refresh")}
         </Button>}
       </div>
-      <CompactSelect ariaLabel={t("operations.finance")} value={view ?? "overview"} onChange={value => navigate(value as FinanceView)}
+      <CompactSelect triggerClassName="h-9 border-input" ariaLabel={t("operations.finance")} value={view ?? "overview"} onChange={value => navigate(value as FinanceView)}
         options={FINANCE_VIEWS.filter(item => canManage || !OWNER_FINANCE_VIEWS.includes(item)).map(value => ({ value, label: t(`settings.wallet.desk.${value}`) }))} />
       {view === "overview" && <MarketFinanceOverviewSection refreshKey={refreshKey} />}
+      {view === "receipts" && <MarketFinanceReceipts key={actor} owner={canManage} refreshKey={refreshKey} />}
       {view === "cases" && <>
         {location?.orderId
           ? <Button className="h-9 justify-self-start" variant="outline" onPress={() => navigate("cases")}>{t("settings.wallet.desk.cases")}</Button>
-          : <MarketFinanceCaseDesk owner={canManage} refreshKey={refreshKey} onChanged={refresh} />}
-        <MarketFinanceTopupRecoveryPanel key={location?.orderId} orderId={location?.orderId ?? undefined} refreshKey={refreshKey} onRecovered={refresh} />
+          : <MarketFinanceCaseDesk key={location?.caseCode} initialCode={location?.caseCode} criticalOnly={location?.criticalOnly} owner={canManage} refreshKey={refreshKey} onChanged={refresh} />}
+        {!location?.criticalOnly && <MarketFinanceTopupRecoveryPanel key={location?.orderId} orderId={location?.orderId ?? undefined} refreshKey={refreshKey} onRecovered={refresh} />}
       </>}
       {view === "accounts" && <><MarketFinanceUserLookup refreshKey={refreshKey} /><MarketFinanceEarningHolds refreshKey={refreshKey} onChanged={refresh} /></>}
       {view === "disputes" && <MarketFinanceDisputesPanel />}

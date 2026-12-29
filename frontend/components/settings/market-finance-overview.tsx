@@ -6,9 +6,21 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getMarketFinanceOverview, type MarketFinanceOverview } from "@/lib/market-wallet-api";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import type { MessageKey } from "@/lib/i18n";
+import { financeDeskHref } from "@/lib/finance-navigation";
 import { cn } from "@/lib/utils";
 
-type Stat = { key: MessageKey; value: string; alert?: boolean };
+type Stat = { key: MessageKey; value: React.ReactNode; alert?: boolean };
+
+export function CaseCounts({ open, critical, label }: { open: number; critical: number; label: string }) {
+  const href = financeDeskHref("cases");
+  const link = "underline underline-offset-2 focus-visible:outline-offset-[-2px]";
+  return <>
+    {open ? <a className={link} href={href}>{open}</a> : 0}
+    <span className="ml-1 text-sm">{critical
+      ? <a className={link} href={href + "&severity=critical"}>{label}</a>
+      : label}</span>
+  </>;
+}
 
 export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: number }) {
   const { locale, t } = useLocaleText();
@@ -50,8 +62,9 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
     { key: "commission.reversed", value: units(overview.commissionReversedUnits ?? "0") },
     { key: "earningConversion.overview", value: units(overview.earningConvertedUnits ?? "0") },
     { key: "settings.marketFinance.overview.gatewayCost", value: formatMinorUsd(overview.estimatedGatewayCostMinor) },
-    { key: "settings.marketFinance.overview.openCases", value: overview.openCases.toLocaleString(locale) },
-    { key: "settings.marketFinance.overview.criticalCases", value: overview.openCriticalCases.toLocaleString(locale), alert: overview.openCriticalCases > 0 },
+    { key: "settings.marketFinance.overview.openCases", alert: overview.openCriticalCases > 0,
+      value: <CaseCounts open={overview.openCases} critical={overview.openCriticalCases}
+        label={t("settings.receipts.critical", { n: overview.openCriticalCases })} /> },
     { key: "settings.marketFinance.overview.heldLots", value: overview.heldEarningLots.toLocaleString(locale) },
   ];
 

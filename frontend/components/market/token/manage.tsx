@@ -46,6 +46,10 @@ export function Manage({
 }) {
   const w = useWords();
   const routed = useSearchParams();
+  const [receipt, setReceipt] = React.useState(() => {
+    const id = openingSearch("/token-market/", routed.toString(), window.location).get("order") ?? "";
+    return /^tm_[0-9a-f]{32}$/.test(id) ? id : "";
+  });
   const [section, setSection] = React.useState<Section>(() => firstSection(routed.toString()));
   const [pages, setPages] = React.useState<string[]>([]);
   const [category, setCategory] = React.useState(() => window.location.hash === "#tm-claims" ? "claim" : "all");
@@ -107,7 +111,10 @@ export function Manage({
         ))}
       </div>
       {section === "audit" ? (
-        <Orders mode="audit" keyId="" receipt="" dismissReceipt={() => {}} version={version} refresh={refresh} />
+        <Orders mode="audit" keyId="" receipt={receipt} dismissReceipt={() => {
+          setReceipt("");
+          replaceCurrentSearch(query => query.delete("order"));
+        }} version={version} refresh={refresh} />
       ) : section === "routes" ? (
         <Routes version={version} />
       ) : section === "risk" ? (

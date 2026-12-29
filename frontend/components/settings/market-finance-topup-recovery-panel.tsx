@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { CreditInfo } from "./market-finance-receipts";
 import { PaymentReportDetails } from "./topup-payment-report";
 import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
 import { fullyReversed, reversalForm } from "@/lib/topup-reversal";
@@ -267,6 +268,10 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
               {item.orderMode ? <WalletBadge tone={item.orderMode === "direct" ? "accent" : "neutral"}>{t(`settings.marketFinance.topupRecovery.mode.${item.orderMode}`)}</WalletBadge> : null}
             </p>
             <p className="break-all text-xs text-muted-foreground">{t("settings.marketFinance.topupRecovery.user")}: {item.userEmail || item.userId}</p>
+            {orderId && <p className="break-all text-xs text-slate-600">{item.id}</p>}
+            {selectedId === item.id && item.status === "credited" && <CreditInfo key={item.id} id={item.id} reversedMinor={item.reversedMinor ?? 0} />}
+            {item.gatewayKind === "perpay" && item.correctionOrderId && <a className="inline-flex h-9 items-center text-accent hover:underline"
+              href={financeDeskHref("cases", item.correctionOrderId)}>{t("walletPage.viewCorrection")}</a>}
             {item.createLastErrorCode || (item.reconcileFailures ?? 0) > 0 ? <p className="break-all text-xs text-amber-800">
               {[
                 item.createLastErrorCode ? t("settings.marketFinance.topupRecovery.createError", { code: item.createLastErrorCode }) : null,
