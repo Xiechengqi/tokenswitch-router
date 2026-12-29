@@ -80,8 +80,8 @@ pub(super) fn plan(c: &Connection, client: &str, ts: i64) -> Result<Value> {
         return Ok(Value::Null);
     };
     let mut down=exists(c,"SELECT EXISTS(SELECT 1 FROM shares s JOIN share_daily_outages o USING(share_id)
-        WHERE s.installation_id=?1 AND o.ended_ms IS NULL AND o.started_ms<?2 AND o.reason NOT IN (?3,?4))",
-        params![client,end,outage::ROUTER_GAP,outage::ROUTER_RESTART])?;
+        WHERE s.installation_id=?1 AND o.ended_ms IS NULL AND o.started_ms<?2 AND o.reason NOT IN (SELECT value FROM json_each(?3)))",
+        params![client,end,outage::PLATFORM_JSON.as_str()])?;
     down |= offline_since(c, client, ts)?.is_some_and(|at| at < end);
     if !down
         && let Some(lease) = c

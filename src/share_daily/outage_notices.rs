@@ -2,7 +2,7 @@
 //! Decide per Share and commit all the notices for one Client together.
 use super::*;
 use crate::market_notifications::{enqueue_user_notification_tx, opted_out_tx};
-use outage::{ROUTER_GAP, ROUTER_RESTART};
+use outage::PLATFORM_JSON;
 use std::collections::BTreeMap;
 
 const WAIT: i64 = 10 * MINUTE_MS;
@@ -34,12 +34,12 @@ pub(super) fn due(c: &Connection, ts: i64, client: Option<&str>) -> Result<Vec<S
          LEFT JOIN share_daily_events e ON e.seq=(SELECT max(seq) FROM share_daily_events
             WHERE subject='outage:'||s.share_id)
          WHERE (?4 IS NULL OR s.installation_id=?4) AND s.kind='paid' AND s.status IN ('active','renewing') AND (
-           (coalesce(m.end_ms,o.started_ms) BETWEEN ?1 AND ?2 AND o.reason NOT IN (?5,?6)
+           (coalesce(m.end_ms,o.started_ms) BETWEEN ?1 AND ?2 AND o.reason NOT IN (SELECT value FROM json_each(?5))
             AND coalesce(m.end_ms,o.started_ms)+?3>COALESCE(e.created_ms,-1))
            OR (o.started_ms IS NULL AND e.kind='share_daily_down' AND
-             (SELECT ended_ms FROM share_daily_outages WHERE share_id=s.share_id AND reason NOT IN (?5,?6)
+             (SELECT ended_ms FROM share_daily_outages WHERE share_id=s.share_id AND reason NOT IN (SELECT value FROM json_each(?5))
               ORDER BY started_ms DESC LIMIT 1)<=?2)) ORDER BY 1",
-        params![rollout.unwrap_or(ts) - DAY_MS, ts - WAIT, WAIT, client, ROUTER_GAP, ROUTER_RESTART], |r| r.get(0))
+        params![rollout.unwrap_or(ts) - DAY_MS, ts - WAIT, WAIT, client, PLATFORM_JSON.as_str()], |r| r.get(0))
 }
 
 /// Read only the latest run, stopping at the first stable recovery. Short
@@ -58,8 +58,8 @@ fn incident(c: &Connection, share: &str, ts: i64) -> Result<Option<Incident>> {
     let previous = |before: i64| {
         c.query_row(
         "SELECT started_ms,ended_ms,reason FROM share_daily_outages
-         WHERE share_id=?1 AND started_ms<?2 AND reason NOT IN (?3,?4) ORDER BY started_ms DESC LIMIT 1",
-        params![share,before,ROUTER_GAP,ROUTER_RESTART], |r| Ok((Span {from: r.get(0)?, to: r.get(1)?}, r.get::<_,String>(2)?))
+         WHERE share_id=?1 AND started_ms<?2 AND reason NOT IN (SELECT value FROM json_each(?3)) ORDER BY started_ms DESC LIMIT 1",
+        params![share,before,PLATFORM_JSON.as_str()], |r| Ok((Span {from: r.get(0)?, to: r.get(1)?}, r.get::<_,String>(2)?))
     ).optional()
     };
     let Some((latest, reason)) = previous(i64::MAX)? else {
@@ -395,12 +395,12 @@ pub(crate) fn current_tx(c: &Connection, user: &str, kind: &str, p: &Value) -> R
          WHERE s.kind='paid' AND s.status IN ('active','renewing')
          AND ((?1='buyer' AND s.id=?2 AND s.buyer_user_id=?3)
            OR (?1='provider' AND s.share_id=?4 AND s.provider_user_id=?3))
-         AND o.started_ms=?5 AND o.ended_ms IS ?6 AND o.reason NOT IN (?9,?10)
+         AND o.started_ms=?5 AND o.ended_ms IS ?6 AND o.reason NOT IN (SELECT value FROM json_each(?9))
          AND NOT EXISTS(SELECT 1 FROM market_maintenance m WHERE m.installation_id=s.installation_id
              AND m.status IN ('open','finished') AND m.start_ms<=?7 AND m.end_ms>m.start_ms
              AND (m.end_ms>?7 OR (?6 IS NULL AND m.end_ms>coalesce(?8,?5))))
          AND NOT EXISTS(SELECT 1 FROM share_daily_outages n WHERE n.share_id=o.share_id
-            AND n.started_ms>o.started_ms AND n.reason NOT IN (?9,?10)))",
+            AND n.started_ms>o.started_ms AND (n.ended_ms IS NULL OR n.reason NOT IN (SELECT value FROM json_each(?9)))))",
         params![
             field("role"),
             field("subscriptionId"),
@@ -410,8 +410,7 @@ pub(crate) fn current_tx(c: &Connection, user: &str, kind: &str, p: &Value) -> R
             end,
             now(),
             p["maintenanceEndMs"].as_i64(),
-            ROUTER_GAP,
-            ROUTER_RESTART
+            PLATFORM_JSON.as_str()
         ],
     )
 }

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
-import { accessMessage, buyerCause, changeText, continuationMessage, limitWarning, listingAdvice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, continuationMessage, explain, limitWarning, listingAdvice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -163,6 +164,22 @@ test("buyers see platform downtime and sellers and site owners see the restart",
     assert.equal(outageReason("router_gap", w), w("Router 停机", "The Router was down"));
     const offer = { outage: true, outageSinceMs: 0, outageReason: "router_restart", buyers: 1 } as Offer;
     assert.ok(sellingOutage(offer, HOUR, w, String)!.title.startsWith(restart));
+  }
+});
+
+test("site entry failures reassure sellers and keep buyer messages about the platform", () => {
+  const reason = "router_entry";
+  const offer = { outage: true, outageSinceMs: 0, outageReason: reason, buyers: 1 } as Offer;
+  for (const w of [zh, en]) {
+    const label = w("网站入口连不上，你的 Client 正常", "The site could not be reached. Your Client was fine");
+    const seller = sellingOutage(offer, HOUR, w, String)!;
+    assert.ok(seller.title.startsWith(label));
+    assert.equal(seller.fix, w("无需操作。", "No action is needed."));
+    assert.equal(outageReason(reason, w), label);
+    const order = new ApiError(409, "", "DAILY_SHARE_UNAVAILABLE", { reason });
+    assert.equal(explain(order, w), w("网站入口暂时连不上，请稍后再试", "The site is temporarily unreachable. Please try again later."));
+    const card = subscriptionOutage({ ...active, outageReason: "platform" }, w)!;
+    assert.ok(card.detail.startsWith(w("平台停机或重启。停服期间", "The platform was down or restarting. Downtime")));
   }
 });
 

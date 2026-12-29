@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::db::{Connection, Transaction, TransactionBehavior, params};
 use crate::error::AppError;
-use crate::share_daily::outage::{ROUTER_GAP, ROUTER_RESTART};
+use crate::share_daily::outage::PLATFORM_JSON;
 use crate::store::AppStore;
 use crate::token_market::listing_notices::ReadyShares;
 
@@ -287,7 +287,7 @@ macro_rules! with_paid_daily {
                 SELECT sum(min(o.ended_ms,d.start_ms+d.service_seconds*1000)
                            -max(o.started_ms,d.start_ms))/1000
                 FROM share_daily_outages o
-                WHERE o.share_id=d.share_id AND o.reason IN (?4,?5)
+                WHERE o.share_id=d.share_id AND o.reason IN (SELECT value FROM json_each(?4))
                   AND o.started_ms>=coalesce((SELECT max(prev.started_ms) FROM share_daily_outages prev
                        WHERE prev.share_id=d.share_id AND prev.started_ms<=d.start_ms),d.start_ms)
                   AND o.started_ms<d.start_ms+d.service_seconds*1000 AND o.ended_ms>d.start_ms
@@ -332,19 +332,16 @@ pub(crate) fn seller_downtime(
          WHERE d.seller=?1 GROUP BY d.share_id HAVING down>0
          ORDER BY down DESC,d.share_id LIMIT 3"
     ))?;
-    let rows = stmt.query_map(
-        params![seller, first, today, ROUTER_GAP, ROUTER_RESTART],
-        |r| {
-            Ok(ShareDowntime {
-                share_name: crate::market_providers::public_share_name(
-                    &r.get::<_, String>(0)?,
-                    &r.get::<_, String>(1)?,
-                ),
-                service_seconds: r.get(2)?,
-                down_seconds: r.get(3)?,
-            })
-        },
-    )?;
+    let rows = stmt.query_map(params![seller, first, today, PLATFORM_JSON.as_str()], |r| {
+        Ok(ShareDowntime {
+            share_name: crate::market_providers::public_share_name(
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+            ),
+            service_seconds: r.get(2)?,
+            down_seconds: r.get(3)?,
+        })
+    })?;
     rows.collect::<crate::db::Result<_>>()
         .map_err(map_db("read seller downtime"))
 }
@@ -445,7 +442,7 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
         SELECT profile,slot_start AS at,healthy AS share_ok,NULL AS host_ok FROM probes
         UNION ALL
         SELECT p.id,h.checked_at,NULL,h.healthy FROM market_provider_profiles p
-        CROSS JOIN online_client_probes h ON h.seller_id=p.user_id AND h.checked_at>=unixepoch(?8)
+        CROSS JOIN online_client_probes h ON h.seller_id=p.user_id AND h.checked_at>=unixepoch(?7)
     ) GROUP BY profile
 ), paid_time AS (
     SELECT seller,SUM(service_seconds) AS service,SUM(seller_down) AS down
@@ -457,7 +454,7 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     FROM windows w
     CROSS JOIN share_request_logs l INDEXED BY idx_share_request_logs_share_id
       ON l.share_id=w.share_id AND l.installation_id=w.installation_id
-     AND l.created_at>=MAX(?9,w.starts) AND l.created_at<COALESCE(w.ends,9223372036854775807)
+     AND l.created_at>=MAX(?8,w.starts) AND l.created_at<COALESCE(w.ends,9223372036854775807)
     WHERE l.status_code BETWEEN 200 AND 299 AND l.is_health_check=0
       AND l.is_streaming!=0 AND lower(l.stream_status)='completed'
       AND l.first_token_ms>0 AND l.latency_ms>l.first_token_ms
@@ -474,18 +471,18 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     WHERE (p.user_id IS NULL OR s.renter_user_id!=p.user_id)
       AND lower(trim(s.renter_email))!=p.canonical_email
       AND (s.activated_at IS NOT NULL OR s.status='grant_failed')
-      AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(?6)
+      AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(?5)
     UNION ALL
     SELECT p.id,r.activated_at IS NOT NULL FROM online_client_leases r
     JOIN market_provider_profiles p ON p.user_id=r.seller_id
     JOIN client_market_rental_identities a ON a.installation_id=r.id
-    WHERE r.created_at>=unixepoch(?6) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
+    WHERE r.created_at>=unixepoch(?5) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
       AND r.buyer_id!=r.seller_id AND lower(trim(r.tenant_email)) NOT IN (p.canonical_email,lower(trim(a.provider_email)))
     UNION ALL
     SELECT p.id,l.status IN ('active','closed') FROM share_daily_lots l
     JOIN share_daily_subscriptions s ON s.id=l.subscription_id
     JOIN market_provider_profiles p ON p.user_id=l.provider_user_id
-    WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?7
+    WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?6
       AND (l.status IN ('active','closed') OR
            (l.status='failed' AND l.failure IN ('client_refused','client_silent')))
 ), fulfillment AS (
@@ -511,8 +508,7 @@ fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
         (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).timestamp(),
         first,
         today,
-        ROUTER_GAP,
-        ROUTER_RESTART,
+        PLATFORM_JSON.as_str(),
         fulfillment.to_rfc3339(),
         fulfillment.timestamp_millis(),
         (now - Duration::days(HOST_QUALITY_WINDOW_DAYS))
@@ -815,6 +811,7 @@ impl AppStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::share_daily::outage::{PLATFORM_REASONS, ROUTER_GAP, ROUTER_RESTART};
 
     fn database() -> Connection {
         let conn = crate::test_support::database().expect("copy rank test database");
@@ -1434,14 +1431,17 @@ pub(crate) mod tests {
             (rows[0].service_seconds, rows[0].down_seconds),
             (86_400, 45)
         );
-        c.execute(
-            "UPDATE share_daily_outages SET reason=?1 WHERE reason='share_offline'",
-            params![ROUTER_RESTART],
-        )
-        .unwrap();
-        let after = read();
-        assert!(after.signals.score() > before.signals.score());
-        assert_eq!(after.signals.service_quality, 1.0);
+        for cause in PLATFORM_REASONS {
+            c.execute(
+                "UPDATE share_daily_outages SET reason=?1 WHERE started_ms=?2",
+                params![cause, noon + 20000],
+            )
+            .unwrap();
+            let after = read();
+            assert!(after.signals.score() > before.signals.score());
+            assert_eq!(after.signals.service_quality, 1.0);
+            assert!(seller_downtime(&c, "seller", now).unwrap().is_empty());
+        }
         // Another buyer recorded less downtime than the overlapping platform interval.
         settled_days(&c, "daily", "short", "paid", today, 1, (60, 1));
         assert!(seller_downtime(&c, "seller", now).unwrap().is_empty());

@@ -152,7 +152,7 @@ struct RouteTransportState {
     inflight: AtomicUsize,
     idle: Notify,
     successful_probes: AtomicUsize,
-    public_probe_failed: AtomicBool,
+    share_probes: crate::share_route_probe::Pending,
 }
 
 #[derive(Debug)]
@@ -436,10 +436,8 @@ impl RouteEntry {
     }
 
     // Scoped to this transport. A replacement never inherits a pending failure.
-    pub(crate) fn replace_public_probe_failure(&self, failed: bool) -> bool {
-        self.transport
-            .public_probe_failed
-            .swap(failed, Ordering::AcqRel)
+    pub(crate) fn share_probes(&self) -> &crate::share_route_probe::Pending {
+        &self.transport.share_probes
     }
 
     pub(crate) async fn web_probe_slot(
@@ -6577,8 +6575,11 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         );
         return response;
     }
+    // A refusal here would look like a public address that is down. Anyone can
+    // cause a cached failure, so the Router's own check always goes through.
     if is_health_check_request
         && !route.is_client_web()
+        && !route.share_probes().expects(&parts.headers)
         && state
             .proxy
             .has_cached_health_probe_failure(&route.subdomain)
@@ -7581,6 +7582,10 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     }
     body_context.stage("tunnel_send", live_request_id.as_deref());
     let continuation = continuation.map(|grant| (grant, body.clone()));
+    let forwarded_probe = is_health_check_request
+        && route.is_share()
+        && method == axum::http::Method::GET
+        && route.share_probes().forward(&parts.headers);
     let upstream = match send_proxy_upstream_request(
         builder.body(outgoing_body(&state, exposure, compressed.unwrap_or(body))),
         header_timeout,
@@ -7892,7 +7897,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             route.observe_web_capacity(&response_headers);
         }
     } else if is_health_check_request {
-        if method == axum::http::Method::GET && status.is_success() {
+        if forwarded_probe && status.is_success() {
             route.record_probe_success();
         }
         if status.is_success() || !probe_status_indicts_route(status) {
