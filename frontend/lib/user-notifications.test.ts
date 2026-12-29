@@ -10,6 +10,45 @@ import sellerNotices from "./seller-notices.test.json";
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
 
+test("owner decisions use the bilingual snapshot and the open alert's dashboard path", () => {
+  const voucher = "a".repeat(48);
+  const incident = "/metrics/?tab=alerts&incident=a%2Fb";
+  for (const [kind, titleZh, title, summaryZh, summaryEn, actionPath] of [
+    ["market_share_daily_claim", "买家对每日额度的某一天提出申诉", "Daily quota day disputed by its buyer",
+      "买家申诉 claude-five 12 月 27 日（UTC）「太慢」，涉及 $22.07。卖家不同意退款。编号 sdc_1。",
+      "A buyer disputed $22.07 for claude-five on Dec 27 (UTC), citing “Too slow”. The seller declined the refund. ID sdc_1.",
+      "/share-market/?view=manage#daily-claims-0"],
+    ["market_token_dispute", "Token 市场买家申请复核订单", "Token Market order disputed by its buyer",
+      "买家申诉一笔 gpt-6.3-astra 订单「回答的模型不对」，涉及 $0.09。等你裁决。编号 tm_1。",
+      "A buyer disputed $0.09 for a gpt-6.3-astra order, citing “Wrong model answered”. Your decision is needed. ID tm_1.",
+      "/token-market/?view=manage&tab=risk#tm-claims"],
+    ["market_token_review_due", "Token 市场订单需复核", "Token Market review due",
+      "一笔 gpt-6.3-astra 订单（$0.09）需要复核：回执冲突。编号 tm_1。",
+      "A gpt-6.3-astra order ($0.09) needs review. Conflicting receipt. ID tm_1.",
+      "/token-market/?view=manage&tab=risk"],
+    ["market_voucher_dispute", "卡密付款需要复核", "Voucher payment needs review",
+      `一笔 $50 卡密订单（应付 ¥180.00）需要核对。付款有争议。编号 ${voucher}。`,
+      `Check a $50 voucher order (¥180.00 due). The payment is disputed. ID ${voucher}.`,
+      "/operations/?section=finance&view=vouchers&voucherOrder=" + voucher],
+    ["market_client_compensation_dispute", "Client 退租补偿需要复核", "Client termination compensation needs review",
+      "退租补偿最多 $8.00，责任待定，等你裁决。编号 c1。",
+      "Compensation for ending the rental is capped at $8.00. Please decide who is responsible. ID c1.",
+      "/operations/?section=finance&view=client-terminations"],
+  ]) {
+    const payload = { kind, titleZh, title, summaryZh, summaryEn, actionPath, href: "https://other.example" };
+    const notice: UserNotification = { ...item, eventKind: "operator_alert_firing", category: "system",
+      objectKind: "incident", objectId: "a/b", payload };
+    assert.deepEqual(localizedNotice(notice, "zh-CN"), { title: titleZh, summary: summaryZh });
+    assert.deepEqual(localizedNotice(notice, "en"), { title, summary: summaryEn });
+    assert.equal(notificationHref(notice), actionPath);
+    assert.equal(notificationHref({ ...notice, eventKind: "operator_alert_resolved" }), incident);
+    for (const path of [undefined, "https://other.example", "//other.example", "/\\other.example", "/\t/other.example", "/%2Fother.example"]) {
+      assert.equal(notificationHref({ ...notice, payload: { ...payload, actionPath: path } }), incident);
+    }
+    assert.equal(notificationHref({ ...notice, payload: { ...payload, kind: "host_disk_pressure" } }), incident);
+  }
+});
+
 test("personal channel alerts use translated titles and link to delivery settings", () => {
   for (const [eventKind, zh, en] of [
     ["email_unreachable", "你可能收不到邮件通知了", "You may miss email notifications"],

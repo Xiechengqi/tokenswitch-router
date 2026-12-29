@@ -426,7 +426,7 @@ impl MetricsRegistry {
         }
         let router = self.router_status(proxy).await;
         let llm = if self.enabled && include_llm {
-            match self.store.llm_snapshot(300).await {
+            match self.store.llm_snapshot_at(300, None).await {
                 Ok(mut snapshot) => {
                     snapshot.inflight = self.llm_inflight();
                     Some(snapshot)
@@ -2030,6 +2030,7 @@ mod tests {
                 (timestamp,request_id,route_type,status,actual_model,failure_code,terminal_outcome,http_status)
                 VALUES (?1,'sample','direct',?2,'b',?2,?2,CASE WHEN ?2='service_error' THEN 503 END)",
                 rusqlite::params![end-1,reason]).unwrap();
+            store.invalidate_llm_windows(); // Fixture changed the same window directly.
             let observed: (String, Option<bool>) = c
                 .query_row(
                     "SELECT service_reason,service_ok FROM llm_analytics WHERE request_id='sample'",

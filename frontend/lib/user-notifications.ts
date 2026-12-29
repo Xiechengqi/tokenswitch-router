@@ -200,15 +200,24 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
   return { href: `/share-market/?${params}`, zh: "查看并购买", en: "View and buy" };
 }
 
-/** Links are constructed locally; never follow a URL from notification payloads. */
+/** Only open market alerts can supply a dashboard path. Never follow a payload URL. */
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
   if (["topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)
     || (item.eventKind === "topup_closed_unpaid" && item.payload.channel === "perpay")) {
     return walletTopupCheckoutHref(item.objectId);
   }
-  if (item.eventKind === "operator_alert_firing" && item.payload.kind === "market_binance_possible_refund"
-    && typeof item.payload.orderId === "string") return financeDeskHref("cases", item.payload.orderId);
+  if (item.category === "system" && item.objectKind === "incident" && item.eventKind === "operator_alert_firing"
+    && item.payload.state !== "resolved" && typeof item.payload.kind === "string" && item.payload.kind.startsWith("market_")) {
+    const { actionPath, kind, orderId, gatewayKind } = item.payload;
+    if (typeof actionPath === "string" && /^\/[a-zA-Z0-9_-][a-zA-Z0-9_/?=&#-]*$/.test(actionPath)) return actionPath;
+    // Older bell snapshots only have the payment reference.
+    if (actionPath === undefined && typeof orderId === "string") {
+      if (kind === "market_binance_possible_refund") return financeDeskHref("cases", orderId);
+      if (kind === "market_topup_payment_reported") return gatewayKind === "perpay" ? perpayOrderHref(orderId)
+        : `${financeDeskHref("cases")}&topup=${encodeURIComponent(orderId)}#market-finance-topup-recovery`;
+    }
+  }
   if (item.eventKind === "market_maintenance" && Array.isArray(item.payload.items)) {
     const product = item.payload.items[0];
     if (typeof product?.id === "string") {
@@ -316,10 +325,6 @@ export function notificationHref(item: UserNotification): string {
   if (item.eventKind === "client_workspace_ready") return workspaceHref(item.objectId);
   if (item.objectKind === "client_lease" || item.eventKind === "client_workspace_access" || item.eventKind === "client_workspace_management") {
     return clientMarketTenantHref(item.objectId);
-  }
-  if (item.category === "system" && item.payload.kind === "market_topup_payment_reported" && typeof item.payload.orderId === "string") {
-    return item.payload.gatewayKind === "perpay" ? perpayOrderHref(item.payload.orderId)
-      : `${financeDeskHref("cases")}&topup=${encodeURIComponent(item.payload.orderId)}#market-finance-topup-recovery`;
   }
   if (item.category === "system") return item.objectKind === "incident" && item.objectId ? "/metrics/?tab=alerts&incident=" + encodeURIComponent(item.objectId) : "/metrics/?tab=alerts";
   if (item.category === "client") return `/?focusKind=client&focusId=${encodeURIComponent(item.objectId)}&drawerKind=client&drawerId=${encodeURIComponent(item.objectId)}`;

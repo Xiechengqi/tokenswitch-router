@@ -19,6 +19,7 @@ pub struct MetricsStore {
     path: PathBuf,
     retention_days: u32,
     initialized: Arc<std::sync::Mutex<bool>>,
+    llm_cache: Arc<llm::cache::Cache>,
 }
 
 pub(super) fn metrics_error(err: rusqlite::Error) -> AppError {
@@ -31,6 +32,7 @@ impl MetricsStore {
             path,
             retention_days,
             initialized: Arc::new(std::sync::Mutex::new(false)),
+            llm_cache: Arc::new(llm::cache::Cache::new()),
         }
     }
 
@@ -295,16 +297,32 @@ impl MetricsStore {
         if step_secs > range_secs || (range_secs + step_secs - 1) / step_secs + 1 > 4096 {
             return Err(AppError::BadRequest("invalid metrics range or step".into()));
         }
+        let window = if matches!(domain.as_deref(), None | Some("llm")) {
+            Some(self.llm_window(range_secs, end, Some(step_secs)).await?)
+        } else {
+            None
+        };
+        let end_ts = match &window {
+            Some(w) => w.snapshot.window_end,
+            None => window_end(end)?,
+        };
+        let llm = window.map(|w| w.series.clone()).unwrap_or_default();
+        if domain.as_deref() == Some("llm") {
+            return Ok(MetricsSeriesResponse {
+                range: range_label,
+                step: step_label,
+                llm,
+                clock: vec![],
+                host: vec![],
+                router: vec![],
+                clients: vec![],
+            });
+        }
         let store = self.clone();
         spawn_blocking(move || {
             let db = store.open()?;
             let conn = db.unchecked_transaction().map_err(metrics_error)?;
-            let include = |name: &str| {
-                domain
-                    .as_deref()
-                    .is_none_or(|d| d == name || (d == "system" && name != "llm"))
-            };
-            let end_ts = window_end(end)?;
+            let include = |name: &str| domain.as_deref().is_none_or(|d| d == name || d == "system");
             let start_ts = end_ts - range_secs;
             Ok(MetricsSeriesResponse {
                 range: range_label,
@@ -329,11 +347,7 @@ impl MetricsStore {
                 } else {
                     vec![]
                 },
-                llm: if include("llm") {
-                    load_llm_series(&conn, start_ts, end_ts, step_secs)?
-                } else {
-                    vec![]
-                },
+                llm,
             })
         })
         .await
@@ -344,8 +358,21 @@ impl MetricsStore {
         &self,
         range_secs: i64,
     ) -> Result<super::models::LlmMetricsSnapshot, AppError> {
-        self.llm_snapshot_at(range_secs, None).await
+        // The alert sampler must always read the latest observations.
+        if !(1..=MAX_RANGE).contains(&range_secs) {
+            return Err(AppError::BadRequest("invalid metrics range".into()));
+        }
+        Ok(self
+            .read_llm(
+                range_secs,
+                window_end(None)?,
+                range_secs,
+                super::market_routes::PAGE_TIMEOUT,
+            )
+            .await?
+            .snapshot)
     }
+
     pub async fn llm_snapshot_at(
         &self,
         range_secs: i64,
@@ -354,16 +381,11 @@ impl MetricsStore {
         if !(1..=MAX_RANGE).contains(&range_secs) {
             return Err(AppError::BadRequest("invalid metrics range".into()));
         }
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            let read = conn
-                .unchecked_transaction()
-                .map_err(|e| AppError::Internal(format!("begin LLM snapshot: {e}")))?;
-            load_llm_snapshot(&read, range_secs, window_end(end)?)
-        })
-        .await
-        .map_err(|err| AppError::Internal(format!("llm snapshot task failed: {err}")))?
+        Ok(self
+            .llm_window(range_secs, end, None)
+            .await?
+            .snapshot
+            .clone())
     }
 
     pub async fn llm_top(
@@ -375,23 +397,12 @@ impl MetricsStore {
     ) -> Result<LlmTopResponse, AppError> {
         let range_secs = parse_duration_to_secs(&range_label)
             .ok_or_else(|| AppError::BadRequest("invalid metrics range".into()))?;
-        let store = self.clone();
-        let by_for_query = by.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            let end_ts = window_end(end)?;
-            let start_ts = end_ts - range_secs;
-            let read = conn
-                .unchecked_transaction()
-                .map_err(|e| AppError::Internal(format!("begin LLM top snapshot: {e}")))?;
-            Ok(LlmTopResponse {
-                range: range_label,
-                by: by_for_query.clone(),
-                items: load_llm_top(&read, start_ts, end_ts, by_for_query.as_str(), limit)?,
-            })
+        let window = self.llm_window(range_secs, end, None).await?;
+        Ok(LlmTopResponse {
+            range: range_label,
+            items: window.top(&by, limit),
+            by,
         })
-        .await
-        .map_err(|err| AppError::Internal(format!("llm top task failed: {err}")))?
     }
 
     pub async fn events(&self, limit: usize, llm_only: bool) -> Result<Vec<MetricEvent>, AppError> {
@@ -412,29 +423,20 @@ impl MetricsStore {
     ) -> Result<super::models::LlmReliabilityResponse, AppError> {
         let range_secs = parse_duration_to_secs(&range_label)
             .ok_or_else(|| AppError::BadRequest("invalid metrics range".into()))?;
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            let end_ts = window_end(end)?;
-            let start_ts = end_ts - range_secs;
-            let conn = conn.unchecked_transaction().map_err(metrics_error)?;
-            let (total, substituted, success_rate, items) =
-                load_llm_reliability(&conn, start_ts, end_ts, limit)?;
-            Ok(super::models::LlmReliabilityResponse {
-                range: range_label,
-                total_requests: total,
-                substituted_requests: substituted,
-                substitution_rate: if total > 0 {
-                    substituted as f64 / total as f64
-                } else {
-                    0.0
-                },
-                substitution_success_rate: success_rate,
-                items,
-            })
+        let window = self.llm_window(range_secs, end, None).await?;
+        let r = &window.reliability;
+        Ok(super::models::LlmReliabilityResponse {
+            range: range_label,
+            total_requests: r.total_requests,
+            substituted_requests: r.substituted_requests,
+            substitution_rate: r.substitution_rate,
+            substitution_success_rate: r.substitution_success_rate,
+            items: r.items.iter().take(limit).cloned().collect(),
         })
-        .await
-        .map_err(|err| AppError::Internal(format!("llm reliability task failed: {err}")))?
+    }
+
+    pub(crate) fn invalidate_llm_windows(&self) {
+        self.llm_cache.clear();
     }
 
     pub async fn clear(&self) -> Result<ClearMetricsResponse, AppError> {
@@ -461,6 +463,7 @@ impl MetricsStore {
                 deleted_rows.insert(table.to_string(), deleted as u64);
             }
             conn.commit().map_err(metrics_error)?;
+            store.invalidate_llm_windows();
             Ok(ClearMetricsResponse {
                 ok: true,
                 deleted_rows,
@@ -1478,7 +1481,8 @@ fn load_client_series(
 }
 
 /// One aggregation for the alert snapshot, the time series and each top dimension.
-mod llm;
+pub(super) mod llm;
+#[cfg(test)]
 use llm::*;
 
 fn fill_time_axis<T, K, F>(
@@ -1579,6 +1583,8 @@ fn load_events(
 
 #[cfg(test)]
 mod tests {
+    mod legacy;
+    mod llm_equivalence;
     mod target_alerts;
     mod unserved;
 

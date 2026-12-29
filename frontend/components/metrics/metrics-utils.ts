@@ -66,6 +66,28 @@ export function formatShareFailures(service: Pick<LlmServiceWindow, "failed" | "
   return `${format.formatNumber(failed, locale)} / ${format.formatNumber(failed + succeeded, locale)}`;
 }
 
+export function metricsRefreshMs(tab: string, range: string, live = false) {
+  if (live || (tab !== "llm" && tab !== "overview")) return 5_000;
+  return range === "7d" ? 60_000 : range === "24h" ? 30_000 : 5_000;
+}
+
+export type MetricsReading<T> = {
+  scope: string;
+  data: T | null;
+  at: number | null;
+  failed: boolean;
+};
+
+export function refreshReading<T>(
+  previous: MetricsReading<T> | null,
+  scope: string,
+  next: { data: T; at: number } | null,
+): MetricsReading<T> {
+  if (next) return { scope, ...next, failed: false };
+  if (previous?.scope === scope) return { ...previous, failed: true };
+  return { scope, data: null, at: null, failed: true };
+}
+
 export function chartShowsDate(range = "") {
   return range.endsWith("d") || (range.endsWith("h") && Number.parseInt(range, 10) >= 24);
 }

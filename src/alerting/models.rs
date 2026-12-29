@@ -156,6 +156,8 @@ pub struct InAppAlertEvent {
     pub severity: String,
     pub title: String,
     pub kind: String,
+    pub entity_kind: String,
+    pub entity_id: Option<String>,
     pub details: serde_json::Value,
     pub occurred_at: i64,
     pub related_user_event_id: Option<String>,
@@ -190,7 +192,8 @@ pub struct AlertDeliveryClaim {
     pub transition_id: String,
     pub channel: String,
     pub payload_text: String,
-    pub report_path: Option<String>,
+    /// Where a tap on the push goes: the page to act on, else the alert itself.
+    pub path: String,
     pub attempts: u32,
 }
 

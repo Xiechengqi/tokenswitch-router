@@ -572,7 +572,7 @@ pub(crate) fn accept_tx(
             "client_compensation_dispute",
             "client_termination",
             &id,
-            json!({"terminationId":id,"action":"review_financial_responsibility"}),
+            json!({"terminationId":id,"action":"review_financial_responsibility","capUnits":cap}),
             at,
             false,
         )?;
@@ -1580,7 +1580,7 @@ fn dispute_tx(
         "client_compensation_dispute",
         "client_termination",
         id,
-        json!({"terminationId":id,"action":"review_financial_responsibility"}),
+        json!({"terminationId":id,"action":"review_financial_responsibility","capUnits":t.compensation_cap_units}),
         at,
         false,
     )?;
@@ -2189,19 +2189,26 @@ pub(crate) fn recover_cleanup_isolated(conn: &Connection, at: &str) -> Result<us
     .map_err(db_error("advance Client cleanup recovery cursor"))?;
     // A timely formal response leaves the remaining dispute to the Owner.
     // Unanswered claims are waived by the separate timeout worker instead.
-    let overdue: Vec<String> = {
-        let mut s=tx.prepare("SELECT id FROM client_market_terminations
+    let overdue = {
+        let mut s=tx.prepare("SELECT id,compensation_cap_units,CAST(julianday(?1)-julianday(dispute_opened_at) AS INTEGER)
+        FROM client_market_terminations
         WHERE responsibility='undetermined' AND dispute_opened_at IS NOT NULL AND provider_responded_at IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c WHERE c.code='client_compensation_dispute_overdue'
             AND c.object_id=client_market_terminations.id AND c.status='open')
         AND julianday(dispute_opened_at)<=julianday(?1)-3 ORDER BY dispute_opened_at LIMIT 50")
         .map_err(db_error("prepare overdue Client disputes"))?;
-        s.query_map(params![at], |r| r.get(0))
-            .map_err(db_error("query overdue Client disputes"))?
-            .collect::<crate::db::Result<Vec<_>>>()
-            .map_err(db_error("read overdue Client disputes"))?
+        s.query_map(params![at], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .map_err(db_error("query overdue Client disputes"))?
+        .collect::<crate::db::Result<Vec<_>>>()
+        .map_err(db_error("read overdue Client disputes"))?
     };
-    for id in overdue {
+    for (id, cap, days) in overdue {
         crate::market_reconcile::case_tx(
             &tx,
             "client_compensation_dispute_overdue",
@@ -2214,7 +2221,7 @@ pub(crate) fn recover_cleanup_isolated(conn: &Connection, at: &str) -> Result<us
             "client_compensation_dispute_overdue",
             "client_termination",
             &id,
-            json!({"terminationId":id,"action":"review_financial_responsibility"}),
+            json!({"terminationId":id,"action":"review_financial_responsibility","capUnits":cap,"waitDays":days}),
             at,
             false,
         )?;

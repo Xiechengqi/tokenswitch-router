@@ -109,6 +109,7 @@ async fn share_rankings_unserved_and_both_alerts_group_the_same_requests() {
         ),
     ] {
         c.execute_batch(change).unwrap();
+        store.invalidate_llm_windows(); // Fixture changed the same window directly.
         for by in ["share", "shares", "share-performance"] {
             let top = load_llm_top(&c, end - 600, end, by, 10).unwrap();
             assert_eq!(top.len(), 1);

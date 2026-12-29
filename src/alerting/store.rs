@@ -194,7 +194,7 @@ impl AlertStore {
                             THEN 'client:client_recovered:' || SUBSTR(t.source_event_id, LENGTH('client_presence:recovered:') + 1)
                         WHEN t.source_event_id LIKE 'client_presence:removed:%'
                             THEN 'client:client_removed:' || SUBSTR(t.source_event_id, LENGTH('client_presence:removed:') + 1)
-                    END, t.rowid
+                    END, t.rowid, i.entity_kind, i.entity_id
                  FROM alert_transitions t INNER JOIN alert_incidents i ON i.id = t.incident_id
                  WHERE t.in_app_synced_at IS NULL AND t.transition IN ('firing', 'escalated', 'resolved', 'reopened')
                  ORDER BY t.rowid LIMIT 100"
@@ -212,6 +212,8 @@ impl AlertStore {
                     details: serde_json::from_str(&raw_details).unwrap_or_else(|_| serde_json::json!({})),
                     related_user_event_id: row.get(8)?,
                     sequence: row.get(9)?,
+                    entity_kind: row.get(10)?,
+                    entity_id: row.get(11)?,
                 })
             }).map_err(|error| AppError::Internal(format!("query in-app alerts failed: {error}")))?;
             collect_rows(rows, "in-app alerts")
@@ -1076,29 +1078,38 @@ impl AlertStore {
                 })?;
             let delivery = tx
                 .query_row(
-                    "SELECT id, incident_id, transition_id, channel, payload_text, attempts,
-                        (SELECT details_json FROM alert_incidents WHERE id=alert_deliveries.incident_id
-                            AND kind='market_topup_payment_reported')
-                     FROM alert_deliveries
+                    "SELECT d.id, d.incident_id, d.transition_id, d.channel, d.payload_text, d.attempts,
+                        COALESCE(i.kind,''), COALESCE(t.transition,''), COALESCE(i.entity_kind,''),
+                        i.entity_id, COALESCE(t.details_json,'')
+                     FROM alert_deliveries d
+                     LEFT JOIN alert_incidents i ON i.id = d.incident_id
+                     LEFT JOIN alert_transitions t ON t.id = d.transition_id
                      WHERE (
-                         status IN ('pending', 'retry')
-                         AND COALESCE(next_attempt_at, 0) <= ?1
+                         d.status IN ('pending', 'retry')
+                         AND COALESCE(d.next_attempt_at, 0) <= ?1
                      ) OR (
-                         status = 'claimed' AND COALESCE(claim_expires_at, 0) <= ?1
+                         d.status = 'claimed' AND COALESCE(d.claim_expires_at, 0) <= ?1
                      )
-                     ORDER BY created_at, id
+                     ORDER BY d.created_at, d.id
                      LIMIT 1",
                     params![now],
                     |row| {
+                        let details: String = row.get(10)?;
+                        let path = alert_path(
+                            &row.get::<_, String>(1)?,
+                            &row.get::<_, String>(6)?,
+                            &row.get::<_, String>(7)?,
+                            &row.get::<_, String>(8)?,
+                            row.get::<_, Option<String>>(9)?.as_deref(),
+                            &serde_json::from_str(&details).unwrap_or_default(),
+                        );
                         Ok(AlertDeliveryClaim {
                             id: row.get(0)?,
                             incident_id: row.get(1)?,
                             transition_id: row.get(2)?,
                             channel: row.get(3)?,
                             payload_text: row.get(4)?,
-                            report_path: row.get::<_,Option<String>>(6)?.and_then(|raw| {
-                                crate::notification_kinds::report_path(&serde_json::from_str(&raw).ok()?)
-                            }),
+                            path,
                             attempts: row.get::<_, i64>(5)?.max(0) as u32 + 1,
                         })
                     },
@@ -2537,6 +2548,20 @@ fn supersede_stale_deliveries_tx(
     Ok(())
 }
 
+/// The page to act on while a market alert is open, else the alert itself.
+/// The text and the Bark tap target both use it.
+fn alert_path(
+    incident: &str,
+    kind: &str,
+    transition: &str,
+    entity: &str,
+    id: Option<&str>,
+    facts: &serde_json::Value,
+) -> String {
+    crate::notification_kinds::market_alert_path(kind, transition, entity, id, facts)
+        .unwrap_or_else(|| format!("/metrics/?tab=alerts&incident={incident}"))
+}
+
 /// Every operator alert now renders through the shared composer so Bark,
 /// Telegram and the in-app center show the same title, facts and frame.
 fn compose_delivery_notice(
@@ -2544,25 +2569,17 @@ fn compose_delivery_notice(
     transition: &AlertTransition,
     policy: &AlertDeliveryPolicy,
 ) -> crate::notification_compose::ComposedNotice {
-    let href = if policy.dashboard_url.trim().is_empty() {
-        String::new()
-    } else if incident.kind == "market_topup_payment_reported"
-        && let Some(path) = crate::notification_kinds::report_path(&incident.details)
-    {
-        format!("{}{path}", policy.dashboard_url.trim_end_matches('/'))
-    } else if incident.kind == "market_binance_possible_refund"
-        && let Some(path) = transition.details["orderId"]
-            .as_str()
-            .and_then(crate::notification_kinds::refund_path)
-    {
-        format!("{}{path}", policy.dashboard_url.trim_end_matches('/'))
-    } else {
-        format!(
-            "{}/metrics/?tab=alerts&incident={}",
-            policy.dashboard_url.trim_end_matches('/'),
-            incident.id
-        )
-    };
+    let href = super::alert_url(
+        &policy.dashboard_url,
+        &alert_path(
+            &incident.id,
+            &incident.kind,
+            &transition.transition,
+            &incident.entity_kind,
+            incident.entity_id.as_deref(),
+            &transition.details,
+        ),
+    );
     let mut notice = crate::notification_compose::ComposedNotice::for_alert(
         &incident.kind,
         &incident.title,
@@ -3690,6 +3707,87 @@ mod tests {
     }
 
     #[test]
+    fn phone_links_use_the_open_market_destination_or_incident_and_require_a_dashboard() {
+        let mut conn = test_connection();
+        init_alert_db(&conn).unwrap();
+        let mut policy = no_delivery();
+        let order = "a".repeat(48);
+        let alert = AlertCondition {
+            scope: "client".into(),
+            kind: "market_voucher_dispute".into(),
+            entity_kind: "voucher_order".into(),
+            entity_id: Some(order.clone()),
+            details: serde_json::json!({"orderId":order,"action":"late","faceMinor":5000,
+                "quantity":1,"currency":"CNY","payMinor":18000,"buyer":"private@example.test","proof":"private-receipt"}),
+            ..condition()
+        };
+        let tx = conn.transaction().unwrap();
+        let mut event = create_incident_tx(&tx, &alert, Some("open"), 100, &policy).unwrap();
+        let mut incident = load_incident_by_id_tx(&tx, &event.incident_id)
+            .unwrap()
+            .unwrap();
+        let desk = format!(
+            "{}/operations/?section=finance&view=vouchers&voucherOrder={order}",
+            policy.dashboard_url
+        );
+        let metric = format!(
+            "{}/metrics/?tab=alerts&incident={}",
+            policy.dashboard_url, incident.id
+        );
+        for state in ["firing", "escalated", "reminder", "resolved"] {
+            event.transition = state.into();
+            event.details = if state == "resolved" {
+                serde_json::json!({"trigger":alert.details,"durationSecs":300})
+            } else {
+                alert.details.clone()
+            };
+            let notice = compose_delivery_notice(&incident, &event, &policy);
+            let href = if state == "resolved" { &metric } else { &desk };
+            assert_eq!(&notice.href, href);
+            for text in [
+                notice.telegram_plain(),
+                notice.telegram_markdown(),
+                notice.bark_body_with_header(),
+            ] {
+                assert!(text.contains(href) && text.contains("¥180"));
+                for field in [
+                    "orderId",
+                    "action:",
+                    "faceMinor",
+                    "payMinor",
+                    "private",
+                    "@",
+                ] {
+                    assert!(!text.contains(field), "{text}");
+                }
+            }
+            let no_url = AlertDeliveryPolicy {
+                dashboard_url: String::new(),
+                ..policy.clone()
+            };
+            let notice = compose_delivery_notice(&incident, &event, &no_url);
+            assert!(notice.href.is_empty());
+            assert!(
+                !notice.bark_body_with_header().contains("://")
+                    && !notice.telegram_markdown().contains("查看详情")
+            );
+        }
+        event.transition = "firing".into();
+        policy.dashboard_url.push('/');
+        for kind in [
+            "market_share_daily_control_failed",
+            "market_unknown",
+            "host_cpu_pressure",
+        ] {
+            incident.kind = kind.into();
+            assert_eq!(
+                compose_delivery_notice(&incident, &event, &policy).href,
+                metric
+            );
+        }
+    }
+
+    #[test]
     fn resolution_keeps_the_trigger_summary_and_nonnegative_duration_on_both_rows() {
         let mut conn = test_connection();
         init_alert_db(&conn).unwrap();
@@ -4137,6 +4235,56 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tap_opens_the_order_while_the_alert_is_open_and_the_alert_once_resolved() {
+        let store = test_store("delivery-path");
+        let policy = AlertDeliveryPolicy {
+            enabled: true,
+            dashboard_url: "https://router.example.com/".into(),
+            region: String::new(),
+            channels: vec![AlertChannelPolicy {
+                channel: "bark".into(),
+                min_severity: "warning".into(),
+            }],
+        };
+        let order = "c".repeat(48);
+        let mut paths = Vec::new();
+        for (transition, at) in [("firing", 100), ("resolved", 110)] {
+            let signal = OperatorAlertSignal {
+                source_event_id: format!("voucher:{transition}"),
+                fingerprint: "market:voucher_dispute".into(),
+                transition: transition.into(),
+                kind: "market_voucher_dispute".into(),
+                entity_kind: "voucher_order".into(),
+                entity_id: Some(order.clone()),
+                severity: "warning".into(),
+                title: "Voucher dispute".into(),
+                message: "Voucher dispute".into(),
+                details: serde_json::json!({"orderId": order, "action": "late"}),
+                occurred_at: at,
+                attempts: 0,
+            };
+            store.ingest_signal(signal, policy.clone()).await.unwrap();
+            let claim = store
+                .claim_delivery("w".into(), at, 30)
+                .await
+                .unwrap()
+                .expect(transition);
+            let url = crate::alerting::alert_url(&policy.dashboard_url, &claim.path);
+            assert!(claim.payload_text.contains(&url));
+            assert!(crate::alerting::alert_url(" ", &claim.path).is_empty());
+            paths.push((claim.path, claim.incident_id));
+        }
+        assert_eq!(
+            paths[0].0,
+            format!("/operations/?section=finance&view=vouchers&voucherOrder={order}")
+        );
+        assert_eq!(
+            paths[1].0,
+            format!("/metrics/?tab=alerts&incident={}", paths[1].1)
         );
     }
 
