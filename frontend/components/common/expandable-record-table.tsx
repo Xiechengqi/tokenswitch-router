@@ -39,6 +39,7 @@ export function ExpandableRecordTable<T>({
   columns,
   renderDetail,
   rowTone,
+  compact,
   ariaLabel,
   empty,
   focusKey,
@@ -52,6 +53,7 @@ export function ExpandableRecordTable<T>({
   columns: RecordTableColumn<T>[];
   renderDetail: (row: T) => React.ReactNode;
   rowTone?: (row: T) => RecordTone | undefined;
+  compact?: boolean;
   ariaLabel: string;
   empty?: React.ReactNode;
   /** Focuses a row when it appears, and opens it in an uncontrolled table. */
@@ -115,7 +117,7 @@ export function ExpandableRecordTable<T>({
   if (!rows.length) return <>{empty}</>;
 
   return (
-    <div ref={rootRef} className="min-w-0 overflow-hidden rounded-lg border border-border bg-card">
+    <div ref={rootRef} className={cn("min-w-0 overflow-hidden rounded-lg border bg-card", compact ? "border-slate-300" : "border-border")}>
       <table className="w-full table-fixed text-left text-sm" aria-label={ariaLabel}>
         <thead className="bg-muted/60 text-xs text-muted-foreground">
           <tr>
@@ -162,7 +164,7 @@ export function ExpandableRecordTable<T>({
                   ))}
                   <td className="px-1 py-1.5 text-right">
                     <Button
-                      size="sm" variant="ghost" isIconOnly className="min-h-11 min-w-11 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-0"
+                      size="sm" variant="ghost" isIconOnly className={cn("focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-0", compact ? "size-9" : "min-h-11 min-w-11")}
                       data-record-expand
                       aria-label={t(open ? "recordTable.collapse" : "recordTable.expand", { name: label })}
                       aria-expanded={open} aria-controls={open ? detailId : undefined}

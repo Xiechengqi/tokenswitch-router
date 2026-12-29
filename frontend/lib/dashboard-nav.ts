@@ -30,8 +30,8 @@ export function providerCenterTab(tab: string | null | undefined, hash = ""): Pr
   return PROVIDER_CENTER_TABS.includes(anchor as ProviderCenterTab) ? anchor as ProviderCenterTab : "listings";
 }
 
-/** Which market the provider listings view shows; both when absent. */
-export const ACCOUNT_MARKET_FILTERS = ["all", "share", "client"] as const;
+/** Which market the provider listings view shows; all when absent. */
+export const ACCOUNT_MARKET_FILTERS = ["all", "share", "token", "client"] as const;
 export type AccountMarketFilter = (typeof ACCOUNT_MARKET_FILTERS)[number];
 
 export function accountMarketFilter(value: string | null | undefined): AccountMarketFilter {

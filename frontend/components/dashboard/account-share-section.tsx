@@ -1,17 +1,11 @@
 "use client";
 
-import * as React from "react";
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
-import { useAuth } from "@/components/auth/auth-provider";
-import { AccountInlineLoading, AccountSectionError } from "@/components/dashboard/account-section";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
-import { CLIENT_MARKET_POLL_MS } from "@/components/dashboard/client-market/host-utils";
 import { rentalTermText } from "@/components/dashboard/share-market/share-rental-detail";
 import { ExpandableRecordTable, RecordDetailList, type RecordTableColumn } from "@/components/common/expandable-record-table";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { getShareMarketOwnedListings } from "@/lib/api";
-import { rememberView, useRememberedView } from "@/lib/cached-resource";
 import { shareMarketHref } from "@/lib/dashboard-nav";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
 import type { ShareMarketListing } from "@/lib/types";
@@ -20,7 +14,6 @@ import {
   formatSeatPrice,
   isCoreShareApp,
   listingIdleCount,
-  shareMarketMutationError,
   subscriptionStatusKey,
 } from "@/components/dashboard/share-market/market-utils";
 import { isHistorySubscription } from "@/components/dashboard/share-market/subscription-utils";
@@ -58,12 +51,12 @@ function ListingSeatsDetail({ listing }: { listing: ShareMarketListing }) {
         { label: t("account.market.col.rented"), value: rentedSeatCount(listing) },
       ]} />
       {seats.length ? (
-        <div className="min-w-0 overflow-hidden rounded-md border border-border/70 bg-background">
+        <div className="min-w-0 overflow-hidden rounded-md border border-slate-300 bg-background">
           <table className="w-full table-fixed text-left text-xs" aria-label={`${listing.shareName} · ${t("account.market.col.seat")}`}>
             <thead className="bg-muted/50 text-muted-foreground">
               <tr>
                 <th scope="col" className="w-14 px-3 py-1.5 font-medium">{t("account.market.col.seat")}</th>
-                <th scope="col" className="px-3 py-1.5 font-medium">{t("account.market.col.renter")}</th>
+                <th scope="col" className="px-3 py-1.5 font-medium">{t("account.market.col.buyer")}</th>
                 <th scope="col" className="hidden w-28 px-3 py-1.5 font-medium sm:table-cell">{t("account.market.col.price")}</th>
                 <th scope="col" className="w-28 px-3 py-1.5 font-medium">{t("account.market.col.status")}</th>
                 <th scope="col" className="hidden w-44 px-3 py-1.5 font-medium md:table-cell">{t("account.market.col.term")}</th>
@@ -95,7 +88,7 @@ function ListingSeatsDetail({ listing }: { listing: ShareMarketListing }) {
         {listing.subdomain ? <span className="mr-auto min-w-0 truncate font-mono text-[11px] text-muted-foreground">{listing.subdomain}</span> : null}
         <Link
           href={shareMarketHref({ workspace: "selling", shareId: listing.shareId, seats: true })}
-          className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-background px-3 text-sm font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-background px-3 text-sm font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
         >
           {t("account.share.manageInMarket")}<ArrowUpRight className="h-3.5 w-3.5" aria-hidden />
         </Link>
@@ -104,8 +97,9 @@ function ListingSeatsDetail({ listing }: { listing: ShareMarketListing }) {
   );
 }
 
-function AccountShareListings({ listings, focusId }: { listings: ShareMarketListing[]; focusId?: string | null }) {
+export function AccountShareSection({ listings, focusId }: { listings: ShareMarketListing[]; focusId?: string | null }) {
   const { t } = useLocaleText();
+  const { attentionListings, active, closed } = partitionOwnedListings(listings);
   const columns: RecordTableColumn<ShareMarketListing>[] = [
     {
       id: "share",
@@ -153,72 +147,20 @@ function AccountShareListings({ listings, focusId }: { listings: ShareMarketList
     },
     {
       id: "manage", header: <span className="sr-only">{t("account.market.col.actions")}</span>, minWidth: "sm", className: "w-12",
-      cell: (listing) => <Link href={shareMarketHref({ workspace: "selling", shareId: listing.shareId, seats: true })} aria-label={`${t("account.share.manageInMarket")} · ${listing.shareName}`} className="inline-flex size-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"><ArrowUpRight className="size-4" aria-hidden /></Link>,
+      cell: (listing) => <Link href={shareMarketHref({ workspace: "selling", shareId: listing.shareId, seats: true })} aria-label={`${t("account.share.manageInMarket")} · ${listing.shareName}`} className="inline-flex size-9 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"><ArrowUpRight className="size-4" aria-hidden /></Link>,
     },
   ];
   return (
     <ExpandableRecordTable
-      rows={listings}
+      compact
+      rows={[...attentionListings, ...active, ...closed]}
       rowKey={(listing) => listing.id}
       rowLabel={(listing) => listing.shareName}
-      ariaLabel={t("account.listings.shareSection")}
+      ariaLabel={t("account.listings.legacySection")}
       columns={columns}
       rowTone={(listing) => listingAttentionSeats(listing).length ? "attention" : undefined}
       focusKey={focusId}
       renderDetail={(listing) => <ListingSeatsDetail listing={listing} />}
     />
-  );
-}
-
-export function AccountShareSection({ focusId }: { focusId?: string | null }) {
-  const { session } = useAuth();
-  const actor = session?.authenticated && session.user?.id;
-  return actor ? <ProviderShares key={actor} actor={actor} focusId={focusId} /> : null;
-}
-
-function ProviderShares({ actor, focusId }: { actor: string; focusId?: string | null }) {
-  const { t } = useLocaleText();
-  const key = `provider-shares:${actor}`;
-  const { remembered } = useRememberedView<ShareMarketListing[]>(key);
-  const [listings, setListings] = React.useState(remembered);
-  const [error, setError] = React.useState("");
-  const [revision, retry] = React.useReducer(n => n + 1, 0);
-  React.useEffect(() => {
-    const controller = new AbortController();
-    let busy = false;
-    async function load() {
-      if (busy) return;
-      busy = true;
-      try {
-        const next = await getShareMarketOwnedListings(controller.signal);
-        if (controller.signal.aborted) return;
-        rememberView(key, next.listings);
-        setListings(next.listings);
-        setError("");
-      } catch (reason) {
-        if (!controller.signal.aborted) setError(shareMarketMutationError(reason, t));
-      } finally { busy = false; }
-    }
-    void load();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void load();
-    }, CLIENT_MARKET_POLL_MS);
-    return () => { controller.abort(); clearInterval(timer); };
-  }, [key, revision, t]);
-  const { attentionListings, active, closed } = partitionOwnedListings(listings ?? []);
-  return (
-    <div className="grid min-w-0 gap-4">
-      {error && <AccountSectionError message={error} onRetry={retry} />}
-      {!listings ? !error && <AccountInlineLoading /> : listings.length ? (
-        <AccountShareListings listings={[...attentionListings, ...active, ...closed]} focusId={focusId} />
-      ) : (
-        <div className="grid justify-items-center gap-2 rounded-md border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground">
-          <span>{t("account.share.providerEmpty")}</span>
-          <Link href={shareMarketHref({ workspace: "selling" })} className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
-            {t("account.share.openMarket")}<ArrowUpRight className="h-3.5 w-3.5" aria-hidden />
-          </Link>
-        </div>
-      )}
-    </div>
   );
 }

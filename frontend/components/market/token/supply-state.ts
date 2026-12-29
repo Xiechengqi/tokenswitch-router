@@ -1,10 +1,35 @@
 import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import copy from "@/lib/token-listing.json";
 import type { Supply, Words } from "./common";
+import type { ScheduleFeed } from "./schedule";
 import { apiNames } from "./endpoints";
 import { modelName, requestText } from "./model-groups";
 import { priceBadge, sellerPrice } from "./pricing";
 import { providerName } from "./suppliers";
+
+export function supplyGroups(feed?: ScheduleFeed & { items: Supply[] }) {
+  const groups = new Map<string, Supply[]>();
+  for (const row of feed?.items ?? []) {
+    const s = {
+      ...row,
+      serverNowMs: feed?.serverNowMs,
+      schedule: feed?.scheduleVersion === 1 ? feed.schedules?.[row.shareId] : undefined,
+    };
+    if (
+      !s.authorized &&
+      !s.stopped &&
+      s.available &&
+      s.syncState !== "removed" &&
+      s.schedule?.problem === "schedule_unconfirmed"
+    )
+      s.reason = "schedule_unconfirmed";
+    groups.set(s.shareId, [...(groups.get(s.shareId) ?? []), s]);
+  }
+  return groups;
+}
+
+export const isListed = (list: Supply[]) =>
+  list.some((x) => x.stopped || x.authorized || x.reason === "syncing" || x.reason === "schedule_unconfirmed");
 
 export function listingParallel(s: Supply) {
   if (s.policy) return String(s.policy.parallelLimit ?? "");
