@@ -11,7 +11,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
-pub(crate) use zen::ZenQuery;
+pub(crate) use zen::{V2 as ZEN_DIAGNOSTICS_V2, ZenQuery};
 
 pub(crate) const SCOPE: &str = "x-tokenswitch-catalog-scope";
 const TTL: u64 = 900;

@@ -1,6 +1,7 @@
 //! Buyer-facing Share errors. Keep the original responses through capture,
 //! failover and overflow. Only the final refusal gets a market link.
 use super::*;
+use crate::share_daily::usage::Account;
 use axum::http::{Method, request::Parts};
 use serde_json::json;
 
@@ -20,6 +21,7 @@ enum Refusal {
     #[default]
     NotPurchased,
     Quota(Option<i64>),
+    Account(Account),
     Offline(bool),
     Unknown,
     NoRoute(usize),
@@ -83,6 +85,7 @@ impl Refusal {
             Self::Rented => crate::share_daily::whole::RENTED,
             Self::NotPurchased => "share_not_purchased",
             Self::Quota(_) => overflow::CODE,
+            Self::Account(_) => overflow::ACCOUNT,
             Self::Offline(_) => overflow::OFFLINE,
             Self::Unknown => "share_address_unknown",
             Self::NoRoute(_) => UNCONFIGURED,
@@ -97,6 +100,10 @@ impl Refusal {
                 format!("{MARKET}?focus={}", encoded(id))
             }
             Self::Mismatch(_) | Self::Unknown | Self::Tools | Self::Unavailable => MINE.into(),
+            Self::Account(_) => match (&facts.subscription, facts.daily) {
+                (Some(id), Some(_)) => format!("{MINE}&daily={}&adjust=overflow", encoded(id)),
+                _ => MINE.into(),
+            },
             Self::Offline(true) | Self::Quota(_) => facts
                 .subscription
                 .as_deref()
@@ -145,6 +152,24 @@ impl Refusal {
                     zh.push_str("。查看状态");
                 }
                 (en,zh)
+            }
+            Self::Account(limit) => {
+                let mut en = "The seller's account hit its official limit.".to_owned();
+                let mut zh = "卖家账号的官方限额用完".to_owned();
+                if let Some(at) = limit.reset.and_then(DateTime::from_timestamp_millis) {
+                    let time = at.format("%Y-%m-%d %H:%M UTC");
+                    en.push_str(&format!(" Service should resume at {time}."));
+                    zh.push_str(&format!("，预计 {time} 恢复"));
+                }
+                if facts.daily.is_some() {
+                    en.push_str(" You'll be refunded for downtime.");
+                    zh.push_str("。停用期间按时长退款");
+                    if limit.offer {
+                        en.push_str(" Turn on pay-as-you-go to keep your program running.");
+                        zh.push_str("。打开「按量继续」，程序就不会停");
+                    }
+                }
+                (en, zh)
             }
             Self::Offline(refund) => {
                 let (en,zh) = if *refund {(" You'll be refunded by the minute during the outage.", "，断线期间按分钟退款")} else {("","")};
@@ -222,7 +247,7 @@ pub(super) fn response(
     );
     if !matches!(
         code,
-        overflow::OFFLINE | "user_model_route_target_unavailable"
+        overflow::OFFLINE | overflow::ACCOUNT | "user_model_route_target_unavailable"
     ) {
         headers.insert("x-should-retry", HeaderValue::from_static("false"));
     }
@@ -233,6 +258,7 @@ pub(super) fn response(
 pub(super) enum Cause {
     Access,
     Quota,
+    Account(Account),
     Offline(bool),
     Tools,
     Unavailable,
@@ -359,7 +385,10 @@ pub(super) fn summarize(
         return;
     };
     // Keep the specific reset and increase link if every Share ran out.
-    if trace.len() < 2 || trace.iter().all(|a| a.reason == Some("quota")) {
+    if matches!(hint.cause, Cause::Account(_))
+        || trace.len() < 2
+        || trace.iter().all(|a| a.reason == Some("quota"))
+    {
         return;
     }
     for a in trace.iter().filter(|a| a.outcome != "budget_exhausted") {
@@ -394,6 +423,7 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
         let (e, z) = match cause {
             Cause::Access => facts.access.short(),
             Cause::Quota => Refusal::Quota(None).short(),
+            Cause::Account(_) => ("account limit reached", "卖家账号限额用完"),
             Cause::Offline(_) => Refusal::Offline(false).short(),
             Cause::Tools => Refusal::Tools.short(),
             Cause::Unavailable => Refusal::Unavailable.short(),
@@ -504,6 +534,25 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
     }
     let refusal = match hint.cause {
         Cause::Access => &facts.access,
+        Cause::Account(limit) => {
+            *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            if let Some(at) = limit.reset {
+                details["resetsAt"] = json!(at);
+                let remaining = at - now;
+                if remaining > 60_000 {
+                    r.headers_mut()
+                        .insert("x-should-retry", HeaderValue::from_static("false"));
+                }
+                // A Share in cooldown was not asked, so it gave no advice of its own.
+                if remaining > 60_000 || !r.headers().contains_key(header::RETRY_AFTER) {
+                    r.headers_mut().insert(
+                        header::RETRY_AFTER,
+                        HeaderValue::from((remaining.max(1) + 999) / 1000),
+                    );
+                }
+            }
+            &Refusal::Account(limit)
+        }
         Cause::Quota => &Refusal::Quota(reset.or_else(|| {
             facts
                 .daily

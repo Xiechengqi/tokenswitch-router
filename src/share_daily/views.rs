@@ -474,8 +474,17 @@ fn summary(
             view["queueToday"] = concurrency::today(c, s, today)?;
         }
         view["everUsed"] = json!(usage::ever_used(c, s)?);
-        let setting = overflow(c, s, ts)?;
+        let mut setting = overflow(c, s, ts)?;
         if !setting.is_null() {
+            let limit = if outage.is_some() {
+                limits::account_limit_tx(c, &s.share, ts)?
+            } else {
+                None
+            };
+            setting["accountLimited"] = json!(limit.as_ref().is_some_and(|l| l.interrupted));
+            if let Some(limit) = limit {
+                view["outageResetMs"] = json!(limit.reset);
+            }
             view["overflow"] = setting;
         }
         view["sampleModel"] = json!(daily::sample_model_tx(c, &s.share, &o.app)?);
@@ -498,6 +507,7 @@ pub(super) fn overflow(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
         crate::token_market::overflow::view(c, &s.buyer, &s.id, s.overflow_key.as_deref(), ts)?;
     if !view.is_null() {
         view["outage"] = json!(s.overflow_outage);
+        view["account"] = json!(s.overflow_account);
     }
     Ok(view)
 }

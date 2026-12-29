@@ -6,7 +6,7 @@ import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { CopyValue, muted, tab, useStatusNames, useWords, type Api } from "./common";
 import { apiNames } from "./endpoints";
 import type { OfferStatus } from "./model-groups";
-import { apiOf, pasteSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
+import { apiOf, marketSearchText, pasteSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
 
 /** How to call one model, by the tool in use. With a key, what is copied is ready to paste. */
 export function SetupGuide({
@@ -69,6 +69,7 @@ export function SetupGuide({
           );
         })}
       </div>
+      {!share && <p className={muted}>{marketSearchText(w).notice}</p>}
       {connection?.field}
       {tool === "curl" && apis.length > 1 ? (
         <div role="group" aria-label="API" className="flex flex-wrap gap-1">
@@ -108,9 +109,11 @@ export function SetupGuide({
       ) : (
         <>
           {tool === "codex" && <p className={muted}>
-            {model
-              ? w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model 和 model_provider 两行放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model and model_provider at the very top.")
-              : w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model_provider 放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model_provider at the very top.")}
+            {!share
+              ? w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置。把 model、model_provider 和 web_search 放在文件开头，替换同名项。", "In an existing config.toml, remove old TokenSwitch settings. Put model, model_provider and web_search at the top, replacing any existing entries.")
+              : model
+                ? w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model 和 model_provider 两行放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model and model_provider at the very top.")
+                : w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model_provider 放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model_provider at the very top.")}
           </p>}
           {steps.map((step, i) => (
             <CopyValue

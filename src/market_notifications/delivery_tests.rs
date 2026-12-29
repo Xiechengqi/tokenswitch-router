@@ -392,6 +392,36 @@ fn offline_messages_use_the_buyers_outage_consent_and_link_to_the_setting() {
 }
 
 #[test]
+fn account_limit_mail_and_messages_follow_the_setting_for_each_share() {
+    let part = |name: &str, limit| {
+        json!({"role":"buyer","reason":"quota","subscriptionId":"s/1",
+        "share":name,"overflowLimitUsd":limit,"outageResetMs":1_800_000_000_000_i64})
+    };
+    for limit in [0, 3] {
+        let notice = item("share_daily_down", part("studio", limit));
+        let (_, _, mail) = render_email(&notice, "https://router.example");
+        let (_, message) = render(&notice, "https://router.example");
+        for text in [mail, message] {
+            assert!(text.contains("studio 卖家账号的限额用完") && text.contains("UTC 恢复"));
+            assert!(text.contains("official limit") && !text.contains("offline"));
+            assert!(text.contains(if limit == 0 {
+                "打开按量继续，程序不停"
+            } else {
+                "今天最多 $3"
+            }));
+            assert!(text.contains("?view=mine&daily=s%2F1&adjust=overflow"));
+        }
+    }
+    let copy = localized_copy(
+        "share_daily_down",
+        &json!({"role":"buyer","items":[part("one",3),part("two",0)]}),
+    )
+    .unwrap();
+    assert!(copy.title_zh.contains("预计") && copy.title_en.contains("UTC"));
+    assert!(copy.zh.contains("one · 已自动按量继续") && copy.zh.contains("two · 打开按量继续"));
+}
+
+#[test]
 fn daily_groups_share_the_same_bilingual_summary_and_list_links() {
     let day = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
         .unwrap()

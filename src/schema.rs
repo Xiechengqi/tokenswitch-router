@@ -678,6 +678,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0220_voucher_reopened_orders.sql"),
     ),
     (221, include_str!("../schema/0221_share_daily_access.sql")),
+    (
+        222,
+        include_str!("../schema/0222_share_daily_overflow_account.sql"),
+    ),
     (223, include_str!("../schema/0223_binance_pay_outcomes.sql")),
 ];
 
@@ -1231,6 +1235,41 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_222_never_assumes_consent_for_an_account_limit() {
+        let c = memory_connection();
+        install_schema_through(&c, 221);
+        c.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+                buyer_email,provider_user_id,entitlement_id,status,overflow_key_id,overflow_outage,created_ms,updated_ms)
+             VALUES('s','paid','o','share','client','user','u@example.org','seller','e','active','key',1,1,1);",
+        )
+        .unwrap();
+        upgrade_schema_through(&c, 222);
+        let row = c
+            .query_row(
+                "SELECT overflow_key_id,overflow_outage,overflow_account FROM share_daily_subscriptions",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, ("key".into(), 1, 0));
+        assert!(
+            c.execute(
+                "UPDATE share_daily_subscriptions SET overflow_account=2",
+                []
+            )
+            .is_err()
+        );
     }
 
     #[test]

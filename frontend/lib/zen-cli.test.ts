@@ -94,6 +94,11 @@ test("Zen diagnostics retain separate failures and completions only for this mod
   };
   const read = (value: ZenSnapshot) => zenHistory(value, "codex", "fixed-free", now);
   assert.deepEqual(read(snapshot)?.map(r => r.outcome), ["local_cooldown", "free_lane_gate", "completed"]);
+  const diagnostics = {
+    wire: "chat", reason: "reasoning_only", runtimeMs: 2, queueMs: 0, headersMs: 20, firstOutputMs: null, totalMs: 50,
+  } as const;
+  assert.deepEqual(read({ ...snapshot, version: 2, observations: [{ ...entry, diagnostics,
+    outcome: "stream_error", upstreamStatus: 200 }] })?.[0].diagnostics, diagnostics);
   assert.equal(read({ ...snapshot, app: "claude" }), null);
   assert.equal(read({ ...snapshot, model: "another-free" }), null);
   assert.equal(read({ ...snapshot, windowMs: 601000 }), null);
@@ -111,6 +116,7 @@ test("Zen history reads only the authenticated dashboard endpoint and propagates
       app: "codex", expectedProviderId: "zen+a", model: "a/free",
     });
     assert.equal(options.method ?? "GET", "GET");
+    assert.equal(new Headers(options.headers).get("accept"), "application/vnd.tokenswitch.zen-observations.v2+json");
     assert.equal(options.body, undefined);
     assert.equal(options.cache, "no-store");
     assert.equal(options.redirect, "error");
@@ -120,4 +126,28 @@ test("Zen history reads only the authenticated dashboard endpoint and propagates
   const result = await getZenObservations("alpha/beta", "codex", "zen+a", "a/free", controller.signal);
   assert.equal(fetch.mock.callCount(), 1);
   assert.deepEqual(result.observations, []);
+});
+
+test("Only v2 Codex alternatives support none and omission, with no invented effort", async (context) => {
+  const row = { id: "test-free", displayName: "Test" };
+  let profile: Record<string, unknown> = { ...row, mode: "none" };
+  context.mock.method(globalThis, "fetch", async () => {
+    const catalog = { fixed: true, models: [], alternativesV2: [profile] };
+    return Response.json({ source: "opencode_zen_live_model_catalog", codexCli: catalog, claudeCode: catalog });
+  });
+  const base = "https://zen.router.example.test";
+  const load = (app: "claude" | "codex") => loadZenCliCatalog(app, base, "router.example.test", "test", "s", "p", new AbortController().signal);
+  const command = async () => zenCodexCliCommand(base, (await load("codex")).models[0], true);
+  assert.ok((await command()).includes('model_reasoning_effort="none"'));
+  await assert.rejects(load("claude"));
+  profile = { ...row, mode: "omit" };
+  assert.doesNotMatch(await command(), /model_reasoning_effort/);
+  profile = { ...row, mode: "unavailable", reason: "tools" };
+  const blocked = await load("codex");
+  assert.equal(blocked.models.length, 0);
+  assert.deepEqual(blocked.unavailable, [{ id: row.id, reason: "tools" }]);
+  profile = { ...row, mode: "omit", effort: "high" };
+  await assert.rejects(load("codex"));
+  profile = { ...row, mode: "none", id: "$(bad)" };
+  await assert.rejects(load("codex"));
 });

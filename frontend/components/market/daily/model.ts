@@ -155,7 +155,7 @@ export type RenewalSummary = {
   pausedUnits?: string;
   shortfallUnits: string;
 };
-type Overflow = { revision: number; outage?: boolean; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
+type Overflow = { revision: number; outage?: boolean; account?: boolean; accountLimited?: boolean; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
 type RecentUsage = { days: number; peakPicos: string; usedPicos: string[] };
 type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
@@ -487,19 +487,34 @@ export function buyerUsage({ usage, kind, usedTodayPicos }: Pick<SellerSubscript
 
 const PICOS_PER_USD = 1_000_000_000_000n;
 export type DailyQuotaState = "normal" | "low" | "exhausted";
-export function outageDefault(saved: Overflow) {
-  return !saved.limitUsd || saved.outage === true;
+export function outageDefault(saved: Overflow, reason: "outage" | "account" = "outage") {
+  return !saved.limitUsd || saved[reason] === true;
+}
+
+export function continuationReason(s: Subscription) {
+  if (s.overflow?.accountLimited) return "account";
+  if (s.outage && s.outageReason === "offline") return "outage";
+}
+
+/** A warning names exactly the permissions its button grants. */
+export function enableContinuation(s: Subscription) {
+  const reason = continuationReason(s);
+  return {
+    outage: reason !== "account" || !!s.overflow?.outage,
+    account: reason !== "outage" || !!s.overflow?.account,
+  };
 }
 
 /** Agreed to for outages, or already spending because today's quota is gone. */
 export function coversOutage(s: Subscription) {
-  return !!s.overflow?.limitUsd && (!!s.overflow.outage || dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) === "exhausted");
+  const reason = continuationReason(s);
+  return !!s.overflow?.limitUsd && !!reason && (!!s.overflow[reason] || dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) === "exhausted");
 }
 
 export function outageContinuation(s: Subscription, halt: ReturnType<typeof overflowHalt>) {
   if (s.kind !== "paid" || s.status !== "active" || s.whole || !s.overflow) return;
-  if (s.outage && s.outageReason === "offline") return coversOutage(s) ? halt ?? "running" : "off";
-  if (s.overflow.limitUsd && !s.overflow.outage) return "prompt";
+  if (continuationReason(s)) return coversOutage(s) ? halt ?? "running" : "off";
+  if (s.overflow.limitUsd && (!s.overflow.outage || !s.overflow.account)) return "prompt";
 }
 
 export function overflowLimit(value: string) {

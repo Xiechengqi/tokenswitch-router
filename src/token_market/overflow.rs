@@ -78,6 +78,7 @@ pub(super) fn ceiling_tx(c: &Connection, key: &str, ts: i64) -> Result<i64> {
 pub(crate) struct Setting {
     limit_usd: Option<i64>,
     outage: Option<bool>,
+    account: Option<bool>,
     revision: i64,
     #[serde(default)]
     accept_paid_third_party: bool,
@@ -134,9 +135,11 @@ pub(crate) fn configure_tx(
             },
             ts,
         )?;
-        if let Some(outage) = input.outage {
-            c.execute("UPDATE share_daily_subscriptions SET overflow_outage=?1 WHERE id=?2 AND overflow_key_id=?3", params![outage, sub, key])?;
-        }
+        c.execute(
+            "UPDATE share_daily_subscriptions SET overflow_outage=coalesce(?1,overflow_outage),
+             overflow_account=coalesce(?2,overflow_account) WHERE id=?3 AND overflow_key_id=?4",
+            params![input.outage, input.account, sub, key],
+        )?;
         return Ok(());
     }
     keys::require_consent(input.accept_paid_third_party)?;
@@ -156,8 +159,8 @@ pub(crate) fn configure_tx(
         ts,
     )?;
     c.execute(
-        "UPDATE share_daily_subscriptions SET overflow_key_id=?1,overflow_outage=?4 WHERE id=?2 AND buyer_user_id=?3",
-        params![key, sub, buyer, input.outage.unwrap_or(true)],
+        "UPDATE share_daily_subscriptions SET overflow_key_id=?1,overflow_outage=?4,overflow_account=?5 WHERE id=?2 AND buyer_user_id=?3",
+        params![key, sub, buyer, input.outage.unwrap_or(true), input.account.unwrap_or(false)],
     )?;
     Ok(())
 }

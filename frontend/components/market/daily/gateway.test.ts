@@ -7,7 +7,7 @@ import { MAX_USER_MODEL_ROUTES, modelRouteTargets } from "@/lib/model-routing";
 import type { AgentKey, ModelRoutingApp, ReplaceUserModelRoutingRequest, UserModelRoute, UserModelRoutingResponse } from "@/lib/types";
 import {
   appendToGateway, gatewayAlternative, gatewayGroups, needsAttention, orderedSubscriptions, otherKindInQueue, queueRows,
-  saveGateway, subscriptionApp, suggestGateway, unifiedByDefault,
+  saveGateway, subscriptionApp, subscriptionQuota, suggestGateway, unifiedByDefault,
 } from "./gateway";
 import { DAY, type Subscription } from "./model";
 
@@ -100,6 +100,13 @@ test("active subscriptions use days left, then remaining quota; dismissal surviv
   assert.ok(!suggestGateway([a, b], ["b", "a"], []));
   assert.ok(!suggestGateway([b, a], [], ["c", "b", "a"]));
   assert.ok(suggestGateway([a, { ...b, id: "purchase" }], [], ["a", "b"]));
+});
+
+test("the buyer's exhausted quota takes priority over a simultaneous account limit", () => {
+  const s = sub("a", { outage: true, overflow: { revision: 0, accountLimited: true }, usedTodayPicos: "10000000000000" });
+  assert.equal(subscriptionQuota(s, 0), "exhausted");
+  assert.equal(subscriptionQuota({ ...s, usedTodayPicos: "9000000000000" }, 0), "normal");
+  assert.equal(subscriptionQuota(s, DAY), "normal");
 });
 
 test("only the real queue can announce a switch; skip exhausted, offline and cooling Shares", () => {
