@@ -7,6 +7,8 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useRouterUpgrade } from "./use-router-upgrade";
+import { DatabaseBackupStatus } from "./database-backup";
+import { useDatabaseBackup } from "./use-database-backup";
 import { LatestBinaryError } from "./latest-binary-error";
 import { rollbackRefusal, rollbackStatus } from "./rollback-status";
 import { UpgradeProgressPanel } from "./upgrade-progress-panel";
@@ -35,10 +37,12 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
   const { locale, t } = useLocaleText();
   const [info, setInfo] = React.useState<VersionResponse | null>(null);
   const [rollbackError, setRollbackError] = React.useState("");
-  const previous = rollbackStatus(info, rollbackError, { locale, t });
+  const { session } = useAuth();
+  const [revision, refresh] = React.useReducer((value: number) => value + 1, 0);
+  const backup = useDatabaseBackup(isAdmin ? session?.user?.id : undefined, revision);
+  const previous = rollbackStatus(info, rollbackError, { locale, t }, backup.hasUpgrade);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState<string | null>(null);
-  const { session } = useAuth();
   const upgradeState = useRouterUpgrade(isAdmin, session?.user?.id || "", session?.user?.email || "");
   const serviceLocked = !!busy || upgradeState.locked;
   const canRollback = isAdmin && previous.enabled && !serviceLocked;
@@ -46,7 +50,6 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
   const completedTask = React.useRef("");
   const [confirmAction, setConfirmAction] = React.useState<ConfirmAction | null>(null);
 
-  const [revision, refresh] = React.useReducer((value: number) => value + 1, 0);
   React.useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -194,6 +197,21 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
               : <LatestBinaryError error={info.latest.error} t={t} />} />
             <Info label={t("version.binaryPath")} value={isAdmin ? info?.binaryPath || "--" : t("version.adminOnly")} />
             <Info label={t("common.rollback")} value={isAdmin ? previous.content : t("version.adminOnly")} />
+            {isAdmin && (backup.visible || backup.error) ? (
+              <Info label={t("version.backup.title")} value={
+                <div className="grid min-w-0 grid-cols-1 gap-1">
+                  {backup.data ? <DatabaseBackupStatus data={backup.data} locale={locale} t={t} /> : null}
+                  {backup.error ? <p role="alert" className="text-rose-700">{t(`version.backup.${backup.error}`)}</p> : null}
+                  {backup.local ? (
+                    <Button size="sm" variant="primary" className="h-9 justify-self-start focus-visible:outline-offset-[-2px]"
+                      isDisabled={backup.busy} onClick={backup.start}>
+                      {backup.busy ? <Loader2 aria-hidden className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : null}
+                      {t(backup.busy ? "version.backup.running" : "version.backup.start")}
+                    </Button>
+                  ) : null}
+                </div>
+              } />
+            ) : null}
           </div>
           {isAdmin ? (
             <div className="flex flex-wrap gap-2">

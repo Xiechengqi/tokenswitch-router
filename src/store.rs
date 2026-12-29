@@ -1059,6 +1059,7 @@ fn build_dashboard_country_aggregation(
 
 #[derive(Clone)]
 pub struct AppStore {
+    pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
     /// The public Token Market catalog, shared by every visitor for a moment.
     pub(crate) token_market_catalog:
@@ -1905,7 +1906,14 @@ impl AppStore {
             conn.pragma_update(None, "journal_mode", "WAL")
                 .map_err(|e| AppError::Internal(format!("enable sqlite WAL failed: {e}")))?;
         }
-        crate::schema::apply(&conn)?;
+        let backups = crate::database_backup::Backups::new(config, Utc::now().timestamp());
+        if config.database.mode == DatabaseMode::Local {
+            crate::schema::apply_with_hook(&conn, || {
+                backups.before_migration(Utc::now().timestamp())
+            })?;
+        } else {
+            crate::schema::apply(&conn)?;
+        }
         let market_fx_rate =
             crate::market_fx::load_snapshot(&conn, config.market_usd_cny_rate_micros)?;
         // Provider reconciliation and rank generation can scan years of market
@@ -1936,6 +1944,7 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            backups,
             market_email: Arc::new(crate::token_market::email(&config.tunnel_domain)),
             token_market_keys: crate::token_market::KeyVault::load(&conn, &config.data_dir)?,
             exposures: Default::default(),
@@ -2224,6 +2233,7 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            backups: crate::database_backup::Backups::disabled(),
             market_email: Arc::new("token@localhost".into()),
             token_market_keys: crate::token_market::KeyVault::for_test(),
             exposures: Default::default(),

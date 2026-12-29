@@ -1082,6 +1082,16 @@ export async function getVersion(signal?: AbortSignal) {
   return parseJson<VersionResponse>(await authFetch("/v1/admin/version", { cache: "no-store", signal }));
 }
 
+export async function getDatabaseBackup(signal?: AbortSignal) {
+  return parseJson<import("@/lib/types").DatabaseBackup>(
+    await authFetch("/v1/admin/database-backup", { cache: "no-store", signal }),
+  );
+}
+
+export async function startDatabaseBackup() {
+  return parseJson<{ started: boolean }>(await authFetch("/v1/admin/database-backup", { method: "POST" }));
+}
+
 export async function restartService() {
   return parseJson<{ ok: boolean; strategy: string }>(
     await authFetch("/v1/admin/restart", {

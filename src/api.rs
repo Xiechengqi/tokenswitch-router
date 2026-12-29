@@ -825,6 +825,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/admin/map-display", patch(admin_map_display_update))
         .route("/v1/admin/announcement", patch(admin_announcement_update))
         .route("/v1/admin/version", get(admin_version))
+        .route(
+            "/v1/admin/database-backup",
+            get(crate::database_backup::get).post(crate::database_backup::post),
+        )
         .route("/v1/admin/restart", post(admin_restart))
         .route("/v1/admin/upgrade", post(admin_upgrade_start))
         .route("/v1/admin/upgrade/start", post(admin_upgrade_with_options))

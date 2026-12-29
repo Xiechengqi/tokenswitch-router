@@ -2318,6 +2318,16 @@ export type RouterRollback = {
   buildTime?: string;
 };
 
+type BackupKind = "daily" | "before-migration";
+export type DatabaseBackup = {
+  turso: boolean;
+  running: boolean;
+  directory: string;
+  keyFiles: string[];
+  failure: { at: number; kind: BackupKind; reason: "no_space" | "write_failed" | "check_failed" | "other" } | null;
+  files: { at: number; kind: BackupKind; bytes: number; path: string }[];
+};
+
 export type VersionResponse = {
   version: string;
   commit: string;

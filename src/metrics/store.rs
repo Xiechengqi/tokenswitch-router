@@ -1621,6 +1621,7 @@ mod tests {
             None,
             &Default::default(),
             email,
+            Ok(None),
         )
     }
 
@@ -1639,11 +1640,61 @@ mod tests {
             None,
             run,
             Default::default(),
+            Ok(None),
         );
         store
             .reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn backup_read_errors_preserve_an_open_warning_until_a_success() {
+        use crate::database_backup::{KIND, Reason, Warning};
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("backups.db"));
+        let tick = |now, backup| {
+            let conditions = crate::metrics::build_alert_conditions(
+                &host_sample(now, 0),
+                None,
+                &Default::default(),
+                None,
+                &Default::default(),
+                Some(&[]),
+                None,
+                &Default::default(),
+                Default::default(),
+                backup,
+            );
+            store.reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
+        };
+        let failed = || {
+            Ok(Some(Warning {
+                reason: Some(Reason::NoSpace),
+                before_failed: true,
+            }))
+        };
+        assert!(tick(100, failed()).await.unwrap().is_empty());
+        let warning = tick(130, failed()).await.unwrap();
+        assert_eq!(warning.len(), 1);
+        assert_eq!(store.list_incidents(10, true).await.unwrap()[0].kind, KIND);
+        assert_eq!(warning[0].severity, "warning");
+        assert_eq!(warning[0].details["reason"], "no_space");
+        let copy = crate::notification_compose::alert_copy(KIND, "", "firing", &warning[0].details);
+        assert!(copy.summary_zh.contains("磁盘空间不足") && copy.summary_en.contains("disk space"));
+        for t in [140, 200] {
+            assert!(
+                tick(t, Err(anyhow::anyhow!("unavailable")))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(tick(210, Ok(None)).await.unwrap().is_empty());
+        let closed = tick(270, Ok(None)).await.unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].transition, "resolved");
+        assert_eq!(closed[0].incident_id, warning[0].incident_id);
     }
 
     #[tokio::test]
@@ -1846,6 +1897,7 @@ mod tests {
                 None,
                 &Default::default(),
                 email,
+                Ok(None),
             );
             store.reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
         };
@@ -1908,6 +1960,7 @@ mod tests {
                 None,
                 &Default::default(),
                 email.snapshot(),
+                Ok(None),
             );
             store.reconcile_conditions(
                 "metrics".into(),
@@ -1992,6 +2045,7 @@ mod tests {
             None,
             &Default::default(),
             Default::default(),
+            Ok(None),
         )
     }
 
