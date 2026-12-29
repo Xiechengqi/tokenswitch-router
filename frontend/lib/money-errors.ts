@@ -1,8 +1,8 @@
 import { ApiError } from "@/lib/api";
 import { messages, type MessageKey, type MessageValues } from "@/lib/i18n";
-import { faceLabel, money, voucherReopenReason } from "@/lib/market-vouchers";
 import { formatMinorUsd, topupBounds } from "@/lib/market-wallet-money";
 import { passwordLimitText, retrySeconds } from "@/lib/password-limit";
+import { faceLabel, money, voucherReopenReason } from "@/lib/voucher-text";
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
 

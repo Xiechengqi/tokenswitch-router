@@ -4,6 +4,9 @@ import { ServerClock } from "@/lib/server-clock";
 import { ApiError, parseJson } from "@/lib/api";
 import { sameLoginContext } from "@/lib/password-auth";
 import type { MessageKey, MessageValues } from "./i18n";
+import { money, type VoucherText } from "./voucher-text";
+
+export { faceLabel, money, voucherReopenReason } from "./voucher-text";
 
 const USER = "/v1/market-wallet/vouchers";
 const ADMIN = "/v1/admin/market-finance/vouchers";
@@ -560,16 +563,6 @@ export async function voucherWrite(actor: string, command: VoucherCommand, admin
   clear();
   return result;
 }
-const currencySymbol: Record<string, string> = { USD: "$", CNY: "¥" };
-/** `$1,234.50` / `¥7.20`; an unknown currency keeps its code (`EUR 3.00`). */
-export function money(minor: number | bigint, currency = "USD") {
-  if (typeof minor === "number" && !Number.isSafeInteger(minor)) return "—";
-  const cents = BigInt(minor);
-  if (cents < 0n) return "—";
-  const amount = `${(cents / 100n).toLocaleString("en-US")}.${(cents % 100n).toString().padStart(2, "0")}`;
-  const symbol = currencySymbol[currency];
-  return symbol ? symbol + amount : `${currency} ${amount}`;
-}
 /** How much of the wallet one face can turn into cards. */
 export function issueCapacity(access: Pick<VoucherAccess, "mintableUnits" | "remainingIssueMinor" | "outflowsOpen">) {
   const available = Number(BigInt(access.mintableUnits) / 86400n);
@@ -631,8 +624,6 @@ export function voucherSellerWait(order: Pick<Order, "role" | "stage" | "sellerO
   if (order.role !== "buyer" || order.stage !== "seller_check" || order.sellerOverdue || order.releaseMinutes == null) return null;
   return t("walletVoucher.seller.wait", { time: releaseTime(order.releaseMinutes, t) });
 }
-
-type VoucherText = (en: string, zh: string) => string;
 
 export function voucherOrderNext(
   order: Pick<OrderDetail, "role" | "stage" | "checkDueAt" | "escalatesAt" | "otherOverdue" | "canBuyElsewhere" | "sellerOverdue">,
@@ -698,22 +689,6 @@ export function voucherWithdrawal(
   };
 }
 
-export function voucherReopenReason(reason: unknown, t: VoucherText) {
-  switch (reason) {
-    case "cancelled": return t("Cancelled orders need a payment review.", "订单已取消，需要核对付款。");
-    case "tooLate": return t("More than 24 hours have passed since the deadline.", "已超过付款截止时间 24 小时。");
-    case "falsePayment": return t("A false payment restriction is still active.", "虚假付款限制尚未解除。");
-    case "openRecovery": return t("Another restored order is still open.", "另有一笔恢复的订单还没结束。");
-    case "noResolver": return t("No independent handler is available.", "暂时没有独立处理人。");
-    case "stock": return t("The seller has too few matching vouchers in one listing.", "卖家同一挂售的卡密不足。");
-    case "financeHold": return t("The platform is checking its records, so this order can’t be restored yet.", "平台正在核对账目，暂时不能恢复这笔订单。");
-    case "paused": return t("Wallet transfers are paused.", "钱包转账已暂停。");
-    case "sellerOutflow": return t("The seller's transfer limit would be exceeded.", "卖家转出额度不足。");
-    case "buyerIncoming": return t("The buyer's receiving limit would be exceeded.", "买家转入额度不足。");
-    default: return t("Automatic recovery is unavailable.", "暂时无法自动恢复。");
-  }
-}
-
 export function voucherRecovery(
   order: Pick<OrderDetail, "role" | "state" | "lateState" | "deadline" | "reopenedAs" | "reopenReason" | "missingCards">,
   now: number,
@@ -776,12 +751,6 @@ export function voucherSellQuote(pricing: VoucherPricing, locale: string) {
   return { price: label(bps), amount, range };
 }
 
-/** A face value: whole dollars without cents (`$10`). */
-export function faceLabel(minor: number) {
-  return minor % 100 === 0
-    ? `$${(minor / 100).toLocaleString("en-US")}`
-    : money(minor);
-}
 /** A current card code: 8 letters and digits without 0 O o 1 l I; case matters. */
 export const voucherCodePattern = /^[2-9A-HJ-NP-Za-km-np-z]{8}$/;
 const legacyCodePattern = /^VC-[A-F0-9]{48}$/i;
