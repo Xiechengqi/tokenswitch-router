@@ -132,6 +132,15 @@ pub(super) fn notice_current_tx(
         ).map_err(db_error("verify voucher order notice")),
         "voucher_seller_changed" => super::voucher_seller_notice_current_tx(conn, item),
         "wallet_transfer_return_requested" => conn.query_row("SELECT EXISTS(SELECT 1 FROM market_transfer_returns r JOIN market_wallet_transfers t ON t.id=r.transfer_id WHERE r.id=?1 AND r.status='requested' AND t.recipient_user_id=?2)",params![field("returnId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck return request")),
+        "topup_refunded" | "topup_closed_unpaid" if field("channel") == Some("perpay") => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_topup_orders t JOIN market_perpay_decisions d ON d.order_id=t.id
+             WHERE t.id=?1 AND t.user_id=?2 AND t.credited_journal_id IS NULL
+             AND ?3=?4 || ':perpay:' || t.id AND d.amount_minor IS NULL
+             AND ((?4='topup_refunded' AND t.status='expired' AND t.refunded_at IS NOT NULL
+                   AND d.action='refund' AND d.evidence=?5)
+               OR (?4='topup_closed_unpaid' AND t.status='cancelled' AND d.action='resolve')))",
+            params![field("orderId"), item.recipient_user_id, field("notificationEventKey"),item.event_kind,field("reference")], |r|r.get(0))
+            .map_err(db_error("recheck Alipay review notice")),
         "topup_refunded" if field("channel") == Some("dujiaopay") => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_topup_orders WHERE id=?1 AND user_id=?2
              AND status='expired' AND refunded_at IS NOT NULL AND refund_reference=?3

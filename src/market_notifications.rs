@@ -1669,6 +1669,12 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "topup_closed_unpaid" if p["channel"] == "perpay" => Some(LocalizedCopy {
+            title_zh: "支付宝充值已关闭".into(),
+            title_en: "Alipay top-up closed".into(),
+            zh: "支付宝付款已核对。这笔充值未入账，余额不变。".into(),
+            en: "We checked the Alipay payment. No wallet credit was added. Your balance is unchanged.".into(),
+        }),
         "topup_credited_received" | "topup_refunded" | "topup_duplicate_payment" => {
             use crate::notification_kinds::{describe, fill};
             let copy = &describe(event)?.copy;
@@ -1683,6 +1689,19 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             };
             let facts = json!({"credit":money("creditMinor"), "fee":money("feeMinor"),
                 "ordered":text("ordered"), "received":text("received"), "reference":text("reference")});
+            if p["channel"] == "perpay" {
+                let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
+                    ("支付宝付款已退回", "Alipay payment returned",
+                     "支付宝付款已退回，未入账。退款编号为 {reference}。",
+                     "Your Alipay payment was returned. No wallet credit was added. Refund reference {reference}.")
+                } else {
+                    ("支付宝充值已更正", "Alipay top-up corrected",
+                     "支付宝实收 {received}。扣除维护费 {fee}，已入账 {credit}。",
+                     "We received {received} via Alipay and credited {credit} after a {fee} maintenance fee.")
+                };
+                return Some(LocalizedCopy { title_zh: title_zh.into(), title_en: title_en.into(),
+                    zh: fill(zh, &facts), en: fill(en, &facts) });
+            }
             if p["channel"] == "dujiaopay" {
                 let (title_zh, title_en, zh, en) = if event == "topup_refunded" {
                     (

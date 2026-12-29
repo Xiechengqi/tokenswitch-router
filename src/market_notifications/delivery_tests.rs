@@ -2411,3 +2411,34 @@ fn dujiaopay_outcomes_are_bilingual_without_binance_wording() {
         }
     }
 }
+
+#[test]
+fn perpay_review_outcomes_reach_both_channels_in_both_languages() {
+    for (event, zh, en) in [
+        ("topup_credited_received", "已入账 $6.61", "credited $6.61"),
+        (
+            "topup_refunded",
+            "退款编号为 R_123456",
+            "Refund reference R_123456",
+        ),
+        ("topup_closed_unpaid", "未入账", "No wallet credit"),
+    ] {
+        let i = item(
+            event,
+            json!({"channel":"perpay","orderId":"order/a","received":"¥50.00",
+            "creditMinor":661,"feeMinor":35,"reference":"R_123456"}),
+        );
+        assert!(purpose(&i).is_some());
+        let (subject, html, text) = render_email(&i, "https://router.example");
+        let (_, telegram) = render(&i, "https://router.example");
+        assert!(!subject.contains("币安") && !subject.contains("Binance"));
+        for output in [html, text, telegram] {
+            assert!(output.contains(zh) && output.contains(en), "{event}");
+            assert!(output.contains("支付宝") && output.contains("Alipay"));
+            assert!(
+                !output.contains("币安") && !output.contains("Binance") && !output.contains("链上")
+            );
+            assert!(output.contains("/wallet-checkout/?topup=order%2Fa"));
+        }
+    }
+}

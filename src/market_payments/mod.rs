@@ -3795,12 +3795,20 @@ const TOPUP_VIEW_SQL: &str = "SELECT id, channel_id, amount_minor, status,
                AND review.status = 'open')),
         local_close_reason, paid_at, COALESCE(credit_amount_minor, amount_minor),
         platform_fee_minor, platform_fee_rate_bps, wallet_policy_version,
-        (SELECT q.cny_fen FROM market_perpay_quotes q WHERE q.quote_id=market_topup_orders.quote_id),
-        gateway_expires_at, (SELECT p.received_fen FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),
-        (SELECT p.review_reason FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),
+        (SELECT q.cny_fen FROM market_perpay_quotes q WHERE q.quote_id=COALESCE(market_topup_orders.quote_id,
+            (SELECT src.quote_id FROM market_topup_orders src WHERE src.id=market_topup_orders.corrects_order_id
+                AND src.user_id=market_topup_orders.user_id))),
+        gateway_expires_at,
+        CASE WHEN gateway_chain='perpay' THEN (SELECT CAST(replace(r.settled_amount,'.','') AS INTEGER)
+            FROM market_topup_receipts r WHERE r.order_id=market_topup_orders.id AND r.chain='perpay')
+        ELSE (SELECT r.received_fen FROM market_perpay_receipts r WHERE r.order_id=market_topup_orders.id) END,
+        (SELECT p.review_reason FROM market_perpay_orders p WHERE p.order_id=COALESCE(market_topup_orders.corrects_order_id,market_topup_orders.id)),
         corrects_order_id, (SELECT c.id FROM market_topup_orders c
             WHERE c.corrects_order_id = market_topup_orders.id AND c.user_id = market_topup_orders.user_id),
-        refund_reference, payable_amount, gateway_confirmations
+        CASE WHEN refunded_at IS NOT NULL THEN COALESCE(
+            (SELECT d.evidence FROM market_perpay_decisions d WHERE d.order_id=market_topup_orders.id
+             AND d.action='refund' AND d.amount_minor IS NULL),refund_reference) END,
+        payable_amount, gateway_confirmations
      FROM market_topup_orders";
 
 fn topup_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<TopupView> {
@@ -3857,7 +3865,12 @@ fn topup_view_fields(
             Some(cny_amount_fen) => Some(perpay::BuyerOrder {
                 cny_amount_fen,
                 expires_at: row.get(24)?,
-                received_fen: row.get(25)?,
+                // Manual matches may be reassigned. Only show a settled receipt.
+                received_fen: if row.get::<_, Option<String>>(26)?.is_none() {
+                    row.get(25)?
+                } else {
+                    None
+                },
                 review: row.get::<_, Option<String>>(26)?.is_some(),
             }),
             None => None,

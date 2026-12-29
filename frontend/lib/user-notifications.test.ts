@@ -551,3 +551,13 @@ test("DujiaoPay outcomes use the channel receipt in the bell and open the local 
     assert.equal(notificationHref(entry), "/wallet-checkout/?topup=payment%2F1");
   }
 });
+
+test("Alipay review outcomes use the local order and the bilingual receipt", () => {
+  for (const eventKind of ["topup_credited_received", "topup_refunded", "topup_closed_unpaid"]) {
+    const payload = { channel: "perpay", titleZh: "支付宝充值", title: "Alipay top-up", summaryEn: "Alipay receipt", summaryZh: "支付宝付款详情" };
+    const entry = { ...item, eventKind, objectId: "order/1", payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+    assert.equal(notificationHref(entry), "/wallet-checkout/?topup=order%2F1");
+  }
+});
