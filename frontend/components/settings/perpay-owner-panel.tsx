@@ -171,12 +171,13 @@ function Review({ order, busy, execute, error }: { order: PerpayOrder; busy: boo
               {comparison && !returning && <div className="grid gap-1 rounded-lg border border-slate-300 bg-slate-50 p-3">
                 <span className="font-medium tabular-nums">{t("walletPolicy.ownerCreditSplit", { credit: formatMinorUsd(credit), fee: formatMinorUsd(fee) })}</span>
                 {choice === "credit_received" && <p className={hint}>{t("settings.marketFinance.topupRecovery.correctionNote")}</p>}
+                {comparison.receivedFen > comparison.dueFen && <p className={hint}>{t("perpay.owner.over")}</p>}
               </div>}
               <p className={hint + " break-all"}>{order.userId} · {order.merchantNo}</p>
               {comparison && <>
                 <fieldset className="grid gap-2" disabled={busy}>
                   {(["credit_received", "credit", "refund"] as const).map(option =>
-                    option === "credit" && comparison.orderBlock === "short" ? null : (
+                    (option === "credit" && comparison.orderBlock === "short") || (option === "credit_received" && !comparison.orderBlock) ? null : (
                       <label key={option} className="flex min-h-9 items-center gap-2 rounded-lg border border-input px-3 has-[:checked]:bg-slate-50 has-[:disabled]:text-slate-500">
                         <input type="radio" name="payment-decision" className="size-4" value={option} checked={choice === option}
                           disabled={option === "credit" ? !!comparison.orderBlock : option === "credit_received" && !!comparison.receivedBlock}

@@ -5,10 +5,9 @@ import type { MessageKey, MessageValues } from "./i18n";
 import { perpayChoice, perpayStatus } from "./perpay-review";
 
 test("Alipay payment choices use the verified amounts and show why credit is unavailable", () => {
-  const preview = { dueFen: 7180, receivedFen: 5000, receivedBlock: null, orderBlock: "short" } as const;
+  const preview = { receivedBlock: null, orderBlock: "short" } as const;
   assert.equal(perpayChoice(preview).decision, "credit_received");
-  assert.equal(perpayChoice({ ...preview, receivedFen: 7180, orderBlock: null }).decision, "credit");
-  assert.equal(perpayChoice({ ...preview, receivedFen: 8200, orderBlock: null }).decision, "credit_received");
+  assert.equal(perpayChoice({ ...preview, orderBlock: null }).decision, "credit", "full or over payment");
   for (const reason of ["terms", "amount", "risk", "frozen", "manual"] as const) {
     const choice = perpayChoice({ ...preview, receivedBlock: reason });
     assert.equal(choice.decision, "refund");

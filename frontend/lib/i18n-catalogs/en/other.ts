@@ -215,6 +215,7 @@ export default {
  "perpay.owner.compare": "Due {due} · Received {received}",
  "perpay.owner.correction": "Corrected top-up {id}",
  "perpay.owner.late": "A payment arrived after this order was closed. Check the original records before you decide.",
+ "perpay.owner.over": "The overpaid part is not credited. Return it yourself in Alipay.",
  "perpay.owner.returnNote": "Return the payment in Alipay first. This action does not send a refund.",
  "perpay.owner.returnReference": "Refund reference",
  "perpay.due": "Alipay {amount}",

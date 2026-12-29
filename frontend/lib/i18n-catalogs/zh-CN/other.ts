@@ -215,6 +215,7 @@ export default {
  "perpay.owner.compare": "应付 {due} · 实收 {received}",
  "perpay.owner.correction": "更正单 {id}",
  "perpay.owner.late": "订单关闭后又收到付款，请先核对原始流水。",
+ "perpay.owner.over": "多付部分不会入账，请自行在支付宝退回。",
  "perpay.owner.returnNote": "先自己在支付宝退回，再点这里。系统不会退款。",
  "perpay.owner.returnReference": "退款凭证号",
  "perpay.due": "支付宝 {amount}",

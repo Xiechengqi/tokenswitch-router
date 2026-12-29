@@ -5392,6 +5392,7 @@ export type MessageKey =
   | "perpay.owner.compare"
   | "perpay.owner.correction"
   | "perpay.owner.late"
+  | "perpay.owner.over"
   | "perpay.owner.returnNote"
   | "perpay.owner.returnReference"
   | "perpay.due"

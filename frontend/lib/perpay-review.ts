@@ -5,9 +5,9 @@ import type { PerpayComparison } from "./perpay-api";
 
 export type PerpayChoice = "credit_received" | "credit" | "refund";
 
-export function perpayChoice({ receivedBlock, orderBlock, dueFen, receivedFen }: Omit<PerpayComparison, "creditMinor" | "feeMinor">) {
-  const decision: PerpayChoice = !orderBlock && receivedFen === dueFen ? "credit"
-    : !receivedBlock ? "credit_received" : !orderBlock ? "credit" : "refund";
+export function perpayChoice({ receivedBlock, orderBlock }: Pick<PerpayComparison, "receivedBlock" | "orderBlock">) {
+  // Credit is capped at the order amount, so an order that can be credited as it stands needs no correction order.
+  const decision: PerpayChoice = !orderBlock ? "credit" : !receivedBlock ? "credit_received" : "refund";
   const reason: MessageKey | null = receivedBlock ? `perpay.owner.block.${receivedBlock}` : null;
   return { decision, reason };
 }
