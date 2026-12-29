@@ -183,13 +183,100 @@ fn local_midnight_and_later_full_reversal() {
                 .unwrap();
         let data = summary(&c, q.range().unwrap()).unwrap();
         let days = &data["days"];
-        assert_eq!(days[0], json!({"date":"2026-12-03","groups":[]}));
+        assert_eq!(days[0], json!({"date":"2026-12-03","groups":[],"costs":[]}));
         assert_eq!(days[1]["groups"][0]["totals"]["reversedMinor"], 1000);
         assert_eq!(days[1]["groups"][0]["original"], "10");
         assert_eq!(days[2]["groups"][0]["totals"]["count"], 1);
         assert_eq!(days[2]["groups"][0]["totals"]["reversedMinor"], 0);
         assert_eq!(summary(&c, range(offset)).unwrap()["total"]["count"], 1);
     }
+}
+
+#[test]
+fn downtime_covers_and_reversal_shortfalls_stay_out_of_receipts() {
+    let c = crate::test_support::database().unwrap();
+    fixture(&c);
+    order(&c, "topup", "tron", "tron-usdt");
+    credit(&c, "topup", "10", false, AT);
+    // Everything is in use, so the platform bears the whole reversal.
+    crate::market_wallet::reserve_wallet_tx(
+        &c,
+        "buyer",
+        "test",
+        "spent",
+        "test",
+        980 * MONEY_UNITS_PER_MINOR,
+        None,
+        AT,
+    )
+    .unwrap();
+    let (j, short) = reverse_topup_credit_tx(&c, "buyer", "topup", 1000, "refund1", AT).unwrap();
+    assert_eq!(short, 980, "{}", j.id);
+    let receipts = summary(&c, range("0")).unwrap();
+    for (source, units, at) in [
+        ("lot:1", 123, AT),
+        ("lot:2", 86_400, AT),
+        ("lot:3", 5, "2026-12-02T00:00:00Z"),
+    ] {
+        crate::market_wallet::credit_daily_cover_tx(&c, "seller", units, source, at).unwrap();
+    }
+    let v = summary(&c, range("0")).unwrap();
+    assert_eq!(v["days"][0]["groups"], receipts["days"][0]["groups"]);
+    assert_eq!(v["total"], receipts["total"]);
+    let shortfall =
+        json!({"kind":"shortfall","count":1,"units":(980*MONEY_UNITS_PER_MINOR).to_string()});
+    assert_eq!(receipts["costs"], json!([shortfall]));
+    let expected = json!([{"kind":"cover","count":2,"units":"86523"}, shortfall]);
+    assert_eq!(v["days"][0]["costs"], expected);
+    assert_eq!(v["costs"], expected);
+    // All days together match the overview.
+    let q: Request =
+        serde_json::from_value(json!({"from":"2026-12-01","to":"2026-12-02","offset":"0"}))
+            .unwrap();
+    let all = summary(&c, q.range().unwrap()).unwrap();
+    let overview =
+        serde_json::to_value(crate::market_payments::admin_finance::overview_tx(&c).unwrap())
+            .unwrap();
+    assert_eq!(all["costs"][0]["units"], "86528");
+    assert_eq!(overview["platformCoverUnits"], "86528");
+    assert_eq!(
+        overview["ownerLossUnits"],
+        (980 * MONEY_UNITS_PER_MINOR + 86_528).to_string()
+    );
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {COSTS}"))
+        .unwrap()
+        .query_map(params!["2026-12-01", "2026-12-02"], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<db::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("created_at>") && !plan.contains("SCAN"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_paid_gateway_order_without_a_topup_is_pending_until_handled() {
+    let c = crate::test_support::database().unwrap();
+    c.execute("INSERT INTO market_finance_reconciliation_cases(id,code,object_kind,object_id,status,created_at)
+        VALUES('c','gateway_orphan_paid_order','gateway_order','m:do_1','open',?1)",params![AT]).unwrap();
+    let p = pending(&c, &range("0")).unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0]["chain"], "unmatched");
+    assert_eq!(
+        (p[0]["count"].as_i64(), &p[0]["original"]),
+        (Some(1), &Value::Null)
+    );
+    c.execute(
+        "UPDATE market_finance_reconciliation_cases SET status='resolved',resolved_at=?1",
+        params![AT],
+    )
+    .unwrap();
+    assert!(pending(&c, &range("0")).unwrap().is_empty());
 }
 
 #[test]
@@ -256,6 +343,9 @@ fn literal_prefix_and_exact_reference_search() {
     order(&c, "order1", "ethereum", "ethereum-eth");
     credit(&c, "order1", "0.1", true, AT);
     c.execute("UPDATE market_topup_orders SET payment_report_reference='0xhint12345678901234' WHERE id='order1'",[]).unwrap();
+    // Paid on chain, still in review: only the verification evidence has the hash.
+    order(&c, "stuck", "ethereum", "ethereum-eth");
+    c.execute("INSERT INTO market_chain_verification_evidence VALUES('e','stuck','ethereum','ethereum-eth','0xDEF789','r','1','{}','{}','f',?1)",params![AT]).unwrap();
     let find = |s: &str, owner| {
         lookup(
             &c,
@@ -272,8 +362,6 @@ fn literal_prefix_and_exact_reference_search() {
         "gw-order1",
         "abc123ORDER1",
         "0XAbc123order1",
-        "BUY",
-        "buyer@",
     ] {
         let hits = find(q, false).unwrap();
         assert_eq!(hits.len(), 1, "{q}");
@@ -281,6 +369,7 @@ fn literal_prefix_and_exact_reference_search() {
         assert_eq!(hits[0]["creditedAt"], AT);
         assert!(!hits[0].to_string().contains("hint"));
     }
+    assert_eq!(find("def789", false).unwrap()[0]["orderId"], "stuck");
     assert!(matches!(find("bu", true), Err(AppError::BadRequest(_))));
     for q in [
         "mer-ord",
@@ -291,6 +380,9 @@ fn literal_prefix_and_exact_reference_search() {
         "hint12345678901234",
     ] {
         assert!(find(q, false).unwrap().is_empty(), "{q}");
+    }
+    for q in ["BUY", "buyer@"] {
+        assert_eq!(find(q, false).unwrap().len(), 2, "{q}");
     }
     assert_eq!(
         find("HINT12345678901234", true).unwrap()[0]["buyerMatch"],

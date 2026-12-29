@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { financeDeskHref, financeDeskLocation, FINANCE_VIEWS } from "@/lib/finance-navigation";
 import { interpolate, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { messages } from "@/lib/i18n-all";
-import { presetPeriod, receiptHref, receiptPeriod, zoneLabel, type Receipts } from "@/lib/market-finance-receipts";
+import { differenceAmounts, presetPeriod, receiptHref, receiptPeriod, zoneLabel, type Receipts } from "@/lib/market-finance-receipts";
 import { CaseCounts } from "./market-finance-overview";
 import { ReceiptSummary } from "./market-finance-receipts";
 
@@ -15,14 +15,16 @@ const data: Receipts = {
   pending: [
     { chain: "binance_pay", currency: "USDC", count: 1, original: "3.75", missing: 0, orders: [] },
     { chain: "tron", currency: "USDT", count: 1, original: null, missing: 1, orders: ["claim"] },
+    { chain: "unmatched", currency: "", count: 1, original: null, missing: 1, orders: [] },
   ],
   days: [
     { date: period.to, groups: [
       { chain: "perpay", token: "CNY", currency: "CNY", totals, original: "71.8", missing: 0 },
       { chain: "binance_pay", token: "binance-usdt", currency: "USDT", totals, original: "10", missing: 0 },
-    ] },
-    { date: period.from, groups: [] },
+    ], costs: [] },
+    { date: period.from, groups: [], costs: [{ kind: "cover", count: 3, units: "864000" }] },
   ],
+  costs: [{ kind: "cover", count: 3, units: "864000" }, { kind: "shortfall", count: 1, units: "8640" }],
 };
 
 test("receipt dates and case filters survive finance links", () => {
@@ -45,6 +47,12 @@ test("receipt dates and case filters survive finance links", () => {
   });
 });
 
+test("mismatch amounts read as USD and never look equal", () => {
+  const pair = (expected: string, actual: string) => differenceAmounts({ kind: "due", expected, actual });
+  assert.deepEqual(pair("8640000", "0"), { a: "$1.00", b: "$0.00" });
+  assert.deepEqual(pair("8640001", "8640000"), { a: "$1.00 (8640001)", b: "$1.00 (8640000)" });
+});
+
 for (const locale of ["zh-CN", "en"] as const) {
   const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
   test(`pending receipts precede daily amounts and totals contain only USD in ${locale}`, () => {
@@ -53,6 +61,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     const title = t("settings.receipts.pending");
     assert.ok(html.includes(title) && html.indexOf(title) < html.indexOf("<table"));
     assert.ok(html.includes("3.75 USDC") && html.includes("topup=claim"));
+    assert.ok(html.includes("code=gateway_orphan_paid_order"));
     assert.ok(html.includes("overflow-x-auto") && html.includes("71.8"));
     assert.ok(html.includes(t("settings.receipts.empty")));
     assert.ok(html.indexOf(period.to) < html.indexOf(period.from));
@@ -60,6 +69,11 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.ok(total.includes("$20.00") && total.includes("$19.60"));
     assert.doesNotMatch(total, /CNY|USDT|USDC|81\.8/);
     assert.ok(!render({ ...data, pending: [] }).includes(title));
+    // Platform costs show apart from the receipt totals, and only when there are any.
+    const costs = t("settings.receipts.costs");
+    assert.ok(total.indexOf("$19.60") < total.indexOf(costs));
+    assert.ok(total.split(costs)[1].includes("$0.10") && total.includes("$0.001"));
+    assert.ok(!render({ ...data, costs: [] }).includes(costs));
   });
   test(`only nonzero case counts link to their list in ${locale}`, () => {
     const render = (open: number, critical: number) => renderToStaticMarkup(

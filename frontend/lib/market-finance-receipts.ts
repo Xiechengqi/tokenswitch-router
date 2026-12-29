@@ -8,8 +8,10 @@ export type Period = { from: string; to: string; offset: string };
 export type Totals = { count: number; grossMinor: number; creditMinor: number; feeMinor: number; reversedMinor: number };
 type Received = { chain: string; currency: string; original: string | null; missing: number };
 export type Group = Received & { token: string; totals: Totals };
+export type Cost = { kind: "cover" | "shortfall"; count: number; units: string };
 export type Receipts = {
-  days: { date: string; groups: Group[] }[];
+  days: { date: string; groups: Group[]; costs: Cost[] }[];
+  costs: Cost[];
   pending: (Received & { count: number; orders: string[] })[];
   total: Totals;
 };

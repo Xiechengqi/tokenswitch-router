@@ -8,9 +8,9 @@ import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
 import { chainTransactionUrl } from "@/lib/market-explorer";
 import {
   downloadReceipts, getEntries, getReceipts, presetPeriod, presets, receiptHref, receiptPeriod, searchReceipts, zoneLabel,
-  type Group, type Matches, type Period, type Receipts, type Totals,
+  type Cost, type Group, type Matches, type Period, type Receipts, type Totals,
 } from "@/lib/market-finance-receipts";
-import { formatMinorUsd as usd } from "@/lib/market-wallet-money";
+import { formatMinorUsd as usd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { codeLabel, ownerDateText, ownerErrorText } from "./market-finance-shared";
 
 type Translate = ReturnType<typeof useLocaleText>["t"];
@@ -163,6 +163,17 @@ function UsdCells({ totals }: { totals: Totals }) {
   return amounts.map(key => <td key={key} className="px-3 py-2">{usd(totals[key])}</td>);
 }
 
+/** Paid by the platform itself, so never part of the receipts above it. */
+function CostRows({ costs, t }: { costs: Cost[]; t: Translate }) {
+  if (!costs.length) return null;
+  return <dl className="grid min-w-0 gap-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm">
+    {costs.map(cost => <div key={cost.kind} className="flex min-w-0 flex-wrap justify-between gap-x-3">
+      <dt>{t(`settings.receipts.cost.${cost.kind}`)} · {t("settings.receipts.entries", { n: cost.count })}</dt>
+      <dd className="font-medium tabular-nums">{formatWalletUnits(cost.units)}</dd>
+    </div>)}
+  </dl>;
+}
+
 function DayTable({ date, groups, period, t }: Receipts["days"][number] & { period: Period; t: Translate }) {
   const [selected, select] = React.useState<Group>();
   if (!groups.length) return <p className={empty}>{t("settings.receipts.empty")}</p>;
@@ -211,10 +222,10 @@ export function ReceiptSummary({ data, period, owner, t }: { data: Receipts; per
       })}
     </section>}
     {data.days.map((day, index) => data.days.length === 1
-      ? <DayTable key={day.date} {...day} period={period} t={t} />
+      ? <div key={day.date} className="grid min-w-0 gap-2"><DayTable {...day} period={period} t={t} /><CostRows costs={day.costs} t={t} /></div>
       : <details key={day.date} open={index === 0} className="min-w-0 border-b pb-2">
         <summary className="cursor-pointer py-2 text-sm font-semibold tabular-nums">{day.date} · {t("settings.receipts.entries", { n: day.groups.reduce((n, g) => n + g.totals.count, 0) })}</summary>
-        <DayTable {...day} period={period} t={t} />
+        <div className="grid min-w-0 gap-2"><DayTable {...day} period={period} t={t} /><CostRows costs={day.costs} t={t} /></div>
       </details>)}
     <section className="grid min-w-0 gap-3 rounded-xl border bg-slate-50 p-4">
       <h3 className={heading}>{t("settings.receipts.total")} · {t("settings.receipts.entries", { n: data.total.count })}</h3>
@@ -224,6 +235,10 @@ export function ReceiptSummary({ data, period, owner, t }: { data: Receipts; per
           <dd className="break-all font-semibold">{usd(key === "net" ? data.total.grossMinor - data.total.reversedMinor : data.total[key])}</dd>
         </div>)}
       </dl>
+      {data.costs.length > 0 && <>
+        <h4 className="text-xs text-slate-600">{t("settings.receipts.costs")}</h4>
+        <CostRows costs={data.costs} t={t} />
+      </>}
     </section>
   </div>;
 }

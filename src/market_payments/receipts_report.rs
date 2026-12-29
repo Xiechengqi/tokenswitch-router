@@ -361,8 +361,49 @@ async fn entries(
     Ok((no_store(), Json(Page { items, next_cursor })))
 }
 
+// What the platform paid itself: covers for Router downtime, and the part of a
+// reversal the buyer's wallet could not return. Neither is a channel receipt.
+const COSTS: &str = "SELECT p.created_at,
+        CASE j.source_kind WHEN 'topup' THEN 'shortfall' ELSE 'cover' END,p.signed_units
+    FROM market_journal_postings p INDEXED BY idx_market_journal_postings_subject
+    CROSS JOIN market_journal_transactions j ON j.id=p.journal_id
+    WHERE p.account_kind='owner_loss' AND p.subject_id='owner'
+      AND p.created_at>=?1 AND p.created_at<?2
+      AND (j.source_kind='topup' OR (j.source_kind='share_daily_day' AND j.action='platform_cover'))";
+
+type Costs = BTreeMap<String, (usize, i64)>;
+
+fn costs(c: &Connection, range: &Range) -> db::Result<Vec<Costs>> {
+    let mut days = vec![Costs::new(); range.bounds.len() - 1];
+    let mut stmt = c.prepare(COSTS)?;
+    for row in stmt.query_map(params![range.start(), range.end()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, i64>(2)?))
+    })? {
+        let (time, kind, units) = row?;
+        let day = range.bounds.partition_point(|s| s <= &time) - 1;
+        let sum = days[day].entry(kind).or_default();
+        sum.0 += 1;
+        sum.1 += units;
+    }
+    Ok(days)
+}
+
+fn cost_json(costs: Costs) -> Vec<Value> {
+    costs
+        .into_iter()
+        .map(|(kind, (n, units))| json!({"kind":kind,"count":n,"units":units.to_string()}))
+        .collect()
+}
+
 fn summary(c: &Connection, range: Range) -> Result<Value, AppError> {
     let pending = pending(c, &range)?;
+    let costs = costs(c, &range)?;
+    let mut spent = Costs::new();
+    for (kind, (n, units)) in costs.iter().flatten() {
+        let sum = spent.entry(kind.clone()).or_default();
+        sum.0 += n;
+        sum.1 += units;
+    }
     let mut days: Vec<BTreeMap<(String, String), (Totals, Original)>> =
         (1..range.bounds.len()).map(|_| BTreeMap::new()).collect();
     let mut total = Totals::default();
@@ -386,18 +427,19 @@ fn summary(c: &Connection, range: Range) -> Result<Value, AppError> {
     }
     let days = days
         .into_iter()
+        .zip(costs)
         .enumerate()
         .rev()
-        .map(|(i, groups)| {
+        .map(|(i, (groups, costs))| {
             let date = rows.range.from + Duration::days(i as i64);
             let groups=groups.into_iter().map(|((chain,token),(totals,amount))|json!({
             "chain":chain,"token":token,"currency":currency(&chain,&token),"totals":totals,
             "original":amount.amount(),"missing":amount.missing
         })).collect::<Vec<_>>();
-            json!({"date":date,"groups":groups})
+            json!({"date":date,"groups":groups,"costs":cost_json(costs)})
         })
         .collect::<Vec<_>>();
-    Ok(json!({"days":days,"total":total,"pending":pending}))
+    Ok(json!({"days":days,"total":total,"pending":pending,"costs":cost_json(spent)}))
 }
 
 async fn report(

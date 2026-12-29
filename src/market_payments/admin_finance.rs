@@ -56,7 +56,7 @@ pub(super) struct FinanceOverview {
 
 /// Each liability is the negated sum of its journal postings, so the overview
 /// reads the immutable ledger rather than the cached projections.
-fn overview_tx(conn: &Connection) -> Result<FinanceOverview, AppError> {
+pub(super) fn overview_tx(conn: &Connection) -> Result<FinanceOverview, AppError> {
     let ledger = |kind: &str| -> Result<i64, AppError> {
         conn.query_row(
             "SELECT -COALESCE(SUM(signed_units), 0) FROM market_journal_postings
