@@ -46,6 +46,7 @@ mod routes;
 pub(crate) mod search;
 mod settle;
 mod speed;
+pub(crate) mod supply;
 mod switch;
 #[cfg(test)]
 mod tests;

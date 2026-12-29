@@ -3291,6 +3291,10 @@ export type MarketProvider = {
   inventory: {
     activeShareCount: number;
     availableShareSeats: number;
+    dailyShareCount: number;
+    dailyAvailableCount: number;
+    tokenShareCount: number;
+    hasTokenMarket: boolean;
     hostTotal: number;
     idleHostTotal: number;
     countryCount: number;
@@ -3322,7 +3326,20 @@ export type MarketProviderList = {
   providers: MarketProvider[];
 };
 
+export type MarketProviderDailySupply = {
+  id: string;
+  shareName: string;
+  providerIdentity: PublicProviderIdentity | null;
+  availableDailyUsd: number;
+  totalDailyUsd: number;
+  minDailyUsd: number;
+  rateMilli: number;
+  whole: boolean;
+  available: boolean;
+};
+
 export type MarketProviderDetail = MarketProvider & {
+  dailySupply: MarketProviderDailySupply[];
   shareSupply: Array<{
     listingId: string;
     shareId?: string;

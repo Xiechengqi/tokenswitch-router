@@ -161,11 +161,11 @@ Owner 下架在 Router 事务内立即关闭库存与新订单，不等待 Clien
 
 卡片的 30 天在线率按 `installation_online_days` 最近 30 个 UTC 日汇总（旧 Router 回退为 24 小时），运行时长从 installation 首次接入 Router 起算，商店按它从长到短排序。租户邮箱只对卖家、租户本人和管理员可见。市场每五分钟探测工作区，按 installation、租约和 UTC 时段去重写入 `online_client_probes`，月租履约按这些样本结算。Router 约每小时在签名状态请求中要求 Client 刷新硬件快照。[租赁协议](protocol.md#在线-client-market-购买与控制协议) · [租用规划](../client-market/client-market-online-client-leasing-plan.md)
 
-### ④ Provider Rank —— 跨市场供应商发现
+### ④ 跨市场供应商排名
 
-Market Provider 是 Share owner、Host Provider 与其资金/合同关系的稳定市场身份，不等同于 Server 的 Claude/OpenAI 等 upstream Provider type。Migration 52 以 opaque `mp_*` ID 和 alias ledger 归并两个市场；冲突身份 fail closed，不向公开 API 暴露邮箱、Router user ID 或资金。
+Router 用稳定的公开编号 `mp_*` 归并同一卖家的 Share 每日额度、旧车位、Token 挂售和 Client。身份冲突时暂停归并。公开接口只提供汇总指标和可公开的挂售资料，Token 只显示挂售数量。
 
-Provider Rank v1 每 15 分钟把服务质量、有效买家选择、履约和供给广度按 `45/30/15/10` 生成一个原子代次。3 个不同 Router 买家账户和 7 个观测日是正式排名门槛（账户去重不是 KYC 证明）；TTFT/TPS 仅展示，官方身份和探索插入均不改变正式分数或名次。生成失败继续读取 last-good，超过两个刷新周期标记 stale。推荐使用 `off/shadow/on` 渐进发布，默认 `shadow`。完整身份、评分、API、资金去重和发布契约见 [docs/market/provider-ranking.md](../market/provider-ranking.md)。
+`provider-rank-v3` 每 15 分钟原子发布一次。服务质量、有效选择、履约和供给广度占比依次为 45%、30%、15%、10%。同一 Share 的观测和请求按挂售时段和安装归属去重。每日额度须有实际交付，Token 须在两个 UTC 日付费使用。同一买家跨市场只算一次。至少有 3 位买家和 7 个观测日才获正式名次。TTFT 和 TPS 只展示，官方标记与探索位不影响名次。名次变化只比较同版本。刷新失败保留上次结果，超过 30 分钟标记为过期。详见[供应商排名](../market/provider-ranking.md)。
 
 ### ⑤ Market 资金 —— 官方充值模式与平台钱包
 

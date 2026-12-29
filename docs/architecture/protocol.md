@@ -748,12 +748,12 @@ Client 只回传分类，例如 `"aiReach":{"openai":"unknown","claude":"blocked
 
 | 方法 | 路径 | 契约 |
 |---|---|---|
-| `GET` | `/v1/market-providers` | 公开当前 last-good generation 和 Provider 排名列表；strong ETag，允许 public cache |
-| `GET` | `/v1/market-providers/:id` | 公开 Provider 详情、Share listing 与 Client Host 国家实时供给 |
+| `GET` | `/v1/market-providers` | 公开最新完整排名和库存快照。inventory 新增 dailyShareCount、dailyAvailableCount、tokenShareCount、hasTokenMarket。hasShareMarket 包含每日额度和旧车位。支持强 ETag 和公共缓存 |
+| `GET` | `/v1/market-providers/:id` | 公开供应商详情。dailySupply 列出每日挂售和可买状态，Token 只给数量。实时库存覆盖快照，保留旧车位和 Client 地区分组 |
 | `GET` | `/v1/account/market-provider` | 登录用户自己的 Provider 资料、当前排名条目与门槛 |
 | `PUT` | `/v1/account/market-provider/display-name` | 修改公开名称（`{displayName}`，空字符串恢复默认） |
 
-v1 权重固定为服务质量 45%、有效选择 30%、履约 15%、供给广度 10%；正式名次要求至少 3 个不同 Router 买家账户和 7 个观测日。免费选择权重为付费选择的 0.25；pending Share grant、自租和一天内释放不算有效选择，`grant_failed` 进入履约失败分母。自租按用户 ID 和双方 canonical email 双重排除；Share 历史质量、选择、履约和性能按显式的 listing Provider 半开时间窗归属，关闭、重开或换主不会移动旧证据；当前供给只统计与公开 catalog 一致的 active Share/可见 seat。这里的账户去重不是 KYC 或完整反女巫证明。TTFT/TPS 明确为 display-only。官方身份没有 score boost，探索展示不改写 `rankPosition`。
+v3 按服务质量、有效选择、履约、供给广度分别计 45%、30%、15%、10%。正式排名至少需要 3 位独立买家和 7 个观测日。跨市场买家去重，试用和自购不计。每日额度须有实际交付，Token 须在两个不同的 UTC 日付费使用。每日额度履约只计付费基础期次，失败只计设备拒绝或超时。Share 观测和请求按挂售时段及安装归属去重。TTFT 和 TPS 仅作展示，官方标记与探索位不影响名次。
 
 一个 generation 只有在完整 entries 与 `published` 状态同事务提交后才可见。`building` 或 `failed` generation 不得替换 last-good；超过 30 分钟只标记 `stale`，不能用不完整新数据覆盖。没有任何已发布代次时端点返回 503。推荐模式由 `TOKENSWITCH_ROUTER_MARKET_PROVIDER_RECOMMENDATION_MODE=off|shadow|on` 控制，默认 `shadow`；Share/Client 响应携带 `recommendationMode`，只有 `on` 改变推荐顺序，显式价格、空闲和可用率排序不受推荐模式影响。
 

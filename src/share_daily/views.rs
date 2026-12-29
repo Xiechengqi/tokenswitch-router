@@ -65,7 +65,13 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
 }
 
 /// The reason this many dollars cannot be bought here, if any.
-fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Option<&'static str> {
+pub(super) fn refusal(
+    o: &Offer,
+    policy: &Policy,
+    left: i64,
+    full: bool,
+    wanted: i64,
+) -> Option<&'static str> {
     let min = o.least(policy);
     if full {
         Some("buyers_full")
