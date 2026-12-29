@@ -6,6 +6,7 @@ import { Button } from "@heroui/react";
 import { useClientFrame } from "../client-console/use-client-frame";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { PolicyEditorContext } from "./share-policy-editors";
+import { readPolicyNotice, type PolicyNotice, type PolicyReview } from "./share-policy-review";
 
 const channel = "cc-share-model-policy-v1";
 type Pending = { id: string; resolve: () => void; reject: (reason: Error) => void };
@@ -48,6 +49,25 @@ export function SharePolicyFrame({ shareId, bundle, summary, legacyControls, app
     let integrated = false;
     let dirty = false;
     let valid = true;
+    let review: PolicyReview | undefined;
+    let reviewing: { id: string; finish: (notice?: PolicyNotice) => void } | undefined;
+    const ask: PolicyReview = (closing) => new Promise((resolve) => {
+      const child = frame.current?.contentWindow;
+      if (!child || reviewing) return resolve(undefined);
+      const id = crypto.randomUUID();
+      const finish = (notice?: PolicyNotice) => {
+        clearTimeout(timer);
+        reviewing = undefined;
+        resolve(notice);
+      };
+      const timer = setTimeout(finish, 10_000);
+      reviewing = { id, finish };
+      try {
+        child.postMessage({ channel, type: "review", shareId, bundleId: bundle, requestId: id, closing }, target.origin);
+      } catch {
+        finish();
+      }
+    });
     let timeout: ReturnType<typeof setTimeout>;
     const save = () => new Promise<void>((resolve, reject) => {
       const child = frame.current?.contentWindow;
@@ -63,6 +83,7 @@ export function SharePolicyFrame({ shareId, bundle, summary, legacyControls, app
     const fail = () => {
       integrated = false;
       setState("unavailable");
+      reviewing?.finish();
       clearTimeout(timeout);
       pending.current?.reject(new Error(unavailable));
       pending.current = null;
@@ -85,18 +106,21 @@ export function SharePolicyFrame({ shareId, bundle, summary, legacyControls, app
         clearTimeout(loading);
         dirty = msg.dirty;
         valid = msg.valid;
-        register(bundle, { dirty, valid, save });
+        review = msg.review === true ? ask : undefined;
+        register(bundle, { dirty, valid, save, review });
         integrated = msg.layout === "interfaces";
         setState(integrated ? "integrated" : "legacy");
         setHeight(Math.max(40, Math.ceil(msg.height)));
       } else if (msg.type === "unavailable") {
         clearTimeout(loading);
         fail();
+      } else if (msg.type === "review" && reviewing && msg.requestId === reviewing.id) {
+        reviewing.finish(readPolicyNotice(msg.notice));
       } else if (msg.type === "result" && pending.current && msg.requestId === pending.current.id) {
         clearTimeout(timeout);
         if (msg.ok === true) {
           dirty = false;
-          register(bundle, { dirty, valid, save });
+          register(bundle, { dirty, valid, save, review });
           pending.current.resolve();
         } else {
           pending.current.reject(new Error(typeof msg.message === "string" ? msg.message : unavailable));
@@ -107,6 +131,7 @@ export function SharePolicyFrame({ shareId, bundle, summary, legacyControls, app
     window.addEventListener("message", receive);
     return () => {
       window.removeEventListener("message", receive);
+      reviewing?.finish();
       clearTimeout(loading);
       clearTimeout(timeout);
       pending.current?.reject(new Error(unavailable));
