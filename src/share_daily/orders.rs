@@ -997,7 +997,8 @@ pub(super) fn fail(c: &Connection, s: &Sub, lot: &Lot, reason: &str, ts: i64) ->
         "share_daily_failed",
         s,
         &lot.id,
-        json!({"reason": reason, "amountUnits": units(lot.amount)}),
+        json!({"reason": reason, "amountUnits": units(lot.amount), "expanded": lot.expand,
+            "kept": lot.expand && s.status == "active"}),
         ts,
     )
 }

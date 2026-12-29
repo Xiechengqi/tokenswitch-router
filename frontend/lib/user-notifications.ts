@@ -109,6 +109,9 @@ export function localizedNotice(item: UserNotification, locale: string) {
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
     "share_daily_claim", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
+    "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
+    "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
+    "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
     "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");

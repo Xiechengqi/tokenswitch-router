@@ -336,7 +336,7 @@ pub(super) fn settle(
         None,
         at,
     )?;
-    notify(c, &t, "settled", at)?;
+    notify(c, &t, "settled", "system", at)?;
     Ok(())
 }
 

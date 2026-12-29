@@ -308,6 +308,7 @@ export default {
  "marketCheckout.warningBody": "只能使用此网络和此币种。金额、币种或网络不一致的付款不会自动入账，需要人工核对，可能耗时数天。",
  "marketCheckout.warningTitle": "请在 {chain} 上精确转入 {amount} {symbol}。",
  "marketNotifications.empty": "暂无通知。",
+ "marketNotifications.inAppOnly": "只在站内",
  "marketNotifications.kind.client_ai_unreachable": "租用的 Client 无法访问模型服务",
  "marketNotifications.kind.client_lease_back": "租用的 Client 已恢复",
  "marketNotifications.kind.client_lease_down": "租用的 Client 已断线",

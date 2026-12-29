@@ -184,6 +184,31 @@ pub(super) fn notice_current_tx(
             let at=DateTime::parse_from_rfc3339(time).map_err(|_|AppError::Internal("invalid maintenance time".into()))?;
             crate::share_daily::maintenance::current_tx(conn,&item.recipient_user_id,&item.payload,at.timestamp_millis())
         }
+        "share_pool_reached" => {
+            let now = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid pool notice time".into()))?;
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM share_daily_pools WHERE id=?1 AND status='reached' AND bind_by_ms>?2)",
+                params![field("poolId"), now.timestamp_millis()], |r| r.get(0),
+            )?)
+        }
+        "share_daily_exit_available" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions
+             WHERE id=?1 AND buyer_user_id=?2 AND status='active' AND exit_notice_ms IS NOT NULL)",
+            params![field("subscriptionId"), item.recipient_user_id], |r| r.get(0),
+        )?),
+        "share_daily_declined" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o ON o.id=s.offer_id
+             WHERE s.id=?1 AND s.buyer_user_id=?2 AND s.status IN ('pending','active')
+             AND (s.seller_declined=1 OR o.status='closed')=?3)",
+            params![field("subscriptionId"), item.recipient_user_id, item.payload["declined"].as_bool()],
+            |r| r.get(0),
+        )?),
+        "share_daily_self_use" => {
+            let now = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid own use notice time".into()))?;
+            Ok(item.payload["day"].as_i64() == Some(now.timestamp_millis().div_euclid(86_400_000)))
+        }
         "share_daily_changed" => {
             let at = DateTime::parse_from_rfc3339(time)
                 .map_err(|_| AppError::Internal("invalid change notice time".into()))?;

@@ -33,7 +33,7 @@ export function MarketNotificationPreferences() {
   }, []);
 
   const toggle = async (item: MarketNotificationPreference) => {
-    if (item.mandatory || savingKind) return;
+    if (item.mandatory || item.inAppOnly || savingKind) return;
     const enabled = !item.enabled;
     setSavingKind(item.eventKind);
     setError("");
@@ -53,14 +53,59 @@ export function MarketNotificationPreferences() {
   const optional = items?.filter((item) => !item.mandatory) ?? [];
   const mandatory = items?.filter((item) => item.mandatory) ?? [];
 
-  const row = (item: MarketNotificationPreference) => {
+  const rows = (entries: MarketNotificationPreference[]) => (
+    <MarketNotificationPreferenceRows items={entries} savingKind={savingKind} toggle={toggle} t={t} />
+  );
+
+  return (
+    <section className="grid gap-3 rounded-xl border border-border bg-card p-4 sm:p-5" aria-labelledby="market-notification-prefs-title">
+      <div className="grid gap-2">
+        <WalletSectionLabel>{t("marketNotifications.sectionLabel")}</WalletSectionLabel>
+        <div className="flex min-w-0 items-center gap-1">
+          <h3 id="market-notification-prefs-title" className="text-sm font-semibold text-foreground">{t("marketNotifications.preferencesTitle")}</h3>
+          <InfoHint>{t("marketNotifications.preferencesHint")}</InfoHint>
+        </div>
+      </div>
+      {error ? <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p> : null}
+      <p className="sr-only" aria-live="polite">{status}</p>
+      {!items && !error ? <p className="text-sm text-muted-foreground">{t("common.loading")}</p> : null}
+      {items ? (
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <h4 className="font-mono text-[0.68rem] uppercase tracking-[0.15em] text-muted-foreground">{t("marketNotifications.optional")}</h4>
+            <ul className="mt-1 divide-y divide-border">{rows(optional)}</ul>
+          </div>
+          <div>
+            <h4 className="font-mono text-[0.68rem] uppercase tracking-[0.15em] text-muted-foreground">{t("marketNotifications.mandatory")}</h4>
+            <ul className="mt-1 divide-y divide-border">{rows(mandatory)}</ul>
+            <p id="market-notification-mandatory-note" className="mt-2 text-xs text-muted-foreground">{t("marketNotifications.mandatoryNote")}</p>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export function MarketNotificationPreferenceRows({ items, savingKind, toggle, t }: {
+  items: MarketNotificationPreference[];
+  savingKind: string | null;
+  toggle: (item: MarketNotificationPreference) => void;
+  t: ReturnType<typeof useLocaleText>["t"];
+}) {
+  return items.map((item) => {
     const id = `market-notification-pref-${item.eventKind}`;
     return (
       <li key={item.eventKind} className="flex min-h-11 items-center justify-between gap-3 py-1.5">
-        <label htmlFor={id} className={cn("min-w-0 text-sm", item.mandatory ? "text-muted-foreground" : "cursor-pointer text-foreground")}>
-          {t(notificationTypeKey(item.eventKind))}
-        </label>
-        {item.mandatory ? (
+        {item.inAppOnly ? (
+          <span className="min-w-0 text-sm text-foreground">{t(notificationTypeKey(item.eventKind))}</span>
+        ) : (
+          <label htmlFor={id} className={cn("min-w-0 text-sm", item.mandatory ? "text-muted-foreground" : "cursor-pointer text-foreground")}>
+            {t(notificationTypeKey(item.eventKind))}
+          </label>
+        )}
+        {item.inAppOnly ? (
+          <span className="shrink-0 text-xs text-muted-foreground">{t("marketNotifications.inAppOnly")}</span>
+        ) : item.mandatory ? (
           <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
             <Lock className="size-3.5" aria-hidden="true" />{t("marketNotifications.required")}
             <input id={id} type="checkbox" checked readOnly disabled className="sr-only" aria-describedby="market-notification-mandatory-note" />
@@ -83,33 +128,5 @@ export function MarketNotificationPreferences() {
         )}
       </li>
     );
-  };
-
-  return (
-    <section className="grid gap-3 rounded-xl border border-border bg-card p-4 sm:p-5" aria-labelledby="market-notification-prefs-title">
-      <div className="grid gap-2">
-        <WalletSectionLabel>{t("marketNotifications.sectionLabel")}</WalletSectionLabel>
-        <div className="flex min-w-0 items-center gap-1">
-          <h3 id="market-notification-prefs-title" className="text-sm font-semibold text-foreground">{t("marketNotifications.preferencesTitle")}</h3>
-          <InfoHint>{t("marketNotifications.preferencesHint")}</InfoHint>
-        </div>
-      </div>
-      {error ? <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p> : null}
-      <p className="sr-only" aria-live="polite">{status}</p>
-      {!items && !error ? <p className="text-sm text-muted-foreground">{t("common.loading")}</p> : null}
-      {items ? (
-        <div className="grid gap-4 md:grid-cols-2">
-          <div>
-            <h4 className="font-mono text-[0.68rem] uppercase tracking-[0.15em] text-muted-foreground">{t("marketNotifications.optional")}</h4>
-            <ul className="mt-1 divide-y divide-border">{optional.map(row)}</ul>
-          </div>
-          <div>
-            <h4 className="font-mono text-[0.68rem] uppercase tracking-[0.15em] text-muted-foreground">{t("marketNotifications.mandatory")}</h4>
-            <ul className="mt-1 divide-y divide-border">{mandatory.map(row)}</ul>
-            <p id="market-notification-mandatory-note" className="mt-2 text-xs text-muted-foreground">{t("marketNotifications.mandatoryNote")}</p>
-          </div>
-        </div>
-      ) : null}
-    </section>
-  );
+  });
 }

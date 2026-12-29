@@ -3,6 +3,8 @@ use super::delivery::{
 };
 use super::*;
 
+mod market_updates;
+
 const AT: &str = "2026-10-25T12:00:00+00:00";
 fn item(kind: &str, payload: Value) -> Claimed {
     let mut payload = payload;
@@ -770,22 +772,23 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         );
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
-            let bilingual = matches!(
-                kind.kind,
-                "token_claim"
-                    | "share_daily_claim"
-                    | "usage_high"
-                    | "secret_exposed"
-                    | "token_price_blocked"
-                    | "token_price_up"
-                    | "share_daily_listing_idle"
-                    | "share_daily_changed"
-                    | "share_daily_down"
-                    | "share_daily_back"
-                    | "share_daily_renewal"
-                    | "share_daily_renewal_short"
-                    | "share_daily_paused"
-            );
+            let bilingual = updates::action(kind.kind, &item.payload).is_some()
+                || matches!(
+                    kind.kind,
+                    "token_claim"
+                        | "share_daily_claim"
+                        | "usage_high"
+                        | "secret_exposed"
+                        | "token_price_blocked"
+                        | "token_price_up"
+                        | "share_daily_listing_idle"
+                        | "share_daily_changed"
+                        | "share_daily_down"
+                        | "share_daily_back"
+                        | "share_daily_renewal"
+                        | "share_daily_renewal_short"
+                        | "share_daily_paused"
+                );
             assert_eq!(output.is_ascii(), !bilingual, "{}", kind.kind);
             for secret in [
                 "内部原始状态",

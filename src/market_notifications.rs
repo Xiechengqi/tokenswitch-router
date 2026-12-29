@@ -47,6 +47,7 @@ mod safety;
 mod safety_tests;
 mod seller;
 mod tracking;
+pub(crate) mod updates;
 use policy::notice_current_tx;
 
 fn db_error(context: &'static str) -> impl FnOnce(crate::db::Error) -> AppError {
@@ -61,6 +62,13 @@ pub(crate) struct NotificationKind {
     pub subject_en: &'static str,
     pub subject_zh: &'static str,
 }
+
+const IN_APP_ONLY: &[&str] = &[
+    "share_daily_started",
+    "share_daily_sold",
+    "topup_closed_unpaid",
+    "earnings_converted",
+];
 
 pub(crate) const KINDS: &[NotificationKind] = &[
     NotificationKind {
@@ -833,6 +841,7 @@ async fn mark_read(
 struct PreferenceView {
     event_kind: &'static str,
     mandatory: bool,
+    in_app_only: bool,
     enabled: bool,
 }
 
@@ -857,6 +866,7 @@ fn preferences_tx(conn: &Connection, user_id: &str) -> Result<Vec<PreferenceView
             Ok(PreferenceView {
                 event_kind: entry.kind,
                 mandatory: entry.mandatory,
+                in_app_only: IN_APP_ONLY.contains(&entry.kind),
                 enabled,
             })
         })
@@ -1584,7 +1594,7 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         | "client_lease_expiring"
         | "client_termination_settled"
         | "renewal_upcoming_shortfall" => client::copy(event, p),
-        _ => renewal::copy(event, p),
+        _ => renewal::copy(event, p).or_else(|| updates::copy(event, p)),
     }
 }
 
@@ -1660,7 +1670,8 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         let topup = renewal::topup(item, &link)
             .map(|url| format!("\n去充值 / Top up\n{url}"))
             .unwrap_or_default();
-        let action = daily_action(item)
+        let action = updates::action(&item.event_kind, &item.payload)
+            .or_else(|| daily_action(item))
             .map(|label| format!("{label}\n"))
             .unwrap_or_default();
         return (

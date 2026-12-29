@@ -194,6 +194,9 @@ fn feed_tx(
             chrono::Utc::now().timestamp_millis(),
         )?;
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || (item.payload["role"].is_string()
+                && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
+                    .is_some())
             || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()
             || item.payload.get("overflowLimitUsd").is_some()

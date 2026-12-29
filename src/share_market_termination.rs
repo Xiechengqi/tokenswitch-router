@@ -695,7 +695,13 @@ fn accept_inner(
         None,
         at,
     )?;
-    notify(c, &t, "accepted", at)?;
+    notify(
+        c,
+        &t,
+        "accepted",
+        if parent { "system" } else { "buyer" },
+        at,
+    )?;
     Ok(t)
 }
 
@@ -852,7 +858,14 @@ pub(crate) fn finish_tx(c: &Connection, sub: &str, at: &str) -> Result<bool, App
     Ok(true)
 }
 
-fn notify(c: &Connection, t: &Termination, stage: &str, at: &str) -> Result<(), AppError> {
+fn notify(
+    c: &Connection,
+    t: &Termination,
+    stage: &str,
+    actor_role: &str,
+    at: &str,
+) -> Result<(), AppError> {
+    let deadline_ms = deadline(t)?.map(|d| d.timestamp_millis());
     for (role, user) in [
         ("buyer", &t.buyer_user_id),
         ("provider", &t.provider_user_id),
@@ -865,7 +878,10 @@ fn notify(c: &Connection, t: &Termination, stage: &str, at: &str) -> Result<(), 
             "share_termination",
             &t.id,
             &format!("share-termination:{}:{stage}:{role}", t.id),
-            json!({"terminationId":t.id,"shareId":t.share_id,"shareName":t.share_name,"stage":stage,"recordedAt":at}),
+            json!({"terminationId":t.id,"shareId":t.share_id,"shareName":t.share_name,"stage":stage,"recordedAt":at,
+                "role":role,"actorRole":actor_role,"deadlineMs":deadline_ms,
+                "returnedUnits":t.returned_units.to_string(),"heldUnits":t.held_units.to_string(),
+                "compensationUnits":t.compensation_units.to_string()}),
             at,
         )?;
     }
@@ -1108,7 +1124,13 @@ fn act_tx(
         None,
         at,
     )?;
-    notify(c, &t, &format!("{action}:{}", t.version), at)?;
+    let actor_role = match action {
+        "respond" | "waive" => "provider",
+        "withdraw" => "buyer",
+        "resolve" => "owner",
+        _ => "system",
+    };
+    notify(c, &t, &format!("{action}:{}", t.version), actor_role, at)?;
     Ok(t)
 }
 

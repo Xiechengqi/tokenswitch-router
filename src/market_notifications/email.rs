@@ -4,7 +4,7 @@
 //! theme: existing sign-in branding · hierarchy: outcome / amount / facts / link
 //! pre-emit critique: P5 H5 E4 S5 R5 V4
 use super::{AppError, Connection, OptionalExtension, db_error, params};
-use super::{Claimed, client, escape_html, kind, listing_copy};
+use super::{Claimed, client, escape_html, kind, listing_copy, updates};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use serde_json::json;
@@ -447,6 +447,12 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.query_pairs_mut().append_pair("view", "pools");
         return Some(url.to_string());
     }
+    if item.event_kind == "share_termination_updated" {
+        url.set_path("/share-market/");
+        url.query_pairs_mut()
+            .append_pair("terminationId", field(&item.payload, "terminationId")?);
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("share_quota_") {
         url.set_path("/share-market/");
         url.query_pairs_mut().append_pair("scope", "mine");
@@ -523,11 +529,16 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
     let client_action = client::action(item);
+    let update_action = updates::action(&item.event_kind, p);
     let refund = item.event_kind == "share_daily_refunded" && p["items"].is_array();
     let daily;
     let voucher;
     let (title, intro) = match item.event_kind.as_str() {
-        _ if client_action.is_some() || refund || item.event_kind == "market_maintenance" => {
+        _ if client_action.is_some()
+            || update_action.is_some()
+            || refund
+            || item.event_kind == "market_maintenance" =>
+        {
             daily = super::bilingual(item).unwrap_or_default();
             (daily.0.as_str(), daily.1.as_str())
         }
@@ -677,30 +688,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Provider earnings on hold",
             "Affected earnings are held while the related issue is reviewed. Review your income records for details.",
         ),
-        "token_restricted" => (
-            "Token Market earnings on hold",
-            "Open Token Market to review the current status.",
-        ),
-        "token_released" => (
-            "Token Market earnings hold released",
-            "Open Token Market to review the current status.",
-        ),
-        "token_dismissed" => (
-            "Token Market claim dismissed",
-            "Open Token Market to review the current status.",
-        ),
-        "token_refunded" => (
-            "Token Market order refunded",
-            "Open Token Market to review the current status.",
-        ),
-        "token_matured" => (
-            "Token Market claim closed at payout without a ruling",
-            "Open Token Market to review the current status.",
-        ),
-        "token_unlist_failed" => (
-            "New orders stopped, authorization removal needs attention",
-            "Open Token Market to review the current status.",
-        ),
         "market_access_requested" => (
             "New market access request",
             if field(p, "productKind") == Some("client_host") {
@@ -747,10 +734,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota sold",
             "A buyer paid for daily quota on your Share. Income is credited day by day, seven days after each day is settled.",
         ),
-        "share_daily_failed" => (
-            "Daily quota could not be activated",
-            "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
-        ),
         "token_claim"
         | "share_daily_claim"
         | "usage_high"
@@ -767,34 +750,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             daily = super::bilingual(item).unwrap();
             (daily.0.as_str(), daily.1.as_str())
         }
-        "share_daily_ended" => (
-            "Daily quota subscription ended",
-            "The subscription ended. Days that were paid for but not delivered are refunded to the buyer's wallet.",
-        ),
-        "share_daily_declined" => (
-            "Renewal decision changed by the seller",
-            "The seller decided whether this subscription may continue after the current period. The current period is unaffected.",
-        ),
-        "share_daily_exit_available" if field(p, "reason") == Some("private_use") => (
-            "You can leave this subscription with a refund",
-            "The seller used the account you rented as a whole for themselves beyond what checking it needs. You may end the subscription now and get the remaining days back, or stay.",
-        ),
-        "share_daily_exit_available" if field(p, "reason") == Some("downgraded") => (
-            "You can leave this subscription with a refund",
-            "The account you rented as a whole now runs on a smaller plan. You may end the subscription now and get the remaining days back, or stay.",
-        ),
-        "share_daily_self_use" => (
-            "Today's own use of a rented Share is nearly used up",
-            "You may use up to $5 a day of a Share you rented out as a whole to check it. More than that is recorded as own use, and the buyer may then leave with a refund.",
-        ),
-        "share_daily_private_use" => (
-            "Own use of a rented Share was recorded",
-            "Your own use of a Share you rented out as a whole went beyond checking it. The buyer may leave with a refund, and buyers see the number of such days before they rent from you.",
-        ),
-        "share_daily_exit_available" => (
-            "You can leave this subscription with a refund",
-            "This Share was unavailable for a long time. You may end the subscription now and get the remaining days back.",
-        ),
         "share_daily_refunded" => (
             "Unavailable daily quota refunded",
             "Quota you could not use because the Share was unavailable was refunded to your wallet.",
@@ -813,18 +768,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "share_daily_quota_used" => (
             "Daily quota is used up",
             "Today's quota is used up, so new requests are being refused until the daily reset. You can add quota; after you confirm payment, the increase starts right away. The Token Market is also available pay-as-you-go.",
-        ),
-        "share_pool_reached" => (
-            "Group buying target met",
-            "Enough buyers have joined. The seller now has 24 hours to bring the Share online; if that does not happen, all reserved money is released.",
-        ),
-        "share_pool_bound" => (
-            "Your group buy is online",
-            "The seller has brought the Share online. Your 30 days start at the next daily reset, and only then is the reserved money charged.",
-        ),
-        "share_pool_failed" => (
-            "Group buy ended, money released",
-            "This group buy did not go through. All money reserved for it is available again and nothing was charged.",
         ),
         "earnings_released" => (
             "Provider earnings hold released",
@@ -1042,7 +985,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         ("conversionId", "Reference"),
         ("contractId", "Service"),
     ] {
-        if key == "senderEmail" && item.event_kind == "wallet_transfer_sent"
+        if update_action.is_some() && matches!(key, "senderEmail" | "recipientEmail")
+            || key == "senderEmail" && item.event_kind == "wallet_transfer_sent"
             || key == "recipientEmail" && item.event_kind == "wallet_transfer_received"
         {
             continue;
@@ -1231,7 +1175,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if let Some(action) = client_action.or_else(|| super::daily_action(item)) {
+    let cta = if let Some(action) = client_action
+        .or(update_action)
+        .or_else(|| super::daily_action(item))
+    {
         action
     } else if item.event_kind == "market_alert_matched" {
         "See what is available"
