@@ -375,6 +375,8 @@ struct FetchPayload {
     #[serde(default)]
     supported_tariff_policies: Vec<String>,
     #[serde(default)]
+    token_market_search_shares: Option<crate::token_market::search::Report>,
+    #[serde(default)]
     daily_web_search_shares:
         Option<std::collections::BTreeMap<String, crate::share_daily::search::Runtime>>,
 }
@@ -1160,7 +1162,17 @@ fn apply_value_operation(
                 .supported_tariff_policies
                 .iter()
                 .any(|policy| policy == crate::share_value_pricing::RESOURCE_TARIFF_POLICY);
-            tx.execute("INSERT INTO installation_value_capabilities VALUES(?1,?2,?3) ON CONFLICT(installation_id) DO UPDATE SET resources=excluded.resources,updated_at_ms=excluded.updated_at_ms WHERE excluded.updated_at_ms>installation_value_capabilities.updated_at_ms",params![installation_id,resources,signed_at_ms]).map_err(db_error)?;
+            let market_search = fetch.token_market_search_shares.filter(|_| {
+                resources
+                    && fetch
+                        .supported_tariff_policies
+                        .iter()
+                        .any(|p| p == crate::token_market::search::CAPABILITY)
+            });
+            tx.execute("INSERT INTO installation_value_capabilities(installation_id,resources,updated_at_ms,token_market_search_json) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(installation_id) DO UPDATE SET resources=excluded.resources,updated_at_ms=excluded.updated_at_ms,
+                token_market_search_json=excluded.token_market_search_json WHERE excluded.updated_at_ms>installation_value_capabilities.updated_at_ms",
+                params![installation_id,resources,signed_at_ms,market_search.as_ref().map(serde_json::to_string).transpose().map_err(db_error)?]).map_err(db_error)?;
             let resources = resource_tariff::installation_supports_resources(tx, installation_id)?;
             let owner_priced = if fetch
                 .supported_tariff_policies

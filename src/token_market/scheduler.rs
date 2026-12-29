@@ -30,6 +30,7 @@ impl Binding {
 
 #[derive(Debug, Clone)]
 pub(super) struct Offer {
+    pub search: Option<i64>,
     pub window: schedule::Window,
     pub pool: String,
     pub share: String,
@@ -368,7 +369,7 @@ impl Choice<'_> {
         pressure: bool,
         quality: bool,
         oldest: i64,
-    ) -> (u8, i64, usize, bool, i64, bool, i64, i64, &str) {
+    ) -> (u8, i64, usize, bool, i64, bool, bool, i64, i64, &str) {
         let l = &self.load;
         (
             // A running conversation does not follow the price.
@@ -378,6 +379,7 @@ impl Choice<'_> {
             pressure && l.pressure,
             l.in_flight,
             quality && l.quality && l.turn > oldest,
+            self.offer.search.is_none(),
             l.turn,
             l.share_turn,
             &self.offer.share,
@@ -657,7 +659,7 @@ pub(super) fn select_tx(
     c.execute("INSERT INTO token_market_turns VALUES(?1,?2,?3) ON CONFLICT(model,pool) DO UPDATE SET last_turn=?3",params![model,offer.pool,seq])?;
     c.execute(
         "UPDATE token_market_orders SET attempt_id=?2,seller=?3,share_id=?4,
-            supplier=?5,terms_json=?6,reserve_units=?7 WHERE id=?1",
+            supplier=?5,terms_json=?6,reserve_units=?7,search_count=0,search_state=CASE WHEN search_state>=2 THEN ?8 ELSE search_state END WHERE id=?1",
         params![
             order,
             id,
@@ -665,7 +667,7 @@ pub(super) fn select_tx(
             offer.share,
             offer.binding.supplier(),
             terms,
-            reserve
+            reserve,if offer.search.is_some(){3}else{2}
         ],
     )?;
     let mut foreign_items = usize::MAX;

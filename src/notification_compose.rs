@@ -134,6 +134,11 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
             copy.summary_en = "Resend is accepting platform email again.".into();
             return;
         }
+        "llm_target_failing" => {
+            copy.summary_zh = "不再看到连续失败。".into();
+            copy.summary_en = "We no longer see repeated failures.".into();
+            return;
+        }
         "token_model_unavailable" => {
             copy.summary_zh = "买家请求不再因为没有卖家被拒。".into();
             copy.summary_en = "Requests are no longer being refused for lack of a seller.".into();
@@ -346,6 +351,75 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
     copy
 }
 
+fn append_worst(copy: &mut AlertCopy, worst: &serde_json::Value, failed: u64) {
+    let first = &worst[0];
+    let (Some(model), Some(n), Some(total)) = (
+        first["model"].as_str(),
+        first["failed"].as_u64(),
+        first["eligible"].as_u64(),
+    ) else {
+        return;
+    };
+    if n < failed.div_ceil(2) || worst[1]["failed"].as_u64() == Some(n) {
+        copy.summary_zh.push_str("失败分布在多个 Share 或模型。");
+        copy.summary_en
+            .push_str(" Failures were spread across several Shares or models.");
+        return;
+    }
+    // The leader has no usable model id, so there is nothing to name.
+    if model == "-" {
+        return;
+    }
+    let (zh, en) = match first["share"].as_str() {
+        Some(share) => (
+            format!("Share {share} 的 {model}"),
+            format!("{model} on Share {share}"),
+        ),
+        None => (format!("模型 {model}"), model.to_owned()),
+    };
+    copy.summary_zh
+        .push_str(&format!("主要是 {zh}，{total} 次里失败 {n} 次。"));
+    copy.summary_en.push_str(&format!(
+        " The most affected was {en}, with {n} failures in {total} requests."
+    ));
+}
+
+fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
+    let first = &facts["targets"][0];
+    let (Some(share), Some(model), Some(n), Some(total), Some(count)) = (
+        first["share"].as_str(),
+        first["model"].as_str(),
+        first["failed"].as_u64(),
+        first["eligible"].as_u64(),
+        facts["targetCount"].as_u64(),
+    ) else {
+        return;
+    };
+    let (zh, en) = if n == total {
+        (
+            format!("失败 {n} 次，没有成功过"),
+            format!("all {n} requests"),
+        )
+    } else {
+        (
+            format!("{total} 次里失败 {n} 次"),
+            format!("{n} of {total} requests"),
+        )
+    };
+    let name = format!("Share {share} 的 {model}");
+    if count > 1 {
+        copy.summary_zh =
+            format!("最近 10 分钟，{count} 组 Share 和模型连续失败。其中 {name} {zh}。");
+        copy.summary_en = format!(
+            "In the last 10 minutes, {count} Share and model pairs had repeated failures. For {model} on Share {share}, {en} failed."
+        );
+    } else {
+        copy.summary_zh = format!("最近 10 分钟，{name} {zh}。");
+        copy.summary_en =
+            format!("In the last 10 minutes, {en} for {model} on Share {share} failed.");
+    }
+}
+
 fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let resolved = state == "resolved";
     let kind = match kind {
@@ -369,6 +443,8 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         && let Some(name) = facts["name"].as_str()
     {
         task_summary(&mut copy, name, resolved);
+    } else if kind == "llm_target_failing" {
+        target_summary(&mut copy, facts);
     } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
         copy.title_zh = "LLM 服务失败率偏高".into();
         copy.title_en = "Elevated LLM service failure rate".into();
@@ -405,6 +481,9 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
                         copy.summary_en.push_str(&format!(" {en}: {n}."));
                     }
                 }
+            }
+            if !resolved {
+                append_worst(&mut copy, &facts["worst"], failed);
             }
         }
     } else if kind == "platform_email_failing" {
@@ -629,7 +708,8 @@ impl ComposedNotice {
             action_en,
             facts: if matches!(
                 kind,
-                "token_model_unavailable"
+                "llm_target_failing"
+                    | "token_model_unavailable"
                     | "platform_email_failing"
                     | "router_unexpected_exit"
                     | "router_task_stopped"
@@ -1180,6 +1260,79 @@ mod tests {
         assert!(resolved.summary_zh.contains("重新接收"));
         assert!(resolved.summary_en.contains("accepting"));
         assert!(resolved.action_zh.is_none() && resolved.action_en.is_none());
+    }
+
+    #[test]
+    fn failure_attribution_requires_a_unique_leader_with_at_least_half_the_failures() {
+        let mut facts =
+            json!({"ruleVersion":2, "service":{"failed":6,"succeeded":14,"errorRate":0.3}});
+        let summary = |facts: &serde_json::Value| alert_copy("llm_error_rate", "", "firing", facts);
+        let original = summary(&facts);
+        assert!(!original.summary_zh.contains("Share"));
+        facts["worst"] = json!([{"share":"night-pro","model":"m","failed":3,"eligible":5},
+            {"failed":2},{"failed":1}]);
+        assert_eq!(
+            summary(&facts).summary_zh,
+            format!(
+                "{}主要是 Share night-pro 的 m，5 次里失败 3 次。",
+                original.summary_zh
+            )
+        );
+        let named = facts["worst"][0]["model"].take();
+        facts["worst"][0]["model"] = "-".into();
+        assert_eq!(summary(&facts).summary_zh, original.summary_zh);
+        facts["worst"][0]["model"] = named;
+        facts["worst"][0]["failed"] = 2.into();
+        assert!(
+            summary(&facts)
+                .summary_zh
+                .ends_with("失败分布在多个 Share 或模型。")
+        );
+    }
+
+    #[test]
+    fn target_warnings_show_only_the_leading_pair_and_never_claim_a_fix() {
+        let kind = "llm_target_failing";
+        assert_eq!(
+            notification_kinds::alert_level(kind, "critical"),
+            NoticeLevel::Attention
+        );
+        for (count, total, zh, en) in [
+            (
+                1,
+                12,
+                "最近 10 分钟，Share night-pro 的 gpt-6.3-astra 失败 12 次，没有成功过。",
+                "In the last 10 minutes, all 12 requests for gpt-6.3-astra on Share night-pro failed.",
+            ),
+            (
+                3,
+                13,
+                "最近 10 分钟，3 组 Share 和模型连续失败。其中 Share night-pro 的 gpt-6.3-astra 13 次里失败 12 次。",
+                "In the last 10 minutes, 3 Share and model pairs had repeated failures. For gpt-6.3-astra on Share night-pro, 12 of 13 requests failed.",
+            ),
+        ] {
+            let facts = json!({"targetCount":count, "targets":[{"share":"night-pro",
+                "model":"gpt-6.3-astra","failed":12,"eligible":total}],
+                "buyer":"private", "key":"sk-private", "email":"private@example.test",
+                "error":"private upstream message"});
+            let notice = run_notice(kind, "firing", facts.clone());
+            assert_eq!(notice.summary_zh, zh);
+            assert_eq!(notice.summary_en, en);
+            assert!(notice.action_zh.as_ref().unwrap().contains("指标 → LLM"));
+            assert!(notice.action_en.as_ref().unwrap().contains("Metrics → LLM"));
+            assert!(notice.facts.is_empty());
+            for text in [notice.bark_body(), notice.telegram_markdown()] {
+                assert!(!text.contains("private") && !text.contains("。 "));
+            }
+            let recovery = resolved_notice(kind, json!({"durationSecs":600, "trigger":facts}));
+            assert_eq!(recovery.summary_zh, "不再看到连续失败。");
+            assert_eq!(recovery.summary_en, "We no longer see repeated failures.");
+            assert!(
+                recovery.facts.is_empty()
+                    && recovery.action_zh.is_none()
+                    && recovery.action_en.is_none()
+            );
+        }
     }
 
     #[test]

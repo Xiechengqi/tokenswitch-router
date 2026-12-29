@@ -8,6 +8,7 @@ const MAX_EVENT: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Observer {
+    pub search: search::Count,
     api: Api,
     native: native::State,
     buffer: Vec<u8>,
@@ -290,6 +291,7 @@ impl Observer {
     /// read, even when it is not billable.
     pub fn document(&mut self, data: &[u8]) -> bool {
         if let Ok(v) = serde_json::from_slice::<Value>(data) {
+            self.search.observe(self.api, &v);
             if self.api != Api::Responses {
                 self.native_frame(&v, false);
                 return self.completed() || self.refused;
@@ -333,6 +335,7 @@ impl Observer {
             self.failed = true;
             return;
         };
+        self.search.observe(self.api, &v);
         if self.api != Api::Responses {
             self.native_frame(&v, true);
             return;

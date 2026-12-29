@@ -129,10 +129,15 @@ test("commands show only a mask and copy the full key, or a placeholder on a leg
 test("Token Market explains search refusals and local tools in both languages", () => {
   const zh = marketSearchText((text) => text);
   const en = marketSearchText((_, text) => text);
-  assert.equal(zh.notice, "暂不支持联网搜索。");
-  assert.equal(en.notice, "Web search is currently unavailable.");
+  assert.match(zh.notice, /Key 没有开启联网搜索/);
+  assert.match(en.notice, /Web search is off/);
   assert.match(zh.details, /只为搜索的请求会被拒绝，不收费。其他请求照常执行/);
-  assert.match(en.details, /only search are refused at no charge.*runs as usual/);
+  assert.match(en.details, /search-only requests are declined at no charge/);
+  for (const powershell of [true, false]) {
+    const code = (allowWebSearch: boolean) => setupSteps("codex", { ...target, allowWebSearch, powershell })[0].code;
+    assert.match(code(false), /web_search = "disabled"/);
+    assert.doesNotMatch(code(true), /web_search/);
+  }
 });
 
 test("Token Market commands disable Codex web search above the provider table", () => {

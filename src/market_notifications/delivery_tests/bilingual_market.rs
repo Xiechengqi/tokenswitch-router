@@ -148,9 +148,19 @@ fn market_events_share_bilingual_content_including_old_snapshots() {
             "自定义来源已通过核验",
         ),
         (
+            "token_source_verified",
+            json!({"shareId":"s","share":"夜间","validUntilMs":1800772200000_i64}),
+            "核验已续到 1月24日 06:30（UTC）。正在挂售的模型继续接单",
+        ),
+        (
             "token_source_declined",
             json!({"notificationObjectId":"s","reason":"请核对来源"}),
             "请核对来源",
+        ),
+        (
+            "token_source_declined",
+            json!({"notificationObjectId":"s","reason":"请补充说明","validUntilMs":1800772200000_i64}),
+            "1月24日 06:30（UTC）前照常接单",
         ),
         (
             "token_balance_low",

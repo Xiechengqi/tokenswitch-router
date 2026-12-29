@@ -104,7 +104,13 @@ impl Holds {
     }
 }
 
-pub(crate) fn of(c: &Connection, user: &str, is_owner: bool, ts: i64) -> Result<List, AppError> {
+pub(crate) fn of(
+    c: &Connection,
+    user: &str,
+    owner_market: Option<&str>,
+    ts: i64,
+) -> Result<List, AppError> {
+    let is_owner = owner_market.is_some();
     let mut list = List::default();
     let holds = Holds::read(c)?;
     let active = market_claims::active(c, user)?;
@@ -115,6 +121,13 @@ pub(crate) fn of(c: &Connection, user: &str, is_owner: bool, ts: i64) -> Result<
         if is_owner {
             list.queue("owner_claims", market.name(), market.owner_count(c)?);
         }
+    }
+    if let Some(market) = owner_market {
+        list.queue(
+            "owner_sources",
+            "token",
+            crate::token_market::admission::expiry::owner_count(c, market, ts)?,
+        );
     }
     vouchers(c, user, is_owner, ts, &holds, &mut list)?;
     for (id, client, label) in crate::market_access::pending_requests_tx(c, user)? {
@@ -242,6 +255,6 @@ pub(crate) fn find(
     ts: i64,
     kind: &str,
 ) -> serde_json::Value {
-    let page = of(c, user, owner, ts).unwrap();
+    let page = of(c, user, owner.then_some("token@router.test"), ts).unwrap();
     serde_json::json!(page.items.iter().find(|t| t.kind == kind))
 }

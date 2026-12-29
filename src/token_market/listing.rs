@@ -20,6 +20,7 @@ pub(crate) struct Intent<'a> {
     pub(crate) revision: i64,
     selected: Vec<Selection>,
     preserve: bool,
+    allow_web_search: Option<bool>,
     network: supply::Snapshot,
     pub(crate) fingerprint: String,
 }
@@ -32,6 +33,25 @@ pub(super) struct Listing {
     /// Offers the seller saw and left out: (API, model).
     pub declined: Vec<(String, String)>,
     pub current: bool,
+    pub allow_web_search: bool,
+}
+// Keep pre-search scopes and pending acknowledgements byte-for-byte readable.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Scope {
+    Legacy(Vec<MarketTarget>),
+    Listing {
+        targets: Vec<MarketTarget>,
+        #[serde(rename = "allowWebSearch")]
+        allow: bool,
+    },
+}
+fn scope(targets: &[MarketTarget], allow: Option<bool>) -> Result<String> {
+    if allow == Some(true) {
+        encode(&json!({"targets":targets,"allowWebSearch":true}))
+    } else {
+        encode(&targets)
+    }
 }
 impl Listing {
     pub fn read(c: &Connection, i: &str, s: &ShareDescriptor, market: &str) -> Result<Self> {
@@ -55,11 +75,16 @@ impl Listing {
                     && consent.is_some()
                     && x.consent == consent
             });
+        let (targets, allow_web_search) = match decode(&raw)? {
+            Scope::Legacy(t) => (t, false),
+            Scope::Listing { targets, allow } => (targets, allow),
+        };
         Ok(Self {
             seller,
             applied,
             current,
-            targets: decode(&raw)?,
+            targets,
+            allow_web_search,
             declined: decode(&declined)?,
         })
     }
@@ -127,15 +152,21 @@ impl<'a> Intent<'a> {
         network: supply::Snapshot,
         selected: Vec<Selection>,
         preserve: bool,
+        allow_web_search: Option<bool>,
         revision: i64,
         hours: Option<schedule::Edit>,
     ) -> Result<Self> {
-        let fingerprint = hash(encode(&(revision, preserve, &selected))?);
+        let fingerprint = if let Some(allow) = allow_web_search {
+            hash(encode(&(revision, preserve, &selected, allow))?)
+        } else {
+            hash(encode(&(revision, preserve, &selected))?)
+        };
         Ok(Self {
             user,
             network,
             selected,
             preserve,
+            allow_web_search,
             revision,
             hours,
             fingerprint,
@@ -154,7 +185,7 @@ pub(crate) fn stage(
     share: &str,
     op: &str,
     ctx: &Intent<'_>,
-) -> Result<Vec<MarketTarget>> {
+) -> Result<(Vec<MarketTarget>, Option<bool>)> {
     let market = &**store.market_email;
     let ts = now();
     crate::market_finance_auth::require_live_session_tx(c, ctx.user, &time(ts)?)?;
@@ -178,8 +209,15 @@ pub(crate) fn stage(
     // temporarily disabled combinations. It cannot create a new scope or
     // revive a withdrawn, expired or rebound listing.
     let mut declined = Vec::new();
+    let prior = Listing::read(c, i, s, market)?;
+    let previous = prior.current && prior.allow_web_search;
+    let allow = if ctx.preserve {
+        previous
+    } else {
+        ctx.allow_web_search.unwrap_or(previous)
+    };
+    let mut supported = false;
     let mut targets = if ctx.preserve {
-        let prior = Listing::read(c, i, s, market)?;
         if !prior.current
             || prior.targets.is_empty()
             || s.free_access
@@ -223,6 +261,9 @@ pub(crate) fn stage(
             return Err(changed());
         }
         let view = supply::evaluate(c, store, &ctx.network, &items, &p, ts, supply::View::Manage)?;
+        supported |= view.rows.iter().any(|r| {
+            r["eligible"] == true && r["supplier"] == *supplier && r["searchReason"].is_null()
+        });
         let valid = view
             .rows
             .iter()
@@ -242,6 +283,10 @@ pub(crate) fn stage(
             follow: choice.follow,
         });
     }
+    if allow && !ctx.preserve && !supported && !previous {
+        return Err(changed());
+    }
+    let search = allow.then_some(true);
     if targets.iter().any(|t| t.follow) && !ctx.preserve {
         declined = left_out(c, store, &ctx.network, &items, &products, &targets, ts)?;
     }
@@ -252,7 +297,7 @@ pub(crate) fn stage(
         params![share, ts],
     )?;
     c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,declined,created_ms)
- VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![op,share,i,ctx.user.email,ctx.user.user_id,market,s.capacity_pool_id,encode(&targets)?,encode(&declined)?,ts])?;
+ VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![op,share,i,ctx.user.email,ctx.user.user_id,market,s.capacity_pool_id,scope(&targets,search)?,encode(&declined)?,ts])?;
     audit(
         c,
         &ctx.user.user_id,
@@ -261,7 +306,7 @@ pub(crate) fn stage(
         json!({"operation":op,"targets":targets.len(),"revision":ctx.revision}),
         ts,
     )?;
-    Ok(targets)
+    Ok((targets, search))
 }
 /// What a "follow new models" choice does not include: every offer this Share
 /// could already sell through the same API that the seller did not tick.
@@ -335,7 +380,7 @@ pub(crate) fn acknowledge(c: &Connection, edit: &ShareEditView, market: &str) ->
         params![s.share_id, edit.id, ts],
     )?;
     if c.execute("UPDATE token_market_listings SET grant_revision=?2,applied_ms=?3,consent=?10,expires_ms=?11 WHERE operation=?1 AND share_id=?4 AND installation=?5 AND owner=?6 AND market=?7 AND pool=?8 AND scope=?9 AND retired_ms IS NULL AND applied_ms IS NULL",
- params![edit.id,g.revision,ts,s.share_id,i,s.owner_email,market,s.capacity_pool_id,encode(&ctx.market_targets)?,consent,g.policy.expires_at])?==1{
+ params![edit.id,g.revision,ts,s.share_id,i,s.owner_email,market,s.capacity_pool_id,scope(&ctx.market_targets,ctx.market_web_search)?,consent,g.policy.expires_at])?==1{
     audit(c,&edit.created_by_email,"listing_confirmed",&s.share_id,json!({"operation":edit.id,"revision":g.revision}),ts)?;
  }
     Ok(())

@@ -64,6 +64,9 @@ impl Input {
         obs: &delivery::Observer,
         ts: i64,
     ) -> Result<()> {
+        if a.offer.search.is_some() && obs.search.value() > 0 {
+            return Ok(());
+        }
         // PDF input is too uncertain for seller comparisons. Keep just the
         // receipt's counts on this attempt, outside usage_observations.
         if self.pdf {

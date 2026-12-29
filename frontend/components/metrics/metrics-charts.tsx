@@ -4,7 +4,7 @@ import { Card } from "@heroui/react";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { compactNumber, fixed } from "@/lib/utils";
-import { type ChartSeries, polylineSegments } from "./metrics-utils";
+import { type ChartSeries, chartShowsDate, formatChartTime, polylineSegments } from "./metrics-utils";
 
 const WIDTH = 600;
 const HEIGHT = 192;
@@ -16,6 +16,28 @@ export type ChartState =
   | "no-data"
   | "no-traffic"
   | "ready";
+
+function TimeAxis({ timestamps, range, locale, inset }: {
+  timestamps: number[];
+  range?: string;
+  locale: string;
+  inset: "pl-12" | "pl-16";
+}) {
+  if (timestamps.length < 2) return null;
+  return (
+    <div className={`@container mt-1 flex justify-between gap-2 text-[11px] tabular-nums text-muted-foreground ${inset}`}>
+      {[0, 1, 2, 3].map((tick) => {
+        const index = Math.round(tick * (timestamps.length - 1) / 3);
+        const hideOnNarrow = chartShowsDate(range) && (tick === 1 || tick === 2);
+        return (
+          <span key={tick} className={hideOnNarrow ? "hidden @md:inline" : undefined}>
+            {formatChartTime(timestamps[index], locale, range)}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
 
 /**
  * The chart treats "no data" as a first-class state. Callers pass the source
@@ -29,6 +51,7 @@ export function ResourceTrendChart({
   title,
   series,
   timestamps,
+  range,
   maxMode = "percent",
   zeroIsData = false,
   unit,
@@ -38,6 +61,7 @@ export function ResourceTrendChart({
   title: string;
   series: ChartSeries[];
   timestamps: number[];
+  range?: string;
   maxMode?: "percent" | "auto";
   zeroIsData?: boolean;
   unit?: string;
@@ -80,18 +104,6 @@ export function ResourceTrendChart({
       })),
     [visibleSeries, max],
   );
-
-  const xLabels = React.useMemo(() => {
-    if (timestamps.length < 2) return [];
-    const last = timestamps.length - 1;
-    return [0, 1 / 3, 2 / 3, 1].map((frac) => {
-      const idx = Math.round(frac * last);
-      return new Date(timestamps[idx] * 1000).toLocaleTimeString(locale, {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-    });
-  }, [locale, timestamps]);
 
   React.useEffect(
     () => () => {
@@ -220,7 +232,7 @@ export function ResourceTrendChart({
                     style={flip ? { right: `${100 - hoverPct}%` } : { left: `${hoverPct}%` }}
                   >
                     <p className="font-medium">
-                      {new Date(timestamps[hover] * 1000).toLocaleTimeString(locale)}
+                      {formatChartTime(timestamps[hover], locale, range, true)}
                     </p>
                     {series.map((item) => (
                       <p
@@ -235,11 +247,7 @@ export function ResourceTrendChart({
                 ) : null}
               </div>
             </div>
-            <div className="mt-1 flex justify-between pl-12 text-[11px] text-muted-foreground">
-              {xLabels.map((label, index) => (
-                <span key={`${label}-${index}`}>{label}</span>
-              ))}
-            </div>
+            <TimeAxis timestamps={timestamps} range={range} locale={locale} inset="pl-12" />
           </>
         )}
       </Card.Content>
@@ -251,11 +259,13 @@ export function ClockOffsetChart({
   title,
   values,
   timestamps,
+  range,
   state = "ready",
 }: {
   title: string;
   values: Array<number | null | undefined>;
   timestamps: number[];
+  range?: string;
   state?: ChartState;
 }) {
   const { locale, t } = useLocaleText();
@@ -271,15 +281,6 @@ export function ClockOffsetChart({
   const zeroY = signedY(0, min, max);
   const path = signedPath(values, min, max);
   const lastIndex = timestamps.length - 1;
-  const xLabels = lastIndex < 1
-    ? []
-    : [0, 1 / 3, 2 / 3, 1].map((fraction) => {
-        const index = Math.round(lastIndex * fraction);
-        return new Date(timestamps[index] * 1000).toLocaleTimeString(locale, {
-          hour: "2-digit",
-          minute: "2-digit",
-        });
-      });
   const hoverPct = hover === null ? 0 : (hover / Math.max(lastIndex, 1)) * 100;
   const description =
     resolvedState === "ready"
@@ -368,7 +369,7 @@ export function ClockOffsetChart({
                     style={hoverPct > 60 ? { right: `${100 - hoverPct}%` } : { left: `${hoverPct}%` }}
                   >
                     <p className="font-medium">
-                      {new Date(timestamps[hover] * 1000).toLocaleTimeString(locale)}
+                      {formatChartTime(timestamps[hover], locale, range, true)}
                     </p>
                     <p className="mt-1 text-red-600">
                       {t("metrics.clock.offset")}: {formatClockOffset(values[hover])}
@@ -377,11 +378,7 @@ export function ClockOffsetChart({
                 ) : null}
               </div>
             </div>
-            <div className="mt-1 flex justify-between pl-16 text-[11px] text-muted-foreground">
-              {xLabels.map((label, index) => (
-                <span key={`${label}-${index}`}>{label}</span>
-              ))}
-            </div>
+            <TimeAxis timestamps={timestamps} range={range} locale={locale} inset="pl-16" />
           </>
         )}
       </Card.Content>

@@ -38,7 +38,7 @@ fn support(c: &Connection, id: &str) {
     )
     .unwrap();
     c.execute(
-        "INSERT INTO installation_value_capabilities VALUES('client-a',1,1)",
+        "INSERT INTO installation_value_capabilities(installation_id,resources,updated_at_ms) VALUES('client-a',1,1)",
         [],
     )
     .unwrap();

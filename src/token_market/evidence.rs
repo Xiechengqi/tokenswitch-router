@@ -260,6 +260,7 @@ pub(super) fn deliver(
         params![a.order],
         |r| r.get(0),
     )?;
+    obs.search.record(c, a)?;
     let mut fact = terminal(obs, &a.model)?;
     let metered: bool = c.query_row(
         "SELECT coalesce(json_extract(permit_source,'$.metered'),0) FROM token_market_attempts WHERE id=?1",
@@ -546,10 +547,11 @@ fn late(c: &Connection, id: &str, ts: i64) -> Result<()> {
     // A compatible TTL refinement is useful metadata. Protect a possible
     // overcharge if it reprices below the amount actually paid.
     let price: pricing::Terms = decode(&terms)?;
+    let searches = search::count(c, id)?;
     let changed = all.tokens != Some(decode(&raw)?)
         && all.tokens.is_none_or(|v| {
             price
-                .units(&v, carry)
+                .with_search(&v, carry, searches)
                 .ok()
                 .is_none_or(|(due, _)| due < paid)
         });

@@ -3,6 +3,7 @@ import { UsageLine } from "../usage-comparison";
 
 import * as React from "react";
 import { KeyRound } from "lucide-react";
+import { searchText } from "./search";
 import { billOf, microsOf, microsText } from "./bill";
 import { listPriceText } from "./pricing";
 import { heading, money, muted, Provider, useWords, type Order } from "./common";
@@ -23,6 +24,7 @@ export function BillTable({
   const w = useWords();
   const labels = names(w);
   const bill = billOf(o);
+  const search = searchText(w, o);
   const due = BigInt(o.dueUnits);
   const paid = BigInt(o.paidUnits);
   // The rows in millionths, so that what is printed adds up.
@@ -66,6 +68,7 @@ export function BillTable({
           )}
         </span>
       </div>
+      {search && !o.searchCount && <p className={muted}>{search}</p>}
       {bill || due > 0n ? (
         <div className="overflow-hidden rounded-xl border border-slate-300">
           <table className="w-full text-xs tabular-nums text-slate-700">
@@ -88,7 +91,14 @@ export function BillTable({
                   </tr>
                 </thead>
                 <tbody>
-                  {bill.lines.map((line) => (
+                  {bill.lines.map((line) => line.field === "webSearch" ? (
+                    <tr key={line.field} className="border-t border-slate-200">
+                      <th scope="row" colSpan={4} className="px-3 py-2 text-right font-normal">
+                        <span className="float-left">{line.rate}{w("/次", " per search")}</span>
+                        <span className="text-slate-900">{search} · {microsText(line.amount)}</span>
+                      </th>
+                    </tr>
+                  ) : (
                     <tr key={line.field} className="border-t border-slate-200">
                       <th scope="row" className="py-2 pl-3 text-left font-normal">
                         {labels[line.field]}
