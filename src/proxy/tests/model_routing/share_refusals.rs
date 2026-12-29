@@ -306,6 +306,7 @@ async fn successful_and_unrelated_upstream_responses_need_no_refusal_queries_or_
     let _locked = f.state.store.conn.lock().await;
     for (status, code, sent) in [
         (200, "value_quota_exhausted", "0"),
+        (400, "other", "1"),
         (403, "other", "0"),
         (403, "value_quota_exhausted", "1"),
         (429, "value_quota_exhausted", "0"),
@@ -473,5 +474,58 @@ async fn unknown_browser_addresses_and_head_or_options_keep_the_old_response() {
                 .as_ref(),
             b"unregistered-subdomain"
         );
+    }
+}
+
+#[tokio::test]
+async fn old_client_history_refusal_is_private_and_neutral() {
+    use crate::route_breaker::BreakerOutcome::Neutral;
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    for (lang, header, text) in [
+        (
+            "zh",
+            false,
+            "请新开一段对话。卖家升级 Client 后不会再出现。",
+        ),
+        ("en", true, "Start a new conversation."),
+        ("", false, "Another account"),
+    ] {
+        let (parts, _) = request(&f, "/v1/responses", ID, lang).into_parts();
+        let code = "invalid_encrypted_content";
+        let mut r = Response::new(Body::from(if header {
+            "private error".into()
+        } else {
+            json!({"error":{"code":code,"message":"private error"}}).to_string()
+        }));
+        *r.status_mut() = StatusCode::BAD_REQUEST;
+        if header {
+            r.headers_mut()
+                .insert("x-tokenswitch-error-code", code.parse().unwrap());
+        }
+        let r = overflow::client(
+            &f.state,
+            &parts,
+            r,
+            (Some(ID), Some("buyer"), Some("user@example.org")),
+            true,
+        )
+        .await;
+        assert!(!overflow::refused(r.status(), r.headers()));
+        assert!(!model_route_status_is_failoverable(r.status()));
+        assert!(matches!(
+            model_route_breaker_outcomes(r.status(), true, false, None),
+            (Neutral, Neutral)
+        ));
+        let r = refusals::finish(&f.state, PEER, r).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.headers()["x-should-retry"], "false");
+        let v = payload(r).await;
+        assert_eq!(v["error"]["code"], code);
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(text));
+        if lang.is_empty() {
+            assert!(msg.contains("请新开一段对话"));
+        }
+        assert!(!v.to_string().contains("private"));
     }
 }

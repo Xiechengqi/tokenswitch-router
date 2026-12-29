@@ -9604,17 +9604,20 @@ fn persist_stream_error_snapshot(
     if !ctx.should_capture() {
         return;
     }
-    let (body_text, body_truncated, body_capture_reason) = if ctx.is_event_stream {
-        (String::new(), false, "sse_not_buffered")
-    } else if capture_failed {
-        let (text, truncated) = truncate_error_snapshot_body(captured);
-        (text, truncated, "read_failed")
-    } else if captured.is_empty() {
-        (String::new(), false, "empty_body")
-    } else {
-        let (text, truncated) = truncate_error_snapshot_body(captured);
-        (text, truncated, "buffered")
-    };
+    let (body_text, body_truncated, body_capture_reason) =
+        if ctx.status_code == 400 && refusals::rejected_history(captured) {
+            (String::new(), false, "invalid_encrypted_content")
+        } else if ctx.is_event_stream {
+            (String::new(), false, "sse_not_buffered")
+        } else if capture_failed {
+            let (text, truncated) = truncate_error_snapshot_body(captured);
+            (text, truncated, "read_failed")
+        } else if captured.is_empty() {
+            (String::new(), false, "empty_body")
+        } else {
+            let (text, truncated) = truncate_error_snapshot_body(captured);
+            (text, truncated, "buffered")
+        };
     spawn_share_error_snapshot(
         ctx.store,
         NewShareRequestErrorSnapshot {
