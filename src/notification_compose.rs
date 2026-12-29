@@ -123,6 +123,11 @@ fn reminder_summary(copy: &mut AlertCopy, secs: u64, open_count: Option<u64>) {
 
 fn recovery_summary(copy: &mut AlertCopy, kind: &str, duration: Option<u64>) {
     match kind {
+        "token_model_unavailable" => {
+            copy.summary_zh = "买家请求不再因为没有卖家被拒。".into();
+            copy.summary_en = "Requests are no longer being refused for lack of a seller.".into();
+            return;
+        }
         "llm_error_rate" | "ssh_emfile" => {
             if copy.summary_zh.is_empty() {
                 copy.summary_zh = "告警触发条件已解除。".into();
@@ -215,6 +220,24 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
                 }
             }
         }
+    } else if kind == "token_model_unavailable"
+        && let (Some(model), Some(count), Some(refused)) = (
+            facts["models"][0]["model"].as_str(),
+            facts["modelCount"].as_u64(),
+            facts["refused"].as_u64(),
+        )
+    {
+        let (zh, en) = if count > 1 {
+            (
+                format!("{model} 等 {count} 个模型"),
+                format!("{count} models including {model}"),
+            )
+        } else {
+            (format!("{model} "), model.to_owned())
+        };
+        copy.summary_zh = format!("最近 10 分钟，{zh}有 {refused} 次请求没有卖家可接。");
+        copy.summary_en =
+            format!("In the last 10 minutes, no seller could take {refused} requests for {en}.");
     } else if kind == "ssh_emfile" {
         (copy.summary_zh, copy.summary_en) = ssh_fd_summary(facts, resolved);
     } else if kind == "llm_error_rate" {
@@ -387,7 +410,9 @@ impl ComposedNotice {
             action_en: actionable
                 .and_then(|e| e.copy.action_en)
                 .map(str::to_string),
-            facts: if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
+            facts: if kind == "token_model_unavailable" {
+                Vec::new()
+            } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
                 let service = &facts["service"];
                 let mut rows = Vec::new();
                 if let Some(rpm) = facts["rpm"].as_f64() {
@@ -776,6 +801,60 @@ mod tests {
             "japan".into(),
             "router.example.com".into(),
         )
+    }
+
+    #[test]
+    fn supply_warnings_name_the_leading_model_and_omit_raw_facts_and_recovery_advice() {
+        let kind = "token_model_unavailable";
+        assert_eq!(
+            notification_kinds::alert_level(kind, "critical"),
+            NoticeLevel::Attention
+        );
+        for (count, refused, zh, en) in [
+            (
+                1,
+                35,
+                "最近 10 分钟，gpt-6.3-astra 有 35 次请求没有卖家可接。",
+                "In the last 10 minutes, no seller could take 35 requests for gpt-6.3-astra.",
+            ),
+            (
+                3,
+                60,
+                "最近 10 分钟，gpt-6.3-astra 等 3 个模型有 60 次请求没有卖家可接。",
+                "In the last 10 minutes, no seller could take 60 requests for 3 models including gpt-6.3-astra.",
+            ),
+        ] {
+            let facts = json!({"windowSeconds":600,"refused":refused,"modelCount":count,
+                "models":[{"model":"gpt-6.3-astra","reason":"account_unavailable"}]});
+            let notice = ComposedNotice::for_alert(
+                kind,
+                "",
+                "firing",
+                &facts,
+                String::new(),
+                0,
+                String::new(),
+                String::new(),
+            );
+            assert_eq!(notice.title_zh, "有模型买不到");
+            assert_eq!(notice.title_en, "A model has no available seller");
+            assert_eq!(notice.summary_zh, zh);
+            assert_eq!(notice.summary_en, en);
+            assert!(notice.action_zh.unwrap().contains("管理 → 路由"));
+            assert!(notice.action_en.unwrap().contains("Manage → Routes"));
+            assert!(notice.facts.is_empty());
+            let resolved = resolved_notice(kind, json!({"durationSecs":960,"trigger":facts}));
+            assert_eq!(resolved.summary_zh, "买家请求不再因为没有卖家被拒。");
+            assert_eq!(
+                resolved.summary_en,
+                "Requests are no longer being refused for lack of a seller."
+            );
+            assert!(
+                resolved.action_zh.is_none()
+                    && resolved.action_en.is_none()
+                    && resolved.facts.is_empty()
+            );
+        }
     }
 
     #[test]

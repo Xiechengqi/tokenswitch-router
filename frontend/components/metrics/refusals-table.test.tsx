@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { messages, type AppLocale } from "@/lib/i18n-all";
+import type { LlmRefusalsResponse } from "@/lib/types";
+import { formatDateTime } from "@/lib/utils";
+import { RefusalsTable } from "./refusals-table";
+
+const row = {
+  model: "gpt-6.3-astra", unavailable: 55, busy: 10, limited: 4, admitted: 8,
+  reason: "suspended", lastAtMs: 1_798_309_380_000,
+};
+
+function render(locale: AppLocale, items: LlmRefusalsResponse["items"]) {
+  return renderToStaticMarkup(
+    <RefusalsTable items={items} locale={locale} t={(key) => messages[locale][key]} />,
+  );
+}
+
+for (const locale of ["zh-CN", "en"] as const) {
+  const zh = locale === "zh-CN";
+
+  test(`refusals show separate counts, a translated reason and the routes link in ${locale}`, () => {
+    const html = render(locale, [row]);
+    assert.match(html, /gpt-6\.3-astra.*>55<.*>10<.*>4<.*>8</);
+    assert.match(html, zh ? /没有卖家.*卖家全忙.*买家自己的限制.*接成的单数.*已暂停接单/ : /No seller.*All sellers busy.*Buyer limits.*Orders accepted.*Orders suspended/);
+    assert.ok(html.includes(formatDateTime(row.lastAtMs, locale)));
+    assert.match(html, zh ? /这些请求没有建单，不计入上面的失败率。/ : /excluded from the failure rate above/);
+    assert.ok(html.includes('href="/token-market/?view=manage&amp;tab=routes"'));
+    assert.match(html, /overflow-x-auto/);
+    assert.doesNotMatch(html, />suspended</);
+  });
+
+  test(`empty refusals show the range-specific message in ${locale}`, () => {
+    const html = render(locale, []);
+    assert.match(html, zh ? /这段时间没有被拒的请求。/ : /No requests were refused during this period\./);
+    assert.doesNotMatch(html, /gpt-6\.3-astra/);
+  });
+
+  test(`refusal reasons never expose unknown codes in ${locale}`, () => {
+    const html = render(locale, ["account_busy", "not_listed", "new_unknown_reason"].map(
+      (reason, i) => ({ ...row, model: `model-${i}`, reason }),
+    ));
+    assert.match(html, zh ? /账号池并发已满.*暂无挂售.*其他/ : /Account at capacity.*No listings.*Other/);
+    assert.doesNotMatch(html, /new_unknown_reason|account_busy|not_listed/);
+  });
+}
