@@ -318,9 +318,20 @@ fn voucher_roles_and_deadlines_use_only_confirmed_facts() {
         for role in ["buyer", "seller", "handler"] {
             let p = json!({"role":role,"action":action,"orderId":"o/1","quantity":2,"faceMinor":1000,
                 "payMinor":1234,"currency":"USD","dueAt":AT,"minutes":9,"deliveredBy":"seller",
-                "instructions":"PRIVATE_PAY","evidence":"PRIVATE_PROOF","note":"PRIVATE_ORDER","transferNote":"PRIVATE_TRANSFER"});
+                "instructions":"PRIVATE_PAY","evidence":"PRIVATE_PROOF","note":"PRIVATE_ORDER","transferNote":"PRIVATE_TRANSFER",
+                "question":"PRIVATE_QUESTION","appeal":"PRIVATE_APPEAL","reason":"PRIVATE_REASON","email":"buyer@evil.example"});
             let text = check("voucher_order_updated", p);
             assert!(text.contains("o%2F1"));
+            if action == "asked" {
+                assert!(text.contains("处理人有问题要你回答") && text.contains("question for you"));
+            }
+            if action == "disputed" && role != "handler" {
+                assert_eq!(text.matches("2026-10-25 12:00 UTC").count(), 1);
+                assert!(text.contains("截止时间后") && text.contains("After the deadline"));
+            }
+            if action == "appealed" && role == "handler" {
+                assert!(text.contains("买家申诉") && text.contains("Buyer appeal"));
+            }
             if role == "seller" && action == "paid" {
                 assert_eq!(text.matches("$12.34").count(), 1);
                 assert_eq!(text.matches("2026-10-25 12:00 UTC").count(), 1);

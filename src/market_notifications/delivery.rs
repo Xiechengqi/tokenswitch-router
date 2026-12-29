@@ -56,7 +56,8 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             ("reminder", "seller") => Some("voucher_delivery_reminder"),
             ("delivered", _) => Some("voucher_delivery"),
             ("disputed" | "escalated" | "late", _) => Some("voucher_review"),
-            ("falsePayment" | "clearRestriction" | "returned" | "lateClosed", _) => {
+            ("asked", "buyer" | "seller") | ("appealed", "handler") => Some("voucher_review"),
+            ("falsePayment" | "clearRestriction" | "returned" | "lateClosed" | "upheld", _) => {
                 Some("voucher_decision")
             }
             _ => None,

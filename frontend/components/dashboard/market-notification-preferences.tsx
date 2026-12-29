@@ -1,25 +1,23 @@
 "use client";
 
-/* "Wallet & trading" notification preferences. Mandatory kinds (security,
- * money movement, contract state) are always on and shown locked.
- */
-
 import * as React from "react";
-import { Lock } from "lucide-react";
-import { InfoHint } from "@/components/common/info-hint";
+import { ChevronRight, Lock } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { WalletSectionLabel } from "@/components/market/wallet-primitives";
-import {
-  getMarketNotificationPreferences,
-  updateMarketNotificationPreferences,
-  type MarketNotificationPreference,
-} from "@/lib/market-wallet-api";
+import type { MessageKey } from "@/lib/i18n";
+import { getMarketNotificationPreferences, type MarketNotificationPreference as Preference } from "@/lib/market-wallet-api";
+import { groupPreferences, groupState, savePreferences } from "@/lib/notification-preferences";
 import { notificationTypeKey } from "@/lib/user-notifications";
 import { cn } from "@/lib/utils";
 
+type PreferenceActions = {
+  t: ReturnType<typeof useLocaleText>["t"];
+  savingKind: string | null;
+  toggle: (items: Preference[]) => void;
+};
+
 export function MarketNotificationPreferences() {
   const { t } = useLocaleText();
-  const [items, setItems] = React.useState<MarketNotificationPreference[] | null>(null);
+  const [items, setItems] = React.useState<Preference[] | null>(null);
   const [savingKind, setSavingKind] = React.useState<string | null>(null);
   const [error, setError] = React.useState("");
   const [status, setStatus] = React.useState("");
@@ -32,64 +30,130 @@ export function MarketNotificationPreferences() {
     return () => { active = false; };
   }, []);
 
-  const toggle = async (item: MarketNotificationPreference) => {
-    if (item.mandatory || item.inAppOnly || savingKind) return;
-    const enabled = !item.enabled;
-    setSavingKind(item.eventKind);
+  const toggle = async (selection: Preference[]) => {
+    if (!items || savingKind || !selection.length) return;
+    setSavingKind(selection[0].eventKind);
     setError("");
     setStatus("");
-    setItems((current) => current?.map((entry) => entry.eventKind === item.eventKind ? { ...entry, enabled } : entry) ?? current);
     try {
-      setItems(await updateMarketNotificationPreferences([{ eventKind: item.eventKind, enabled }]));
+      await savePreferences(items, selection, setItems);
       setStatus(t("marketNotifications.preferenceSaved"));
     } catch (cause) {
-      setItems((current) => current?.map((entry) => entry.eventKind === item.eventKind ? { ...entry, enabled: item.enabled } : entry) ?? current);
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setSavingKind(null);
     }
   };
 
-  const optional = items?.filter((item) => !item.mandatory) ?? [];
-  const mandatory = items?.filter((item) => item.mandatory) ?? [];
+  return <MarketNotificationPreferencePanel items={items} savingKind={savingKind} toggle={toggle} t={t} error={error} status={status} />;
+}
 
-  const rows = (entries: MarketNotificationPreference[]) => (
-    <MarketNotificationPreferenceRows items={entries} savingKind={savingKind} toggle={toggle} t={t} />
-  );
-
+export function MarketNotificationPreferencePanel({ items, error, status, ...actions }: PreferenceActions & {
+  items: Preference[] | null;
+  error: string;
+  status: string;
+}) {
+  const { t } = actions;
+  const { groups, always } = groupPreferences(items ?? []);
   return (
     <section className="grid gap-3 rounded-xl border border-border bg-card p-4 sm:p-5" aria-labelledby="market-notification-prefs-title">
-      <div className="grid gap-2">
-        <WalletSectionLabel>{t("marketNotifications.sectionLabel")}</WalletSectionLabel>
-        <div className="flex min-w-0 items-center gap-1">
-          <h3 id="market-notification-prefs-title" className="text-sm font-semibold text-foreground">{t("marketNotifications.preferencesTitle")}</h3>
-          <InfoHint>{t("marketNotifications.preferencesHint")}</InfoHint>
-        </div>
+      <div className="grid gap-1">
+        <h3 id="market-notification-prefs-title" className="text-sm font-semibold text-foreground">{t("marketNotifications.preferencesTitle")}</h3>
+        <p className="text-xs leading-5 text-slate-600">{t("marketNotifications.preferencesHint")}</p>
       </div>
       {error ? <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p> : null}
       <p className="sr-only" aria-live="polite">{status}</p>
       {!items && !error ? <p className="text-sm text-muted-foreground">{t("common.loading")}</p> : null}
       {items ? (
-        <div className="grid gap-4 md:grid-cols-2">
-          <div>
-            <h4 className="font-mono text-[0.68rem] uppercase tracking-[0.15em] text-muted-foreground">{t("marketNotifications.optional")}</h4>
-            <ul className="mt-1 divide-y divide-border">{rows(optional)}</ul>
-          </div>
-          <div>
-            <h4 className="font-mono text-[0.68rem] uppercase tracking-[0.15em] text-muted-foreground">{t("marketNotifications.mandatory")}</h4>
-            <ul className="mt-1 divide-y divide-border">{rows(mandatory)}</ul>
-            <p id="market-notification-mandatory-note" className="mt-2 text-xs text-muted-foreground">{t("marketNotifications.mandatoryNote")}</p>
-          </div>
+        <div className="min-w-0 divide-y divide-border">
+          {groups.map((group) => <PreferenceGroup key={group.id} {...group} {...actions} />)}
+          {always.length ? <PreferenceGroup id="always" items={always} {...actions} /> : null}
         </div>
       ) : null}
     </section>
   );
 }
 
+function PreferenceGroup({ id, bell, items, savingKind, toggle, t }: PreferenceActions & {
+  id: string;
+  bell?: boolean;
+  items: Preference[];
+}) {
+  const [open, setOpen] = React.useState(false);
+  const panelId = `market-notification-group-${id}`;
+  const always = id === "always";
+  const name = always ? t("marketNotifications.mandatory") : t(`marketNotifications.group.${id}` as MessageKey);
+  const description = always || id === "other" ? "" : t(`marketNotifications.group.${id}.description` as MessageKey);
+  const { enabled, off } = groupState(items);
+  return (
+    <div>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={panelId}
+          onClick={() => setOpen(!open)}
+          className="flex min-h-11 min-w-0 flex-1 items-start gap-1.5 rounded-lg px-1 py-2.5 text-left hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <ChevronRight aria-hidden="true" className={cn("mt-0.5 size-4 shrink-0 text-slate-500 transition-transform motion-reduce:transition-none", open && "rotate-90")} />
+          <span className="grid min-w-0 gap-0.5">
+            <span className="text-sm font-semibold">
+              {name}{always ? <span className="ml-1.5 tabular-nums text-slate-500">{items.length}</span> : null}
+            </span>
+            {description ? (
+              <span className="text-xs leading-5 text-slate-600">
+                {bell === false ? t("marketNotifications.bellOff", { description }) : description}
+              </span>
+            ) : null}
+            {!always && enabled && off > 0 ? (
+              <span className="text-xs tabular-nums text-slate-600">{t("marketNotifications.groupOff", { off, total: items.length })}</span>
+            ) : null}
+          </span>
+        </button>
+        {!always ? <PreferenceSwitch name={name} enabled={enabled} saving={savingKind !== null} toggle={() => toggle(items)} /> : null}
+      </div>
+      <div id={panelId} hidden={!open} className="pb-2 pl-5">
+        {id === "outage" ? <p className="text-xs leading-5 text-slate-600">{t("marketNotifications.outageNote")}</p> : null}
+        {always ? <p id="market-notification-mandatory-note" className="text-xs leading-5 text-slate-600">{t("marketNotifications.mandatoryNote")}</p> : null}
+        <ul className="divide-y divide-border">
+          <MarketNotificationPreferenceRows items={items} savingKind={savingKind} toggle={(item) => toggle([item])} t={t} />
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+/** Never `disabled` while saving: that would drop keyboard focus. The caller ignores the change. */
+function PreferenceSwitch({ id, name, enabled, saving, toggle }: {
+  id?: string;
+  name?: string;
+  enabled: boolean;
+  saving: boolean;
+  toggle: () => void;
+}) {
+  return (
+    <span className="relative inline-flex size-11 shrink-0 items-center justify-center rounded-lg has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring">
+      <input
+        id={id}
+        type="checkbox"
+        role="switch"
+        aria-label={name}
+        aria-checked={enabled}
+        checked={enabled}
+        aria-disabled={saving || undefined}
+        onChange={toggle}
+        className="peer absolute inset-0 z-10 size-full cursor-pointer opacity-0 aria-disabled:cursor-wait"
+      />
+      <span aria-hidden="true" className="pointer-events-none relative h-6 w-10 rounded-full bg-slate-300 transition-colors duration-200 peer-checked:bg-gradient-to-r peer-checked:from-[#0052FF] peer-checked:to-[#4D7CFF] motion-reduce:transition-none" />
+      <span aria-hidden="true" className="pointer-events-none absolute left-[0.4375rem] size-5 rounded-full bg-white shadow-sm transition-transform duration-200 peer-checked:translate-x-4 motion-reduce:transition-none" />
+    </span>
+  );
+}
+
 export function MarketNotificationPreferenceRows({ items, savingKind, toggle, t }: {
-  items: MarketNotificationPreference[];
+  items: Preference[];
   savingKind: string | null;
-  toggle: (item: MarketNotificationPreference) => void;
+  toggle: (item: Preference) => void;
   t: ReturnType<typeof useLocaleText>["t"];
 }) {
   return items.map((item) => {
@@ -100,7 +164,7 @@ export function MarketNotificationPreferenceRows({ items, savingKind, toggle, t 
         {item.inAppOnly ? (
           <span className="min-w-0 text-sm text-foreground">{t(label)}</span>
         ) : (
-          <label htmlFor={id} className={cn("min-w-0 text-sm", item.mandatory ? "text-muted-foreground" : "cursor-pointer text-foreground")}>
+          <label htmlFor={id} className={cn("min-w-0 text-sm", item.mandatory ? "text-muted-foreground" : "flex min-h-11 cursor-pointer items-center text-foreground")}>
             {t(label)}
           </label>
         )}
@@ -112,20 +176,7 @@ export function MarketNotificationPreferenceRows({ items, savingKind, toggle, t 
             <input id={id} type="checkbox" checked readOnly disabled className="sr-only" aria-describedby="market-notification-mandatory-note" />
           </span>
         ) : (
-          <span className="relative inline-flex size-11 items-center justify-center">
-            <input
-              id={id}
-              type="checkbox"
-              role="switch"
-              aria-checked={item.enabled}
-              checked={item.enabled}
-              disabled={savingKind === item.eventKind}
-              onChange={() => void toggle(item)}
-              className="peer absolute inset-0 z-10 cursor-pointer opacity-0 disabled:cursor-wait"
-            />
-            <span aria-hidden="true" className="pointer-events-none relative h-6 w-10 rounded-full bg-slate-300 transition-colors duration-200 peer-checked:bg-gradient-to-r peer-checked:from-[#0052FF] peer-checked:to-[#4D7CFF] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-ring peer-disabled:opacity-60 motion-reduce:transition-none" />
-            <span aria-hidden="true" className="pointer-events-none absolute left-[0.4375rem] size-5 rounded-full bg-white shadow-sm transition-transform duration-200 peer-checked:translate-x-4 motion-reduce:transition-none" />
-          </span>
+          <PreferenceSwitch id={id} enabled={item.enabled} saving={savingKind !== null} toggle={() => toggle(item)} />
         )}
       </li>
     );

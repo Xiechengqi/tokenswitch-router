@@ -298,6 +298,57 @@ mod tests {
     }
 
     #[test]
+    fn free_exit_and_recovery_can_each_be_muted_after_a_disconnect() {
+        let c = crate::test_support::database().unwrap();
+        let start = 1_800_000_000;
+        let at = reconcile::iso(start).unwrap();
+        crate::test_support::online_listing(&c, "host", "seller", "seller@example.test");
+        crate::test_support::online_lease(&c, "lease", "host", "seller", "buyer", &at);
+        c.execute(
+            "INSERT INTO market_platform_contracts
+             (id,product_kind,product_ref,trial_scope_ref,quote_id,request_fingerprint,buyer_user_id,
+              provider_user_id,offer_revision,billing_model,cycle_price_minor,renewal_policy,status,
+              created_at,updated_at,paid_started_at,current_period_sequence)
+             VALUES ('lease','client_host','lease','host','lease','lease','buyer','seller',1,
+                     'calendar_month',100,'manual','active',?1,?1,?1,1)",
+            params![at],
+        ).unwrap();
+        let eligible = start + EXIT;
+        let recovered = eligible + 3 * SLOT;
+        c.execute(
+            "WITH RECURSIVE probes(t) AS (VALUES(?1) UNION ALL SELECT t+?2 FROM probes WHERE t<?3)
+             INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id)
+             SELECT 'host','lease',t/?2,t,t>?4,'seller' FROM probes",
+            params![start, SLOT, recovered, eligible],
+        ).unwrap();
+        let notify = |ts| notify_tx(&c, "lease", "buyer", "Client", ts).unwrap();
+        let count = |kind: &str| {
+            c.query_row(
+            "SELECT count(*) FROM market_notification_outbox WHERE recipient_user_id='buyer' AND event_kind=?1",
+            params![kind], |row| row.get::<_, i64>(0),
+        ).unwrap()
+        };
+        notify(start + 2 * SLOT);
+        assert_eq!(count(DOWN), 1);
+        for (kind, ts) in [(FREE, eligible), (BACK, recovered)] {
+            c.execute(
+                "INSERT INTO market_notification_preferences VALUES('buyer',?1,0,?2)",
+                params![kind, at],
+            )
+            .unwrap();
+            notify(ts);
+            assert_eq!(count(kind), 0);
+            c.execute(
+                "UPDATE market_notification_preferences SET enabled=1 WHERE event_kind=?1",
+                params![kind],
+            )
+            .unwrap();
+            notify(ts);
+            assert_eq!(count(kind), 1);
+        }
+    }
+
+    #[test]
     fn recovery_needs_three_probes_and_excludes_the_confirmation_delay() {
         let mut p = vec![
             (0, false),

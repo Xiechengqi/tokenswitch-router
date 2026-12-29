@@ -134,7 +134,8 @@ function checkTranslation(literal: string, kind: "message" | "code", catalog = m
 test("static money error coverage for vouchers, transfers and top-ups", () => {
   const found = refusals(moneySources());
   for (const key of ["Voucher record unavailable", "Order inventory needs reconciliation",
-    "VOUCHER_REOPEN_STOCK", "WALLET_TRANSFER_QUOTE_EXPIRED", "MARKET_TOPUP_QUOTE_CHANGED",
+    "VOUCHER_REOPEN_STOCK", "VOUCHER_DECISION_TOO_EARLY", "VOUCHER_QUESTION_LIMIT",
+    "WALLET_TRANSFER_QUOTE_EXPIRED", "MARKET_TOPUP_QUOTE_CHANGED",
     "MARKET_TOPUP_PENDING_LIMIT", "PERPAY_RATE_LIMIT", "MARKET_FINANCE_HOLD",
     "top-up changed; refresh before stopping payment", "top-up is already final"]) {
     assert.ok(found.has(key), `Did not scan ${key}`);
@@ -166,6 +167,10 @@ test("money errors prefer codes and keep the figures supplied with a refusal", (
     assert.match(moneyErrorText(byCode("VOUCHER_REVEAL_LIMIT", { remainingMinor: 512 }), t), /\$5\.12/);
     const pause = moneyErrorText(byCode("VOUCHER_BUYER_RESTRICTED", { reason: "unpaid", limit: 7, until }), t);
     assert.ok(pause.includes("7") && pause.includes(new Date(until).toLocaleString()));
+    const wait = moneyErrorText(byCode("VOUCHER_DECISION_TOO_EARLY", { role: "buyer", dueAt: until }), t);
+    assert.ok(wait.includes(new Date(until).toLocaleString()));
+    assert.match(wait, t === zh ? /买家还没回应/ : /buyer hasn't replied/);
+    assert.match(moneyErrorText(byCode("VOUCHER_QUESTION_LIMIT"), t), /10/);
     const bounds = byCode("MARKET_TOPUP_AMOUNT_OUT_OF_RANGE", { minCreditMinor: 100, maxCreditMinor: 2500 });
     assert.match(moneyErrorText(bounds, t), /\$1\.00.*\$25\.00/);
     assert.equal(moneyErrorText(byCode("UNKNOWN"), t), t("walletVoucher.error.listing"));
