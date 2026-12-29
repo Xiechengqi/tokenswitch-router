@@ -7,7 +7,7 @@ import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
-import { cost, duration, money, percent, WHOLE, type DailyAccess, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, duration, HOUR, money, percent, WHOLE, type DailyAccess, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function renewalTopup(short: unknown) {
   if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
@@ -76,13 +76,25 @@ function sellerCause(reason: unknown, reset: unknown, w: Words, at: (ms: number)
 }
 
 export function buyerCause(reason: unknown, w: Words, reset?: unknown, at?: (ms: number) => string) {
-  const cause = outage.buyer[reason === "offline" || reason === "quota" || reason === "official" ? reason : "account"];
+  const cause = outage.buyer[reason === "offline" || reason === "quota" || reason === "official" || reason === "platform" ? reason : "account"];
   const label = w(cause.zh, cause.en);
   if ((reason !== "quota" && reason !== "official") || typeof reset !== "number" || !at) return label;
   return label + interpolate(w(outage.quotaRecovery.zh, outage.quotaRecovery.en), { at: at(reset) });
 }
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
+
+export function weekUptime(uptime: number | null, whole: boolean, t: Translate, w: Words) {
+  if (uptime === null) return w("刚上架，还没有记录。", "Just listed. No records yet.");
+  const hours = ((1000 - uptime) / 1000) * 7 * 24;
+  const lost = duration(Math.round(hours) * HOUR, w);
+  const summary = hours < 1
+    ? w("基本没有中断。", "Hardly any downtime.")
+    : w(`累计约 ${lost}用不了。`, `Down for about ${lost} in all. `) + (whole
+      ? w("中断多久退多久的钱。", "The price of that time is refunded.")
+      : w("中断当天没用完的额度，按时长比例退款。", "Unused quota of such days is refunded in proportion."));
+  return summary + w("", " ") + t("shareMarket.uptime.excludesPlatform");
+}
 
 export function accessMessage(access: DailyAccess, t: Translate) {
   switch (access.status) {
@@ -170,7 +182,9 @@ export function continuationMessage(s: Subscription, state: Exclude<ReturnType<t
 export function subscriptionOutage(s: Subscription, w: Words, at?: (ms: number) => string) {
   if (s.kind !== "paid" || s.status !== "active" || !s.outage || s.exit?.allowed || !s.outageReason) return;
   return {
-    title: w("车主那边出了问题，你的设置没错", "The issue is on the seller's side. Your settings are fine."),
+    title: s.outageReason === "platform"
+      ? w("平台服务中断", "Platform service interrupted")
+      : w("卖家那边出了问题，你的设置没错", "The issue is on the seller's side. Your settings are fine."),
     detail: buyerCause(s.outageReason, w, s.outageResetMs, at) + w("。停服期间按时长自动退款，当天结束后结算。", ". Downtime refunds are automatic and settle at the end of each UTC day."),
     action: w("先用 Token 市场", "Use the Token Market"),
   };
@@ -288,7 +302,8 @@ export function outageReason(reason: string, w: Words) {
     case "requests_failing":
       return w("买家请求连续失败", "Buyers' requests kept failing");
     case "router_gap":
-      return w("Router 停机", "The Router was down");
+    case "router_restart":
+      return sellerCause(reason, null, w, String).label;
     case "share_offline":
       return w("Client 离线", "The Client was offline");
     case "model_unavailable":

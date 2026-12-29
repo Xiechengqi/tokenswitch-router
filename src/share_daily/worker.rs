@@ -193,7 +193,11 @@ fn pay(c: &Connection, ts: i64) -> Result<()> {
 }
 
 /// The same pass, giving other requests the connection between items.
-async fn tick(state: &ServerState, next_listing_scan: &mut i64) -> Result<()> {
+async fn tick(
+    state: &ServerState,
+    next_listing_scan: &mut i64,
+    starts: &mut restart::Tracker,
+) -> Result<()> {
     let ts = now();
     let shares = {
         let c = state.store.conn.lock().await;
@@ -204,13 +208,14 @@ async fn tick(state: &ServerState, next_listing_scan: &mut i64) -> Result<()> {
             tracing::error!(%error, "Client maintenance routing deferred");
         }
         concurrency::flush(&c, ts);
-        // An unused product costs one query.
+        // Do not advance any watch until the pre-start snapshot is durable.
+        starts.before_evaluation(&c, ts)?;
         if !exists(
             &c,
             "SELECT EXISTS(SELECT 1 FROM share_daily_offers) OR EXISTS(SELECT 1 FROM share_daily_pools)",
             [],
         )? {
-            return Ok(());
+            return starts.after_evaluation(&c, ts);
         }
         outage::refresh(&c)?
     };
@@ -219,6 +224,9 @@ async fn tick(state: &ServerState, next_listing_scan: &mut i64) -> Result<()> {
         if let Err(error) = atomic(&c, |c| outage::evaluate(c, &share, ts)) {
             tracing::error!(share, %error, "daily Share availability deferred");
         }
+    }
+    if let Err(error) = starts.after_evaluation(&*state.store.conn.lock().await, ts) {
+        tracing::error!(%error, "Router start check deferred");
     }
     for job in JOBS {
         let work = due(&*state.store.conn.lock().await, job, ts)?;
@@ -252,11 +260,12 @@ pub(crate) fn start(state: ServerState) {
     let health = state.metrics.run_health.clone();
     health.spawn_loop("Daily quota maintenance", async move {
         let mut next_listing_scan = 0;
+        let mut starts = restart::Tracker::new(now());
         let mut interval = tokio::time::interval(Duration::from_secs(20));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if let Err(error) = tick(&state, &mut next_listing_scan).await {
+            if let Err(error) = tick(&state, &mut next_listing_scan, &mut starts).await {
                 tracing::error!(%error, "daily quota maintenance failed");
             }
         }

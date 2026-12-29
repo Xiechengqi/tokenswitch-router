@@ -6,10 +6,11 @@ use uuid::Uuid;
 
 use crate::db::{Connection, Transaction, TransactionBehavior, params};
 use crate::error::AppError;
+use crate::share_daily::outage::{ROUTER_GAP, ROUTER_RESTART};
 use crate::store::AppStore;
 
 /// Only compare positions from generations scored the same way.
-pub(crate) const ALGORITHM_VERSION: &str = "provider-rank-v4";
+pub(crate) const ALGORITHM_VERSION: &str = "provider-rank-v5";
 pub(crate) const REFRESH_INTERVAL_SECS: u64 = 15 * 60;
 pub(crate) const SELECTION_WINDOW_DAYS: i64 = 90;
 pub(crate) const SHARE_QUALITY_WINDOW_DAYS: i64 = SELECTION_WINDOW_DAYS;
@@ -270,10 +271,30 @@ fn validate_share_windows_tx(tx: &Transaction<'_>) -> Result<(), AppError> {
 // The same paid settlement rows feed buyer counts, uptime and the seller's breakdown.
 // Bind the inclusive UTC day range at ?2 and ?3. Only buyer counts require delivery.
 macro_rules! with_paid_daily {
-    ($query:literal) => {
+    // Only quality and the seller's breakdown deduct platform downtime.
+    // Intervals never overlap, so at most one earlier start can reach this day.
+    (scored, $query:literal) => {
+        with_paid_daily!(concat!(",
+        service AS (
+            SELECT d.*,max(d.day*86400000,coalesce(l.applied_ms,0)) AS start_ms
+            FROM paid_daily d CROSS JOIN share_daily_lots l ON l.id=d.lot_id
+        ), scored_daily AS (
+            SELECT d.*,CASE WHEN d.down_seconds>0 THEN max(0,d.down_seconds-coalesce((
+                SELECT sum(min(o.ended_ms,d.start_ms+d.service_seconds*1000)
+                           -max(o.started_ms,d.start_ms))/1000
+                FROM share_daily_outages o
+                WHERE o.share_id=d.share_id AND o.reason IN (?4,?5)
+                  AND o.started_ms>=coalesce((SELECT max(prev.started_ms) FROM share_daily_outages prev
+                       WHERE prev.share_id=d.share_id AND prev.started_ms<=d.start_ms),d.start_ms)
+                  AND o.started_ms<d.start_ms+d.service_seconds*1000 AND o.ended_ms>d.start_ms
+            ),0)) ELSE 0 END AS seller_down
+            FROM service d
+        ) ", $query))
+    };
+    ($query:expr) => {
         concat!("WITH paid_daily AS (
             SELECT s.provider_user_id AS seller,s.buyer_user_id AS buyer,s.share_id,s.offer_id,s.installation_id,
-                   d.day,d.service_seconds,d.down_seconds
+                   d.lot_id,d.day,d.service_seconds,d.down_seconds
             FROM share_daily_subscriptions s
             CROSS JOIN share_daily_settlements d ON d.subscription_id=s.id
             WHERE s.kind='paid' AND s.buyer_user_id!=s.provider_user_id
@@ -301,22 +322,25 @@ pub(crate) fn seller_downtime(
     now: DateTime<Utc>,
 ) -> Result<Vec<ShareDowntime>, AppError> {
     let (first, today) = paid_days(now);
-    let mut stmt = conn.prepare(with_paid_daily!(
-        "SELECT MIN(d.offer_id),COALESCE(MAX(s.subdomain),''),SUM(d.service_seconds),SUM(d.down_seconds) AS down
-         FROM paid_daily d LEFT JOIN shares s ON s.share_id=d.share_id AND s.installation_id=d.installation_id
+    let mut stmt = conn.prepare(with_paid_daily!(scored,
+        "SELECT MIN(d.offer_id),COALESCE(MAX(s.subdomain),''),SUM(d.service_seconds),SUM(d.seller_down) AS down
+         FROM scored_daily d LEFT JOIN shares s ON s.share_id=d.share_id AND s.installation_id=d.installation_id
          WHERE d.seller=?1 GROUP BY d.share_id HAVING down>0
          ORDER BY down DESC,d.share_id LIMIT 3"
     ))?;
-    let rows = stmt.query_map(params![seller, first, today], |r| {
-        Ok(ShareDowntime {
-            share_name: crate::market_providers::public_share_name(
-                &r.get::<_, String>(0)?,
-                &r.get::<_, String>(1)?,
-            ),
-            service_seconds: r.get(2)?,
-            down_seconds: r.get(3)?,
-        })
-    })?;
+    let rows = stmt.query_map(
+        params![seller, first, today, ROUTER_GAP, ROUTER_RESTART],
+        |r| {
+            Ok(ShareDowntime {
+                share_name: crate::market_providers::public_share_name(
+                    &r.get::<_, String>(0)?,
+                    &r.get::<_, String>(1)?,
+                ),
+                service_seconds: r.get(2)?,
+                down_seconds: r.get(3)?,
+            })
+        },
+    )?;
     rows.collect::<crate::db::Result<_>>()
         .map_err(map_db("read seller downtime"))
 }
@@ -390,7 +414,7 @@ fn refresh_effective_selections_tx(
 
 // Resolve ownership once per generation. CROSS JOIN keeps each indexed range
 // lookup on the inside, even before SQLite has statistics for a new database.
-const HISTORY_SQL: &str = with_paid_daily!(",
+const HISTORY_SQL: &str = with_paid_daily!(scored, ",
 windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     SELECT w.market_provider_id,l.share_id,l.installation_id,unixepoch(w.starts_at),unixepoch(w.ends_at)
     FROM market_provider_share_windows w JOIN share_market_listings l ON l.id=w.listing_id
@@ -417,11 +441,11 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
         SELECT profile,slot_start AS at,healthy AS share_ok,NULL AS host_ok FROM probes
         UNION ALL
         SELECT p.id,h.checked_at,NULL,h.healthy FROM market_provider_profiles p
-        CROSS JOIN online_client_probes h ON h.seller_id=p.user_id AND h.checked_at>=unixepoch(?6)
+        CROSS JOIN online_client_probes h ON h.seller_id=p.user_id AND h.checked_at>=unixepoch(?8)
     ) GROUP BY profile
 ), paid_time AS (
-    SELECT seller,SUM(service_seconds) AS service,SUM(down_seconds) AS down
-    FROM paid_daily GROUP BY seller HAVING SUM(service_seconds)>=86400
+    SELECT seller,SUM(service_seconds) AS service,SUM(seller_down) AS down
+    FROM scored_daily GROUP BY seller HAVING SUM(service_seconds)>=86400
 ), requests AS (
     SELECT DISTINCT w.profile,l.request_id,l.first_token_ms,
            CASE WHEN lower(l.usage_state)='observed' AND l.output_tokens>0
@@ -429,7 +453,7 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     FROM windows w
     CROSS JOIN share_request_logs l INDEXED BY idx_share_request_logs_share_id
       ON l.share_id=w.share_id AND l.installation_id=w.installation_id
-     AND l.created_at>=MAX(?7,w.starts) AND l.created_at<COALESCE(w.ends,9223372036854775807)
+     AND l.created_at>=MAX(?9,w.starts) AND l.created_at<COALESCE(w.ends,9223372036854775807)
     WHERE l.status_code BETWEEN 200 AND 299 AND l.is_health_check=0
       AND l.is_streaming!=0 AND lower(l.stream_status)='completed'
       AND l.first_token_ms>0 AND l.latency_ms>l.first_token_ms
@@ -446,18 +470,18 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     WHERE (p.user_id IS NULL OR s.renter_user_id!=p.user_id)
       AND lower(trim(s.renter_email))!=p.canonical_email
       AND (s.activated_at IS NOT NULL OR s.status='grant_failed')
-      AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(?4)
+      AND julianday(COALESCE(s.activated_at,s.created_at))>=julianday(?6)
     UNION ALL
     SELECT p.id,r.activated_at IS NOT NULL FROM online_client_leases r
     JOIN market_provider_profiles p ON p.user_id=r.seller_id
     JOIN client_market_rental_identities a ON a.installation_id=r.id
-    WHERE r.created_at>=unixepoch(?4) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
+    WHERE r.created_at>=unixepoch(?6) AND (r.activated_at IS NOT NULL OR r.released_at IS NOT NULL)
       AND r.buyer_id!=r.seller_id AND lower(trim(r.tenant_email)) NOT IN (p.canonical_email,lower(trim(a.provider_email)))
     UNION ALL
     SELECT p.id,l.status IN ('active','closed') FROM share_daily_lots l
     JOIN share_daily_subscriptions s ON s.id=l.subscription_id
     JOIN market_provider_profiles p ON p.user_id=l.provider_user_id
-    WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?5
+    WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?7
       AND (l.status IN ('active','closed') OR
            (l.status='failed' AND l.failure IN ('client_refused','client_silent')))
 ), fulfillment AS (
@@ -483,6 +507,8 @@ fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
         (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).timestamp(),
         first,
         today,
+        ROUTER_GAP,
+        ROUTER_RESTART,
         fulfillment.to_rfc3339(),
         fulfillment.timestamp_millis(),
         (now - Duration::days(HOST_QUALITY_WINDOW_DAYS))
@@ -1119,6 +1145,12 @@ pub(crate) mod tests {
         ] {
             settled_days(&c, "daily", buyer, kind, ts / 86_400_000, 1, (60, down));
         }
+        // The fully interrupted minute still delivered nothing to "outage".
+        c.execute(
+            "INSERT INTO share_daily_outages VALUES('daily',?1,?1+60000,?2)",
+            params![ts / 86_400_000 * 86_400_000, ROUTER_GAP],
+        )
+        .unwrap();
         for (reason, kind) in [
             ("client_refused", "base"),
             ("client_silent", "base"),
@@ -1262,6 +1294,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn platform_overlap_is_clipped_per_lot_and_per_utc_day() {
+        let c = database();
+        let now = Utc::now();
+        let (_, today) = paid_days(now);
+        let midnight = today * 86_400_000;
+        let noon = midnight - 43_200_000;
+        insert_profile(&c, "mp_seller", Some("seller"));
+        daily_listing(&c, "seller", "daily");
+        c.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
+            .unwrap();
+        settled_days(&c, "daily", "midday", "paid", today - 1, 2, (43_200, 125));
+        c.execute(
+            "UPDATE share_daily_lots SET applied_ms=?1 WHERE id='midday'",
+            params![noon],
+        )
+        .unwrap();
+        // 20 + 60 platform seconds on day one, 100 + 25 on day two.
+        c.execute(
+            "INSERT INTO share_daily_outages VALUES
+            ('daily',?1-10000,?1+20000,?3),('daily',?1+20000,?1+65000,'share_offline'),
+            ('daily',?2-60000,?2+100000,?3),('daily',?2+100000,?2+125000,?4),
+            ('daily',?2+43200000,?2+43300000,?3)",
+            params![noon, midnight, ROUTER_GAP, ROUTER_RESTART],
+        )
+        .unwrap();
+        let read = || candidate_tx(&c.transaction().unwrap(), "mp_seller", now).unwrap();
+        let before = read();
+        assert_eq!(before.signals.service_quality, 1.0 - 45.0 / 86_400.0);
+        let rows = seller_downtime(&c, "seller", now).unwrap();
+        assert_eq!(
+            (rows[0].service_seconds, rows[0].down_seconds),
+            (86_400, 45)
+        );
+        c.execute(
+            "UPDATE share_daily_outages SET reason=?1 WHERE reason='share_offline'",
+            params![ROUTER_RESTART],
+        )
+        .unwrap();
+        let after = read();
+        assert!(after.signals.score() > before.signals.score());
+        assert_eq!(after.signals.service_quality, 1.0);
+        // Another buyer recorded less downtime than the overlapping platform interval.
+        settled_days(&c, "daily", "short", "paid", today, 1, (60, 1));
+        assert!(seller_downtime(&c, "seller", now).unwrap().is_empty());
+        let metrics: serde_json::Value = serde_json::from_str(&read().metrics_json).unwrap();
+        assert_eq!(metrics["shareServiceSeconds"], 86_460);
+        assert_eq!(metrics["shareDownSeconds"], 0);
+    }
+
+    #[test]
     fn refresh_200_sellers_and_100k_probes_uses_share_indexes() {
         let c = database();
         let now = Utc::now();
@@ -1288,6 +1370,11 @@ pub(crate) mod tests {
                 );
             }
         }
+        tx.execute("INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason)
+            SELECT s.share_id,d.day*86400000,d.day*86400000+60000,
+                CASE d.day%3 WHEN 0 THEN ?1 WHEN 1 THEN ?2 ELSE 'share_offline' END
+            FROM share_daily_settlements d JOIN share_daily_subscriptions s ON s.id=d.subscription_id",
+            params![ROUTER_GAP,ROUTER_RESTART]).unwrap();
         observe_shares(&tx, now.timestamp() / 1800 * 1800, 500, 1800);
         tx.commit().unwrap();
         let plan = c
@@ -1300,6 +1387,9 @@ pub(crate) mod tests {
             .join("\n");
         eprintln!("{plan}");
         assert!(plan.contains("SEARCH slot") && plan.contains("idx_share_request_logs_share_id"));
+        assert!(plan.lines().any(|line| line.contains("SEARCH o ")
+            && line.contains("share_daily_outages")
+            && line.contains("started_ms")));
         let start = std::time::Instant::now();
         assert_eq!(generate_conn(&c, now).unwrap(), 200);
         let elapsed = start.elapsed();
@@ -1307,13 +1397,14 @@ pub(crate) mod tests {
         assert!(elapsed <= std::time::Duration::from_secs(2), "{elapsed:?}");
         assert_eq!(
             c.query_row(
-                "SELECT SUM(share_probe_count),SUM(json_extract(metrics_json,'$.shareServiceSeconds'))
+                "SELECT SUM(share_probe_count),SUM(json_extract(metrics_json,'$.shareServiceSeconds')),
+                    SUM(json_extract(metrics_json,'$.shareDownSeconds'))
                  FROM market_provider_rank_entries",
                 [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
             )
             .unwrap(),
-            (100_000, 18_000 * 86_400)
+            (100_000, 18_000 * 86_400, 6_000 * 60)
         );
     }
 

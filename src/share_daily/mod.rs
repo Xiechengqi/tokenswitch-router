@@ -43,6 +43,7 @@ mod record;
 mod refund_notices;
 mod renewal;
 pub(crate) mod renewal_plan;
+mod restart;
 mod routes;
 pub(crate) mod search;
 mod settle;

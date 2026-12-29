@@ -31,6 +31,16 @@
       "en": ["Client offline", "Check the network and start the Client. Service resumes on reconnection."]
     },
     {
+      "reasons": ["router_gap"],
+      "zh": ["Router 停机", "无需操作。"],
+      "en": ["The Router was down", "No action is needed."]
+    },
+    {
+      "reasons": ["router_restart"],
+      "zh": ["Router 重启，Client 还没连上", "无需操作。"],
+      "en": ["The Router restarted and the Client was reconnecting", "No action is needed."]
+    },
+    {
       "reasons": ["requests_failing"],
       "zh": ["请求连续失败", "在 Client 里测试请求。提示登录失效就重新登录，请求成功后自动恢复。"],
       "en": ["Repeated request failures", "Test a request in the Client. Sign in again if the sign-in has expired. A success restores service."]
@@ -65,10 +75,11 @@
     }
   ],
   "buyer": {
-    "account": { "zh": "车主的账号暂时不可用", "en": "The seller's account is temporarily unavailable" },
+    "platform": { "zh": "平台停机或重启", "en": "The platform was down or restarting" },
+    "account": { "zh": "卖家的账号暂时不可用", "en": "The seller's account is temporarily unavailable" },
     "quota": { "zh": "账号额度用完", "en": "The seller's account is out of quota" },
     "official": { "zh": "卖家账号的官方限额用完", "en": "The seller's account hit its official limit" },
-    "offline": { "zh": "车主的设备离线", "en": "The seller's device is offline" }
+    "offline": { "zh": "卖家的设备离线", "en": "The seller's device is offline" }
   },
   "quotaRecovery": { "zh": "，预计 {at} 恢复", "en": ". Service should resume at {at}" },
   "providerDown": {
@@ -80,7 +91,7 @@
     "en": ["{share} is back online", "Downtime was {duration}."]
   },
   "buyerDown": {
-    "zh": ["{share} 暂时用不了", "{reason}。问题在车主那边，不是你的 Key 或设置。停服期间按时长自动退款，当天结束后结算。急用可以先去 Token 市场按量用。"],
+    "zh": ["{share} 暂时用不了", "{reason}。你的 Key 和设置没问题。停服期间按时长自动退款，当天结束后结算。急用可以先去 Token 市场按量用。"],
     "en": ["{share} is temporarily unavailable", "{reason}. Your key and settings are fine. Downtime refunds are automatic and settle at the end of each UTC day. For urgent requests, use the pay-as-you-go Token Market."]
   },
   "buyerOffline": {
