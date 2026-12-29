@@ -178,8 +178,9 @@ fn only_unavailable_hours_reaching_the_same_threshold_get_a_cover() {
         ("++++++++x---", 0, gross, 0),
         ("++--++++++xx", 0, gross, gross),
         ("++---++++xxx", 0, gross, 0),
-        ("++--x+++++++", 901, gross, gross),
-        ("++--x+++++++", 900, gross, 0),
+        // The failure after the start decides these two.
+        ("++--x+++++xx", 901, gross, gross),
+        ("++--x+++++xx", 900, gross, 0),
     ] {
         let c = crate::test_support::database().unwrap();
         let id = client_monthly_fixture(&c, START, 0);

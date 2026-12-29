@@ -70,7 +70,7 @@ fn client_cover_is_seller_income_without_a_buyer_link() {
     let buyer = bills(&c, "buyer");
     assert!(buyer.iter().all(|r| r.action != "platform_cover"));
     let refund = buyer.iter().find(|r| r.kind == Kind::ClientRefund).unwrap();
-    assert_eq!(refund.target_id.as_deref(), Some("installation-1"));
+    assert_eq!(refund.target_id.as_deref(), Some("lease:installation-1"));
     assert!(refund.delta_units > net);
 }
 
