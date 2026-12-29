@@ -8,9 +8,9 @@ mod tests;
 
 const DEDUP_MS: i64 = MINUTE_MS;
 const RECENT_MS: i64 = 2 * MINUTE_MS;
-const BEFORE_MS: i64 = 20_000;
+pub(super) const BEFORE_MS: i64 = 20_000;
 const START_MS: i64 = 3 * MINUTE_MS;
-const RECOVER_MS: i64 = 5 * MINUTE_MS;
+pub(super) const RECOVER_MS: i64 = 5 * MINUTE_MS;
 
 // Use the offer the worker was watching, including closed offers with sold days.
 const OFFERS: &str = "WITH offers AS (
@@ -156,14 +156,16 @@ fn classify(c: &Connection, snapshot: &Snapshot, started: i64) -> Result<usize> 
 
 // Always consume starts in sequence. The last append-only marker is the cursor,
 // even if a different process recorded the next start.
+pub(super) const PENDING: &str = "FROM share_daily_events
+    WHERE subject='router' AND kind='router_started' AND seq>coalesce((
+        SELECT json_extract(detail_json,'$.startSeq') FROM share_daily_events
+        WHERE subject='router' AND kind='router_start_checked' ORDER BY seq DESC LIMIT 1
+    ),0)";
+
 fn check_pending(c: &Connection, ts: i64) -> Result<Option<i64>> {
     while let Some((seq, started, raw)) = c
         .query_row(
-            "SELECT seq,created_ms,detail_json FROM share_daily_events
-         WHERE subject='router' AND kind='router_started' AND seq>coalesce((
-             SELECT detail_json->>'startSeq' FROM share_daily_events
-             WHERE subject='router' AND kind='router_start_checked' ORDER BY seq DESC LIMIT 1
-         ),0) ORDER BY seq LIMIT 1",
+            &format!("SELECT seq,created_ms,detail_json {PENDING} ORDER BY seq LIMIT 1"),
             [],
             |r| {
                 Ok((

@@ -19,7 +19,7 @@ import { trialDuration } from "@/lib/client-checkout";
 import { cancelOnlineReclaim, clientDisplayName, clientLeaseTerm, clientLeaseTermText, onlineMarketError, type OnlineSellerItem as SellerItem } from "@/lib/online-client-market";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-market/client-reclaim-dialog";
 import { AccountInlineLoading, AccountSectionError } from "./account-section";
-import { endReasonKey, onlineStatusKey } from "./client-market/host-utils";
+import { endReasonKey, sellerStatusKey } from "./client-market/host-utils";
 import { useBilledTime } from "./client-market/online-shop";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { useAccountClientTerminations } from "./use-account-client-terminations";
@@ -65,7 +65,7 @@ export function AccountClientSection({ listings }: { listings: ReturnType<typeof
   const date = (sec: number | null | undefined) => sec ? new Date(sec * 1000).toLocaleString(locale) : "—";
   const status = (entry: SellerItem) => entry.reclaimEffectiveAt != null && ["starting", "active"].includes(entry.state)
     ? t("clientMarket.reclaim.scheduledShort", { date: date(entry.reclaimEffectiveAt) })
-    : entry.paused && entry.state !== "released" ? t("online.paused") : t(onlineStatusKey(entry.state));
+    : t(sellerStatusKey(entry.state, { paused: entry.paused && entry.state !== "released" }));
   async function cancelReclaim(entry: SellerItem) {
     if (cancelling) return;
     setCancelling(true);
@@ -86,6 +86,7 @@ export function AccountClientSection({ listings }: { listings: ReturnType<typeof
       rows={items}
       rowKey={entry => entry.id}
       rowLabel={clientDisplayName}
+      rowTone={entry => entry.state === "share_in_use" ? "attention" : undefined}
       ariaLabel={label}
       focusKey={focusKey}
       columns={[

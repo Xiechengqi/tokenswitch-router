@@ -395,8 +395,8 @@ fn start(c: &Connection, share: &str, from: i64, to: Option<i64>, reason: &str) 
     Ok(())
 }
 
-/// Only for seller quality. Billing and early exit always use all spans.
-fn seller_spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>> {
+/// Seller quality and net income. Buyer refunds and exit use all spans.
+pub(super) fn seller_spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>> {
     rows(
         c,
         "SELECT started_ms,ended_ms FROM share_daily_outages WHERE share_id=?1

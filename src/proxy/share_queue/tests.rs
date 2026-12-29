@@ -204,3 +204,30 @@ async fn daily_busy_is_retryable_in_all_protocols_and_cannot_buy_overflow() {
         }
     }
 }
+
+#[test]
+fn a_buyers_own_full_slots_are_counted_apart_from_the_success_rate() {
+    let c = crate::test_support::database().unwrap();
+    let share = "own-limit-count";
+    let parts = |path: &str| {
+        let request = axum::http::Request::post(path).body(()).unwrap();
+        request.into_parts().0
+    };
+    count_own_limit(&parts("/v1/responses"), share, "Ann@example.org");
+    count_own_limit(
+        &parts("/v1/messages/count_tokens"),
+        share,
+        "Ann@example.org",
+    );
+    crate::share_daily::service_counts::flush(&c, chrono::Utc::now().timestamp_millis());
+    let rows: Vec<(String, [i64; 4])> = c
+        .prepare("SELECT caller,served,limited,failed,skipped FROM share_service_hours WHERE share_id=?1")
+        .unwrap()
+        .query_map(crate::db::params![share], |r| {
+            Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, [("ann@example.org".to_owned(), [0, 0, 0, 1])]);
+}

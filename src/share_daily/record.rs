@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Record {
+pub(crate) struct Record {
     selling_days: Option<i64>,
     delivered_days: i64,
     renewals: Option<Renewals>,
@@ -77,7 +77,7 @@ paid AS MATERIALIZED (
         WHEN 'refund' THEN k.resolved_ms - max(k.opened_ms,f.deadline_ms-?5)
         WHEN 'declined' THEN CAST(round((julianday(n.created_at)-2440587.5)*?4) AS INTEGER)
                               - max(k.opened_ms,f.deadline_ms-?5) END AS elapsed
-    FROM paid s JOIN share_daily_claims k ON k.subscription_id=s.id
+    FROM paid s CROSS JOIN share_daily_claims k ON k.subscription_id=s.id
     LEFT JOIN market_claim_feedback f ON f.market='share' AND f.claim_id=k.id
     LEFT JOIN market_notification_outbox n ON f.response='declined'
         AND n.dedupe_key='share_daily_claim:'||k.id||':declined'
@@ -101,6 +101,18 @@ SELECT q.seller, ?3-s.first_day, coalesce(s.delivered,0),
        coalesce(f.admin,0), coalesce(f.timeouts,0), coalesce(f.rejected,0), f.median
 FROM requested q LEFT JOIN sales s USING(seller) LEFT JOIN renewals r USING(seller) LEFT JOIN feedback f USING(seller)";
 
+fn history_params(sellers: &[&str], ts: i64) -> impl crate::db::Params {
+    let today = day_of(ts);
+    params![
+        json!(sellers).to_string(),
+        today - 89,
+        today,
+        DAY_MS,
+        72 * HOUR_MS,
+        ts
+    ]
+}
+
 pub(super) fn of<'a>(
     c: &Connection,
     sellers: impl IntoIterator<Item = &'a str>,
@@ -110,16 +122,7 @@ pub(super) fn of<'a>(
     if sellers.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let today = day_of(ts);
-    let args = params![
-        json!(sellers).to_string(),
-        today - 89,
-        today,
-        DAY_MS,
-        72 * HOUR_MS,
-        ts
-    ];
-    let records = rows(c, HISTORY, args, |r| {
+    let records = rows(c, HISTORY, history_params(&sellers, ts), |r| {
         let renewals = if r.get(3)? {
             None
         } else {
@@ -163,4 +166,56 @@ pub(super) fn one(c: &Connection, seller: &str, ts: i64) -> Result<Record> {
     of(c, [seller], ts)?
         .remove(seller)
         .ok_or_else(|| missing("seller record"))
+}
+
+/// Only public counts enter the ranking snapshot. A private count is not zero.
+pub(crate) fn forced_refunds<'a>(
+    c: &Connection,
+    sellers: impl IntoIterator<Item = &'a str>,
+    ts: i64,
+) -> Result<BTreeMap<String, i64>> {
+    Ok(of(c, sellers, ts)?
+        .into_iter()
+        .filter_map(|(seller, record)| match record.claims {
+            Claims::Private { .. } => None,
+            Claims::Counts {
+                admin_refunds,
+                timeouts,
+                ..
+            } => Some((seller, admin_refunds + timeouts)),
+        })
+        .collect())
+}
+
+pub(crate) fn provider_record(
+    c: &Connection,
+    seller: &str,
+    ts: i64,
+    listed: bool,
+) -> Result<Option<Record>> {
+    let record = one(c, seller, ts)?;
+    let has_claims = !matches!(record.claims, Claims::Counts { total: 0, .. });
+    Ok((listed || record.delivered_days > 0 || has_claims).then_some(record))
+}
+
+#[cfg(test)]
+pub(crate) fn assert_record_indexes(c: &Connection, ts: i64) {
+    let plan = rows(
+        c,
+        &format!("EXPLAIN QUERY PLAN {HISTORY}"),
+        history_params(&["seller-0", "seller-1"], ts),
+        |r| r.get::<_, String>(3),
+    )
+    .unwrap()
+    .join("\n");
+    eprintln!("{plan}");
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("SEARCH share_daily_subscriptions ")
+                && line.contains("provider_user_id=?"))
+    );
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("SEARCH k ") && line.contains("subscription_id=?"))
+    );
 }

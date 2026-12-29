@@ -150,7 +150,7 @@ const DAY_ENTRIES: &str = "
                 CASE WHEN m.delta<0 THEN 'token:usage'
                      WHEN j.action='refund' THEN 'token:refund' ELSE 'token:income' END
             WHEN j.source_kind='share_daily_day' AND s.share_id IS NOT NULL THEN
-                CASE WHEN j.action='credit' THEN 'income:' ELSE 'refund:' END || s.share_id
+                CASE WHEN j.action IN ('credit','platform_cover') THEN 'income:' ELSE 'refund:' END || s.share_id
             ELSE j.id END
     )
     SELECT b.id,b.source_kind,b.source_id,b.action,b.stamp,b.delta,b.held,b.requests,
@@ -432,7 +432,7 @@ fn classify(source: &str, action: &str, delta: i64, market: Option<Market>, dail
             (_, _, true) => ShareRenewal,
             _ => SharePayment,
         },
-        "share_daily_day" if action == "credit" => ShareIncome,
+        "share_daily_day" if matches!(action, "credit" | "platform_cover") => ShareIncome,
         "share_daily_day" => ShareRefund,
         "share_addon" if action == "refund" => ShareAddonRefund,
         "share_addon" => ShareAddon,

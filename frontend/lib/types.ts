@@ -1,3 +1,4 @@
+import type { SellerRecord } from "@/components/market/daily/model";
 import type { ShareOperation, ShareCapabilityPolicy, CapabilityConsent } from "@/lib/share-capabilities";
 export type AuthUser = {
   id: string;
@@ -3355,6 +3356,7 @@ export type MarketProvider = {
     hostObservedSamples: number;
     fulfillmentSuccesses: number;
     fulfillmentTotal: number;
+    forcedRefunds?: number;
   };
   performance: {
     averageTtftMs?: number;
@@ -3387,6 +3389,7 @@ export type MarketProviderDailySupply = {
 };
 
 export type MarketProviderDetail = MarketProvider & {
+  sellerRecord?: SellerRecord;
   dailySupply: MarketProviderDailySupply[];
   shareSupply: Array<{
     listingId: string;

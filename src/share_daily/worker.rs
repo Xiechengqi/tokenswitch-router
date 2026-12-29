@@ -184,7 +184,7 @@ fn pay(c: &Connection, ts: i64) -> Result<()> {
         if let Err(error) = atomic(c, |c| settle::pay(c, &lot, day, ts)) {
             report(c, Job::Settle, &lot, &error, ts);
             c.execute(
-                "UPDATE share_daily_settlements SET retry_ms=?3 WHERE lot_id=?1 AND day=?2 AND payout='pending'",
+                "UPDATE share_daily_settlements SET retry_ms=?3 WHERE lot_id=?1 AND day=?2 AND payout IN ('pending','none','credited')",
                 params![lot, day, ts + 5 * MINUTE_MS],
             )?;
         }

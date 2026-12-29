@@ -39,6 +39,10 @@ test("failures give a next step in both languages without exposing the upstream 
   }
 });
 
+test("a delayed JSON error still identifies a Share timeout after HTTP 200", () => {
+  assert.equal(failureCause(200, '{"error":{"code":"share_response_timeout","message":"这次可能已经产生用量。"}}'), "timeout");
+});
+
 test("only an active and available subscription known to be unused gets a notice", () => {
   const unused = { status: "active", everUsed: false, outage: false } as const;
   assert.equal(firstUse(unused), true);
