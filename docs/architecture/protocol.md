@@ -753,7 +753,12 @@ Client 只回传分类，例如 `"aiReach":{"openai":"unknown","claude":"blocked
 | POST | /v1/market-access/requests/:id/reject | 拒绝申请并记录原因 |
 | POST | /v1/market-access/requests/:id/cancel | 买家取消申请 |
 
-写入要求 expectedRevision，批量冲突整体回滚。审批不接受旧 creditLine 参数。Session 与 scoped API Token 继续按 read/write 隔离。GET/PUT /v1/account/provider-contacts 只管理业务联系方式，不含收款账户、二维码或密钥。
+写入要求 expectedRevision，批量冲突整体回滚。审批不接受旧 creditLine 参数。Session 与 scoped API Token 继续按 read/write 隔离。
+`GET/PUT /v1/account/provider-contacts` 只供卖家本人管理业务联系方式，不含收款账户、二维码或密钥。买家只能在自己的订阅或租约中读取卖家填写的内容，不附带卖家账户邮箱。
+
+- 每日额度的买家订阅列表和详情返回 `seller: { contacts, installationId }`。Client 买家租约 `GET /v1/client-market/online/leases` 返回 `sellerContacts`，沿用租约中的 `installationId`。该编号指向提供服务的 Client 公开聊天室。未填写或数据损坏时联系方式为空数组，仍可留言。
+- 从等待开通起可见，包含试用和到期不续。服务结束后保留 14 天，Client 按停止服务时间计算。每日额度有未处理完的申诉时延至申诉处理完毕。超期省略整个 `seller` 或 `sellerContacts` 字段。自租 Client 不返回 `sellerContacts`。
+- 旧车位仅在买家自己的订阅中保留联系方式，结束后同样保留 14 天。卖家挂售、站长视图、选购目录、供应商页、排名、拼团、Token 市场、通知和公开聊天室均不返回这些联系方式。
 
 ### 7.2.1 Market Provider identity 与排名 API
 
@@ -790,7 +795,7 @@ Share Market、Client Market 和统一账务不创建商品级聊天室。Router
 
 关键业务事件与原业务写入处于同一 libSQL 事务,先进入 `client_chat_system_outbox`,再由后台幂等物化为系统消息。Share 服务启停、到期、供应商变更、离线/恢复；挂牌、拼车位、租用、授权、回收；Client 开通、清理开始/成功/失败、强制释放均属于该事件流；资金和私有争议信息使用独立通知，不进入公共聊天室。系统消息自动关注 Owner、Provider、租客和 actor,产生未读,但不触发真人聊天提醒邮件。
 
-事件 payload 采用公开字段白名单：商品、供应商公开邮箱、业务联系方式与脱敏服务状态。不发布买家身份、钱包余额、付款 reference、凭证、私有争议或原始诊断。商家支付方式及收款图片资产 API 已移除。历史消息保留审计记录，读取时继续执行公开投影及凭据过滤。API Key、OAuth/Session token、Cookie、Authorization、密码、secret、私钥和 SSH/lease 凭据不得进入事件 DB、API、日志或 UI。后端入 outbox 前拒绝敏感字段和带凭据 query/userinfo/fragment 的 URL，错误文本命中凭据片段时整体替换为固定占位；Web UI 继续独立执行字段、文本和 URL 二次过滤。
+事件 payload 的公开字段限于商品、卖家公开邮箱与脱敏服务状态。新事件和历史消息都不公开业务联系方式、买家身份、钱包余额、付款 reference、凭证、私有争议或原始诊断。商家支付方式及收款图片资产 API 已移除。历史消息保留审计记录，读取时继续执行公开投影及凭据过滤。API Key、OAuth/Session token、Cookie、Authorization、密码、secret、私钥和 SSH/lease 凭据不得进入事件 DB、API、日志或 UI。后端入 outbox 前拒绝敏感字段和带凭据 query/userinfo/fragment 的 URL，错误文本命中凭据片段时整体替换为固定占位；Web UI 继续独立执行字段、文本和 URL 二次过滤。
 
 ### 7.5 Client 自升级状态与 rollout circuit
 

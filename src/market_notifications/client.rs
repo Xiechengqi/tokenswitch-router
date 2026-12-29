@@ -4,7 +4,7 @@ use crate::online_client_market::changes;
 
 // Snapshot of Intl.DisplayNames(type: region) for ISO 3166-1, XK and EU.
 // Mail has no browser locale, so use the same two display names as the catalog.
-fn region(code: &str, lang: usize) -> &str {
+pub(super) fn region(code: &str, lang: usize) -> &str {
     static NAMES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("../../assets/region-names.json")).unwrap()
     });

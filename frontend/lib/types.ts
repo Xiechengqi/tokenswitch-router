@@ -3810,7 +3810,6 @@ export type ShareMarketListing = {
   canReopen: boolean;
   reopenBlockedReason?: string;
   reopenableSeatCount: number;
-  contacts?: ProviderContact[];
 
   performance: ShareMarketPerformance;
   reliability: ShareMarketReliability;

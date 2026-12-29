@@ -65144,8 +65144,8 @@ pub(crate) mod tests {
         assert_eq!(payload["billingEventType"], "payment_declared");
         assert_eq!(payload["supplierEmail"], "provider@example.com");
         assert_eq!(payload["paymentMethodKinds"], serde_json::json!(["crypto"]));
-        assert_eq!(payload["contacts"][0]["handle"], "provider-account");
         for private_field in [
+            "contacts",
             "buyerEmail",
             "amountMinor",
             "paymentReference",
