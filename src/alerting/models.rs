@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub struct MetricsSample {
     pub snapshot: Option<crate::metrics::models::LlmMetricsSnapshot>,
@@ -27,6 +28,24 @@ impl MetricsSample {
 
     pub fn max_gap_secs(&self) -> i64 {
         i64::try_from(self.interval.saturating_mul(2).saturating_add(1)).unwrap_or(i64::MAX)
+    }
+}
+
+/// An absent condition is healthy only if its fingerprint could be evaluated.
+#[derive(Debug, Default)]
+pub struct AlertConditions {
+    pub firing: Vec<AlertCondition>,
+    pub unavailable: HashSet<String>,
+    /// Seconds between samples when it can exceed the default gap allowance.
+    pub interval_secs: u64,
+}
+
+impl From<Vec<AlertCondition>> for AlertConditions {
+    fn from(firing: Vec<AlertCondition>) -> Self {
+        Self {
+            firing,
+            ..Default::default()
+        }
     }
 }
 
@@ -59,7 +78,7 @@ pub struct OperatorAlertSignal {
     pub attempts: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AlertDeliveryPolicy {
     pub enabled: bool,
     pub dashboard_url: String,

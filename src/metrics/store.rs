@@ -77,11 +77,17 @@ impl MetricsStore {
         host: HostMetricsStatus,
         router: RouterMetricsStatus,
         clients: Option<ClientMetricsSnapshot>,
-    ) -> Result<(), AppError> {
+        interval_secs: u64,
+    ) -> Result<Option<f64>, AppError> {
         let store = self.clone();
         spawn_blocking(move || {
             let mut conn = store.open()?;
-            insert_metrics_sample(&mut conn, &host, &router, clients.as_ref())
+            insert_metrics_sample(&mut conn, &host, &router, clients.as_ref())?;
+            // Read after commit on the same connection. A failed window query
+            // must not invalidate the sample or block the other alerts.
+            Ok(cpu_average(&conn, host.timestamp, interval_secs)
+                .inspect_err(|error| tracing::warn!(%error, "CPU window unavailable"))
+                .unwrap_or(None))
         })
         .await
         .map_err(|err| AppError::Internal(format!("metrics sample task failed: {err}")))?
@@ -820,6 +826,17 @@ fn retire_legacy_llm_request_metrics(conn: &Connection) -> Result<(), AppError> 
     Ok(())
 }
 
+fn cpu_average(conn: &Connection, now: i64, interval_secs: u64) -> rusqlite::Result<Option<f64>> {
+    conn.query_row(
+        "SELECT CASE WHEN MAX(timestamp) = ?1 AND MAX(timestamp) - MIN(timestamp) >= 240
+                          AND COUNT(DISTINCT timestamp) * ?3 >= 240
+                     THEN AVG(cpu_percent) END
+         FROM host_metrics WHERE timestamp BETWEEN ?1 - ?2 AND ?1 AND cpu_percent IS NOT NULL",
+        params![now, super::CPU_WINDOW_SECS, interval_secs],
+        |row| row.get(0),
+    )
+}
+
 fn insert_host_metrics(conn: &Connection, host: &HostMetricsStatus) -> Result<(), AppError> {
     let primary_disk = host.busiest_disk();
     conn.execute(
@@ -1536,13 +1553,193 @@ fn load_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alerting::{
+        models::{AlertChannelPolicy, AlertConditions, AlertDeliveryPolicy},
+        store::AlertStore,
+    };
     use crate::metrics::models::{
         ClientMetricsSnapshot, DiskUsage, NetworkMetricsStatus, ProcessMetricsStatus,
     };
+    use crate::test_support::TestDirectory;
 
     fn test_connection() -> Connection {
         crate::db::initialize_sqlite_runtime().expect("initialize SQLite test runtime");
         Connection::open_in_memory().expect("open in-memory metrics db")
+    }
+
+    fn host_alerts(host: &HostMetricsStatus, average: Option<f64>) -> AlertConditions {
+        crate::metrics::build_alert_conditions(
+            host,
+            average,
+            &Default::default(),
+            None,
+            &Default::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn absent_host_readings_cannot_clear_pressure() {
+        let mut host = host_sample(100, 0);
+        host.cpu_percent = None;
+        host.memory_total_bytes = Some(0);
+        host.disks.clear();
+        let alerts = host_alerts(&host, Some(90.0));
+        assert!(alerts.firing.is_empty());
+        for resource in ["cpu", "memory", "disk"] {
+            assert!(
+                alerts
+                    .unavailable
+                    .contains(&format!("host_{resource}_pressure:router:router"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cpu_uses_five_minute_average_and_holds_on_incomplete_windows() {
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("cpu.db"));
+        let conn = test_connection();
+        init_metrics_db(&conn).unwrap();
+        let sample = |now, cpu| {
+            let mut host = host_sample(now, 0);
+            host.cpu_percent = Some(cpu);
+            insert_host_metrics(&conn, &host).unwrap();
+            host_alerts(&host, cpu_average(&conn, now, 5).unwrap())
+        };
+        let tick = |now, conditions: AlertConditions| {
+            store.reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
+        };
+        for now in (0..=300).step_by(5) {
+            let alerts = sample(now, if now == 300 { 100.0 } else { 20.0 });
+            assert!(alerts.firing.is_empty());
+            if now == 300 {
+                assert!(alerts.unavailable.is_empty());
+            }
+        }
+        for now in (900..1140).step_by(5) {
+            let alerts = sample(now, 75.0);
+            assert!(alerts.firing.is_empty());
+            assert!(
+                alerts
+                    .unavailable
+                    .contains("host_cpu_pressure:router:router")
+            );
+        }
+        for now in (1140..1170).step_by(5) {
+            let alerts = sample(now, if now == 1165 { 100.0 } else { 75.0 });
+            assert!(tick(now, alerts).await.unwrap().is_empty());
+        }
+        let firing = tick(1170, sample(1170, 50.0)).await.unwrap().remove(0);
+        assert_eq!(firing.severity, "warning");
+        assert_eq!(
+            firing.details,
+            serde_json::json!({"cpuPercent":75.0, "windowSeconds":300})
+        );
+        // A few isolated samples can span 5 minutes without covering 4.
+        for now in (1800..=2820).step_by(60) {
+            assert!(tick(now, sample(now, 0.0)).await.unwrap().is_empty());
+        }
+        let held = store.incident(firing.incident_id).await.unwrap().unwrap();
+        assert_eq!(held.status, "firing");
+        assert_eq!(held.last_seen_at, 1170);
+        assert_eq!(held.details["evaluation"], "unavailable");
+        assert_eq!(held.copy.summary_zh, "最近 5 分钟主机 CPU 平均使用率 75%。");
+        assert_eq!(
+            held.copy.summary_en,
+            "Host CPU averaged 75% over the last 5 minutes."
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_and_memory_need_thirty_seconds_even_when_critical_at_first_reading() {
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("direct.db"));
+        let tick = |now, high| {
+            let mut host = host_sample(now, 0);
+            if high {
+                host.disks[0].used_bytes = 3800; // 95%
+                host.memory_used_bytes = Some(1980); // 99%
+            }
+            store.reconcile_conditions(
+                "metrics".into(),
+                host_alerts(&host, None),
+                now,
+                3600,
+                Default::default(),
+            )
+        };
+        for (now, high) in [(0, true), (10, false), (20, true), (49, true)] {
+            assert!(tick(now, high).await.unwrap().is_empty());
+        }
+        let events = tick(50, true).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|e| e.transition == "firing" && e.severity == "critical")
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_escalation_pages_once_and_downgrade_needs_fifteen_minutes() {
+        let dir = TestDirectory::new().unwrap();
+        let policy = AlertDeliveryPolicy {
+            enabled: true,
+            channels: vec![AlertChannelPolicy {
+                channel: "telegram".into(),
+                min_severity: "action".into(),
+            }],
+            ..Default::default()
+        };
+        for (resource, high, below, above) in [
+            ("disk", 95, 89, 91),
+            ("memory", 99, 91, 93),
+            ("fd", 85, 84, 86),
+        ] {
+            let store = AlertStore::new(dir.path().join(resource));
+            let tick = |now, percent: u64| {
+                let mut host = host_sample(now, 0);
+                match resource {
+                    "disk" => host.disks[0].used_bytes = percent * 40,
+                    "memory" => host.memory_used_bytes = Some(percent * 20),
+                    _ => host.process.fd_usage_percent = Some(percent as f64),
+                }
+                store.reconcile_conditions(
+                    "metrics".into(),
+                    host_alerts(&host, None),
+                    now,
+                    3600,
+                    policy.clone(),
+                )
+            };
+            assert!(tick(0, 82).await.unwrap().is_empty());
+            let warning = tick(30, 82).await.unwrap().remove(0);
+            assert_eq!(warning.severity, "warning");
+            assert!(store.list_deliveries(10).await.unwrap().is_empty());
+            if resource != "fd" {
+                for now in [40, 69] {
+                    assert!(tick(now, high).await.unwrap().is_empty());
+                }
+            }
+            let escalation = tick(70, high).await.unwrap().remove(0);
+            assert_eq!(escalation.transition, "escalated");
+            assert_eq!(escalation.severity, "critical");
+            assert_eq!(escalation.incident_id, warning.incident_id);
+            for (now, value) in [(80, below), (100, above), (120, below), (140, above)] {
+                assert!(tick(now, value).await.unwrap().is_empty());
+            }
+            for now in (180..1080).step_by(60) {
+                assert!(tick(now, below).await.unwrap().is_empty());
+            }
+            let current = || store.incident(warning.incident_id.clone());
+            assert_eq!(current().await.unwrap().unwrap().severity, "critical");
+            assert!(tick(1080, below).await.unwrap().is_empty());
+            assert_eq!(current().await.unwrap().unwrap().severity, "warning");
+            let deliveries = store.list_deliveries(10).await.unwrap();
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].transition_id, escalation.id);
+        }
     }
 
     #[test]

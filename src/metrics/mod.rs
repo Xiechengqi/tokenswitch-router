@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+use crate::alerting::{
+    AlertingService,
+    models::{AlertCondition, AlertConditions},
+};
 use crate::clock_health::{ClockHealthService, ClockHealthStatus};
 use crate::config::{Config, MetricsConfig};
 use crate::error::AppError;
@@ -22,7 +26,6 @@ use crate::http_listener::HttpConnectionMetrics;
 use crate::models::{GatewayRequestObservation, ShareRequestLogEntry};
 use crate::proxy::ProxyRegistry;
 use crate::store::AppStore;
-use crate::{alerting::AlertingService, alerting::models::AlertCondition};
 
 use self::collector::{HostSampler, host_info};
 use self::models::{
@@ -30,6 +33,8 @@ use self::models::{
     MetricsHealth, MetricsSnapshot, RouterMetricsStatus,
 };
 use self::store::MetricsStore;
+
+const CPU_WINDOW_SECS: i64 = 300;
 
 /// A bounded, one-second resolution window of actual retry forwards after
 /// failures. It does not establish fallback success and is never persisted.
@@ -318,19 +323,24 @@ impl MetricsRegistry {
             None
         };
         let empty = LlmMetricsSnapshot::default();
-        let conditions = build_alert_conditions(
-            &host,
-            &router,
-            previous_router.as_ref(),
-            llm.as_ref().unwrap_or(&empty),
-            client_metrics_error.as_deref(),
-        );
         let (persistence, reconciliation) = run_sample_sinks(
             || {
-                self.store
-                    .insert_sample(host.clone(), router.clone(), clients)
+                self.store.insert_sample(
+                    host.clone(),
+                    router.clone(),
+                    clients,
+                    self.sample_interval_secs,
+                )
             },
-            || {
+            |cpu_average| {
+                let conditions = build_alert_conditions(
+                    &host,
+                    cpu_average,
+                    &router,
+                    previous_router.as_ref(),
+                    llm.as_ref().unwrap_or(&empty),
+                    client_metrics_error.as_deref(),
+                );
                 alerting.reconcile_metrics(
                     conditions,
                     host.timestamp,
@@ -1260,13 +1270,13 @@ async fn run_sample_sinks<P, PF, R, RF>(
 ) -> (Result<(), AppError>, Result<(), AppError>)
 where
     P: FnOnce() -> PF,
-    PF: Future<Output = Result<(), AppError>>,
-    R: FnOnce() -> RF,
+    PF: Future<Output = Result<Option<f64>, AppError>>,
+    R: FnOnce(Option<f64>) -> RF,
     RF: Future<Output = Result<(), AppError>>,
 {
     let persistence = persist().await;
-    let reconciliation = reconcile().await;
-    (persistence, reconciliation)
+    let reconciliation = reconcile(persistence.as_ref().ok().copied().flatten()).await;
+    (persistence.map(|_| ()), reconciliation)
 }
 
 fn combine_sample_results(
@@ -1284,15 +1294,16 @@ fn combine_sample_results(
 
 fn build_alert_conditions(
     host: &HostMetricsStatus,
+    cpu_average: Option<f64>,
     router: &RouterMetricsStatus,
     previous_router: Option<&RouterMetricsStatus>,
     llm: &LlmMetricsSnapshot,
     client_metrics_error: Option<&str>,
-) -> Vec<AlertCondition> {
-    let mut conditions = Vec::new();
+) -> AlertConditions {
+    let mut conditions = AlertConditions::default();
     let mut push =
         |kind: &str, severity: &str, title: &str, message: &str, details: serde_json::Value| {
-            conditions.push(AlertCondition {
+            conditions.firing.push(AlertCondition {
                 fingerprint: format!("{kind}:router:router"),
                 scope: "metrics".into(),
                 kind: kind.into(),
@@ -1323,46 +1334,47 @@ fn build_alert_conditions(
             );
         }
     }
-    if let Some(cpu) = host.cpu_percent {
-        if cpu >= 90.0 {
-            push(
-                "host_cpu_pressure",
-                "critical",
-                "Host CPU pressure",
-                "Host CPU usage is critical",
-                serde_json::json!({ "cpuPercent": cpu }),
-            );
-        } else if cpu >= 75.0 {
+    if let Some(cpu) = host.cpu_percent.and(cpu_average) {
+        if cpu >= 75.0 {
             push(
                 "host_cpu_pressure",
                 "warning",
                 "Host CPU pressure",
-                "Host CPU usage is elevated",
-                serde_json::json!({ "cpuPercent": cpu }),
+                "Host CPU average is elevated",
+                serde_json::json!({ "cpuPercent": cpu, "windowSeconds": CPU_WINDOW_SECS }),
             );
         }
+    } else {
+        conditions
+            .unavailable
+            .insert("host_cpu_pressure:router:router".into());
     }
-    if let (Some(used), Some(total)) = (host.memory_used_bytes, host.memory_total_bytes) {
-        if total > 0 {
-            let percent = used as f64 * 100.0 / total as f64;
-            if percent >= 92.0 {
-                push(
-                    "host_memory_pressure",
-                    "critical",
-                    "Host memory pressure",
-                    "Host memory usage is critical",
-                    serde_json::json!({ "memoryUsagePercent": percent }),
-                );
-            } else if percent >= 80.0 {
-                push(
-                    "host_memory_pressure",
-                    "warning",
-                    "Host memory pressure",
-                    "Host memory usage is elevated",
-                    serde_json::json!({ "memoryUsagePercent": percent }),
-                );
-            }
+    if let (Some(used), Some(total)) = (
+        host.memory_used_bytes,
+        host.memory_total_bytes.filter(|&n| n > 0),
+    ) {
+        let percent = used as f64 * 100.0 / total as f64;
+        if percent >= 92.0 {
+            push(
+                "host_memory_pressure",
+                "critical",
+                "Host memory pressure",
+                "Host memory usage is critical",
+                serde_json::json!({ "memoryUsagePercent": percent }),
+            );
+        } else if percent >= 80.0 {
+            push(
+                "host_memory_pressure",
+                "warning",
+                "Host memory pressure",
+                "Host memory usage is elevated",
+                serde_json::json!({ "memoryUsagePercent": percent }),
+            );
         }
+    } else {
+        conditions
+            .unavailable
+            .insert("host_memory_pressure:router:router".into());
     }
     if let Some(disk) = host.busiest_disk() {
         let percent = disk.used_bytes as f64 * 100.0 / disk.total_bytes as f64;
@@ -1389,6 +1401,10 @@ fn build_alert_conditions(
                 }),
             );
         }
+    } else {
+        conditions
+            .unavailable
+            .insert("host_disk_pressure:router:router".into());
     }
     if router.ssh_forward_listeners > router.active_routes + 2 {
         push(
@@ -1679,6 +1695,7 @@ mod tests {
                     network: NetworkMetricsStatus::default(),
                     process: ProcessMetricsStatus::default(),
                 },
+                None,
                 &RouterMetricsStatus {
                     model_route_failover_total: Some(10_000),
                     model_route_failover_window_count: count,
@@ -1692,12 +1709,14 @@ mod tests {
         for count in [None, Some(0), Some(19)] {
             assert!(
                 !make(count)
+                    .firing
                     .iter()
                     .any(|condition| condition.kind == "route_failover")
             );
         }
         let conditions = make(Some(20));
         let alert = conditions
+            .firing
             .iter()
             .find(|condition| condition.kind == "route_failover")
             .unwrap();
@@ -1766,12 +1785,14 @@ mod tests {
         };
         let conditions = build_alert_conditions(
             &host,
+            None,
             &current,
             Some(&previous),
             &LlmMetricsSnapshot::default(),
             None,
         );
         let kinds = conditions
+            .firing
             .iter()
             .map(|condition| condition.kind.as_str())
             .collect::<Vec<_>>();
@@ -1785,7 +1806,8 @@ mod tests {
         let reconcile_flag = reconciled.clone();
         let (persistence, reconciliation) = run_sample_sinks(
             || async { Err(AppError::Internal("injected metrics failure".into())) },
-            move || async move {
+            move |cpu_average| async move {
+                assert_eq!(cpu_average, None);
                 reconcile_flag.store(true, Ordering::Release);
                 Ok(())
             },

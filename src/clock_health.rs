@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::alerting::AlertingService;
-use crate::alerting::models::AlertCondition;
+use crate::alerting::models::{AlertCondition, AlertConditions};
 use crate::config::ClockHealthConfig;
 use crate::metrics::MetricsRegistry;
 
@@ -22,6 +22,9 @@ const AHEAD_WARNING_MS: i64 = 2_000;
 const AHEAD_CRITICAL_MS: i64 = 4_000;
 const AHEAD_REJECTION_MS: i64 = 5_000;
 const RECOVERY_ABS_MS: i64 = 2_000;
+const SKEW: &str = "router_clock_skew:router:router";
+const ASSURANCE: &str = "router_clock_assurance_lost:router:router";
+const NTP: &str = "router_ntp_unsynchronized:router:router";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,7 +118,7 @@ struct ClockAlertMachine {
 }
 
 impl ClockAlertMachine {
-    fn observe(&mut self, assessment: &ProbeAssessment) -> Vec<AlertCondition> {
+    fn observe(&mut self, assessment: &ProbeAssessment) -> AlertConditions {
         if let Some(offset_ms) = assessment.offset_ms {
             self.reference_bad_streak = 0;
             let raw = classify_offset(offset_ms);
@@ -165,20 +168,34 @@ impl ClockAlertMachine {
             None => {}
         }
 
+        // A higher-priority condition can mask another fault, and streaks
+        // start over on restart. Only positive evidence can clear each one.
+        let mut conditions = AlertConditions::default();
+        if self.recovery_streak < 3 {
+            conditions.unavailable.insert(SKEW.into());
+        }
+        if assessment.offset_ms.is_none() {
+            conditions.unavailable.insert(ASSURANCE.into());
+        }
+        if assessment.ntp_synchronized != Some(true) {
+            conditions.unavailable.insert(NTP.into());
+        }
         if let Some((risk, offset_ms)) = self.active_skew {
-            return vec![skew_condition(risk, offset_ms, assessment)];
+            conditions
+                .firing
+                .push(skew_condition(risk, offset_ms, assessment));
+        } else if self.reference_bad_streak >= 2 && self.ntp_bad_streak >= 2 {
+            conditions
+                .firing
+                .push(assurance_condition("critical", assessment));
+        } else if self.reference_bad_streak >= 5 {
+            conditions
+                .firing
+                .push(assurance_condition("warning", assessment));
+        } else if self.ntp_bad_streak >= 5 {
+            conditions.firing.push(ntp_condition(assessment));
         }
-
-        if self.reference_bad_streak >= 2 && self.ntp_bad_streak >= 2 {
-            return vec![assurance_condition("critical", assessment)];
-        }
-        if self.reference_bad_streak >= 5 {
-            return vec![assurance_condition("warning", assessment)];
-        }
-        if self.ntp_bad_streak >= 5 {
-            return vec![ntp_condition(assessment)];
-        }
-        Vec::new()
+        conditions
     }
 }
 
@@ -284,8 +301,9 @@ impl ClockHealthService {
         }
     }
 
-    async fn publish(&self, assessment: &ProbeAssessment) -> Vec<AlertCondition> {
-        let conditions = self.machine.lock().await.observe(assessment);
+    async fn publish(&self, assessment: &ProbeAssessment) -> AlertConditions {
+        let mut conditions = self.machine.lock().await.observe(assessment);
+        conditions.interval_secs = self.config.probe_interval_secs;
         let last_success_at = self.latest.read().await.last_success_at;
         let (status, direction, confidence) = if let Some(offset_ms) = assessment.offset_ms {
             (
@@ -556,7 +574,7 @@ fn offset_direction(offset_ms: i64) -> &'static str {
 fn skew_condition(risk: Risk, offset_ms: i64, assessment: &ProbeAssessment) -> AlertCondition {
     let direction = offset_direction(offset_ms);
     AlertCondition {
-        fingerprint: "router_clock_skew:router:router".into(),
+        fingerprint: SKEW.into(),
         scope: "clock".into(),
         kind: "router_clock_skew".into(),
         entity_kind: "router".into(),
@@ -579,7 +597,7 @@ fn skew_condition(risk: Risk, offset_ms: i64, assessment: &ProbeAssessment) -> A
 
 fn assurance_condition(severity: &str, assessment: &ProbeAssessment) -> AlertCondition {
     AlertCondition {
-        fingerprint: "router_clock_assurance_lost:router:router".into(),
+        fingerprint: ASSURANCE.into(),
         scope: "clock".into(),
         kind: "router_clock_assurance_lost".into(),
         entity_kind: "router".into(),
@@ -597,7 +615,7 @@ fn assurance_condition(severity: &str, assessment: &ProbeAssessment) -> AlertCon
 
 fn ntp_condition(assessment: &ProbeAssessment) -> AlertCondition {
     AlertCondition {
-        fingerprint: "router_ntp_unsynchronized:router:router".into(),
+        fingerprint: NTP.into(),
         scope: "clock".into(),
         kind: "router_ntp_unsynchronized".into(),
         entity_kind: "router".into(),
@@ -617,6 +635,8 @@ fn ntp_condition(assessment: &ProbeAssessment) -> AlertCondition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alerting::{models::AlertTransition, store::AlertStore};
+    use crate::test_support::TestDirectory;
 
     fn source(offset_ms: i64, rtt_ms: u64) -> ClockSourceResult {
         ClockSourceResult {
@@ -678,15 +698,36 @@ mod tests {
         assert!(
             machine
                 .observe(&assessment(Some(-26_000), Some(false)))
+                .firing
                 .is_empty()
         );
         assert_eq!(
-            machine.observe(&assessment(Some(-26_000), Some(false)))[0].severity,
+            machine
+                .observe(&assessment(Some(-26_000), Some(false)))
+                .firing[0]
+                .severity,
             "critical"
         );
-        assert_eq!(machine.observe(&assessment(Some(0), Some(true))).len(), 1);
-        assert_eq!(machine.observe(&assessment(Some(0), Some(true))).len(), 1);
-        assert!(machine.observe(&assessment(Some(0), Some(true))).is_empty());
+        assert_eq!(
+            machine
+                .observe(&assessment(Some(0), Some(true)))
+                .firing
+                .len(),
+            1
+        );
+        assert_eq!(
+            machine
+                .observe(&assessment(Some(0), Some(true)))
+                .firing
+                .len(),
+            1
+        );
+        assert!(
+            machine
+                .observe(&assessment(Some(0), Some(true)))
+                .firing
+                .is_empty()
+        );
     }
 
     #[test]
@@ -694,7 +735,157 @@ mod tests {
         let mut machine = ClockAlertMachine::default();
         let mut sample = assessment(Some(7_000), Some(false));
         sample.uncertainty_ms = Some(1_000);
-        assert_eq!(machine.observe(&sample)[0].severity, "critical");
+        assert_eq!(machine.observe(&sample).firing[0].severity, "critical");
+    }
+
+    async fn tick(
+        store: &AlertStore,
+        machine: &mut ClockAlertMachine,
+        now: i64,
+        offset: Option<i64>,
+        ntp: Option<bool>,
+    ) -> Vec<AlertTransition> {
+        store
+            .reconcile_conditions(
+                "clock".into(),
+                machine.observe(&assessment(offset, ntp)),
+                now,
+                3600,
+                Default::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn clock_restart_requires_fifteen_minutes_of_quorum_to_resolve_once() {
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("clock.db"));
+        let mut machine = ClockAlertMachine::default();
+        for now in (0..=300).step_by(60) {
+            tick(&store, &mut machine, now, None, Some(true)).await;
+        }
+        let active = store.list_incidents(10, true).await.unwrap().remove(0);
+        assert_eq!(active.fingerprint, ASSURANCE);
+        let mut machine = ClockAlertMachine::default();
+        for now in (360..600).step_by(60) {
+            assert!(
+                tick(&store, &mut machine, now, None, Some(true))
+                    .await
+                    .is_empty()
+            );
+        }
+        let held = store.incident(active.id.clone()).await.unwrap().unwrap();
+        assert_eq!(held.last_seen_at, 300);
+        assert_eq!(held.details["evaluation"], "unavailable");
+        assert!(
+            tick(&store, &mut machine, 600, None, Some(true))
+                .await
+                .is_empty()
+        );
+        for now in (660..1560).step_by(60) {
+            assert!(
+                tick(&store, &mut machine, now, Some(0), Some(true))
+                    .await
+                    .is_empty()
+            );
+        }
+        let resolved = tick(&store, &mut machine, 1560, Some(0), Some(true)).await;
+        assert_eq!(resolved[0].incident_id, active.id);
+        assert!(
+            tick(&store, &mut machine, 1620, Some(0), Some(true))
+                .await
+                .is_empty()
+        );
+        let events = store.pending_in_app_events().await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e.transition.as_str())
+                .collect::<Vec<_>>(),
+            ["firing", "resolved"]
+        );
+        assert_eq!(events[1].occurred_at, 1560);
+    }
+
+    #[tokio::test]
+    async fn slow_probe_interval_can_still_recover() {
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("clock.db"));
+        let mut machine = ClockAlertMachine::default();
+        let mut transitions = Vec::new();
+        for step in 0..12 {
+            let offset = (step >= 6).then_some(0);
+            let mut conditions = machine.observe(&assessment(offset, Some(true)));
+            conditions.interval_secs = 600;
+            for event in store
+                .reconcile_conditions(
+                    "clock".into(),
+                    conditions,
+                    step * 600,
+                    3600,
+                    Default::default(),
+                )
+                .await
+                .unwrap()
+            {
+                transitions.push((event.transition, event.occurred_at));
+            }
+        }
+        // Normal from 3600; the first sample at least 15 minutes later is 4800.
+        assert_eq!(
+            transitions,
+            [
+                ("firing".to_string(), 3_000),
+                ("resolved".to_string(), 4_800)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn masked_or_unknown_ntp_and_persistent_skew_survive_restart() {
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("clock.db"));
+        let mut machine = ClockAlertMachine::default();
+        for now in (0..=300).step_by(60) {
+            tick(&store, &mut machine, now, Some(0), Some(false)).await;
+        }
+        // A skew alert masks NTP. After restart the offset is below the
+        // warning threshold but still outside the recovery band.
+        tick(&store, &mut machine, 360, Some(7_000), Some(false)).await;
+        let mut machine = ClockAlertMachine::default();
+        for now in (420..=1440).step_by(60) {
+            assert!(
+                tick(&store, &mut machine, now, Some(-RECOVERY_ABS_MS), None)
+                    .await
+                    .is_empty()
+            );
+        }
+        for now in [1500, 1560] {
+            assert!(
+                tick(&store, &mut machine, now, Some(0), None)
+                    .await
+                    .is_empty()
+            );
+        }
+        let active = store.list_incidents(10, true).await.unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(
+            active
+                .iter()
+                .all(|i| i.details["evaluation"] == "unavailable")
+        );
+        assert!(
+            active
+                .iter()
+                .any(|i| i.fingerprint == NTP && i.last_seen_at == 300)
+        );
+        assert!(
+            active
+                .iter()
+                .any(|i| i.fingerprint == SKEW && i.last_seen_at == 360)
+        );
+        assert_eq!(store.pending_in_app_events().await.unwrap().len(), 2);
     }
 
     #[test]

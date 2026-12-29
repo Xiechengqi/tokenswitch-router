@@ -489,7 +489,11 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 
 `src/alerting/` 使用 metrics SQLite 保存 `alert_incidents`、`alert_transitions`、`alert_deliveries`、`alert_delivery_attempts`、`alert_channel_checks` 和 `alert_source_events`。Fingerprint 保证同一条件同时只有一个活跃事故；Metrics 条件按完整观测集 reconcile，Client presence 则通过业务库 `operator_alert_signal_outbox` 跨库传递，source event ID 同时在两侧去重。
 
-事故状态为 `firing`、`acknowledged`、`silenced`、`resolved`。warning/info 条件先在 `alert_condition_candidates` 持续观测 30 秒才升级为事故，已有条件需连续消失 60 秒才恢复，以吸收指标阈值抖动；critical 仍立即触发。确认与静默不伪造恢复；严重级别升级会重新唤醒已确认事故，静默到期仍异常时自动回到 firing，真实恢复始终产生 recovery transition。warning 不产生周期提醒；未确认 critical 的提醒以配置间隔为起点指数退避，最长 24 小时。每次可通知 transition 在同一 metrics SQLite 事务内冻结渠道 payload 并创建 delivery；同一事故尚未发送的旧 delivery 会先进入不可重试的 `superseded`，且曾接收高等级 firing 的当前启用渠道不会因事故降级而漏掉 recovery。worker 使用 60 秒 claim lease、带稳定 jitter 的指数退避和 12 次自动尝试；attempt number 防止过期 worker 覆盖已被重新认领的投递。
+事故状态为 `firing`、`acknowledged`、`silenced`、`resolved`。指标和时钟告警用 `alert_condition_candidates` 持久化连续采样时间。warning 和 info 持续 30 秒才触发。主机 CPU 按最近 5 分钟平均使用率判断，至少覆盖 4 分钟，达到 75% 触发警告。磁盘和内存使用率达到 80% 为警告，分别达到 90% 和 92% 为严重。两者直接触发严重和从警告升级都需持续 30 秒。FD 达到 85% 立即触发严重。这三类连续 15 分钟低于严重线才降回警告，降级不发通知。LLM 服务失败率沿用独立的触发、恢复和重开规则。其余 critical 条件立即触发。
+
+恢复从首个确认正常的采样开始计时，时长取该类型的 `flap_suppress_secs`。资源和时钟类需连续正常 15 分钟，未设置窗口的类型需 60 秒。SSH 监听文件描述符耗尽还要先连续 60 秒确认有余量。时钟偏移需取得时间源共识且连续 3 次偏移绝对值小于 2 秒，NTP 需明确同步。暂时无法判断时保持事故，既不刷新也不关闭。再次异常、无法判断或采样断档都会重置恢复计时。恢复计时允许的最大采样间隔，指标为配置周期的两倍加 1 秒，时钟为 120 秒与探测周期两倍加 1 秒中的较大值。触发计时至少容忍 120 秒，因为主机内存耗尽时采样会明显变慢。确认恢复后再次触发会创建新事故，初始化时只为曾静默重开且最新状态流转仍为已恢复的活跃事故补一条 `reopened`，供站内通知同步，不补发渠道消息。
+
+确认与静默不伪造恢复；严重级别升级会重新唤醒已确认事故，静默到期仍异常时自动回到 firing，真实恢复始终产生 recovery transition。warning 不产生周期提醒；未确认 critical 的提醒以配置间隔为起点指数退避，最长 24 小时。每次可通知 transition 在同一 metrics SQLite 事务内冻结渠道 payload 并创建 delivery；同一事故尚未发送的旧 delivery 会先进入不可重试的 `superseded`，且曾接收高等级 firing 的当前启用渠道不会因事故降级而漏掉 recovery。worker 使用 60 秒 claim lease、带稳定 jitter 的指数退避和 12 次自动尝试；attempt number 防止过期 worker 覆盖已被重新认领的投递。
 
 渠道适配器通过稳定的字符串 ID 注册，投递 policy、outbox、渠道状态和管理 API 均不依赖具体供应商。当前注册 Telegram adapter（Bot `sendMessage`）与独立的运维 Bark adapter（`POST /push`）；未来渠道可在不改动事故状态机和存储模型的前提下加入。所有渠道错误在持久化和 API 返回前截断并清除换行或 Token/Device Key，Secret Settings 只返回 `hasValue`。
 
