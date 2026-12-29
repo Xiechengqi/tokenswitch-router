@@ -232,14 +232,17 @@ fn vouchers(
         list.push(item);
     }
     if owner {
+        use market_vouchers::{FALSE_PAYMENT, PAYMENT_REVERSED};
         let count = c.query_row(
-            "SELECT count(*) + (SELECT count(*) FROM market_financial_risk_events r
+            &format!("SELECT count(*) + (SELECT count(*) FROM market_financial_risk_events r
+                INDEXED BY market_financial_risk_events_kind_object
                 JOIN market_voucher_orders o ON o.id=r.object_id AND o.buyer=r.subject_id
-                WHERE r.kind='c2c_false_payment' AND o.buyer!=?1 AND o.seller!=?1
-                AND (SELECT action FROM market_voucher_events WHERE object_kind='order'
-                     AND object_id=o.id ORDER BY id DESC LIMIT 1)='appealed')
+                WHERE r.kind IN ('{FALSE_PAYMENT}','{PAYMENT_REVERSED}') AND o.buyer!=?1 AND o.seller!=?1
+                AND CASE WHEN r.kind='{PAYMENT_REVERSED}' THEN r.id={}
+                    ELSE {} END)
              FROM market_voucher_orders INDEXED BY voucher_open_cases WHERE
              (state='disputed' OR late_state='open') AND buyer!=?1 AND seller!=?1",
+                market_vouchers::open_reversal_sql("o.id"),market_vouchers::appeal_pending_sql()),
             params![user],
             |r| r.get(0),
         )?;

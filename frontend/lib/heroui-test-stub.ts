@@ -3,10 +3,11 @@
 import Module from "node:module";
 import { createElement, type ReactNode } from "react";
 
-type Props = { children?: ReactNode; "aria-label"?: string };
+type Props = { children?: ReactNode; "aria-label"?: string; isDisabled?: boolean };
 
 function part(tag: string): unknown {
-  const render = ({ children, "aria-label": label }: Props) => createElement(tag, { "aria-label": label }, children);
+  const render = ({ children, "aria-label": label, isDisabled }: Props) =>
+    createElement(tag, { "aria-label": label, disabled: tag === "button" && isDisabled ? true : undefined }, children);
   // Compound parts such as Modal.Header render their children the same way.
   return new Proxy(render, { get: (target, name) =>
     typeof name === "string" && /^[A-Z]/.test(name) ? part("div") : Reflect.get(target, name) });

@@ -56,10 +56,16 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             ("reminder", "seller") => Some("voucher_delivery_reminder"),
             ("delivered", _) => Some("voucher_delivery"),
             ("disputed" | "escalated" | "late", _) => Some("voucher_review"),
-            ("asked", "buyer" | "seller") | ("appealed", "handler") => Some("voucher_review"),
-            ("falsePayment" | "clearRestriction" | "returned" | "lateClosed" | "upheld", _) => {
-                Some("voucher_decision")
+            ("reversed", "buyer" | "handler") => Some("voucher_review"),
+            ("note", "seller") if text_field(item, "status") == "delivered" => {
+                Some("voucher_review")
             }
+            ("asked", "buyer" | "seller") | ("appealed", "handler") => Some("voucher_review"),
+            (
+                "falsePayment" | "clearRestriction" | "returned" | "lateClosed" | "upheld"
+                | "reversalConfirmed" | "reversalDismissed" | "reversalSettled",
+                _,
+            ) => Some("voucher_decision"),
             _ => None,
         },
         "voucher_seller_changed" => Some("voucher_seller_status"),

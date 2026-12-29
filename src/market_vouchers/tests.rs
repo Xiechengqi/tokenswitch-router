@@ -5,6 +5,7 @@ use ed25519_dalek::{Signer, SigningKey};
 mod disputes;
 mod payments;
 mod recovery;
+mod reversals;
 
 const AT: &str = "2026-11-29T23:55:00Z";
 const MIDNIGHT: &str = "2026-11-30T00:05:00Z";

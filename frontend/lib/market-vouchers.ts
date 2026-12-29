@@ -205,6 +205,8 @@ export type VoucherOrderStage =
   | "handler"
   | "late_review";
 export type OrderDetail = Order & {
+  reversalDeadline?: string | null;
+  buyerRecord?: { ageDays: number; bought: number; openReversals: number };
   otherOverdue?: boolean;
   canBuyElsewhere?: boolean;
   restricted: boolean;
@@ -224,7 +226,7 @@ export type OrderDetail = Order & {
   dispute?: VoucherDisputeDetail | null;
 };
 export type VoucherDisputeDetail = {
-  kind: "disputed" | "escalated" | "late";
+  kind: "disputed" | "escalated" | "late" | "reversed";
   openedBy: "buyer" | "seller" | "system";
   openedAt: string;
   buyer: Statement | null;
@@ -301,7 +303,8 @@ export type VoucherCommand =
       action: "order";
       orderId: string;
       version: number;
-      operation: "paid" | "cancel" | "withdraw" | "deliver" | "dispute" | "note" | "late" | "appeal";
+      operation: "paid" | "cancel" | "withdraw" | "deliver" | "dispute" | "note" | "late" | "appeal"
+        | "reversed" | "reversalSettled";
       note?: string;
     }
   | ({ action: "policy" } & VoucherPolicy)
@@ -310,7 +313,8 @@ export type VoucherCommand =
       action: "resolve";
       orderId: string;
       version: number;
-      decision: "deliver" | "return" | "falsePayment" | "closeLate" | "clearRestriction" | "uphold";
+      decision: "deliver" | "return" | "falsePayment" | "closeLate" | "clearRestriction" | "uphold"
+        | "reversalConfirmed" | "reversalDismissed";
       reason: string;
     }
   | { action: "ask"; orderId: string; version: number; target: "buyer" | "seller" | "both"; question: string }

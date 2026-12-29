@@ -20,7 +20,8 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 
 // Recipient and role checks apply to every operation, including cursor lookup,
 // unread counts and mark-all. The client cannot choose an audience or recipient.
-const VISIBLE: &str = "WITH visible AS (
+fn visible_sql(query: &str) -> String {
+    format!("WITH visible AS (
     SELECT 'market:' || id AS id,
         CASE WHEN event_kind IN ('client_price_increase','client_price_changed','client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
@@ -46,12 +47,17 @@ const VISIBLE: &str = "WITH visible AS (
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'overdue'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND ?1 IN (o.buyer,o.seller) AND o.state='paid'))
-        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'asked'
-            OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
-                AND ?1 IN (o.buyer,o.seller) AND (o.state='disputed' OR o.late_state='open')))
-        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'appealed'
-            OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
-                AND o.state='returned' AND o.version=json_extract(payload_json,'$.version')))
+        AND (event_kind!='voucher_order_updated' OR CASE
+            WHEN json_extract(payload_json,'$.action')='appealed' THEN
+                EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
+                    AND {} IS NOT NULL AND o.version=json_extract(payload_json,'$.version'))
+            WHEN json_extract(payload_json,'$.action') IN ('asked','reversed')
+                OR (json_extract(payload_json,'$.action')='note' AND json_extract(payload_json,'$.status')='delivered')
+            THEN EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
+                AND o.state=json_extract(payload_json,'$.status')
+                AND (json_extract(payload_json,'$.action')!='asked' OR ?1 IN (o.buyer,o.seller))
+                AND (o.state='disputed' OR o.late_state='open' OR (o.state='delivered' AND {} IS NOT NULL)))
+            ELSE 1 END)
     UNION ALL
     SELECT e.id,
         CASE WHEN e.event_kind = 'share_termination_updated' THEN 'service' ELSE e.category END AS category,
@@ -65,7 +71,8 @@ const VISIBLE: &str = "WITH visible AS (
            WHERE personal.id = json_extract(e.payload_json, '$.clientEventId')
              AND personal.scope = 'user' AND personal.recipient_email = ?2
        ))
-) ";
+) {query}", crate::market_vouchers::restriction_sql(), crate::market_vouchers::open_reversal_sql("o.id"))
+}
 
 fn db_error(context: &'static str) -> impl FnOnce(crate::db::Error) -> AppError {
     move |error| AppError::Internal(format!("{context} failed: {error}"))
@@ -131,7 +138,7 @@ struct ReadResult {
 
 fn position_tx(conn: &Connection, viewer: &Viewer<'_>, id: &str) -> Result<i64, AppError> {
     conn.query_row(
-        &format!("{VISIBLE} SELECT sort_at FROM visible WHERE id = ?4"),
+        &visible_sql("SELECT sort_at FROM visible WHERE id = ?4"),
         params![viewer.user_id, viewer.email, viewer.owner, id],
         |row| row.get(0),
     )
@@ -142,7 +149,7 @@ fn position_tx(conn: &Connection, viewer: &Viewer<'_>, id: &str) -> Result<i64, 
 
 fn unread_tx(conn: &Connection, viewer: &Viewer<'_>) -> Result<i64, AppError> {
     conn.query_row(
-        &format!("{VISIBLE} SELECT COUNT(*) FROM visible WHERE read_at IS NULL"),
+        &visible_sql("SELECT COUNT(*) FROM visible WHERE read_at IS NULL"),
         params![viewer.user_id, viewer.email, viewer.owner],
         |row| row.get(0),
     )
@@ -155,11 +162,13 @@ fn feed_tx(
     cursor: Option<&str>,
 ) -> Result<FeedPage, AppError> {
     let cursor_at = cursor.map(|id| position_tx(conn, viewer, id)).transpose()?;
-    let mut statement = conn.prepare(&format!(
-        "{VISIBLE} SELECT id, category, event_kind, object_kind, object_id, payload_json, read_at, sort_at
+    let mut statement = conn
+        .prepare(&visible_sql(&format!(
+        "SELECT id, category, event_kind, object_kind, object_id, payload_json, read_at, sort_at
          FROM visible WHERE (?4 IS NULL OR sort_at < ?4 OR (sort_at = ?4 AND id < ?5))
          ORDER BY sort_at DESC, id DESC LIMIT {}", PAGE_SIZE + 1
-    )).map_err(db_error("prepare notification center"))?;
+    )))
+        .map_err(db_error("prepare notification center"))?;
     let mut items = statement
         .query_map(
             params![
@@ -273,8 +282,10 @@ fn feed_tx(
         .flatten();
     let (market, event): (i64, i64) = conn
         .query_row(
-            &format!("{VISIBLE} SELECT COALESCE(MAX(CASE WHEN source = 'market' THEN source_rowid END), 0),
-                COALESCE(MAX(CASE WHEN source = 'event' THEN source_rowid END), 0) FROM visible"),
+            &visible_sql(
+                "SELECT COALESCE(MAX(CASE WHEN source = 'market' THEN source_rowid END), 0),
+                COALESCE(MAX(CASE WHEN source = 'event' THEN source_rowid END), 0) FROM visible",
+            ),
             params![viewer.user_id, viewer.email, viewer.owner],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -335,10 +346,10 @@ fn mark_read_tx(
         (id = ?4 OR (?4 = 'all' AND ((source = 'market' AND source_rowid <= ?5)
             OR (source = 'event' AND source_rowid <= ?6))))";
     conn.execute(
-        &format!(
-            "{VISIBLE} UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?7)
+        &visible_sql(&format!(
+            "UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?7)
         WHERE recipient_user_id = ?1 AND 'market:' || id IN ({targets})"
-        ),
+        )),
         params![
             viewer.user_id,
             viewer.email,
@@ -350,10 +361,22 @@ fn mark_read_tx(
         ],
     )
     .map_err(db_error("mark market notifications read"))?;
-    conn.execute(&format!("{VISIBLE} INSERT OR IGNORE INTO user_notification_reads (user_id, notification_id, read_at)
-        SELECT ?1, e.id, ?7 FROM user_notification_events e WHERE e.id IN ({targets})"),
-        params![viewer.user_id, viewer.email, viewer.owner, id, boundary.market, boundary.event, read_at])
-        .map_err(db_error("mark notification center events read"))?;
+    conn.execute(
+        &visible_sql(&format!(
+            "INSERT OR IGNORE INTO user_notification_reads (user_id, notification_id, read_at)
+        SELECT ?1, e.id, ?7 FROM user_notification_events e WHERE e.id IN ({targets})"
+        )),
+        params![
+            viewer.user_id,
+            viewer.email,
+            viewer.owner,
+            id,
+            boundary.market,
+            boundary.event,
+            read_at
+        ],
+    )
+    .map_err(db_error("mark notification center events read"))?;
     Ok(ReadResult {
         unread: unread_tx(conn, viewer)?,
         read_at,
@@ -667,6 +690,20 @@ pub(crate) async fn store_owner_alerts(
     }
     tx.commit()
         .map_err(db_error("commit Owner notification batch"))
+}
+
+#[cfg(test)]
+pub(crate) fn voucher_bell(c: &Connection, user: &str, id: &str, action: &str) -> bool {
+    let viewer = Viewer {
+        user_id: user,
+        email: "",
+        owner: false,
+    };
+    feed_tx(c, &viewer, None)
+        .unwrap()
+        .items
+        .iter()
+        .any(|n| n.object_id == id && n.payload["action"] == action)
 }
 
 #[cfg(test)]

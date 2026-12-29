@@ -71,6 +71,8 @@ const orderDone: Record<string, [string, string]> = {
   withdraw: ["Payment report withdrawn", "已撤回付款声明"],
   deliver: ["Cards delivered", "卡密已交付"],
   dispute: ["Dispute opened", "已发起争议"],
+  reversed: ["Payment reversal reported", "已报告付款撤回"],
+  reversalSettled: ["Payment received. Case closed", "款已补回，已结案"],
   appeal: ["Appeal submitted", "已提交申诉"],
   note: ["Evidence added", "已补充说明"],
   late: ["Late payment reported", "已报告迟到付款"],
@@ -240,6 +242,18 @@ export function useVoucherActions(actor: string, admin = false) {
   };
 }
 export type Actions = ReturnType<typeof useVoucherActions>;
+export type OrderWrite = Extract<VoucherCommand, { action: "order" | "ask" | "resolve" }>;
+
+/** A refusal may mean the version changed. Refresh without clearing the draft. */
+export async function runOrderWrite(run: Actions["run"], command: OrderWrite, setDraft: (value: string) => void,
+  done: (result: Receipt) => void, retry: () => void) {
+  const receipt = await run(command, (result) => {
+    setDraft("");
+    done(result);
+  }, { scope: `order:${command.orderId}` });
+  if (!receipt) retry();
+}
+
 /** How often an open voucher page rereads what other people may change. */
 export const VOUCHER_POLL_MS = 15_000;
 /** While an order waits on the other side (payment or delivery). */
@@ -667,6 +681,10 @@ const statuses: Record<string, [string, string]> = {
   note: ["Evidence added", "已补充说明"],
   late: ["Late payment reported", "已报告迟到付款"],
   lateClosed: ["Late payment case closed", "迟付案件已结案"],
+  reversed: ["Payment reversal reported", "卖家报告付款撤回"],
+  reversalSettled: ["Payment received. Case closed", "款已补回，已结案"],
+  reversalConfirmed: ["Payment reversal confirmed", "已确认付款撤回"],
+  reversalDismissed: ["Payment reversal dismissed", "未认定付款撤回，已结案"],
   clearRestriction: ["Restriction cleared", "已解除限制"],
   askedBuyer: ["Question for the buyer", "向买家提问"],
   askedSeller: ["Question for the seller", "向卖家提问"],

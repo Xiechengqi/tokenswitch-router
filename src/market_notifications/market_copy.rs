@@ -304,7 +304,7 @@ fn order(n: &mut Notice, p: &Value) -> &'static str {
             .collect::<Vec<_>>()
             .join(if !zh {
                 ". "
-            } else if p["action"] == "disputed" {
+            } else if p["action"] == "disputed" || p["action"] == "reversed" {
                 "。"
             } else {
                 "，"

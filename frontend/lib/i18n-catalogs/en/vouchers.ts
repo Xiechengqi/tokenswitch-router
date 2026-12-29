@@ -33,7 +33,7 @@ export default {
  "walletVoucher.error.receipt": "The result did not arrive. Retry to check it.",
  "walletVoucher.error.record": "This record is unavailable. Check the code, owner and status.",
  "walletVoucher.error.redeemed": "This voucher has already been redeemed. Check the redemption history.",
- "walletVoucher.error.restricted": "Purchases are restricted after a verified false payment. Review the order history.",
+ "walletVoucher.error.restricted": "You can’t place new orders after a confirmed false or reversed payment. Review the order history.",
  "walletVoucher.error.reveal": "Viewing these codes would exceed today’s wallet limit. Choose fewer cards.",
  "walletVoucher.error.reviewCard": "We’re checking this voucher. The code and balance are unchanged. Check again later.",
  "walletVoucher.error.reviewOrder": "We’re checking this order. The vouchers and balance are unchanged. Check again later.",
