@@ -1,6 +1,7 @@
 //! What the pages read. Nothing here writes.
 use super::*;
 use crate::market_access::{self, AccessState};
+use crate::market_provider_contacts::{CONTACT_WINDOW, provider_contacts};
 use crate::share_market::daily;
 
 /// Below this the offer is marked as often interrupted and sorted last.
@@ -502,6 +503,38 @@ pub(super) fn overflow(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
     Ok(view)
 }
 
+// Keep this out of summary and detail, which also feed sellers and admin evidence.
+fn attach_sellers(c: &Connection, buyer: &str, items: &mut [Value], ts: i64) -> Result<()> {
+    let ids = items.iter().map(|v| &v["id"]).collect::<Vec<_>>();
+    let eligible = rows(
+        c,
+        "SELECT page.key,s.provider_user_id,s.installation_id
+         FROM json_each(?1) page JOIN share_daily_subscriptions s ON s.id=page.value
+         WHERE s.buyer_user_id=?2 AND (s.status!='ended' OR s.ended_ms>=?3 OR EXISTS(
+            SELECT 1 FROM share_daily_claims WHERE subscription_id=s.id AND resolved_ms IS NULL))",
+        params![
+            json!(ids).to_string(),
+            buyer,
+            ts - CONTACT_WINDOW.num_milliseconds()
+        ],
+        |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let profiles = provider_contacts(c, eligible.iter().map(|(_, id, _)| id.as_str()))?;
+    for (index, seller, installation) in eligible {
+        items[index]["seller"] = json!({
+            "installationId": installation,
+            "contacts": profiles.get(&seller).map(Vec::as_slice).unwrap_or_default(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Value> {
     let subs = rows(
         c,
@@ -514,7 +547,7 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
     )?;
     let plan = renewal_plan::next_month(c, &buyer.id, ts)?;
     let speeds = speed::mine(c, &subs, ts)?;
-    let items = subs
+    let mut items = subs
         .iter()
         .map(|s| {
             summary(
@@ -528,7 +561,15 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    attach_sellers(c, &buyer.id, &mut items, ts)?;
     Ok(json!({"items": items, "renewalSummary": plan.summary()}))
+}
+
+pub(super) fn buyer_detail(c: &Connection, user: &str, id: &str, ts: i64) -> Result<Value> {
+    let s = buyer_sub(c, user, id)?;
+    let mut view = detail(c, &s, false, ts)?;
+    attach_sellers(c, user, std::slice::from_mut(&mut view), ts)?;
+    Ok(view)
 }
 
 pub(super) fn buyer_sub(c: &Connection, user: &str, id: &str) -> Result<Sub> {

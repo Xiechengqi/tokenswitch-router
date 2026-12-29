@@ -7,12 +7,14 @@ import { Alert, Button } from "@heroui/react";
 import { ArrowUpRight, ChevronDown, KeyRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { ProviderContactButton } from "@/components/common/provider-contacts";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ClaimFields, ClaimPolicy, ClaimRecord, ClaimStatus, type Problem } from "../claims";
 import { Dialog, Empty, heading, useData, type Catalog } from "@/components/market/token/common";
 import { modelName } from "@/components/market/token/model-groups";
 import { DASHBOARD_ACCOUNT_WALLET_PATH, WALLET_UPCOMING_ID } from "@/lib/dashboard-nav";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
+import { canContactSeller } from "@/lib/seller-contact";
 import { cn } from "@/lib/utils";
 import { needsAttention, subscriptionQuota } from "./gateway";
 import { useGatewaySuggestions } from "./gateway-queue";
@@ -123,6 +125,7 @@ export function Subscriptions({
                     {BigInt(s.refundedUnits) > 0n ? w(` · 共退 ${money(s.refundedUnits)}`, ` · ${money(s.refundedUnits)} refunded`) : null}
                   </span>
                   {s.latestClaim && <ClaimLine claim={s.latestClaim} changed={changed} />}
+                  <ProviderContactButton seller={s.seller} />
                 </li>
               ))}
             </ul>
@@ -212,8 +215,9 @@ function TrialCard({ s, policy, buy, changed }: { s: Subscription; policy?: Poli
         <p className={sub}>
           {s.trialEndsMs
             ? w(`还剩 ${duration(s.trialEndsMs - now, w)}，到时间自动停止，不扣款。`, `${duration(s.trialEndsMs - now, w)} left. It stops by itself; nothing is charged.`)
-            : w("等待车主的 Client 确认，一般几秒钟。", "Waiting for the seller's Client, usually seconds.")}
+            : w("等待卖家的 Client 确认，一般几秒钟。", "Waiting for the seller's Client, usually seconds.")}
         </p>
+        <ProviderContactButton seller={s.seller} />
       </div>
     </article>
   );
@@ -328,7 +332,10 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   // still change it, and a higher one is never charged without consent.
   const dearer = !!renewal && !renewal.confirmed && renewal.rateMilli > (s.lockedRateMilli ?? renewal.rateMilli);
   const end = s.periodEndMs ?? 0;
-  const lets = renewal?.declined ? w("车主不再续订，到期结束", "The seller will not renew; it ends") : null;
+  const sellerRow: [string, React.ReactNode][] = canContactSeller(s.seller)
+    ? [[w("卖家", "Seller"), <ProviderContactButton key="seller" seller={s.seller} />]]
+    : [];
+  const lets = renewal?.declined ? w("卖家不再续订，到期结束", "The seller will not renew. The subscription will end.") : null;
   const state = s.pending?.scheduled
     ? { tone: "sky" as const, text: w(`${clock.at(s.pending.firstDay * DAY)} 开始`, `Starts ${clock.at(s.pending.firstDay * DAY)}`) }
     : s.status === "pending"
@@ -422,7 +429,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       ) : null}
       {active && s.exit?.allowed ? (
         <Notice
-          title={changedService ? changeText(changes, t, locale) : s.exit.reason === "private_use" ? w("车主私用了你租的账号，你可以提前退出", "The seller used the account you rent: you can leave early")
+          title={changedService ? changeText(changes, t, locale) : s.exit.reason === "private_use" ? w("卖家私用了你租的账号，你可以提前退出", "The seller used the account you rent: you can leave early")
             : w(
             `${s.exit.continuousMs >= s.exit.requiredMs ? `已连续 ${duration(s.exit.continuousMs, w)}` : `最近 7 天有 ${duration(s.exit.weekMs, w)}`}用不了，你可以提前退出`,
             `${duration(Math.max(s.exit.continuousMs, s.exit.weekMs), w)} of downtime: you can leave early`,
@@ -460,8 +467,8 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       {s.pending && !s.pending.scheduled && s.status !== "renewing" ? (
         <p role="status" className={cn(sub, "mt-4 rounded-lg bg-slate-50 px-4 py-3")}>
           {s.pending.expand
-            ? w(`正在增加 $${s.pending.dailyUsd}/天，等待车主的 Client 确认。${money(s.pending.amountUnits)} 已冻结，确认后才扣款。`, `Adding $${s.pending.dailyUsd} a day. ${money(s.pending.amountUnits)} is reserved until the seller's Client confirms.`)
-            : w(`等待车主的 Client 确认。${money(s.pending.amountUnits)} 已冻结，确认后才扣款。`, `Waiting for the seller's Client. ${money(s.pending.amountUnits)} is reserved until it confirms.`)}
+            ? w(`正在增加 $${s.pending.dailyUsd}/天，等待卖家的 Client 确认。${money(s.pending.amountUnits)} 已冻结，确认后才扣款。`, `Adding $${s.pending.dailyUsd} a day. ${money(s.pending.amountUnits)} is reserved until the seller's Client confirms.`)
+            : w(`等待卖家的 Client 确认。${money(s.pending.amountUnits)} 已冻结，确认后才扣款。`, `Waiting for the seller's Client. ${money(s.pending.amountUnits)} is reserved until it confirms.`)}
         </p>
       ) : null}
       {s.pending?.scheduled ? (
@@ -519,6 +526,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
                     ? t("shareMarket.queue.atOnce", { max: s.parallelLimit, min: s.minParallel })
                     : w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
                   [w("本期到", "Period ends"), clock.at(end)],
+                  ...sellerRow,
                   ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                   [
                     w("下期", "Next period"),
@@ -572,7 +580,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
           </div>
           {detail?.periodStartMs ? <Calendar key={detail.periodStartMs} s={detail} subscription={s} selected={selected} select={select} now={now} changed={refresh} /> : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />}
         </div>
-      ) : null}
+      ) : sellerRow.length ? <div className="mt-3 max-w-xl"><Facts rows={sellerRow} /></div> : null}
       {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
       {settings && overflow && <OverflowSettings s={s} close={() => setSettings(false)} done={() => { setSettings(false); refresh(); }} />}
       {adjusting ? <Adjust sub={s} suggested={adjusting.suggested} close={closeAdjust} done={() => { closeAdjust(); refresh(); }} /> : null}

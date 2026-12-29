@@ -217,3 +217,112 @@ fn public_records_match_quotes_and_preview_without_exposing_people() {
         expected
     );
 }
+
+#[test]
+fn seller_contacts_are_only_in_the_buyers_own_subscription() {
+    let (c, offer_id) = market();
+    let ann = buyer("ann");
+    let bob = buyer("bob");
+    let id = buy(&c, &ann, &offer_id, 30, T).unwrap();
+    let card = |who: &Buyer| views::mine(&c, who, T).unwrap()["items"][0].take();
+    let empty = json!({"installationId":"client-a","contacts":[]});
+    assert_eq!(card(&ann)["seller"], empty);
+    crate::market_provider_contacts::seed_contacts(&c, "seller");
+    let expected = json!({"installationId":"client-a",
+        "contacts":[{"channel":"telegram","handle":"private_fixture"}]});
+    assert_eq!(card(&ann)["seller"], expected); // pending
+    assert!(card(&bob).is_null());
+    for other in ["bob", "seller", "admin"] {
+        assert!(views::buyer_detail(&c, other, &id, T).is_err());
+    }
+    client(&c, true, T);
+    assert_eq!(card(&ann)["seller"], expected);
+    assert_eq!(
+        views::buyer_detail(&c, "ann", &id, T).unwrap()["seller"],
+        expected
+    );
+    let trial = orders::trial(&c, &bob, &offer_id, T).unwrap();
+    client(&c, true, T);
+    assert_eq!(card(&bob)["seller"], expected);
+    assert_eq!(
+        views::buyer_detail(&c, "bob", &trial, T).unwrap()["seller"],
+        expected
+    );
+    assert!(views::buyer_detail(&c, "bob", &id, T).is_err());
+
+    let pool = pools::create(&c, &seller(), &group(), T).unwrap();
+    let groups = pools::list(&c, Some(&ann), T).unwrap();
+    assert_eq!(groups["items"][0]["id"], pool);
+    for other in [
+        views::selling(&c, "seller", T).unwrap(),
+        views::selling_detail(&c, &offer(&c, &offer_id).unwrap(), T).unwrap(),
+        views::evidence(&c, &id, T).unwrap(),
+        views::admin(&c).unwrap(),
+        views::catalog(&c, None, 30, None, T).unwrap(),
+        views::catalog(&c, Some(&ann), 30, None, T).unwrap(),
+        groups,
+    ] {
+        let text = other.to_string();
+        assert!(!text.contains("\"seller\":") && !text.contains("private_fixture"));
+    }
+    assert!(total(&c, "SELECT count(*) FROM market_notification_outbox") > 0);
+    assert_eq!(total(&c, "SELECT count(*) FROM market_notification_outbox
+        WHERE payload_json LIKE '%private_fixture%' OR json_type(payload_json,'$.seller') IS NOT NULL"), 0);
+
+    // Simulate pre-existing corruption despite the table's json_valid check.
+    c.execute_batch(
+        "PRAGMA ignore_check_constraints=ON;
+        UPDATE market_provider_contacts SET contacts_json='{';
+        PRAGMA ignore_check_constraints=OFF;",
+    )
+    .unwrap();
+    assert_eq!(card(&ann)["seller"], empty);
+    assert_eq!(
+        views::buyer_detail(&c, "ann", &id, T).unwrap()["seller"],
+        empty
+    );
+}
+
+#[test]
+fn contacts_follow_actual_end_and_unresolved_claims() {
+    let (c, offer) = market();
+    crate::market_provider_contacts::seed_contacts(&c, "seller");
+    let ann = buyer("ann");
+    let id = periods::weekly(&c, "ann", &offer, 30);
+    orders::set_next(&c, &ann, &id, 0, None, sub(&c, &id).unwrap().revision, T).unwrap();
+    let check = |ts, visible| {
+        let list = views::mine(&c, &ann, ts).unwrap();
+        let detail = views::buyer_detail(&c, "ann", &id, ts).unwrap();
+        for view in [&list["items"][0], &detail] {
+            assert_eq!(view.get("seller").is_some(), visible);
+        }
+    };
+    check(T, true);
+    let end = T + WEEK_MS;
+    pass(&c, end);
+    check(end, true);
+    client(&c, true, end);
+    assert_eq!(status(&c, &id), "ended");
+    let cutoff = end + 14 * DAY_MS;
+    check(cutoff, true);
+    check(cutoff + 1, false);
+    let claim = claims::open(&c, &ann, &id, day_of(end) - 1, "slow", "", end).unwrap();
+    check(cutoff + 1, true);
+    assert!(
+        !views::evidence(&c, &id, end)
+            .unwrap()
+            .to_string()
+            .contains("private_fixture")
+    );
+    Share
+        .respond(
+            &c,
+            &claim,
+            "seller",
+            market_claims::Action::Refund,
+            "",
+            end + HOUR_MS,
+        )
+        .unwrap();
+    check(cutoff + 1, false);
+}

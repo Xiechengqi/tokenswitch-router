@@ -48,3 +48,8 @@ test("only an active and available subscription known to be unused gets a notice
   assert.equal(firstUse({ ...unused, everUsed: true }), false);
   assert.equal(firstUse({ ...unused, everUsed: undefined }), false);
 });
+
+test("an upstream refusal points to the seller in My subscriptions", () => {
+  assert.match(failureHint("upstream", zh), /我的订阅』里联系卖家/);
+  assert.match(failureHint("upstream", en), /contact the seller in My subscriptions/);
+});

@@ -518,7 +518,7 @@ pub(crate) fn enqueue_client_system_event_tx(
     }
     let payload = sanitize_system_event_payload(payload)?;
     let payload = if is_public_market_source_kind(source_kind) {
-        public_market_event_payload(&payload)
+        market_event_for_chat(&payload)
     } else {
         payload
     };
@@ -598,7 +598,7 @@ fn is_public_market_source_kind(source_kind: &str) -> bool {
 /// Client chat is intentionally public. Market producers keep rich private
 /// events in their own tables; the outbox and materializer only accept this
 /// allowlisted projection for the public room.
-pub(crate) fn public_market_event_payload(payload: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn market_event_for_chat(payload: &serde_json::Value) -> serde_json::Value {
     let mut public = serde_json::Map::new();
     for field in [
         "summary",
@@ -688,15 +688,20 @@ pub(crate) fn public_market_event_payload(payload: &serde_json::Value) -> serde_
                 .unwrap_or_default()
         });
     public.insert("paymentMethodKinds".into(), method_kinds.into());
-    public.insert(
-        "contacts".into(),
-        payload
-            .get("contacts")
-            .or_else(|| payload.get("paymentContacts"))
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([])),
-    );
     serde_json::Value::Object(public)
+}
+
+// Migration 25 wrote contacts into version 2 events. Keep that historical
+// projection only for checking the immutable migration.
+#[cfg(test)]
+pub(crate) fn public_market_event_payload(payload: &serde_json::Value) -> serde_json::Value {
+    let mut event = market_event_for_chat(payload);
+    event["contacts"] = payload
+        .get("contacts")
+        .or_else(|| payload.get("paymentContacts"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    event
 }
 
 pub(crate) fn sanitize_system_event_text(value: &str) -> String {
@@ -2504,7 +2509,7 @@ fn materialize_client_system_event_tx(
         .map_err(|error| AppError::Internal(format!("parse client chat event failed: {error}")))?;
     let payload = sanitize_system_event_payload(payload)?;
     let payload = if is_public_market_source_kind(&source_kind) {
-        public_market_event_payload(&payload)
+        market_event_for_chat(&payload)
     } else {
         payload
     };
@@ -2821,11 +2826,23 @@ fn count_unread_messages(
 fn parse_event_payload(value: Option<String>) -> Result<Option<serde_json::Value>, AppError> {
     value
         .map(|value| {
-            serde_json::from_str(&value).map_err(|error| {
-                AppError::Internal(format!("parse chat event payload failed: {error}"))
-            })
+            let mut event = serde_json::from_str::<serde_json::Value>(&value)
+                .map_err(|_| AppError::Internal("parse chat event payload failed".into()))?;
+            if let Some(fields) = event.as_object_mut() {
+                fields.remove("contacts");
+                fields.remove("paymentContacts");
+            }
+            Ok(event)
         })
         .transpose()
+}
+
+#[test]
+fn old_market_messages_keep_the_summary_but_never_show_contacts() {
+    let raw =
+        r#"{"summary":"rented","contacts":[{"handle":"private_fixture"}],"paymentContacts":[]}"#;
+    let event = parse_event_payload(Some(raw.into())).unwrap().unwrap();
+    assert_eq!(event, serde_json::json!({"summary":"rented"}));
 }
 
 fn count_visible_messages_after(

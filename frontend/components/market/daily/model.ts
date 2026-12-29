@@ -3,6 +3,7 @@
 import { resourceRateInput } from "../../../lib/resource-prices";
 import type { Feedback } from "../claims";
 import type { PublicProviderIdentity } from "@/lib/types";
+import type { SellerContact } from "@/lib/seller-contact";
 
 export const DAY = 86_400_000;
 export const HOUR = 3_600_000;
@@ -161,6 +162,7 @@ type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
 export type ServiceChange = { kind: "provider" | "plan" | "model" | "removed"; before: string; after: string };
 export type Subscription = Offered & {
+  seller?: SellerContact;
   allowWebSearch?: boolean;
   /** Null while the seller's account cannot search. */
   webSearchPricePicos?: string | null;
@@ -273,7 +275,7 @@ export type ListingReason =
   | { kind: "noTrial" };
 export type ListingAdvice = { idleDays: number; everSold: boolean; rank: number; peers: number; reasons: ListingReason[] };
 export type ListingEdit = Partial<Pick<Terms, "totalDailyUsd" | "rateMilli" | "minDailyUsd" | "trialEnabled">>;
-export type SellerSubscription = Subscription & {
+export type SellerSubscription = Omit<Subscription, "seller"> & {
   usage?: { avgPicos: string; days: number; idleDays: number };
 };
 type OfferLoad = {
