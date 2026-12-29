@@ -353,6 +353,7 @@ export default {
  "notificationCenter.bellCounts": "通知中心，{total} 件待处理，{unread} 条未读",
  "notificationCenter.bellUnread": "通知，{count} 条未读",
  "notificationCenter.category.client": "Client 状态",
+ "notificationCenter.category.security": "账户安全",
  "notificationCenter.category.service": "租用服务",
  "notificationCenter.category.system": "Owner 告警",
  "notificationCenter.category.wallet": "钱包与交易",

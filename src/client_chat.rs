@@ -202,7 +202,12 @@ pub(crate) async fn run_chat_email_cycle(
 
     for _ in 0..MAX_DELIVERIES_PER_CYCLE {
         let Some(delivery) = store
-            .claim_client_chat_delivery(worker_id, Utc::now(), CLAIM_LEASE_SECS)
+            .claim_client_chat_delivery_with_template(
+                worker_id,
+                Utc::now(),
+                CLAIM_LEASE_SECS,
+                Some(template),
+            )
             .await?
         else {
             break;
@@ -254,7 +259,16 @@ pub(crate) async fn run_chat_email_cycle(
             }
             Err(failure) => {
                 let error = sanitize_delivery_error(&failure.message);
-                if failure.retryable && delivery.attempts < MAX_DELIVERY_ATTEMPTS {
+                if failure.platform_rejected {
+                    store
+                        .mark_client_chat_delivery_rejected(
+                            &delivery.id,
+                            worker_id,
+                            &error,
+                            Utc::now(),
+                        )
+                        .await?;
+                } else if failure.retryable && delivery.attempts < MAX_DELIVERY_ATTEMPTS {
                     let next_attempt_at = failure.retry_at.unwrap_or_else(|| {
                         Utc::now()
                             + chrono::Duration::seconds(retry_delay_secs(

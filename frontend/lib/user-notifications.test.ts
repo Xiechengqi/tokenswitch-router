@@ -3,7 +3,7 @@ import test from "node:test";
 import { messages } from "./i18n-all";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, shareTrialAction, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, shareTrialAction, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import sellerNotices from "./seller-notices.test.json";
 
@@ -92,6 +92,9 @@ test("password notices use the localized bell copy and always open account secur
     assert.equal(messages["zh-CN"][key], "登录密码已修改");
     assert.equal(messages.en[key], "Login password changed");
   }
+  assert.equal(messages["zh-CN"][notificationCategoryKey(entry)], "账户安全");
+  assert.equal(messages.en[notificationCategoryKey(entry)], "Account security");
+  assert.equal(notificationCategoryKey({ ...entry, eventKind: "share_daily_started" }), "notificationCenter.category.service");
 });
 
 test("exposure notices use the masked summary and a local key management page", () => {

@@ -66,6 +66,11 @@ export function notificationTypeKey(kind: string): MessageKey {
   return key in messages.en ? (key as MessageKey) : notificationKindKey(kind);
 }
 
+/** Password notices are stored as "service", but are not about a rental. */
+export function notificationCategoryKey(item: UserNotification): MessageKey {
+  return `notificationCenter.category.${item.eventKind === "login_password_changed" ? "security" : item.category}`;
+}
+
 export function notificationKindKey(kind: string): MessageKey {
   const key = `notificationCenter.kind.${kind}`;
   if (key in messages.en) return key as MessageKey;

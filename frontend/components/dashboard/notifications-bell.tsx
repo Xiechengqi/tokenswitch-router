@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationKindKey, notificationHref, shareTrialAction,
+import { clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -259,7 +259,7 @@ export function NotificationsBell() {
             return <li key={item.id} className={cn("flex items-start gap-3 px-4 py-3 text-sm", !item.readAt && "bg-accent/[0.03]")}>
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", item.readAt ? "bg-transparent" : "bg-accent")} aria-hidden="true" />
               <div className="min-w-0 flex-1">
-                <p className="mb-0.5 text-[11px] text-muted-foreground">{t(channelNotice ? "account.notifications.title" : `notificationCenter.category.${item.category}`)}</p>
+                <p className="mb-0.5 text-[11px] text-muted-foreground">{t(channelNotice ? "account.notifications.title" : notificationCategoryKey(item))}</p>
                 <p className={cn("wrap-anywhere", !item.readAt && "font-semibold")}>
                   {outage?.title || alertCopy?.title || voucherCopy?.title || t(notificationKindKey(item.eventKind), {
                     services: typeof item.payload.services === "string" ? item.payload.services : "",
