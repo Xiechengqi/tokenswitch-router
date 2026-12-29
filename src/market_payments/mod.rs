@@ -3,6 +3,7 @@ mod binance_pay;
 mod buyer_view;
 mod chain_verifier;
 mod chains;
+mod channel_health;
 mod channel_settings;
 mod correction;
 mod crypto;
@@ -556,20 +557,21 @@ struct AdminReadiness {
     #[serde(flatten)]
     readiness: FinanceReadinessView,
     topup_availability: &'static str,
+    unavailable_methods: Vec<&'static str>,
 }
 
 fn topup_availability_tx(
     conn: &Connection,
     readiness: &FinanceReadinessView,
-) -> Result<&'static str, AppError> {
+) -> Result<(&'static str, Vec<&'static str>), AppError> {
     if crate::market_risk::policy_tx(conn)?.topup_circuit_open {
-        return Ok("circuit_open");
+        return Ok(("circuit_open", vec![]));
     }
     if readiness.mode == "disabled" {
-        return Ok("disabled");
+        return Ok(("disabled", vec![]));
     }
     if readiness.new_topups_paused {
-        return Ok("paused");
+        return Ok(("paused", vec![]));
     }
     let approved: bool = conn
         .query_row(
@@ -579,20 +581,39 @@ fn topup_availability_tx(
         )
         .map_err(db_error("read official top-up approval"))?;
     if !user_topup_allowed(&readiness.mode, true, approved) {
-        return Ok("approval_required");
+        return Ok(("approval_required", vec![]));
     }
-    let usable = buyer_channel_views(conn, true)?;
-    let mut usable = usable.iter().filter(|channel| channel.accepts_topup());
-    if user_topup_allowed(&readiness.mode, false, approved)
-        && usable.clone().any(|channel| !channel.canary)
-    {
-        return Ok("public");
+    let channels = buyer_channel_views(conn, true)?;
+    let mut configured = channels.iter().filter(|channel| channel.accepts_topup());
+    if user_topup_allowed(&readiness.mode, false, approved) {
+        let public: Vec<_> = configured
+            .clone()
+            .filter(|channel| !channel.canary)
+            .collect();
+        if !public.is_empty() {
+            let down: Vec<_> = public
+                .iter()
+                .filter(|ch| ch.availability == channel_health::Availability::Down)
+                .map(|ch| ch.method_category)
+                .collect();
+            return Ok((
+                if down.len() == public.len() {
+                    "public_down"
+                } else {
+                    "public"
+                },
+                down,
+            ));
+        }
     }
-    Ok(if usable.next().is_some() {
-        "owner_only"
-    } else {
-        "no_channel"
-    })
+    Ok((
+        if configured.next().is_some() {
+            "owner_only"
+        } else {
+            "no_channel"
+        },
+        vec![],
+    ))
 }
 
 async fn get_finance_readiness(
@@ -609,7 +630,7 @@ async fn get_finance_readiness(
         &state.config.tunnel_domain,
         state.config.use_localhost,
     ));
-    let topup_availability = topup_availability_tx(&tx, &readiness)?;
+    let (topup_availability, unavailable_methods) = topup_availability_tx(&tx, &readiness)?;
     tx.commit()
         .map_err(db_error("finish finance readiness snapshot"))?;
     Ok((
@@ -617,6 +638,7 @@ async fn get_finance_readiness(
         Json(AdminReadiness {
             readiness,
             topup_availability,
+            unavailable_methods,
         }),
     ))
 }
@@ -813,7 +835,15 @@ async fn get_wallet(
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = require_session(&state, &headers).await?;
     let owner = crate::api::is_finance_owner(&state.config, &session.email);
-    let (snapshot, mode, can_topup, has_wallet_activity, voucher_orders, finance_hold) = {
+    let (
+        snapshot,
+        mode,
+        can_topup,
+        topup_channels_missing,
+        has_wallet_activity,
+        voucher_orders,
+        finance_hold,
+    ) = {
         let conn = state.store.conn.lock().await;
         let snapshot = wallet_snapshot_tx(&conn, &session.user_id)?;
         let (mode, cutover_approved, paused): (String, bool, bool) = conn
@@ -832,17 +862,22 @@ async fn get_wallet(
                 |row| row.get(0),
             )
             .map_err(db_error("read wallet activity"))?;
-        let can_topup = user_topup_allowed(&mode, owner, cutover_approved)
+        let offered = user_topup_allowed(&mode, owner, cutover_approved)
             && !paused
-            && !crate::market_risk::policy_tx(&conn)?.topup_circuit_open
-            && buyer_channel_views(&conn, owner)?
-                .iter()
-                .any(BuyerChannelView::accepts_topup);
+            && !crate::market_risk::policy_tx(&conn)?.topup_circuit_open;
+        let channels = if offered {
+            buyer_channel_views(&conn, owner)?
+        } else {
+            Vec::new()
+        };
+        // Keep the form (including existing orders) visible during an outage.
+        let can_topup = channels.iter().any(BuyerChannelView::accepts_topup);
         let voucher_orders: i64 = conn.query_row("SELECT COUNT(*) FROM market_voucher_orders WHERE (buyer=?1 OR seller=?1) AND (state IN('awaiting_payment','paid','disputed') OR late_state='open')",params![session.user_id],|r|r.get(0)).map_err(db_error("count pending voucher orders"))?;
         (
             snapshot,
             mode,
             can_topup,
+            offered && channels.is_empty(),
             has_wallet_activity,
             voucher_orders,
             crate::market_reconcile::finance_hold_tx(&conn, &session.user_id)?,
@@ -868,6 +903,7 @@ async fn get_wallet(
             "version": snapshot.version,
             "mode": mode,
             "canTopup": can_topup,
+            "topupChannelsMissing":topup_channels_missing,
             "hasWalletActivity": has_wallet_activity,
             "pendingVoucherOrders": voucher_orders,
             "financeHold": finance_hold,
@@ -908,6 +944,8 @@ async fn list_wallet_transactions(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ChannelView {
+    #[serde(flatten)]
+    health: channel_health::Health,
     id: String,
     display_name: String,
     enabled: bool,
@@ -953,6 +991,8 @@ struct BuyerMethodView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BuyerChannelView {
+    availability: channel_health::Availability,
+    reason: Option<&'static str>,
     id: String,
     display_name: String,
     gateway_kind: &'static str,
@@ -988,13 +1028,15 @@ impl BuyerChannelView {
     }
 
     fn new(
-        channel: ChannelView,
+        channel: &ChannelView,
         policy: &crate::market_wallet_policy::WalletPolicy,
     ) -> Result<Self, AppError> {
         let (min_topup_minor, max_topup_minor) = effective_topup_bounds(&channel.settings);
         Ok(Self {
-            id: channel.id,
-            display_name: channel.display_name,
+            availability: channel.health.availability,
+            reason: channel.health.buyer_reason(),
+            id: channel.id.clone(),
+            display_name: channel.display_name.clone(),
             gateway_kind: channel.gateway_kind,
             method_category: topup_method_for_gateway(channel.gateway_kind),
             order_mode: channel.settings.order_mode.clone(),
@@ -1024,24 +1066,32 @@ impl BuyerChannelView {
     }
 }
 
-const CHANNEL_VIEW_COLUMNS: &str = "c.id, c.display_name, c.enabled, c.sort_order, c.current_revision,
-        c.version, c.archived_at, (r.verified_at IS NOT NULL AND c.api_reverify_required = 0), r.webhook_mode,
-        c.webhook_verified_at,
-        (c.webhook_verified_at IS NOT NULL AND c.webhook_verified_revision IS c.current_revision),
-        (SELECT COUNT(*) FROM market_topup_orders t
+fn channel_view_columns(buyer: bool) -> String {
+    let counts = if buyer {
+        "0,0,0"
+    } else {
+        "(SELECT COUNT(*) FROM market_topup_orders t
          WHERE t.channel_id = c.id AND t.status NOT IN ('credited', 'expired', 'cancelled')),
         (SELECT COUNT(*) FROM market_verified_topup_evidence t
          WHERE t.channel_id = c.id),
         (SELECT COUNT(*) FROM market_verified_topup_evidence t
-         WHERE t.channel_id = c.id AND t.channel_revision = c.current_revision),
+         WHERE t.channel_id = c.id AND t.channel_revision = c.current_revision)"
+    };
+    format!("c.id, c.display_name, c.enabled, c.sort_order, c.current_revision,
+        c.version, c.archived_at, (r.verified_at IS NOT NULL AND c.api_reverify_required = 0), r.webhook_mode,
+        c.webhook_verified_at,
+        (c.webhook_verified_at IS NOT NULL AND c.webhook_verified_revision IS c.current_revision),
+        {counts},
         c.rollout_state, c.promoted_at,
         COALESCE(s.order_mode, 'cashier'), COALESCE(s.allowed_methods_json, '[]'),
         s.min_topup_minor, s.max_topup_minor, COALESCE(s.fee_rate_bps, 0),
-        COALESCE(s.fixed_fee_minor, 0), COALESCE(s.version, 0), c.gateway_kind";
+        COALESCE(s.fixed_fee_minor, 0), COALESCE(s.version, 0), c.gateway_kind")
+}
 
 fn channel_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<ChannelView> {
     let methods_json: String = row.get(17)?;
     Ok(ChannelView {
+        health: Default::default(),
         id: row.get(0)?,
         display_name: row.get(1)?,
         enabled: row.get::<_, i64>(2)? == 1,
@@ -1080,35 +1130,52 @@ fn channel_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<ChannelView> 
 /// buyer (live). The Owner additionally sees canary channels through
 /// [`buyer_channel_views`].
 fn channel_views(conn: &Connection, only_enabled: bool) -> Result<Vec<ChannelView>, AppError> {
-    let sql = if only_enabled {
-        format!(
-            "SELECT {CHANNEL_VIEW_COLUMNS}
-             FROM market_payment_channels c
-             JOIN market_payment_channel_revisions r
-               ON r.channel_id = c.id AND r.revision = c.current_revision
-             LEFT JOIN market_payment_channel_settings s ON s.channel_id = c.id
-             WHERE c.rollout_state = 'live' AND c.archived_at IS NULL
-               AND c.api_reverify_required = 0 AND r.verified_at IS NOT NULL
-             ORDER BY c.sort_order, c.id"
-        )
+    load_channels_tx(conn, only_enabled, false)
+}
+
+fn load_channels_tx(
+    conn: &Connection,
+    only_enabled: bool,
+    buyer: bool,
+) -> Result<Vec<ChannelView>, AppError> {
+    let columns = channel_view_columns(buyer);
+    let filter = if only_enabled {
+        "WHERE c.rollout_state='live' AND c.archived_at IS NULL AND c.api_reverify_required=0 AND r.verified_at IS NOT NULL"
+    } else if buyer {
+        "WHERE c.archived_at IS NULL"
     } else {
-        format!(
-            "SELECT {CHANNEL_VIEW_COLUMNS}
+        ""
+    };
+    let sql = format!(
+        "SELECT {columns}
              FROM market_payment_channels c
              LEFT JOIN market_payment_channel_revisions r
                ON r.channel_id = c.id AND r.revision = c.current_revision
              LEFT JOIN market_payment_channel_settings s ON s.channel_id = c.id
-             ORDER BY c.archived_at IS NOT NULL, c.sort_order, c.id"
-        )
-    };
+             {filter} ORDER BY c.archived_at IS NOT NULL, c.sort_order, c.id"
+    );
     let mut statement = conn
         .prepare(&sql)
         .map_err(db_error("prepare payment channels"))?;
-    statement
+    let mut views = statement
         .query_map([], channel_view_row)
         .map_err(db_error("query payment channels"))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error("read payment channels"))
+        .map_err(db_error("read payment channels"))?;
+    let at = Utc::now();
+    for view in &mut views {
+        if view.archived_at.is_none() {
+            view.health = channel_health::check_tx(
+                conn,
+                &view.id,
+                view.gateway_kind,
+                view.current_revision,
+                &view.rollout_state,
+                at,
+            )?;
+        }
+    }
+    Ok(views)
 }
 
 fn buyer_channel_views(
@@ -1117,22 +1184,24 @@ fn buyer_channel_views(
 ) -> Result<Vec<BuyerChannelView>, AppError> {
     let policy = crate::market_wallet_policy::policy_tx(conn)?;
     let mut views = Vec::new();
-    for channel in channel_views(conn, false)? {
-        if channel.archived_at.is_some()
-            || !channel.verified
-            || !(channel.rollout_state == "live"
-                || (include_canary && channel.rollout_state == "canary"))
+    let channels = load_channels_tx(conn, false, true)?;
+    let visible = |ch: &ChannelView| {
+        ch.verified
+            && (ch.rollout_state == "live" || (include_canary && ch.rollout_state == "canary"))
+    };
+    for channel in &channels {
+        // Never let an old stopped merchant mask a replacement for the same method.
+        if visible(channel)
+            || (channel.health.was_live
+                && !channels
+                    .iter()
+                    .any(|other| other.gateway_kind == channel.gateway_kind && visible(other))
+                && !views
+                    .iter()
+                    .any(|v: &BuyerChannelView| v.gateway_kind == channel.gateway_kind))
         {
-            continue;
+            views.push(BuyerChannelView::new(channel, &policy)?);
         }
-        // A Binance Pay channel without a usable receiving account is hidden
-        // rather than offered and then refused.
-        if channel.gateway_kind == binance_pay::GATEWAY_KIND
-            && !binance_pay::has_assignable_account_tx(conn, &channel.id)?
-        {
-            continue;
-        }
-        views.push(BuyerChannelView::new(channel, &policy)?);
     }
     Ok(views)
 }
@@ -4011,6 +4080,7 @@ fn save_created_order_tx(
     created: &CreatedOrder,
     time: &str,
 ) -> Result<(), AppError> {
+    let first = channel_health::unbound_tx(conn, order_id)?;
     let changed = conn
         .execute(
             "UPDATE market_topup_orders
@@ -4050,6 +4120,9 @@ fn save_created_order_tx(
         return Err(AppError::Conflict(
             "DujiaoPay create result conflicts with stored order".into(),
         ));
+    }
+    if first {
+        channel_health::bound_tx(conn, order_id, time)?;
     }
     Ok(())
 }
@@ -5017,15 +5090,7 @@ fn active_matching_topup_tx(
 }
 
 fn ensure_pending_topup_capacity_tx(conn: &Connection, user_id: &str) -> Result<(), AppError> {
-    let pending: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM market_topup_orders WHERE user_id = ?1
-         AND buyer_abandoned_at IS NULL
-         AND status IN ('created', 'creating', 'create_unknown', 'pending', 'verifying')",
-            params![user_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error("count pending top-ups"))?;
+    let pending = channel_health::pending_count_tx(conn, user_id)?;
     if pending >= MAX_PENDING_ORDERS {
         return Err(AppError::Coded {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -5103,6 +5168,9 @@ fn supersede_except_tx(
                  WHERE user_id = ?1 AND buyer_abandoned_at IS NULL AND (?2 IS NULL OR rowid < (SELECT rowid FROM market_topup_orders WHERE id=?2))
                    AND cancel_requested_at IS NULL
                    AND status IN ('created', 'creating', 'create_unknown', 'pending')
+                   -- A lost response may still bind a payable order on the next lookup.
+                   AND NOT (status='create_unknown' AND gateway_order_id IS NULL
+                     AND channel_id IN (SELECT id FROM market_payment_channels WHERE gateway_kind='dujiaopay'))
                  ORDER BY created_at, id",
             )
             .map_err(db_error("prepare superseded top-ups"))?;
@@ -5298,6 +5366,21 @@ fn record_create_failure_tx(
         params![order_id, code, time, next, backoff_secs],
     )
     .map_err(db_error("record top-up create failure"))?;
+    channel_health::failed_tx(
+        conn,
+        order_id,
+        matches!(
+            kind,
+            Some(dujiaopay::GatewayErrorKind::Transient | dujiaopay::GatewayErrorKind::Capacity)
+        ) && !matches!(
+            code.as_str(),
+            "request.rate_limited"
+                | "billing.api_rate_limited"
+                | "order.idempotency_conflict"
+                | "order.merchant_order_id_conflict"
+        ),
+        time,
+    )?;
     if kind == Some(dujiaopay::GatewayErrorKind::Auth) {
         disable_channel_for_auth_failure_tx(conn, channel_id, time)?;
     }
@@ -5309,37 +5392,19 @@ fn disable_channel_for_auth_failure_tx(
     channel_id: &str,
     time: &str,
 ) -> Result<(), AppError> {
-    let changed = conn
-        .execute(
-            "UPDATE market_payment_channels SET rollout_state = 'off', updated_at = ?2,
-                    version = version + 1
-             WHERE id = ?1 AND rollout_state != 'off'",
-            params![channel_id, time],
-        )
-        .map_err(db_error("disable rejected payment channel"))?;
-    if changed == 1 {
+    if channel_health::stop_tx(
+        conn,
+        channel_id,
+        None,
+        "channel_disabled_auth_failed",
+        "gateway_auth_rejected",
+        time,
+    )? {
         open_reconciliation_case_tx(
             conn,
             "payment_channel_auth_failed",
             "payment_channel",
             channel_id,
-            time,
-        )?;
-        audit_tx(
-            conn,
-            "system",
-            "channel_disabled_auth_failed",
-            "payment_channel",
-            channel_id,
-            Some("gateway_auth_rejected"),
-            time,
-        )?;
-        enqueue_owner_signal_tx(
-            conn,
-            "payment_channel_auth_failed",
-            "payment_channel",
-            channel_id,
-            serde_json::json!({ "channelId": channel_id }),
             time,
         )?;
     }
@@ -6282,6 +6347,7 @@ fn bind_signed_gateway_order_tx(
     loaded: &LoadedRevision,
     event: &WebhookEvent,
 ) -> Result<(), AppError> {
+    let first = channel_health::unbound_tx(conn, order_id)?;
     let changed = conn
         .execute(
             "UPDATE market_topup_orders
@@ -6303,6 +6369,9 @@ fn bind_signed_gateway_order_tx(
         return Err(AppError::Conflict(
             "signed gateway order conflicts with stored order".into(),
         ));
+    }
+    if first {
+        channel_health::bound_tx(conn, order_id, &now())?;
     }
     Ok(())
 }
@@ -8326,7 +8395,12 @@ pub async fn run_service(
                 run_finance_audit(&state).await;
                 false
             }
-            _ = interval.tick() => true,
+            _ = interval.tick() => {
+                if let Err(error)=channel_health::run(&state).await {
+                    tracing::warn!(%error,"payment channel health check failed");
+                }
+                true
+            },
             _ = wakeup.notified() => true,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { break; }
@@ -8508,21 +8582,7 @@ async fn verify_channel_secrets_on_start(state: &ServerState) -> Result<(), AppE
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error("begin unreadable channel"))?;
         let time = now();
-        tx.execute(
-            "UPDATE market_payment_channels SET rollout_state = 'off', updated_at = ?2,
-                    version = version + 1
-             WHERE id = ?1 AND rollout_state != 'off'",
-            params![channel_id, time],
-        )
-        .map_err(db_error("disable unreadable channel"))?;
-        enqueue_owner_signal_tx(
-            &tx,
-            "payment_secret_unreadable",
-            "payment_channel",
-            &channel_id,
-            serde_json::json!({ "revision": revision }),
-            &time,
-        )?;
+        channel_health::secret_unreadable_tx(&tx, &channel_id, &time)?;
         tx.commit().map_err(db_error("commit unreadable channel"))?;
         tracing::error!(
             channel_id,
@@ -9774,8 +9834,11 @@ mod tests {
     #[test]
     fn official_topup_status_reflects_mode_channel_access_and_pauses() {
         let conn = memory();
-        let status =
-            || topup_availability_tx(&conn, &finance_readiness_tx(&conn).unwrap()).unwrap();
+        let status = || {
+            topup_availability_tx(&conn, &finance_readiness_tx(&conn).unwrap())
+                .unwrap()
+                .0
+        };
         conn.execute("UPDATE market_finance_control SET mode='disabled',new_topups_paused=0,cutover_approved_at=NULL", []).unwrap();
         assert_eq!(status(), "disabled");
         conn.execute("UPDATE market_finance_control SET mode='shadow'", [])
@@ -9944,6 +10007,7 @@ mod tests {
     #[test]
     fn buyer_channel_projection_hides_webhook_and_finance_state() {
         let channel = ChannelView {
+            health: Default::default(),
             id: "channel".into(),
             display_name: "Gateway".into(),
             enabled: true,
@@ -9972,7 +10036,8 @@ mod tests {
             },
         };
         let policy = crate::market_wallet_policy::policy_tx(&memory()).unwrap();
-        let value = serde_json::to_value(BuyerChannelView::new(channel, &policy).unwrap()).unwrap();
+        let value =
+            serde_json::to_value(BuyerChannelView::new(&channel, &policy).unwrap()).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
@@ -9985,7 +10050,8 @@ mod tests {
                 "minTopupMinor": 100, "maxTopupMinor": 5000,
                 "minCreditMinor": 100, "maxCreditMinor": 5000,
                 "maintenanceFeeBps": 500, "policyVersion": 1,
-                "channelRevision": 7, "channelSettingsVersion": 3, "canary": false
+                "channelRevision": 7, "channelSettingsVersion": 3, "canary": false,
+                "availability":"ok","reason":null
             })
         );
     }
@@ -10002,7 +10068,7 @@ mod tests {
         assert!(limiter.allow(first, StdDuration::ZERO, 2));
     }
 
-    fn fixture_revision(conn: &Connection, revision: i64) {
+    pub(super) fn fixture_revision(conn: &Connection, revision: i64) {
         if revision == 1 {
             conn.execute(
                 "INSERT INTO market_payment_channels
@@ -10558,7 +10624,7 @@ mod tests {
         assert!(require_single_active_method_tx(&conn, "second").is_ok());
     }
 
-    fn fixture_topup(
+    pub(super) fn fixture_topup(
         conn: &Connection,
         id: &str,
         merchant_order_id: &str,
@@ -10604,7 +10670,7 @@ mod tests {
         }
     }
 
-    fn loaded() -> LoadedRevision {
+    pub(super) fn loaded() -> LoadedRevision {
         LoadedRevision {
             merchant_id: "merchant".into(),
             merchant_fingerprint: "merchant-fingerprint".into(),
@@ -10617,7 +10683,7 @@ mod tests {
         }
     }
 
-    fn paid_order(merchant_order_id: &str, tx_id: &str) -> GatewayOrder {
+    pub(super) fn paid_order(merchant_order_id: &str, tx_id: &str) -> GatewayOrder {
         GatewayOrder {
             order_id: "gateway-1".into(),
             merchant_order_id: merchant_order_id.into(),
@@ -10651,7 +10717,7 @@ mod tests {
         order
     }
 
-    fn event(order: &GatewayOrder) -> WebhookEvent {
+    pub(super) fn event(order: &GatewayOrder) -> WebhookEvent {
         WebhookEvent {
             event_id: "event-1".into(),
             event_type: "order.paid".into(),
@@ -13505,7 +13571,7 @@ mod tests {
         ensure_pending_topup_capacity_tx(&conn, "buyer").unwrap();
     }
 
-    fn gateway_error(code: &'static str) -> AppError {
+    pub(super) fn gateway_error(code: &'static str) -> AppError {
         AppError::Coded {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,

@@ -10,6 +10,7 @@ import { Alert, Button, Modal } from "@heroui/react";
 import { ChevronRight, ImageUp, KeyRound, Loader2, Pause, Pencil, Play, Plus, QrCode, RefreshCw, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { CopyableCodeField } from "@/components/common/copyable-code-field";
+import { channelHealthText } from "@/lib/topup-methods";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { QrCodeSvg } from "@/components/market/qr-code-svg";
 import { WALLET_INPUT, WalletBadge } from "@/components/market/wallet-primitives";
@@ -301,12 +302,13 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
         </Button>
       </header>
 
+      {channelRow ? <p className={`break-words px-4 pb-3 text-sm sm:px-5 ${channelRow.availability === "down" ? "text-amber-800" : "text-slate-600"}`}>{channelHealthText(channelRow, t)}</p> : null}
       <div id={bodyId} hidden={!open} className="grid min-w-0 gap-5 border-t border-border px-4 py-4 sm:px-5">
         <div className="grid gap-2">
           <p className="text-sm leading-6 text-slate-600">{t("binancePay.owner.intro")}</p>
           <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">{t("binancePay.owner.risk")}</p>
           {summary && !channel ? <p className="text-xs text-slate-500">{t("binancePay.owner.channelMissing")}</p>
-            : rollout === "off" ? <p className="text-xs text-slate-500">{t("binancePay.owner.channelOff")}</p> : null}
+            : rollout === "off" && !channelRow?.stoppedAt ? <p className="text-xs text-slate-500">{t("binancePay.owner.channelOff")}</p> : null}
         </div>
         {!summary && !error ? <p role="status" className="text-sm text-slate-500">{t("common.loading")}</p> : null}
         {error && !dialog && !confirm ? <Alert status="danger" role="alert">{error}</Alert> : null}
