@@ -55,6 +55,7 @@ export type Rates = {
   cacheWrite1h: string | null;
 };
 export type Price = {
+  resources?: Record<string, string>;
   rates: Record<string, Rates>;
   longContextThreshold: number | null;
   longContextInclusive: boolean;
@@ -65,6 +66,7 @@ export type Api = "responses" | "messages" | "chat" | "gemini";
 /** The buyer APIs each supplier accepts. */
 export type ApiRulesMap = Record<string, Api[]>;
 export type Model = {
+  searchPicos?: string | null;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
   api?: Api;
   endpoints?: Model[];
@@ -108,6 +110,7 @@ export type Product = {
   revision?: number;
 };
 export type Supply = {
+  searchReason?: "client_upgrade_required" | "unsupported" | "no_price" | null;
   requests7d?: number;
   speed?: { firstMsP50: number; sourceFirstMsP50?: number };
   verification?: import("@/lib/types").MarketVerification;
@@ -160,6 +163,7 @@ export type KeyState = "active" | "price_blocked" | "paused" | "expired" | "exha
  * list allows everything there, including what is added later. */
 export type KeyScope = Record<string, string[] | null>;
 export type KeyRules = {
+  allowWebSearch?: boolean;
   label: string;
   scope: KeyScope | null;
   maxCoefficientPpm: number | null;
@@ -208,6 +212,8 @@ export type Summary = {
   unsettledSince?: number;
 };
 export type Order = {
+  searchCount?: number;
+  searchState?: number;
   routerEstimate?: import("../usage-comparison").RouterEstimate | null;
   api?: Api;
   timing?: { waitedMs: number; firstMs: number | null; totalMs: number } | null;

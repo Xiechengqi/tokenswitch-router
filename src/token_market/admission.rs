@@ -198,6 +198,7 @@ pub(crate) fn badges(c: &Connection, market: &str, ts: i64) -> Result<HashMap<St
 }
 #[derive(Clone)]
 pub(super) struct Source {
+    pub search: search::Support,
     pub listing: listing::Listing,
     review: Review,
     key: Option<String>,
@@ -210,6 +211,7 @@ impl Source {
             review.retired = Some("source_changed".into());
         }
         Ok(Self {
+            search: search::Support::load(c, install, &s.share_id)?,
             listing: listing::Listing::read(c, install, s, market)?,
             review,
             key,

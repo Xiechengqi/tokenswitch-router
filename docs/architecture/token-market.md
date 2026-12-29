@@ -62,6 +62,8 @@ Share Owner 进入「Token 市场 → 挂售」核对来源、API、精确模型
 
 卖家可以勾选部分商品。默认范围只覆盖本次明确确认的组合。选中跟随后，同一安装、账号池、供应商、绑定和 API 后续符合条件的模型才可自动参与。新 API 始终需要另行确认。所有选择共用同一份 Token 或美元等值额度、并发、周期、期限和接单时段。额度单位切换仍需要已有账本的转换或初始化凭据。
 
+每份挂售有一个「允许买家联网搜索」开关。新挂售选择有搜索单价且 Client 支持的账号和入口时默认打开，已有挂售默认关闭。保留原范围修改时段或额度，搜索许可保持原值。卖家关闭后新请求不能搜索，已发出的照常结算。挂售表单按服务端的 `searchReason` 提示升级 Client、账号不支持或没有搜索单价。
+
 `token_market` 仅用于内部授权和计量。Router 事务中重验卖家、商品、API、报价和 Share 版本，再与 Client 的实际授权回执核对。Client 保存所选目标和本次操作的唯一生命周期。单独同步市场角色、旧回执和重复操作均不能恢复已撤销的许可。配置不匹配时停止对应组合，卖家仍可下架。
 
 下架使用 `DELETE /v1/token-market/me/supply/{share}`，携带 `operationId`、`configRevision` 和 `grantRevision`。响应中的 `acceptingNewOrders=false` 表示已停单。授权移除进度见 `syncState`。失败会重试，遇到授权版本变化则暂停清理，需卖家确认移除当前授权。移除后，卖家只能从市场重新挂售，收到匹配本次操作的 Client 确认才解除停单。仅在 Client 本地恢复授权、心跳同步和旧回执都不能解除 Router 停单。
@@ -164,6 +166,8 @@ Router 开市期间每分钟复用商品可用性采样。按卖家和 Share 合
 
 匿名目录为 `GET /v1/token-market/models`。目录中每个「供应商 × 模型」是一行，各有折扣、供给和可用率。「模型广场」每个模型一张卡，按当前能用的最低价领头，卡上只展开这一家的折扣和 24 小时可用率，底部一行写明另有几家和最低折扣。点开后在右侧抽屉里切换供应商，查看价格、接入方式或直接体验，地址栏的 `offer=供应商/模型` 可分享。可按供应商、API 和关键词筛选，暂不可用的模型排在后面。在「API Key」页创建和管理付费 Key。普通 Share Key、个人网关和外部 Gateway 没有扣款权限。「体验」按相同规则从钱包收费，只使用抽屉里选中的供应商，不占用任何 Key 的额度。第三方卖家的设备会处理正文，可能自行留存，请勿发送凭据或隐私。
 
+有卖家开放的入口在目录返回每次搜索的官方单价 `searchPicos`，单位为万亿分之一美元。模型卡片标出「可联网搜索」，详情按供应商和入口显示支持情况、原价和折后价。搜索结果会增加输入 Token。搜索费独立列在订单详情里，不计入每次请求的 Token 费用示例。
+
 模型卡片按当前供应商折后价展示每 100 万 Token 的常规与长上下文输入、输出单价。「每 1 亿 Token」用于比较供应商，点开模型详情可查看估价来源及分项用量、费用。实际结算仍使用每次请求的用量和下单时生效的计费规则。
 
 - **近 7 天真实用量**按同一模型汇总各供应商的订单。请求在窗口内发起，截至采样时已成功结算并有实际用量，且定价键与当前模型相同。包含达到输出上限的正常截断，排除取消、用量超界、退款、争议冻结和仍在申诉的订单。样本须同时满足至少 100 单、1,000 万 Token 和 3 位不同买家。
@@ -193,6 +197,7 @@ Key 列表只提供末六位。仅所属买家的有效 Router 登录会话可�
 | --- | --- |
 | 可用范围 | 全部（含以后新增），或指定供应商和模型。勾选整个供应商包含它以后新增的模型，也可以只选其中几个。存为 `scope`，如 `{"codex_oauth":null,"openrouter":["gpt-6.1-sol"]}`。派单和故障切换都不会超出此范围。`/v1/models` 只列出可用的。越权返回 403 `token_market_model_not_allowed` |
 | 最高价格（Price cap） | 留空不限价。高于这个价格的供应商不会被使用，等于限价时仍可用。`rules.maxCoefficientPpm` 为 1 到 100000000 的整数，100000 表示 1 折。创建时省略或设为 `null` 表示不限。编辑时省略保留旧值，显式 `null` 清除。列表、模型发现与派单使用相同的报价规则。所选范围的最低报价超限，或仅剩更贵的来源可用时返回 403 `token_market_price_limit` |
+| 允许联网搜索 | `rules.allowWebSearch`。新建 Key 默认打开，已有 Key 默认关闭，编辑时省略则保留原值。关闭时 Codex 配置在文件开头写入 `web_search = "disabled"`。网页体验不开放搜索 |
 | 额度 | 按实付计算，周期为每天、每月（UTC）或累计。额度是花费上限，不从钱包预留。退款返还额度。界面默认每月 $10 |
 | 有效期与暂停 | 返回 403 `token_market_key_expired` 或 `token_market_key_paused`。仍可查询和停止已发出的请求 |
 | 换新 | 旧明文立即失效，配置、已用额度和订单不变。修改登录密码后 Key 显示为已失效，换新后恢复 |
@@ -253,8 +258,9 @@ curl -iN "$MARKET_BASE/responses" \
 - **PDF 格式**：Messages 用 `document`，Gemini 用 `inlineData`，媒体类型均为 `application/pdf`。Responses 的 `input_file` 和 Chat 的 `file` 在 `file_data` 中传 PDF data URL。Messages 的 `text` 文档转成文字，`content` 文档展开为文字和图片，按普通内容检查。
 - **PDF 派单**：首次派单和换来源都优先从当前能接单且能读 PDF 的来源中选择。Messages 支持 Claude 订阅和 API Key，Responses 和 Chat 仅支持 OpenAI API Key，Gemini 支持 Gemini API。没有合适来源时照常派单。其他来源（包括 ChatGPT 订阅和自定义来源）只收到原位置的未读说明。加密、缺少 `%PDF-` 开头或超过 100 页的文件在所有来源都换成说明，提示模型先提取文字或告知买家。响应头 `X-TokenSwitch-Removed-Files` 给出本次替换数。会话仍按原请求识别，不记录文件名和内容。
 - **PDF 用量**：建单前统计普通对象和压缩对象流中的页数，每个请求最多解压 32 MiB。每页预估 4,000 Token，上限 6,000 Token。页数未知时按文件每 50 KiB 向上取整，预估 1 至 100 页，上限按 100 页算。实际转发 PDF 时，订单详情仍显示输入预估，订单不进入 `usage_observations`。全部换成说明时照常比较用量。Share 请求带内联 PDF 时同样不进入 `usage_observations`。结算仍以上游用量为准。
-- **工具**：支持由调用方执行的 `function`、`custom`、`local_shell`、`namespace` 和 `execution=client` 的 `tool_search`，Codex、Claude Code 和 Gemini CLI 可直接使用。联网搜索、图片生成、文件检索、代码解释器、远程 MCP 等托管工具会从请求中移除，响应头 `X-TokenSwitch-Removed-Tools` 列出名称。Chat 的 `web_search_options` 仍列在 `X-TokenSwitch-Removed-Fields`。延迟加载的工具改为直接加载。Client 再次核对，含托管工具的订单不执行。
-- Token 市场暂不支持**联网搜索**。启用搜索（`web_search*`、Chat 的 `web_search_options`、Gemini 的 `google_search` 等）但没有本地工具，或 `tool_choice` 明确指定托管搜索时，Router 拒绝请求。仍有本地工具且未指定搜索，或显式禁用工具（`tool_choice=none`）时，移除托管工具后照常执行。历史搜索结果不触发拒绝。Codex 接入示例在 `config.toml` 顶层设置 `web_search = "disabled"`。
+- **工具**。支持由调用方执行的 `function`、`custom`、`local_shell`、`namespace` 和 `execution=client` 的 `tool_search`。延迟加载的工具改为直接加载。网页抓取、图片生成、文件检索、代码执行和远程 MCP 会移除。`X-TokenSwitch-Removed-Tools` 列出最终移除的工具，Chat 的 `web_search_options` 仍列在 `X-TokenSwitch-Removed-Fields`。
+- **联网搜索**。仅原生 Messages 和 Responses 支持。Key、卖家挂售和 Client 本地授权都须允许，且实际账号、入口和单价须匹配。Messages 统一用 `web_search_20250305`，名称为 `web_search`，只保留 `max_uses`、`allowed_domains`、`blocked_domains`、`user_location`，最多 5 次。Responses 统一用 `web_search`，只保留 `external_web_access`、`filters.allowed_domains`、`user_location`、`search_context_size`。`max_tool_calls` 沿用 Codex 的 2 次上限。两种入口都尊重买家更低的上限，并同步调整指向搜索的 `tool_choice`。历史搜索调用和结果会移除。
+- 只声明搜索和其他会移除的工具，或 `tool_choice` 指定搜索时，必须派给能搜的账号。还有本地工具且没有指定搜索时，沿用会话、价格、负载和健康规则，同价且前述条件相同时优先能搜的账号。换号前重新核对，根据实际账号保留或移除搜索。上游已执行就不再换号。`tool_choice=none` 时移除搜索，照常执行。
 - **推理内容**：Responses 的加密推理、Messages 的 `thinking` 签名和 Gemini 的 `thoughtSignature` 只能由生成它的上游账号解开。更换供给时，Router 移除或替换先前账号写入的部分，其余历史不变。Messages 使用固定思考预算时，保留当前工具循环中的内容。Chat 的 `reasoning_content` 是明文，原样保留。
 - **亲和**：会话标识用于让同一会话留在原 Share，取自请求头 `session_id`、`x-session-id`、`x-claude-code-session-id`，或正文的 `prompt_cache_key` 与 Claude Code 写在 `metadata.user_id` 中的会话部分。原值不会发给卖家。Router 按买家、Key、模型和实际供给生成上游会话与缓存范围。没有会话标识时，不同 Key 的缓存仍相互隔离。
 - **隐私**：买家的 IP 只在 Router 内用于黑名单检查与限流，卖家可见国家或地区。市场请求不计入 Share 级客户端封禁。
@@ -267,7 +273,8 @@ curl -iN "$MARKET_BASE/responses" \
 | 首包前查询和停止 | 建单前自行指定唯一的 `Idempotency-Key`。同一 Key 在请求头带原值调用 `POST /v1/intents/lookup` 或 `POST /v1/intents/cancel`。网页登录使用 `/v1/token-market/me/intents/` 下的对应接口。查不到时返回 `unknown`，停止先到则返回 `stopped` 并阻止随后建单。未建单标记保留 7 天，每用户每分钟至多新增 120 个、总计至多 4096 个。新购买使用新标识 |
 | 密钥错误 | 401 的 `api_key_missing` 或 `api_key_ambiguous` 表示缺少凭据或同时发送多个凭据。`api_key_wrong_type` 表示误用账户或 Share 密钥。请在 `/token-market/` 获取以 `tm_live_` 开头的密钥。删除后仍能匹配的密钥返回 `api_key_revoked`，换新覆盖旧哈希后旧密钥返回 `api_key_invalid` |
 | 查验限流 | 429 `api_key_attempts_limited` 表示同一地址尝试过多不同的无效密钥。按 `Retry-After: 3` 重试。重复同一错误密钥在 60 秒缓存期内仍返回 401，近期成功的密钥照常查验 |
-| 联网搜索 | 400 `token_market_search_unavailable`。API 和网页体验都在建单前拒绝，不冻结、不收费、不换账号重试，也不计入缺货统计。请关闭联网搜索，或改用支持搜索的 Share。 |
+| 联网搜索 | 400 `token_market_search_unavailable`。只为搜索的请求在建单前被拒绝，不冻结、不收费、不计入缺货。Key 未开启时附设置链接。没有卖家开放或没有单价时指出模型。能搜的账号全忙时仍排队，超时返回 503 |
+| 续接搜索 | 400 `token_market_search_paused`。Messages 最后一条 assistant 消息有未完成的搜索，请重新发送完整问题 |
 | 准入失败 | 400 `model_not_found` 表示该入口不销售所请求的模型，调用 `GET /v1/models` 核对。其他 400 检查请求字段。403 Key 已暂停、过期、无权使用该模型或报价超过最高价格，402 余额不足或 Key 额度用尽，429 并发、请求速率或 Key 在途预留受限 |
 | 503 `model_temporarily_unavailable` | `details.reason=busy` 表示符合条件的卖家都在忙，`retryAfterSeconds` 和 `Retry-After` 均为 5。`no_supply` 表示没有可用卖家，有明确冷却时间时仍返回重试秒数 |
 | 买家、卖家、Owner | 控制域名下的 `/v1/token-market/me/orders`、`/v1/token-market/me/earnings`、`/v1/admin/token-market/orders` 通过同一订单 ID 对账。按 UTC 汇总 |
@@ -363,15 +370,21 @@ Owner 在链路页展开「全站调度」时读取 `GET /v1/admin/token-market/
 
 每美元 8,640,000 钱包单位。准入要求至少 864,000 可用单位，每笔暂占同样金额。按请求开始时冻结的价目、长上下文规则、百万分比系数和服务费结算。缓存读写从总输入拆出，避免重复收费。金额按整数计算，小于一个单位的尾差按买家累计，服务费按卖家和费率累计。短收不留欠款。
 
+建单时冻结资源价目中的搜索单价。`claude-*` 用 Claude 搜索价，其他模型用 Codex 搜索价。该项关闭、缺价或 Client 无法按相同价格扣减美元额度时不派搜索。单价仅进入订单的 `Terms`，不改变挂售报价或触发涨跌价通知。搜索和 Token 的原价相加后统一打折、进位并分配服务费。以每次 $0.03、1 折为例，成功两次收 $0.006，Token 另计。买家实付等于卖家收入加服务费。Key 的已用额度包含搜索费，最高价格和超额处理不变。卖家美元额度按官方价扣减。
+
+Router 只根据交付的响应计数。Messages 取 `usage.server_tool_use.web_search_requests` 与按调用 ID 去重的成功结果块数中较小的一个。Responses 按 ID 去重，只数已完成且 `action.type=search` 的 `web_search_call`。打开页面、失败的搜索及无法确认的次数不收费，最多计 5 次。失败订单不收搜索费。订单 `searchState` 为 0、1、2、3 时分别表示未请求、Key 关闭、所选账号不支持、已发送。`searchCount` 为计费次数。不记录搜索词、网址和结果。
+
+搜索 0 次时使用原输入上限和用量比较。成功 n 次时，结算输入上限为 `原上限 × (n + 1) + n × 32768`，预估不变。搜过的订单不写入 `usage_observations`，超出上限仍免费，不据此暂停卖家。
+
 以基础输入、缓存读、输出每百万 Token 分别为 $8、$0.40、$40 的价目为例，总输入 10,000，缓存读 8,000，输出 1,000，按 1 折计价，数学应收 $0.00592。初始尾差为零时实扣 51,148 单位，同样用量下一笔 51,149 单位。若买家可付 $0.12、应收 $0.18、服务费 10%，则扣 $0.12，短收 $0.06，平台 $0.012，卖家 $0.108。其他订单的冻结保持不变。
 
 | 场景 | 处理 |
 | --- | --- |
 | 正常交付 | 按截止前可归属的计量事实结算。收到成功终帧后最多继续检查 5 秒，尾部出现矛盾或破损帧时免费。缺用量最多等 300 秒 |
 | 达到输出长度上限 | 视为正常交付，`reason=truncated`，按实际用量收费。因内容过滤中断免费 |
-| 买家明确停止已执行的请求 | 按输入和停止前已转发的输出收费，最高 $0.10。上游已在流开头给出输入用量时按实测，否则按建单时的输入预估。还没有有效输出、或已知用量自相矛盾时免费。运行中的输出每秒记录一次，停止时取最近一次记录。停止费不推进普通用量尾差，政策减免和钱包短收分开记录 |
+| 买家明确停止已执行的请求 | 按输入、停止前已转发的输出和已确认的搜索收费，合计最高 $0.10。上游已在流开头给出输入用量时按实测，否则按建单时的输入预估。还没有有效输出和已确认的搜索，或已知用量自相矛盾时免费。运行中的输出每秒记录一次，停止时取最近一次记录。停止费不推进普通用量尾差，政策减免和钱包短收分开记录 |
 | 买家断开连接 | 对已发送完整内容的连接，Router 最多再读 60 秒核实结尾和用量。仍有新内容未交付或未取得有效终帧时免费。24 小时内达到 10 次有输出的免费断线后，仅限制后续准入，并发上限 1，每分钟最多 6 单。查询、停止和申诉不受此限 |
-| 用量超出合理范围 | 高于由正文大小和输出上限得出的边界时不收费，`reason=usage_out_of_range`，自动暂停该 Share 并通知 Owner 人工复核 |
+| 用量超出合理范围 | 高于由正文大小和输出上限得出的边界时不收费，`reason=usage_out_of_range`，未发生搜索时自动暂停该 Share 并通知 Owner 人工复核 |
 | 服务故障、未确认执行、终态冲突 | 免费。仅有 HTTP 499、断开连接或 SSE 取消事件不足以判定买家主动停止 |
 | 崩溃恢复 | 每 500 毫秒扫描已交付核验、过期释放、到账与复核任务，按事务处理单笔订单。处理延迟不延长证据窗口。保留失败重试和阻塞原因，不重发结果未知的生成 |
 | 到账与争议 | 按实收计算服务费，7 天成熟。到期前买家对每笔实付订单可申诉一次，同时最多 5 笔。独立风控冻结不剥夺申诉资格。申诉同时增加独立的 `claim` 限制，结案前到期也不放款。撤回或驳回后保留原到账时间 |

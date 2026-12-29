@@ -136,7 +136,7 @@ fn page(
 ) -> Result<Vec<Row>> {
     let mut stmt = c.prepare(
         "SELECT started_ms, rowid, buyer, input_cap, output_cap,
-            CASE WHEN status='success' AND settlement_seq IS NOT NULL AND settled_ms<=?4
+            CASE WHEN status='success' AND coalesce(search_count,0)=0 AND settlement_seq IS NOT NULL AND settled_ms<=?4
                  AND reason IN ('completed','truncated') AND usage_json IS NOT NULL
                  AND (payout IS NULL OR payout IN ('pending','credited'))
                  AND NOT EXISTS (SELECT 1 FROM token_market_claims

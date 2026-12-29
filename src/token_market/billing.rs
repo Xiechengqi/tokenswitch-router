@@ -47,12 +47,12 @@ impl Bounds {
 
 pub(super) fn bounds_tx(c: &Connection, id: &str) -> Result<Bounds> {
     Ok(c.query_row(
-        "SELECT input_estimate,input_cap,output_cap FROM token_market_orders WHERE id=?1",
+        "SELECT input_estimate,input_cap,output_cap,search_count FROM token_market_orders WHERE id=?1",
         params![id],
         |r| {
             Ok(Bounds {
                 input_estimate: r.get(0)?,
-                input_cap: r.get(1)?,
+                input_cap: search::input_cap(r.get(1)?,r.get(3)?),
                 output_cap: r.get(2)?,
             })
         },
@@ -365,9 +365,12 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         outcome
     };
     let bounds = bounds_tx(c, id)?;
+    let searches = search::count(c, id)?;
     let outcome = match outcome {
         Outcome::Complete(tokens) if !bounds.admit(&tokens) => {
-            reject_usage_tx(c, id, share.as_deref(), &tokens, &bounds, now)?;
+            if searches == 0 {
+                reject_usage_tx(c, id, share.as_deref(), &tokens, &bounds, now)?;
+            }
             Outcome::Interrupted("usage_out_of_range")
         }
         other => other,
@@ -388,7 +391,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
             let (amount, next) = terms
                 .as_ref()
                 .ok_or_else(inactive)?
-                .units(&tokens, before)?;
+                .with_search(&tokens, before, searches)?;
             usage = Some(encode(&tokens)?);
             after = next;
             let reason = if result.as_deref() == Some("truncated") {
@@ -484,6 +487,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         tracing::warn!(%error, "Token Market first sale notice failed");
     }
     let changed=c.execute("UPDATE token_market_orders SET status=?2,reason=?3,usage_json=?4,retry_ms=NULL,
+        search_count=CASE WHEN ?2 IN ('success','buyer_cancelled') THEN search_count ELSE 0 END,
         due_units=?5,paid_units=?6,fee_units=?7,remainder_before=?8,remainder_after=?9,fee_before=?10,fee_after=?11,
         settlement_seq=?12,settled_ms=?13,completed_ms=coalesce(completed_ms,?13),
         payout=CASE WHEN ?6>0 THEN 'pending' END,unlock_ms=CASE WHEN ?6>0 THEN ?13+?14 END
@@ -852,9 +856,11 @@ pub(super) fn reprice_tx(c: &Connection, id: &str) -> Result<bool> {
             if evidence::strict(c, id)? && !evidence::verify_usage(c, id, &tokens)? {
                 return Ok(false);
             }
-            t.units(&tokens, before).is_ok_and(|(charge, next)| {
-                charge == due && after == if paid < due { before } else { next }
-            }) && reference.is_none()
+            t.with_search(&tokens, before, search::count(c, id)?)
+                .is_ok_and(|(charge, next)| {
+                    charge == due && after == if paid < due { before } else { next }
+                })
+                && reference.is_none()
                 && bounds.admit(&tokens)
         }
         "buyer_cancelled" => {

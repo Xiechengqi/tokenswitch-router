@@ -525,7 +525,13 @@ async fn execute(
         let request = endpoint
             .parse(&bytes)
             .map_err(|e| request::explain(e, zh))?;
-        let normalized = Bytes::from(encode(&request.doc)?);
+        let normalized = if let Some(tool) = &request.search {
+            let mut doc = request.doc.clone();
+            tool.add(&mut doc);
+            Bytes::from(encode(&doc)?)
+        } else {
+            Bytes::from(encode(&request.doc)?)
+        };
         Ok((request, normalized))
     };
     let (request, normalized) = if raw.len() > 1024 * 1024 {
@@ -603,6 +609,7 @@ async fn execute(
                 .max_request_lifetime_secs
                 .clamp(30, 1800) as i64);
     let mut allowed = scope;
+    let mut search_enabled = request.search.is_some() && b.session.is_none();
     let mut ceiling = None;
     let mut budget = wait_budget(deadline);
     let mut waited_ms = 0;
@@ -643,6 +650,22 @@ async fn execute(
                         retry_after_secs: 1,
                     });
                 }
+                let rules = match b.session {
+                    Some(_) => None,
+                    None => Some(keys::usable_tx(c, &b.key, ts)?),
+                };
+                search_enabled &= rules.as_ref().and_then(|r| r.allow_web_search) == Some(true);
+                if request.search.as_ref().is_some_and(|s| s.required) && !search_enabled {
+                    if b.session.is_some() {
+                        return Err(request::explain(request::search_unavailable(), zh));
+                    }
+                    let url = format!(
+                        "{}?view=keys&edit={}",
+                        KeySite::Market.url(&state.config),
+                        b.key
+                    );
+                    return Err(search::unavailable(&model, Some(&url), zh));
+                }
                 let product = supply::products(c)?
                     .into_iter()
                     .find(|p| p.model == model && p.enabled)
@@ -669,11 +692,6 @@ async fn execute(
                         digest
                     });
                 }
-                // The signed-in preview spends the wallet directly.
-                let rules = match b.session {
-                    Some(_) => None,
-                    None => Some(keys::usable_tx(c, &b.key, ts)?),
-                };
                 let product =
                     keys::Scope::narrow(allowed.as_ref(), product).ok_or_else(inactive)?;
                 let product = if let Some(rules) = &rules {
@@ -683,7 +701,7 @@ async fn execute(
                     product
                 };
                 allowed = Some(keys::Scope::selected(&product));
-                let terms = supply::terms(c, &state.store, &product, ts)?;
+                let mut terms = supply::terms(c, &state.store, &product, ts)?;
                 if b.session.is_some() && product.sources.len() != 1 {
                     return Err(invalid("select one market supplier"));
                 }
@@ -710,7 +728,7 @@ async fn execute(
                 // supplier. Allocation verifies it before this transaction commits.
                 let items =
                     crate::store::matching_shares(c, None, Some(&state.store.market_email))?;
-                let projection = supply::evaluate(
+                let mut projection = supply::evaluate(
                     c,
                     &state.store,
                     &snapshot,
@@ -718,6 +736,25 @@ async fn execute(
                     &product,
                     ts,
                     supply::View::Dispatch,
+                )?;
+                if search_enabled {
+                    let prices =
+                        crate::store::share_value_quotas::owner_prices::market_resources(c)?;
+                    if let Some(rate) = search::rate(prices.as_deref(), &model) {
+                        terms
+                            .price
+                            .resources
+                            .insert("tool.web_search".into(), rate.to_string());
+                    } else {
+                        search_enabled = false;
+                    }
+                }
+                search::prepare(
+                    &mut projection.offers,
+                    request.search.as_ref(),
+                    search_enabled,
+                    &model,
+                    zh,
                 )?;
                 candidates = projection.offers.len();
                 *trace.borrow_mut() = projection.excluded;
@@ -740,6 +777,17 @@ async fn execute(
                     ts,
                     ceiling,
                 )?;
+                if request.search.is_some() {
+                    let state = if rules.as_ref().and_then(|r| r.allow_web_search) == Some(true) {
+                        2
+                    } else {
+                        1
+                    };
+                    c.execute(
+                        "UPDATE token_market_orders SET search_state=?2 WHERE id=?1",
+                        params![id, state],
+                    )?;
+                }
                 evidence::create(c, &id)?;
                 let attempt = scheduler::select_tx(
                     c,
@@ -864,10 +912,11 @@ async fn execute(
         Admission::New(a, secret, scope) => (*a, secret, scope),
     };
     let order = a.order.clone();
-    let removed_tools = request.removed.join(",");
+    let mut removed_tools = String::new();
     let removed_fields = request.dropped.join(",");
     let mut removed_files = String::new();
     let plan = Generation {
+        search_enabled,
         has_secrets,
         // A cache key can be shared across conversations. Only an explicit
         // session can scope a pause, independently of supplier affinity.
@@ -887,15 +936,24 @@ async fn execute(
     // Once admitted, even a failed request has a durable order the
     // buyer can inspect. Pre-admission errors intentionally have no ID.
     let preview = b.session.is_some();
-    let mut response = forward(state, &b, peer, a, secret, plan, &mut removed_files)
-        .await
-        .unwrap_or_else(|error| {
-            let error = request_error(error);
-            if preview {
-                return error.into_response();
-            }
-            inference_error(&state.config, &api.path(&model, false), error)
-        });
+    let mut response = forward(
+        state,
+        &b,
+        peer,
+        a,
+        secret,
+        plan,
+        &mut removed_files,
+        &mut removed_tools,
+    )
+    .await
+    .unwrap_or_else(|error| {
+        let error = request_error(error);
+        if preview {
+            return error.into_response();
+        }
+        inference_error(&state.config, &api.path(&model, false), error)
+    });
     response
         .headers_mut()
         .insert("x-tokenswitch-order-id", order.parse().unwrap());
@@ -921,6 +979,7 @@ async fn execute(
 }
 
 struct Generation {
+    search_enabled: bool,
     has_secrets: bool,
     moderation_session: Option<String>,
     request: request::Request,
@@ -947,8 +1006,10 @@ async fn forward(
     secret: String,
     plan: Generation,
     removed_files: &mut String,
+    removed_tools: &mut String,
 ) -> Result<Response> {
     let Generation {
+        search_enabled,
         has_secrets,
         moderation_session,
         request: input,
@@ -1032,6 +1093,14 @@ async fn forward(
             .to_string(),
         );
         let mut doc = input.for_account(a.foreign_items);
+        let searching = a.offer.search.is_some();
+        *removed_tools = input
+            .removed
+            .iter()
+            .filter(|s| !searching || !s.starts_with("web_search"))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
         let (removed, sent_pdf) = input.prepare_files(&mut doc, binding.supplier());
         *removed_files = if removed > 0 {
             removed.to_string()
@@ -1085,6 +1154,9 @@ async fn forward(
                     &binding.installation,
                     &a.model,
                 );
+        if let Some(tool) = input.search.as_ref().filter(|_| searching) {
+            tool.add(&mut doc);
+        }
         let body = Bytes::from(encode(&doc)?);
         let mut request = axum::http::Request::builder()
             .method(Method::POST)
@@ -1188,15 +1260,18 @@ async fn forward(
                                     .and_then(|p| p.variant(api))
                                     .and_then(|p| keys::Scope::narrow(allowed.as_ref(), p))
                                     .ok_or_else(inactive)?;
+                                let mut enabled = search_enabled;
                                 if b.session.is_none() {
-                                    p = keys::product(&keys::usable_tx(c, &b.key, ts)?, p)?;
+                                    let rules = keys::usable_tx(c, &b.key, ts)?;
+                                    enabled &= rules.allow_web_search == Some(true);
+                                    p = keys::product(&rules, p)?;
                                 }
                                 let items = crate::store::matching_shares(
                                     c,
                                     None,
                                     Some(&state.store.market_email),
                                 )?;
-                                let eligible = supply::evaluate(
+                                let mut eligible = supply::evaluate(
                                     c,
                                     &state.store,
                                     &network,
@@ -1204,6 +1279,13 @@ async fn forward(
                                     &p,
                                     ts,
                                     supply::View::Dispatch,
+                                )?;
+                                search::prepare(
+                                    &mut eligible.offers,
+                                    input.search.as_ref(),
+                                    enabled,
+                                    &a.model,
+                                    false,
                                 )?;
                                 *trace.borrow_mut() = eligible.excluded;
                                 scheduler::select_tx(
@@ -1793,7 +1875,9 @@ fn relay(
             };
             let terminal_sent = obs.terminal_seen();
             let answered = obs.answer();
+            let prior = obs.search.value();
             obs.push(&bytes);
+            let searched = a.offer.search.is_some() && obs.search.value() > prior;
             if !obs.terminal_seen() && !obs.matches_execution(&a.model) {
                 // A conflicting execution declaration also invalidates a
                 // prior partial measurement. Never use a comparable order.
@@ -1834,18 +1918,22 @@ fn relay(
                 Ok(Ok(())) => {
                     // A stop charges what was recorded last. Being a second
                     // behind favors the buyer and spares the one database.
-                    if grown
-                        && !obs.terminal_seen()
-                        && (answered == 0
-                            || obs.invalid_partial != disproved
-                            || now() - checkpoint >= CHECKPOINT_MS)
+                    if !obs.terminal_seen()
+                        && (searched
+                            || (grown
+                                && (answered == 0
+                                    || obs.invalid_partial != disproved
+                                    || now() - checkpoint >= CHECKPOINT_MS)))
                     {
                         let c = store.conn.lock().await;
                         checkpoint = now();
                         disproved = obs.invalid_partial;
                         if let Err(e) = atomic(&c, |c| {
+                            if searched {
+                                obs.search.record(c, &a)?;
+                            }
                             if answered == 0 {
-                                c.execute("UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1 AND finished_ms IS NULL",params![a.id,checkpoint])?;
+                                c.execute("UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1 AND finished_ms IS NULL AND output_ms IS NULL",params![a.id,checkpoint])?;
                             }
                             c.execute("UPDATE token_market_contracts SET output_estimate=?2,measured=?3 WHERE order_id=?1 AND stop_json IS NULL",
                           params![a.order,obs.output_estimate(),if obs.invalid_partial{Some("null".to_owned())}else{obs.measured().as_ref().map(encode).transpose()?}])?;
@@ -2085,7 +2173,17 @@ mod tests {
     #[tokio::test]
     async fn search_only_requests_stop_before_admission_on_every_api() {
         let state = market_state();
-        let (_, key) = issue(&state).await;
+        let (id, key) = issue(&state).await;
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE token_market_keys SET allow_web_search=0 WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
         let messages = json!({"model":"m","max_tokens":16,
             "messages":[{"role":"user","content":"find it"}],
             "tools":[{"type":"web_search_20250305","name":"web_search"}]});
@@ -2120,13 +2218,22 @@ mod tests {
             assert!(!response.headers().contains_key(header::RETRY_AFTER));
             let error = payload(response).await;
             let message = if language == "en" {
-                "Token Market cannot search the web yet, so this request was not charged. Turn web search off, or use a Share that supports it."
+                "Web search is unavailable for this request. You were not charged."
             } else {
-                "Token 市场暂时不能联网搜索，这次没有收费。请关闭联网搜索，或改用支持搜索的 Share。"
+                "这个请求无法联网搜索，本次未收费。"
             };
             assert_eq!(error["code"], "token_market_search_unavailable");
-            assert_eq!(error["message"], message);
-            assert_eq!(error["error"]["message"], message);
+            if matches!(api, Api::Messages | Api::Responses) {
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("?view=keys&edit=")
+                );
+            } else {
+                assert_eq!(error["message"], message);
+            }
+            assert_eq!(error["error"]["message"], error["message"]);
             if api == Api::Gemini {
                 assert_eq!(error["error"]["code"], 400);
                 assert_eq!(error["error"]["status"], "INVALID_ARGUMENT");
