@@ -46,11 +46,29 @@ pub(super) fn offline(
     } else {
         "The seller's device is offline. Please try again later."
     };
+    offline_reply(path, status, format!("{message} {why}").trim_end(), capture)
+}
+
+pub(crate) fn restarting(path: &str) -> Response {
+    offline_reply(
+        path,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "TokenSwitch just restarted and is reconnecting to this Share. Please try again in a few seconds.",
+        None,
+    )
+}
+
+fn offline_reply(
+    path: &str,
+    status: StatusCode,
+    message: &str,
+    capture: Option<&ShareErrorCapture>,
+) -> Response {
     let body = crate::key_errors::protocol_body(
         path,
         status,
         serde_json::json!({
-            "code": OFFLINE, "message": format!("{message} {why}").trim_end()
+            "code": OFFLINE, "message": message
         }),
     );
     if let Some(capture) = capture {
@@ -76,8 +94,8 @@ pub(super) fn offline(
 
 pub(super) struct Binding {
     pub id: String,
-    installation: String,
-    subdomain: String,
+    pub(super) installation: String,
+    pub(super) subdomain: String,
     pub open: bool,
 }
 
@@ -180,6 +198,7 @@ async fn authorize(
 
 // A send error will be observed on Drop. Only the guardless path reports it here.
 pub(super) fn observe_offline(
+    state: &ServerState,
     guard: Option<&mut ShareLlmProxyMetricsGuard>,
     parts: &Parts,
     share: &str,
@@ -187,7 +206,11 @@ pub(super) fn observe_offline(
 ) {
     if let Some(guard) = guard {
         guard.failure_code = Some(OFFLINE.into());
-    } else {
+        if state.recovering(share).is_some() {
+            // Keep the proxy metric, omit the buyer observation on Drop.
+            guard.caller_email = None;
+        }
+    } else if state.recovering(share).is_none() {
         crate::share_daily::outage::observe(
             share,
             Some(email),
@@ -212,7 +235,7 @@ pub(super) async fn no_route(
     };
     // There is no metrics guard without a route. Record the Share failure
     // before handing the original request to the outer purchase handler.
-    observe_offline(None, parts, &binding.id, &actor.email);
+    observe_offline(state, None, parts, &binding.id, &actor.email);
     disconnected(
         state,
         parts,
@@ -374,6 +397,23 @@ async fn account(
     }
 }
 
+/// What this buyer agreed to while the Share cannot be reached.
+pub(super) async fn continuation(
+    state: &ServerState,
+    (share, buyer, email): (&str, &str, &str),
+) -> Continuation {
+    let mut result = lookup(state, share, buyer, email, Reason::Outage).await;
+    if result.subscribed && result.grant.is_none() {
+        // The buyer may only have agreed to continue once the quota is gone.
+        // If it is, the seller being offline changes nothing.
+        result.grant = lookup(state, share, buyer, email, Reason::Quota)
+            .await
+            .grant
+            .filter(|grant| grant.exhausted);
+    }
+    result
+}
+
 pub(super) async fn disconnected(
     state: &ServerState,
     parts: &Parts,
@@ -382,7 +422,11 @@ pub(super) async fn disconnected(
     allow_overflow: bool,
     capture: &StdMutex<ShareErrorCapture>,
 ) -> Response {
-    let mut result = lookup(state, share, buyer, email, Reason::Outage).await;
+    let result = continuation(state, (share, buyer, email)).await;
+    // Only a buyer who already agreed to continue spends anything here.
+    if state.recovering(share).is_some() && !(allow_overflow && result.grant.is_some()) {
+        return restarting(parts.uri.path());
+    }
     let offline_response = |status, why| {
         let response = offline(
             parts.uri.path(),
@@ -403,14 +447,6 @@ pub(super) async fn disconnected(
             StatusCode::FORBIDDEN,
             "Keys with a daily limit cannot use pay-as-you-go. 设了上限的 Key 不会按量继续。",
         );
-    }
-    if result.subscribed && result.grant.is_none() {
-        // The buyer may only have agreed to continue once the quota is gone.
-        // If it is, the seller being offline changes nothing.
-        result.grant = lookup(state, share, buyer, email, Reason::Quota)
-            .await
-            .grant
-            .filter(|grant| grant.exhausted);
     }
     let path = parts.uri.path();
     warn!(method = %parts.method, path, share_id = share, subscribed = result.subscribed,

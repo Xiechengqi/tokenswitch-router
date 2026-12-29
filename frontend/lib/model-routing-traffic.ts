@@ -36,6 +36,10 @@ export function trafficEnded(event: ModelRouteTrafficEvent) {
   return event.phase === "complete" || event.phase === "interrupted";
 }
 
+export function tokenCountNoteKey(event: ModelRouteTrafficEvent) {
+  return event.tokenCount === true ? "gateway.why.tokenCount" : null;
+}
+
 function startedMs(event: ModelRouteTrafficEvent) {
   const value = Date.parse(event.startedAt);
   return Number.isFinite(value) ? value : 0;

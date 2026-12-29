@@ -3320,6 +3320,7 @@ export type MessageKey =
   | "gateway.why.skip.offline"
   | "gateway.why.skip.unauthorized"
   | "gateway.why.timing"
+  | "gateway.why.tokenCount"
   | "gateway.why.tool"
   | "gateway.why.tools"
   | "gateway.why.tried"

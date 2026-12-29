@@ -359,6 +359,7 @@ fn can_spend(
 pub(super) struct Snapshot {
     active: HashMap<String, usize>,
     routes: HashMap<String, Option<String>>,
+    pub(super) returning: Option<(std::sync::Arc<crate::share_daily::Recovery>, i64)>,
     conflict: bool,
     clock_critical: bool,
     preview: bool,
@@ -377,6 +378,7 @@ impl Snapshot {
         Self {
             active: state.proxy.inflight_by_share().await,
             routes: state.proxy.active_route_connections().await,
+            returning: Default::default(),
             conflict,
             clock_critical: state.clock_health.snapshot().await.status == "critical",
             preview: false,
@@ -434,6 +436,7 @@ impl Snapshot {
             preview: true,
             active: self.active.clone(),
             routes: self.routes.clone(),
+            returning: Default::default(),
             clock_critical: self.clock_critical,
             conflict: self.conflict,
             health: Default::default(),
@@ -479,6 +482,7 @@ pub(super) fn price_book(
 
 #[derive(Default)]
 pub(super) struct Projection {
+    pub reconnecting: Vec<Offer>,
     pub offers: Vec<Offer>,
     pub prices: BTreeMap<String, Price>,
     pub samples: Vec<(String, &'static str)>,
@@ -493,6 +497,24 @@ pub(super) struct Projection {
     pub potential: usize,
     pub authorized: usize,
     pub outside_schedule: usize,
+}
+
+impl Projection {
+    pub(super) fn waiting(
+        &self,
+        state: &crate::ServerState,
+        search: bool,
+    ) -> Vec<(String, String)> {
+        if !self.offers.is_empty() {
+            return Vec::new();
+        }
+        self.reconnecting
+            .iter()
+            .filter(|o| !search || o.search.is_some())
+            .filter(|o| state.recovering(&o.share) == Some(o.binding.subdomain.as_str()))
+            .map(|o| (o.share.clone(), o.binding.subdomain.clone()))
+            .collect()
+    }
 }
 
 fn pool_limit(n: i64) -> i64 {
@@ -852,7 +874,16 @@ pub(super) fn evaluate(
               OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=?1 AND status NOT IN ('released','grant_failed'))
               OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?2 AND released_at IS NULL)",params![id,installation],|r|r.get::<_,bool>(0))?
                 || crate::share_daily::whole::occupies(c,id)?{return Ok("rental")}
-            if !network.routes.contains_key(&s.subdomain) {
+            let offline = !network.routes.contains_key(&s.subdomain);
+            // Only admission can consider a returning Share. Apply the ordinary
+            // grant, catalog and schedule checks before letting a buyer wait.
+            if offline
+                && !(opt_in
+                    && selected
+                    && network.returning.as_ref().is_some_and(|(snapshot, age)| {
+                        snapshot.during(id, *age) == Some(s.subdomain.as_str())
+                    }))
+            {
                 return Ok("offline");
             }
             if !network.healthy(c, s, at)? {
@@ -931,6 +962,10 @@ pub(super) fn evaluate(
                 unconfirmed: requires_receipt || (passthrough && known.is_none()),
                 confirmed_at_ms: known.map(|(_, at)| at.saturating_mul(1000)),
             };
+            if offline {
+                out.reconnecting.push(offer);
+                return Ok("offline");
+            }
             candidate = Some(offer);
             Ok("eligible")
         };

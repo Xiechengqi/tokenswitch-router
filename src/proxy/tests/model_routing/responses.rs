@@ -17,6 +17,14 @@ async fn endpoint(f: &mut QueueFixture, unified: bool) -> Handshake {
         axum::Router::new().fallback(any(proxy_handler))
     }
     .with_state(f.state.clone());
+    endpoint_for(f, unified, app).await
+}
+
+pub(super) async fn endpoint_for(
+    f: &mut QueueFixture,
+    unified: bool,
+    app: axum::Router,
+) -> Handshake {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     f.servers.push(tokio::spawn(async move {

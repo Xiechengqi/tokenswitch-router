@@ -45,6 +45,7 @@ mod refund_notices;
 mod renewal;
 pub(crate) mod renewal_plan;
 mod restart;
+pub(crate) use restart::Recovery;
 mod routes;
 pub(crate) mod search;
 pub(crate) mod service_counts;

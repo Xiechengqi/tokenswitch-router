@@ -3,6 +3,9 @@
 use super::*;
 use std::collections::{BTreeMap, HashSet};
 
+mod recovery;
+pub(crate) use recovery::Recovery;
+
 #[cfg(test)]
 mod tests;
 
@@ -23,11 +26,22 @@ const OFFERS: &str = "WITH offers AS (
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
     last_seen_ms: i64,
+    #[serde(default)]
+    recovery: Option<Recovery>,
     // A Client with conflicting owners counts in the denominator only.
     online: BTreeMap<String, Option<String>>,
 }
 
-fn record(c: &Connection, started: i64) -> Result<()> {
+fn last_seen_ms(c: &Connection) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT coalesce(max(evaluated_ms),0) FROM share_daily_watch",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn record(c: &Connection, started: i64, recovery: Option<&Recovery>) -> Result<()> {
+    let recovery = recovery.map(|r| r.watched(c)).transpose()?;
     let previous: Option<i64> = c
         .query_row(
             "SELECT created_ms FROM share_daily_events WHERE subject='router'
@@ -36,14 +50,13 @@ fn record(c: &Connection, started: i64) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    if previous.is_some_and(|at| started < at + DEDUP_MS) {
+    // A second deployment may have a different set of healthy Shares.
+    if previous.is_some_and(|at| started < at + DEDUP_MS)
+        && recovery.as_ref().is_none_or(Recovery::is_empty)
+    {
         return Ok(());
     }
-    let last_seen_ms: i64 = c.query_row(
-        "SELECT coalesce(max(evaluated_ms),0) FROM share_daily_watch",
-        [],
-        |r| r.get(0),
-    )?;
+    let last_seen_ms = last_seen_ms(c)?;
     let online = rows(
         c,
         &format!(
@@ -72,6 +85,7 @@ fn record(c: &Connection, started: i64) -> Result<()> {
         "router_started",
         json!(Snapshot {
             last_seen_ms,
+            recovery,
             online
         }),
         started,
@@ -89,33 +103,42 @@ struct Outage {
 fn affected(snapshot: &Snapshot, started: i64, outages: Vec<Outage>) -> Vec<Outage> {
     let mut clients = HashSet::new();
     let mut sellers = HashSet::new();
-    let matches: Vec<_> = outages
-        .into_iter()
-        .filter(|o| {
-            if o.reason != outage::OFFLINE
-                || o.span.from < snapshot.last_seen_ms - BEFORE_MS
-                || o.span.from > started + START_MS
-                || o.span
-                    .to
-                    .is_none_or(|end| end < started || end > started + RECOVER_MS)
-                || snapshot.online.get(&o.client).and_then(Option::as_ref) != Some(&o.seller)
-            {
-                return false;
-            }
+    let mut quick = Vec::new();
+    let mut legacy = Vec::new();
+    for o in outages {
+        let Some(end) = o.span.to else { continue };
+        if o.reason != outage::OFFLINE
+            || o.span.from < snapshot.last_seen_ms - BEFORE_MS
+            || o.span.from > started + START_MS
+            || !(started..=started + RECOVER_MS).contains(&end)
+        {
+            continue;
+        }
+        let old_match = snapshot.online.get(&o.client).and_then(Option::as_ref) == Some(&o.seller);
+        if old_match {
+            // Keep the original denominator and evidence for longer outages.
             clients.insert(o.client.clone());
             sellers.insert(o.seller.clone());
-            true
-        })
-        .collect();
-    if clients.len() >= 2 && clients.len() * 2 >= snapshot.online.len() && sellers.len() >= 2 {
-        matches
-    } else {
-        Vec::new()
+        }
+        if o.span.from >= started
+            && snapshot
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.during(&o.share, end - started).is_some())
+        {
+            quick.push(o);
+        } else if old_match {
+            legacy.push(o);
+        }
     }
+    if clients.len() >= 2 && clients.len() * 2 >= snapshot.online.len() && sellers.len() >= 2 {
+        quick.extend(legacy);
+    }
+    quick
 }
 
 fn classify(c: &Connection, snapshot: &Snapshot, started: i64) -> Result<usize> {
-    if snapshot.online.len() < 2 || snapshot.last_seen_ms <= 0 || snapshot.last_seen_ms > started {
+    if snapshot.last_seen_ms <= 0 || snapshot.last_seen_ms > started {
         return Ok(0);
     }
     let outages = rows(
@@ -198,6 +221,7 @@ fn check_pending(c: &Connection, ts: i64) -> Result<Option<i64>> {
 }
 
 pub(super) struct Tracker {
+    pub(super) recovery: Option<std::sync::Arc<Recovery>>,
     start: Option<i64>,
     next: Option<i64>,
 }
@@ -205,6 +229,7 @@ pub(super) struct Tracker {
 impl Tracker {
     pub(super) fn new(ts: i64) -> Self {
         Self {
+            recovery: None,
             start: Some(ts),
             next: Some(ts),
         }
@@ -214,7 +239,7 @@ impl Tracker {
     /// waiting longer would itself count as an interruption for every buyer.
     pub(super) fn before_evaluation(&mut self, c: &Connection, ts: i64) -> Result<()> {
         if let Some(started) = self.start {
-            match atomic(c, |c| record(c, started)) {
+            match atomic(c, |c| record(c, started, self.recovery.as_deref())) {
                 Err(error) if ts < started + MINUTE_MS => return Err(error),
                 Err(error) => tracing::error!(%error, "Router start not recorded"),
                 Ok(()) => {}

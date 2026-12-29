@@ -43,6 +43,8 @@ pub struct ModelRouteTrafficEvent {
     pub sequence: String,
     pub app_type: String,
     pub requested_model: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub token_count: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,7 @@ impl ModelRouteTrafficAgent {
 pub struct ModelRouteTrafficStart {
     pub app_type: String,
     pub requested_model: String,
+    pub token_count: bool,
     pub route_id: Option<String>,
     pub revision: Option<u64>,
     pub matched_wildcard: bool,
@@ -365,6 +368,7 @@ impl ModelRouteTraffic {
             sequence: sequence.to_string(),
             app_type: start.app_type,
             requested_model: start.requested_model,
+            token_count: start.token_count,
             route_id: start.route_id,
             revision: start.revision,
             matched_wildcard: start.matched_wildcard,
@@ -693,6 +697,7 @@ mod tests {
         ModelRouteTrafficStart {
             app_type: "codex".into(),
             requested_model: "gpt-test".into(),
+            token_count: false,
             route_id: route.map(Into::into),
             revision: route.map(|_| 1),
             matched_wildcard: false,

@@ -7,7 +7,7 @@ import { motion, MotionConfig } from "motion/react";
 import { ArrowRight, ChevronDown, CircleDot, Loader2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS } from "@/lib/model-routing";
-import { TRAFFIC_WINDOW_MS, is2xx, protocolTrafficSummary, trafficAgentInfo, trafficAgentRouted, trafficEnded, wasForwarded } from "@/lib/model-routing-traffic";
+import { TRAFFIC_WINDOW_MS, is2xx, protocolTrafficSummary, tokenCountNoteKey, trafficAgentInfo, trafficAgentRouted, trafficEnded, wasForwarded } from "@/lib/model-routing-traffic";
 import { attemptReason, attemptSeconds, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestHadFailure, requestTool, shareDisplayName } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import type { ModelRoutingTrafficStatus } from "@/lib/use-model-routing-traffic";
@@ -82,6 +82,7 @@ function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t
   const agent = info.agentKey ? AGENT_DISPLAY_NAMES[info.agentKey] : "";
   const byId = new Map(shares.map(share => [share.shareId, share]));
   const layer = info.matchedLayer === "agent" && trafficAgentRouted(info) ? agent : t("gateway.tools.default");
+  const countNote = tokenCountNoteKey(event);
   const fixed = event.targetShareId && is2xx(event.statusCode) ? fixedAnswerModel(byId.get(event.targetShareId), event.appType, event.requestedModel) : null;
   const term = "pt-px text-xs text-slate-500";
   return (
@@ -98,6 +99,7 @@ function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t
             className={cn("ml-1 rounded text-xs font-medium text-primary hover:underline", focusRing)}>{t("gateway.why.openRule")}</button>
             : <span className="ml-1 text-xs text-slate-500">{t("gateway.why.ruleGone")}</span>}
         </> : t(gatewayRefusalKey(event.errorCode))}
+        {countNote ? <p className="mt-1.5 text-xs text-slate-600">{t(countNote)}</p> : null}
       </dd>
       {event.attempts.length ? <>
         <dt className={term}>{t("gateway.why.tried")}</dt>
