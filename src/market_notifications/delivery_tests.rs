@@ -2218,6 +2218,38 @@ fn claim_notices_link_to_the_seller_row_without_free_text() {
 }
 
 #[test]
+fn manual_claims_link_to_income_without_a_response_deadline() {
+    let c = db();
+    for event in ["token_claim", "share_daily_claim"] {
+        let notice = item(
+            event,
+            json!({"claimId":"case","stage":"manual","role":"provider",
+            "share":"night-pro","day":20001,"amountUnits":"19861052","reason":"private-text"}),
+        );
+        assert_eq!(purpose(&notice), Some("market_claim"));
+        assert!(notice_current_tx(&c, &notice, AT).unwrap());
+        for text in [
+            render_email(&notice, "https://router.example").2,
+            render(&notice, "https://router.example").1,
+        ] {
+            assert!(text.contains("/account/provider-settings/?tab=income"));
+            assert!(text.contains("站长处理，你不用操作") && text.contains("No action needed"));
+            assert!(text.contains("night-pro") && text.contains("$2.30"));
+            for forbidden in [
+                "private-text",
+                "72 hours",
+                "72小时",
+                "24 hours",
+                "自动退款",
+                "view=selling",
+            ] {
+                assert!(!text.contains(forbidden));
+            }
+        }
+    }
+}
+
+#[test]
 fn maintenance_delivery_has_both_languages_and_product_links() {
     for (kind, link) in [
         ("daily", "daily=product"),

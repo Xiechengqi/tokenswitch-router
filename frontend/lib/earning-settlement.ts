@@ -1,5 +1,7 @@
-import type { MessageKey } from "./i18n";
-import type { MarketProviderFinance, MarketProviderIncomeDay, MarketProviderIncomeDayItem } from "./market-wallet-api";
+import { DAY, remaining } from "../components/market/daily/model";
+import { messages, type MessageKey } from "./i18n";
+import { sellerClaimHref } from "./market-todos";
+import type { MarketProviderFinance, MarketProviderHold, MarketProviderIncomeDay, MarketProviderIncomeDayItem } from "./market-wallet-api";
 import { roundWalletUnits } from "./market-wallet-money";
 
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string;
@@ -16,22 +18,55 @@ export function incomeText(locale: string, t: Translate) {
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
   const short = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", timeZone: "UTC" });
 
-  function state(day: MarketProviderIncomeDay) {
-    if (BigInt(day.restrictedUnits) > 0n) {
-      const partial = BigInt(day.restrictedUnits) < BigInt(day.netUnits);
-      return { tone: "warning", text: t(partial ? "marketProviderFinance.partFrozen" : "earningSettlement.restricted") } as const;
+  function state(row: MarketProviderIncomeDay | MarketProviderIncomeDayItem) {
+    const held = BigInt(row.restrictedUnits);
+    const pending = BigInt(row.pendingUnits);
+    const at = row.unlockAt && short.format(new Date(row.unlockAt));
+    if (held > 0n) {
+      if (held === BigInt(row.netUnits)) return { tone: "warning", text: t("earningSettlement.restricted") } as const;
+      const amount = t("marketProviderFinance.partFrozen", { amount: roundWalletUnits(row.restrictedUnits, 2) });
+      const rest = pending === 0n ? t("marketProviderFinance.restCredited")
+        : !at ? t("earningSettlement.pending")
+        : held + pending === BigInt(row.netUnits) ? t("marketProviderFinance.restArrives", { date: at })
+        : t("marketProviderFinance.pendingArrives", { amount: roundWalletUnits(row.pendingUnits, 2), date: at });
+      return { tone: "warning", text: `${amount} · ${rest}` } as const;
     }
-    if (BigInt(day.pendingUnits) > 0n) {
-      const text = day.unlockAt ? t("marketProviderFinance.arrives", { date: short.format(new Date(day.unlockAt)) }) : t("earningSettlement.pending");
+    if (pending > 0n) {
+      const text = at ? t("marketProviderFinance.arrives", { date: at }) : t("earningSettlement.pending");
       return { tone: "neutral", text } as const;
     }
-    if (day.items.length && day.items.every(item => item.state === "refunded")) {
+    if ("items" in row ? row.items.length && row.items.every(item => item.state === "refunded") : row.state === "refunded") {
       return { tone: "neutral", text: t("earningSettlement.refunded") } as const;
     }
     return { tone: "success", text: t("earningSettlement.credited") } as const;
   }
 
+  function holdText(hold: MarketProviderHold, now: number): { title: string; detail?: string; href?: string } {
+    const { reasonKind, label, lots, claimId, market, day, deadlineMs } = hold;
+    if (reasonKind === "claim" && market && claimId && day != null) {
+      const title = t("marketProviderFinance.claimTitle", {
+        label: label || markets[market], date: short.format(day * DAY), problem: t(`market.claim.${hold.problem ?? "other"}`),
+      });
+      if (hold.stage === "owner") return { title, detail: t("marketProviderFinance.awaitAdmin") };
+      if (!deadlineMs || deadlineMs <= now) return { title, detail: t("market.claim.expired") };
+      const time = remaining(deadlineMs - now, (zh, en) => locale === "zh-CN" ? zh : en);
+      return { title, detail: t("marketProviderFinance.claimDeadline", { time }), href: sellerClaimHref(market, claimId) };
+    }
+    if (reasonKind === "review") {
+      const count = t(lots === 1 ? "marketProviderFinance.reviewOne" : "marketProviderFinance.reviewMany", { count: lots });
+      return { title: `${label || "Share"} · ${count}`, detail: t("marketProviderFinance.reviewHelp") };
+    }
+    const key = `marketProviderFinance.holdReason.${reasonKind}`;
+    const reason = t(key in messages.en ? key as MessageKey : "marketProviderFinance.holdReason.other");
+    return { title: `${reason} · ${t("marketProviderFinance.holdLots", { count: lots })}` };
+  }
+
   return {
+    state,
+    holds(holds: MarketProviderHold[], now: number) {
+      const due = (h: MarketProviderHold) => h.stage === "seller" ? h.deadlineMs ?? Infinity : Infinity;
+      return [...holds].sort((a, b) => due(a) - due(b)).map(h => ({ ...h, ...holdText(h, now) }));
+    },
     next(next: MarketProviderFinance["next"]) {
       const help = t("earningSettlement.help");
       if (!next) return help;
