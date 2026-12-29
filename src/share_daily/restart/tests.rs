@@ -5,6 +5,7 @@ const AT: i64 = 1_800_000_000_000;
 fn snapshot(owners: &[&str]) -> Snapshot {
     Snapshot {
         last_seen_ms: AT - 10_000,
+        recovery: None,
         online: owners
             .iter()
             .enumerate()
@@ -175,4 +176,21 @@ fn later_workers_finish_pending_starts_once_from_the_original_watch() {
         .after_evaluation(&c, AT + 900_000)
         .unwrap();
     assert_eq!(count("router_start_checked"), 3);
+}
+
+#[test]
+fn an_outage_from_before_the_start_still_needs_a_region_wide_restart() {
+    let mut before = snapshot(&["0", "1"]);
+    before.recovery = Some(Recovery::fixture("share-0", "zero"));
+    let shares = |outages| {
+        affected(&before, AT, outages)
+            .into_iter()
+            .map(|o| o.share)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shares(vec![offline(0, 0, 40), offline(1, -5, 40)]),
+        ["share-0", "share-1"]
+    );
+    assert!(shares(vec![offline(1, -5, 40)]).is_empty());
 }

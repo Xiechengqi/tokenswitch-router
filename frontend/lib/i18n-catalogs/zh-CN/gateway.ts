@@ -290,6 +290,7 @@ export default {
  "gateway.why.skip.offline": "不在线，跳过",
  "gateway.why.skip.unauthorized": "访问权限已撤销，跳过",
  "gateway.why.timing": "耗时",
+ "gateway.why.tokenCount": "只是计算 Token 数，不影响对话用哪份 Share",
  "gateway.why.tool": "工具",
  "gateway.why.tools": "不提供请求里的内置工具",
  "gateway.why.tried": "依次尝试",

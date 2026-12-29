@@ -267,6 +267,7 @@ async fn pump_distinguishes_explicit_limits_missing_terminals_and_neutral_stops(
                 ModelRouteTrafficStart {
                     app_type: "codex".into(),
                     requested_model: "fixture-model".into(),
+                    token_count: false,
                     route_id: Some(route.route_id.clone()),
                     revision: Some(route.revision),
                     matched_wildcard: true,

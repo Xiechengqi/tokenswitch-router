@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import en from "./i18n-catalogs/en/gateway";
+import zh from "./i18n-catalogs/zh-CN/gateway";
 import {
   applyTrafficSnapshot,
   EMPTY_TRAFFIC,
@@ -7,6 +9,7 @@ import {
   protocolTrafficSummary,
   pruneTraffic,
   routeShareTraffic,
+  tokenCountNoteKey,
   TRAFFIC_BUCKETS,
   TRAFFIC_CAPACITY,
   TRAFFIC_WINDOW_MS,
@@ -28,6 +31,15 @@ function event(sequence: number, patch: Partial<ModelRouteTrafficEvent> = {}): M
 function snapshot(events: ModelRouteTrafficEvent[], patch: Partial<ModelRouteTrafficSnapshot> = {}): ModelRouteTrafficSnapshot {
   return { instanceId: "i1", cursor: "10", reset: false, windowSeconds: 900, perUserCapacity: 200, events, ...patch };
 }
+
+test("only token counts show the explanation in both languages", () => {
+  const key = tokenCountNoteKey(event(1, { tokenCount: true }));
+  assert.ok(key);
+  assert.equal(zh[key], "只是计算 Token 数，不影响对话用哪份 Share");
+  assert.equal(en[key], "Token count only. It does not change which Share your conversations use.");
+  assert.equal(tokenCountNoteKey(event(2)), null);
+  assert.equal(tokenCountNoteKey(event(3, { tokenCount: false })), null);
+});
 
 test("only real JSON snapshots are accepted; an older Router's web app is not", () => {
   assert.equal(isModelRouteTrafficSnapshot(snapshot([])), true);

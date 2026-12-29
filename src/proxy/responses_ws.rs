@@ -217,7 +217,7 @@ impl DirectBinding {
     }
 }
 
-pub(super) fn requested(req: &Request) -> bool {
+pub(crate) fn requested(req: &Request) -> bool {
     req.method() == axum::http::Method::GET
         && matches!(req.uri().path(), "/v1/responses" | "/responses")
         && req

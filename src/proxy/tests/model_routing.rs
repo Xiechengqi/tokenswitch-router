@@ -15,7 +15,9 @@ mod no_response;
 pub(crate) mod quota;
 mod request_body;
 mod responses;
+mod restart;
 mod share_refusals;
+mod token_counts;
 
 const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;
 

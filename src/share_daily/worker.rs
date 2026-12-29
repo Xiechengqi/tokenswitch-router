@@ -261,12 +261,13 @@ async fn tick(
     }
 }
 
-pub(crate) fn start(state: ServerState) {
+pub(crate) fn start(state: ServerState, started_ms: i64) {
     let health = state.metrics.run_health.clone();
     health.spawn_loop("Daily quota maintenance", async move {
         let mut next_listing_scan = 0;
         let mut next_service_flush = 0;
-        let mut starts = restart::Tracker::new(now());
+        let mut starts = restart::Tracker::new(started_ms);
+        starts.recovery = Some(state.recovery.clone());
         let mut interval = tokio::time::interval(Duration::from_secs(20));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

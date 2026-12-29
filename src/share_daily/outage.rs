@@ -161,6 +161,25 @@ pub(crate) fn observe(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn watch_test_buyer(share: &str, email: &str) {
+    WATCHED
+        .write()
+        .unwrap()
+        .entry(share.into())
+        .or_default()
+        .buyers
+        .insert(email.into());
+}
+
+#[cfg(test)]
+pub(crate) fn failure_count(share: &str) -> usize {
+    SEEN.lock()
+        .unwrap()
+        .get(share)
+        .map_or(0, |e| e.failures.len())
+}
+
 pub(super) fn refresh(c: &Connection) -> Result<Vec<String>> {
     let policy = policy(c)?;
     if let Ok(mut rule) = RULE.write() {

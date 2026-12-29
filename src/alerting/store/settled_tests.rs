@@ -671,7 +671,7 @@ async fn a_connection_lost_mid_batch_keeps_the_signal_order_and_repeats_nothing(
         )
         .unwrap();
     }
-    let incidents = store.list_incidents(10, true).await.unwrap();
+    let incidents = store.list_incidents(10, false).await.unwrap();
     assert_eq!(incidents.len(), 2);
     for incident in incidents {
         let open = incident.entity_id.as_deref() == Some("a");

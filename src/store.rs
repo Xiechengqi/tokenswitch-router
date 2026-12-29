@@ -29519,7 +29519,7 @@ fn ensure_subdomain_not_claimed_by_share(conn: &Connection, value: &str) -> Resu
     Ok(())
 }
 
-fn get_gateway_by_id(
+pub(crate) fn get_gateway_by_id(
     conn: &Connection,
     gateway_id: &str,
 ) -> Result<Option<GatewayRegistryRecord>, AppError> {
