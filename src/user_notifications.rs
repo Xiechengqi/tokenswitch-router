@@ -591,6 +591,26 @@ pub(crate) async fn store_owner_alerts(
             "durationSecs":alert.details["durationSecs"],
             "clientEventId":alert.related_user_event_id,
         });
+        if matches!(
+            alert.kind.as_str(),
+            "market_token_dispute"
+                | "market_token_review_due"
+                | "market_share_daily_claim"
+                | "market_voucher_dispute"
+                | "market_client_compensation_dispute"
+                | "market_client_compensation_dispute_overdue"
+        ) {
+            payload["reason"] = Value::Null;
+        }
+        if let Some(path) = crate::notification_kinds::market_alert_path(
+            &alert.kind,
+            &alert.transition,
+            &alert.entity_kind,
+            alert.entity_id.as_deref(),
+            &alert.details,
+        ) {
+            payload["actionPath"] = path.into();
+        }
         if alert.kind == "market_topup_payment_reported" {
             let facts = alert.details.get("trigger").unwrap_or(&alert.details);
             payload["orderId"] = facts["orderId"].clone();
@@ -830,6 +850,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_decisions_mirror_only_translated_fields_and_the_open_dashboard_path() {
+        use crate::alerting::models::InAppAlertEvent;
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let id = "b".repeat(48);
+        for (kind, path, zh, en) in [
+            (
+                "market_share_daily_claim",
+                "/share-market/?view=manage#daily-claims-0",
+                "太慢",
+                "Too slow",
+            ),
+            (
+                "market_token_dispute",
+                "/token-market/?view=manage&tab=risk#tm-claims",
+                "卖家不同意退款",
+                "The seller declined",
+            ),
+            (
+                "market_token_review_due",
+                "/token-market/?view=manage&tab=risk",
+                "收款身份待确认",
+                "Payee needs verification",
+            ),
+            (
+                "market_voucher_dispute",
+                "/operations/?section=finance&view=vouchers&voucherOrder=",
+                "买家在订单关闭后说已付款",
+                "reported payment after",
+            ),
+            (
+                "market_client_compensation_dispute",
+                "/operations/?section=finance&view=client-terminations",
+                "责任待定",
+                "who is responsible",
+            ),
+            (
+                "market_client_compensation_dispute_overdue",
+                "/operations/?section=finance&view=client-terminations",
+                "已等 3 天",
+                "after 3 days",
+            ),
+        ] {
+            let facts = json!({"share":"claude-five","model":"gpt-6.3-astra","amountUnits":777600,"capUnits":777600,
+                "claimId":id,"terminationId":id,"orderId":id,"day":20814,"problem":"slow","response":"declined",
+                "cause":"identity","waitDays":3,"action":"late","faceMinor":5000,"quantity":1,"payMinor":9,"currency":"USD",
+                "reason":"private-claim","reply":"private-reply","buyer":"private@example.test","proof":"private-receipt"});
+            let entity = if kind == "market_voucher_dispute" {
+                "voucher_order"
+            } else {
+                "case"
+            };
+            for (i, state) in ["firing", "escalated", "resolved"].into_iter().enumerate() {
+                let event = InAppAlertEvent {
+                    sequence: i as i64 + 1,
+                    id: format!("{kind}-{state}"),
+                    incident_id: kind.into(),
+                    transition: state.into(),
+                    title: "private title".into(),
+                    kind: kind.into(),
+                    entity_kind: entity.into(),
+                    entity_id: Some(id.clone()),
+                    severity: "warning".into(),
+                    occurred_at: 100 + i as i64,
+                    details: if state == "resolved" {
+                        json!({"trigger":facts,"durationSecs":120})
+                    } else {
+                        facts.clone()
+                    },
+                    related_user_event_id: None,
+                };
+                store_owner_alerts(&store, &[event]).await.unwrap();
+                let c = store.conn.lock().await;
+                let feed = feed_tx(&c, &owner(), None).unwrap();
+                let payload = &feed
+                    .items
+                    .iter()
+                    .find(|n| n.object_id == kind)
+                    .unwrap()
+                    .payload;
+                assert!(
+                    !payload.to_string().contains("private") && !payload.to_string().contains('@')
+                );
+                for (key, part) in [("summaryZh", zh), ("summaryEn", en)] {
+                    let text = payload[key].as_str().unwrap();
+                    assert!(
+                        text.contains(part)
+                            && text.contains("$0.09")
+                            && text.matches(&id).count() == 1,
+                        "{text}"
+                    );
+                }
+                if state == "resolved" {
+                    assert!(payload.get("actionPath").is_none());
+                    assert!(
+                        payload["summaryZh"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("原告警：")
+                    );
+                } else {
+                    let expected = if kind == "market_voucher_dispute" {
+                        format!("{path}{id}")
+                    } else {
+                        path.to_owned()
+                    };
+                    assert_eq!(payload["actionPath"], expected);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn notification_center_owner_export_retries_and_dual_role_client_events_are_deduplicated()
     {
         let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
@@ -841,6 +973,8 @@ mod tests {
             severity: "critical".into(),
             title: "Client offline".into(),
             kind: "client_offline".into(),
+            entity_kind: "client".into(),
+            entity_id: None,
             details: serde_json::json!({"clientLabel": "client-one"}),
             occurred_at: 1793145600,
             related_user_event_id: Some("client:mine".into()),
@@ -905,6 +1039,8 @@ mod tests {
             severity: "warning".into(),
             title: "Test alert".into(),
             kind: "llm_error_rate".into(),
+            entity_kind: "router".into(),
+            entity_id: None,
             details: serde_json::json!({}),
             occurred_at: 1793145600,
             related_user_event_id: None,
@@ -942,6 +1078,8 @@ mod tests {
             severity: "critical".into(),
             title: "LLM request error rate".into(),
             kind: "llm_error_rate".into(),
+            entity_kind: "router".into(),
+            entity_id: None,
             details: serde_json::json!({"errorRate": 0.32, "rpm": 18.0}),
             occurred_at: 1793145600,
             related_user_event_id: None,

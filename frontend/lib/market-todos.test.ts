@@ -2,6 +2,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { consequence, notificationBadge, todoHref } from "./market-todos";
 import { financeDeskHref, financeDeskLocation } from "./finance-navigation";
+import { notificationHref, type UserNotification } from "./user-notifications";
+
+test("owner alerts reach the claim queues, termination desk and selected voucher order", () => {
+  const id = "f".repeat(48);
+  const base: UserNotification = { id: "a", category: "system", eventKind: "operator_alert_firing",
+    objectKind: "incident", objectId: "case", payload: {}, readAt: null, createdAt: "" };
+  const href = (kind: string, actionPath: string) => notificationHref({ ...base, payload: { kind, actionPath } });
+  for (const [kind, market, actionPath] of [
+    ["market_token_dispute", "token", "/token-market/?view=manage&tab=risk#tm-claims"],
+    ["market_share_daily_claim", "share", "/share-market/?view=manage#daily-claims-0"],
+    ["market_client_compensation_dispute", "client", "/operations/?section=finance&view=client-terminations"],
+    ["market_client_compensation_dispute_overdue", "client", "/operations/?section=finance&view=client-terminations"],
+  ] as const) {
+    assert.equal(href(kind, actionPath), todoHref({ kind: market === "client" ? "owner_terminations" : "owner_claims",
+      market, objectId: "", label: "" }));
+  }
+  const url = href("market_voucher_dispute", "/operations/?section=finance&view=vouchers&voucherOrder=" + id);
+  assert.equal(url, financeDeskHref("vouchers", id));
+  assert.deepEqual(financeDeskLocation(new URL(url, "https://router.test").searchParams), { view: "vouchers", orderId: id });
+  for (const kind of ["market_binance_possible_refund", "market_topup_payment_reported"]) {
+    assert.equal(notificationHref({ ...base, eventKind: "operator_alert_resolved",
+      payload: { kind, orderId: "t1", actionPath: "/settings/" } }), "/metrics/?tab=alerts&incident=case");
+  }
+});
 
 test("a possible refund opens only its top-up on the finance desk", () => {
   const url = new URL(financeDeskHref("cases", "credited-1"), "https://router.test");

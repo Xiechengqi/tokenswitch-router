@@ -349,6 +349,7 @@ pub struct PushRequest<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub group: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub url: &'a str,
     pub id: &'a str,
     pub level: &'a str,

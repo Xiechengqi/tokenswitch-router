@@ -126,12 +126,39 @@ pub(super) fn restrict(
     Ok(())
 }
 
+fn order_facts(c: &Connection, id: &str, mut facts: Value) -> Result<Value> {
+    if !facts.is_object() {
+        facts = json!({"orderId":id});
+    }
+    c.query_row(
+        "SELECT o.model,o.paid_units,f.problem,f.response FROM token_market_orders o
+         LEFT JOIN market_claim_feedback f ON f.market='token' AND f.claim_id=o.id AND f.closed_ms IS NULL
+         WHERE o.id=?1",
+        params![id],
+        |r| {
+            facts["model"] = r.get::<_,Option<String>>(0)?.into();
+            facts["amountUnits"] = r.get::<_,Option<i64>>(1)?.into();
+            facts["problem"] = r.get::<_,Option<String>>(2)?.into();
+            facts["response"] = r.get::<_,Option<String>>(3)?.into();
+            Ok(())
+        },
+    ).optional()?;
+    Ok(facts)
+}
+
 // Several independent review causes share a single operator fingerprint.
 // Persist its transitions with the business event. The delivery outbox may
 // be pruned, so it cannot tell us whether an older alert is still firing.
 pub(super) fn alert(c: &Connection, id: &str, detail: Value, ts: i64) -> Result<()> {
     audit(c, "router", "review_alert", id, detail.clone(), ts)?;
-    billing::signal_tx(c, "token_review_due", id, detail, ts, false)
+    billing::signal_tx(
+        c,
+        "token_review_due",
+        id,
+        order_facts(c, id, detail)?,
+        ts,
+        false,
+    )
 }
 
 pub(super) fn clear_resolved_alert(c: &Connection, id: &str, ts: i64) -> Result<()> {
@@ -550,7 +577,8 @@ pub(super) fn reminders(c: &Connection, ts: i64) -> Result<()> {
 
 pub(crate) fn escalate(c: &Connection, id: &str, ts: i64) -> Result<()> {
     bump(c, id)?;
-    billing::signal_tx(c, "token_dispute", id, json!({"orderId":id}), ts, false)
+    let facts = order_facts(c, id, json!({"orderId":id}))?;
+    billing::signal_tx(c, "token_dispute", id, facts, ts, false)
 }
 
 /// Use the same initial queue wait as the order receipt. The observation

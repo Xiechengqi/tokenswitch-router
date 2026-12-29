@@ -433,7 +433,7 @@ fn alert_action(
 
 // The bell and event history have only a summary. Preserve their inline email advice.
 pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
-    let mut copy = alert_summary(kind, title, state, facts);
+    let mut copy = incident_copy(kind, title, state, facts);
     let actions = (copy.action_zh.take(), copy.action_en.take());
     if kind == "platform_email_failing"
         && let (Some(zh), Some(en)) = actions
@@ -554,6 +554,251 @@ fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
         copy.summary_en =
             format!("In the last 10 minutes, {en} for {model} on Share {share} failed.");
     }
+}
+
+// Claim text, seller replies and receipts stay behind the dashboard login. Older
+// alerts can even carry free text in "reason", so only translate known codes.
+fn decision_summary(kind: &str, facts: &serde_json::Value) -> Option<(String, String)> {
+    use crate::token_market::spend::units_usd;
+    let amount = |key: &str| {
+        let value = &facts[key];
+        let n = value.as_i64().or_else(|| value.as_str()?.parse().ok())?;
+        (n >= 0).then(|| units_usd(n))
+    };
+    let name = |key: &str| {
+        let text = facts[key].as_str()?;
+        // Model variants also use parentheses.
+        crate::metrics::alert_label(&text.replace(['(', ')'], ""))?;
+        Some(text)
+    };
+    let cause = facts["cause"].as_str();
+    match kind {
+        "market_share_daily_claim" | "market_token_dispute" => {
+            let amount = amount("amountUnits")?;
+            let (zh, en) = match facts["problem"].as_str()? {
+                "unavailable" => ("用不了或一直报错", "Unavailable or repeated errors"),
+                "slow" => ("太慢", "Too slow"),
+                "model" => ("回答的模型不对", "Wrong model answered"),
+                "usage" => ("用量不对", "Incorrect usage"),
+                "other" => ("其他", "Other"),
+                _ => ("其他问题", "Other issue"),
+            };
+            let (reply, response) = match facts["response"].as_str()? {
+                "declined" => ("卖家不同意退款。", "The seller declined the refund."),
+                "manual" => ("等你裁决。", "Your decision is needed."),
+                _ => return None,
+            };
+            let (subject, item) = if kind == "market_share_daily_claim" {
+                let share = name("share")?;
+                // A quota day is a UTC calendar day, independent of the delivery clock.
+                let day = chrono::DateTime::from_timestamp(
+                    facts["day"].as_i64()?.checked_mul(86400)?,
+                    0,
+                )?;
+                (
+                    format!(" {share} {}（UTC）", day.format("%-m 月 %-d 日")),
+                    format!("{share} on {} (UTC)", day.format("%b %-d")),
+                )
+            } else {
+                let model = name("model")?;
+                (format!("一笔 {model} 订单"), format!("a {model} order"))
+            };
+            Some((
+                format!("买家申诉{subject}「{zh}」，涉及 {amount}。{reply}"),
+                format!("A buyer disputed {amount} for {item}, citing “{en}”. {response}"),
+            ))
+        }
+        "market_token_review_due" => {
+            let (zh, en) = match cause {
+                Some("cleanup_grant_changed") => {
+                    return Some((
+                        "下架时授权有变动，请复核。".into(),
+                        "The grant changed while unlisting. Please review it.".into(),
+                    ));
+                }
+                Some("supply_cleanup_failed") => {
+                    return Some((
+                        "下架未完成，请复核。".into(),
+                        "Unlisting failed. Please review it.".into(),
+                    ));
+                }
+                Some("identity") => ("收款身份待确认", "Payee needs verification"),
+                Some("verification") => ("用量核验暂时受阻", "Usage verification delayed"),
+                Some("finance") => ("资金核验受阻", "Payout check blocked"),
+                Some("reconciliation_required") => ("账务需复核", "Accounting review required"),
+                Some("late_usage_conflict") => ("迟到用量冲突", "Late usage conflict"),
+                Some("conflicting_receipt") => ("回执冲突", "Conflicting receipt"),
+                Some("usage_high") => ("输入和输出偏高", "High reported input and output"),
+                Some("usage_input_high") => ("输入偏高", "High reported input"),
+                Some("usage_output_high") => ("输出偏高", "High reported output"),
+                None if matches!(facts["stage"].as_u64(), Some(1 | 2))
+                    || (facts["stage"] == "overdue"
+                        && matches!(facts["response"].as_str(), Some("manual" | "declined"))) =>
+                {
+                    ("买家的申诉还没处理", "The buyer's claim is still open")
+                }
+                None if facts["stage"] == "overdue" => ("复核逾期", "Review overdue"),
+                _ => return None,
+            };
+            let model = name("model")?;
+            let amount = amount("amountUnits")?;
+            Some((
+                format!("一笔 {model} 订单（{amount}）需要复核：{zh}。"),
+                format!("A {model} order ({amount}) needs review. {en}."),
+            ))
+        }
+        "market_voucher_dispute" => {
+            let (zh, en) = match facts["action"].as_str()? {
+                "late" => (
+                    "买家在订单关闭后说已付款。",
+                    "The buyer reported payment after the order closed.",
+                ),
+                "disputed" => ("付款有争议。", "The payment is disputed."),
+                "escalated" => (
+                    "买家说已付款，24 小时仍未解决。",
+                    "The buyer reported payment 24 hours ago. The case is still open.",
+                ),
+                _ => return None,
+            };
+            let price = |key: &str| {
+                Some(units_usd(
+                    crate::market_wallet::units_from_minor(facts[key].as_i64()?).ok()?,
+                ))
+            };
+            let face = price("faceMinor")?;
+            let face = face.strip_suffix(".00").unwrap_or(&face);
+            let cards = match facts["quantity"].as_u64()? {
+                0 => return None,
+                1 => face.to_owned(),
+                n => format!("{n} × {face}"),
+            };
+            let pay = price("payMinor")?;
+            let pay = match facts["currency"].as_str()? {
+                "USD" => pay,
+                "CNY" => pay.replacen('$', "¥", 1),
+                _ => return None,
+            };
+            Some((
+                format!("一笔 {cards} 卡密订单（应付 {pay}）需要核对。{zh}"),
+                format!("Check a {cards} voucher order ({pay} due). {en}"),
+            ))
+        }
+        "market_client_compensation_dispute" | "market_client_compensation_dispute_overdue" => {
+            let cap = amount("capUnits")?;
+            if kind.ends_with("_overdue") {
+                let days = facts["waitDays"].as_u64()?;
+                Some((
+                    format!("退租补偿最多 {cap}，已等 {days} 天，裁决已逾期。"),
+                    format!(
+                        "Compensation for ending the rental is capped at {cap}. The decision is overdue after {days} days."
+                    ),
+                ))
+            } else {
+                Some((
+                    format!("退租补偿最多 {cap}，责任待定，等你裁决。"),
+                    format!(
+                        "Compensation for ending the rental is capped at {cap}. Please decide who is responsible."
+                    ),
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn missing_summary(copy: &AlertCopy, kind: &str, facts: &serde_json::Value) -> (String, String) {
+    let (zh, en) = match kind {
+        "market_topup_review_stale" => {
+            if let Some(n) = facts["count"].as_u64() {
+                let subject = if n == 1 {
+                    "top-up needs"
+                } else {
+                    "top-ups need"
+                };
+                return (
+                    format!("有 {n} 笔充值等待人工核对。"),
+                    format!("{n} {subject} manual review."),
+                );
+            }
+            ("有充值等待人工核对。", "A top-up needs manual review.")
+        }
+        "market_topup_reconcile_failing" => {
+            if let Some(n) = facts["failures"].as_u64() {
+                let times = if n == 1 { "time" } else { "times" };
+                return (
+                    format!("充值核对已失败 {n} 次。"),
+                    format!("Top-up reconciliation failed {n} {times}."),
+                );
+            }
+            (
+                "有充值多次核对失败。",
+                "Repeated attempts to reconcile a top-up failed.",
+            )
+        }
+        "market_payment_secret_unreadable" => (
+            "支付渠道密钥无法读取，充值受阻。",
+            "A payment channel key is unreadable, blocking top-ups.",
+        ),
+        "market_payment_channel_auth_failed" => (
+            "支付网关拒绝了渠道凭据。",
+            "The payment gateway rejected the channel credentials.",
+        ),
+        "market_gateway_identity_conflict" => (
+            "支付网关的商户身份与绑定信息不符。",
+            "The gateway merchant does not match the linked account.",
+        ),
+        "market_gateway_orphan_paid_order" => (
+            "有一笔网关收款找不到对应的充值单。",
+            "A gateway payment has no matching top-up.",
+        ),
+        "market_gateway_external_refund" => (
+            "支付网关有一笔退款待核对。",
+            "A gateway refund needs checking.",
+        ),
+        "market_duplicate_external_reference" => (
+            "多笔付款使用了同一流水号。",
+            "Multiple payments share a transfer reference.",
+        ),
+        "market_channel_promoted_live" => {
+            ("支付渠道已开始正式收款。", "A payment channel is now live.")
+        }
+        "market_dispute_opened" => (
+            "有一笔服务争议待处理。",
+            "A service dispute needs a response.",
+        ),
+        "market_earning_unlock_failed" => (
+            "有一笔到期收益未能解冻。",
+            "An earning could not be released when due.",
+        ),
+        "market_client_cleanup_finalization_failed" => (
+            "Client 已清理，退租结算尚未完成。",
+            "Client cleanup is complete. The rental still needs settlement.",
+        ),
+        "market_share_termination_finance_pending" => (
+            "Share 已回收，退租结算尚未完成。",
+            "The Share was revoked. The rental still needs settlement.",
+        ),
+        "market_token_source_review_requested" => {
+            if let Some(n) = facts["modelCount"].as_u64() {
+                let models = if n == 1 { "model" } else { "models" };
+                return (
+                    format!("有自定义来源等待核验，涉及 {n} 个模型。"),
+                    format!("A custom source with {n} {models} needs review."),
+                );
+            }
+            (
+                "有自定义来源等待核验。",
+                "A custom source is awaiting review.",
+            )
+        }
+        _ => {
+            return (
+                sentence(&copy.title_zh, "。"),
+                sentence(&copy.title_en, "."),
+            );
+        }
+    };
+    (zh.into(), en.into())
 }
 
 fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
@@ -690,19 +935,44 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         } else {
             facts
         };
-        let complete = entry
-            .copy
-            .summary_zh
-            .split('{')
-            .skip(1)
-            .filter_map(|part| part.split_once('}'))
-            .all(|(key, _)| {
-                let v = &facts[key];
-                !v.is_null() && !(resolved && v.as_str().is_some_and(|s| s.trim().is_empty()))
-            });
-        if complete {
+        let complete = |text: &str| {
+            text.split('{')
+                .skip(1)
+                .filter_map(|part| part.split_once('}'))
+                .all(|(key, _)| match &facts[key] {
+                    serde_json::Value::String(s) => {
+                        !s.trim().is_empty() && !(kind.starts_with("market_") && s.contains('@'))
+                    }
+                    v => v.is_number() || v.is_boolean(),
+                })
+        };
+        if let Some(summary) = decision_summary(kind, facts) {
+            (copy.summary_zh, copy.summary_en) = summary;
+        } else if complete(entry.copy.summary_zh) && complete(entry.copy.summary_en) {
             copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, facts);
             copy.summary_en = notification_kinds::fill(entry.copy.summary_en, facts);
+        }
+        // The audit has its own count-aware fallback in incident_copy.
+        if kind.starts_with("market_")
+            && kind != "market_finance_audit_mismatch"
+            && copy.summary_zh.is_empty()
+        {
+            (copy.summary_zh, copy.summary_en) = missing_summary(&copy, kind, facts);
+        }
+        let id = match kind {
+            "market_share_daily_claim" => facts.get("claimId").unwrap_or(&facts["subscriptionId"]),
+            "market_token_review_due" | "market_token_dispute" | "market_voucher_dispute" => {
+                &facts["orderId"]
+            }
+            "market_client_compensation_dispute" | "market_client_compensation_dispute_overdue" => {
+                &facts["terminationId"]
+            }
+            "market_client_cleanup_finalization_failed" => &facts["installationId"],
+            _ => &serde_json::Value::Null,
+        };
+        if let Some(id) = alert_name(id) {
+            copy.summary_zh.push_str(&format!("编号 {id}。"));
+            copy.summary_en.push_str(&format!(" ID {id}."));
         }
     }
     // A marketplace dispute can quote arbitrary buyer text in `reason`.
@@ -716,6 +986,12 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
             .push_str(" The previous alert rule was retired.");
     } else if resolved {
         recovery_summary(&mut copy, kind, facts);
+    }
+    if entry.is_some()
+        && kind != "market_finance_audit_mismatch"
+        && (copy.summary_zh.trim().is_empty() || copy.summary_en.trim().is_empty())
+    {
+        (copy.summary_zh, copy.summary_en) = missing_summary(&copy, kind, facts);
     }
     copy
 }
@@ -829,7 +1105,7 @@ impl ComposedNotice {
             summary_en,
             action_zh,
             action_en,
-        } = alert_summary(kind, raw_title, state, facts);
+        } = incident_copy(kind, raw_title, state, facts);
         Self {
             level,
             kind: kind.to_string(),
@@ -840,14 +1116,15 @@ impl ComposedNotice {
             summary_en,
             action_zh,
             action_en,
-            facts: if matches!(
-                kind,
-                "llm_target_failing"
-                    | "token_model_unavailable"
-                    | "platform_email_failing"
-                    | "router_unexpected_exit"
-                    | "router_task_stopped"
-            ) {
+            facts: if registered.map_or(kind, |e| e.kind).starts_with("market_")
+                || matches!(
+                    kind,
+                    "llm_target_failing"
+                        | "token_model_unavailable"
+                        | "platform_email_failing"
+                        | "router_unexpected_exit"
+                        | "router_task_stopped"
+                ) {
                 Vec::new()
             } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
                 let service = &facts["service"];
@@ -1223,6 +1500,64 @@ fn escape_markdown_url(value: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn check_owner_signal(
+    c: &crate::db::Connection,
+    kind: &str,
+    id: &str,
+    amount: &str,
+    zh: &str,
+    en: &str,
+) -> AlertCopy {
+    let raw: String = c
+        .query_row(
+            "SELECT details_json FROM operator_alert_signal_outbox
+         WHERE kind=?1 AND entity_id=?2 AND transition='firing' ORDER BY rowid DESC LIMIT 1",
+            crate::db::params![kind, id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let facts = serde_json::from_str(&raw).unwrap();
+    let copy = alert_copy(kind, "", "firing", &facts);
+    let notice = ComposedNotice::for_alert(
+        kind,
+        "",
+        "firing",
+        &facts,
+        String::new(),
+        0,
+        String::new(),
+        String::new(),
+    );
+    assert_eq!(notice.summary_zh, copy.summary_zh);
+    assert_eq!(notice.summary_en, copy.summary_en);
+    for (text, phrase, label) in [(&copy.summary_zh, zh, "编号"), (&copy.summary_en, en, "ID")] {
+        assert!(text.contains(phrase) && text.contains(amount), "{text}");
+        assert!(text.contains(&format!("{label} {id}")), "{text}");
+        assert_eq!(text.matches(id).count(), 1);
+    }
+    for text in [
+        raw,
+        copy.summary_zh.clone(),
+        copy.summary_en.clone(),
+        notice.telegram_plain(),
+        notice.bark_body_with_header(),
+        notice.telegram_markdown(),
+    ] {
+        for private in [
+            "private-claim",
+            "private-reply",
+            "private-receipt",
+            "@",
+            "Verifiable outage evidence",
+        ] {
+            assert!(!text.contains(private), "{text}");
+        }
+    }
+    assert!(notice.facts.is_empty());
+    copy
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1251,6 +1586,185 @@ mod tests {
             String::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn every_registered_kind_handles_missing_and_empty_fields_in_both_languages() {
+        for entry in notification_kinds::KINDS {
+            for state in ["firing", "escalated", "reminder", "resolved"] {
+                for facts in [json!({}), json!({"summary":"  ","orderId":"A","reason":""})] {
+                    let copy = alert_copy(entry.kind, "", state, &facts);
+                    let notice = run_notice(entry.kind, state, facts);
+                    for text in [
+                        copy.summary_zh,
+                        copy.summary_en,
+                        notice.summary_zh,
+                        notice.summary_en,
+                    ] {
+                        assert!(
+                            !text.trim().is_empty()
+                                && !text.contains(['{', '}'])
+                                && !text.contains("：。"),
+                            "{} {state}: {text}",
+                            entry.kind
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_decisions_use_specific_sentences_and_one_public_reference() {
+        for (kind, key, zh, en) in [
+            (
+                "market_share_daily_claim",
+                "subscriptionId",
+                "每日额度申诉",
+                "daily quota claim",
+            ),
+            ("market_token_dispute", "orderId", "订单申诉", "order claim"),
+            (
+                "market_token_review_due",
+                "orderId",
+                "风控记录",
+                "risk queue",
+            ),
+            (
+                "market_voucher_dispute",
+                "orderId",
+                "核对付款",
+                "payment check",
+            ),
+            (
+                "market_client_compensation_dispute",
+                "terminationId",
+                "退租补偿",
+                "compensation claim",
+            ),
+            (
+                "market_client_compensation_dispute_overdue",
+                "terminationId",
+                "已过裁决期限",
+                "past its decision deadline",
+            ),
+        ] {
+            let old = json!({(key):"REF_1","reason":"private-claim","reply":"private-reply","buyer":"buyer@example.test"});
+            let copy = alert_copy(kind, "", "firing", &old);
+            assert!(copy.summary_zh.contains(zh) && copy.summary_zh.ends_with("编号 REF_1。"));
+            assert!(copy.summary_en.contains(en) && copy.summary_en.ends_with("ID REF_1."));
+            for text in [copy.summary_zh, copy.summary_en] {
+                assert_eq!(text.matches("REF_1").count(), 1);
+                assert!(!text.contains("private") && !text.contains('@'));
+            }
+        }
+        let stale = alert_copy(
+            "market_topup_review_stale",
+            "",
+            "firing",
+            &json!({"count":4}),
+        );
+        assert_eq!(stale.summary_zh, "有 4 笔充值等待人工核对。");
+        assert_eq!(stale.summary_en, "4 top-ups need manual review.");
+        let failed = alert_copy(
+            "market_topup_reconcile_failing",
+            "",
+            "firing",
+            &json!({"failures":3}),
+        );
+        assert!(failed.summary_zh.contains("3 次") && failed.summary_en.contains("3 times"));
+        let with_summary = alert_copy(
+            "market_topup_review_stale",
+            "",
+            "firing",
+            &json!({"summary":"Already described","count":7}),
+        );
+        assert_eq!(with_summary.summary_zh, "Already described");
+        assert_eq!(with_summary.summary_en, "Already described");
+    }
+
+    #[test]
+    fn claims_escape_markdown_and_recover_from_only_the_safe_trigger_fields() {
+        for kind in ["market_share_daily_claim", "market_token_dispute"] {
+            let facts = json!({"claimId":"case_1","orderId":"case_1","shareId":"secret",
+                "share":"a_b.c-(d)","day":20814,"model":"a_b.c-(d)","amountUnits":"777600",
+                "problem":"new_private_code","response":"manual","reason":"private-claim",
+                "reply":"private-reply","email":"secret@example.test","seller":"secret-seller","action":"secret"});
+            let notice = run_notice(kind, "firing", facts.clone());
+            assert!(notice.telegram_markdown().contains(r"a\_b\.c\-\(d\)"));
+            assert!(
+                notice.summary_zh.contains("其他问题") && notice.summary_en.contains("Other issue")
+            );
+            assert!(notice.summary_zh.contains("$0.09") && notice.summary_en.contains("$0.09"));
+            let resolved = run_notice(
+                kind,
+                "resolved",
+                json!({"trigger":facts,"durationSecs":600,"reason":"private"}),
+            );
+            assert_eq!(
+                resolved.summary_zh,
+                format!("原告警：{}已处理，告警持续 10 分钟。", notice.summary_zh)
+            );
+            assert_eq!(
+                resolved.summary_en,
+                format!(
+                    "Original alert: {} Handled. The alert lasted 10 minutes.",
+                    notice.summary_en
+                )
+            );
+            for n in [&notice, &resolved] {
+                for text in [
+                    n.telegram_markdown(),
+                    n.telegram_plain(),
+                    n.bark_body(),
+                    n.bark_body_with_header(),
+                    n.summary_en.clone(),
+                ] {
+                    for key in [
+                        "orderId", "shareId", "claimId", "action", "private", "secret", "@", "。 ",
+                    ] {
+                        assert!(!text.contains(key), "{text}");
+                    }
+                }
+            }
+        }
+        for (kind, facts) in [
+            (
+                "market_topup_payment_reported",
+                json!({"buyer":"secret@example.test","amount":"$1.00","channel":"PerPay"}),
+            ),
+            (
+                "market_token_source_review_requested",
+                json!({"summary":"secret@example.test asks for review"}),
+            ),
+        ] {
+            let n = run_notice(kind, "firing", facts);
+            assert!(!n.telegram_plain().contains("secret") && !n.bark_body().contains("secret"));
+        }
+    }
+
+    #[test]
+    fn voucher_amounts_use_the_order_total_and_bad_supplementary_data_is_optional() {
+        let mut facts = json!({"orderId":"v1","faceMinor":1000,"currency":"CNY","payMinor":7200,"quantity":2,"action":"disputed"});
+        let copy = alert_copy("market_voucher_dispute", "", "firing", &facts);
+        assert_eq!(
+            copy.summary_zh,
+            "一笔 2 × $10 卡密订单（应付 ¥72.00）需要核对。付款有争议。编号 v1。"
+        );
+        assert_eq!(
+            copy.summary_en,
+            "Check a 2 × $10 voucher order (¥72.00 due). The payment is disputed. ID v1."
+        );
+        facts["payMinor"] = i64::MAX.into();
+        assert_eq!(
+            alert_copy("market_voucher_dispute", "", "firing", &facts).summary_zh,
+            "有一笔卡密订单需要核对付款。编号 v1。"
+        );
+        let day = json!({"day":i64::MAX,"share":"name","claimId":"c","amountUnits":1,"problem":"slow","response":"manual"});
+        assert_eq!(
+            alert_copy("market_share_daily_claim", "", "firing", &day).summary_zh,
+            "有一笔每日额度申诉等你裁决。编号 c。"
+        );
     }
 
     #[test]
@@ -1820,8 +2334,8 @@ mod tests {
                 json!({"orderId":"X","reason":"用量偏高。","durationSecs":11280}),
                 "Token 市场买家申请复核订单",
                 "Token Market order disputed by its buyer",
-                "原告警：订单 X：用量偏高。已处理，告警持续 3 小时 8 分钟。",
-                "Original alert: Order X: 用量偏高。 Handled. The alert lasted 3 h 8 min.",
+                "原告警：有一笔 Token 订单申诉等你裁决。编号 X。已处理，告警持续 3 小时 8 分钟。",
+                "Original alert: A buyer's Token order claim needs your decision. ID X. Handled. The alert lasted 3 h 8 min.",
             ),
             (
                 "share_control_dead_letter",
@@ -1836,8 +2350,8 @@ mod tests {
                 json!({"model":"m","durationSecs":11280}),
                 "Share 上报用量偏高",
                 "High reported Share usage",
-                "已处理，告警持续 3 小时 8 分钟。",
-                "Handled. The alert lasted 3 h 8 min.",
+                "原告警：Share 上报用量偏高。已处理，告警持续 3 小时 8 分钟。",
+                "Original alert: High reported Share usage. Handled. The alert lasted 3 h 8 min.",
             ),
             (
                 "llm_error_rate",
@@ -1883,10 +2397,13 @@ mod tests {
             "resolved",
             &json!({"orderId":"X","reason":"rule_replaced"}),
         );
-        assert_eq!(issue.summary_zh, "原告警：订单 X：rule_replaced。已处理。");
+        assert_eq!(
+            issue.summary_zh,
+            "原告警：有一笔 Token 订单申诉等你裁决。编号 X。已处理。"
+        );
         assert_eq!(
             issue.summary_en,
-            "Original alert: Order X: rule_replaced. Handled."
+            "Original alert: A buyer's Token order claim needs your decision. ID X. Handled."
         );
         let missing = alert_copy(
             "market_token_dispute",
@@ -1894,8 +2411,14 @@ mod tests {
             "resolved",
             &json!({"orderId":"X"}),
         );
-        assert_eq!(missing.summary_zh, "已处理。");
-        assert_eq!(missing.summary_en, "Handled.");
+        assert_eq!(
+            missing.summary_zh,
+            "原告警：有一笔 Token 订单申诉等你裁决。编号 X。已处理。"
+        );
+        assert_eq!(
+            missing.summary_en,
+            "Original alert: A buyer's Token order claim needs your decision. ID X. Handled."
+        );
     }
 
     fn resolved_notice(kind: &str, facts: serde_json::Value) -> ComposedNotice {
@@ -1969,8 +2492,8 @@ mod tests {
             unknown["summaryEn"] = bad;
             repair_legacy_client_alert("operator_alert_resolved", &mut unknown);
             assert_eq!(unknown["titleZh"], "Client 已恢复");
-            assert_eq!(unknown["summaryZh"], "");
-            assert_eq!(unknown["summaryEn"], "");
+            assert_eq!(unknown["summaryZh"], "Client 已恢复。");
+            assert_eq!(unknown["summaryEn"], "Client recovered.");
         }
         for (event, payload) in [
             ("operator_alert_firing", old),
@@ -2090,7 +2613,8 @@ mod tests {
         );
         let keys: Vec<&str> = with_ids.facts.iter().map(|(key, _)| key.as_str()).collect();
         assert!(!keys.contains(&"clientEventId"));
-        assert!(keys.contains(&"orderId"));
+        assert!(keys.is_empty());
+        assert!(with_ids.summary_zh.ends_with("编号 ord-9。"));
     }
 
     #[test]

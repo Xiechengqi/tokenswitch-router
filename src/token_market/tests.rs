@@ -4418,6 +4418,137 @@ fn claimed_order(c: &Connection, ts: i64) -> String {
 }
 
 #[test]
+fn owner_order_claim_and_reminders_never_quote_buyer_or_seller_text() {
+    for manual in [false, true] {
+        let c = memory(500);
+        catalog(&c);
+        let a = start(&c, &terms(&c), &[offer("p", "share")], T).unwrap();
+        let id = &a.order;
+        settle_tx(&c, id, complete(100), T + 100).unwrap();
+        if manual {
+            c.execute("UPDATE users SET status='disabled' WHERE id='s'", [])
+                .unwrap();
+        }
+        claim_tx(
+            &c,
+            "b",
+            id,
+            "model",
+            "private-claim buyer@example.org",
+            T + 101,
+        )
+        .unwrap();
+        if !manual {
+            Token
+                .respond(
+                    &c,
+                    id,
+                    "s",
+                    market_claims::Action::Decline,
+                    "private-reply seller@example.org",
+                    T + 102,
+                )
+                .unwrap();
+        }
+        let paid = spend::units_usd(billed(&c, id).1);
+        let copy = crate::notification_compose::check_owner_signal(
+            &c,
+            "market_token_dispute",
+            id,
+            &paid,
+            "gpt-6.3-astra 订单「回答的模型不对」",
+            "gpt-6.3-astra order, citing “Wrong model answered”",
+        );
+        assert!(copy.summary_zh.contains(if manual {
+            "等你裁决。"
+        } else {
+            "卖家不同意退款。"
+        }));
+        assert!(copy.summary_en.contains(if manual {
+            "Your decision is needed."
+        } else {
+            "The seller declined the refund."
+        }));
+        let unlock: i64 = c
+            .query_row(
+                "SELECT unlock_ms FROM token_market_orders WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for now in [unlock - 86400000, unlock - 3600000, unlock] {
+            review::reminders(&c, now).unwrap();
+            crate::notification_compose::check_owner_signal(
+                &c,
+                "market_token_review_due",
+                id,
+                &paid,
+                "买家的申诉还没处理",
+                "The buyer's claim is still open",
+            );
+        }
+    }
+}
+
+#[test]
+fn owner_review_signals_explain_each_evidence_and_payout_cause() {
+    let c = memory(500);
+    let a = start(&c, &terms(&c), &[offer("p", "share")], T).unwrap();
+    let id = &a.order;
+    settle_tx(&c, id, complete(100), T + 100).unwrap();
+    let paid = spend::units_usd(billed(&c, id).1);
+    let check = |zh, en| {
+        let copy = crate::notification_compose::check_owner_signal(
+            &c,
+            "market_token_review_due",
+            id,
+            &paid,
+            zh,
+            en,
+        );
+        assert!(copy.summary_zh.contains(MODEL) && copy.summary_en.contains(MODEL));
+    };
+    for (cause, zh, en) in [
+        ("identity", "收款身份待确认", "Payee needs verification"),
+        (
+            "verification",
+            "用量核验暂时受阻",
+            "Usage verification delayed",
+        ),
+        ("finance", "资金核验受阻", "Payout check blocked"),
+    ] {
+        review::blocked(&c, id, cause, T + 200).unwrap();
+        check(zh, en);
+    }
+    for (cause, zh, en) in [
+        ("usage_input_high", "输入偏高", "High reported input"),
+        ("usage_output_high", "输出偏高", "High reported output"),
+        (
+            "usage_high",
+            "输入和输出偏高",
+            "High reported input and output",
+        ),
+    ] {
+        evidence::comparison(&c, id, cause, &json!({}), T + 300).unwrap();
+        check(zh, en);
+    }
+    for (cause, zh, en) in [
+        ("conflicting_receipt", "回执冲突", "Conflicting receipt"),
+        (
+            "reconciliation_required",
+            "账务需复核",
+            "Accounting review required",
+        ),
+        ("late_usage_conflict", "迟到用量冲突", "Late usage conflict"),
+    ] {
+        evidence::exception(&c, id, cause, T + 400).unwrap();
+        check(zh, en);
+    }
+    review::reminders(&c, T + 86400000 + 500).unwrap();
+    check("复核逾期", "Review overdue");
+}
+
+#[test]
 fn token_claim_snapshot_is_scoped_and_only_disagreements_enter_review() {
     use market_claims::Action::*;
     let c = memory(500);
