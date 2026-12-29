@@ -11,7 +11,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{ConnectInfo, Path, Query, State},
-    http::{HeaderMap, header},
+    http::HeaderMap,
     response::Response,
     routing::{get, post, put},
 };
@@ -91,9 +91,7 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/admin/token-market/actions", post(action))
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+                keep_open::no_store(&mut response);
                 response
             },
         ))
@@ -748,6 +746,7 @@ async fn experience(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     raw: Bytes,
 ) -> Result<Response> {
+    let received = tokio::time::Instant::now();
     let u = auth::write_session(&s, &h).await?;
     if h.get("x-token-market-consent")
         .and_then(|h| h.to_str().ok())
@@ -766,6 +765,7 @@ async fn experience(
         None
     };
     inference::preview(
+        received,
         s,
         u,
         peer,

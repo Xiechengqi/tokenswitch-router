@@ -2602,6 +2602,11 @@ fn independent_review_and_dismissal_are_atomic_and_replayable() {
 pub(super) fn strict_attempt(c: &Connection) -> Attempt {
     strict_attempt_bounded(c, BOUNDS)
 }
+pub(super) fn live_attempt(c: &Connection) -> Attempt {
+    let a = start(c, &terms(c), &[offer("pool", "share")], now()).unwrap();
+    evidence::create(c, &a.order).unwrap();
+    a
+}
 fn strict_attempt_bounded(c: &Connection, bounds: Bounds) -> Attempt {
     let a = start_bounded(c, "web", &terms(c), &[offer("pool", "share")], T, bounds).unwrap();
     evidence::create(c, &a.order).unwrap();
@@ -2616,7 +2621,7 @@ fn seal_output(c: &Connection, a: &Attempt, output: u64) {
     c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
     evidence::deliver(c, a, &obs, T + 100).unwrap();
 }
-fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
+pub(super) fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
     let f = json!({"state":"observed","truncated":false,"read":true,"tokens":ValueTokens{fresh_input:2000,cache_read:8000,output:n as u64,..Default::default()}});
     c.execute(
         "INSERT INTO token_market_evidence VALUES(?1,'client',?2,?3,?4) ON CONFLICT DO NOTHING",

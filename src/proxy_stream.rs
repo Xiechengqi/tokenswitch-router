@@ -103,6 +103,10 @@ pub(crate) struct ProxyStreamDetector {
 }
 
 impl ProxyStreamDetector {
+    pub(crate) fn between_events(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn new(protocol: ProxyStreamProtocol) -> Self {
         let max_event_bytes = match protocol {
             ProxyStreamProtocol::OpenAiResponses => MAX_PROXY_RESPONSES_STREAM_EVENT_BYTES,
@@ -551,8 +555,20 @@ pub(crate) fn proxy_stream_error_frame(
     protocol: Option<ProxyStreamProtocol>,
     failure: ProxyStreamFailure,
 ) -> Bytes {
-    let code = failure.code();
-    let message = failure.message();
+    stream_error_frame(
+        protocol,
+        failure.code(),
+        failure.message(),
+        failure.http_status(),
+    )
+}
+
+pub(crate) fn stream_error_frame(
+    protocol: Option<ProxyStreamProtocol>,
+    code: &str,
+    message: &str,
+    http_status: u16,
+) -> Bytes {
     let frame = match protocol {
         Some(ProxyStreamProtocol::AnthropicMessages) => format!(
             "event: error\ndata: {}\n\n",
@@ -585,9 +601,9 @@ pub(crate) fn proxy_stream_error_frame(
             "data: {}\n\n",
             json!({
                 "error": {
-                    "code": failure.http_status(),
+                    "code": http_status,
                     "message": message,
-                    "status": google_rpc_status(failure.http_status()),
+                    "status": google_rpc_status(http_status),
                 },
             })
         ),

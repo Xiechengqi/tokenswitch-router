@@ -1043,7 +1043,14 @@ async fn ip_blacklist_middleware(
     }
     let invalidate_dashboard = dashboard_cache_invalidating_write(req.method(), req.uri().path());
     let response = next.run(req).await;
-    if invalidate_dashboard && response.status().is_success() {
+    // A kept-open market preview invalidates on its real result in the body.
+    if invalidate_dashboard
+        && response
+            .extensions()
+            .get::<crate::proxy::long_answer::Open>()
+            .is_none()
+        && response.status().is_success()
+    {
         state.dashboard_cache.invalidate();
     }
     response

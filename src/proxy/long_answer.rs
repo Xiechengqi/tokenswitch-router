@@ -7,12 +7,12 @@ use std::sync::OnceLock;
 use tokio::time::{Instant, sleep_until};
 
 const START: Duration = Duration::from_secs(90);
-const INTERVAL: Duration = Duration::from_secs(15);
-pub(super) const CACHE: &str = "no-store, no-transform";
+pub(crate) const INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const CACHE: &str = "no-store, no-transform";
 
 /// Marks the early 200, so that later header layers keep [`CACHE`] on it.
 #[derive(Clone, Copy)]
-pub(super) struct Open;
+pub(crate) struct Open;
 
 #[derive(Debug, Default)]
 pub(crate) struct Wait {
@@ -57,17 +57,32 @@ impl Wait {
                 )
                 .await;
             let eligible = decoded.is_ok_and(|bytes| buffered_text(&bytes));
-            let _ = self.deadline.set(eligible.then_some(received + START));
-            if eligible {
-                self.ready.notify_one();
-            }
+            self.schedule(eligible.then_some(received));
         })
     }
 
-    async fn expired(&self) {
-        self.ready.notified().await;
-        if let Some(Some(deadline)) = self.deadline.get() {
-            sleep_until(*deadline).await;
+    pub(crate) fn schedule(&self, received: Option<Instant>) {
+        let _ = self.deadline.set(received.map(|at| at + START));
+        if received.is_some() {
+            self.ready.notify_one();
+        }
+    }
+
+    // Keep polling the same future through admission and the deadline. It
+    // might already be queued for a lock when the notification arrives.
+    pub(crate) async fn before_open<T>(&self, forward: &mut BoxFuture<'_, T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            response = forward => Some(response),
+            _ = async {
+                self.ready.notified().await;
+                if let Some(Some(deadline)) = self.deadline.get() {
+                    sleep_until(*deadline).await;
+                }
+            } => {
+                self.sent.store(true, Ordering::Release);
+                None
+            }
         }
     }
 }
@@ -212,17 +227,21 @@ async fn keep_open(
     budget: Arc<BodyBudget>,
 ) -> Response {
     let wait = context.answer_wait.get_or_init(Default::default);
-    tokio::select! {
-        biased;
-        response = &mut forward => return response,
-        _ = wait.expired() => {}
+    if let Some(response) = wait.before_open(&mut forward).await {
+        return response;
     }
-    wait.sent.store(true, Ordering::Release);
+    open_json(
+        async move { late_body(forward.await, app, language.as_ref(), &config, &budget).await },
+    )
+}
+
+pub(crate) fn open_json(
+    result: impl Future<Output = std::io::Result<Bytes>> + Send + 'static,
+) -> Response {
     let body = async_stream::stream! {
         let mut ticks = tokio::time::interval_at(Instant::now() + INTERVAL, INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         yield Ok::<_, std::io::Error>(Bytes::from_static(b"\n"));
-        let result = async { late_body(forward.await, app, language.as_ref(), &config, &budget).await };
         tokio::pin!(result);
         loop {
             tokio::select! {
@@ -232,14 +251,18 @@ async fn keep_open(
             }
         }
     };
+    open_response("application/json", Body::from_stream(body))
+}
+
+pub(crate) fn open_response(content_type: &'static str, body: Body) -> Response {
     (
         axum::Extension(Open),
         [
-            (header::CONTENT_TYPE, "application/json"),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, CACHE),
             (HeaderName::from_static("x-accel-buffering"), "no"),
         ],
-        Body::from_stream(body),
+        body,
     )
         .into_response()
 }
@@ -373,4 +396,32 @@ async fn late_body(
         return Ok(bytes);
     }
     Ok(refusals::late_error(app, status, language))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_reply_wins_the_deadline_and_blanks_use_the_same_future() {
+        let wait = Wait::default();
+        wait.schedule(Some(Instant::now()));
+        let mut on_time: BoxFuture<'_, _> = Box::pin(tokio::time::sleep(START));
+        assert_eq!(wait.before_open(&mut on_time).await, Some(()));
+        assert!(!wait.sent());
+
+        let wait = Wait::default();
+        wait.schedule(Some(Instant::now()));
+        let mut later: BoxFuture<'_, _> = Box::pin(async {
+            tokio::time::sleep(START + INTERVAL * 2).await;
+            Ok(Bytes::from_static(b" { }"))
+        });
+        assert!(wait.before_open(&mut later).await.is_none());
+        assert!(wait.sent());
+        let r = with_unified_api_cors(open_json(later));
+        assert_eq!(r.headers()[header::CACHE_CONTROL], CACHE);
+        assert!(r.extensions().get::<Open>().is_some());
+        let data = axum::body::to_bytes(r.into_body(), 64).await.unwrap();
+        assert_eq!(data, "\n \n { }");
+    }
 }

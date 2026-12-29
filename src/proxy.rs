@@ -1,6 +1,7 @@
 use crate::model_route_traffic::ModelRouteTrafficProgress;
 use crate::route_answers::{LARGE_BODY, RouteAnswer};
 use crate::token_market::usage_check;
+mod base_path;
 pub(crate) mod client_connection;
 pub(crate) mod model_list;
 use model_list::ModelList;
@@ -3076,6 +3077,24 @@ pub(crate) async fn user_model_proxy_handler_unboxed(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
 ) -> Response {
+    if let Some(mut path) = base_path::corrected(req.uri().path()) {
+        if let Some(query) = req.uri().query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        if let Ok(target) = axum::http::Uri::try_from(path) {
+            let mut parts = req.uri().clone().into_parts();
+            parts.path_and_query = target.into_parts().path_and_query;
+            let uri = axum::http::Uri::from_parts(parts).unwrap();
+            // Runs before authentication, so cap what a stranger can write to the log.
+            info!(
+                original_path = %format_args!("{:.80}", req.uri().path()),
+                new_path = %format_args!("{:.80}", uri.path()),
+                "corrected gateway base path"
+            );
+            *req.uri_mut() = uri;
+        }
+    }
     let context = BodyContext::attach(&mut req, peer);
     let response = if responses_ws::requested(&req) {
         responses_ws::upgrade(state, peer, req, true).await
@@ -3186,7 +3205,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         return unified_api_error_response(
             StatusCode::NOT_FOUND,
             "user_model_route_path_unsupported",
-            "this path is not available on the unified API host",
+            &refusals::unsupported_path(&state.config, &parts),
             serde_json::json!({ "path": path }),
         );
     };
