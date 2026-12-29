@@ -63,8 +63,8 @@ fn withdrawing_a_recovery_restores_only_the_original_strike() {
         .unwrap().query_map(params![trust::UNPAID_STRIKE],|r|r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(strikes, [old]);
     assert_eq!(state(&c, &card), "listed");
-    orders::act(&c, &b, &resolvers(OWNER), new, 3, Late, Some(REPORT), &time).unwrap();
-    let delivered = orders::act(&c, &s, &resolvers(OWNER), new, 4, Deliver, None, &time).unwrap();
+    orders::act(&c, &b, &resolvers(OWNER), new, 2, Late, Some(REPORT), &time).unwrap();
+    let delivered = orders::act(&c, &s, &resolvers(OWNER), new, 3, Deliver, None, &time).unwrap();
     let last = delivered["id"].as_str().unwrap();
     let middle = view(&c, &b, "order", new, &time).unwrap();
     assert_eq!(middle["reopenedAs"], last);
