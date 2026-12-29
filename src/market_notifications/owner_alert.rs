@@ -259,6 +259,7 @@ pub(super) async fn status(
         &conn,
         &OwnerMail::new(&state.config),
         enabled,
+        state.store.platform_email.down(),
         &admins,
         &Utc::now().to_rfc3339(),
     )?;
@@ -269,6 +270,7 @@ fn status_tx(
     conn: &Connection,
     mail: &OwnerMail,
     enabled: bool,
+    down: bool,
     admins: &HashSet<String>,
     now: &str,
 ) -> Result<Value, AppError> {
@@ -281,7 +283,7 @@ fn status_tx(
         }
     }
     Ok(
-        json!({"enabled":enabled, "configured":mail.configured, "count":recipients.len(),
+        json!({"enabled":enabled, "configured":mail.configured, "down":down, "count":recipients.len(),
         "first":recipients.first().map(|(_, email)| mask_email_address(email)), "issues":issues}),
     )
 }

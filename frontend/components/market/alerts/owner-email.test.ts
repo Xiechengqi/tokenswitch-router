@@ -1,11 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ownerAlertEmailHint } from "../../../lib/alerting";
+import { ownerAlertEmailHint, ownerAlertEmailWorks } from "../../../lib/alerting";
+import "../../../lib/i18n-all";
 import { settingsMessagesEn, settingsMessagesZh } from "../../../lib/settings-messages";
 
-const mail = { enabled: true, configured: true, count: 1, first: "o***@example.com", issues: [] };
+const mail = { enabled: true, configured: true, down: false, count: 1, first: "o***@example.com", issues: [] };
 
 for (const locale of ["zh-CN", "en"] as const) {
+  test(`platform email warnings reflect push availability and take priority over recipients in ${locale}`, () => {
+    const zh = locale === "zh-CN";
+    const down = { ...mail, down: true };
+    assert.equal(ownerAlertEmailWorks(mail), true);
+    assert.equal(ownerAlertEmailWorks(down), false);
+    const noPush = ownerAlertEmailHint(down, locale, false);
+    assert.deepEqual(noPush, {
+      warning: true,
+      text: zh
+        ? "平台邮件现在发不出去，严重告警只能进站看到。请先修好邮件，或开启 Telegram 或 Bark。"
+        : "Platform email is failing, so urgent alerts are only visible on the site. Fix email, or turn on Telegram or Bark.",
+    });
+    assert.deepEqual(ownerAlertEmailHint(down, locale, true), {
+      warning: true,
+      text: zh
+        ? "平台邮件现在发不出去。Telegram 和 Bark 没送到时，严重告警只能进站看到。"
+        : "Platform email is failing. If Telegram and Bark do not deliver, urgent alerts are only visible on the site.",
+    });
+    assert.deepEqual(ownerAlertEmailHint({ ...down, first: null, count: 0 }, locale, false), noPush);
+    for (const off of [{ configured: false }, { enabled: false }]) {
+      assert.deepEqual(ownerAlertEmailHint({ ...down, ...off }, locale, false), ownerAlertEmailHint({ ...mail, ...off }, locale, false));
+    }
+  });
+
   test(`operator email guidance reflects channel availability in ${locale}`, () => {
     const zh = locale === "zh-CN";
     for (const [state, warning, expected] of [

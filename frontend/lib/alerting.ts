@@ -1,3 +1,5 @@
+import { messages } from "./i18n";
+
 const ALERT_CHANNEL_LABELS: Record<string, string> = {
   telegram: "Telegram",
   bark: "Bark",
@@ -10,6 +12,7 @@ export function alertChannelLabel(channel: string) {
 export type OwnerAlertEmail = {
   enabled: boolean;
   configured: boolean;
+  down: boolean;
   count: number;
   first: string | null;
   issues: readonly string[];
@@ -17,7 +20,7 @@ export type OwnerAlertEmail = {
 
 /** Whether at least one administrator can receive the fallback email. */
 export function ownerAlertEmailWorks(mail?: OwnerAlertEmail | null) {
-  return !!mail && mail.enabled && mail.configured && mail.count > mail.issues.length;
+  return !!mail && mail.enabled && mail.configured && !mail.down && mail.count > mail.issues.length;
 }
 
 function maskedAddress(address: string) {
@@ -34,6 +37,10 @@ export function ownerAlertEmailHint(mail: OwnerAlertEmail, locale: "en" | "zh-CN
       : (zh ? "严重告警只能进站看到。请开启 Telegram 或 Bark，或先配置邮件。" : "Urgent alerts are only visible on the site. Turn on Telegram or Bark, or set up email.");
     return { warning: true, text };
   }
+  if (mail.down) return {
+    warning: true,
+    text: messages[locale][pushReady ? "settings.alertChannels.emailDownWithPush" : "settings.alertChannels.emailDown"],
+  };
   if (!mail.first || !mail.count) return {
     warning: true,
     text: zh ? "还没有管理员用自己的邮箱登录过，告警邮件没有收件人。" : "No administrator has signed in with their own email yet, so alert emails have no recipient.",

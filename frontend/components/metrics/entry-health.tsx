@@ -109,10 +109,11 @@ export function OffsiteAlertNotice({ channels, email, t }: Pick<Text, "t"> & {
   if (!channels || channels.some(({ channel, enabled }) => enabled && (channel === "telegram" || channel === "bark"))) return null;
   const link = "inline-flex h-9 items-center rounded-md font-medium text-accent hover:underline focus-visible:outline-offset-[-2px]";
   const emailed = ownerAlertEmailWorks(email);
+  const down = email?.down && ownerAlertEmailWorks({ ...email, down: false });
   const tone = emailed ? "border-slate-300 bg-slate-50 text-slate-700" : "border-amber-300 bg-amber-50 text-amber-900";
   return (
     <aside className={`flex min-w-0 flex-wrap items-center gap-x-4 rounded-xl border px-4 py-2 text-sm ${tone}`}>
-      <span>{t(emailed ? "metrics.alerts.offsiteEmail" : "metrics.alerts.offsiteDisabled")}</span>
+      <span>{t(emailed ? "metrics.alerts.offsiteEmail" : down ? "metrics.alerts.offsiteEmailDown" : "metrics.alerts.offsiteDisabled")}</span>
       <a className={link} href="/settings/?section=telegram">{t("metrics.alerts.telegramSettings")}</a>
       <a className={link} href="/settings/?section=bark">{t("metrics.alerts.barkSettings")}</a>
     </aside>

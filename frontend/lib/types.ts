@@ -1033,6 +1033,7 @@ export type NotificationChannelSettings = {
 export type NotificationSettings = {
   email: string;
   emailIssue: { code: "bounced" | "suppressed" | "complained"; at: string } | null;
+  emailDown: boolean;
   /** The single channel notifications are delivered on. */
   deliveryChannel: string;
   channels: NotificationChannelSettings[];

@@ -598,7 +598,7 @@ LLM 告警每次采样都直接按请求完成时间读取指标库 `llm_analyti
 
 渠道适配器通过稳定的字符串 ID 注册，投递 policy、outbox、渠道状态和管理 API 均不依赖具体供应商。当前注册 Telegram adapter（Bot `sendMessage`）与独立的运维 Bark adapter（`POST /push`）；未来渠道可在不改动事故状态机和存储模型的前提下加入。所有渠道错误在持久化和 API 返回前截断并清除换行或 Token/Device Key，Secret Settings 只返回 `hasValue`。
 
-事故触发满 10 分钟，Telegram 和 Bark 仍没有一条送达，也没被读过、确认或静默时，`market_notifications/owner_alert.rs` 给管理员发一封汇总邮件。只包括 action 级别和 `WAITING_FOR_MONEY` 里的类型，不含 `platform_email_failing`。收件人是登录过且邮箱已验证的管理员，不含按域名推算的 `router@` 地址。每人每小时最多一封，同一事故间隔 24 小时、最多三次，次数从 `market_notification_outbox` 的 `owner_alert` 记录计算。因最低等级没有推送的事故不发邮件。`GET /v1/admin/alerting/email` 返回打码后的收件状态。
+事故触发满 10 分钟，Telegram 和 Bark 仍没有一条送达，也没被读过、确认或静默时，`market_notifications/owner_alert.rs` 给管理员发一封汇总邮件。只包括 action 级别和 `WAITING_FOR_MONEY` 里的类型，不含 `platform_email_failing`。收件人是登录过且邮箱已验证的管理员，不含按域名推算的 `router@` 地址。每人每小时最多一封，同一事故间隔 24 小时、最多三次，次数从 `market_notification_outbox` 的 `owner_alert` 记录计算。因最低等级没有推送的事故不发邮件。`GET /v1/admin/alerting/email` 返回打码后的收件状态和表示平台邮件是否故障的布尔值 `down`。
 
 ---
 
