@@ -74,6 +74,8 @@ test("official limits include a forecast only when the account is on course to r
   assert.equal(limitWarning({ ...tight, state: "ok" }, en, us), undefined);
   assert.match(limitWarning(tight, zh, cn, "daily")!, /重置。用完后要等重置才能用，停用的时间自动退款。$/);
   assert.match(limitWarning(tight, en, us, "daily")!, /Downtime is refunded automatically/);
+  assert.match(limitWarning(tight, zh, cn, "trial")!, /重置。用完后试用会停下，24 小时照常计时。$/);
+  assert.doesNotMatch(limitWarning(tight, en, us, "trial")!, /refund/);
   assert.match(limitWarning(tight, zh, cn, "whole")!, /重置。用完要等重置，不算中断，不退款。$/);
   assert.match(limitWarning(tight, en, us, "whole")!, /does not count as downtime and is not refunded/);
   assert.match(limitWarning(tight, zh, cn, "seller")!, /买家在商店里也能看到/);

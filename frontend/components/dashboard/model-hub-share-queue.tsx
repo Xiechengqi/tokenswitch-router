@@ -82,7 +82,8 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
   const tooltip = [name, view?.primaryLine, view?.identityLine, view?.modelsLine, [view?.healthLabel, view?.panelTitle].filter(Boolean).join(" — ")]
     .filter(line => line && line !== "-").join("\n");
   const unhealthy = state === "ready" && view?.healthState === "unavailable";
-  const status = state !== "ready" ? target.cooldown && target.cooldown.reason !== "unfinished" ? cooldownText(target.cooldown, t) : targetReason(target, t)
+  const status = state !== "ready" ? target.cooldown?.reason === "unfinished" ? t("gateway.queue.unfinished", { when: cooldownText(target.cooldown, t) })
+    : target.cooldown ? cooldownText(target.cooldown, t) : targetReason(target, t)
     : answering ? t("gateway.queue.answering") : unhealthy ? t("gateway.queue.unhealthy")
       : current ? t("gateway.queue.current") : t("gateway.queue.ready");
   return (

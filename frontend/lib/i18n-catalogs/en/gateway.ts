@@ -124,6 +124,7 @@ export default {
  "gateway.queue.search": "Search Shares or providers",
  "gateway.queue.selected": "{count} / {max} chosen",
  "gateway.queue.toTop": "Move {name} to the top",
+ "gateway.queue.unfinished": "Broke off, {when}",
  "gateway.queue.unhealthy": "Last check failed",
  "gateway.reason.account": "account limited, {when}",
  "gateway.reason.offline": "offline",

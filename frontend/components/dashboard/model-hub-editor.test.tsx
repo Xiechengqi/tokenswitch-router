@@ -56,7 +56,7 @@ for (const locale of ["en", "zh-CN"] as const) {
       { routeId: "r", targetShareId: "a", remainingSecs: 299, scope: "route", reason: "unfinished" },
     ] }, rule);
     const html = editor(rule, { targets });
-    assert.ok(html.includes(t("gateway.reason.unfinished", { when: t("modelHub.cooldown.minutes", { n: 5 }) })));
+    assert.ok(html.includes(t("gateway.queue.unfinished", { when: t("modelHub.cooldown.minutes", { n: 5 }) })));
     assert.ok(html.includes(t("gateway.queue.current")) && !html.includes(t("modelHub.cooldown.probe")));
   });
 
