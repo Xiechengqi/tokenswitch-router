@@ -5,6 +5,7 @@ use crate::share_daily::usage::{self, Continuation, Overflow, Reason};
 use axum::http::request::Parts;
 
 pub(super) const OFFLINE: &str = "share_offline";
+pub(super) const ACCOUNT: &str = "share_account_limited";
 
 pub(super) const CODE: &str = "value_quota_exhausted";
 const UNSUPPORTED: &str = "The Token Market does not support this endpoint.";
@@ -142,13 +143,13 @@ pub(super) async fn quota(
     Ok(None)
 }
 
-pub(super) async fn no_route(
+async fn authorize(
     state: &ServerState,
     parts: &Parts,
-    mut body: Body,
+    body: &mut Body,
     user_ip: &str,
-    binding: Binding,
-) -> Response {
+    binding: &Binding,
+) -> Result<(UserApiTokenPrincipal, StdMutex<ShareErrorCapture>), Response> {
     let mut capture = ShareErrorCapture::request(state, parts, "user");
     capture.share_id = Some(binding.id.clone());
     capture.request_id = Some(
@@ -160,31 +161,33 @@ pub(super) async fn no_route(
             .clone(),
     );
     let capture = StdMutex::new(capture);
-    let (actor, _, _) = match authenticate_share(
+    let (actor, _, _) = authenticate_share(
         state,
         parts,
-        &mut body,
+        body,
         user_ip,
         (&binding.id, Some(&binding.installation), &binding.subdomain),
         &capture,
         false,
     )
-    .await
-    {
+    .await?;
+    check_share_policy(state, parts, &binding.id, user_ip, &capture).await?;
+    check_request_secrets(state, parts, body, &actor.user_id, &binding.id).await?;
+    check_model_block(state, parts, &binding.id, body).await?;
+    Ok((actor, capture))
+}
+
+pub(super) async fn no_route(
+    state: &ServerState,
+    parts: &Parts,
+    mut body: Body,
+    user_ip: &str,
+    binding: Binding,
+) -> Response {
+    let (actor, capture) = match authorize(state, parts, &mut body, user_ip, &binding).await {
         Ok(v) => v,
         Err(response) => return response,
     };
-    if let Err(response) = check_share_policy(state, parts, &binding.id, user_ip, &capture).await {
-        return response;
-    }
-    if let Err(response) =
-        check_request_secrets(state, parts, &mut body, &actor.user_id, &binding.id).await
-    {
-        return response;
-    }
-    if let Err(response) = check_model_block(state, parts, &binding.id, &mut body).await {
-        return response;
-    }
     // There is no metrics guard without a route. Record the Share failure
     // before handing the original request to the outer purchase handler.
     crate::share_daily::outage::observe(&binding.id, Some(&actor.email), 503, None, Some(OFFLINE));
@@ -197,6 +200,147 @@ pub(super) async fn no_route(
         &capture,
     )
     .await
+}
+
+/// A live route in cooldown cannot be probed here. Only a reported limit with
+/// a future reset can stand in for a fresh refusal. Buying still needs an outage.
+pub(super) async fn unavailable(
+    state: &ServerState,
+    parts: &Parts,
+    raw: Bytes,
+    ip: &str,
+    binding: Binding,
+    breaker_open: bool,
+) -> Option<Response> {
+    if state.proxy.route_by_share_id(&binding.id).await.is_none() {
+        return Some(no_route(state, parts, Body::from(raw), ip, binding).await);
+    }
+    if !breaker_open {
+        return None;
+    }
+    let actor = &parts.extensions.get::<UnifiedIdentity>()?.actor;
+    let ids = (
+        binding.id.as_str(),
+        actor.user_id.as_str(),
+        actor.email.as_str(),
+    );
+    let result = lookup(state, ids.0, ids.1, ids.2, Reason::Account).await;
+    let mut limit = result.account.filter(|a| a.reset.is_some())?;
+    authorize(state, parts, &mut Body::from(raw.clone()), ip, &binding)
+        .await
+        .ok()?;
+    limit.offer &= !actor.has_daily_limit;
+    let r = refusals::tag(
+        StatusCode::TOO_MANY_REQUESTS.into_response(),
+        parts,
+        ids,
+        refusals::Cause::Account(limit),
+    );
+    Some(match result.grant {
+        Some(grant) if !actor.has_daily_limit && !is_token_count_path(parts.uri.path()) => {
+            attach(r, grant, parts, raw)
+        }
+        _ => r,
+    })
+}
+
+fn account_candidate(r: &Response) -> bool {
+    use crate::route_breaker::claude::Limit;
+    let status = r.status();
+    let headers = r.headers();
+    if !matches!(status.as_u16(), 402 | 429)
+        || matches!(
+            r.extensions().get::<Limit>(),
+            Some(Limit::Model | Limit::Request)
+        )
+        || r.extensions().get::<TunnelFailure>().is_some()
+    {
+        return false;
+    }
+    let code = share_error_code(status, headers);
+    // Never spend on a malformed or ambiguous Client refusal.
+    headers.get_all("x-tokenswitch-error-code").iter().count() == usize::from(code.is_some())
+        && crate::share_daily::outage::account_refusal(status.as_u16(), code)
+}
+
+pub(super) async fn client(
+    state: &ServerState,
+    parts: &Parts,
+    r: Response,
+    (share, buyer, email): (Option<&str>, Option<&str>, Option<&str>),
+    allow_overflow: bool,
+) -> Response {
+    if !account_candidate(&r)
+        || parts
+            .extensions
+            .get::<crate::token_market::Dispatch>()
+            .is_some()
+        || !is_llm_inference_request(&parts.method, parts.uri.path())
+    {
+        return refusals::client(r, parts, share, buyer, email);
+    }
+    let (Some(share), Some(buyer), Some(email)) = (share, buyer, email) else {
+        return r;
+    };
+    Box::pin(account(
+        state,
+        parts,
+        r,
+        (share, buyer, email),
+        allow_overflow,
+    ))
+    .await
+}
+
+async fn account(
+    state: &ServerState,
+    parts: &Parts,
+    mut r: Response,
+    (share, buyer, email): (&str, &str, &str),
+    allow_overflow: bool,
+) -> Response {
+    let result = lookup(state, share, buyer, email, Reason::Account).await;
+    let Some(mut limit) = result.account else {
+        return r;
+    };
+    limit.offer &= allow_overflow;
+    // Drain the refusal through the Share observers before any purchase.
+    // A broken stream is never replayed.
+    let complete = axum::body::to_bytes(
+        std::mem::take(r.body_mut()),
+        MAX_PROXY_ERROR_RESPONSE_BODY_BYTES,
+    )
+    .await
+    .is_ok();
+    let r = refusals::tag(
+        r,
+        parts,
+        (share, buyer, email),
+        refusals::Cause::Account(limit),
+    );
+    let path = parts.uri.path();
+    let Some(grant) = result.grant.filter(|_| {
+        complete
+            && allow_overflow
+            && is_text_metric_request(&parts.method, path)
+            && !is_token_count_path(path)
+    }) else {
+        return r;
+    };
+    let context = parts.extensions.get::<Arc<BodyContext>>().unwrap();
+    match read_proxy_request_body(
+        state,
+        context,
+        &parts.headers,
+        Body::empty(),
+        path,
+        "direct",
+    )
+    .await
+    {
+        Ok(raw) => attach(r, grant, parts, raw),
+        Err(error) => context.error_response(&error, false),
+    }
 }
 
 pub(super) async fn disconnected(
@@ -263,6 +407,7 @@ fn declined(path: &str, trigger: Reason, reset: i64, why: &'static str) -> Respo
     let mut r = match trigger {
         Reason::Outage => offline(path, true, why, None, StatusCode::SERVICE_UNAVAILABLE),
         Reason::Quota => denied(path, reset, why),
+        Reason::Account => StatusCode::TOO_MANY_REQUESTS.into_response(),
     };
     r.extensions_mut().insert(Stopped(why));
     r
@@ -355,6 +500,10 @@ fn reason(error: &AppError) -> &'static str {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct TestOffer;
+
 pub(super) async fn finish(
     state: &ServerState,
     peer: SocketAddr,
@@ -377,7 +526,24 @@ pub(super) async fn finish(
     // stack instead of below this request's frames; dropping the set when the
     // caller disconnects still cancels it.
     let mut purchase = tokio::task::JoinSet::new();
+    #[cfg(test)]
+    let test_offer = response.extensions_mut().remove::<TestOffer>().is_some();
     purchase.spawn(Box::pin(async move {
+        #[cfg(test)]
+        if test_offer {
+            let c = state.store.conn.lock().await;
+            assert_eq!(headers.get_all("idempotency-key").iter().count(), 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["input"],
+                "fixture"
+            );
+            crate::token_market::continue_with_test_offer(
+                &c,
+                &grant,
+                headers["idempotency-key"].to_str().unwrap(),
+            )?;
+            return Ok(StatusCode::OK.into_response());
+        }
         crate::token_market::inference::continue_share(&state, grant, peer, &uri, &headers, body)
             .await
     }));
@@ -385,7 +551,7 @@ pub(super) async fn finish(
         Some(Ok(result)) => result,
         _ => Err(AppError::Internal("Share continuation stopped".into())),
     };
-    match result {
+    let mut result = match result {
         Ok(r)
             if r.extensions()
                 .get::<crate::proxy_request_body::LocalIngressFailure>()
@@ -414,7 +580,16 @@ pub(super) async fn finish(
             error
         }
         Err(e) => declined(&path, trigger, reset, reason(&e)),
+    };
+    if trigger == Reason::Account && result.extensions().get::<Stopped>().is_some() {
+        for name in ["retry-after", "x-should-retry"] {
+            result.headers_mut().remove(name);
+            if let Some(value) = response.headers().get(name) {
+                result.headers_mut().insert(name, value.clone());
+            }
+        }
     }
+    result
 }
 
 #[cfg(test)]

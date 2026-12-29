@@ -132,6 +132,39 @@ fn complete(n: u64) -> Outcome<'static> {
         ..Default::default()
     })
 }
+
+/// One synthetic supplier, with the real buyer, subscription Key, wallet and settlement.
+pub(crate) fn continue_with_test_offer(
+    c: &Connection,
+    grant: &crate::share_daily::usage::Overflow,
+    idem: &str,
+) -> Result<()> {
+    let ts = now();
+    atomic(c, |c| {
+        grant.verify(c, ts)?;
+        let id = begin_tx(
+            c,
+            &Purchase {
+                api: Api::Responses,
+                buyer: &grant.buyer,
+                key: &grant.key,
+                idem,
+                hash: "fixture",
+                model: MODEL,
+                terms: &terms(c),
+                deadline: ts + 60_000,
+                bounds: BOUNDS,
+            },
+            ts,
+        )?;
+        let a = allocate_tx(c, &id, &[offer("pool", "source")], None, ts, &any)?;
+        c.execute(
+            "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+            params![a.id, ts],
+        )?;
+        settle_tx(c, &id, complete(100), ts + 1)
+    })
+}
 #[test]
 fn incomplete_cache_tariff_cannot_be_published_even_for_short_input() {
     let c = memory(100);

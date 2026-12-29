@@ -4244,17 +4244,21 @@ async fn execute_resolved_model_route(
             let Some(binding) = overflow::binding(state, subdomain).await else {
                 continue;
             };
-            if binding.id != *id || state.proxy.route_by_share_id(id).await.is_some() {
+            if binding.id != *id {
                 continue;
             }
-            let response = Box::pin(overflow::no_route(
+            let Some(response) = Box::pin(overflow::unavailable(
                 state,
                 &parts,
-                Body::from(body_bytes.clone()),
+                body_bytes.clone(),
                 &ip,
                 binding,
+                attempt.outcome == "breaker_open",
             ))
-            .await;
+            .await
+            else {
+                continue;
+            };
             refusals::note(&mut reasons, id, &response);
             if response.extensions().get::<overflow::Pending>().is_some() {
                 pending = Some(response);
@@ -6595,13 +6599,18 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             {
                 return overflow::defer(grant, &parts, Bytes::new(), route.share_id().unwrap());
             }
-            return refusals::client(
-                response,
+            return overflow::client(
+                &state,
                 &parts,
-                route.share_id(),
-                api_user_id.as_deref(),
-                api_user_email.as_deref(),
-            );
+                response,
+                (
+                    route.share_id(),
+                    api_user_id.as_deref(),
+                    api_user_email.as_deref(),
+                ),
+                false,
+            )
+            .await;
         }
         body = Body::from(body_bytes);
     }
@@ -7747,13 +7756,18 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     let response = debug_capture.response(response);
     if request_source == "user" {
-        return refusals::client(
-            response,
+        return overflow::client(
+            &state,
             &parts,
-            route.share_id(),
-            api_user_id.as_deref(),
-            api_user_email.as_deref(),
-        );
+            response,
+            (
+                route.share_id(),
+                api_user_id.as_deref(),
+                api_user_email.as_deref(),
+            ),
+            allow_overflow,
+        )
+        .await;
     }
     response
 }

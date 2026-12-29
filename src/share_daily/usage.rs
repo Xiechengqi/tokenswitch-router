@@ -73,12 +73,21 @@ pub(crate) fn routing_quotas(
 pub(crate) enum Reason {
     Quota,
     Outage,
+    Account,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Account {
+    pub reset: Option<i64>,
+    /// Turning on pay-as-you-go would have kept this request running.
+    pub offer: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Continuation {
     pub subscribed: bool,
     pub grant: Option<Overflow>,
+    pub account: Option<Account>,
 }
 
 /// Authenticated Share access can only authorize this Key, on this UTC day
@@ -107,6 +116,8 @@ impl Overflow {
                 // A signed Client refusal may precede the usage snapshot.
                 Reason::Quota => s.current != self.quota,
                 Reason::Outage => !s.overflow_outage,
+                // Recovery after admission must not invalidate the purchase.
+                Reason::Account => !s.overflow_account,
             }
             || s.buyer != self.buyer
             || s.email != self.email
@@ -137,10 +148,16 @@ pub(crate) fn overflow_tx(
         .query_row(
             &format!(
                 "SELECT {SUB} FROM share_daily_subscriptions
-        WHERE buyer_user_id=?1 AND share_id=?2 AND kind='paid' AND status='active'
+        WHERE buyer_user_id=?1 AND share_id=?2 AND (kind='paid' OR ?5) AND status='active'
         AND buyer_email=?3 AND (?4 OR overflow_key_id IS NOT NULL)"
             ),
-            params![buyer, share, email, reason == Reason::Outage],
+            params![
+                buyer,
+                share,
+                email,
+                reason != Reason::Quota,
+                reason == Reason::Account
+            ],
             sub_row,
         )
         .optional()?
@@ -148,9 +165,28 @@ pub(crate) fn overflow_tx(
         return Ok(Continuation::default());
     };
     let mut result = Continuation {
-        subscribed: s.in_period(ts),
-        grant: None,
+        subscribed: if s.trial {
+            s.trial_ends.is_some_and(|end| ts < end)
+        } else {
+            s.in_period(ts)
+        },
+        ..Default::default()
     };
+    if reason == Reason::Account {
+        if !result.subscribed {
+            return Ok(result);
+        }
+        let Some(limit) = limits::account_limit_tx(c, share, ts)? else {
+            return Ok(result);
+        };
+        result.account = Some(Account {
+            reset: limit.reset,
+            offer: !s.overflow_account,
+        });
+        if !limit.interrupted || !s.overflow_account {
+            return Ok(result);
+        }
+    }
     if !s.can_continue(ts) || (reason == Reason::Outage && !s.overflow_outage) {
         return Ok(result);
     }

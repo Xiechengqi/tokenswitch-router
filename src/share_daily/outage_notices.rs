@@ -243,8 +243,15 @@ fn collect(
         .optional()?,
     );
     let decision = decisions.len();
+    let account = if kind == DOWN {
+        limits::account_limit_tx(c, share, ts)?.filter(|limit| limit.interrupted)
+    } else {
+        None
+    };
     let quota_down = kind == DOWN && run.reason == "quota_blocked";
-    let reset = if quota_down {
+    let reset = if let Some(limit) = &account {
+        limit.reset
+    } else if quota_down {
         limits::quota_reset_tx(c, share, ts)?
     } else {
         None
@@ -261,7 +268,7 @@ fn collect(
         // The outbox is the in-app feed. A new subscriber, a different
         // seller or someone who opted out never inherits a recovery.
         let mut p = json!({"share": label, "role": role, "outageSinceMs": run.latest.from});
-        if quota_down {
+        if quota_down || (role == "buyer" && account.is_some()) {
             p["outageResetMs"] = json!(reset);
         }
         if kind == DOWN
@@ -296,11 +303,21 @@ fn collect(
             p["endedMs"] = json!(end);
             p["downMs"] = json!(run.down);
         } else if role == "buyer" {
-            p["reason"] = json!(outage::buyer_reason(&run.reason));
-            if run.reason == "share_offline" {
+            let reason = if account.is_some() {
+                "quota"
+            } else {
+                outage::buyer_reason(&run.reason)
+            };
+            p["reason"] = json!(reason);
+            if account.is_some() || reason == "offline" {
                 let setting = views::overflow(c, &sub(c, id)?, ts)?;
                 if !setting.is_null() {
-                    p["overflowLimitUsd"] = if setting["outage"] == true {
+                    let consent = if account.is_some() {
+                        "account"
+                    } else {
+                        "outage"
+                    };
+                    p["overflowLimitUsd"] = if setting[consent] == true {
                         json!(setting["limitUsd"].as_i64().unwrap_or(0))
                     } else {
                         json!(0)

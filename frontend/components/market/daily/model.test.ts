@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, continuationReason, cost, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 test("web search terms show the actual price, exclusions and disabled reason in both languages", () => {
   const zh = (text: string) => text;
@@ -114,9 +114,37 @@ test("outage consent defaults only on creation and the card reflects the one sha
   s.overflow = { ...old, outage: true };
   assert.equal(outageContinuation(s, null), "running");
   for (const halt of ["balance", "limit", "unsold"] as const) assert.equal(outageContinuation(s, halt), halt);
-  assert.equal(outageContinuation({ ...s, outageReason: "account" }, null), undefined);
+  assert.equal(outageContinuation({ ...s, outageReason: "account" }, null), "prompt");
   assert.equal(outageContinuation({ ...s, whole: true }, null), undefined);
   assert.equal(outageContinuation({ ...s, kind: "trial" }, null), undefined);
+});
+
+test("official limits require a separate opt-in and only the server flag selects the card", () => {
+  const old = { revision: 2, limitUsd: 5, outage: true };
+  assert.equal(outageDefault({ revision: 0, account: false }, "account"), true);
+  assert.equal(outageDefault(old, "account"), false);
+  assert.equal(outageDefault({ ...old, account: true }, "account"), true);
+  const s = { kind: "paid", status: "active", outage: true, outageReason: "quota", overflow: old } as Subscription;
+  assert.equal(continuationReason(s), undefined);
+  assert.equal(outageContinuation(s, null), "prompt");
+  s.overflow = { revision: 0, accountLimited: true };
+  assert.equal(continuationReason(s), "account");
+  assert.equal(outageContinuation(s, null), "off");
+  s.overflow = { ...old, accountLimited: true };
+  s.outageReason = "offline";
+  assert.equal(outageContinuation(s, "balance"), "off");
+  s.overflow.account = true;
+  assert.equal(outageContinuation(s, null), "running");
+  for (const reason of ["balance", "limit", "unsold"] as const) assert.equal(outageContinuation(s, reason), reason);
+  s.overflow = { ...old, outage: false, accountLimited: true };
+  assert.deepEqual(enableContinuation(s), { account: true, outage: false });
+  s.overflow.accountLimited = false;
+  assert.deepEqual(enableContinuation(s), { account: false, outage: true });
+  s.outage = false;
+  assert.equal(outageContinuation(s, null), "prompt");
+  assert.deepEqual(enableContinuation(s), { account: true, outage: true });
+  s.overflow = { ...old, ...enableContinuation(s) };
+  assert.equal(outageContinuation(s, null), undefined);
 });
 
 test("the card never says it is paying when the next request would be refused", () => {
