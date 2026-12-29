@@ -633,11 +633,13 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | X-26 | 管理员 | 观察字段来源标注 | 每个字段显示取值来源(env / 文件 / 默认) |
 | X-27 | 管理员 | 修改后不保存直接点「重新加载」 | 未保存变更被丢弃,回到服务端值 |
 | X-28 | 管理员 | 填入非法值(如端口填字母) | 保存后服务端返回错误横幅,指出具体字段 |
-| X-09 | 任意 | 版本面板 | 7 项信息;非管理员的二进制路径显示「仅管理员」 |
+| X-09 | 任意 | 版本面板 | 7 项基础信息。非管理员的二进制路径显示「仅管理员」，看不到数据库备份 |
 | X-10 | 管理员 | 点重启 | **1 步**确认后执行 |
 | X-11 | 管理员 | 点升级 | **1 步**确认 → 弹窗 SSE 实时日志 → 完成后自动刷新 |
-| X-12 | 管理员 | 点回滚 | **2 步**确认(第二步为「确定吗」)后执行 |
-| X-13 | 无可回滚版本 | 观察回滚按钮 | disabled |
+| X-12 | 管理员，服务空闲，`ready` | 查看升级确认提示，再点回滚。分别模拟执行成功和两种 409 拒绝 | 升级提示数据库变化可能阻止回滚。回滚格显示目标提交和构建时间，路径收在详情中。**2 步**确认，先核对目标，再确认保留当前版本。通过后重启。拒绝时显示对应中文或英文提示，原文仅在详情里，按钮禁用，服务仍可用 |
+| X-13 | 管理员，中英文，1360 / 390 宽 | 分别模拟 `incompatible`、`check_failed`、`missing` 和缺少 `rollback`，展开详情 | 四种情况都不能回滚。依次提示等待修复版再升级、刷新后再试、未找到备份、正在检查。缺字段时稍后再查一次，仍缺失则保持禁用。长路径和错误可换行，页面无横向溢出 |
+| X-44 | 管理员，中英文，1360 / 390 宽 | 查看空列表、最近备份、各类失败和长路径，点「立即备份」，再模拟 409 | 时间、大小、份数和同机风险清晰。详情列出路径和三种密钥文件名，无下载。白底按钮高 36 像素，备份中禁用，每 3 秒刷新，完成即停。完成后显示「手动」，连点多次只留 3 份手动备份，每日备份不减少。长路径换行，页面无横向溢出 |
+| X-45 | 管理员，中英文，1360 / 390 宽 | 模拟旧后端、Turso、每日和升级前两类文件，切换回滚状态 | 旧后端隐藏整格。Turso 只说明由 Turso 备份。仅在旧版不兼容且有升级前备份时显示恢复说明，仍不能点回滚 |
 | X-29 | 升级进行中 | 观察日志弹窗 | 实时追加时间戳日志行;完成后显示 done |
 | X-30 | 升级中断网 | 观察 | 显示断开提示并关闭 SSE,不无限转圈 |
 | X-14 | 管理员 | 打开日志面板 | SSE 自动连接,状态 chip 显示 live |
@@ -804,7 +806,8 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | `dashboard/client-subdomain-change-dialog.tsx` | D-09k~D-09o |
 | `share/share-page.tsx` | S-40~S-46 |
 | `settings/settings-page.tsx` | X-01~X-08, X-05a, X-07a~X-07f, X-25~X-28 |
-| `settings/version-panel.tsx` | X-09~X-13, X-29, X-30 |
+| `settings/version-panel.tsx` | X-09~X-13, X-29, X-30, X-44, X-45 |
+| `settings/database-backup.tsx`、`settings/use-database-backup.ts`、`settings/rollback-status.tsx` | X-44, X-45 |
 | `settings/logs-panel.tsx` | X-14~X-18, X-31, X-32 |
 | `settings/announcement-panel.tsx` | X-19, X-20, X-33, X-34 |
 | `settings/map-display-panel.tsx` | X-21, X-22, X-35, X-36 |
@@ -833,6 +836,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 
 | 域 | 代表 API 函数 | 覆盖用例 |
 |---|---|---|
+| 业务库备份 | `getDatabaseBackup`、`startDatabaseBackup` | X-44, X-45 |
 | Admin(设置/版本/日志/公告/地图/通知) | `getSettings*`、`saveSettings`、`getAlertingChannels`、`test*NotificationChannel` | X-02~X-08, X-10~X-13, X-17, X-19~X-24, X-39, X-43 |
 | 在线 Client 挂售与报价（`/v1/client-market/online/`） | `listings`、`installations/:id/preflight`、`installations/:id/verify-provider`、`installations/:id/listing`、`installations/:id/quote`、`quotes/:id/commit` | H-01~H-04、H-20~H-22、H-26、Q-01~Q-04 |
 | Client 租用生命周期 | `online/leases`、`online/leases/:id/upgrade`、`online/leases/:id/end`、`online/seller-inventory`、`me/rentals` | H-02、H-03、H-31、H-32、H-40、R-01、R-12、R-20、R-21、R-32 |
@@ -871,7 +875,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | 2. 普通用户 | 登录,名下无主机无租用 | A-02~A-20, AC-01~AC-18, H-01, Q-01, SM-16, R-01, R-12, C-07~C-23, MH-01~MH-13, X-40~X-42 | 70 分钟 |
 | 3. 供给方 | 名下有多状态 Client | H-01~H-04、H-20~H-22、H-26、H-40、T-01、T-30~T-36、Q-01~Q-04、D-10 | 120 分钟 |
 | 4. 租客 | 有租用中 Client，另备一份待迁移租约 | R-01、R-12、R-20、R-21、R-32、T-02、H-31、H-32、S-42~S-45、D-01~D-04 | 55 分钟 |
-| 5. 管理员 | 邮箱在 `ADMIN_EMAILS` | X-02~X-39, X-43, N-02~N-14, L-01~L-05, CH-07, H-31, T-03, D-05~D-09, S-08~S-35 | 90 分钟 |
+| 5. 管理员 | 邮箱在 `ADMIN_EMAILS` | X-02~X-39, X-43~X-45, N-02~N-14, L-01~L-05, CH-07, H-31, T-03, D-05~D-09, S-08~S-35 | 90 分钟 |
 | 6. 跨界面 | 任意角色 | G-01~G-12, MH-14~MH-20 | 40 分钟 |
 
 **冒烟子集**(每次提交前跑,约 15 分钟):

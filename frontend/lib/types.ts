@@ -650,6 +650,7 @@ export type ShareView = {
   codexImageTestModel?: string;
   /** Only sent to the Share's owner and Router admins. */
   subscriptionUsage?: import("@/lib/subscription-usage").SubscriptionUsage[];
+  affectedBuyers?: number;
   modelHealth?: ShareModelHealthSummary;
   modelHealthStatus?: ShareModelHealthStatus;
   liveModelHealthStatus?: ShareModelHealthStatus;
@@ -959,7 +960,7 @@ export type ModelRouteAttempt = {
     | "model_blocked" | "breaker_open" | "offline" | "waiting" | "response" | "ingress_rejected" | "busy"
     /** The failover time limit ran out before this target was tried. */
     | "budget_exhausted";
-  statusCode?: number; durationMs: number;
+  statusCode?: number; durationMs: number; retries?: number;
 };
 /** Plan P5-1: one unified-API request as the Router executed it. */
 export type ModelRouteTrafficPhase = "routing" | "streaming" | "complete" | "interrupted";
@@ -2311,6 +2312,23 @@ export type RouterUpgradeTask = {
   idleWait?: RouterUpgradeIdleWait | null;
 };
 
+export type RouterRollback = {
+  state: "ready" | "incompatible" | "check_failed" | "missing";
+  version?: string;
+  commit?: string;
+  buildTime?: string;
+};
+
+export type BackupKind = "daily" | "manual" | "before-migration";
+export type DatabaseBackup = {
+  turso: boolean;
+  running: boolean;
+  directory: string;
+  keyFiles: string[];
+  failure: { at: number; kind: BackupKind; reason: "no_space" | "write_failed" | "check_failed" | "other" } | null;
+  files: { at: number; kind: BackupKind; bytes: number; path: string }[];
+};
+
 export type VersionResponse = {
   version: string;
   commit: string;
@@ -2318,6 +2336,7 @@ export type VersionResponse = {
   binaryPath: string;
   rollbackPath: string;
   rollbackAvailable: boolean;
+  rollback?: RouterRollback;
   uptimeSecs: number;
   service: {
     manager: "systemd" | "nohup";

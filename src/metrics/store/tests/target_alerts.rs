@@ -49,6 +49,7 @@ async fn tick(store: &AlertStore, now: i64, snapshot: &LlmMetricsSnapshot) -> Ve
         None,
         &Default::default(),
         Default::default(),
+        Ok(None),
     );
     store
         .reconcile_samples(

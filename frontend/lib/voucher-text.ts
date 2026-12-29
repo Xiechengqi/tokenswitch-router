@@ -3,8 +3,10 @@
 
 export type VoucherText = (en: string, zh: string) => string;
 
-export function voucherDecisionWait(role: "buyer" | "seller", dueAt: string, t: VoucherText) {
+export function voucherDecisionWait(role: "buyer" | "seller", dueAt: string, t: VoucherText, reversal = false) {
   const time = new Date(dueAt).toLocaleString();
+  if (reversal) return t(`The buyer hasn't replied. You can confirm the reversal after ${time}.`,
+    `买家还没回应，${time} 后才能确认撤回。`);
   return role === "seller"
     ? t(`The seller hasn't replied. You can award the vouchers to the buyer after ${time}.`, `卖家还没回应，${time} 后才能判给买家。`)
     : t(`The buyer hasn't replied. You can return the vouchers or confirm false payment after ${time}.`, `买家还没回应，${time} 后才能归还卖家或判定虚假付款。`);

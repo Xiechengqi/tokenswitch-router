@@ -3,7 +3,7 @@ import test from "node:test";
 import { messages } from "./i18n-all";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, shareTrialAction, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { canMarkNotificationRead, clientLeaseActions, localizedNotice, markNotificationRead, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import sellerNotices from "./seller-notices.test.json";
 
@@ -46,6 +46,7 @@ test("owner decisions use the bilingual snapshot and the open alert's dashboard 
       assert.equal(notificationHref({ ...notice, payload: { ...payload, actionPath: path } }), incident);
     }
     assert.equal(notificationHref({ ...notice, payload: { ...payload, kind: "host_disk_pressure" } }), incident);
+    assert.equal(notificationHref({ ...notice, payload: { ...payload, kind: "database_backup_stale" } }), "/operations/?section=service");
   }
 });
 
@@ -294,6 +295,57 @@ test("notification center validates the envelope and isolates malformed events",
   }
 });
 
+test("only a new unread ID starts a keepalive POST and the receipt supplies the count", async context => {
+  const now = "2026-10-28T00:01:00Z";
+  const readAt = "2026-10-28T00:01:01Z";
+  const post = context.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "/v1/notifications/market%3A1/read");
+    assert.equal(init.method, "POST");
+    assert.equal(init.keepalive, true);
+    assert.equal(init.body, "{}");
+    return Response.json({ readAt, unread: 5 });
+  });
+  const pending = new Set(["market:other"]);
+  assert.equal(canMarkNotificationRead({ ...item, readAt }, pending), false);
+  assert.equal(canMarkNotificationRead(item, pending), true);
+  pending.add(item.id);
+  const request = markNotificationRead(item.id, undefined, true);
+  assert.equal(canMarkNotificationRead(item, pending), false);
+  const optimistic = updateNotificationRead(notificationFeed({ items: [item], unread: 4 }), item.id, now);
+  assert.equal(optimistic.items[0].readAt, now);
+  assert.equal(optimistic.unread, 3);
+  const result = await request;
+  assert.equal(post.mock.callCount(), 1);
+  const confirmed = updateNotificationRead(optimistic, item.id, result.readAt, result.unread);
+  assert.equal(confirmed.unread, 5);
+  assert.equal(confirmed.items[0].readAt, readAt);
+  assert.equal(canMarkNotificationRead(confirmed.items[0], new Set()), false);
+});
+
+test("a failed link read restores only that row while another read succeeds", async context => {
+  const now = "2026-10-28T00:01:00Z";
+  const other = { ...item, id: "market:2" };
+  const page = notificationFeed({ items: [item, other], unread: 2, nextCursor: "older", readThrough: "snapshot" });
+  context.mock.method(globalThis, "fetch", async () => Response.json({}, { status: 503 }));
+  const first = updateNotificationRead(page, item.id, now);
+  const both = updateNotificationRead(first, other.id, now);
+  assert.equal(both.unread, 0);
+  await assert.rejects(markNotificationRead(item.id, undefined, true));
+  const restored = updateNotificationRead(both, item.id, null);
+  assert.deepEqual(restored, { ...page, items: [item, { ...other, readAt: now }], unread: 1 });
+  assert.equal(canMarkNotificationRead(restored.items[0], new Set()), true);
+  assert.equal(updateNotificationRead(restored, other.id, now).unread, 1);
+});
+
+test("reconciling overlapping reads keeps paged rows and uses the fresh count and boundary", () => {
+  const old = { ...item, id: "market:older", createdAt: "2026-10-27T00:00:00Z" };
+  const recent = { ...item, id: "market:newer", createdAt: "2026-10-29T00:00:00Z" };
+  const current = notificationFeed({ items: [item, old], unread: 4, nextCursor: "older", readThrough: "first" });
+  const read = { ...item, readAt: "2026-10-29T01:00:00Z" };
+  const page = notificationFeed({ items: [recent, read], unread: 3, nextCursor: "middle", readThrough: "second" });
+  assert.deepEqual(reconcileNotificationPage(current, page), { ...page, items: [recent, read, old], nextCursor: "older" });
+});
+
 test("notification center labels cover every category and known new kind in both locales", () => {
   for (const category of ["wallet", "service", "client", "system"] as const) {
     for (const locale of ["en", "zh-CN"] as const) assert.ok(messages[locale][`notificationCenter.category.${category}`]);
@@ -345,6 +397,11 @@ test("voucher notices tell each party and the handler what happened in both lang
     ["disputed", "buyer", "卖家对付款有异议", "The seller disputes your payment"],
     ["disputed", "seller", "买家说已付款，请查收款账户", "The buyer reports payment"],
     ["disputed", "handler", "卡密订单有新争议", "New voucher dispute"],
+    ["reversed", "buyer", "卖家报告付款被撤回", "The seller reported a payment reversal"],
+    ["reversed", "handler", "付款撤回待核对", "Payment reversal under review"],
+    ["reversalConfirmed", "buyer seller", "已确认付款撤回", "Payment reversal confirmed"],
+    ["reversalDismissed", "buyer seller", "未认定付款撤回", "Payment reversal dismissed"],
+    ["reversalSettled", "buyer seller", "款已补回", "Replacement payment received"],
     ["escalated", "buyer", "卖家逾期没处理，已转给处理人", "The seller missed the deadline"],
     ["escalated", "seller", "逾期未交卡，已转入争议", "Overdue delivery escalated"],
     ["escalated", "handler", "逾期未交卡，争议待处理", "Overdue voucher delivery needs review"],
@@ -618,6 +675,33 @@ test("usage notices open the affected subscription or the seller's listings", ()
   assert.equal(notificationHref(notice), "/share-market/?view=mine&daily=s%2F1&adjust=usage");
   assert.equal(notificationHref({ ...notice, payload: { tokenMarket: true } }), "/token-market/?view=selling");
   assert.equal(notificationHref({ ...notice, payload: { role: "provider", shareId: "sh" } }), "/share-market/?view=selling&focus=sh");
+});
+
+test("daily seller notices focus the listing and the subscription independently", () => {
+  const base = { ...item, category: "service" as const, objectKind: "share_daily", objectId: "sub/1&x=2" };
+  const payload = { role: "provider", shareId: "share/1?x=#文", subscriptionId: base.objectId, stage: "refund" };
+  for (const eventKind of ["share_daily_sold", "share_daily_ended", "share_daily_claim"]) {
+    const entry = { ...base, eventKind, payload };
+    assert.equal(notificationHref(entry), "/share-market/?view=selling&focus=share%2F1%3Fx%3D%23%E6%96%87&buyer=sub%2F1%26x%3D2");
+    assert.equal(notificationHref({ ...entry, payload: { ...payload, shareId: undefined } }), "/share-market/?view=selling");
+  }
+  for (const eventKind of ["share_daily_started", "share_daily_ended", "share_daily_claim"]) {
+    assert.equal(notificationHref({ ...base, eventKind, payload: { ...payload, role: "buyer" } }),
+      "/share-market/?view=mine&daily=sub%2F1%26x%3D2");
+  }
+  for (const stage of ["opened", "reminder"]) {
+    assert.equal(notificationHref({ ...base, eventKind: "share_daily_claim", payload: { ...payload, stage, claimId: "c/1" } }),
+      "/share-market/?view=selling&claim=c%2F1");
+  }
+});
+
+test("both sides of a Share sale use the localized bell copy", () => {
+  for (const eventKind of ["share_daily_sold", "share_daily_started"]) {
+    const payload = { titleZh: "加量已生效", title: "Quota increase is active", summaryZh: "加到每天 $35，已扣 $3.08。", summaryEn: "Increased to $35 a day. You were charged $3.08." };
+    const entry: UserNotification = { ...item, category: "service", eventKind, payload };
+    assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(entry, "en"), { title: payload.title, summary: payload.summaryEn });
+  }
 });
 
 test("claim notices link to the exact seller row or buyer order", () => {

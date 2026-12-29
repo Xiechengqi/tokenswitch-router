@@ -14,12 +14,13 @@ use tokio::{sync::watch, task::JoinHandle, time::sleep};
 use tracing::{error, warn};
 
 pub const METRICS: &str = "metrics collector";
+pub const BACKUPS: &str = "database backup";
 pub const ALERTING: &str = "operator alerting";
 const STABLE_SECS: i64 = 600;
 const WINDOW: i64 = 1800;
 
 pub fn auto_restart(name: &str) -> bool {
-    matches!(name, METRICS | ALERTING)
+    matches!(name, METRICS | ALERTING | BACKUPS)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -398,8 +399,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_alerting_and_metrics_restart_and_clear_after_ten_stable_minutes() {
-        for name in [METRICS, ALERTING] {
+    async fn supervised_tasks_restart_and_clear_after_ten_stable_minutes() {
+        for name in [METRICS, ALERTING, BACKUPS] {
             let health = Arc::new(RunHealth::default());
             let calls = Arc::new(AtomicUsize::new(0));
             let seen = calls.clone();

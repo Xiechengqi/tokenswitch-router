@@ -147,7 +147,7 @@ fn normalized_parent(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     fs::File::open(path)
         .and_then(|directory| directory.sync_all())

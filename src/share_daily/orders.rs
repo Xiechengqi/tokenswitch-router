@@ -941,7 +941,7 @@ pub(super) fn activate(c: &Connection, s: &Sub, lot: &Lot, ts: i64) -> Result<()
         ts,
     )?;
     let detail = json!({"dailyUsd": if lot.expand { s.current + lot.daily } else { lot.daily },
-        "expanded": lot.expand, "days": days, "amountUnits": units(amount)});
+        "expanded": lot.expand, "renewed": s.status == "renewing", "days": days, "amountUnits": units(amount)});
     notify(
         c,
         "buyer",

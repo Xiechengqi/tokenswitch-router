@@ -133,18 +133,18 @@ pub(super) fn notice_current_tx(
             params![item.recipient_user_id,item.payload.get("digestVersion").and_then(Value::as_i64)],|r|r.get(0))
             .map_err(db_error("recheck service status digest")),
         "voucher_order_updated" => conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM market_voucher_orders o JOIN users u ON u.id=?2
+            &format!("SELECT EXISTS(SELECT 1 FROM market_voucher_orders o JOIN users u ON u.id=?2
              WHERE o.id=?1 AND o.state=?3 AND u.status='active' AND u.email_verified_at IS NOT NULL
                AND ((?5='buyer' AND o.buyer=u.id) OR (?5='seller' AND o.seller=u.id)
                     OR (?5='handler' AND u.id NOT IN(o.buyer,o.seller)
-                        AND (o.state='disputed' OR o.late_state='open' OR ?6='appealed')
+                        AND (o.state='disputed' OR o.late_state='open' OR ?6='appealed'
+                            OR (o.state='delivered' AND ?6 IN ('reversed','note')))
                         AND EXISTS(SELECT 1 FROM market_voucher_dispute_handlers h WHERE h.user_id=u.id AND h.enabled=1)))
-               AND (?6!='asked' OR (?5 IN ('buyer','seller') AND (o.state='disputed' OR o.late_state='open')))
-               AND (?6 NOT IN ('appealed','upheld') OR (o.state='returned' AND o.version=?7
-                   AND EXISTS(SELECT 1 FROM market_financial_risk_events e
-                       WHERE e.kind='c2c_false_payment' AND e.object_id=o.id AND e.subject_id=o.buyer
-                       AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r
-                           WHERE r.kind='c2c_false_payment_cleared' AND r.object_id=e.id))))
+               AND (?6!='asked' OR (?5 IN ('buyer','seller') AND (o.state IN ('disputed','delivered') OR o.late_state='open')))
+               AND (?6 NOT IN ('reversed','reversalConfirmed','reversalDismissed','reversalSettled') OR o.state='delivered')
+               AND (o.state!='delivered' OR CASE WHEN ?6 IN ('reversed','asked','note')
+                    THEN {} IS NOT NULL ELSE o.version=?7 END)
+               AND (?6 NOT IN ('appealed','upheld') OR (o.version=?7 AND {} IS NOT NULL))
                AND (?6!='reminder' OR (o.state='paid' AND ?5='seller'))
                AND (?6!='overdue' OR (o.state='paid' AND ?5 IN ('buyer','seller')))
                AND (?6!='withdrawn' OR (o.state='cancelled' AND ?5='seller' AND o.late_state IS NULL))
@@ -156,6 +156,7 @@ pub(super) fn notice_current_tx(
                AND (?6 NOT IN('late','lateClosed') OR o.late_state=CASE WHEN ?6='late' THEN 'open' ELSE 'closed' END)
                AND (?6 NOT IN('falsePayment','clearRestriction') OR o.version=?7)
                AND (o.state!='awaiting_payment' OR julianday(o.deadline)>julianday(?4)))",
+                crate::market_vouchers::open_reversal_sql("o.id"), crate::market_vouchers::restriction_sql()),
             params![field("orderId"), item.recipient_user_id, field("status"), time,
                 field("role"), field("action"), item.payload.get("version").and_then(Value::as_i64)],
             |row| row.get(0),

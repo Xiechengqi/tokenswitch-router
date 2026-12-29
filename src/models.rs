@@ -662,6 +662,8 @@ pub struct ModelRouteAttempt {
     pub reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u8>,
     pub duration_ms: u64,
 }
 
@@ -5197,6 +5199,9 @@ pub struct ShareView {
     /// For the Share's owner and Router admins only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subscription_usage: Vec<crate::subscription_usage::SubscriptionUsage>,
+    /// Active and renewing paid daily subscriptions, visible to the owner and admins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected_buyers: Option<i64>,
     pub installation_id: String,
     pub is_online: bool,
     pub route_state: String,

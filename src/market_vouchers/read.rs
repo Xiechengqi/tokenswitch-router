@@ -161,14 +161,26 @@ fn seller_record(c: &Connection, seller: &str, time: &str) -> Result<SellerRecor
     ).storage()
 }
 
+const BOUGHT: &str = "(SELECT count(*) FROM market_voucher_orders b
+    WHERE b.buyer=o.buyer AND b.state='delivered' AND b.delivered_at>=date(?2,'-90 days')
+    AND julianday(b.delivered_at) BETWEEN julianday(?2)-90 AND julianday(?2))";
+
+fn buyer_record(c: &Connection, id: &str, time: &str) -> Result<Value, AppError> {
+    c.query_row(&format!(
+        "SELECT CAST(MAX(0,COALESCE(julianday(?2)-julianday(u.created_at),0)) AS INTEGER),{BOUGHT},
+            (SELECT count(*) FROM market_financial_risk_events r
+             WHERE r.kind='{PAYMENT_REVERSED}' AND r.subject_id=o.buyer AND r.id={})
+         FROM market_voucher_orders o JOIN users u ON u.id=o.buyer WHERE o.id=?1",
+        open_reversal_sql("r.object_id")),params![id,time],|r| Ok(json!({
+            "ageDays":r.get::<_,i64>(0)?, "bought":r.get::<_,i64>(1)?, "openReversals":r.get::<_,i64>(2)?
+        }))).storage()
+}
+
 /// Only for the handler opening a single order. Start with the parties'
 /// indexed sales and risk records. A legacy risk row is not a voucher trade.
 fn party_history(c: &Connection, id: &str, time: &str) -> Result<Value, AppError> {
     let (seller, bought, unpaid, false_payments, awards) = c.query_row(
-        "SELECT o.seller,
-            (SELECT count(*) FROM market_voucher_orders b
-             WHERE b.buyer=o.buyer AND b.state='delivered' AND b.delivered_at>=date(?2,'-90 days')
-               AND julianday(b.delivered_at) BETWEEN julianday(?2)-90 AND julianday(?2)),
+        &format!("SELECT o.seller,{BOUGHT},
             (SELECT count(*) FROM market_financial_risk_events e
              JOIN market_voucher_orders b ON b.id=e.object_id AND b.buyer=e.subject_id
              WHERE e.subject_id=o.buyer AND e.kind=?3 AND e.created_at>=date(?2,'-1 day')
@@ -183,7 +195,7 @@ fn party_history(c: &Connection, id: &str, time: &str) -> Result<Value, AppError
              WHERE s.seller=o.seller AND s.state='delivered' AND s.id<>o.id
                AND EXISTS(SELECT 1 FROM market_voucher_events e WHERE e.object_kind='order' AND e.object_id=s.id
                    AND e.action='delivered' AND e.actor NOT IN (s.buyer,s.seller)))
-         FROM market_voucher_orders o WHERE o.id=?1",
+         FROM market_voucher_orders o WHERE o.id=?1"),
         params![id,time,trust::UNPAID_STRIKE,trust::FALSE_PAYMENT,trust::FALSE_PAYMENT_CLEARED],
         |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?, r.get::<_,i64>(3)?, r.get::<_,i64>(4)?)),
     ).storage()?;
@@ -217,12 +229,13 @@ fn order_fields(time: &str, owner: &str, admins: &str) -> String {
          'escalatesAt',strftime('%Y-%m-%dT%H:%M:%fZ',o.paid_at,'+{ESCALATION_MINUTES} minutes'),\
          'freeCancelUntil',strftime('%Y-%m-%dT%H:%M:%fZ',o.created_at,'+{free} minutes'),\
          'reference',{REFERENCE},'stage',CASE WHEN o.state='paid' AND {expired} THEN 'seller_overdue' \
-WHEN o.state='awaiting_payment' THEN 'awaiting_payment' WHEN o.state='paid' THEN 'seller_check' WHEN o.state='disputed' THEN 'handler' \
+WHEN o.state='awaiting_payment' THEN 'awaiting_payment' WHEN o.state='paid' THEN 'seller_check' WHEN o.state='disputed' OR (o.state='delivered' AND {reversal} IS NOT NULL) THEN 'handler' \
 WHEN o.late_state='open' THEN 'late_review' END,\
 'sellerOverdue',json(CASE WHEN {overdue} THEN 'true' ELSE 'false' END),\
 'releaseMinutes',CASE WHEN o.buyer=?1 AND o.state='paid' AND NOT ({expired}) THEN (WITH sales AS ({sales}),{RELEASE_MINUTES}) END,\
 'noResolver',json(CASE WHEN o.state='awaiting_payment' AND NOT {resolver} THEN 'true' ELSE 'false' END)",
         expired = check_expired_sql(time),
+        reversal = open_reversal_sql("o.id"),
         free = trust::FREE_CANCEL_MINUTES,
         overdue = overdue_order_sql(time),
         sales = sales_sql("o.seller", time),
@@ -732,21 +745,16 @@ pub(super) fn get(
             row.into_iter().next().ok_or_else(missing)
         }
         "orders" | "cases" => {
-            let access = if admin {
-                "1=1"
-            } else {
-                "(o.buyer=?1 OR o.seller=?1)"
-            };
             let access = if q.view == "cases" && admin {
-                HANDLER_CASE
+                handler_case()
+            } else if admin {
+                "1=1".into()
             } else {
-                access
+                "(o.buyer=?1 OR o.seller=?1)".into()
             };
             let mut fields = order_fields("?5", "?6", "?7");
             if admin {
-                fields.push_str(",'appealPending',json(CASE WHEN o.state='returned' AND
-                    (SELECT action FROM market_voucher_events WHERE object_kind='order' AND object_id=o.id
-                     ORDER BY id DESC LIMIT 1)='appealed' THEN 'true' ELSE 'false' END)");
+                fields.push_str(&format!(",'appealPending',json(CASE WHEN {} THEN 'true' ELSE 'false' END)",appeal_pending_sql()));
             }
             Ok(page(json_rows(
                 c,
@@ -763,10 +771,21 @@ pub(super) fn get(
             } else {
                 "(o.buyer=?1 OR o.seller=?1)"
             };
-            let payment_visible = "(o.state='awaiting_payment' AND julianday(o.deadline)>julianday(?3)) OR o.state IN('paid','disputed') OR o.late_state='open'";
-            let mut value=json_rows(c,&format!("SELECT json_object({},'instructions',CASE WHEN {payment_visible} THEN o.instructions END,'qr',CASE WHEN {payment_visible} THEN o.qr END) FROM market_voucher_orders o WHERE {access} AND o.id=?2",order_fields("?3","?4","?5")),params![user,q.id,time,resolvers.owner,resolvers.admins_json])?.into_iter().next().ok_or_else(missing)?;
+            let payment_visible = format!("(o.state='awaiting_payment' AND julianday(o.deadline)>julianday(?3))
+                OR o.state IN('paid','disputed') OR o.late_state='open'
+                OR (o.state='delivered' AND {} IS NOT NULL)",open_reversal_sql("o.id"));
+            let mut value=json_rows(c,&format!("SELECT json_object({},
+                'instructions',CASE WHEN {payment_visible} THEN o.instructions END,
+                'qr',CASE WHEN {payment_visible} THEN o.qr END,
+                'reversalDeadline',CASE WHEN o.seller=?1 AND o.state='delivered'
+                    AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events WHERE kind='{PAYMENT_REVERSED}' AND object_id=o.id)
+                    THEN strftime('%Y-%m-%dT%H:%M:%fZ',o.delivered_at,'+{} days') END)
+                FROM market_voucher_orders o WHERE {access} AND o.id=?2",order_fields("?3","?4","?5"), orders::REVERSAL_DAYS),params![user,q.id,time,resolvers.owner,resolvers.admins_json])?.into_iter().next().ok_or_else(missing)?;
             if !admin {
                 orders::reopen_preview(c, &q.id, resolvers, time, &mut value)?;
+                if value["role"]=="seller" {
+                    value["buyerRecord"]=buyer_record(c,&q.id,time)?;
+                }
                 if value["role"]=="buyer" && (value["sellerOverdue"]==true || value["state"]=="disputed") {
                     value["canBuyElsewhere"]=json!(can_buy_elsewhere(c,resolvers,user,&q.id,ip,time)?);
                 }
@@ -858,11 +877,29 @@ pub(super) fn get(
 
 // Include outstanding false-payment decisions so that another administrator
 // can review and correct a restriction after the underlying order is closed.
-const HANDLER_CASE: &str = "o.buyer!=?1 AND o.seller!=?1 AND (o.state='disputed' OR o.late_state='open' OR EXISTS(SELECT 1 FROM market_financial_risk_events e WHERE e.kind='c2c_false_payment' AND e.object_id=o.id AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events r WHERE r.kind='c2c_false_payment_cleared' AND r.object_id=e.id)))";
+fn handler_case() -> String {
+    format!(
+        "o.buyer!=?1 AND o.seller!=?1 AND (o.state='disputed' OR o.late_state='open'
+        OR (o.state='delivered' AND {} IS NOT NULL) OR {} IS NOT NULL)",
+        open_reversal_sql("o.id"),
+        restriction_sql()
+    )
+}
+
+pub(crate) fn appeal_pending_sql() -> String {
+    format!(
+        "CASE WHEN {} IS NOT NULL THEN
+        (SELECT action FROM market_voucher_events WHERE object_kind='order' AND object_id=o.id
+         ORDER BY id DESC LIMIT 1)='appealed' ELSE 0 END",
+        restriction_sql()
+    )
+}
+
 pub(super) fn handler_can_read(c: &Connection, user: &str, id: &str) -> Result<bool, AppError> {
     c.query_row(
         &format!(
-            "SELECT EXISTS(SELECT 1 FROM market_voucher_orders o WHERE {HANDLER_CASE} AND o.id=?2)"
+            "SELECT EXISTS(SELECT 1 FROM market_voucher_orders o WHERE {} AND o.id=?2)",
+            handler_case()
         ),
         params![user, id],
         |r| r.get(0),

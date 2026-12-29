@@ -20,7 +20,8 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 
 // Recipient and role checks apply to every operation, including cursor lookup,
 // unread counts and mark-all. The client cannot choose an audience or recipient.
-const VISIBLE: &str = "WITH visible AS (
+fn visible_sql(query: &str) -> String {
+    format!("WITH visible AS (
     SELECT 'market:' || id AS id,
         CASE WHEN event_kind IN ('client_price_increase','client_price_changed','client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
@@ -46,12 +47,17 @@ const VISIBLE: &str = "WITH visible AS (
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'overdue'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND ?1 IN (o.buyer,o.seller) AND o.state='paid'))
-        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'asked'
-            OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
-                AND ?1 IN (o.buyer,o.seller) AND (o.state='disputed' OR o.late_state='open')))
-        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'appealed'
-            OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
-                AND o.state='returned' AND o.version=json_extract(payload_json,'$.version')))
+        AND (event_kind!='voucher_order_updated' OR CASE
+            WHEN json_extract(payload_json,'$.action')='appealed' THEN
+                EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
+                    AND {} IS NOT NULL AND o.version=json_extract(payload_json,'$.version'))
+            WHEN json_extract(payload_json,'$.action') IN ('asked','reversed')
+                OR (json_extract(payload_json,'$.action')='note' AND json_extract(payload_json,'$.status')='delivered')
+            THEN EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
+                AND o.state=json_extract(payload_json,'$.status')
+                AND (json_extract(payload_json,'$.action')!='asked' OR ?1 IN (o.buyer,o.seller))
+                AND (o.state='disputed' OR o.late_state='open' OR (o.state='delivered' AND {} IS NOT NULL)))
+            ELSE 1 END)
     UNION ALL
     SELECT e.id,
         CASE WHEN e.event_kind = 'share_termination_updated' THEN 'service' ELSE e.category END AS category,
@@ -65,7 +71,8 @@ const VISIBLE: &str = "WITH visible AS (
            WHERE personal.id = json_extract(e.payload_json, '$.clientEventId')
              AND personal.scope = 'user' AND personal.recipient_email = ?2
        ))
-) ";
+) {query}", crate::market_vouchers::restriction_sql(), crate::market_vouchers::open_reversal_sql("o.id"))
+}
 
 fn db_error(context: &'static str) -> impl FnOnce(crate::db::Error) -> AppError {
     move |error| AppError::Internal(format!("{context} failed: {error}"))
@@ -131,7 +138,7 @@ struct ReadResult {
 
 fn position_tx(conn: &Connection, viewer: &Viewer<'_>, id: &str) -> Result<i64, AppError> {
     conn.query_row(
-        &format!("{VISIBLE} SELECT sort_at FROM visible WHERE id = ?4"),
+        &visible_sql("SELECT sort_at FROM visible WHERE id = ?4"),
         params![viewer.user_id, viewer.email, viewer.owner, id],
         |row| row.get(0),
     )
@@ -142,7 +149,7 @@ fn position_tx(conn: &Connection, viewer: &Viewer<'_>, id: &str) -> Result<i64, 
 
 fn unread_tx(conn: &Connection, viewer: &Viewer<'_>) -> Result<i64, AppError> {
     conn.query_row(
-        &format!("{VISIBLE} SELECT COUNT(*) FROM visible WHERE read_at IS NULL"),
+        &visible_sql("SELECT COUNT(*) FROM visible WHERE read_at IS NULL"),
         params![viewer.user_id, viewer.email, viewer.owner],
         |row| row.get(0),
     )
@@ -155,11 +162,18 @@ fn feed_tx(
     cursor: Option<&str>,
 ) -> Result<FeedPage, AppError> {
     let cursor_at = cursor.map(|id| position_tx(conn, viewer, id)).transpose()?;
-    let mut statement = conn.prepare(&format!(
-        "{VISIBLE} SELECT id, category, event_kind, object_kind, object_id, payload_json, read_at, sort_at
-         FROM visible WHERE (?4 IS NULL OR sort_at < ?4 OR (sort_at = ?4 AND id < ?5))
-         ORDER BY sort_at DESC, id DESC LIMIT {}", PAGE_SIZE + 1
-    )).map_err(db_error("prepare notification center"))?;
+    let mut statement = conn.prepare(&visible_sql(&format!(
+        ", page AS (
+            SELECT id, category, event_kind, object_kind, object_id, payload_json, read_at, sort_at
+            FROM visible WHERE (?4 IS NULL OR sort_at < ?4 OR (sort_at = ?4 AND id < ?5))
+            ORDER BY sort_at DESC, id DESC LIMIT {}
+         )
+         SELECT page.*, s.share_id, s.whole, CASE WHEN s.provider_user_id=?1 THEN s.buyer_email END
+         FROM page LEFT JOIN share_daily_subscriptions s
+           ON s.id=page.object_id AND s.kind='paid' AND page.object_kind='share_daily'
+           AND page.event_kind IN ('share_daily_sold','share_daily_started','share_daily_ended','share_daily_claim')
+         ORDER BY page.sort_at DESC, page.id DESC", PAGE_SIZE + 1
+    ))).map_err(db_error("prepare notification center"))?;
     let mut items = statement
         .query_map(
             params![
@@ -171,6 +185,22 @@ fn feed_tx(
             ],
             |row| {
                 let payload: String = row.get(5)?;
+                let mut payload: Value =
+                    serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+                // Only enrich the bell response. Delivery always reads the original outbox.
+                if let Some(share) = row.get::<_, Option<String>>(8)?
+                    && payload.is_object()
+                    && payload.get("items").is_none()
+                    && payload["trial"] != true
+                {
+                    payload["shareId"] = json!(share);
+                    payload["whole"] = json!(row.get::<_, bool>(9)?);
+                    if payload["role"] == "provider"
+                        && let Some(email) = row.get::<_, Option<String>>(10)?
+                    {
+                        payload["buyerEmail"] = json!(email);
+                    }
+                }
                 let millis: i64 = row.get(7)?;
                 Ok(NotificationView {
                     id: row.get(0)?,
@@ -178,7 +208,7 @@ fn feed_tx(
                     event_kind: row.get(2)?,
                     object_kind: row.get(3)?,
                     object_id: row.get(4)?,
-                    payload: serde_json::from_str(&payload).unwrap_or_else(|_| json!({})),
+                    payload,
                     read_at: row.get(6)?,
                     created_at: DateTime::from_timestamp_millis(millis)
                         .unwrap_or_default()
@@ -227,6 +257,10 @@ fn feed_tx(
             item.payload["orderId"] = json!(item.object_id);
         }
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || (matches!(
+                item.event_kind.as_str(),
+                "share_daily_sold" | "share_daily_started"
+            ) && item.payload["whole"].is_boolean())
             || (item.payload["role"].is_string()
                 && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
                     .is_some())
@@ -273,8 +307,10 @@ fn feed_tx(
         .flatten();
     let (market, event): (i64, i64) = conn
         .query_row(
-            &format!("{VISIBLE} SELECT COALESCE(MAX(CASE WHEN source = 'market' THEN source_rowid END), 0),
-                COALESCE(MAX(CASE WHEN source = 'event' THEN source_rowid END), 0) FROM visible"),
+            &visible_sql(
+                "SELECT COALESCE(MAX(CASE WHEN source = 'market' THEN source_rowid END), 0),
+                COALESCE(MAX(CASE WHEN source = 'event' THEN source_rowid END), 0) FROM visible",
+            ),
             params![viewer.user_id, viewer.email, viewer.owner],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -335,10 +371,10 @@ fn mark_read_tx(
         (id = ?4 OR (?4 = 'all' AND ((source = 'market' AND source_rowid <= ?5)
             OR (source = 'event' AND source_rowid <= ?6))))";
     conn.execute(
-        &format!(
-            "{VISIBLE} UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?7)
+        &visible_sql(&format!(
+            "UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?7)
         WHERE recipient_user_id = ?1 AND 'market:' || id IN ({targets})"
-        ),
+        )),
         params![
             viewer.user_id,
             viewer.email,
@@ -350,10 +386,22 @@ fn mark_read_tx(
         ],
     )
     .map_err(db_error("mark market notifications read"))?;
-    conn.execute(&format!("{VISIBLE} INSERT OR IGNORE INTO user_notification_reads (user_id, notification_id, read_at)
-        SELECT ?1, e.id, ?7 FROM user_notification_events e WHERE e.id IN ({targets})"),
-        params![viewer.user_id, viewer.email, viewer.owner, id, boundary.market, boundary.event, read_at])
-        .map_err(db_error("mark notification center events read"))?;
+    conn.execute(
+        &visible_sql(&format!(
+            "INSERT OR IGNORE INTO user_notification_reads (user_id, notification_id, read_at)
+        SELECT ?1, e.id, ?7 FROM user_notification_events e WHERE e.id IN ({targets})"
+        )),
+        params![
+            viewer.user_id,
+            viewer.email,
+            viewer.owner,
+            id,
+            boundary.market,
+            boundary.event,
+            read_at
+        ],
+    )
+    .map_err(db_error("mark notification center events read"))?;
     Ok(ReadResult {
         unread: unread_tx(conn, viewer)?,
         read_at,
@@ -564,8 +612,8 @@ pub(crate) fn client_event_tx(
     Ok(())
 }
 
-/// Cross-database alert mirroring is at-least-once. The transition ID is the
-/// idempotency key; only the firing/escalated/resolved transitions are exported.
+/// Cross-database alert mirroring is at-least-once. Replayed transitions must
+/// preserve reads made after the original export.
 pub(crate) async fn store_owner_alerts(
     store: &crate::store::AppStore,
     alerts: &[crate::alerting::models::InAppAlertEvent],
@@ -637,7 +685,7 @@ pub(crate) async fn store_owner_alerts(
         } else {
             "operator_alert_firing"
         };
-        tx.execute(
+        let changed = tx.execute(
             "INSERT INTO user_notification_events
             (id, scope, category, event_kind, object_kind, object_id, payload_json, created_at_ms)
             VALUES (?1, 'owner', 'system', ?2, 'incident', ?3, ?4, ?5)
@@ -657,9 +705,30 @@ pub(crate) async fn store_owner_alerts(
             ],
         )
         .map_err(db_error("enqueue Owner in-app notification"))?;
+        if changed > 0 && matches!(alert.transition.as_str(), "escalated" | "reopened") {
+            tx.execute(
+                "DELETE FROM user_notification_reads WHERE notification_id = ?1",
+                params![row_id],
+            )
+            .map_err(db_error("reset Owner notification read state"))?;
+        }
     }
     tx.commit()
         .map_err(db_error("commit Owner notification batch"))
+}
+
+#[cfg(test)]
+pub(crate) fn voucher_bell(c: &Connection, user: &str, id: &str, action: &str) -> bool {
+    let viewer = Viewer {
+        user_id: user,
+        email: "",
+        owner: false,
+    };
+    feed_tx(c, &viewer, None)
+        .unwrap()
+        .items
+        .iter()
+        .any(|n| n.object_id == id && n.payload["action"] == action)
 }
 
 #[cfg(test)]
@@ -695,6 +764,94 @@ mod tests {
             user_id: "owner",
             email: "owner@example.com",
             owner: true,
+        }
+    }
+
+    #[test]
+    fn daily_bell_adds_the_buyer_email_only_for_the_subscription_seller() {
+        let c = memory();
+        c.execute_batch("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+            app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+            VALUES('o','share','client','seller','seller@example.test','codex','codex_oauth',10,10,50,'closed',1,1);
+            INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+            provider_user_id,entitlement_id,status,whole,created_ms,updated_ms)
+            VALUES('s','paid','o','share','client','buyer','ben@example.test','seller','e','ended',1,1,1);").unwrap();
+        let seller = Viewer {
+            user_id: "seller",
+            email: "seller@example.test",
+            owner: false,
+        };
+        let send = |user, kind, id, key, mut p: Value| {
+            let role = if user == "buyer" { "buyer" } else { "provider" };
+            p["role"] = json!(role);
+            p["subscriptionId"] = json!(id);
+            let at = "2026-12-28T18:12:00Z";
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                role,
+                user,
+                kind,
+                "share_daily",
+                id,
+                key,
+                p,
+                at,
+            )
+            .unwrap();
+        };
+        let sale = json!({"dailyUsd":10,"amountUnits":"311040000"});
+        send("seller", "share_daily_sold", "s", "sale", sale.clone());
+        send("seller", "share_daily_ended", "s", "end", json!({}));
+        send(
+            "seller",
+            "share_daily_claim",
+            "s",
+            "claim",
+            json!({"stage":"refund"}),
+        );
+        send("buyer", "share_daily_started", "s", "start", sale.clone());
+        // A provider role in the payload is not proof of ownership.
+        send("owner", "share_daily_sold", "s", "other", sale);
+        let page = feed_tx(&c, &seller, None).unwrap();
+        assert_eq!(page.items.len(), 3);
+        for item in page.items {
+            assert_eq!(item.payload["shareId"], "share");
+            assert_eq!(item.payload["whole"], true);
+            assert_eq!(item.payload["buyerEmail"], "ben@example.test");
+            if item.event_kind == "share_daily_sold" {
+                assert_eq!(item.payload["summaryZh"], "整租。买家付了 $36.00。");
+            }
+        }
+        let page = feed_tx(&c, &buyer(), None).unwrap();
+        let p = &page.items[0].payload;
+        assert_eq!(p["shareId"], "share");
+        assert_eq!(p["summaryZh"], "整租，已扣 $36.00。");
+        assert!(p.get("buyerEmail").is_none());
+        assert!(
+            feed_tx(&c, &owner(), None).unwrap().items[0]
+                .payload
+                .get("buyerEmail")
+                .is_none()
+        );
+        assert!(!c.query_row("SELECT EXISTS(SELECT 1 FROM market_notification_outbox
+            WHERE payload_json LIKE '%ben@example.test%' OR json_type(payload_json,'$.shareId') IS NOT NULL)",
+            [], |r| r.get::<_, bool>(0)).unwrap());
+
+        for (id, key, payload) in [
+            ("missing", "gone", json!({})),
+            ("s", "trial", json!({"trial":true})),
+            ("s", "group", json!({"items":[]})),
+        ] {
+            send("seller", "share_daily_ended", id, key, payload);
+        }
+        let page = feed_tx(&c, &seller, None).unwrap();
+        assert_eq!(page.items.len(), 6);
+        for item in page.items.iter().filter(|i| {
+            i.object_id == "missing" || i.payload["trial"] == true || i.payload["items"].is_array()
+        }) {
+            for field in ["shareId", "whole", "buyerEmail"] {
+                assert!(item.payload.get(field).is_none());
+            }
         }
     }
 
@@ -1123,6 +1280,7 @@ mod tests {
         let conn = store.conn.lock().await;
         let feed = feed_tx(&conn, &owner(), None).unwrap();
         assert_eq!(feed.items.len(), 1, "firing + resolved fold into one entry");
+        assert_eq!(feed.unread, 1);
         assert_eq!(feed.items[0].event_kind, "operator_alert_resolved");
         assert_eq!(feed.items[0].payload["level"], "attention");
         assert!(
@@ -1132,6 +1290,163 @@ mod tests {
                 .contains("32%"),
             "summary renders translated facts"
         );
+    }
+
+    fn owner_transition(sequence: i64, state: &str) -> crate::alerting::models::InAppAlertEvent {
+        crate::alerting::models::InAppAlertEvent {
+            sequence,
+            id: format!("t{sequence}"),
+            incident_id: "incident".into(),
+            transition: state.into(),
+            severity: if state == "escalated" {
+                "critical"
+            } else {
+                "warning"
+            }
+            .into(),
+            title: "LLM request error rate".into(),
+            kind: "llm_error_rate".into(),
+            entity_kind: "router".into(),
+            entity_id: None,
+            details: json!({"ruleVersion": 2}),
+            occurred_at: 1_793_145_600 + sequence * 60,
+            related_user_event_id: None,
+        }
+    }
+
+    fn read_event(c: &Connection, user: &str, id: &str, at: &str) {
+        c.execute(
+            "INSERT INTO user_notification_reads(user_id, notification_id, read_at) VALUES (?1, ?2, ?3)",
+            params![user, id, at],
+        ).unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_alert_escalation_resets_all_readers_only_on_a_new_sequence() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let owners = [
+            owner(),
+            Viewer {
+                user_id: "backup",
+                email: "backup@example.com",
+                owner: true,
+            },
+        ];
+        let id = "alert-incident:incident";
+        store_owner_alerts(&store, &[owner_transition(1, "firing")])
+            .await
+            .unwrap();
+        {
+            let c = store.conn.lock().await;
+            for viewer in &owners {
+                read_event(&c, viewer.user_id, id, "2026-10-28T00:01:05Z");
+                assert_eq!(unread_tx(&c, viewer).unwrap(), 0);
+            }
+        }
+        let escalation = owner_transition(3, "escalated");
+        store_owner_alerts(&store, std::slice::from_ref(&escalation))
+            .await
+            .unwrap();
+        let read_at = "2026-10-28T00:03:05Z";
+        {
+            let c = store.conn.lock().await;
+            for viewer in &owners {
+                let page = feed_tx(&c, viewer, None).unwrap();
+                assert_eq!(page.items.len(), 1);
+                assert_eq!(page.unread, 1);
+                let item = &page.items[0];
+                assert_eq!(item.id, id);
+                assert!(item.read_at.is_none());
+                assert_eq!(item.payload["severity"], "critical");
+                assert_eq!(item.occurred_at, escalation.occurred_at);
+                read_event(&c, viewer.user_id, id, read_at);
+            }
+        }
+        let mut older = owner_transition(2, "escalated");
+        older.occurred_at = escalation.occurred_at + 60;
+        for replay in [escalation, older] {
+            store_owner_alerts(&store, &[replay]).await.unwrap();
+            let c = store.conn.lock().await;
+            for viewer in &owners {
+                let page = feed_tx(&c, viewer, None).unwrap();
+                assert_eq!(page.unread, 0);
+                assert_eq!(page.items[0].read_at.as_deref(), Some(read_at));
+                assert_eq!(page.items[0].payload["sequence"], 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_alert_reopening_resets_only_the_resolved_incident() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let id = "alert-incident:incident";
+        let read_at = "2026-10-28T00:01:05Z";
+        store_owner_alerts(&store, &[owner_transition(1, "firing")])
+            .await
+            .unwrap();
+        {
+            let c = store.conn.lock().await;
+            owner_event(&c, "alert-incident:other", 1_793_145_600_000);
+            personal(&c, "client:mine", owner().email, 1_793_145_600_000);
+            for event in [id, "alert-incident:other", "client:mine"] {
+                read_event(&c, owner().user_id, event, read_at);
+            }
+        }
+        store_owner_alerts(&store, &[owner_transition(2, "resolved")])
+            .await
+            .unwrap();
+        {
+            let c = store.conn.lock().await;
+            let page = feed_tx(&c, &owner(), None).unwrap();
+            assert_eq!(page.unread, 0);
+            assert_eq!(page.items[0].event_kind, "operator_alert_resolved");
+            assert_eq!(page.items[0].read_at.as_deref(), Some(read_at));
+        }
+        store_owner_alerts(&store, &[owner_transition(3, "reopened")])
+            .await
+            .unwrap();
+        let c = store.conn.lock().await;
+        let page = feed_tx(&c, &owner(), None).unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.unread, 1);
+        assert_eq!(page.items[0].id, id);
+        assert_eq!(page.items[0].payload["state"], "reopened");
+        assert!(page.items[0].read_at.is_none());
+        assert!(
+            page.items[1..]
+                .iter()
+                .all(|i| i.read_at.as_deref() == Some(read_at))
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_owner_batch_rolls_back_escalation_and_reads_together() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let firing = owner_transition(1, "firing");
+        store_owner_alerts(&store, std::slice::from_ref(&firing))
+            .await
+            .unwrap();
+        let read_at = "2026-10-28T00:01:05Z";
+        {
+            let c = store.conn.lock().await;
+            read_event(&c, owner().user_id, "alert-incident:incident", read_at);
+            c.execute_batch("CREATE TRIGGER reject_next_alert BEFORE INSERT ON user_notification_events
+                WHEN NEW.id = 'alert-incident:other' BEGIN SELECT RAISE(ABORT, 'test batch failure'); END;").unwrap();
+        }
+        let mut other = owner_transition(3, "firing");
+        other.incident_id = "other".into();
+        assert!(
+            store_owner_alerts(&store, &[owner_transition(2, "escalated"), other])
+                .await
+                .is_err()
+        );
+        let c = store.conn.lock().await;
+        let page = feed_tx(&c, &owner(), None).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.unread, 0);
+        assert_eq!(page.items[0].read_at.as_deref(), Some(read_at));
+        assert_eq!(page.items[0].payload["severity"], "warning");
+        assert_eq!(page.items[0].occurred_at, firing.occurred_at);
     }
 
     #[test]

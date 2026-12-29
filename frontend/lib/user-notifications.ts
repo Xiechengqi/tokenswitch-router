@@ -52,12 +52,39 @@ export async function getNotifications(cursor?: string) {
   )));
 }
 
-export async function markNotificationRead(id: string, through?: string) {
-  return parseJson<{ unread: number; readAt: string }>(await authFetch(
+export function canMarkNotificationRead(item: UserNotification, pending: ReadonlySet<string>) {
+  return !item.readAt && !pending.has(item.id);
+}
+
+/** After concurrent reads, keep the loaded tail if the fresh first page still joins it. */
+export function reconcileNotificationPage(current: NotificationFeed, page: NotificationFeed): NotificationFeed {
+  const last = page.items.at(-1)?.id;
+  const end = page.nextCursor ? current.items.findIndex(item => item.id === last) : -1;
+  if (end < 0) return page;
+  const older = current.items.slice(end + 1).filter(item => !page.items.some(row => row.id === item.id));
+  return { ...page, items: page.items.concat(older), nextCursor: current.nextCursor };
+}
+
+/** Optimistic change, confirmation or rollback of one row, preserving other in-flight reads. */
+export function updateNotificationRead(feed: NotificationFeed, id: string, readAt: string | null, unread?: number): NotificationFeed {
+  const item = feed.items.find(row => row.id === id);
+  if (!item) return feed;
+  const delta = Number(!readAt) - Number(!item.readAt);
+  return {
+    ...feed,
+    items: feed.items.map(row => row.id === id ? { ...row, readAt } : row),
+    unread: unread ?? Math.max(0, feed.unread + delta),
+  };
+}
+
+export async function markNotificationRead(id: string, through?: string, keepalive = false) {
+  const result = await parseJson<{ unread: number; readAt: string }>(await authFetch(
     `/v1/notifications/${encodeURIComponent(id)}/read`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ through }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ through }), keepalive,
     },
   ));
+  if (!Number.isSafeInteger(result?.unread) || result.unread < 0 || !result.readAt) throw new Error("Invalid notification receipt");
+  return result;
 }
 
 /** Settings name a type; the bell's own titles may hold values from one notice. */
@@ -106,7 +133,7 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   const [title, ...clauses] = lines;
   return {
     title: interpolate(title, { dueAt: facts.dueAt ?? "到期时" }),
-    summary: clauses.map(line => interpolate(line, facts)).filter(line => !line.includes("{")).join(lang === "en" ? ". " : p.action === "disputed" ? "。" : "，"),
+    summary: clauses.map(line => interpolate(line, facts)).filter(line => !line.includes("{")).join(lang === "en" ? ". " : p.action === "disputed" || p.action === "reversed" ? "。" : "，"),
   };
 }
 
@@ -137,7 +164,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     "contract_suspended", "contract_terminating_soon", "contract_resumed",
     "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
-    "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
+    "share_daily_sold", "share_daily_started", "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
     "topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed",
     "finance_hold", "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
@@ -206,6 +233,8 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
   if (item.category === "system" && item.objectKind === "incident"
+    && item.payload.kind === "database_backup_stale") return "/operations/?section=service";
+  if (item.category === "system" && item.objectKind === "incident"
     && (item.payload.kind === "router_entry_unreachable" || item.payload.kind === "router_database_stuck")) return "/metrics/?tab=router";
   if (["topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)
     || (item.eventKind === "topup_closed_unpaid" && item.payload.channel === "perpay")) {
@@ -258,6 +287,11 @@ export function notificationHref(item: UserNotification): string {
     if (Array.isArray(item.payload.items)) return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine");
     if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back" || item.eventKind === "share_daily_changed")) {
       return shareMarketHref({ workspace: "selling", shareId: item.objectId });
+    }
+    const { shareId } = item.payload;
+    if (item.payload.role === "provider" && typeof shareId === "string" && shareId &&
+        ["share_daily_sold", "share_daily_ended", "share_daily_claim"].includes(item.eventKind)) {
+      return shareMarketHref({ workspace: "selling", shareId }) + `&buyer=${encodeURIComponent(item.objectId)}`;
     }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
     if (hasQuotaFit(item)) return `${href}&adjust=fit`;

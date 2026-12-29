@@ -403,6 +403,86 @@ fn threshold_concurrent_holds_and_timeout() {
     wallet::reconcile_wallet_tx(&c, "b").unwrap();
 }
 #[test]
+fn model_faults_need_two_orders_and_longer_rests_need_two_buyers() {
+    let c = memory(500);
+    wallet::credit_verified_topup_tx(&c, "b2", "topup2", 500, "proof2", &time(T).unwrap()).unwrap();
+    let t = terms(&c);
+    let offers = [offer("p", "a")];
+    let turn = |buyer, effect, at| {
+        atomic(&c, |c| {
+            let id = pending_for(c, &t, at, buyer, MODEL)?;
+            let a = allocate_tx(c, &id, &offers, None, at, &any)?;
+            let success = effect == Effect::Success;
+            let reason = if success {
+                "completed"
+            } else {
+                "upstream_error"
+            };
+            c.execute(
+                "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+                params![a.id, at],
+            )?;
+            finish_tx(
+                c,
+                &a.id,
+                effect,
+                reason,
+                Some(if success { 200 } else { 500 }),
+                0,
+                at,
+            )?;
+            settle_tx(
+                c,
+                &id,
+                if success {
+                    complete(10)
+                } else {
+                    Outcome::Failed(reason)
+                },
+                at,
+            )?;
+            Ok(load(c, &offers[0], MODEL, at)?.until)
+        })
+        .unwrap()
+    };
+    assert_eq!(turn("b2", Effect::Model, T), 0);
+    assert_eq!(turn("b", Effect::Success, T + 1), 0);
+    assert_eq!(turn("b", Effect::Model, T + 2), 0);
+    let mut at = T + 3;
+    for _ in 0..3 {
+        assert_eq!(turn("b", Effect::Model, at), at + 60_000);
+        at += 60_000;
+    }
+    assert_eq!(turn("b2", Effect::Model, at), at + 600_000);
+    at += 600_000;
+    assert_eq!(turn("b", Effect::Success, at), 0);
+    assert_eq!(turn("b", Effect::Model, at + 1), 0);
+    assert_eq!(turn("b", Effect::Model, at + 2), at + 60_002);
+    assert_eq!(turn("b", Effect::Model, at + 60_002), at + 120_002);
+    at += 120_002;
+    assert_eq!(turn("b", Effect::Success, at), 0);
+    assert_eq!(turn("b2", Effect::Model, at + 1), 0);
+    assert_eq!(turn("b", Effect::Model, at + 2), at + 60_002);
+    assert_eq!(turn("b", Effect::Model, at + 60_002), at + 660_002);
+}
+
+#[test]
+fn model_hints_throttling_and_capacity_still_rest_immediately() {
+    let c = memory(500);
+    let t = terms(&c);
+    for (why, hint, delay) in [
+        ("upstream_error", T + 90_000, 90_000),
+        ("upstream_timeout", T + 1, 60_000),
+        ("model_throttled", 0, 60_000),
+        ("model_capacity", 0, 60_000),
+    ] {
+        let a = start(&c, &t, &[offer(why, why)], T).unwrap();
+        finish_tx(&c, &a.id, Effect::Model, why, Some(503), hint, T).unwrap();
+        assert_eq!(load(&c, &a.offer, MODEL, T).unwrap().until, T + delay);
+    }
+}
+
+#[test]
 fn independent_pool_fairness_and_probe_generations() {
     let c = memory(300);
     let t = terms(&c);
@@ -444,7 +524,7 @@ fn independent_pool_fairness_and_probe_generations() {
     end(&group[10], Effect::Success, T + 60002);
     assert_eq!(
         load(&c, &os[0], MODEL, T + 60003).unwrap().until,
-        T + 660001
+        T + 120001
     );
     assert_eq!(load(&c, &os[0], "other", T + 60003).unwrap().until, 0);
     let b = start(&c, &t, os, T + 660001).unwrap();
@@ -1938,21 +2018,243 @@ fn cross_model_occupancy_protects_the_last_slot() {
 }
 
 fn pending(c: &Connection, t: &pricing::Terms, now: i64) -> Result<String> {
+    pending_for(c, t, now, "b", MODEL)
+}
+
+fn pending_for(
+    c: &Connection,
+    t: &pricing::Terms,
+    now: i64,
+    buyer: &str,
+    model: &str,
+) -> Result<String> {
     begin_tx(
         c,
         &Purchase {
             api: Api::Responses,
-            buyer: "b",
+            buyer,
             key: "web",
             idem: &Uuid::new_v4().to_string(),
             hash: "hash",
-            model: MODEL,
+            model,
             terms: t,
             deadline: now + 600000,
             bounds: BOUNDS,
         },
         now,
     )
+}
+
+pub(super) fn queue_admit(
+    c: &Connection,
+    model: &str,
+    offers: &[Offer],
+    at: i64,
+) -> Result<Attempt> {
+    let t = terms(c);
+    atomic(c, |c| {
+        let order = pending_for(c, &t, at, "b", model)?;
+        let a = select_tx(
+            c,
+            &order,
+            offers,
+            None,
+            at,
+            Options {
+                may_wait: true,
+                ..Default::default()
+            },
+            &any,
+        )?;
+        c.execute(
+            "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+            params![a.id, at],
+        )?;
+        evidence::create(c, &order)?;
+        Ok(a)
+    })
+}
+
+pub(super) fn recovery_order(c: &Connection, model: &str) -> Attempt {
+    let offers = [offer("p", "s")];
+    let ts = now() - 60_000;
+    let a = queue_admit(c, model, &offers, ts).unwrap();
+    assert!(!a.recovering);
+    finish_tx(c, &a.id, Effect::Model, "model_capacity", Some(503), 0, ts).unwrap();
+    settle_tx(c, &a.order, Outcome::Failed("model_capacity"), ts).unwrap();
+    let a = queue_admit(c, model, &offers, ts + 60_000).unwrap();
+    assert!(a.recovering);
+    a
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_verification_keeps_one_order_and_wakes_waiters_when_it_finishes() {
+    use futures_util::FutureExt;
+    let c = memory(500);
+    let model = "first-verification-queue";
+    let mut offers = [offer("p", "s")];
+    offers[0].unconfirmed = true;
+    let admit = || queue_admit(&c, model, &offers, T);
+    let a = admit().unwrap();
+    assert!(!a.recovering);
+    let error = admit().unwrap_err();
+    assert_eq!(inference::refusal_reason(&error), "market_busy");
+    let AppError::Coded { details, .. } = error else {
+        panic!()
+    };
+    assert_eq!(details, json!({"reason":"busy","retryAfterSeconds":5}));
+    let stop = Default::default();
+    let mut ticket = queue::QUEUE.join(&stop, "b", model, 100_000).unwrap();
+    ticket.limit_probe_wait();
+    tokio::time::advance(std::time::Duration::from_secs(20)).await;
+    assert!(!ticket.wait().await);
+    drop(ticket);
+    let disconnected = queue::QUEUE.join(&stop, "b", model, 100_000).unwrap();
+    assert_eq!(disconnected.wait().now_or_never(), None);
+    drop(disconnected);
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+        MINIMUM
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM token_market_orders", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(load(&c, &offers[0], model, T).unwrap().total, 1);
+    release_tx(&c, &a.id, T + 1, "completed", Some("verifying"), Some(200)).unwrap();
+    assert_eq!(
+        inference::refusal_reason(&admit().unwrap_err()),
+        "market_busy"
+    );
+    let ticket = queue::QUEUE.join(&stop, "b", model, 100_000).unwrap();
+    assert_eq!(ticket.wait().now_or_never(), None);
+    atomic(&c, |c| {
+        finish_tx(c, &a.id, Effect::Success, "completed", Some(200), 0, T + 2)
+    })
+    .unwrap();
+    assert_eq!(ticket.wait().now_or_never(), Some(true));
+    admit().unwrap();
+}
+
+#[test]
+fn an_older_success_keeps_the_rate_limit_a_newer_probe_met() {
+    let c = memory(500);
+    let model = "limited-probe";
+    let first = recovery_order(&c, model);
+    let ts = now();
+    assert!(yield_probe(&c, &first).unwrap());
+    assert!(!yield_probe(&c, &first).unwrap());
+    let next = queue_admit(&c, model, std::slice::from_ref(&first.offer), ts).unwrap();
+    let until = ts + 300_000;
+    for (id, effect, why, http, hint) in [
+        (&next.id, Effect::Throttled, "model_throttled", 429, until),
+        (&first.id, Effect::Success, "completed", 200, 0),
+    ] {
+        finish_tx(&c, id, effect, why, Some(http), hint, ts + 1).unwrap();
+        let load = load(&c, &first.offer, model, ts + 2).unwrap();
+        assert_eq!(
+            (load.until, load.reason.as_deref()),
+            (until, Some("model_throttled"))
+        );
+    }
+    let third = queue_admit(&c, model, std::slice::from_ref(&first.offer), until).unwrap();
+    assert!(!third.recovering, "the success still cleared the failures");
+}
+
+#[test]
+fn an_answer_waiting_for_its_receipt_already_separates_two_failures() {
+    let c = memory(500);
+    wallet::credit_verified_topup_tx(&c, "b2", "topup2", 500, "proof2", &time(T).unwrap()).unwrap();
+    let t = terms(&c);
+    let ready = offer("p", "s");
+    let only = std::slice::from_ref(&ready);
+    for receipt_first in [true, false] {
+        let model = if receipt_first { "receipt" } else { "again" };
+        let begin = |buyer, at| {
+            atomic(&c, |c| {
+                let id = pending_for(c, &t, at, buyer, model)?;
+                let a = allocate_tx(c, &id, only, None, at, &any)?;
+                c.execute(
+                    "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+                    params![a.id, at],
+                )?;
+                Ok(a)
+            })
+            .unwrap()
+        };
+        let fail = |buyer, at| {
+            let a = begin(buyer, at);
+            finish_tx(&c, &a.id, Effect::Model, "upstream_error", Some(500), 0, at).unwrap();
+            settle_tx(&c, &a.order, Outcome::Failed("upstream_error"), at).unwrap();
+            load(&c, &ready, model, at).unwrap().until
+        };
+        let answer = |buyer, at| {
+            let a = begin(buyer, at);
+            yield_probe(&c, &a).unwrap();
+            release_tx(&c, &a.id, at, "completed", Some("verifying"), Some(200)).unwrap();
+            a
+        };
+        assert_eq!(fail("b2", T), 0);
+        answer("b", T + 1);
+        assert_eq!(fail("b2", T + 2), 0, "not two in a row");
+        assert_eq!(fail("b2", T + 3), T + 60_003);
+        let at = T + 60_003;
+        let a = answer("b", at);
+        assert_eq!(fail("b", at + 1), 0, "it had recovered");
+        if !receipt_first {
+            assert_eq!(fail("b2", at + 2), at + 60_002, "a new first rest");
+            continue;
+        }
+        finish_tx(
+            &c,
+            &a.id,
+            Effect::Success,
+            "completed",
+            Some(200),
+            0,
+            at + 2,
+        )
+        .unwrap();
+        settle_tx(&c, &a.order, complete(10), at + 2).unwrap();
+        assert_eq!(fail("b2", at + 3), 0);
+        assert_eq!(fail("b", at + 4), at + 60_004);
+    }
+}
+
+#[test]
+fn recovery_queues_only_without_a_ready_alternative() {
+    let c = memory(500);
+    let model = "recovery-queue";
+    let first = offer("p", "s");
+    let mut other = offer("q", "t");
+    other.coefficient_ppm *= 2;
+    let only = std::slice::from_ref(&first);
+    let a = queue_admit(&c, model, only, T).unwrap();
+    finish_tx(&c, &a.id, Effect::Model, "model_capacity", Some(503), 0, T).unwrap();
+    let cooling = queue_admit(&c, model, only, T + 1).unwrap_err();
+    assert_eq!(
+        inference::refusal_reason(&cooling),
+        "model_temporarily_unavailable"
+    );
+    queue_admit(&c, model, only, T + 60_000).unwrap();
+    assert_eq!(
+        load(&c, &first, model, T + 60_000)
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("probing")
+    );
+    let busy = queue_admit(&c, model, only, T + 60_000).unwrap_err();
+    assert_eq!(inference::refusal_reason(&busy), "market_busy");
+    assert_eq!(
+        queue_admit(&c, model, &[first, other], T + 60_000)
+            .unwrap()
+            .offer
+            .pool,
+        "q"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2089,7 +2391,7 @@ fn only_an_eligible_busy_offer_can_queue() {
     assert_eq!(reject(std::slice::from_ref(&o)), "market_busy");
     start(&c, &t, &[offer("p", "s")], T).unwrap();
     o.unconfirmed = true;
-    assert_eq!(reject(&[o]), "model_temporarily_unavailable");
+    assert_eq!(reject(&[o]), "market_busy");
 }
 
 #[test]
@@ -2362,6 +2664,7 @@ fn an_exhausted_window_reports_its_reset_and_never_queues() {
         panic!("expected timed refusal")
     };
     assert_eq!(details["retryAfterSeconds"], 7200);
+    assert_eq!(details["limited"], true);
     assert_eq!(load(&c, &o, MODEL, T + 7_200_000).unwrap().until, 0);
     assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
 }
@@ -2438,6 +2741,43 @@ fn batched_load_preserves_candidate_positions_at_scale() {
 }
 
 #[test]
+fn seller_failure_requires_an_ended_unpaid_order_and_a_known_upstream_fault() {
+    let c = memory(500);
+    let t = terms(&c);
+    let failed = |a: &Attempt| {
+        let AppError::Coded {
+            details, message, ..
+        } = inference::with_recovery_tx(&c, a, inactive(), T).unwrap()
+        else {
+            panic!()
+        };
+        assert!(!message.contains("token@test.net"));
+        assert_eq!(
+            message.contains("weren't charged"),
+            details["reason"] == "seller_failed"
+        );
+        details["reason"] == "seller_failed"
+    };
+    for (effect, reason, expected) in [
+        (Effect::Model, "upstream_error", true),
+        (Effect::Model, "incomplete_response", true),
+        (Effect::Suspect, "outcome_unknown", false),
+        (Effect::Neutral, "explicit_stop", false),
+        (Effect::Throttled, "model_throttled", false),
+    ] {
+        let a = start(&c, &t, &[offer(reason, reason)], T).unwrap();
+        finish_tx(&c, &a.id, effect, reason, Some(500), 0, T).unwrap();
+        assert!(!failed(&a));
+        settle_tx(&c, &a.order, Outcome::Failed(reason), T).unwrap();
+        assert_eq!(failed(&a), expected);
+    }
+    let a = start(&c, &t, &[offer("upstream_error", "upstream_error")], T).unwrap();
+    settle_tx(&c, &a.order, complete(1000), T).unwrap();
+    assert!(billed(&c, &a.order).1 > 0);
+    assert!(!failed(&a));
+}
+
+#[test]
 fn a_declined_order_preserves_an_earlier_pools_known_retry_window() {
     let c = memory(500);
     let t = terms(&c);
@@ -2462,7 +2802,10 @@ fn a_declined_order_preserves_an_earlier_pools_known_retry_window() {
         details["retryAfterSeconds"].as_i64()
     };
     assert_eq!(retry(inactive()), Some(7200));
-    assert_eq!(retry(unavailable_until(MODEL, Some(T + 2001), T)), Some(3));
+    assert_eq!(
+        retry(unavailable_until(MODEL, Some(T + 2001), T, false)),
+        Some(3)
+    );
     assert_eq!(retry(billing::require_price(Some(1), 2).unwrap_err()), None);
 }
 
@@ -2602,6 +2945,11 @@ fn independent_review_and_dismissal_are_atomic_and_replayable() {
 pub(super) fn strict_attempt(c: &Connection) -> Attempt {
     strict_attempt_bounded(c, BOUNDS)
 }
+pub(super) fn live_attempt(c: &Connection) -> Attempt {
+    let a = start(c, &terms(c), &[offer("pool", "share")], now()).unwrap();
+    evidence::create(c, &a.order).unwrap();
+    a
+}
 fn strict_attempt_bounded(c: &Connection, bounds: Bounds) -> Attempt {
     let a = start_bounded(c, "web", &terms(c), &[offer("pool", "share")], T, bounds).unwrap();
     evidence::create(c, &a.order).unwrap();
@@ -2616,7 +2964,7 @@ fn seal_output(c: &Connection, a: &Attempt, output: u64) {
     c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
     evidence::deliver(c, a, &obs, T + 100).unwrap();
 }
-fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
+pub(super) fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
     let f = json!({"state":"observed","truncated":false,"read":true,"tokens":ValueTokens{fresh_input:2000,cache_read:8000,output:n as u64,..Default::default()}});
     c.execute(
         "INSERT INTO token_market_evidence VALUES(?1,'client',?2,?3,?4) ON CONFLICT DO NOTHING",

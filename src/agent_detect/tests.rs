@@ -154,6 +154,56 @@ fn header_pairs_and_header_map_agree() {
     assert_eq!(from_map.agent, Some(AgentKey::Pi));
 }
 
+// Boundary cases derived from the official OpenCode 1.19.6 and 2.7.0
+// requests captured locally on 2026-12-29.
+#[test]
+fn opencode_version_and_parent_headers_keep_their_own_variants() {
+    let detect = |ua, extra: &[(&str, &str)]| {
+        let mut map = headers(extra);
+        map.insert("user-agent", HeaderValue::from_str(ua).unwrap());
+        map.insert(
+            "x-opencode-session-id",
+            HeaderValue::from_static("session-placeholder"),
+        );
+        detect_agent(Some("codex"), "/v1/responses", &map)
+    };
+    let ua = "opencode/1.19.6-beta.1";
+    let main = detect(ua, &[]);
+    assert_eq!(main.agent, Some(AgentKey::OpenCode));
+    assert_eq!(main.variant, None);
+    assert!(!main.conflict);
+    for name in ["x-parent-session-id", "x-opencode-parent-session-id"] {
+        let child = detect(ua, &[(name, "parent-placeholder")]);
+        assert_eq!(child.agent, Some(AgentKey::OpenCode));
+        assert_eq!(child.variant.as_deref(), Some("subagent"));
+        assert_eq!(
+            child.signals,
+            ["user-agent:opencode", "x-opencode-session-id", name]
+        );
+    }
+    let ua = "opencode/latest/2.7.0/cli";
+    let old_parent = ("x-parent-session-id", "parent-placeholder");
+    assert_eq!(detect(ua, &[old_parent]).variant.as_deref(), Some("cli"));
+    let child = detect(
+        ua,
+        &[
+            old_parent,
+            ("x-session-affinity", "affinity-placeholder"),
+            ("x-opencode-parent-session-id", "parent-placeholder"),
+        ],
+    );
+    assert_eq!(child.variant.as_deref(), Some("cli+subagent"));
+    assert_eq!(
+        child.signals,
+        [
+            "user-agent:opencode",
+            "x-opencode-session-id",
+            "x-session-affinity",
+            "x-opencode-parent-session-id"
+        ]
+    );
+}
+
 #[test]
 fn rules_never_read_values_outside_the_whitelist() {
     // Non-whitelisted headers are checked by presence only; a debug assertion
@@ -198,10 +248,17 @@ struct FixtureCase {
 #[serde(rename_all = "camelCase")]
 struct FixtureExpected {
     agent: Option<AgentKey>,
-    #[serde(default)]
-    variant: Option<String>,
+    #[serde(default, deserialize_with = "expected_variant")]
+    variant: Option<Option<String>>,
     #[serde(default)]
     conflict: Option<bool>,
+}
+
+// An omitted variant is unspecified. An explicit null requires no variant.
+fn expected_variant<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 fn fixture_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -270,7 +327,7 @@ fn fixtures_detect_the_expected_agent() {
                 covered.insert(agent);
             }
             if let Some(variant) = &case.expected.variant {
-                if detection.variant.as_ref() != Some(variant) {
+                if &detection.variant != variant {
                     failures.push(format!(
                         "{label}: variant {:?}, expected {variant:?}",
                         detection.variant

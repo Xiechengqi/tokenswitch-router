@@ -7,8 +7,38 @@ use axum::http::StatusCode;
 /// Risk-event kinds. The `c2c_` names are historical data identifiers kept
 /// so older strikes keep counting; `market_financial_risk_events` is immutable.
 pub(super) const UNPAID_STRIKE: &str = "c2c_unpaid";
-pub(super) const FALSE_PAYMENT: &str = "c2c_false_payment";
+pub(crate) const FALSE_PAYMENT: &str = "c2c_false_payment";
 pub(super) const FALSE_PAYMENT_CLEARED: &str = "c2c_false_payment_cleared";
+pub(crate) const PAYMENT_REVERSED: &str = "voucher_payment_reversed";
+pub(super) const REVERSAL_CLOSED: &str = "voucher_reversal_closed";
+
+/// The outstanding report's id, or NULL. Both lookups use (kind, object_id).
+pub(crate) fn open_reversal_sql(order_id: &str) -> String {
+    format!(
+        "(SELECT report.id FROM market_financial_risk_events report
+        WHERE report.kind='{PAYMENT_REVERSED}' AND report.object_id={order_id}
+        AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events closed
+            WHERE closed.kind='{REVERSAL_CLOSED}' AND closed.object_id=report.id))"
+    )
+}
+
+/// Active restriction for this order and buyer, including a confirmed reversal.
+pub(crate) fn restriction_sql() -> String {
+    format!(
+        "(SELECT strike.id FROM market_financial_risk_events strike
+        WHERE o.state IN ('returned','delivered') AND strike.kind='{FALSE_PAYMENT}'
+        AND strike.object_id=o.id AND strike.subject_id=o.buyer
+        AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events cleared
+            WHERE cleared.kind='{FALSE_PAYMENT_CLEARED}' AND cleared.object_id=strike.id))"
+    )
+}
+
+fn eligible_purchase_sql() -> String {
+    format!(
+        "p.buyer=u.id AND {} IS NULL",
+        open_reversal_sql("p.order_id")
+    )
+}
 
 /// Open orders that still reserve a buyer's exposure or a seller's custody.
 const OPEN: &str = "('awaiting_payment','paid','disputed')";
@@ -416,8 +446,8 @@ pub(super) fn buyer_allowance_tx(
     time: &str,
 ) -> Result<Allowance, AppError> {
     let restriction = restricted_tx(c, user, time)?;
-    let (age,trades,peers,volume):(f64,i64,i64,i64)=c.query_row("SELECT MAX(0,COALESCE(julianday(?2)-julianday(u.created_at),0)),COUNT(DISTINCT p.order_id),COUNT(DISTINCT p.seller),COALESCE(SUM(p.minor),0)
-        FROM users u LEFT JOIN market_voucher_redeemed_purchases p ON p.buyer=u.id WHERE u.id=?1 GROUP BY u.id",params![user,time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().storage()?.unwrap_or((0.0,0,0,0));
+    let (age,trades,peers,volume):(f64,i64,i64,i64)=c.query_row(&format!("SELECT MAX(0,COALESCE(julianday(?2)-julianday(u.created_at),0)),COUNT(DISTINCT p.order_id),COUNT(DISTINCT p.seller),COALESCE(SUM(p.minor),0)
+        FROM users u LEFT JOIN market_voucher_redeemed_purchases p ON {} WHERE u.id=?1 GROUP BY u.id",eligible_purchase_sql()),params![user,time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().storage()?.unwrap_or((0.0,0,0,0));
     let (per_order_minor, slots) = tier(age, volume, trades, peers);
     let (mut open_count,mut open_minor):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(face_minor*quantity),0) FROM market_voucher_orders WHERE buyer=?1 AND state IN {OPEN}"),params![user],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
     // Only the buyer's tier budget changes. A buyer dispute qualifies at the
@@ -488,7 +518,7 @@ pub(super) fn order_allowance_tx(
     if allowance.slots == 1 {
         let (new_count,new_minor):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(o.face_minor*o.quantity),0) FROM market_voucher_orders o WHERE o.seller=?1 AND o.state IN {OPEN} AND NOT EXISTS(
             SELECT 1 FROM users u WHERE u.id=o.buyer AND julianday(?2)-julianday(u.created_at)>=7 AND
-            EXISTS(SELECT 1 FROM market_voucher_redeemed_purchases p WHERE p.buyer=u.id GROUP BY p.buyer HAVING SUM(p.minor)>=50000 AND COUNT(DISTINCT p.order_id)>=3 AND COUNT(DISTINCT p.seller)>=2))"),params![seller,time],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
+            EXISTS(SELECT 1 FROM market_voucher_redeemed_purchases p WHERE {} GROUP BY p.buyer HAVING SUM(p.minor)>=50000 AND COUNT(DISTINCT p.order_id)>=3 AND COUNT(DISTINCT p.seller)>=2))",eligible_purchase_sql()),params![seller,time],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
         let posted = wallet_snapshot_tx(c, seller)?.posted_units;
         let cap = (crate::market_common::floor_minor_units(posted) / 4).clamp(10_000, 100_000);
         let room = if new_count >= 3 {

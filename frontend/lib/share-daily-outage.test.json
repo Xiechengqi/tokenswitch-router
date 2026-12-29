@@ -1,0 +1,28 @@
+[
+  {
+    "payload": { "role": "provider", "share": "studio", "reason": "authentication_failed", "affectedBuyers": 0 },
+    "zh": ["studio 停服：上游拒绝了这个账号", "恢复前没人能买，停的时间会算进公开的近 7 天可用率。登录或密钥可能已失效。在 Client 里重新登录或更换密钥，之后自动恢复。"],
+    "en": ["studio is down: Upstream sign-in failed", "No one can buy it until it recovers, and the downtime counts toward its public 7-day uptime. Your sign-in or API key may have expired. Sign in again or replace the API key in the Client. Service resumes automatically."]
+  },
+  {
+    "payload": { "role": "provider", "share": "studio", "reason": "authentication_failed", "affectedBuyers": 4 },
+    "zh": ["studio 停服：上游拒绝了这个账号", "4 位买家用不了。停服期间按时长退款，当天收入会减少。登录或密钥可能已失效。在 Client 里重新登录或更换密钥，之后自动恢复。"],
+    "en": ["studio is down: Upstream sign-in failed", "Buyers affected: 4. Refunds for downtime reduce that day's earnings. Your sign-in or API key may have expired. Sign in again or replace the API key in the Client. Service resumes automatically."]
+  },
+  {
+    "payload": { "role": "provider", "items": [
+      { "share": "first", "reason": "provider_disabled", "affectedBuyers": 0 },
+      { "share": "second", "reason": "provider_disabled", "affectedBuyers": 3 }
+    ] },
+    "zh": ["2 个 Share 停服：供应商已停用", "first（没有买家）、second（3 位买家）。停服期间按时长退款，当天收入会减少。在 Client 里启用绑定的供应商。"],
+    "en": ["2 Shares are down: Provider disabled", "first (no buyers), second (buyers affected: 3). Refunds for downtime reduce that day's earnings. Enable the linked provider in the Client."]
+  },
+  {
+    "payload": { "role": "provider", "items": [
+      { "share": "first", "reason": "provider_disabled", "affectedBuyers": 0 },
+      { "share": "second", "reason": "provider_disabled", "affectedBuyers": 0 }
+    ] },
+    "zh": ["2 个 Share 停服：供应商已停用", "first（没有买家）、second（没有买家）。恢复前没人能买，停的时间会算进公开的近 7 天可用率。在 Client 里启用绑定的供应商。"],
+    "en": ["2 Shares are down: Provider disabled", "first (no buyers), second (no buyers). No one can buy it until it recovers, and the downtime counts toward its public 7-day uptime. Enable the linked provider in the Client."]
+  }
+]

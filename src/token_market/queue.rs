@@ -95,6 +95,10 @@ impl Queue {
 }
 
 impl Ticket<'_> {
+    pub(super) fn limit_probe_wait(&mut self) {
+        self.until = self.until.min(Instant::now() + Duration::from_secs(20));
+    }
+
     pub(super) fn still_busy(&self) {
         let mut lines = self.queue.lines.lock().unwrap_or_else(|e| e.into_inner());
         let line = lines.get_mut(self.model).unwrap();

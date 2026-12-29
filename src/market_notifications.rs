@@ -1314,6 +1314,8 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
     let p = items.first().unwrap_or(payload);
     let seller = payload["role"] == "provider";
     let back = event == "share_daily_back";
+    let unsold = |v: &Value| v["affectedBuyers"] == 0;
+    let no_buyers = seller && !back && unsold(p) && items.iter().all(unsold);
     let template = &COPY[match (seller, back) {
         (true, false) => "providerDown",
         (true, true) => "providerBack",
@@ -1418,6 +1420,12 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
         {
             action = message;
         }
+        let no_buyers_detail = || {
+            COPY["providerNoBuyers"][lang]
+                .as_str()
+                .unwrap()
+                .replace("{action}", &action)
+        };
         if !items.is_empty() {
             let n = items.len();
             let mixed = !seller && !back && items.iter().any(|v| v["reason"] != p["reason"]);
@@ -1427,6 +1435,12 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
             let list = daily_list(items, zh, |v| {
                 let share = daily_share(v);
                 if seller && !back {
+                    if unsold(v) {
+                        return COPY["noBuyersItem"][lang]
+                            .as_str()
+                            .unwrap()
+                            .replace("{share}", share);
+                    }
                     let buyers = v["affectedBuyers"].as_u64().unwrap_or(0);
                     if zh {
                         format!("{share}（{buyers} 位买家）")
@@ -1490,6 +1504,20 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                     )
                 };
             }
+            if no_buyers {
+                let detail = no_buyers_detail();
+                return if zh {
+                    (
+                        format!("{n} 个 Share 停服：{label}"),
+                        format!("{list}。{detail}"),
+                    )
+                } else {
+                    (
+                        format!("{n} Shares are down: {label}"),
+                        format!("{list}. {detail}"),
+                    )
+                };
+            }
             return match (zh, seller) {
                 (true, true) => (
                     format!("{n} 个 Share 停服：{label}"),
@@ -1524,7 +1552,14 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 .replace("{reason}", &label)
                 .replace("{action}", &action)
         };
-        (fill(0), fill(1))
+        (
+            fill(0),
+            if no_buyers {
+                no_buyers_detail()
+            } else {
+                fill(1)
+            },
+        )
     };
     let (title_en, en) = localized("en");
     let (title_zh, zh) = localized("zh");

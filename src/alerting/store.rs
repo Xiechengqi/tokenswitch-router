@@ -2606,7 +2606,7 @@ fn supersede_stale_deliveries_tx(
     Ok(())
 }
 
-/// The page to act on for a public entry or an open market alert, else the alert itself.
+/// Prefer the relevant operations page when the incident has a direct action.
 /// The text and the Bark tap target both use it.
 fn alert_path(
     incident: &str,
@@ -2621,6 +2621,9 @@ fn alert_path(
         crate::entry_health::KIND | crate::database_watch::KIND
     ) {
         return "/metrics/?tab=router".into();
+    }
+    if kind == crate::database_backup::KIND {
+        return "/operations/?section=service".into();
     }
     crate::notification_kinds::market_alert_path(kind, transition, entity, id, facts)
         .unwrap_or_else(|| format!("/metrics/?tab=alerts&incident={incident}"))

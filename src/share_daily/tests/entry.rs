@@ -25,6 +25,31 @@ fn reason(c: &Connection, ts: i64) -> Option<String> {
 }
 
 #[test]
+fn inactive_limits_are_specific_but_offline_still_comes_first() {
+    let (c, _) = market();
+    let at = T + MINUTE_MS;
+    c.execute("UPDATE shares SET share_status='paused'", [])
+        .unwrap();
+    assert_eq!(reason(&c, at).as_deref(), Some("share_inactive"));
+    c.execute(
+        "UPDATE shares SET share_status='exhausted',token_limit=50,tokens_used=50",
+        [],
+    )
+    .unwrap();
+    assert_eq!(reason(&c, at).as_deref(), Some("share_tokens_exhausted"));
+    route(&c, at, "unhealthy", PUBLIC);
+    assert_eq!(reason(&c, at).as_deref(), Some("share_tokens_exhausted"));
+    c.execute(
+        "UPDATE shares SET share_status='expired',expires_at=?1,token_limit=-1",
+        params![time(at).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(reason(&c, at).as_deref(), Some("share_expired"));
+    route(&c, at, "unhealthy", "route_offline");
+    assert_eq!(reason(&c, at).as_deref(), Some(OFFLINE));
+}
+
+#[test]
 fn only_two_recent_verdicts_count_and_orders_use_the_same_reason() {
     let (c, id) = market();
     let at = T + MINUTE_MS;

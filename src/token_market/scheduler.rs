@@ -52,6 +52,8 @@ pub(super) struct Attempt {
     pub order: String,
     pub model: String,
     pub offer: Offer,
+    /// Only a recovery probe can yield its turn before verification.
+    pub recovering: bool,
     /// Input items written before this account took over the conversation.
     pub foreign_items: usize,
     confirmation: Option<Confirmation>,
@@ -437,7 +439,9 @@ pub(super) fn select_tx(
     let mut choices = Vec::new();
     let mut rejected = std::collections::BTreeMap::<&str, usize>::new();
     let mut retry = None;
+    let mut retry_limited = false;
     let mut busy_rate = None;
+    let mut probing = false;
     let mut over = None;
     let mut affordable_wait = false;
     // A failed first supplier can disappear before the replacement.
@@ -502,15 +506,20 @@ pub(super) fn select_tx(
         }
         affordable_wait |= load.busy || (0 < load.until && load.until < i64::MAX);
         if load.until > 0 {
-            if load.until < i64::MAX {
-                retry = Some(retry.map_or(load.until, |x: i64| x.min(load.until)))
+            if load.until < i64::MAX && retry.is_none_or(|t| load.until < t) {
+                retry = Some(load.until);
+                retry_limited = load.reason.as_deref().is_some_and(limited);
             }
             note(o, &load, rate, "cooldown");
             *rejected.entry("cooldown").or_default() += 1;
             continue;
         }
         if load.busy {
-            if load.reason.as_deref() != Some("probing") {
+            // A probe qualifies for the queue, never for a price or affinity
+            // wait when another seller could take this request now.
+            if load.reason.as_deref() == Some("probing") {
+                probing = true;
+            } else {
                 full_home |= at_home;
                 if tier == 0 {
                     full_member = Some(full_member.map_or(rate, |x: i64| x.min(rate)));
@@ -578,7 +587,8 @@ pub(super) fn select_tx(
     let settled = chosen.as_ref().is_some_and(|x| x.distance == 0);
     // Only an initial dispatch with no alternative may enter the longer
     // queue. Price, home, group and replacement waits stay on the short path.
-    if chosen.is_none() && used.is_empty() && busy_rate.is_some() {
+    let busy = probing || busy_rate.is_some();
+    if chosen.is_none() && used.is_empty() && busy {
         return Err(unavailable(&model, true));
     }
     if options.may_wait
@@ -610,10 +620,10 @@ pub(super) fn select_tx(
         if !affordable_wait && let Some(rate) = over {
             rates.check(rate)?;
         }
-        return Err(if busy_rate.is_some() {
+        return Err(if busy {
             unavailable(&model, true)
         } else {
-            unavailable_until(&model, retry, now)
+            unavailable_until(&model, retry, now, retry_limited)
         });
     };
     let sticky = distance == 0;
@@ -634,12 +644,13 @@ pub(super) fn select_tx(
         billing::quote_tx(c, order, &rates, offer.binding.supplier(), rate, now)?;
     group::touch(c, &buyer, offer, now)?;
     let id = Uuid::new_v4().to_string();
+    let first_check = offer.unconfirmed && load.circuits[0].generation == 0;
     for (i, scope) in scopes(&offer.pool, &model, offer.binding.api)
         .iter()
         .enumerate()
     {
         let gate = &load.circuits[i];
-        if gate.failures > 0 || (i == 0 && offer.unconfirmed && gate.generation == 0) {
+        if gate.failures > 0 || (i == 0 && first_check) {
             let claimed = c.execute(
                 "INSERT INTO token_market_circuits(scope,probe,touched_ms) VALUES(?1,?2,?3)
                 ON CONFLICT(scope) DO UPDATE SET probe=?2,touched_ms=?3
@@ -711,9 +722,19 @@ pub(super) fn select_tx(
         order: order.into(),
         model,
         offer: offer.clone(),
+        recovering: !first_check && load.circuits.iter().any(|gate| gate.failures > 0),
         foreign_items,
         confirmation,
     })
+}
+
+/// A single indexed write even when both gates were claimed. A newer
+/// generation cannot own this attempt's ID. Keep the physical slot and hold.
+pub(super) fn yield_probe(c: &Connection, a: &Attempt) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE token_market_circuits SET probe=NULL WHERE probe=?1",
+        params![a.id],
+    )? > 0)
 }
 
 /// Delivery can release a slot well before verification or settlement.
@@ -747,6 +768,91 @@ pub(super) fn release_tx(
     Ok(())
 }
 
+// Bound the scan on token_market_recent_quality before filtering by API.
+// Walk backwards from each actual trip (retry_at_ms), ignoring late results
+// for a generation that had already closed. Missing history cannot escalate.
+fn another_buyer_failed(
+    c: &Connection,
+    id: &str,
+    pool: &str,
+    model: &str,
+    api: Api,
+    gate: &Circuit,
+) -> Result<bool> {
+    let mut stmt = c.prepare(
+        "SELECT a.generation,a.effect,a.retry_at_ms IS NOT NULL,
+                o.buyer<>(SELECT buyer FROM token_market_orders WHERE id=
+                    (SELECT order_id FROM token_market_attempts WHERE id=?1))
+         FROM (SELECT seq,order_id,generation,effect,retry_at_ms,finished_ms,binding
+               FROM token_market_attempts WHERE pool=?2 AND model=?3 ORDER BY seq DESC LIMIT 64) a
+         JOIN token_market_orders o ON o.id=a.order_id
+         WHERE a.generation BETWEEN ?4 AND ?5 AND coalesce(a.binding->>'api','responses')=?6
+           AND a.effect IN ('model','suspect','success')
+         ORDER BY a.generation DESC,
+           CASE WHEN a.effect='success' THEN coalesce(o.settled_ms,a.finished_ms) ELSE a.finished_ms END DESC,
+           o.settlement_seq DESC,a.seq DESC")?;
+    let mut trip = None;
+    let rows = stmt.query_map(
+        params![
+            id,
+            pool,
+            model,
+            gate.generation - gate.failures,
+            gate.generation - 1,
+            api.id()
+        ],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        let (generation, effect, cooled, different) = row?;
+        if cooled {
+            trip = Some(generation);
+        }
+        if trip != Some(generation) {
+            continue;
+        }
+        if effect == "success" {
+            break;
+        }
+        if different && effect == "model" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Full answers of this generation still wait a few seconds for their receipt
+/// before they count as a success. Whether there is one, and whether it came
+/// after the last failure.
+fn answered(
+    c: &Connection,
+    id: &str,
+    pool: &str,
+    model: &str,
+    api: Api,
+    generation: i64,
+) -> Result<(bool, bool)> {
+    Ok(c.query_row(
+        "SELECT coalesce(max(finished_ms) FILTER (WHERE effect='verifying'),-1),
+                coalesce(max(finished_ms) FILTER (WHERE effect IN ('model','suspect') AND id<>?5),-1)
+         FROM (SELECT id,generation,effect,finished_ms,binding FROM token_market_attempts
+               WHERE pool=?1 AND model=?2 ORDER BY seq DESC LIMIT 64)
+         WHERE generation=?3 AND coalesce(binding->>'api','responses')=?4",
+        params![pool, model, generation, api.id(), id],
+        |r| {
+            let (answer, failure): (i64, i64) = (r.get(0)?, r.get(1)?);
+            Ok((answer >= 0, answer >= 0 && answer >= failure))
+        },
+    )?)
+}
+
 pub(super) fn finish_tx(
     c: &Connection,
     id: &str,
@@ -756,9 +862,9 @@ pub(super) fn finish_tx(
     retry_at: i64,
     now: i64,
 ) -> Result<()> {
-    let Some((pool, model, mg, ag,share,binding)) = c
+    let Some((pool, model, mg, ag,share,binding,verifying)) = c
         .query_row(
-            "SELECT pool,model,generation,account_generation,share_id,binding FROM token_market_attempts
+            "SELECT pool,model,generation,account_generation,share_id,binding,effect IS 'verifying' FROM token_market_attempts
         WHERE id=?1 AND (finished_ms IS NULL OR effect='verifying')",
             params![id],
             |r| {
@@ -766,7 +872,7 @@ pub(super) fn finish_tx(
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,
+                    r.get::<_, i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?,
                 ))
             },
         )
@@ -774,30 +880,48 @@ pub(super) fn finish_tx(
     else {
         return Ok(());
     };
-    let mut resume = load::rest(
-        c,
-        &share,
-        &decode(&binding)?,
-        &model,
-        effect,
-        reason,
-        now,
-        retry_at,
-    )?;
+    let binding: Binding = decode(&binding)?;
+    let mut resume = load::rest(c, &share, &binding, &model, effect, reason, now, retry_at)?;
     release_tx(c, id, now, reason, Some(effect.name()), http)?;
-    for (i, scope) in scopes(&pool, &model, decode::<Binding>(&binding)?.api)
-        .iter()
-        .enumerate()
-    {
+    // Required receipt failures arrive via verifying and still trip immediately.
+    let ordinary = effect == Effect::Model
+        && !verifying
+        && retry_at <= now
+        && !matches!(reason, "model_capacity" | "model_throttled");
+    let mut released_probe = false;
+    for (i, scope) in scopes(&pool, &model, binding.api).iter().enumerate() {
         let g = [mg, ag][i];
         let gate = circuit(c, scope)?;
         if gate.generation != g {
             continue;
         }
         let probing = gate.probe.as_deref() == Some(id);
+        // A peer may have claimed the next probe since our first output.
+        // The generation check above fences both the success and the failure.
+        let recovering = gate.failures > 0;
+        let recovered = effect == Effect::Success && (probing || recovering);
+        released_probe |= probing || (recovered && gate.probe.is_some());
+        let (answered, reset) = if i == 0
+            && (ordinary || effect == Effect::Suspect)
+            && (recovering || gate.suspects > 0)
+        {
+            answered(c, id, &pool, &model, binding.api, g)?
+        } else {
+            (false, false)
+        };
+        let suspects = if reset { 0 } else { gate.suspects };
+        let weight = if ordinary { SUSPECT_LIMIT - 1 } else { 1 };
         let fail = if i == 0 {
-            matches!(effect, Effect::Model | Effect::Denied)
-                || (effect == Effect::Suspect && (probing || gate.suspects + 1 >= SUSPECT_LIMIT))
+            match effect {
+                Effect::Model | Effect::Suspect => {
+                    (effect == Effect::Model && !ordinary)
+                        || (recovering && !answered)
+                        || (effect == Effect::Suspect && probing && !recovering)
+                        || suspects + weight >= SUSPECT_LIMIT
+                }
+                Effect::Denied => true,
+                _ => false,
+            }
         } else {
             effect == Effect::Account
         };
@@ -805,7 +929,15 @@ pub(super) fn finish_tx(
             // Nobody tells the Router that a seller signed in again, so a
             // refused account is tried at least every half hour.
             let most = if reason == "account_refused" { 2 } else { 5 };
-            let n = gate.failures.min(most) as usize;
+            let prior = if ordinary
+                && gate.failures > 0
+                && (answered || !another_buyer_failed(c, id, &pool, &model, binding.api, &gate)?)
+            {
+                0
+            } else {
+                gate.failures
+            };
+            let n = prior.min(most) as usize;
             let until = if effect == Effect::Denied {
                 i64::MAX
             } else {
@@ -813,15 +945,15 @@ pub(super) fn finish_tx(
             };
             resume = Some(until);
             c.execute("INSERT INTO token_market_circuits(scope,generation,failures,until_ms,reason,touched_ms)
-                VALUES(?1,1,1,?2,?3,?4) ON CONFLICT(scope) DO UPDATE SET generation=generation+1,failures=failures+1,
-                suspects=0,until_ms=?2,probe=NULL,reason=?3,touched_ms=?4 WHERE generation=?5",params![scope,until,reason,now,g])?;
+                VALUES(?1,1,1,?2,?3,?4) ON CONFLICT(scope) DO UPDATE SET generation=generation+1,failures=?6,
+                suspects=0,until_ms=?2,probe=NULL,reason=?3,touched_ms=?4 WHERE generation=?5",params![scope,until,reason,now,g,prior+1])?;
             continue;
         }
-        if i == 0 && effect == Effect::Suspect {
+        if i == 0 && (ordinary || effect == Effect::Suspect) {
             c.execute(
-                "INSERT INTO token_market_circuits(scope,suspects,touched_ms) VALUES(?1,1,?2)
-                ON CONFLICT(scope) DO UPDATE SET suspects=suspects+1",
-                params![scope, now],
+                "INSERT INTO token_market_circuits(scope,suspects,touched_ms) VALUES(?1,?3,?2)
+                ON CONFLICT(scope) DO UPDATE SET suspects=?3",
+                params![scope, now, suspects + weight],
             )?;
         } else if i == 0 && effect == Effect::Success && gate.suspects > 0 {
             c.execute(
@@ -839,13 +971,18 @@ pub(super) fn finish_tx(
                 ON CONFLICT(scope) DO UPDATE SET until_ms=?2,reason=?3,touched_ms=?4 WHERE until_ms<?2",
                 params![scope,rest_until,reason,now])?;
         }
-        if probing {
-            if effect == Effect::Success {
-                c.execute("UPDATE token_market_circuits SET generation=generation+1,failures=0,until_ms=0,probe=NULL,reason='',touched_ms=?3
-                    WHERE scope=?1 AND probe=?2 AND generation=?4",params![scope,id,now,g])?;
-            } else {
-                c.execute("UPDATE token_market_circuits SET probe=NULL,touched_ms=?3 WHERE scope=?1 AND probe=?2 AND generation=?4",params![scope,id,now,g])?;
-            }
+        if recovered {
+            // After yielding, a newer probe may have met a rate limit while
+            // this answer was still being written. Keep that later rest.
+            let rests = !probing && gate.until > now;
+            c.execute(
+                "UPDATE token_market_circuits SET generation=generation+1,failures=0,probe=NULL,touched_ms=?2,
+                    until_ms=CASE WHEN ?4 THEN until_ms ELSE 0 END,reason=CASE WHEN ?4 THEN reason ELSE '' END
+                 WHERE scope=?1 AND generation=?3",
+                params![scope, now, g, rests],
+            )?;
+        } else if probing {
+            c.execute("UPDATE token_market_circuits SET probe=NULL,touched_ms=?3 WHERE scope=?1 AND probe=?2 AND generation=?4",params![scope,id,now,g])?;
         }
     }
     if let Some(until) = resume {
@@ -853,6 +990,11 @@ pub(super) fn finish_tx(
             "UPDATE token_market_attempts SET retry_at_ms=?2 WHERE id=?1",
             params![id, until],
         )?;
+    }
+    // Delivery already freed the physical slot. Verification can be the
+    // transition that makes a first-time seller eligible again.
+    if verifying && released_probe {
+        queue::QUEUE.released(&model);
     }
     Ok(())
 }

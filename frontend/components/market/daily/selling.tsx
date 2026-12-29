@@ -182,7 +182,7 @@ function SellerFixedModel({ model }: { model: string | null }) {
   );
 }
 
-export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { authed: boolean; shop: Item[]; focus?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
+export function Selling({ authed, shop, focus, buyer, changed, startGroup, legacy }: { authed: boolean; shop: Item[]; focus?: string; buyer?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
   const w = useWords();
   const { t, locale } = useLocaleText();
   const alertNames = React.useMemo(() => ({
@@ -213,10 +213,19 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
   const [adding, add] = React.useState<boolean>();
   const visible = [...open, ...closed];
   const target = visible.find((offer) => offer.shareId === focus);
+  const gone = !!(offers.data && focus && buyer && !target);
   const firstEarned = visible.find((offer) => BigInt(offer.escrowUnits) > 0n || BigInt(offer.creditedUnits) > 0n);
-  const form = !!shares.data && !!free.length && !!offers.data && ((adding ?? (!!focus && !target)) || !open.length);
+  const form = !!shares.data && !!free.length && !!offers.data && (gone ? adding : (adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
+      {gone && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700">
+          <p role="status">{w("这个挂售已下架。", "This listing has been taken down.")}</p>
+          {!open.length && !!free.length && !form && (
+            <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售 Share", "Sell a Share")}</Button>
+          )}
+        </div>
+      )}
       {offers.data?.sellerRecord && <SellerPreview record={offers.data.sellerRecord} />}
       {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
       <SellerClaims market="share" items={feedback.data?.items} refresh={refresh} />
@@ -253,7 +262,7 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
                 <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售另一个 Share", "Sell another Share")}</Button>
               ) : null}
             </div>
-            {list.map((offer) => <Listing key={offer.id} offer={offer} focused={offer === target} showSellLink={offer === firstEarned} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
+            {list.map((offer) => <Listing key={offer.id} offer={offer} focused={offer === target} buyer={offer === target ? buyer : undefined} showSellLink={offer === firstEarned} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
           </section>
         ) : null,
       )}
@@ -445,7 +454,7 @@ function Rents({ rents }: { rents: number[] }) {
   );
 }
 
-function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offer: Offer; focused: boolean; showSellLink: boolean; policy?: Policy; shop: Item[]; changed: () => void }) {
+function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }: { offer: Offer; focused: boolean; buyer?: string; showSellLink: boolean; policy?: Policy; shop: Item[]; changed: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -461,11 +470,24 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
     : listed && amount && !refusal(listed, amount) ? amount : undefined;
   const share = shareAmount ? <ShareButton {...offerShare(offer, shareAmount, w)} /> : null;
   const place = React.useRef<HTMLElement>(null);
-  React.useEffect(() => {
-    if (focused) place.current?.scrollIntoView({ block: "start" });
-  }, [focused]);
+  const buyerRow = React.useRef<HTMLTableRowElement>(null);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const { data } = useDaily<Offer>("me/offers/" + offer.id, version + offer.revision + offer.soldDailyUsd, 60_000);
+  React.useEffect(() => {
+    if (!focused) return;
+    // Buyer tables, here and in the listings above, load later and move the row. Follow it until the seller takes over.
+    const show = () => (buyerRow.current ?? place.current)?.scrollIntoView({ block: buyerRow.current ? "center" : "start" });
+    show();
+    const sizes = new ResizeObserver(show);
+    sizes.observe(document.body);
+    const taken = ["wheel", "touchstart", "pointerdown", "keydown"];
+    const stop = () => {
+      sizes.disconnect();
+      taken.forEach((name) => window.removeEventListener(name, stop));
+    };
+    taken.forEach((name) => window.addEventListener(name, stop, { passive: true }));
+    return stop;
+  }, [focused, buyer]);
   const [editing, edit] = React.useState<ListingEdit>();
   const [closing, close] = React.useState(false);
   const [declining, decline] = React.useState<Subscription>();
@@ -650,7 +672,8 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           </thead>
           <tbody className="max-lg:block">
             {buyers.map((s) => (
-              <tr key={s.id} className="border-b border-slate-200 last:border-b-0 max-lg:grid max-lg:grid-cols-2 max-lg:gap-2 max-lg:py-3">
+              <tr key={s.id} ref={s.id === buyer ? buyerRow : undefined} aria-current={s.id === buyer ? "true" : undefined}
+                className={cn("border-b border-slate-200 last:border-b-0 max-lg:grid max-lg:grid-cols-2 max-lg:gap-2 max-lg:py-3", s.id === buyer && "ring-2 ring-inset ring-sky-200")}>
                 {columns.map(([name, cell]) => (
                   <td key={name} className="min-w-0 first:col-span-2 first:text-left lg:py-2.5 lg:pr-3 lg:text-right lg:last:pr-0">
                     <span aria-hidden className={cn(sub, "block lg:hidden")}>{name}</span>

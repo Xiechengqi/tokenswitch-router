@@ -825,6 +825,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/admin/map-display", patch(admin_map_display_update))
         .route("/v1/admin/announcement", patch(admin_announcement_update))
         .route("/v1/admin/version", get(admin_version))
+        .route(
+            "/v1/admin/database-backup",
+            get(crate::database_backup::get).post(crate::database_backup::post),
+        )
         .route("/v1/admin/restart", post(admin_restart))
         .route("/v1/admin/upgrade", post(admin_upgrade_start))
         .route("/v1/admin/upgrade/start", post(admin_upgrade_with_options))
@@ -1043,7 +1047,14 @@ async fn ip_blacklist_middleware(
     }
     let invalidate_dashboard = dashboard_cache_invalidating_write(req.method(), req.uri().path());
     let response = next.run(req).await;
-    if invalidate_dashboard && response.status().is_success() {
+    // A kept-open market preview invalidates on its real result in the body.
+    if invalidate_dashboard
+        && response
+            .extensions()
+            .get::<crate::proxy::long_answer::Open>()
+            .is_none()
+        && response.status().is_success()
+    {
         state.dashboard_cache.invalidate();
     }
     response
@@ -10395,20 +10406,32 @@ async fn admin_version(
         None => false,
     };
     let info = build_info();
-    let service = detect_service_status();
+    let service = if is_admin {
+        detect_service_status()
+    } else {
+        crate::admin::version::public_service_status()
+    };
     let client = reqwest::Client::builder()
         .user_agent("tokenswitch-router/0.1 version-probe")
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|e| AppError::Internal(format!("version client failed: {e}")))?;
-    let latest = fetch_latest_release_meta(&client).await;
+    let backup = std::path::Path::new(BINARY_ROLLBACK_PATH);
+    let (latest, rollback) = tokio::join!(
+        fetch_latest_release_meta(&client),
+        state
+            .upgrade_registry
+            .rollback_cache
+            .preview(is_admin, backup),
+    );
     let mut response = VersionResponse {
         version: info.version,
         commit: info.commit,
         build_time: info.build_time,
         binary_path: BINARY_INSTALL_PATH,
         rollback_path: BINARY_ROLLBACK_PATH,
-        rollback_available: std::path::Path::new(BINARY_ROLLBACK_PATH).exists(),
+        rollback_available: backup.exists(),
+        rollback,
         uptime_secs: uptime_secs_from(state.start_instant),
         service,
         latest,
@@ -10471,23 +10494,32 @@ async fn admin_rollback(
     let session = require_admin_session(&state, &headers).await?;
     let operation = state.upgrade_registry.reserve_service_action().await?;
     ensure_binary_writable()?;
-    let response = crate::admin::upgrade::rollback_to_previous_binary().await?;
-    operation.restart_scheduled();
+    let result = crate::admin::upgrade::rollback_to_previous_binary(operation).await;
+    let (action, payload) = match result {
+        Ok(ref response) => (
+            "service.rollback",
+            serde_json::json!({
+                "strategy": response.strategy,
+                "backupPath": response.backup_path,
+            }),
+        ),
+        Err(ref error) if error.code().is_some() => (
+            "service.rollback_refused",
+            serde_json::json!({ "code": error.code() }),
+        ),
+        Err(error) => return Err(error),
+    };
     let metadata = extract_client_metadata(&headers, addr);
-    let payload = serde_json::json!({
-        "strategy": response.strategy,
-        "backupPath": response.backup_path,
-    });
     let _ = state
         .store
         .record_admin_audit(
             Some(&session.email),
-            "service.rollback",
+            action,
             Some(&payload),
             metadata.ip.as_deref(),
         )
         .await;
-    Ok(Json(response))
+    result.map(Json)
 }
 
 async fn admin_upgrade_settings_get(

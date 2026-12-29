@@ -572,6 +572,14 @@ fn notify(
         )
         .optional()?;
     let mut payload = json!({"share": name, "subscriptionId": s.id, "role": audience});
+    if audience == "provider"
+        && matches!(
+            kind,
+            "share_daily_sold" | "share_daily_ended" | "share_daily_claim"
+        )
+    {
+        payload["shareId"] = json!(s.share);
+    }
     if let (Some(to), Some(from)) = (payload.as_object_mut(), detail.as_object()) {
         to.extend(from.clone());
     }

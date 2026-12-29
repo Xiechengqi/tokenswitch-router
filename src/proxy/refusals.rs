@@ -79,6 +79,23 @@ impl Language {
             Self::Both => format!("{en} {zh}：{url}"),
         }
     }
+
+    fn text(self, en: String, zh: String) -> String {
+        match self {
+            Self::English => en,
+            Self::Chinese => zh,
+            Self::Both => format!("{en} {zh}"),
+        }
+    }
+}
+
+pub(super) fn unsupported_path(config: &Config, parts: &Parts) -> String {
+    let entry = config.tunnel_url("api");
+    let path: String = parts.uri.path().chars().take(80).collect();
+    Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)).text(
+        format!("The gateway has no address {path}. Set your tool's base URL to {entry}, or {entry}/v1 if the tool doesn't add /v1 itself."),
+        format!("网关没有 {path} 这个地址。工具里的地址填 {entry}，工具不会自己加 /v1 的，填 {entry}/v1"),
+    )
 }
 
 impl Refusal {
@@ -270,11 +287,7 @@ pub(super) fn late_error(app: &str, status: StatusCode, language: Option<&Header
         "这份 Share 未能完成请求（HTTP {}），这次可能已经产生用量。",
         status.as_u16()
     );
-    let message = match Language::from(language) {
-        Language::Chinese => zh,
-        Language::English => en,
-        Language::Both => format!("{en} {zh}"),
-    };
+    let message = Language::from(language).text(en, zh);
     crate::key_errors::protocol_body(
         protocol_path(app),
         status,
@@ -551,11 +564,16 @@ pub(super) async fn queue_refusal(parts: &Parts, r: &mut Response) -> Option<&'s
 /// Keep the prefix and the stream outside the timeout. The first frame we
 /// cannot inspect (including a read error) still belongs to the caller.
 async fn peek_json(body: &mut Body, limit: usize) -> Option<Value> {
+    let bytes = peek_body(body, limit, Duration::from_secs(1)).await?;
+    Some(serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+pub(super) async fn peek_body(body: &mut Body, limit: usize, timeout: Duration) -> Option<Bytes> {
     use http_body_util::{BodyStream, StreamBody};
 
     let mut stream = BodyStream::new(std::mem::take(body)).fuse();
     let mut bytes = Vec::new();
-    let stop = tokio::time::timeout(Duration::from_secs(1), async {
+    let stop = tokio::time::timeout(timeout, async {
         while let Some(frame) = stream.next().await {
             if let Ok(f) = &frame
                 && let Some(data) = f.data_ref()
@@ -569,12 +587,12 @@ async fn peek_json(body: &mut Body, limit: usize) -> Option<Value> {
         None
     })
     .await;
-    let document =
-        matches!(stop, Ok(None)).then(|| serde_json::from_slice(&bytes).unwrap_or_default());
-    let prefix = (!bytes.is_empty()).then(|| Ok(http_body::Frame::data(Bytes::from(bytes))));
+    let bytes = Bytes::from(bytes);
+    let complete = matches!(stop, Ok(None)).then(|| bytes.clone());
+    let prefix = (!bytes.is_empty()).then(|| Ok(http_body::Frame::data(bytes)));
     let replay = futures_util::stream::iter(prefix.into_iter().chain(stop.ok().flatten()));
     *body = Body::new(StreamBody::new(replay.chain(stream)));
-    document
+    complete
 }
 
 pub(super) fn client(
@@ -1049,7 +1067,24 @@ pub(super) fn no_route(
     };
     let url = format!("{}{}", config.web_origin(), refusal.link("", &facts));
     details["url"] = json!(url);
-    let (en, zh) = refusal.copy(&facts, app, now);
+    let (en, zh) = if count > 0
+        && details["strict"] == true
+        && let Some(agent) = details["agentKey"]
+            .as_str()
+            .and_then(crate::agent_detect::AgentKey::parse)
+    {
+        let name = agent.display_name();
+        (
+            format!(
+                "{name} has its own rules, but they don't cover this model. Add it in the gateway or switch to the default rules."
+            ),
+            format!(
+                "{name} 有单独的规则，但没有包含这个模型。请到统一网关加上，或改为沿用默认规则"
+            ),
+        )
+    } else {
+        refusal.copy(&facts, app, now)
+    };
     AppError::Coded {
         status: StatusCode::NOT_FOUND,
         code: UNCONFIGURED,

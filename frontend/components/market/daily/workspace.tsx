@@ -265,6 +265,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           authed={authed}
           shop={catalog.data?.items ?? []}
           focus={query.get("focus") ?? undefined}
+          buyer={query.get("buyer") || undefined}
           changed={changed}
           startGroup={() => { setGroupDialog("start"); show("pools"); }}
           legacy={seats.listed ? legacy(shareMarketHref({ workspace: "selling", seats: true }), w("你还有旧车位挂售。", "You still have seats listed.")) : null}

@@ -53,6 +53,7 @@ pub fn router() -> Router<ServerState> {
         .merge(returns::router())
         .route("/v1/market-wallet/transfer-capacity", get(capacity))
         .route("/v1/market-wallet/transfer-quotes", post(create_quote))
+        .route("/v1/market-wallet/transfer-quotes/:id/close", post(close))
         .route("/v1/market-wallet/transfers", get(list).post(confirm))
         .route("/v1/market-wallet/transfers/:id", get(detail))
 }
@@ -219,9 +220,33 @@ struct QuoteRequest {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct RecentSame {
+    count: i64,
+    latest_at: String,
+}
+
+fn recent_same_tx(
+    conn: &Connection,
+    sender: &str,
+    recipient: &str,
+    amount: i64,
+    at: chrono::DateTime<Utc>,
+) -> Result<Option<RecentSame>, AppError> {
+    conn.query_row(
+        "SELECT COUNT(*), MAX(created_at) FROM market_wallet_transfers INDEXED BY idx_market_wallet_transfers_sender
+         WHERE sender_user_id = ?1 AND created_at BETWEEN ?2 AND ?3
+           AND recipient_user_id = ?4 AND amount_units = ?5 HAVING COUNT(*) > 0",
+        params![sender, (at - Duration::hours(24)).to_rfc3339(), at.to_rfc3339(), recipient, amount],
+        |row| Ok(RecentSame { count: row.get(0)?, latest_at: row.get(1)? }),
+    ).optional().map_err(db_error("check recent matching transfers"))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Quote {
     recipient_hint: String,
     first_recipient: bool,
+    recent_same: Option<RecentSame>,
     id: String,
     #[serde(skip)]
     sender: String,
@@ -235,7 +260,7 @@ struct Quote {
 }
 fn read_quote_tx(conn: &Connection, sender: &str, id: &str) -> Result<Quote, AppError> {
     conn.query_row("SELECT id, sender_user_id, recipient_user_id, sender_email, recipient_email, amount_units, expires_at, recipient_hint, first_recipient FROM market_wallet_transfer_quotes WHERE id = ?1 AND sender_user_id = ?2",
-        params![id, sender], |row| { let first: bool = row.get(8)?; Ok(Quote { recipient_hint: row.get(7)?, first_recipient: first, id: row.get(0)?, sender: row.get(1)?, recipient: row.get(2)?, sender_email: row.get(3)?, recipient_email: row.get(4)?, amount_units: row.get(5)?, expires_at: row.get(6)?, }) })
+        params![id, sender], |row| { let first: bool = row.get(8)?; Ok(Quote { recipient_hint: row.get(7)?, first_recipient: first, recent_same: None, id: row.get(0)?, sender: row.get(1)?, recipient: row.get(2)?, sender_email: row.get(3)?, recipient_email: row.get(4)?, amount_units: row.get(5)?, expires_at: row.get(6)?, }) })
         .optional().map_err(db_error("read wallet transfer quote"))?.ok_or_else(|| AppError::NotFound("wallet transfer quote not found".into()))
 }
 
@@ -313,6 +338,7 @@ async fn create_quote(
     let quote = Quote {
         recipient_hint: hint,
         first_recipient,
+        recent_same: recent_same_tx(&tx, &user.user_id, &recipient, amount, at)?,
         id: Uuid::new_v4().to_string(),
         sender: user.user_id,
         recipient,
@@ -398,6 +424,56 @@ fn sender_view_tx(conn: &Connection, sender: &str, id: &str) -> Result<Transfer,
         pending_row,
     )
     .map_err(db_error("read pending transfer result"))
+}
+
+// Serialize with confirm before looking for its receipt. Closing never moves
+// funds, so a pause or reconciliation hold must not hide the outcome.
+fn close_quote(
+    conn: &Connection,
+    user: &crate::models::AuthSession,
+    id: &str,
+) -> Result<serde_json::Value, AppError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error("begin closing transfer quote"))?;
+    crate::market_finance_auth::require_live_session_tx(&tx, user, &now())?;
+    let prior: Option<String> = tx
+        .query_row(
+            "SELECT id FROM market_wallet_transfers WHERE quote_id = ?1 AND sender_user_id = ?2
+         UNION ALL SELECT id FROM market_wallet_pending_transfers
+         WHERE quote_id = ?1 AND sender_user_id = ?2 AND status = 'pending' LIMIT 1",
+            params![id, user.user_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error("find transfer by quote"))?;
+    let result = if let Some(transfer_id) = prior {
+        let transfer = sender_view_tx(&tx, &user.user_id, &transfer_id)?;
+        serde_json::json!({ "status": "sent", "transfer": transfer })
+    } else {
+        tx.execute(
+            "DELETE FROM market_wallet_transfer_quotes WHERE id = ?1 AND sender_user_id = ?2
+             AND NOT EXISTS (SELECT 1 FROM market_wallet_transfers WHERE quote_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM market_wallet_pending_transfers WHERE quote_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM market_wallet_transfer_challenges WHERE quote_id = ?1)",
+            params![id, user.user_id],
+        )
+        .map_err(db_error("close unused transfer quote"))?;
+        serde_json::json!({ "status": "notSent" })
+    };
+    tx.commit()
+        .map_err(db_error("commit closing transfer quote"))?;
+    Ok(result)
+}
+
+async fn close(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    let user = crate::market_finance_auth::write_session(&state, &headers).await?;
+    let conn = state.store.conn.lock().await;
+    Ok((no_store(), Json(close_quote(&conn, &user, &id)?)))
 }
 
 fn confirm_tx(
@@ -862,6 +938,8 @@ pub(crate) fn verified_transfer_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod closing;
+
     const AT: &str = "2026-10-01T00:01:00Z";
     pub(super) fn fixture() -> (Connection, crate::models::AuthSession) {
         let conn = crate::test_support::database().unwrap();

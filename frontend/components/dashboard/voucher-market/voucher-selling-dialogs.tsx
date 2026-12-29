@@ -582,6 +582,10 @@ export function PaymentDialog({
         <span className={hint}>
           {t("Shown on every listing.", "在每个挂售上展示。")}
         </span>
+        <span className="text-xs font-normal leading-5 text-amber-800">
+          {t("Buyers may reverse PayPal or card payments later. Prefer a method they can’t reverse.",
+            "PayPal、银行卡付款，买家之后可能撤回。尽量用撤不回的方式。")}
+        </span>
       </label>
       <label className={label}>
         {t("Account or payment instructions", "收款账号或转账说明")}

@@ -3,7 +3,7 @@ use dispute::Target;
 use orders::{Decision, Operation::*};
 use payments::{at, paid, step};
 
-fn admin(c: &Connection, a: &AuthSession, name: &str, id: &str) -> Value {
+pub(super) fn admin(c: &Connection, a: &AuthSession, name: &str, id: &str) -> Value {
     let q = serde_json::from_value(json!({"view":name,"id":id})).unwrap();
     read::get(c, a, &resolvers(OWNER), &q, true, None, &at(10)).unwrap()
 }

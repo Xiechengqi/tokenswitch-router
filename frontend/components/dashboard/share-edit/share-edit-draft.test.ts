@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ShareUserGrant, ShareView } from "@/lib/types";
+import { interpolate } from "@/lib/i18n";
+import zh from "@/lib/i18n-catalogs/zh-CN/clients";
+import type { ShareSettingsPatch, ShareUserGrant, ShareView } from "@/lib/types";
+import { formatDateTime } from "@/lib/utils";
+import type { TFn } from "../share-dashboard-utils";
+import { saveAfterPolicyReview, shareLimitNotice } from "./share-policy-review";
 import { parseUserParallelLimit, shareParallelCeiling, toggleUserParallelUnlimited, updateUserParallelInput, userParallelDraft } from "./share-user-policy-batch";
 import { buildShareEditDraft, buildShareEditPatch } from "./share-edit-draft";
 
@@ -42,6 +47,76 @@ function shareView(userGrants: Record<string, ShareUserGrant>): ShareView {
     userGrants,
   };
 }
+
+const rented = { ...shareView({}), affectedBuyers: 2, tokensUsed: 810_703 };
+const local: TFn = (key, values) => interpolate(zh[key as keyof typeof zh], values);
+const warning = (patch: ShareSettingsPatch, overrides: Partial<ShareView> = {}) =>
+  shareLimitNotice({ ...rented, ...overrides }, patch, "zh-CN", local);
+const earlier = "2030-12-29T12:00:00Z";
+const later = "2030-12-29T14:00:00Z";
+
+test("setting or lowering the total limit warns immediately at or below usage and shows the remainder above it", () => {
+  for (const [tokenLimit, limit] of [[800_000, "80万"], [rented.tokensUsed, "81.0703万"]] as const) {
+    const notice = warning({ tokenLimit })!;
+    assert.equal(notice.title, "有 2 位付费买家正在使用");
+    assert.deepEqual(notice.lines, [local("dashboard.shareEdit.stopNow", {
+      limit, used: "81.07万",
+    })]);
+  }
+  const lowered = warning({ tokenLimit: 1_000_000 }, { tokenLimit: 1_200_000 })!;
+  assert.deepEqual(lowered.lines, [local("dashboard.shareEdit.remaining", {
+    limit: "100万", used: "81.07万", left: "18.92万",
+  })]);
+});
+
+test("setting a finite expiry or moving it earlier warns in local time", () => {
+  for (const expiresAt of [rented.expiresAt, later]) {
+    const notice = warning({ expiresAt: earlier }, { expiresAt })!;
+    assert.deepEqual(notice.lines, [local("dashboard.shareEdit.expiry", { date: formatDateTime(earlier, "zh-CN") })]);
+    assert.deepEqual(notice.details, [local("dashboard.shareEdit.resume")]);
+  }
+});
+
+test("unchanged, raised, extended, removed and restored limits need no review", () => {
+  const saved = { ...rented, tokenLimit: 900_000, expiresAt: earlier };
+  assert.equal(warning({}, saved), undefined);
+  assert.equal(warning({ tokenLimit: 1_000_000, expiresAt: later }, saved), undefined);
+  assert.equal(warning({ tokenLimit: -1, expiresAt: rented.expiresAt }, saved), undefined);
+  const draft = buildShareEditDraft(saved);
+  const edited = { ...draft, tokenLimitInput: "0.8", expiresPermanent: true };
+  const restored = { ...edited, tokenLimitInput: "0.900", expiresPermanent: false };
+  assert.equal(warning(buildShareEditPatch(restored, saved), saved), undefined);
+});
+
+test("new, inactive and unrented shares need no limit review", () => {
+  for (const share of [{ shareId: "" }, { shareStatus: "paused" }, { affectedBuyers: 0 }, { affectedBuyers: undefined }]) {
+    assert.equal(warning({ tokenLimit: 800_000, expiresAt: earlier }, share), undefined);
+  }
+});
+
+test("one combined policy confirmation precedes writes and cancellation skips PATCH even without an embedded editor", async () => {
+  const draft = { ...buildShareEditDraft(rented), tokenLimitUnlimited: false, tokenLimitInput: "0.8" };
+  const patch = buildShareEditPatch(draft, rented);
+  const limits = warning(patch)!;
+  const model = { title: "Older count", lines: ["Model changed"], details: ["Rental terms"] };
+  for (const embedded of [undefined, model]) {
+    const calls: string[] = [];
+    const submit = (accept: boolean) => saveAfterPolicyReview(
+      embedded && Promise.resolve(embedded), limits, async (notice) => {
+        calls.push("confirm");
+        assert.equal(notice.title, limits.title);
+        assert.deepEqual(notice.lines, [...(embedded?.lines ?? []), ...limits.lines]);
+        assert.deepEqual(notice.details, [...(embedded?.details ?? []), ...limits.details]);
+        return accept;
+      }, () => true, async () => { calls.push("PATCH"); },
+    );
+    await submit(false);
+    assert.deepEqual(calls, ["confirm"]);
+    assert.deepEqual(buildShareEditPatch(draft, rented), patch);
+    await submit(true);
+    assert.deepEqual(calls, ["confirm", "confirm", "PATCH"]);
+  }
+});
 
 test("unchanged settings send no grants, runtime snapshots, or market tombstones", () => {
   const share = shareView({

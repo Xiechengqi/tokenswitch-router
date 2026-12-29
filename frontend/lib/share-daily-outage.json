@@ -2,8 +2,8 @@
   "seller": [
     {
       "reasons": ["authentication_failed"],
-      "zh": ["上游拒绝了这个账号", "登录可能已失效。在 Client 里重新登录后自动恢复。"],
-      "en": ["Upstream sign-in failed", "Sign in again in the Client. Service resumes automatically."]
+      "zh": ["上游拒绝了这个账号", "登录或密钥可能已失效。在 Client 里重新登录或更换密钥，之后自动恢复。"],
+      "en": ["Upstream sign-in failed", "Your sign-in or API key may have expired. Sign in again or replace the API key in the Client. Service resumes automatically."]
     },
     {
       "reasons": ["quota_blocked"],
@@ -12,8 +12,8 @@
     },
     {
       "reasons": ["share_tokens_exhausted"],
-      "zh": ["Share 总额度用完", "在 Client 里提高 Share 的总额度。"],
-      "en": ["Share token limit reached", "Raise the Share's token limit in the Client."]
+      "zh": ["Share 总额度用完", "在 Client 里提高总额度，再重新开启分享。"],
+      "en": ["Share token limit reached", "Raise the total token limit in the Client, then turn the Share back on."]
     },
     {
       "reasons": ["provider_disabled"],
@@ -56,7 +56,12 @@
       "en": ["Model checks keep failing", "Check the upstream account and model settings in the Client. Then call this Share once with your own key: a success restores it at once. Otherwise the next check runs within 30 minutes."]
     },
     {
-      "reasons": ["share_inactive", "share_expired", "share_expiry_invalid"],
+      "reasons": ["share_expired"],
+      "zh": ["Share 已到期", "在 Client 里延长到期时间，再重新开启分享。"],
+      "en": ["Share expired", "Extend the expiry in the Client, then turn the Share back on."]
+    },
+    {
+      "reasons": ["share_inactive", "share_expiry_invalid"],
       "zh": ["Share 已停用或到期"],
       "en": ["Share inactive or expired"],
       "listing": "inactive"
@@ -91,6 +96,12 @@
     "zh": ["{share} 停服：{reason}", "{count} 位买家用不了。停服期间按时长退款，当天收入会减少。{action}"],
     "en": ["{share} is down: {reason}", "Buyers affected: {count}. Refunds for downtime reduce that day's earnings. {action}"]
   },
+  "providerNoBuyers": {
+    "zh": "恢复前没人能买，停的时间会算进公开的近 7 天可用率。{action}",
+    "en": "No one can buy it until it recovers, and the downtime counts toward its public 7-day uptime. {action}"
+  },
+  "noBuyersItem": { "zh": "{share}（没有买家）", "en": "{share} (no buyers)" },
+  "listingNoBuyers": { "zh": "现在没人能买", "en": "No one can buy it right now" },
   "providerBack": {
     "zh": ["{share} 已恢复", "停了 {duration}。"],
     "en": ["{share} is back online", "Downtime was {duration}."]

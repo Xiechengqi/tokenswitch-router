@@ -242,6 +242,49 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                  format!("{en} The reserved funds ({amount}) are available again. You were not charged."))
             }
         }
+        "share_daily_sold" | "share_daily_started" => {
+            let sold = event == "share_daily_sold";
+            let expanded = p["expanded"] == true;
+            let renewed = p["renewed"] == true;
+            let amount = dollars(p)?;
+            title = match (sold, expanded, renewed) {
+                (true, true, _) => ("买家加量了", "Buyer increased their quota"),
+                (false, true, _) => ("加量已生效", "Quota increase is active"),
+                (true, _, true) => ("买家续订了", "Buyer renewed"),
+                (false, _, true) => ("Share 已续订", "Share renewed"),
+                (true, _, _) => ("卖出一份 Share 额度", "Share quota sold"),
+                (false, _, _) => ("Share 额度已开通", "Share quota is ready"),
+            };
+            let (mut zh, mut en) = if p["whole"] == true {
+                ("整租".to_owned(), "Whole Share".to_owned())
+            } else {
+                let daily = p["dailyUsd"].as_i64()?;
+                if expanded {
+                    (format!("加到每天 ${daily}"), format!("Increased to ${daily} a day"))
+                } else {
+                    (format!("每天 ${daily}"), format!("${daily} a day"))
+                }
+            };
+            if let Some(days) = p["days"].as_i64() {
+                let unit = if days == 1 { "day" } else { "days" };
+                let (period_zh, period_en) = if expanded {
+                    (format!("，本期还有 {days} 天"), format!(" with {days} {unit} left this period"))
+                } else if renewed {
+                    (format!("，续 {days} 天"), format!(" for {days} more {unit}"))
+                } else {
+                    (format!("，共 {days} 天"), format!(" for {days} {unit}"))
+                };
+                zh.push_str(&period_zh);
+                en.push_str(&period_en);
+            }
+            if sold && expanded {
+                (format!("{zh}。买家为加量付了 {amount}。"), format!("{en}. The buyer paid {amount} for the increase."))
+            } else if sold {
+                (format!("{zh}。买家付了 {amount}。"), format!("{en}. The buyer paid {amount}."))
+            } else {
+                (format!("{zh}，已扣 {amount}。"), format!("{en}. You were charged {amount}."))
+            }
+        }
         "share_daily_failed" => {
             let amount = dollars(p).unwrap_or_default();
             if p["expanded"] == true {

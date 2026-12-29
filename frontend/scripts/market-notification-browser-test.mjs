@@ -159,7 +159,8 @@ try {
   // The shared navbar is exercised separately from the operator delivery view.
   const inbox = await browser.newPage({ viewport: { width: 375, height: 900 } });
   inbox.setDefaultTimeout(10_000);
-  inbox.on("pageerror", error => errors.push(error.message));
+  // HeroUI's toast region drops a view transition when the next one starts early. Chrome reports that; nothing breaks.
+  inbox.on("pageerror", error => { if (!error.message.startsWith("Transition was skipped")) errors.push(error.message); });
   await inbox.addInitScript(() => {
     localStorage.setItem("tokenswitch_router_locale_v1", "en");
     localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({ authDeviceId: "test", publicKey: "test", privateKey: "test",
@@ -179,6 +180,7 @@ try {
     if (path === "/v1/ui/context") return json(route, { mode: "router" });
     if (path === "/v1/auth/session/me") return json(route, { authenticated: !!actor, isAdmin: false,
       user: actor ? { id: actor, email: `${actor}@example.test` } : null, password: { hasPassword: true, version: 1 } });
+    if (path === "/v1/market-todos") return json(route, { items: [], total: 0 });
     if (path === "/v1/notifications") {
       feedRequests.push(url.search);
       const rows = actor === "owner" ? [system] : [...notices, older];
@@ -206,8 +208,59 @@ try {
     if (path.endsWith("inbox-summary")) return json(route, { pendingRequests: 0 });
     return json(route, {});
   });
+  {
+    actor = "link-reader";
+    const posts = [];
+    let releaseRead;
+    const heldRead = new Promise(resolve => { releaseRead = resolve; });
+    const readRoute = "**/v1/notifications/*/read";
+    await inbox.route(readRoute, async route => {
+      const request = route.request();
+      posts.push([request.method(), decodeURIComponent(new URL(request.url()).pathname), request.postDataJSON()]);
+      await heldRead;
+      return json(route, { unread: 3, readAt: at });
+    });
+    await inbox.goto(`${base}/settings/`);
+    const counts = n => inbox.getByRole("button", { name: `Notifications, 0 to do, ${n} unread`, exact: true });
+    const dot = counts(4).locator("span.bg-sky-600");
+    const panel = inbox.getByRole("region", { name: "Notification center", exact: true });
+    await dot.waitFor();
+    await counts(4).click();
+    await dot.waitFor({ state: "hidden" });
+    await counts(4).waitFor();
+    assert.equal(await panel.getByRole("button", { name: "Mark as read", exact: true }).count(), 3);
+    assert.equal(await panel.getByRole("button", { name: "Mark all read" }).isEnabled(), true);
+    await inbox.reload();
+    await counts(4).waitFor();
+    assert.equal(await dot.count(), 0);
+    assert.deepEqual(posts, []);
+    assert.deepEqual(centerWrites, []);
+    console.log("PASS opening the bell clears only the dot and preserves unread counts across reload");
+
+    await counts(4).click();
+    await panel.getByRole("button", { name: "Reload", disabled: false }).waitFor();
+    const details = panel.locator("li").filter({ hasText: "Wallet & trading" }).getByRole("link", { name: "View details" });
+    await details.dispatchEvent("auxclick", { button: 2 });
+    assert.equal(await counts(4).isVisible(), true);
+    assert.deepEqual(posts, []);
+    const response = inbox.waitForResponse(readRoute);
+    // Both native navigations must finish while the single read receipt is still pending.
+    for (const options of [{ modifiers: ["ControlOrMeta"] }, { button: "middle" }]) {
+      const [tab] = await Promise.all([inbox.context().waitForEvent("page"), details.click(options)]);
+      await tab.waitForURL(`${base}/account/wallet/`);
+      await tab.close();
+      await counts(3).waitFor();
+    }
+    releaseRead();
+    await response;
+    assert.deepEqual(posts, [["POST", "/v1/notifications/market:wallet/read", {}]]);
+    assert.deepEqual(centerWrites, []);
+    console.log("PASS opening notification links does not wait for or duplicate the single read request");
+    await inbox.unroute(readRoute);
+    actor = "buyer";
+  }
   await inbox.goto(`${base}/settings/`);
-  const bell = () => inbox.getByRole("button", { name: /^Notifications(?:, \d+ unread)?$/ });
+  const bell = () => inbox.getByRole("button", { name: /^Notifications, \d+ to do, \d+ unread$/ });
   await bell().click();
   const center = inbox.getByRole("region", { name: "Notification center", exact: true });
   await center.getByText(/^Client is offline/).waitFor();
@@ -224,7 +277,8 @@ try {
       return rect.left >= 15 && rect.right <= innerWidth - 15;
     });
   }
-  const list = center.locator("ul");
+  // The panel scrolls as a whole; the list is inside it.
+  const list = center.locator("ul").locator("..");
   await list.evaluate((node) => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event("scroll")); });
   await center.getByText("older-client", { exact: true }).waitFor();
   assert.ok(feedRequests.includes("?cursor=older-page"));
@@ -268,13 +322,123 @@ try {
     "Owner identity alone does not grant access to the administrator metrics page");
   assert.equal(await center.getByText(/^Client is offline/).count(), 0, "old-account response cannot repopulate the new inbox");
   await inbox.getByRole("group", { name: "Site preferences", exact: true }).getByRole("button", { name: /Switch to 中文/ }).click();
-  await inbox.getByRole("button", { name: /^通知，/ }).click();
+  await inbox.getByRole("button", { name: /^通知中心，/ }).click();
   await inbox.getByRole("region", { name: "通知中心", exact: true }).getByText(/^FD 压力告警 · 未读$/).waitFor();
   actor = "";
   await inbox.evaluate(() => window.dispatchEvent(new Event("router-auth-changed")));
   await inbox.getByRole("button", { name: /^通知/ }).waitFor({ state: "hidden" });
   assert.deepEqual(errors, []);
   console.log("PASS unified event categories, scoped account changes, read boundaries, pagination, recovery, keyboard, bilingual copy and four viewport widths");
+
+  actor = "seller";
+  const policy = { salesEnabled: true, minDailyUsd: 5, maxBuyers: 10, trialUsdMicros: 1000000, trialHours: 1 };
+  const buyerEmail = `${"buyer".repeat(12)}@example.test`;
+  const subscriptions = Array.from({ length: 10 }, (_, i) => ({
+    id: `sub-${i}`, kind: "paid", status: "active", buyerEmail: i === 9 ? buyerEmail : `person${i}@example.test`,
+    currentDailyUsd: 20, nextDailyUsd: 20, usedTodayPicos: "0", refundedUnits: "0", periodEndMs: null,
+  }));
+  const offer = { id: "night", shareId: "sh-night", shareName: "night-pro--dailynode", status: "active", revision: 1,
+    providerType: "codex_oauth", appType: "codex", models: [], whole: false, totalDailyUsd: 300, minDailyUsd: 10,
+    rateMilli: 22, buyers: 10, soldParts: subscriptions.map(() => 20), soldDailyUsd: 200, availableDailyUsd: 100,
+    uptimeMilli: null, escrowUnits: "0", creditedUnits: "0", refundedUnits: "0" };
+  const others = Array.from({ length: 6 }, (_, i) => ({ ...offer, id: `offer-${i}`, shareId: `sh-${i}`,
+    shareName: `day-${i}`, buyers: 0, soldParts: [], soldDailyUsd: 0, availableDailyUsd: 300 }));
+  const sale = { ...notice("market:sale", "service", "share_daily_sold", {
+    role: "provider", shareId: offer.shareId, share: offer.shareName, subscriptionId: "sub-9", buyerEmail,
+    dailyUsd: 20, amountUnits: "26611200", title: "Share quota sold", summaryEn: "$20 a day for 7 days. The buyer paid $3.08.",
+  }), objectKind: "share_daily", objectId: "sub-9", readAt: at };
+  let gone = false, details, above;
+  await inbox.route("**/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/v1/notifications") return json(route, { items: [sale], unread: 0 });
+    if (path === "/v1/market-maintenance/clients") return json(route, { items: [] });
+    if (path.startsWith("/v1/share-market/me/")) return json(route, { listings: [], subscriptions: [] });
+    if (!path.startsWith("/v1/share-daily/")) return route.fallback();
+    if (path.endsWith("/me/offers")) return json(route, { items: gone ? [{ ...offer, status: "closed", buyers: 0 }] : [...others, offer] });
+    if (path.endsWith("/me/candidates")) return json(route, { policy, items: [{ ...offer, offerId: gone ? null : offer.id, pricedModels: [] }] });
+    if (path.endsWith("/me/offers/night")) {
+      await details;
+      return json(route, { ...offer, subscriptions });
+    }
+    if (path.endsWith("/me/offers/offer-0")) {
+      await above;
+      return json(route, { ...others[0], subscriptions: subscriptions.map(s => ({ ...s, buyerEmail: "above@example.test" })) });
+    }
+    return json(route, { policy, items: [], subscriptions: [] });
+  });
+  const card = inbox.locator("article.ring-sky-200").filter({ hasText: offer.shareName });
+  const selected = inbox.locator('tr[aria-current="true"]');
+  const listing = base + "/share-market/?view=selling&focus=sh-night";
+  const noOverflow = async () => assert.ok(await inbox.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  for (const [width, height] of [[1360, 900], [390, 844]]) {
+    await inbox.setViewportSize({ width, height });
+    gone = false;
+    let release, releaseAbove;
+    above = new Promise(resolve => { releaseAbove = resolve; });
+    details = new Promise(resolve => { release = resolve; });
+    await inbox.goto(base + "/settings/");
+    await bell().click();
+    const entry = center.locator("li").filter({ hasText: buyerEmail });
+    await entry.getByText(`${offer.shareName} · ${buyerEmail}`, { exact: true }).waitFor();
+    const text = await entry.innerText();
+    assert.equal(text.split("$20").length, 2);
+    assert.equal(text.split("$3.08").length, 2);
+    assert.ok(await entry.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await entry.getByRole("link").click();
+    await inbox.waitForURL(listing + "&buyer=sub-9");
+    await card.waitFor();
+    // Not every browser keeps its place when content above grows.
+    await inbox.addStyleTag({ content: "* { overflow-anchor: none !important }" });
+    assert.equal(await selected.count(), 0);
+    release();
+    await selected.waitFor();
+    assert.equal(await selected.locator("[title]").getAttribute("title"), buyerEmail);
+    assert.ok(await selected.evaluate(el => el.classList.contains("ring-inset") && el.classList.contains("ring-sky-200")));
+    await inbox.waitForFunction(el => {
+      const { top, bottom } = el.getBoundingClientRect();
+      return top >= 0 && bottom <= innerHeight;
+    }, await selected.elementHandle());
+    const before = await inbox.evaluate(() => document.body.scrollHeight);
+    releaseAbove();
+    await inbox.getByTitle("above@example.test").first().waitFor();
+    assert.ok(await inbox.evaluate(() => document.body.scrollHeight) > before + 300);
+    await inbox.waitForFunction(el => {
+      const { top, bottom } = el.getBoundingClientRect();
+      return top >= 0 && bottom <= innerHeight;
+    }, await selected.elementHandle());
+    await noOverflow();
+
+    // Scrolling away while the table is pending is respected. The row is still marked.
+    details = new Promise(resolve => { release = resolve; });
+    await inbox.goto(listing + "&buyer=sub-9");
+    await card.waitFor();
+    await inbox.waitForFunction(() => scrollY > 0);
+    await inbox.mouse.move(width / 2, height / 2);
+    await inbox.mouse.wheel(0, -20000);
+    await inbox.waitForFunction(() => scrollY === 0);
+    release();
+    await selected.waitFor();
+    await inbox.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.ok(await card.evaluate(el => el.getBoundingClientRect().top > innerHeight));
+
+    await inbox.goto(listing + "&buyer=ended");
+    await card.getByTitle(buyerEmail).waitFor();
+    assert.equal(await selected.count(), 0);
+    await inbox.waitForFunction(el => {
+      const { top } = el.getBoundingClientRect();
+      return top >= 0 && top < innerHeight;
+    }, await card.elementHandle());
+    gone = true;
+    await inbox.goto(listing + "&buyer=ended");
+    await inbox.getByRole("status").filter({ hasText: "This listing has been taken down." }).waitFor();
+    await inbox.getByRole("button", { name: "Start a group", exact: true }).waitFor();
+    assert.equal(await inbox.locator("#daily-create").count(), 0);
+    await inbox.getByRole("button", { name: "Sell a Share", exact: true }).click();
+    await inbox.locator("#daily-share").waitFor();
+    await noOverflow();
+  }
+  assert.deepEqual(errors, []);
+  console.log("PASS Share seller notices locate late buyer rows, respect manual scroll and handle ended or delisted subscriptions at both widths");
 } finally {
   await browser?.close();
   await new Promise((closed) => server.close(closed));

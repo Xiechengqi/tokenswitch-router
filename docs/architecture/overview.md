@@ -319,11 +319,12 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 ## 5. 数据层
 
-业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（当前为 0001–0168，逐条说明见[迁移历史](migration-history.md)）。
+业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（逐条说明见[迁移历史](migration-history.md)）。
 
 **数据库模式**:
 
-- `local`:独立本地 libSQL 文件,WAL 模式。
+- `local` 使用独立的本地 libSQL 文件和 WAL。启动 10 分钟后开始按文件时间检查，相隔 24 小时保存一份每日备份。已有库需要升级时，`schema::apply_with_hook` 在校验通过、第一条待执行迁移之前同步备份一次。新库和无待执行项的启动跳过钩子。失败会记录原因并继续升级。
+- `database_backup` 在阻塞线程用单独的 SQLite 只读连接一次复制全部页面，不拿业务库连接锁。副本改用 DELETE 日志，通过快速检查和压缩解压校验后才发布到 `<data_dir>/backups/`。每日留 7 份，手动和升级前各留 3 份。手动备份不影响每日备份的计数和时间。只备份业务库，密钥需另存。离线恢复见[数据库备份与恢复](../operations/runbook-database-backup.md)。
 - `turso`:Turso Cloud Embedded Replica,本地读、远端委派写,周期拉取远端 frame。未启用 offline writes,远端不可用时写操作失败并将健康状态置为 unavailable。
 - metrics 始终通过独立本地 `libsql-rusqlite` 文件存储,不进入 Turso。除采样表外,持久化事故、transition、投递 outbox/attempt、渠道测试和 source-event 去重也位于该文件；清空 metrics 采样不会清理这些事故表。
 - 开启 metrics 时，Share 签名推送、补拉和 Gateway 上报在各自的业务事务中把每个已接受版本的指标字段写入 `metrics_usage_outbox`。业务 ACK 代表日志与待同步记录已提交。后台每批最多读取 96 条，指标库事务提交后仅确认本批序号。失败时退避重试，进程重启可以继续。相同请求按 ID 幂等合并，后到的未定用量不能覆盖已确认用量。队列沿用业务日志保留期。
@@ -415,12 +416,13 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 
 **工作线程栈预算**　逐层按值等待大型 future 会放大调用方的状态和栈帧。Router 在任务、代理和控制请求的入口装箱，断开请求时仍会立即丢弃正在等待的 future。Tokio 工作线程预留 4 MiB，已有更大的 `RUST_MIN_STACK` 时沿用该值。`src/stack_budget.rs` 用 1.25 MiB 工作线程跑真实路径，并将装箱前的异步函数体限制在 32 KiB。发布时 `scripts/audit/audit-stack-frames.mjs` 检查带符号的 x86-64 文件，每个函数的栈帧上限为 160 KiB。检查报错时，按函数名找到大对象或子 future，把大对象移到堆上，或用普通函数返回 `BoxFuture`，在里面调用 `Box::pin(实际异步函数(...))`，由原调用方继续等待。
 
-Router 拿到进程锁后，`src/run_health.rs` 先读数据目录的 `router-run.json`，再用临时文件改名写入本次启动时间和可用的 Linux 主机启动编号。收到 SIGTERM 或 Ctrl-C 时立即写 `stoppedAt`，所以关停超时被 systemd 强制结束也不算异常退出。首次启动或记录损坏时不推断上次异常退出。读写失败只记日志。
+Router 拿到进程锁后先续做中断的数据库恢复，成功后才允许打开业务库。`src/run_health.rs` 读取数据目录的 `router-run.json`，再用临时文件改名写入本次启动时间和可用的 Linux 主机启动编号。收到 SIGTERM 或 Ctrl-C 时立即写 `stoppedAt`，所以关停超时被 systemd 强制结束也不算异常退出。首次启动或记录损坏时不推断上次异常退出。读写失败只记日志。
 
 `main.rs` 在监听器绑定后启动下列任务。
 
 | 任务 | 周期 | 职责 |
 |---|---|---|
+| `database backup` | 启动 10 分钟后每分钟检查 | 本地业务库按需备份，失败后每小时重试，和手动备份互斥 |
 | `cleanup` | 300s（`TOKENSWITCH_ROUTER_CLEANUP_INTERVAL_SECS`） | 过期数据清理 + 市场主机对账 |
 | `database sync` | 按配置 | 仅 Turso 模式：周期拉取远端 frame |
 | `Share request watchdog` | 10s | 释放超时未结束的 Share 请求占用 |
@@ -461,7 +463,7 @@ Router 拿到进程锁后，`src/run_health.rs` 先读数据目录的 `router-ru
 
 `spawn_background_task` 和独立启动的常驻循环共用任务登记。范围还包括 Token 市场的结算、估价、速度统计、用量比对、停用同步、路由写入及维护，支付服务的子任务，每日额度维护、市场到货提醒、Client 操作恢复、服务器日志维护和首次调试后启动的会话清理。任务在停止信号前返回错误或发生可捕获的 panic 时，登记任务名、时间和原因类别，原文只进日志。正常返回和关停期间的退出不登记。单轮报错后继续工作的任务沿用各自的处理方式。
 
-指标采集（含写入）和告警服务失败后每隔 10 秒重建一次，重建后连续运行 10 分钟就清除该任务的记录。其他任务不自动重跑，以免重复执行未完成的工作。进程重启会清空登记。指标快照的可选字段 `stoppedTasks` 供「指标 → Router」显示任务名和停止时间，无记录时省略。
+指标采集（含写入）、告警服务和备份调度任务异常退出后每隔 10 秒重建一次，重建后连续运行 10 分钟就清除该任务的记录。其他任务不自动重跑，以免重复执行未完成的工作。进程重启会清空登记。指标快照的可选字段 `stoppedTasks` 供「指标 → Router」显示任务名和停止时间，无记录时省略。
 
 **关停**:收到 SIGTERM 或 Ctrl-C 后,先向全部后台任务广播停止信号,再停 HTTP 接入并排空最多 30 秒,然后关闭 SSH(最多 15 秒,其中转发任务排空 5 秒);超时的服务任务才会被 abort。随后所有后台任务共用 15 秒期限退出,只有超时者被 abort;Turso 模式最后再做一次 `sync_database()`。
 
@@ -519,8 +521,9 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 
 事故状态为 `firing`、`acknowledged`、`silenced`、`resolved`。指标和时钟告警用 `alert_condition_candidates` 持久化连续采样时间。warning 和 info 持续 30 秒才触发。主机 CPU 按最近 5 分钟平均使用率判断，至少覆盖 4 分钟，达到 75% 触发警告。磁盘和内存使用率达到 80% 为警告，分别达到 90% 和 92% 为严重。两者直接触发严重和从警告升级都需持续 30 秒。FD 达到 85% 立即触发严重。这三类连续 15 分钟低于严重线才降回警告，降级不发通知。LLM 服务失败率沿用独立的触发、恢复和重开规则。其余 critical 条件立即触发。
 
-启用指标后，`build_alert_conditions` 在 `metrics` 范围内检查两项运行状态。异常退出全站共用一个事故指纹，后台任务按任务名各开一个，条件消失后按现有规则连续确认 60 秒再关闭。
+启用指标后，`build_alert_conditions` 在 `metrics` 范围内检查以下运行状态。异常退出全站共用一个事故指纹，后台任务按任务名各开一个，条件消失后按现有规则连续确认 60 秒再关闭。
 
+- `database_backup_stale` 是全站警告。进程已运行满 1 小时且超过 48 小时无成功备份时触发。升级前备份失败可直接进入警告候选，不等 48 小时。首份成功前从 `backups/status.json` 保存的首次计时起点算起。下一份成功后按现有恢复规则关闭。读不到状态时标为不可用，不判定恢复。通知只含固定原因，不带系统路径。Turso 跳过本地检查。
 - `router_unexpected_exit` 在上次记录有 `startedAt`、没有 `stoppedAt` 时触发。每次在新进程启动时计一次，保留最近 30 分钟内的最多 20 次。第 1、2 次为警告，候选时间可跨短暂重启累计。第 3 次起立即触发严重告警或升级同一事故。本次运行满 10 分钟后开始确认恢复。未满 10 分钟就正常停止时，`router-run.json` 的可选字段 `pendingExit` 保留原退出信息。每次短重启都从新进程启动时重新等 10 分钟，不增加退出次数，也不重复触发。运行满 10 分钟后正常停止就清除此字段。停机时长用本次启动时间减去指标库最后一条主机采样时间估算，缺失或为负时省略。两次主机启动编号都可用且不同时，通知说明服务器重启过。每次发现新的异常退出，Router 日志都会记录估计停机秒数和近期退出次数。崩溃原因可能只在服务的标准错误里，使用 systemd 时可查 `journalctl -u <服务名>`。
 - `router_task_stopped` 在登记中有任务时立即触发，级别为 Action。每个任务单独一条，后停的任务不会被先停的盖住。触发详情只包含任务名、停止时间和 `error` 或 `panic`。通知区分自动重建和需要重启 Router 的任务。登记清空后开始确认恢复。任务卡住但未退出时不会触发。
 
@@ -621,7 +624,9 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 
 ## 10. 自升级
 
-运维「服务与版本」的「最新二进制」查询失败时显示简短提示。原始错误和 HTTP 状态码保留在默认收起的「详情」中。
+运维「服务与版本」的数据库备份格仅对管理员可见。`GET /v1/admin/database-backup` 返回最近文件、失败原因和需另存的密钥文件名。`POST` 立即启动一份手动备份，记入管理员审计，同时有备份在跑时返回 409。仅在进行中轮询，不提供下载。Turso 显示由平台备份。旧版无法打开当前数据库且存在升级前备份时，回滚格链接到[恢复说明](../operations/runbook-database-backup.md)。
+
+运维「服务与版本」的「最新版本」查询失败时显示简短提示。原始错误和 HTTP 状态码保留在默认收起的「详情」中。
 
 `src/admin/upgrade.rs` 实现进程自替换:
 
@@ -634,6 +639,10 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 7. 新实例核对实际运行的 `/proc/self/exe` SHA-256，HTTP/SSH 启动且数据库健康后才确认成功
 
 `src/admin/upgrade_task.rs` 将最近任务及最多 1000 条有序日志原子写入 `data_dir/upgrade/current.json`；broadcast 仅唤醒 SSE，快照和序号负责重放与补发。Operations 在版本卡下方显示固定高度的浅色面板，刷新恢复，结果须手动关闭。准备／下载／校验／哈希可中断，取消接受与进入安装共用同一状态锁；安装和重启不可中断。升级、重启、回滚共用服务操作锁。journal 故障隔离维护操作，不阻塞 Router 启动；替换后失败保留实际安装状态和备份，不自动回滚数据库。旧深色弹窗、断线就解锁和 health HTTP 200 就自动刷新升级页的逻辑已移除。[完整设计、协议和验证范围](../operations/router-upgrade-progress-and-cancellation.md)
+
+升级可能改变数据库结构，旧程序未必还能启动。公开的 `GET /v1/admin/version` 仅为管理员预查 `.bak`，可选的 `rollback` 给出状态和能读到的目标构建信息。页面仅在 `ready` 且服务空闲时允许两步确认。预查结果按备份修改时间和大小在进程内复用，最多等 3 秒，未完成时后台继续检查。
+
+执行回滚时持有服务操作锁，每次重新运行备份的 `--help` 和只读 `check-db`（30 秒），不使用预查结果。检查通过后才互换程序和备份并安排重启。数据库不兼容或无法确认时返回 409，保留两个文件原样，释放锁并记录 `service.rollback_refused`。回滚只替换程序，不还原数据库。
 
 ### Client 重启、关闭、卸载与下架
 

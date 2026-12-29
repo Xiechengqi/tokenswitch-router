@@ -33,7 +33,7 @@ export default {
  "walletVoucher.error.receipt": "没有收到操作结果，请重试核对。",
  "walletVoucher.error.record": "记录不可用，请核对卡密、归属和当前状态。",
  "walletVoucher.error.redeemed": "这张卡已兑换，请核对兑换记录。",
- "walletVoucher.error.restricted": "因已核实的虚假付款记录，当前账号暂时无法下新单。请核对订单记录。",
+ "walletVoucher.error.restricted": "已核实有虚假付款或付款撤回，当前账户不能下新单。请核对订单记录。",
  "walletVoucher.error.reveal": "查看这些卡密将超过钱包当日转出额度，请少选几张。",
  "walletVoucher.error.reviewCard": "平台正在核对这张卡，暂时不能操作。卡密和余额不变，请稍后再看。",
  "walletVoucher.error.reviewOrder": "平台正在核对这一单，暂时不能操作。卡密和余额不变，请稍后再看。",

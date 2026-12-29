@@ -534,6 +534,7 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 - Router 宣告 `shareFreeAccessIntentV1` 后，Client 为已有 Share 开启公开免费前调用 `POST /v1/shares/free-access-intent`。签名 action 为 `share_free_access_intent_v1`，payload 只含 `shareId`。Router 在同一事务检查在售挂售和未结束租约，成功后返回 `intentId` 和 `expiresAt`。预留有效十分钟，在此期间市场无法为该 Share 发布车位，只有 Client 落盘后的描述同步才会公开免费设置。放弃保存时可调用 `POST /v1/shares/free-access-intent/cancel`，用 action `share_free_access_intent_cancel_v1` 签名，payload 按 `shareId`、`intentId` 顺序序列化。重复取消成功，较新的预留照常生效。
 - 已有 Router 记录时，公开免费预留附带 `currentShare`，包含 `configRevision`、`descriptorGeneration` 和 `freeAccess`。Client 用该快照核对从旧备份恢复的公开设置，并重新同步获准恢复的配置。
 - Router 宣告 `shareSubdomainIntentV1` 后，Client 修改已有 Share 地址前调用 `POST /v1/shares/subdomain-intent`。签名 action 为 `share_subdomain_intent_v1`，payload 按 `shareId`、`subdomain` 顺序序列化，其中 `subdomain` 是包含 Client 后缀的完整地址标签。Router 预留新地址十分钟，原地址继续有效。Client 落盘后的描述同步与地址切换在同一事务提交。放弃保存时用 `POST /v1/shares/subdomain-intent/cancel`、action `share_subdomain_intent_cancel_v1` 和同样的取消 payload 释放预留。
+  - 申请的地址与当前地址不同时，若这份分享还有租客，Router 返回 HTTP 409 和 `SHARE_SUBDOMAIN_HAS_TENANTS`，`details.tenants` 为租客数。按天订阅（含试用、待生效和整租）除 `ended` 外都计入，旧车位订阅除 `released`、`grant_failed` 外都计入。只挂售或只有 Token 市场买家不影响改名。拒绝时不预留新地址，原地址继续有效。此检查只在预约时执行。
 
 旧 Server 不识别新的设置补丁时会明确拒绝。已有不带 `editContext` 的普通历史编辑仍按原契约处理。含 App 选择的历史编辑等支持独立 App 设置的 Client 领取。
 
@@ -1049,7 +1050,13 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 Router 收完请求正文后，90 秒内拿到结果就返回原状态码、响应头和正文。仍在等待时，先发 HTTP 200、`Content-Type: application/json`、`Cache-Control: no-store, no-transform`、`X-Accel-Buffering: no` 和一个换行，之后每 15 秒发一个空格和换行。不带 `Content-Length` 或 `Content-Encoding`。工具应读完 JSON 并检查 `error`。成功时接上原 JSON，压缩过的先解压。失败时用原协议的错误结构正常结束，Gemini 的 `error.code` 为实际 HTTP 状态码。正文中途断开时不补写。空白不计首包或进度，不延长正文和总时限。
 
-先发的 200 只用于保持连接。记录、计量、健康、故障、会话和路由结果都看实际回应。工具断开就停止等待，释放占用，记为 `client_left`。流式、图片、视频、音频、Token 计数、模型列表、探测、规则测试、WebSocket 和 Token 市场沿用原规则。
+先发的 200 只用于保持连接。记录、计量、健康、故障、会话和路由结果都看实际回应。工具断开就停止等待，释放占用，记为 `client_left`。直连 Share 和统一网关的流式、图片、视频、音频、Token 计数、模型列表、探测、规则测试和 WebSocket 沿用原规则。
+
+Token 市场的买家 Key 和网页试用也从收完请求正文起算。四种接口的非流式请求按上述方式发送空白。建单前不先发 200，排队或等重启超过 90 秒时，建单后才开始保活。提前响应带上 `x-tokenswitch-order-id` 和已知的删减头。由 Share 转来的请求只由直连或网关保活一次。
+
+Token 市场的 Responses、Chat Completions 和 Messages 流式请求在建单后，若到第 90 秒仍未收到上游响应头，先发 HTTP 200、`Content-Type: text/event-stream` 和一条 `: keepalive\n\n` 注释。响应头发出后，每静默 15 秒发一条注释，收到字节就重新计时。注释只在事件之间发送，终态后停止，不计首字或输出，不延长任何时限。Gemini 流式不发注释，也不提前发 200，因为 Google SDK 从缓冲区开头匹配 `data:`。
+
+Token 市场先发 200 后若请求失败，工具应在 JSON 正文或对应协议的流式错误事件中读取原错误码。提示按 `Accept-Language` 返回，中文为“这次回答没有完成。是否收费以订单 {订单号} 为准：{订单页链接}”，英文为“This answer didn't finish. See order {id} for any charge: {link}”，默认用英文。已经转发部分流后中断时不补错误事件。是否能通过前置代理持续保持连接，仍需在实际域名验证。
 
 #### OpenAI Responses 的持续推理和后台续流
 
@@ -1189,7 +1196,7 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 | App | 统一 Host 允许的完整推理路径白名单 | requested model 来源 | 模型列表 |
 |---|---|---|---|
 | Claude | `POST /v1/messages`、`POST /v1/messages/count_tokens` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Claude |
-| Codex/OpenAI | `POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/completions`、`POST /v1/images/generations`、`POST /v1/embeddings` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Codex |
+| Codex/OpenAI | `POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/images/generations` | JSON body 的非空字符串 `model` | `GET /v1/models[/<id>]`，按下文选择 Codex |
 | Gemini | `POST /v1beta/models/:model:{action}`、`POST /gemini/v1beta/models/:model:{action}`、`POST /gemini/v1/models/:model:{action}`、`POST /v1/models/:model:{action}`；`action` 仅允许 `generateContent`、`streamGenerateContent`、`countTokens`、`embedContent`、`batchEmbedContents` | URL 中 `/models/` 后、动作冒号前的模型段做 UTF-8 percent decode 后得到的非空值 | `GET /v1beta/models[/<id>]`、`/gemini/v1beta/models[/<id>]`、`/gemini/v1/models[/<id>]` 或选中 Gemini 的 `/v1/models[/<id>]` |
 
 **模型列表和单个模型**适用于 Share 直连、统一入口和单通配转发。只处理 GET，末尾斜杠可省略。读取目录免费，不占 Router 的推理并发，不计入调用次数、首次使用和可用率。Key 的当日消费上限和 Share 的每日额度用完后仍可读目录。回退到 Client 时保留其授权、绑定和并发校验。
@@ -1199,17 +1206,23 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 - Claude 返回 `data[].id/type/display_name/created_at`、`first_id`、`last_id` 和 `has_more=false`，同时提供 OpenAI 的 `object` 和 `owned_by`。Gemini 返回 `models[].name`（`models/<id>`）、`displayName`、`supportedGenerationMethods`，已知上限时带 `inputTokenLimit` 和 `outputTokenLimit`。Codex 的 OpenAI 列表保留原字段并补齐 `owned_by`、`created`。带版本号的 Codex 清单保持原格式。`/v1/models?app=claude` 和 `?app=gemini` 在没有上述请求头时也返回 OpenAI 列表，没有任何提示、按唯一接口选中 Gemini 时同样如此。
 - `limit`、`before_id` 和 `pageSize` 不截断列表。首次返回全部可见模型，带 `after_id` 或 `pageToken` 时返回空列表，不发下一页令牌。未知参数忽略。在列表地址后追加 `/<id>` 可读单个对象，ID 按 UTF-8 百分号解码，允许 `/` 和 `%2F`。带 `:action` 的路径仍走原有动作处理。不存在、被屏蔽或不符合过滤规则的模型均返回对应协议的 `404 model_not_found`。
 
-上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。
+**工具里的地址**可以填 `https://api.<域名>`。工具不会自己加 `/v1` 时，填 `https://api.<域名>/v1`。只有统一入口会在识别 Agent 前改正路径。网关只改一次，结果必须能唯一对应上表中的端点。
 
-白名单的收录标准是**能否确定性地提取出模型名**，因为统一 Host 靠模型名选路——提取不到就无从决定转发给哪个 Share。据此：
+- 少写一个 `/v1` 时补上，多写一个时去掉。例如，`/messages` 和 `/v1/v1/messages` 都按 `/v1/messages` 处理。
+- Gemini 的 `/v1/v1beta/models/…` 和 `/v1beta/v1beta/models/…` 都改成 `/v1beta/models/…`。`/models/<模型>:<动作>` 补上 `/v1beta`，模型列表和单个模型的 `/models`、`/models/<模型>` 补上 `/v1`。
+- 端点名前重复的斜杠合并成一个，例如 `//v1/messages` 和 `/v1//messages`。模型名中的斜杠、百分号编码和查询参数原样保留。
 
-- 推理与其辅助端点只要请求体带必填 `model`（如 `count_tokens`、`embeddings`），就应当收录，它们在直连入口可用、在统一入口也必须可用；
-- 模型名可选或根本不存在的端点（`multipart` 音频与图像编辑、`model` 可省略的审核端点）不收录。强行收录只会把直连能成功的请求变成统一入口的 400，反而扩大而非缩小两个入口的差距；
-- Share 的 Web 路径与 `/_share-router/**` 控制面**永不**收录。它们不是推理端点，且统一 Host 是纯 API Key 入口，不得从这里暴露控制面。
+上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。地址写法不影响 Agent 识别、选层、鉴权或计费。像 `/v1/v1/v1/messages`、`/anthropic/v1/messages` 这样的路径仍返回 404，不转发，也不写入请求记录。
+
+白名单只收录 Client 已支持、网关能从请求中确定模型名的推理接口和辅助接口。网关用模型名选择 Share。
+
+- Claude 的 `count_tokens` 从请求体的必填字段 `model` 取模型名。Gemini 的动作接口从路径取模型名。
+- 不收录模型名可省略或无法提取的接口，例如审核、`multipart` 音频和图像编辑。
+- 不收录 Share 的 Web 路径和 `/_share-router/**` 控制接口。
 
 **Agent 识别**只使用客户端原生指纹。鉴权通过后，Router 根据协议、路径模板、允许读取的请求头值及其他头的存在性进行匹配。多条规则同时命中时标记冲突，Agent 为空。无匹配或冲突的请求使用默认层。
 
-已知 `agentKey` 为 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi`、`codebuddy`、`workbuddy`、`freehand`。后三个的指纹与接入方式见 `docs/architecture/agent-routing.md`；其中 FreeHand 只有 OpenAI 兼容请求（Responses、Chat Completions、模型列表）能按指纹识别。
+已知 `agentKey` 为 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi`、`codebuddy`、`workbuddy`、`freehand`。OpenCode、pi 等工具的指纹与接入方式见[网关 Agent 专门路由](agent-routing.md)。FreeHand 只有 OpenAI 兼容请求（Responses、Chat Completions、模型列表）能按指纹识别。
 
 Owner 模式为 `route` 时，唯一匹配的指纹选择对应 Agent 层。`observe` 只记录识别结果，识别成功时实时路径显示 `observed: true`。`off` 跳过检测。后两种模式均走默认层。管理接口的规则测试可选择目标层，生成的 curl 只请求标准网关入口。
 
@@ -1251,6 +1264,10 @@ Router 按用户和 Share 在进程内记录 Client 的额度拒绝、网关已�
 
 **队列顺序与会话粘性**——会话键只决定同一条规则里先用哪份 Share，不参与 Agent 识别、选层、鉴权或计费。目标返回 2xx 或重定向响应头后，同一会话优先使用这份 Share。切换成功后会话留在新的 Share，首选恢复也不主动切回。计算 Token 数时优先沿用会话已固定的 Share，即使换到备选也不会新建、更改或延长会话绑定。
 
+**固定会话遇到过载**——会话已固定的 Share 排在第一位，队列里还有别的 Share 可试时，网关收到这份 Share 的 HTTP 529 后，最多在原处重试两次。这样，短暂过载恢复后，对话还能沿用原账号的缓存。优先顺序和均衡分配都适用。新会话、没有可用备选、请求没发到 Client、计算 Token 数、WebSocket、冷却探测、冷却中转发和已经发出保活 200 的请求都不这样重试。
+
+从网关收到请求起，只有前 15 秒内可以重试。第一次等 1 秒，第二次等 3 秒，每次随机多等 0% 到 25%。如果 `Retry-After` 要求等得更久，就按它等待。超过 5 秒或带有 `x-should-retry: false` 时不在原处重试。等待期间不占用探测名额，工具断开就停止。等完重新检查会话、在线状态、冷却、模型禁用、维护和并发名额。如果另一条请求已把会话固定到别的 Share，就直接去那一份。原 Share 不能再发或两次重试后仍返回 529，就试下一份。收到其他状态码时按原有规则处理。
+
 Router 先查请求头 `x-claude-code-session-id`、`claude-code-session-id`、`session_id`、`session-id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id`、`conversation_id`。再查正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`、`metadata.sessionId` 和含 `_session_` 的 `metadata.user_id`。最后依次查请求头 `x-session-affinity`、`x-grok-session-id`、`x-grok-conv-id`。不采用 `x-client-request-id`。
 
 没有标识且 `tools` 是非空数组时，取第一条带文字的用户消息。Messages 和 Chat Completions 查 `messages`，Responses 查 `input`（字符串直接用），Gemini 查 `contents`（省略角色也算用户）。只拼接文字，忽略系统提示、缓存标记、图片、文件和工具结果。`previous_response_id` 非空或 `thread.type` 为 `continue` 时不推算。标识和开头文字分别用不同前缀与用户 ID 一起做 SHA-256，不保存原文，也不写入日志。
@@ -1284,13 +1301,15 @@ Router 先查请求头 `x-claude-code-session-id`、`claude-code-session-id`、`
   同时断开多个子任务只算一次，第二次必须是在第一次记下之后才发出的请求。第一次短等待之后，这段对话只要从这份 Share 收到响应头就清掉。已排后的，只有排后之后发出的请求收到响应头才清掉。所有 Share 都要排后时保持原来的顺序，只有一份时照常发送。保存规则后旧请求不能再写入。最多 16384 项，重启清空。
 - 两种原因首次排后均为 5 分钟，期间迟到的失败不续时。到期后再次发生，依次排后 10、20、30 分钟，最长 30 分钟。到期后一小时内没有新的结果就忘记这次退避。状态仅在当前进程保存，最多 16384 项，定期清理，重启清空。保存规则时同步移除已删除的规则和目标。`saved_route` 测试沿用同一流程。
 
-**切换时限**——并发名额已满和排队超时都不启动计时。其他实际转发的回应首次触发切换时开始计时，后续候选共用一个响应头等待时间。普通请求默认 120 秒。上述非流式 JSON 文字请求的首选很快失败时，备选共用延长后的响应头等待时间。每次转发只能用剩余时间。剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。除上述判断模型拒绝所需的有限读取外，收到不可切换的响应头（包括 2xx）即锁定目标，不等待首个正文字节；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
+**切换时限**——并发名额已满和排队超时都不启动计时。其他实际转发的回应首次触发切换时开始计时，后续候选共用一个响应头等待时间。在原 Share 重试时，从第一次收到 529 就开始计时。等待和重试都占用这段时间，换到备选时不重新计时。普通请求默认 120 秒。上述非流式 JSON 文字请求的首选很快失败时，备选共用延长后的响应头等待时间。每次转发只能用剩余时间。剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求小于 32 KiB 时，半开探测最多等待 30 秒。更大的请求需要先穿过隧道，沿用正常响应头时限，始终受本轮剩余时间限制。除上述判断模型拒绝所需的有限读取外，收到不可切换的响应头（包括 2xx）即锁定目标，不等待首个正文字节；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
 实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
 Router 到 Client 的连接断开、取消、隧道响应头超时、签名入口拒绝，以及 Client 标明的上传超时、读失败或解码失败，均不增减账号和规则两级失败计数。流式请求等满时限没有回应时，两级熔断仍记中性，按上面的规则排后。原有切换规则和等待时长不变。Client 通过内部头 `x-tokenswitch-internal-ingress-error` 标记上传阶段，公众请求无法注入该头。单独出现的上游 408、503、504 仍参与规则熔断。
 
 熔断分两级。账号级按用户、协议和 Share ID 记录，同一用户同协议的所有规则共享。401 立即开启登录失败冷却（`unauthorized`）。账号级 429 带 `Retry-After` 时立即限流（`rate_limited`），不带时连续 3 次才开启。持续离线或路由已消失连续 3 次开启离线冷却（`offline`）。规则级按路由 ID 和 Share ID 记录，未列为中性的 403、408 和 5xx 连续 3 次开启失败冷却（`failure`），普通请求收到这些响应视为账号可达。普通成功响应两级都记成功。
+
+同一请求在原 Share 重试时，熔断只按最后一次实际转发的结果记一次。中间的 529 记中性。如果等完不能再发，按最后一次 529 记一次规则级失败。
 
 未实际转发的本地拒绝、除 401/403/408/429 外的请求侧 4xx，以及实际转发后标为 `busy` 或 `own_limit` 的名额或额度占用，两级都记中性。并发名额已满的 409 和排队超时的 429 释放探测许可，继续尝试下一份。其他 409 不切换。额度暂被占用的 429（`value_quota_busy`）即使带 `Retry-After` 也不触发账号限流，切换、返回和按量继续条件不变。模型禁用在队列层跳过，底层再次检查。隧道已登记且重连未满 30 秒时跳过并保留探测机会。启动后 90 秒内，网关先试在线候选。没有可用目标且尚未转发时，最多等 15 秒，停机前在线的候选有一个回来就重新鉴权和选路。每个请求只等一次，等待不记熔断失败。
 
@@ -1310,17 +1329,19 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 内存熔断状态最多 16384 个键；纯成功请求不建记录。Closed 空闲一小时清除；Open/HalfOpen 必须空闲及冷却结束均满一小时，且无在途许可才可清除。每 10 分钟清理，满额先清过期键，不驱逐有效状态；仍满时新键暂不跟踪并限频告警。保存成功后只移除删除规则/移除目标的键，单纯调序保留；旧 revision 回包不能复活配置已移除的键：Router 在内存中记录每条规则当前 revision 与目标，结果按内存判定，不再查库。重启清空，跨实例不共享。
 
-队列最多 6 个目标，每个目标每次请求最多实际转发一次，普通转发和图像流式提交都在发送点记账。`testCapabilities.maxAttempts` 为 6。`attempts` 按实际执行顺序记录，每份 Share 只留一项。延后探测或冷却中转发时，移除原来的 `breaker_open`，在末尾记录 `response` 和真实状态码。时间不足时剩余目标记 `budget_exhausted`。
+队列最多 6 个目标，`testCapabilities.maxAttempts` 为 6。除固定会话遇到 529 时的两次重试外，每个目标每次请求最多实际转发一次。普通转发和图像流式提交都在发送点记账。每次实际转发都写入 Share 请求记录和 LLM 指标，沿用同一尝试组，编号依次递增。
+
+`attempts` 按实际执行顺序记录，每份 Share 只留一项。在原 Share 重试后，`retries` 表示额外转发的次数，没重试时省略。`durationMs` 从第一次发出算到最后一次收到响应，包含中间的等待。延后探测或冷却中转发时，移除原来的 `breaker_open`，在末尾记录 `response` 和真实状态码。时间不足时剩余目标记 `budget_exhausted`。
 
 收到 2xx 或不可切换的响应（如普通 400）就直接返回。尚未发出保活响应时，普通队列、延后探测和冷却中的尝试都走完后，只要有一份并发名额已满或排队超时，就返回其中最后一份的响应，不转按量付费。后面的 502、限流、打不开对话或没有模型等可切换失败都不能盖掉它。并发 409 的状态码、响应头和正文原样保留。排队超时沿用原有的 429、`Retry-After: 5` 和拒绝汇总。
 
-没有并发名额已满或排队超时时，已同意的按量继续仍按原条件优先处理，购买失败保留原来的拒绝提示。普通队列默认返回最后一次真实响应。冷却中转发得到可切换的失败时，默认保留已有的真实响应。若默认响应允许在 60 秒内重试，就保留它。否则优先原样返回最近一份允许在 60 秒内重试的真实响应，包括冷却中转发得到的响应。请求记录的 Share 和位置随响应一起选取，`attempts` 和拒绝汇总仍按实际尝试顺序记录。
+没有并发名额已满或排队超时时，已同意的按量继续仍按原条件优先处理，购买失败保留原来的拒绝提示。普通队列默认返回最后一次真实响应。冷却中转发得到可切换的失败时，默认保留已有的真实响应。若默认响应允许在 60 秒内重试，就保留它。原 Share 的 529 也参与选择。否则优先原样返回最近一份允许在 60 秒内重试的真实响应，包括冷却中转发得到的响应。请求记录的 Share 和位置随响应一起选取，`attempts` 和拒绝汇总仍按实际尝试顺序记录。
 
 真实响应须来自上游，状态码为 408、429、500、502、503、504、520–524 或 529，没有 `x-should-retry: false`，且 `Retry-After` 缺省或不超过 60 秒。卖家登录失效、账号限额重置时间未知或超过 60 秒、断线、隧道中断和 Router 等待超时均不算。若没有这样的响应，但有在线 Share 因冷却跳过，剩余冷却不超过 60 秒且本次未发现卖家账号限额或登录失效，则按其中最短的等待返回冷却 503，记录中的 Share 和位置留空。两者都没有时沿用默认响应。以上选择不增加转发、等待或按量购买。
 
 没有真实响应且仍有未禁用目标离线或限流时返回 503，只有模型禁用及资格失效时返回模型禁用 403，全部资格失效时保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
 
-实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。计数表示可切换失败后实际开始的下一次上游转发。并发名额已满和排队超时不算失败，换下一份不计入；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
+实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。可切换失败后，实际向另一份 Share 发出请求才计一次切换。在同一份 Share 上重试不增加切换次数，也不计入切换告警。并发名额已满和排队超时不算失败，换下一份不计入；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
 
 模型列表分两种模式，取决于该用户在该 App 下的路由配置形态。这里的“配置形态”指该请求所属 Agent 的**有效规则集**：该 Agent 层在此 App 下有任意规则时只含本层规则；否则（含未识别 Agent）为默认层该 App 下的全部规则。
 
@@ -1367,7 +1388,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 401 | `api_key_invalid` | 其他无效凭据，包括已被覆盖、无法再匹配的旧密钥 |
 | 429 | `api_key_attempts_limited` | 同一地址的不同错误密钥耗尽查验额度。陌生密钥按 `Retry-After: 3` 重试，过去一小时成功且仍在缓存的密钥继续正常查验。见[限流与封禁手册](../operations/runbook-share-client-bans.md) |
 | 403 | `user_api_token_scope_forbidden` | 统一入口的账户 Key 没有调用权限 |
-| 404 | `user_model_route_path_unsupported` | 统一 host 上的非白名单路径 |
+| 404 | `user_model_route_path_unsupported` | 网关没有这个地址。提示会显示路径的前 80 个字符，不含查询参数，并建议把工具里的地址填成网关入口。工具不会自己加 `/v1` 时，填网关入口加 `/v1`。提示按 `Accept-Language` 显示中文或英文，未指定时同时显示英文和中文。`details.path` 保留完整路径。 |
 | 405 | `user_model_route_method_not_allowed` | 推理路径不是 POST |
 | 408 | `user_model_route_request_body_timeout` | 请求体读取超时 |
 | 413 | `user_model_route_request_body_too_large` | 命中 Router 对应请求体上限 |
@@ -1409,7 +1430,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 503 | `share_account_unavailable` | 买家已通过鉴权，卖家账号暂时不可用且未接上按量继续。中断成立前带 `Retry-After: 5`，成立后带 `x-should-retry: false`。仅付费按日订阅显示退款和接续设置链接。 |
 | 503 或 403 | `share_offline` | 重启重连超时或等待已满返回 503。平时卖家设备断线，每天额度订阅显示按分钟退款说明和订阅链接，带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
-| 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
+| 404 | `user_model_route_not_configured` | 有可用 Share 时提示到统一网关配规则。若 `details.strict` 为 true，提示该工具的单独规则未包含这个模型，可以补上模型或沿用默认规则。没有可用 Share 时提示去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
 
 尚未发出保活响应时，这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线、卖家账号暂时不可用和等待响应头超时外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。全部尝试都因额度用完而失败时，沿用最后一份的额度提示、重置时间和可用的扩容链接。其他多份 Share 均失败的情况最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。除额度错误和 `SHARE_CAPABILITY_DISABLED` 外，有效订阅买家遇到卖家侧 401 或 Client 同时报告账号认证失败的 403 时，Router 也会改写响应，不转发上游原文和响应头。买家 Key 错误、身份要求、滥用拦截、入口签名错误、模型限制、内容审核、工具权限和买家额度仍按原规则处理。其他上游错误在保活前原样返回。保活后保留符合该协议的错误 JSON，纯文本等其他格式改为该协议的错误提示。卖家错误记录保留原文。
 

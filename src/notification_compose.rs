@@ -133,6 +133,11 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
     let duration = facts["durationSecs"].as_u64();
     let trigger = &facts["trigger"];
     match kind {
+        crate::database_backup::KIND => {
+            copy.summary_zh = "数据库已成功备份。".into();
+            copy.summary_en = "The database backup succeeded.".into();
+            return;
+        }
         "router_unexpected_exit" => {
             copy.summary_zh = "Router 已稳定运行 10 分钟。".into();
             copy.summary_en = "Router has been running steadily for 10 minutes.".into();
@@ -278,6 +283,7 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
 /// Task identifiers come from the spawn sites, never from exception text.
 pub(crate) fn task_names(name: &str) -> (&str, &str) {
     match name {
+        crate::run_health::BACKUPS => ("数据库备份", "Database backup"),
         crate::run_health::METRICS => ("指标采集", "Metrics collection"),
         crate::run_health::ALERTING => ("告警服务", "Alert service"),
         "Market payments" => ("充值对账", "Top-up reconciliation"),
@@ -711,6 +717,10 @@ fn decision_summary(kind: &str, facts: &serde_json::Value) -> Option<(String, St
                     "The buyer reported payment after the order closed.",
                 ),
                 "disputed" => ("付款有争议。", "The payment is disputed."),
+                "reversed" => (
+                    "卖家报告交卡后付款被撤回。请核对双方说明。",
+                    "The seller reports a payment reversal after delivery. Review both statements.",
+                ),
                 "appealed" => (
                     "买家申诉，请复核购买限制。卡密和款项不变。",
                     "The buyer appealed. Review the purchase restriction only. Vouchers and money stay unchanged.",
@@ -887,7 +897,27 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         summary_zh: String::new(),
         summary_en: String::new(),
     };
-    if kind == "router_unexpected_exit" {
+    if kind == crate::database_backup::KIND
+        && let Some(entry) = entry
+    {
+        let (zh, en) = if facts["beforeFailed"] == true {
+            (
+                "升级前的数据库备份失败。",
+                "The database backup before the upgrade failed.",
+            )
+        } else {
+            (entry.copy.summary_zh, entry.copy.summary_en)
+        };
+        let (why_zh, why_en) = match facts["reason"].as_str() {
+            Some("no_space") => ("磁盘空间不足。", " Not enough disk space."),
+            Some("write_failed") => ("无法写入备份。", " Could not write the backup."),
+            Some("check_failed") => ("备份检查未通过。", " Backup verification failed."),
+            Some(_) => ("原因未明。", " The cause is unknown."),
+            None => ("", ""),
+        };
+        copy.summary_zh = format!("{zh}{why_zh}");
+        copy.summary_en = format!("{en}{why_en}");
+    } else if kind == "router_unexpected_exit" {
         exit_summary(&mut copy, facts);
     } else if kind == "router_task_stopped"
         && let Some(name) = facts["name"].as_str()
@@ -1208,6 +1238,7 @@ impl ComposedNotice {
                         | "platform_email_failing"
                         | crate::entry_health::KIND
                         | crate::database_watch::KIND
+                        | crate::database_backup::KIND
                         | "router_unexpected_exit"
                         | "router_task_stopped"
                 ) {

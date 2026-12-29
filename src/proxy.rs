@@ -1,11 +1,13 @@
 use crate::model_route_traffic::ModelRouteTrafficProgress;
 use crate::route_answers::{LARGE_BODY, RouteAnswer};
 use crate::token_market::usage_check;
+mod base_path;
 pub(crate) mod client_connection;
 pub(crate) mod model_list;
 use model_list::ModelList;
 pub(crate) mod long_answer;
 mod overflow;
+mod overloaded;
 mod recovery;
 mod refusals;
 pub(crate) mod responses_trace;
@@ -3075,6 +3077,24 @@ pub(crate) async fn user_model_proxy_handler_unboxed(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
 ) -> Response {
+    if let Some(mut path) = base_path::corrected(req.uri().path()) {
+        if let Some(query) = req.uri().query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        if let Ok(target) = axum::http::Uri::try_from(path) {
+            let mut parts = req.uri().clone().into_parts();
+            parts.path_and_query = target.into_parts().path_and_query;
+            let uri = axum::http::Uri::from_parts(parts).unwrap();
+            // Runs before authentication, so cap what a stranger can write to the log.
+            info!(
+                original_path = %format_args!("{:.80}", req.uri().path()),
+                new_path = %format_args!("{:.80}", uri.path()),
+                "corrected gateway base path"
+            );
+            *req.uri_mut() = uri;
+        }
+    }
     let context = BodyContext::attach(&mut req, peer);
     let response = if responses_ws::requested(&req) {
         responses_ws::upgrade(state, peer, req, true).await
@@ -3185,7 +3205,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         return unified_api_error_response(
             StatusCode::NOT_FOUND,
             "user_model_route_path_unsupported",
-            "this path is not available on the unified API host",
+            &refusals::unsupported_path(&state.config, &parts),
             serde_json::json!({ "path": path }),
         );
     };
@@ -3436,6 +3456,8 @@ struct ModelRouteDispatch {
     group: String,
     number: u32,
     retry: bool,
+    /// Same-Share retries must also charge preparation time to the failover clock.
+    overload_deadline: Option<Instant>,
     progress: Arc<DispatchProgress>,
     has_next: bool,
     /// Response-header wait for this attempt when shorter than the default:
@@ -3457,8 +3479,14 @@ impl ModelRouteDispatch {
         &self,
         metrics: &MetricsRegistry,
         cancellation: &CancellationToken,
-        timeout: Duration,
+        timeout: &mut Duration,
     ) -> Result<(), ReorderBeforeSend> {
+        if let Some(deadline) = self.overload_deadline {
+            *timeout = (*timeout).min(deadline.saturating_duration_since(Instant::now()));
+            if *timeout < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT {
+                return Err(ReorderBeforeSend);
+            }
+        }
         if cancellation.is_cancelled() {
             return Ok(());
         }
@@ -3466,7 +3494,7 @@ impl ModelRouteDispatch {
             Instant::now()
         } else {
             self.answer
-                .start(self.has_next.then_some(self.ordered_at), timeout)
+                .start(self.has_next.then_some(self.ordered_at), *timeout)
                 .ok_or(ReorderBeforeSend)?
         };
         let timer = tokio::time::Instant::now();
@@ -3903,8 +3931,8 @@ fn model_route_queue_order(
 /// Production and saved-rule diagnostics share this exact candidate loop.
 /// Header commitment, probe pacing and ACL/usage attribution are identical.
 ///
-/// Targets run in queue order (`model_route_queue_order`), each forwarded at
-/// most once. After one half-open probe, other probes wait at the tail.
+/// Targets run in queue order (`model_route_queue_order`). Only a pinned
+/// first choice can repeat, on 529. After one probe, others wait at the tail.
 /// Only after those targets run out, and before any purchase, try live
 /// Shares held back by failures or sign-in errors without claiming a probe.
 /// Both passes share the failover deadline and replace each retried target's
@@ -4002,8 +4030,8 @@ async fn execute_resolved_model_route(
     let streaming = !long_wait && model_route_request_streams(parts.uri.path(), &body_bytes);
     let default_header_timeout =
         model_route_header_timeout(&state.config.proxy_stream, long_wait, None);
-    // Set when the first forwarded answer sends the request on to the next
-    // target. A hung primary still leaves the backups one full header wait.
+    // A pinned Share's first 529 starts this same clock before its backoff.
+    // A hung primary still leaves the backups one full header wait.
     let mut failover_started: Option<Instant> = None;
     let mut trace = Vec::with_capacity(candidates.len());
     let mut reasons = HashMap::new();
@@ -4023,12 +4051,43 @@ async fn execute_resolved_model_route(
     let mut sent_to_client = false;
     let mut forwarded = 0u32;
     let mut previous_forward = false;
+    let mut overload: Option<overloaded::Retry> = None;
     let counts_tokens = is_token_count_path(parts.uri.path());
     let cooldown = |id: &str| {
         state
             .store
             .route_breakers
             .scoped_cooldown(&resolution.route_id, &target_scope, id)
+    };
+    let record_overload = |prev: overloaded::Retry| {
+        state.store.record_user_model_route_outcomes(
+            resolution,
+            app_type,
+            share(prev.index),
+            None,
+            BreakerOutcome::Success,
+            BreakerOutcome::Failure {
+                retry_after: prev.retry_after,
+            },
+        )
+    };
+    let has_backup = async |queue: &VecDeque<usize>| {
+        let backups = queue.iter().filter_map(|&i| {
+            let (id, domain, _, unavailable) = &candidates[i];
+            (unavailable.is_none()
+                && !exhausted.contains(id.as_str())
+                && !cooldown(id).is_some_and(|c| c.rejecting)
+                && !state
+                    .store
+                    .is_requested_model_blocked(id, app_type, requested_model))
+            .then_some((id.as_str(), domain.as_str()))
+        });
+        overloaded::has_backup(
+            state,
+            backups,
+            (app_type == "gemini").then(|| parts.uri.path()),
+        )
+        .await
     };
     let select_failure = |original: Option<RouteReply>,
                           trace: &[crate::models::ModelRouteAttempt],
@@ -4086,6 +4145,15 @@ async fn execute_resolved_model_route(
         }
     };
     loop {
+        // A skipped retry never replaced the previous 529. Settle that answer
+        // once, before moving to a different Share, even after a local refusal.
+        if let Some(prev) = overload.take_if(|p| queue.front() != Some(&p.index)) {
+            record_overload(prev).await;
+            if long_answer::committed(&parts) {
+                break;
+            }
+            continued_search = true;
+        }
         if queue.is_empty() && !last_resorts.is_empty() {
             last_pass = true;
             queue = std::mem::take(&mut last_resorts);
@@ -4094,6 +4162,28 @@ async fn execute_resolved_model_route(
             break;
         };
         let (target_share_id, subdomain, priority, unavailable) = &candidates[index];
+        let same_share = overload.is_some();
+        if same_share {
+            let pinned = session.and_then(|key| {
+                state
+                    .store
+                    .route_affinity
+                    .sticky_target(&resolution.route_id, key)
+            });
+            if pinned.as_ref() != Some(target_share_id) {
+                if let Some(at) = queue
+                    .iter()
+                    .position(|&i| Some(share(i)) == pinned.as_deref())
+                {
+                    let next = queue.remove(at).unwrap();
+                    queue.push_front(next);
+                }
+                continue;
+            }
+            if !overloaded::early(&parts, Duration::ZERO) || !has_backup(&queue).await {
+                continue;
+            }
+        }
         let retry = deferred[index] || last_pass;
         if retry {
             // Share IDs are unique within a route.
@@ -4101,6 +4191,13 @@ async fn execute_resolved_model_route(
                 attempt.target_share_id != *target_share_id
             });
         }
+        // Until a new send actually starts, keep the previous status and time.
+        let retries = overload.map(|prev| prev.retries);
+        let mut skipped = |attempt| {
+            if !same_share {
+                trace.push(attempt);
+            }
+        };
         let started = Instant::now();
         let mut attempt = crate::models::ModelRouteAttempt {
             target_share_id: target_share_id.clone(),
@@ -4108,6 +4205,7 @@ async fn execute_resolved_model_route(
             outcome: "response",
             reason: None,
             status_code: None,
+            retries,
             duration_ms: 0,
         };
         if let Some(reason) = unavailable {
@@ -4116,14 +4214,14 @@ async fn execute_resolved_model_route(
                 ModelRoutePrimaryUnavailable::AppUnavailable => "app_unavailable",
                 ModelRoutePrimaryUnavailable::Unauthorized => "unauthorized",
             };
-            trace.push(attempt);
+            skipped(attempt);
             continue;
         }
         let remaining = failover_started
             .map(|started| default_header_timeout.saturating_sub(started.elapsed()));
         if remaining.is_some_and(|remaining| remaining < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT) {
             attempt.outcome = "budget_exhausted";
-            trace.push(attempt);
+            skipped(attempt);
             continue;
         }
         if state
@@ -4132,7 +4230,7 @@ async fn execute_resolved_model_route(
         {
             model_blocked = true;
             attempt.outcome = "model_blocked";
-            trace.push(attempt);
+            skipped(attempt);
             continue;
         }
         if app_type == "gemini" {
@@ -4144,12 +4242,12 @@ async fn execute_resolved_model_route(
                 Ok(true) => {}
                 Ok(false) => {
                     attempt.outcome = "app_unavailable";
-                    trace.push(attempt);
+                    skipped(attempt);
                     continue;
                 }
                 Err(error) => {
                     attempt.outcome = "app_unavailable";
-                    trace.push(attempt);
+                    skipped(attempt);
                     failures.local =
                         Some((error.into_response(), target_share_id.clone(), *priority));
                     continue;
@@ -4158,13 +4256,19 @@ async fn execute_resolved_model_route(
         }
         // A session pinned to a working target does not spend its request on
         // probing another one; it only probes after everything else failed.
-        let may_probe =
-            !counts_tokens && (retry || (!probed && sticky.is_none_or(|pinned| pinned == index)));
+        let may_probe = !same_share
+            && !counts_tokens
+            && (retry || (!probed && sticky.is_none_or(|pinned| pinned == index)));
         let active = state
             .proxy
             .route_by_share_id(target_share_id)
             .await
-            .is_some_and(|route| route.subdomain() == *subdomain);
+            .is_some_and(|route| {
+                route.subdomain() == *subdomain && (!same_share || !overloaded::maintained(&route))
+            });
+        if same_share && !active {
+            continue;
+        }
         if !active
             && state.recovering(target_share_id) == Some(subdomain.as_str())
             && parts.extensions.get::<UnifiedIdentity>().is_some()
@@ -4173,7 +4277,7 @@ async fn execute_resolved_model_route(
             // No probe permit and no offline breaker outcome for this gap.
             runtime_unavailable = true;
             attempt.outcome = "offline";
-            trace.push(attempt);
+            skipped(attempt);
             returning.push((target_share_id.clone(), subdomain.clone()));
             continue;
         }
@@ -4197,13 +4301,16 @@ async fn execute_resolved_model_route(
             let current = cooldowns();
             if !active || (current.wait.is_some() && current.last_resort.is_none()) {
                 attempt.outcome = "breaker_open";
-                trace.push(attempt);
+                skipped(attempt);
                 continue;
             }
             // With the wait already cleared, this is an ordinary attempt.
             (None, current.last_resort)
         } else {
             let mut permit = acquire();
+            if same_share && !matches!(permit, ScopedPermit::Allowed { .. }) {
+                continue;
+            }
             if matches!(permit, ScopedPermit::Rejected)
                 && active
                 && breakers.tunnel_restored(&target_scope, target_share_id)
@@ -4224,7 +4331,7 @@ async fn execute_resolved_model_route(
                 ScopedPermit::Rejected | ScopedPermit::ProbeDeferred => {
                     runtime_unavailable = true;
                     attempt.outcome = "breaker_open";
-                    trace.push(attempt);
+                    skipped(attempt);
                     if matches!(permit, ScopedPermit::ProbeDeferred) {
                         deferred[index] = true;
                         queue.push_back(index);
@@ -4239,7 +4346,7 @@ async fn execute_resolved_model_route(
         if !active {
             runtime_unavailable = true;
             attempt.outcome = "offline";
-            trace.push(attempt);
+            skipped(attempt);
             // Replacing an SSH lease is a short transport transition. A
             // sustained absence still participates in the offline breaker.
             if state
@@ -4281,8 +4388,12 @@ async fn execute_resolved_model_route(
             .get::<Arc<ModelRouteTrafficProgress>>()
             .map(|progress| {
                 let mut attempts = trace.clone();
+                if same_share {
+                    attempts.pop();
+                }
                 attempts.push(crate::models::ModelRouteAttempt {
                     outcome: "waiting",
+                    duration_ms: overload.map_or(0, |p| p.first_sent.elapsed().as_millis() as u64),
                     ..attempt.clone()
                 });
                 (progress.clone(), attempts)
@@ -4299,7 +4410,10 @@ async fn execute_resolved_model_route(
             track_stop: streaming && app_type != "gemini" && body_bytes.len() < LARGE_BODY,
             group: group.clone(),
             number: forwarded + 1,
-            retry: previous_forward,
+            retry: previous_forward && !same_share,
+            overload_deadline: overload
+                .and(failover_started)
+                .map(|start| start + default_header_timeout),
             progress: dispatched.clone(),
             has_next: !queue.is_empty(),
             header_timeout: (header_timeout < default_header_timeout).then_some(header_timeout),
@@ -4312,25 +4426,43 @@ async fn execute_resolved_model_route(
             &attempt_resolution,
         )
         .await;
+        let answered = Instant::now();
+        let sent = dispatched.started.get().map(|&(sent, _)| sent);
         // Some pre-upstream refusals skip the normal forwarded counter.
-        sent_to_client |= dispatched.started.get().is_some();
+        sent_to_client |= sent.is_some();
         let waited = dispatched.wait.get().copied().unwrap_or_default();
-        let duration_ms = started.elapsed().saturating_sub(waited).as_millis() as u64;
-        if let Some(start) = failover_started.as_mut() {
-            *start += waited;
-        }
+        let first_sent = overload.map(|p| p.first_sent).or(sent);
+        let ingress_rejected = response.extensions().get::<KeyError>().is_some()
+            || response
+                .extensions()
+                .get::<crate::proxy_request_body::LocalIngressFailure>()
+                .is_some();
+        let duration_ms = if let Some(prev) = overload {
+            if sent.is_none() {
+                // A local refusal leaves the last real answer in place.
+                if !ingress_rejected {
+                    continue;
+                }
+                record_overload(prev).await;
+                attempt.retries = trace.last().unwrap().retries;
+            }
+            overload = None;
+            trace.pop();
+            reasons.remove(target_share_id);
+            prev.first_sent.elapsed().as_millis() as u64
+        } else {
+            if let Some(start) = failover_started.as_mut() {
+                *start += waited;
+            }
+            started.elapsed().saturating_sub(waited).as_millis() as u64
+        };
         if response.extensions().get::<ReorderBeforeSend>().is_some() {
             drop(guard);
             queue.push_front(index);
             (ordered_at, deferred_for_maintenance) = order(&mut queue, &mut sticky);
             continue;
         }
-        if response.extensions().get::<KeyError>().is_some()
-            || response
-                .extensions()
-                .get::<crate::proxy_request_body::LocalIngressFailure>()
-                .is_some()
-        {
+        if ingress_rejected {
             // No backend saw this request. Router memory/decode failures must
             // not trip a Share breaker or trigger cross-account retries.
             drop(guard);
@@ -4353,6 +4485,10 @@ async fn execute_resolved_model_route(
             || (socket_turn.is_none()
                 && provider_rejected_model_before_upstream(response.status(), response.headers()))
         {
+            if same_share && sent.is_some() {
+                forwarded += 1;
+                continued_search = true;
+            }
             model_blocked = true;
             attempt.outcome = "model_blocked";
             attempt.status_code = Some(response.status().as_u16());
@@ -4361,7 +4497,6 @@ async fn execute_resolved_model_route(
             drop(guard);
             continue;
         }
-        let sent = dispatched.started.get().map(|&(sent, _)| sent);
         let did_forward = sent.is_some();
         forwarded += u32::from(did_forward);
         // An offline or locally refused probe cost nothing, so it does not count.
@@ -4472,6 +4607,45 @@ async fn execute_resolved_model_route(
                 && !(socket_turn.is_some() && did_forward)
                 && model_route_status_is_failoverable(status)
         };
+        let real = did_forward && !transport && !router_timeout;
+        let retry_soon = real
+            && socket_turn.is_none()
+            && failoverable
+            && !purchase
+            && refusals::retry_soon(&response, retry_after, reasons.get(target_share_id));
+        if retry_soon
+            && !queue.is_empty()
+            && let Some(first_sent) = first_sent
+            && let Some(delay) = overloaded::delay(
+                &parts,
+                &response,
+                retry_after,
+                retries.unwrap_or(0),
+                default_header_timeout
+                    .saturating_sub(failover_started.unwrap_or(answered).elapsed()),
+                sticky == Some(index) && trace.len() == 1,
+                !counts_tokens && !probing && !last_pass && !capacity && !quota,
+            )
+            && has_backup(&queue).await
+        {
+            drop(guard);
+            failover_started.get_or_insert(answered);
+            failures.record(
+                (response, target_share_id.clone(), *priority),
+                true,
+                true,
+                false,
+            );
+            overload = Some(overloaded::Retry {
+                index,
+                first_sent,
+                retries: retries.unwrap_or(0) + 1,
+                retry_after,
+            });
+            overloaded::wait(failures.real.as_mut().unwrap().0.body_mut(), delay).await;
+            queue.push_front(index);
+            continue;
+        }
         let (target_outcome, route_outcome) = if counts_tokens
             || transport
             || router_timeout
@@ -4577,10 +4751,6 @@ async fn execute_resolved_model_route(
         }
         let (mut response, target_share_id, position) = if failoverable {
             let keep_original = last_pass && failures.real.is_some();
-            let real = did_forward && !transport && !router_timeout;
-            let retry_soon = real
-                && socket_turn.is_none()
-                && refusals::retry_soon(&response, retry_after, reasons.get(target_share_id));
             // The last pass still owes an offline or rate-limited Share its
             // purchase check, as if the cooling Share had been skipped.
             let search = has_next || busy.is_some() || pending.is_some() || last_pass;
@@ -4914,11 +5084,20 @@ fn request_display_agent(
     let path = parts.uri.path();
     crate::agent_detect::display_agent(
         &parts.extensions,
-        infer_user_model_request_app(path).as_deref(),
+        infer_model_api_app(path).as_deref(),
         path,
         &parts.headers,
         state.store.agent_detect.mode() != crate::agent_detect::policy::DetectionMode::Off,
     )
+}
+
+// Direct Share display, CORS and inference accounting also cover these
+// legacy paths. They are not routable through the unified gateway.
+fn infer_model_api_app(path: &str) -> Option<String> {
+    infer_user_model_request_app(path).or_else(|| {
+        let path = path.split('?').next()?.trim_matches('/');
+        matches!(path, "v1/completions" | "v1/embeddings").then(|| "codex".into())
+    })
 }
 
 fn infer_user_model_request_app(path: &str) -> Option<String> {
@@ -4934,11 +5113,7 @@ fn infer_user_model_request_app(path: &str) -> Option<String> {
         // sending a request; leaving it out made the unified host 404 where a
         // direct Share connection succeeds.
         "v1/messages" | "v1/messages/count_tokens" => return Some("claude".to_string()),
-        "v1/responses"
-        | "v1/chat/completions"
-        | "v1/completions"
-        | "v1/images/generations"
-        | "v1/embeddings" => {
+        "v1/responses" | "v1/chat/completions" | "v1/images/generations" => {
             return Some("codex".to_string());
         }
         _ => {}
@@ -5523,8 +5698,7 @@ fn is_browser_share_model_api_path(method: &axum::http::Method, path: &str) -> b
     if matches!(*method, Method::GET | Method::OPTIONS) && model_list::is_path(path) {
         return true;
     }
-    matches!(*method, Method::POST | Method::OPTIONS)
-        && infer_user_model_request_app(path).is_some()
+    matches!(*method, Method::POST | Method::OPTIONS) && infer_model_api_app(path).is_some()
 }
 
 pub(crate) async fn is_direct_share_model_api_request(
@@ -7621,7 +7795,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         && (persistent_candidate
             || slow_market
             || long_answer::wait(&parts).is_some_and(long_answer::Wait::enabled));
-    let header_timeout = model_route_header_timeout(
+    let mut header_timeout = model_route_header_timeout(
         &state.config.proxy_stream,
         long_wait,
         model_route_dispatch.as_ref().and_then(|d| d.header_timeout),
@@ -7702,7 +7876,9 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         None
     };
     if let Some(dispatch) = &model_route_dispatch {
-        if let Err(reorder) = dispatch.start(&state.metrics, &share_cancellation, header_timeout) {
+        if let Err(reorder) =
+            dispatch.start(&state.metrics, &share_cancellation, &mut header_timeout)
+        {
             return axum::Extension(reorder).into_response();
         }
         share_llm_metrics_guard = share_metrics();
@@ -8821,13 +8997,14 @@ async fn handle_image_generation_stream_submit(
     ));
 
     let request_started = Instant::now();
-    let header_timeout = model_route_header_timeout(
+    let mut header_timeout = model_route_header_timeout(
         &state.config.proxy_stream,
         false,
         model_route_dispatch.as_ref().and_then(|d| d.header_timeout),
     );
     if let Some(dispatch) = &model_route_dispatch
-        && let Err(reorder) = dispatch.start(&state.metrics, &share_cancellation, header_timeout)
+        && let Err(reorder) =
+            dispatch.start(&state.metrics, &share_cancellation, &mut header_timeout)
     {
         return axum::Extension(reorder).into_response();
     }
@@ -10284,7 +10461,7 @@ pub(crate) fn is_inference(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::POST
         && !is_token_count_path(path)
         && !model_list::is_path(path)
-        && (is_llm_inference_request(method, path) || infer_user_model_request_app(path).is_some())
+        && (is_llm_inference_request(method, path) || infer_model_api_app(path).is_some())
 }
 
 fn is_token_count_path(path: &str) -> bool {
@@ -13591,9 +13768,7 @@ pub(crate) mod tests {
             ("/v1/messages", "claude"),
             ("/v1/messages/count_tokens", "claude"),
             ("/v1/responses", "codex"),
-            ("/v1/embeddings", "codex"),
             ("/v1/chat/completions", "codex"),
-            ("/v1/completions", "codex"),
             ("/v1/images/generations", "codex"),
             (
                 "/v1beta/models/gemini-3-pro:streamGenerateContent",
@@ -13611,8 +13786,8 @@ pub(crate) mod tests {
         for path in [
             "/v1/responses-anything",
             "/v1/messages-batch",
-            // Adjacent to the newly allowed helpers, but not themselves allowed:
-            // no extractable model name, so there is nothing to route on.
+            "/v1/completions",
+            "/v1/embeddings",
             "/v1/messages/count_tokens/extra",
             "/v1/embeddings/batch",
             "/v1/audio/transcriptions",
@@ -13628,6 +13803,16 @@ pub(crate) mod tests {
                 None,
                 "non-inference path must stay isolated: {path}"
             );
+        }
+    }
+
+    #[test]
+    fn unsupported_gateway_paths_keep_share_cors_and_inference_checks() {
+        use axum::http::Method;
+        for path in ["/v1/completions", "/v1/embeddings"] {
+            assert!(is_inference(&Method::POST, path));
+            assert!(is_browser_share_model_api_path(&Method::POST, path));
+            assert!(is_browser_share_model_api_path(&Method::OPTIONS, path));
         }
     }
 

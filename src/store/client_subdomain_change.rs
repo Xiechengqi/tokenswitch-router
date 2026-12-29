@@ -201,12 +201,22 @@ pub(super) fn active_share_tenants(
     conn: &Connection,
     installation_id: &str,
 ) -> Result<i64, AppError> {
+    count_active_share_tenants(conn, installation_id, None)
+}
+
+pub(super) fn count_active_share_tenants(
+    conn: &Connection,
+    installation_id: &str,
+    share_id: Option<&str>,
+) -> Result<i64, AppError> {
     conn.query_row(
         "SELECT (SELECT COUNT(*) FROM share_market_subscriptions
-                 WHERE installation_id = ?1 AND status NOT IN ('released', 'grant_failed'))
+                 WHERE installation_id = ?1 AND (?2 IS NULL OR share_id = ?2)
+                   AND status NOT IN ('released', 'grant_failed'))
               + (SELECT COUNT(*) FROM share_daily_subscriptions
-                 WHERE installation_id = ?1 AND status != 'ended')",
-        params![installation_id],
+                 WHERE installation_id = ?1 AND (?2 IS NULL OR share_id = ?2)
+                   AND status != 'ended')",
+        params![installation_id, share_id],
         |row| row.get(0),
     )
     .map_err(db_error("count Share Market tenants"))

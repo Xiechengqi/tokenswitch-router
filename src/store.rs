@@ -1059,6 +1059,7 @@ fn build_dashboard_country_aggregation(
 
 #[derive(Clone)]
 pub struct AppStore {
+    pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
     /// The public Token Market catalog, shared by every visitor for a moment.
     pub(crate) token_market_catalog:
@@ -1905,7 +1906,14 @@ impl AppStore {
             conn.pragma_update(None, "journal_mode", "WAL")
                 .map_err(|e| AppError::Internal(format!("enable sqlite WAL failed: {e}")))?;
         }
-        crate::schema::apply(&conn)?;
+        let backups = crate::database_backup::Backups::new(config, Utc::now().timestamp());
+        if config.database.mode == DatabaseMode::Local {
+            crate::schema::apply_with_hook(&conn, || {
+                backups.before_migration(Utc::now().timestamp())
+            })?;
+        } else {
+            crate::schema::apply(&conn)?;
+        }
         let market_fx_rate =
             crate::market_fx::load_snapshot(&conn, config.market_usd_cny_rate_micros)?;
         // Provider reconciliation and rank generation can scan years of market
@@ -1936,6 +1944,7 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            backups,
             market_email: Arc::new(crate::token_market::email(&config.tunnel_domain)),
             token_market_keys: crate::token_market::KeyVault::load(&conn, &config.data_dir)?,
             exposures: Default::default(),
@@ -2224,6 +2233,7 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            backups: crate::database_backup::Backups::disabled(),
             market_email: Arc::new("token@localhost".into()),
             token_market_keys: crate::token_market::KeyVault::for_test(),
             exposures: Default::default(),
@@ -9890,6 +9900,7 @@ impl AppStore {
             .remove(share_id)
             .filter(|_| !user_blocked),
             subscription_usage: Vec::new(),
+            affected_buyers: None,
             codex_image_test_model: share.app_providers.codex_image_test_model(&share.bindings),
             grant_capability_policy: share.contract_version
                 >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
@@ -12546,6 +12557,27 @@ impl AppStore {
         ensure_share_id_writable_by_installation(&tx, &input.share_id, &input.installation_id)?;
         validate_share_namespace_for_installation(&tx, &input.installation_id, &label)
             .map_err(share_subdomain_save_error)?;
+        let current =
+            crate::public_hosts::get_live_by_subject(&tx, PublicHostKind::Share, &input.share_id)
+                .map_err(map_public_host_error)?;
+        if current.is_some_and(|host| {
+            host.installation_id.as_deref() == Some(input.installation_id.as_str())
+                && host.label != label
+        }) {
+            let tenants = client_subdomain_change::count_active_share_tenants(
+                &tx,
+                &input.installation_id,
+                Some(&input.share_id),
+            )?;
+            if tenants > 0 {
+                return Err(AppError::coded_conflict(
+                    "SHARE_SUBDOMAIN_HAS_TENANTS",
+                    "还有人在租用或试用这份分享，不能改地址。请先停售，等租期和试用都结束后再改。\n\
+                     This address is in use. Stop selling this share and wait for all rentals and trials to end before changing it.",
+                    serde_json::json!({ "tenants": tenants }),
+                ));
+            }
+        }
         ensure_share_subdomain_unclaimed_tx(&tx, &input.share_id, &label)
             .map_err(share_subdomain_save_error)?;
         let now = Utc::now();
@@ -14383,6 +14415,7 @@ impl AppStore {
             client_tunnels,
             market_capable,
             share_counts,
+            affected_buyers,
             mut current_rentals,
             lease_bound_shares,
             lifecycle_owners,
@@ -14472,6 +14505,7 @@ impl AppStore {
                     .map_err(|e| AppError::Internal(e.to_string()))?
                 },
                 crate::share_daily::views::client_counts(&conn, viewer_email)?,
+                crate::share_daily::views::affected_buyers_by_share(&conn)?,
                 {
                     // The tenant's identity is private to the two parties and
                     // Router administrators; everyone else only sees that the
@@ -14752,6 +14786,7 @@ impl AppStore {
                         .filter(|_| !user_blocked)
                         .cloned(),
                     subscription_usage: Vec::new(),
+                    affected_buyers: None,
                     codex_image_test_model: share
                         .app_providers
                         .codex_image_test_model(&share.bindings),
@@ -14841,6 +14876,7 @@ impl AppStore {
                 (view.operational_summary, view.service_readiness) =
                     share_operational_evaluation(&view, active_edit.as_ref(), Utc::now());
                 if view.can_manage || viewer_is_admin {
+                    view.affected_buyers = Some(*affected_buyers.get(&view.share_id).unwrap_or(&0));
                     view.subscription_usage = self.subscription_usage.of_share(
                         &view.share_id,
                         &view.created_at,
@@ -40580,16 +40616,160 @@ pub(crate) mod tests {
         assert!(validate_returned_share_against_patch(&patch, &returned).is_ok());
     }
 
-    #[tokio::test]
-    async fn subdomain_intent_keeps_the_old_host_until_a_saved_descriptor_syncs() {
-        use crate::public_hosts::{PublicHostLifecycle, get_by_label};
-
+    fn signed_subdomain_intent(
+        key: &SigningKey,
+        installation: &str,
+        share_id: &str,
+        subdomain: &str,
+    ) -> crate::models::ShareSubdomainIntentRequest {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct ReservePayload<'a> {
             share_id: &'a str,
             subdomain: &'a str,
         }
+        let timestamp_ms = Utc::now().timestamp_millis();
+        let nonce = Uuid::new_v4().to_string();
+        let signature = sign_test_payload(
+            key,
+            installation,
+            "share_subdomain_intent_v1",
+            &ReservePayload {
+                share_id,
+                subdomain,
+            },
+            timestamp_ms,
+            &nonce,
+        );
+        crate::models::ShareSubdomainIntentRequest {
+            installation_id: installation.into(),
+            timestamp_ms,
+            nonce,
+            signature,
+            share_id: share_id.into(),
+            subdomain: subdomain.into(),
+        }
+    }
+
+    async fn check_rented_share_subdomain(kind: &str) {
+        use crate::public_hosts::{PublicHostLifecycle, get_by_label};
+
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let installation = "intent-client";
+        let old = "former--test-client";
+        let new = "current--test-client";
+        let key = insert_signed_installation(&store, installation).await;
+        insert_client_tunnel(&store, installation, "owner@example.com", "test-client").await;
+        insert_share(&store, installation, "rented", old, "active").await;
+        let reserve =
+            |id: &str, label: &str| signed_subdomain_intent(&key, installation, id, label);
+
+        if kind == "seat" {
+            insert_public_listing(&store, "listing", "rented", installation, "active").await;
+            store.conn.lock().await.execute_batch(
+                "INSERT INTO share_market_seats(id,listing_id,position,status,token_period_json,created_at,updated_at)
+                 VALUES('seat','listing',1,'occupied','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+                 INSERT INTO share_market_subscriptions(id,seat_id,listing_id,share_id,installation_id,
+                    entitlement_id,owner_user_id,owner_email,renter_user_id,renter_email,status,
+                    token_period_json,offer_revision,created_at,updated_at)
+                 VALUES('sub','seat','listing','rented','intent-client','grant','owner-user','owner@example.com',
+                    'buyer','buyer@example.com','active_postpaid','{}',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+            ).unwrap();
+        } else {
+            let conn = store.conn.lock().await;
+            conn.execute(
+                "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+                    app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+                 VALUES('offer','rented',?1,'owner-user','owner@example.com','codex','openai',100,5,1,'active',1,1)",
+                params![installation],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+                    buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
+                 VALUES('sub',?1,'offer','rented',?2,'buyer','buyer@example.com','owner-user','grant','active',1,1)",
+                params![kind, installation],
+            ).unwrap();
+        }
+
+        let error = store
+            .reserve_share_subdomain(reserve("rented", new))
+            .await
+            .unwrap_err();
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "SHARE_SUBDOMAIN_HAS_TENANTS");
+        assert_eq!(body["details"]["tenants"], 1);
+        {
+            let conn = store.conn.lock().await;
+            assert_eq!(
+                get_by_label(&conn, old).unwrap().unwrap().lifecycle,
+                PublicHostLifecycle::Active
+            );
+            assert!(get_by_label(&conn, new).unwrap().is_none());
+            let holds: i64 = conn
+                .query_row("SELECT count(*) FROM share_subdomain_intents", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(holds, 0);
+        }
+
+        store
+            .reserve_share_subdomain(reserve("rented", old))
+            .await
+            .expect("keeping the current address is allowed");
+        insert_share(
+            &store,
+            installation,
+            "other",
+            "second--test-client",
+            "active",
+        )
+        .await;
+        insert_public_listing(&store, "other-listing", "other", installation, "active").await;
+        store
+            .reserve_share_subdomain(reserve("other", "another--test-client"))
+            .await
+            .expect("a listing and another Share's rental do not block a rename");
+
+        store
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                "UPDATE share_daily_subscriptions SET status='ended';
+                 UPDATE share_market_subscriptions SET status='released';",
+            )
+            .unwrap();
+        store
+            .reserve_share_subdomain(reserve("rented", new))
+            .await
+            .expect("the rental has ended");
+    }
+
+    #[tokio::test]
+    async fn subdomain_intent_blocks_only_the_share_with_a_paid_daily_rental() {
+        check_rented_share_subdomain("paid").await;
+    }
+
+    #[tokio::test]
+    async fn subdomain_intent_blocks_only_the_share_with_a_trial() {
+        check_rented_share_subdomain("trial").await;
+    }
+
+    #[tokio::test]
+    async fn subdomain_intent_blocks_only_the_share_with_a_legacy_seat() {
+        check_rented_share_subdomain("seat").await;
+    }
+
+    #[tokio::test]
+    async fn subdomain_intent_keeps_the_old_host_until_a_saved_descriptor_syncs() {
+        use crate::public_hosts::{PublicHostLifecycle, get_by_label};
+
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct CancelPayload<'a> {
@@ -40613,29 +40793,8 @@ pub(crate) mod tests {
             descriptor.config_revision = 1;
             upsert_share_tx(&conn, installation, descriptor).unwrap();
         }
-        let reserve = |share_id: &str| {
-            let timestamp_ms = Utc::now().timestamp_millis();
-            let nonce = Uuid::new_v4().to_string();
-            let signature = sign_test_payload(
-                &key,
-                installation,
-                "share_subdomain_intent_v1",
-                &ReservePayload {
-                    share_id,
-                    subdomain: new_label,
-                },
-                timestamp_ms,
-                &nonce,
-            );
-            crate::models::ShareSubdomainIntentRequest {
-                installation_id: installation.into(),
-                timestamp_ms,
-                nonce,
-                signature,
-                share_id: share_id.into(),
-                subdomain: new_label.into(),
-            }
-        };
+        let reserve =
+            |share_id: &str| signed_subdomain_intent(&key, installation, share_id, new_label);
         let abandoned = store
             .reserve_share_subdomain(reserve(share_id))
             .await

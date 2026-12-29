@@ -6,8 +6,8 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
-  type UserNotification } from "@/lib/user-notifications";
+import { canMarkNotificationRead, clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
+  reconcileNotificationPage, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
@@ -17,10 +17,11 @@ import { outageMessage, renewalTopup } from "@/components/market/daily/messages"
 import { noticeAdvice } from "@/components/market/token/plan-advice";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
-import { getMarketTodos, notificationBadge, type MarketTodos } from "@/lib/market-todos";
+import { getMarketTodos, notificationBadge, notificationSeenAt, type MarketTodos } from "@/lib/market-todos";
 import { MarketTodoList } from "./market-todo-list";
 
 const REFRESH_MS = 60_000;
+type FeedRequest = { cursor?: string; reconcile?: boolean };
 
 function payloadAmount(payload: Record<string, unknown>) {
   if (typeof payload.amountMinor === "number" && Number.isSafeInteger(payload.amountMinor)) return formatMinorUsd(payload.amountMinor);
@@ -31,13 +32,14 @@ function payloadAmount(payload: Record<string, unknown>) {
 /** A business-event feed, independent from email delivery and chat unread state. */
 export function NotificationsBell() {
   const { session } = useAuth();
+  const userId = session?.user?.id;
   const { locale, t } = useLocaleText();
   const panelId = React.useId();
   const [open, setOpen] = React.useState(false);
-  const [items, setItems] = React.useState<UserNotification[]>([]);
-  const [cursor, setCursor] = React.useState<string | null>(null);
-  const [readThrough, setReadThrough] = React.useState<string | null>(null);
-  const [unread, setUnread] = React.useState(0);
+  const [{ items, nextCursor: cursor, readThrough, unread }, setFeed] = React.useState<NotificationFeed>({
+    items: [], nextCursor: null, readThrough: null, unread: 0,
+  });
+  const [seenAt, setSeenAt] = React.useState(0);
   const [todos, setTodos] = React.useState<MarketTodos>({ items: [], total: 0 });
   const [todoError, setTodoError] = React.useState(false);
   const todoVersion = React.useRef(0);
@@ -50,7 +52,8 @@ export function NotificationsBell() {
   const listRef = React.useRef<HTMLDivElement>(null);
   const versionRef = React.useRef(0);
   const busyRef = React.useRef(false);
-  const loadingRef = React.useRef(false);
+  const readsRef = React.useRef({ pending: new Set<string>(), overlap: false, resume: null as FeedRequest | null });
+  const loadingRef = React.useRef<FeedRequest | null>(null);
   const openRef = React.useRef(false);
 
   // Pagination and marking a record read must not cancel the independent checklist.
@@ -66,26 +69,37 @@ export function NotificationsBell() {
     }
   }, []);
 
-  const load = React.useCallback(async () => {
-    void loadTodos();
-    if (busyRef.current) return;
+  const load = React.useCallback(async (request: FeedRequest = {}) => {
+    if (!request.cursor) void loadTodos();
+    else if (loadingRef.current) return;
+    const reads = readsRef.current;
+    if (reads.pending.size) {
+      if (!request.cursor || !reads.resume) reads.resume = request;
+      return;
+    }
     const version = ++versionRef.current;
-    loadingRef.current = true;
+    loadingRef.current = request;
     setLoading(true);
     try {
-      const page = await getNotifications();
+      const page = await getNotifications(request.cursor);
       if (version !== versionRef.current) return;
-      setItems(page.items);
-      setCursor(page.nextCursor);
-      setReadThrough(page.readThrough);
-      setUnread(page.unread);
+      if (request.cursor) {
+        setFeed(current => ({
+          ...current, nextCursor: page.nextCursor, unread: page.unread,
+          items: [...current.items, ...page.items.filter(item => !current.items.some(prior => prior.id === item.id))],
+        }));
+      } else {
+        setFeed(current => request.reconcile ? reconcileNotificationPage(current, page) : page);
+      }
+      // Only a list the user can see moves the dot's boundary.
+      setSeenAt(userId ? notificationSeenAt(userId, openRef.current ? page.items : []) : 0);
       setError(false);
     } catch {
       if (version === versionRef.current) setError(true);
     } finally {
-      if (version === versionRef.current) { loadingRef.current = false; setLoading(false); }
+      if (version === versionRef.current) { loadingRef.current = null; setLoading(false); }
     }
-  }, [loadTodos]);
+  }, [loadTodos, userId]);
 
   React.useEffect(() => {
     void load();
@@ -138,52 +152,52 @@ export function NotificationsBell() {
     }
   };
 
-  const markRead = async (id: string | "all") => {
-    if (busyRef.current || (id === "all" && !readThrough)) return;
-    busyRef.current = true;
-    const version = ++versionRef.current;
-    let reload = false;
-    loadingRef.current = false;
+  const markRead = async (item: UserNotification | "all", fromLink = false) => {
+    const reads = readsRef.current;
+    if (!fromLink && busyRef.current) return;
+    if (item === "all" ? !readThrough : !canMarkNotificationRead(item, reads.pending)) return;
+    const id = item === "all" ? item : item.id;
+    // Invalidate older pages once. Concurrent writes share the version until the last reply.
+    const version = reads.pending.size ? versionRef.current : ++versionRef.current;
+    reads.overlap ||= reads.pending.size > 0;
+    reads.pending.add(id);
+    reads.resume ??= loadingRef.current;
+    loadingRef.current = null;
     setLoading(false);
-    setBusyId(id);
-    setError(false);
+    if (fromLink) {
+      const now = new Date().toISOString();
+      setFeed(current => updateNotificationRead(current, id, now));
+    } else {
+      busyRef.current = true;
+      setBusyId(id);
+      setError(false);
+    }
     try {
-      const result = await markNotificationRead(id, id === "all" ? readThrough! : undefined);
+      const result = await markNotificationRead(id, id === "all" ? readThrough! : undefined, fromLink);
       if (version !== versionRef.current) return;
-      if (id !== "all") {
-        setItems((current) => current.map((item) => item.id === id ? { ...item, readAt: item.readAt ?? result.readAt } : item));
+      // Overlapping replies can carry counts from different snapshots in either order.
+      const count = reads.overlap ? undefined : result.unread;
+      if (id === "all") {
+        reads.resume = {};
+        if (count !== undefined) setFeed(current => ({ ...current, unread: count }));
+      } else {
+        setFeed(current => updateNotificationRead(current, id, result.readAt, count));
       }
-      setUnread(result.unread);
-      // A new or delayed event may have arrived since our read snapshot.
-      // Do not guess its read state or refresh an unmounted account's inbox.
-      reload = id === "all";
     } catch {
-      if (version === versionRef.current) setError(true);
+      if (version !== versionRef.current) return;
+      if (fromLink) setFeed(current => updateNotificationRead(current, id, null));
+      else setError(true);
     } finally {
       if (version === versionRef.current) {
-        busyRef.current = false;
-        setBusyId(null);
-        if (reload) void load();
+        reads.pending.delete(id);
+        if (!fromLink) { busyRef.current = false; setBusyId(null); }
+        if (!reads.pending.size) {
+          const { resume, overlap } = reads;
+          reads.resume = null;
+          reads.overlap = false;
+          if (resume || overlap) void load(resume ?? { reconcile: true });
+        }
       }
-    }
-  };
-
-  const loadMore = async () => {
-    if (!cursor || loadingRef.current || busyRef.current) return;
-    const version = ++versionRef.current;
-    loadingRef.current = true;
-    setLoading(true);
-    try {
-      const page = await getNotifications(cursor);
-      if (version !== versionRef.current) return;
-      setItems((current) => [...current, ...page.items.filter((item) => !current.some((prior) => prior.id === item.id))]);
-      setCursor(page.nextCursor);
-      setUnread(page.unread);
-      setError(false);
-    } catch {
-      if (version === versionRef.current) setError(true);
-    } finally {
-      if (version === versionRef.current) { loadingRef.current = false; setLoading(false); }
     }
   };
 
@@ -192,11 +206,11 @@ export function NotificationsBell() {
     if (!open || !cursor || !list) return;
     const onScroll = () => {
       if (list.scrollTop + list.clientHeight < list.scrollHeight - 96) return;
-      void loadMore();
+      void load({ cursor });
     };
     list.addEventListener("scroll", onScroll, { passive: true });
     return () => list.removeEventListener("scroll", onScroll);
-  }, [cursor, loadMore, open]);
+  }, [cursor, load, open]);
 
   const regionNames = React.useMemo(() => new Intl.DisplayNames([locale], { type: "region" }), [locale]);
   const alertNames = React.useMemo(() => ({
@@ -206,7 +220,7 @@ export function NotificationsBell() {
   const alertWords = React.useCallback((zhText: string, enText: string) => locale === "zh-CN" ? zhText : enText, [locale]);
   const clock = useClock();
 
-  const badge = notificationBadge(todos.total, unread);
+  const badge = notificationBadge(todos.total, unread, items, seenAt);
   const label = t("notificationCenter.bellCounts", { total: todos.total, unread });
 
   return (
@@ -241,10 +255,12 @@ export function NotificationsBell() {
             const order = item.eventKind === "voucher_order_updated";
             const leaseActions = clientLeaseActions(item);
             const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
-            const amount = order || leaseActions || dailyGroup ? null : payloadAmount(item.payload);
+            const alertCopy = localizedNotice(item, locale);
+            const quotaSummary = (item.eventKind === "share_daily_sold" || item.eventKind === "share_daily_started") && alertCopy?.summary;
+            const buyerEmail = item.payload.role === "provider" && typeof item.payload.buyerEmail === "string" ? item.payload.buyerEmail : null;
+            const amount = order || leaseActions || dailyGroup || quotaSummary ? null : payloadAmount(item.payload);
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
-            const alertCopy = localizedNotice(item, locale);
             const trial = shareTrialAction(item);
             const channelNotice = isChannelNotice(item);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
@@ -256,9 +272,14 @@ export function NotificationsBell() {
               : null;
             const topup = renewal && renewalTopup(item.payload.shortfallUnits);
             const retired = item.payload.reason === "rule_replaced";
+            const followLink = (event: React.MouseEvent) => {
+              if ((event.button === 0 || event.button === 1) && event.target instanceof Element && event.target.closest("a[href]")) {
+                void markRead(item, true);
+              }
+            };
             return <li key={item.id} className={cn("flex items-start gap-3 px-4 py-3 text-sm", !item.readAt && "bg-accent/[0.03]")}>
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", item.readAt ? "bg-transparent" : "bg-accent")} aria-hidden="true" />
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1" onClick={followLink} onAuxClick={followLink}>
                 <p className="mb-0.5 text-[11px] text-muted-foreground">{t(channelNotice ? "account.notifications.title" : notificationCategoryKey(item))}</p>
                 <p className={cn("wrap-anywhere", !item.readAt && "font-semibold")}>
                   {outage?.title || alertCopy?.title || voucherCopy?.title || t(notificationKindKey(item.eventKind), {
@@ -293,10 +314,11 @@ export function NotificationsBell() {
                 ) : null}
                 {advice ? <p className="mt-1 break-words text-xs leading-5 text-slate-600 tabular-nums">{alertWords(advice.zh, advice.en)}</p> : null}
                 {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
-                : item.objectKind === "share_daily" && typeof item.payload.share === "string" && !(Number(item.payload.count) > 1) ? (
-                  <p className="mt-1 break-words text-xs text-muted-foreground">
-                    {item.payload.share}
-                    {typeof item.payload.dailyUsd === "number" ? ` · $${item.payload.dailyUsd}${alertWords("/天", " a day")}` : ""}
+                : item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
+                  <p className="mt-1 wrap-anywhere text-xs text-muted-foreground">
+                    {typeof item.payload.share === "string" ? item.payload.share : "Share"}
+                    {buyerEmail ? ` · ${buyerEmail}` : ""}
+                    {!quotaSummary && typeof item.payload.dailyUsd === "number" ? ` · $${item.payload.dailyUsd}${alertWords("/天", " a day")}` : ""}
                   </p>
                 ) : null}
                 {item.objectKind === "market_access_request" && typeof item.payload.targetLabel === "string" ? (
@@ -346,7 +368,7 @@ export function NotificationsBell() {
                 )}
                 {topup ? <a href={topup} className="button button--primary ml-3 mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{alertWords("去充值", "Top up")}</a> : null}
               </div>
-              {!item.readAt ? <button type="button" aria-label={t("marketNotifications.markRead")} title={t("marketNotifications.markRead")} disabled={!!busyId} onClick={() => void markRead(item.id)}
+              {!item.readAt ? <button type="button" aria-label={t("marketNotifications.markRead")} title={t("marketNotifications.markRead")} disabled={!!busyId} onClick={() => void markRead(item)}
                 className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring disabled:opacity-40">
                 {busyId === item.id ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Check className="size-4" aria-hidden="true" />}
               </button> : null}

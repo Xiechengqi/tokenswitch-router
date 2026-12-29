@@ -734,6 +734,63 @@ fn installation_sales_are_private_and_count_paid_buyers_before_an_outage() {
     assert_eq!(sale()["daily"]["blockedReason"], "DAILY_SALES_DISABLED");
 }
 
+#[tokio::test]
+async fn dashboard_paid_counts_exclude_trials_and_ended_orders_and_are_private() {
+    use crate::store::tests::{insert_installation, insert_share, test_config};
+
+    let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+    let config = test_config("dashboard-paid-counts");
+    insert_installation(&store, "client-a").await;
+    for id in [SHARE, "plain"] {
+        insert_share(&store, "client-a", id, id, "active").await;
+    }
+    {
+        let c = store.conn.lock().await;
+        c.execute(
+            "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+             app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+             VALUES('offer',?1,'client-a','seller','owner@example.com','codex','openai',100,5,1,'closed',1,1)",
+            params![SHARE],
+        ).unwrap();
+        for (id, kind, status, installation) in [
+            ("ann", "paid", "active", "client-a"),
+            ("bob", "paid", "renewing", "client-a"),
+            ("cat", "trial", "active", "client-a"),
+            ("dan", "paid", "ended", "client-a"),
+            ("eve", "paid", "active", "former-client"),
+        ] {
+            c.execute(
+                "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+                 buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
+                 VALUES(?1,?2,'offer',?3,?4,?1,?5,'seller',?1,?6,1,1)",
+                params![id, kind, SHARE, installation, format!("{id}@example.com"), status],
+            ).unwrap();
+        }
+    }
+    let geo = crate::ServerGeo {
+        lat: None,
+        lon: None,
+    };
+    let proxy = crate::proxy::ProxyRegistry::default();
+    for (email, admin, visible) in [
+        (Some("owner@example.com"), false, true),
+        (Some("admin@example.com"), true, true),
+        (Some("ann@example.com"), false, false),
+        (Some("visitor@example.com"), false, false),
+        (None, false, false),
+    ] {
+        let page = store
+            .dashboard_snapshot_for_viewer(&config, &geo, &proxy, email, None, admin)
+            .await
+            .unwrap();
+        for (id, count) in [(SHARE, 2), ("plain", 0)] {
+            let view = page.shares.iter().find(|s| s.share_id == id).unwrap();
+            let wire = serde_json::to_value(view).unwrap();
+            assert_eq!(wire.get("affectedBuyers"), visible.then_some(&json!(count)));
+        }
+    }
+}
+
 #[test]
 fn the_last_quota_is_sold_once_and_no_unsellable_remainder_is_left() {
     let (c, offer) = market();
@@ -1122,6 +1179,16 @@ fn a_short_balance_pauses_for_a_day_and_the_quota_stays_reserved() {
             assert_eq!(client(&c, true, end + 23 * HOUR_MS), ["upsert 30000000"]);
             let s = sub(&c, &id).unwrap();
             assert_eq!((s.status.as_str(), s.seq), ("active", 2));
+            assert_eq!(
+                total(
+                    &c,
+                    "SELECT count(*) FROM market_notification_outbox
+                WHERE event_kind IN ('share_daily_started','share_daily_sold')
+                AND payload_json->>'renewed'=1 AND payload_json NOT LIKE '%cat@example.org%'
+                AND (audience='buyer' OR payload_json->>'shareId'='share-a')"
+                ),
+                2
+            );
             // Paid from the day it runs again.
             assert_eq!(s.first_day, Some(day_of(end + 23 * HOUR_MS)));
             assert_eq!(wallet_of(&c, "cat"), (150 * USD - 2 * MONTH, 0));
@@ -1344,6 +1411,15 @@ fn a_deleted_share_returns_every_day_that_was_not_delivered() {
     assert_eq!(status(&c, &waiting), "ended");
     assert_eq!(note_count(&c, "ann", "share_daily_ended"), 1);
     assert_eq!(note_count(&c, "seller", "share_daily_ended"), 1);
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM market_notification_outbox
+        WHERE event_kind='share_daily_ended' AND audience='provider'
+        AND payload_json->>'shareId'='share-a' AND payload_json NOT LIKE '%ann@example.org%'"
+        ),
+        1
+    );
     assert_eq!(note_count(&c, "bob", "share_daily_ended"), 0);
     // Half of today was served and is paid for like any other half day.
     let kept = 1000 * USD - wallet_of(&c, "ann").0;
@@ -2623,6 +2699,9 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
     assert_eq!(note_count(&c, "ann", "share_daily_refunded"), auto);
     assert_eq!(note_count(&c, "ann", "share_daily_claim"), 1);
     assert_eq!(note_count(&c, "seller", "share_daily_claim"), 2);
+    assert_eq!(total(&c, "SELECT count(*) FROM market_notification_outbox
+        WHERE event_kind='share_daily_claim' AND audience='provider' AND payload_json->>'stage' IN ('refund','reject')
+        AND payload_json->>'shareId'='share-a' AND payload_json NOT LIKE '%ann@example.org%'"), 1);
     sound(&c);
 }
 

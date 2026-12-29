@@ -102,6 +102,7 @@
 | [runbook-bark-notifications.md](operations/runbook-bark-notifications.md) | 权威 | Bark 通知运维手册 |
 | [runbook-binance-pay.md](operations/runbook-binance-pay.md) | 权威 | Binance Pay 充值渠道运维 |
 | [runbook-clock-skew-401.md](operations/runbook-clock-skew-401.md) | 权威 | 时钟偏差导致 401 的排查 |
+| [runbook-database-backup.md](operations/runbook-database-backup.md) | 权威 | 本地业务数据库备份、离线恢复和恢复后核对 |
 | [runbook-ingress-body-timeouts.md](operations/runbook-ingress-body-timeouts.md) | 权威 | 入口请求体超时配置 |
 | [runbook-share-client-bans.md](operations/runbook-share-client-bans.md) | 权威 | Share 与 Client 封禁操作 |
 

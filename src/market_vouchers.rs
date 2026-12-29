@@ -25,7 +25,10 @@ mod trust;
 pub(crate) use audit::{audit_tx, evidence_broken_tx};
 pub use http::router;
 pub(crate) use orders::ESCALATION_MINUTES;
-pub(crate) use trust::dispute_handler_tx;
+pub(crate) use read::appeal_pending_sql;
+pub(crate) use trust::{
+    FALSE_PAYMENT, PAYMENT_REVERSED, dispute_handler_tx, open_reversal_sql, restriction_sql,
+};
 
 const FACES: [i64; 5] = [100, 1000, 2000, 5000, 10000];
 const MAX_BATCH: usize = 100;
