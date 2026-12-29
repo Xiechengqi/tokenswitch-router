@@ -1,5 +1,6 @@
 //! What the pages read. Nothing here writes.
 use super::*;
+use crate::market_access::{self, AccessState};
 use crate::share_market::daily;
 
 /// Below this the offer is marked as often interrupted and sorted last.
@@ -133,6 +134,46 @@ pub(super) fn active(c: &Connection, policy: &Policy) -> Result<Vec<Offer>> {
     }
 }
 
+/// Every daily offer and group from one seller shares the same paid permission.
+#[derive(Default)]
+pub(super) struct BuyerAccess(std::collections::HashMap<String, Option<AccessState>>);
+
+impl BuyerAccess {
+    pub(super) fn for_seller(
+        &mut self,
+        c: &Connection,
+        seller: &str,
+        buyer: Option<&orders::Buyer>,
+        ts: i64,
+    ) -> Result<Option<AccessState>> {
+        if let Some(state) = self.0.get(seller) {
+            return Ok(state.clone());
+        }
+        let state = match buyer {
+            Some(b)
+                if b.id != seller
+                    && !market_access::listed_share_allowed_tx(c, seller, &b.id, &b.email)? =>
+            {
+                Some(market_access::blocked_access_tx(
+                    c,
+                    seller,
+                    &b.id,
+                    &b.email,
+                    market_access::PRODUCT_SHARE,
+                    market_access::PRICING_PAID,
+                    ts,
+                )?)
+            }
+            None if market_access::listed_share_needs_approval_tx(c, seller)? => {
+                Some(AccessState::Apply)
+            }
+            _ => None,
+        };
+        self.0.insert(seller.to_owned(), state.clone());
+        Ok(state)
+    }
+}
+
 pub(crate) fn catalog(
     c: &Connection,
     buyer: Option<&orders::Buyer>,
@@ -150,6 +191,7 @@ pub(crate) fn catalog(
     });
     let records = record::of(c, offers.iter().map(|o| o.seller.as_str()), ts)?;
     let mut items = Vec::new();
+    let mut permissions = BuyerAccess::default();
     for o in offers {
         // Only one amount can be chosen of a whole Share.
         let wanted = if o.whole { o.total } else { wanted };
@@ -171,19 +213,11 @@ pub(crate) fn catalog(
             Err(error) => return Err(error),
         };
         let own = buyer.is_some_and(|buyer| buyer.id == o.seller);
-        let blocked = match buyer {
-            Some(buyer)
-                if !own
-                    && !crate::market_access::listed_share_allowed_tx(
-                        c,
-                        &o.seller,
-                        &buyer.id,
-                        &buyer.email,
-                    )? =>
-            {
-                Some("not_for_you".to_owned())
-            }
-            _ => blocked,
+        let access = permissions.for_seller(c, &o.seller, buyer, ts)?;
+        let blocked = if access.is_some() {
+            Some("not_for_you".to_owned())
+        } else {
+            blocked
         };
         let subscription: Option<String> = match buyer {
             Some(buyer) => c
@@ -211,7 +245,7 @@ pub(crate) fn catalog(
             };
         let shown = shown(c, &o.share, ts)?;
         let limit = shown.parallel_limit;
-        items.push(json!({
+        let mut item = json!({
             "id": o.id,
             "revision": o.revision,
             "shareName": shown.name,
@@ -254,7 +288,11 @@ pub(crate) fn catalog(
             "trial": trial,
             "own": own,
             "subscriptionId": subscription,
-        }));
+        });
+        if let Some(access) = access {
+            item["access"] = json!(access);
+        }
+        items.push(item);
     }
     // Cheapest first; what is often down, and what cannot be bought, last.
     items.sort_by_key(|item| {
@@ -833,7 +871,10 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
         .iter()
         .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?, &loads, &policy, &speeds))
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"policy": policy, "items": items, "sellerRecord": record::one(c, seller, ts)?}))
+    Ok(
+        json!({"policy": policy, "items": items, "sellerRecord": record::one(c, seller, ts)?,
+              "approvalRequired": market_access::listed_share_needs_approval_tx(c, seller)?}),
+    )
 }
 
 fn offer_view(

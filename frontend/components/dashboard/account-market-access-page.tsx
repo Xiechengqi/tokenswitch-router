@@ -21,6 +21,8 @@ import {
   updateMarketCounterparty,
   upsertMarketCounterparty,
 } from "@/lib/api";
+import { shareDailyHref } from "@/lib/dashboard-nav";
+import { cn } from "@/lib/utils";
 import type {
   MarketAccessDashboard,
   MarketAccessPolicy,
@@ -45,7 +47,7 @@ export function AccountMarketAccessPage({ onPendingChange }: { onPendingChange?:
 
 function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (count: number) => void }) {
   const { session } = useAuth();
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const [data, setData] = React.useState<MarketAccessDashboard | null>(null);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -138,12 +140,16 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
         }),
       );
   };
+  const visible = (scope: (typeof SCOPES)[number]) =>
+    data?.showFreeShare !== false || scope.productKind !== "share" || scope.pricingKind !== "free";
+  // The API only upserts the supplied rules. Leave hidden scopes untouched.
+  const scopes = SCOPES.filter(visible);
   const saveRule = (
     buyer: MarketCounterparty,
     rule: (typeof SCOPES)[number],
     decision: MarketAccessDecision,
   ) => {
-    const rules = SCOPES.map((scope) => ({
+    const rules = scopes.map((scope) => ({
       ...scope,
       decision:
         key(scope) === key(rule)
@@ -168,6 +174,7 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
         <Button
           variant="ghost"
           isIconOnly
+          className="h-9 w-9 focus-visible:ring-inset"
           aria-label={t("common.reload")}
           isDisabled={busy}
           onPress={() => void run(async () => {})}
@@ -202,14 +209,16 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                       <p className="break-all text-sm font-medium">
                         {item.buyerEmail}
                       </p>
-                      <p className="text-xs text-muted-foreground">
-                        {label(item)} · {item.targetLabel}
+                      <p className="wrap-anywhere text-xs text-muted-foreground">
+                        {label(item)} · {item.targetKind === "share_daily_offer" ? t("marketAccess.dailyOffer") + " · "
+                          : item.targetKind === "share_daily_pool" ? t("marketAccess.dailyPool") + " · " : null}
+                        {item.targetLabel}
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <Button
                         variant="outline"
-                        className="min-h-11 whitespace-nowrap"
+                        className="h-9 whitespace-nowrap focus-visible:ring-inset"
                         isDisabled={busy}
                         onPress={() => {
                           setReason("");
@@ -220,7 +229,7 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                       </Button>
                       <Button
                         variant="ghost"
-                        className="min-h-11 whitespace-nowrap"
+                        className="h-9 whitespace-nowrap focus-visible:ring-inset"
                         isDisabled={busy}
                         onPress={() => {
                           setReason("");
@@ -238,12 +247,22 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
             <h3 className="text-sm font-semibold">
               {t("marketAccess.policyTitle")}
             </h3>
-            <div className="grid gap-3 sm:grid-cols-2">
-              {data.policies.map((policy) => (
+            <div className="text-xs leading-5 text-slate-600">
+              <p>
+                {t("marketAccess.scopeHelp")}{locale === "zh-CN" ? "「" : " “"}
+                <a className="rounded text-accent hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" href={shareDailyHref("selling")}>
+                  {t("marketAccess.stopRenewing")}
+                </a>
+                {locale === "zh-CN" ? "」。" : "”."}
+              </p>
+              <p>{t("marketAccess.tokenHelp")}</p>
+            </div>
+            <div className="grid items-start gap-3 sm:grid-cols-2">
+              {data.policies.filter(visible).map((policy) => (
                 <div key={key(policy)} className="grid min-w-0 gap-1 text-sm">
                   <span>{label(policy)}</span>
                   <CompactSelect
-                    ariaLabel={label(policy)} className="w-full" triggerClassName="h-11"
+                    ariaLabel={label(policy)} className="w-full" triggerClassName="h-9 border-input"
                     value={policy.mode}
                     disabled={busy}
                     onChange={(value) =>
@@ -254,6 +273,9 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                     }
                     options={[{ value: "whitelist", label: t("marketAccess.mode.whitelist") }, { value: "blacklist", label: t("marketAccess.mode.blacklist") }]}
                   />
+                  {data.showOldSeatWarning && key(policy) === "share:paid" && (
+                    <p className="text-xs leading-5 text-slate-600">{t("marketAccess.oldSeats")}</p>
+                  )}
                 </div>
               ))}
             </div>
@@ -269,7 +291,7 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                     buyer.buyerEmail.toLowerCase() ===
                     email.trim().toLowerCase(),
                 );
-                const rules = SCOPES.map((scope) => ({
+                const rules = scopes.map((scope) => ({
                   ...scope,
                   decision: allowed.includes(key(scope))
                     ? ("allow" as const)
@@ -299,16 +321,16 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                 type="email"
                 required
                 maxLength={254}
-                className={WALLET_INPUT}
+                className={cn(WALLET_INPUT, "h-9 focus-visible:outline-offset-[-2px]")}
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
                 disabled={busy}
               />
             </label>
             <div className="grid gap-2 sm:grid-cols-2">
-              {SCOPES.map((scope) => (
+              {scopes.map((scope) => (
                 <label
-                  className="flex min-h-11 items-center gap-2 text-sm"
+                  className="flex h-9 items-center gap-2 text-sm"
                   key={key(scope)}
                 >
                   <input
@@ -331,7 +353,7 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
             <Button
               type="submit"
               variant="outline"
-              className="min-h-11 justify-self-start whitespace-nowrap"
+              className="h-9 justify-self-start whitespace-nowrap focus-visible:ring-inset"
               isDisabled={busy || !email.trim() || !allowed.length}
             >
               {busy ? (
@@ -350,7 +372,7 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
               placeholder={t("marketAccess.searchBuyers")}
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              className={WALLET_INPUT}
+              className={cn(WALLET_INPUT, "h-9 focus-visible:outline-offset-[-2px]")}
             />
             {data.counterparties
               .filter((item) =>
@@ -369,7 +391,7 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                     </p>
                     <Button
                       variant="ghost"
-                      className="min-h-11 whitespace-nowrap"
+                      className="h-9 whitespace-nowrap focus-visible:ring-inset"
                       isDisabled={busy}
                       onPress={() =>
                         buyer.status === "revoked"
@@ -391,14 +413,14 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                     </Button>
                   </div>
                   <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-                    {SCOPES.map((scope) => (
+                    {scopes.map((scope) => (
                       <div
                         key={key(scope)}
                         className="grid min-w-0 gap-1 text-xs"
                       >
                         <span>{label(scope)}</span>
                         <CompactSelect
-                          ariaLabel={label(scope)} className="w-full" triggerClassName="h-11"
+                          ariaLabel={label(scope)} className="w-full" triggerClassName="h-9 border-input"
                           value={
                             buyer.accessRules.find(
                               (item) => key(item) === key(scope),
@@ -497,7 +519,7 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
               <label className="grid gap-1">
                 <span>{t("marketAccess.rejectionReason")}</span>
                 <input
-                  className={WALLET_INPUT}
+                  className={cn(WALLET_INPUT, "h-9 focus-visible:outline-offset-[-2px]")}
                   value={reason}
                   onChange={(event) => setReason(event.target.value)}
                   maxLength={500}

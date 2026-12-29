@@ -65,6 +65,10 @@ export type Offered = {
   /** The one model answering everything when the Share fixes it, else null. */
   fixedModel: string | null;
 };
+export type DailyAccess =
+  | { status: "apply" | "denied" }
+  | { status: "requested"; id: string; revision: number };
+
 /** One row of the shop. */
 export type Item = Offered & {
   webSearchPricePicos?: string | null;
@@ -90,6 +94,7 @@ export type Item = Offered & {
   uptimeMilli: number | null;
   uptimeDays: (number | null)[];
   steady: boolean;
+  access?: DailyAccess;
   blockedReason: string | null;
   trial: boolean;
   own: boolean;
@@ -375,6 +380,7 @@ export type Pool = {
   /** How the seller's earlier groups went once their target was met. */
   deliveredBefore: number;
   missedBefore: number;
+  access?: DailyAccess;
   blockedReason: string | null;
   own: boolean;
   member: { dailyUsd: number; amountUnits: string; status: "held" | "released" | "bound"; subscriptionId: string | null } | null;

@@ -777,6 +777,7 @@ fn view(
     viewer: Option<&Buyer>,
     policy: &Policy,
     record: &record::Record,
+    access: Option<crate::market_access::AccessState>,
 ) -> Result<Value> {
     let plan = plan(&p.plan)?;
     // Whoever is in or was carried over; those who left are nobody's business.
@@ -802,19 +803,13 @@ fn view(
         None => None,
     };
     let own = viewer.is_some_and(|viewer| viewer.id == p.seller);
-    let allowed = match viewer {
-        Some(viewer) if !own => {
-            crate::market_access::listed_share_allowed_tx(c, &p.seller, &viewer.id, &viewer.email)?
-        }
-        _ => true,
-    };
     let (delivered, missed): (Option<i64>, Option<i64>) = c.query_row(
         "SELECT SUM(status='bound'),SUM(end_reason IN ('not_delivered','gave_up')) FROM share_daily_pools
          WHERE provider_user_id=?1",
         params![p.seller],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(json!({
+    let mut item = json!({
         "id": p.id,
         "plan": plan.id,
         "subscriptionLevel": plan.name,
@@ -836,7 +831,7 @@ fn view(
         "deliveredBefore": delivered.unwrap_or(0),
         "missedBefore": missed.unwrap_or(0),
         "sellerRecord": record,
-        "blockedReason": (!allowed).then_some("not_for_you"),
+        "blockedReason": access.as_ref().map(|_| "not_for_you"),
         "own": own,
         "member": mine.map(|member| json!({
             "dailyUsd": member.daily,
@@ -845,17 +840,23 @@ fn view(
             "subscriptionId": member.sub,
         })),
         "offerId": p.offer.as_ref().filter(|_| own),
-    }))
+    });
+    if let Some(access) = access {
+        item["access"] = json!(access);
+    }
+    Ok(item)
 }
 
 pub(super) fn one(c: &Connection, viewer: &Buyer, id: &str) -> Result<Value> {
     let p = pool(c, id)?;
+    let ts = now();
     view(
         c,
         &p,
         Some(viewer),
         &policy(c)?,
-        &record::one(c, &p.seller, now())?,
+        &record::one(c, &p.seller, ts)?,
+        views::BuyerAccess::default().for_seller(c, &p.seller, Some(viewer), ts)?,
     )
 }
 
@@ -876,9 +877,19 @@ pub(super) fn list(c: &Connection, viewer: Option<&Buyer>, ts: i64) -> Result<Va
         pool_row,
     )?;
     let records = record::of(c, found.iter().map(|p| p.seller.as_str()), ts)?;
+    let mut permissions = views::BuyerAccess::default();
     let mut items = found
         .iter()
-        .map(|p| view(c, p, viewer, &policy, &records[&p.seller]))
+        .map(|p| {
+            view(
+                c,
+                p,
+                viewer,
+                &policy,
+                &records[&p.seller],
+                permissions.for_seller(c, &p.seller, viewer, ts)?,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     // Closest to its target first.
     items.sort_by_key(|item| {

@@ -29,6 +29,8 @@ pub const ACCESS_REQUEST_APPROVED: &str = "approved";
 pub const ACCESS_REQUEST_REJECTED: &str = "rejected";
 pub const ACCESS_REQUEST_CANCELLED: &str = "cancelled";
 pub const TARGET_SHARE_SEAT: &str = "share_seat";
+const TARGET_DAILY_OFFER: &str = "share_daily_offer";
+const TARGET_DAILY_POOL: &str = "share_daily_pool";
 pub const TARGET_CLIENT_HOST: &str = "client_host";
 pub const ERROR_MARKET_ACCESS_REQUIRED: &str = "MARKET_ACCESS_REQUIRED";
 
@@ -148,6 +150,8 @@ impl MarketEligibilityView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketAccessDashboardView {
+    pub show_free_share: bool,
+    pub show_old_seat_warning: bool,
     pub policies: Vec<AccessPolicyView>,
     pub counterparties: Vec<CounterpartyView>,
     pub access_requests: Vec<AccessRequestView>,
@@ -161,9 +165,9 @@ pub struct MarketAccessInboxSummaryView {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateAccessRequest {
-    target_kind: String,
-    target_id: String,
+pub(crate) struct CreateAccessRequest {
+    pub(crate) target_kind: String,
+    pub(crate) target_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,11 +191,11 @@ struct RejectAccessRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdatePolicyRequest {
-    mode: String,
+pub(crate) struct UpdatePolicyRequest {
+    pub(crate) mode: String,
     #[serde(default)]
-    risk_acknowledged: bool,
-    expected_revision: i64,
+    pub(crate) risk_acknowledged: bool,
+    pub(crate) expected_revision: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -437,28 +441,58 @@ fn query_value(value: &str) -> String {
 
 fn access_request_link(
     audience: &str,
-    product_kind: &str,
-    target_id: &str,
-    target_label: &str,
+    request: &AccessRequestView,
+    offer: Option<(i64, bool)>,
 ) -> String {
-    if product_kind == PRODUCT_CLIENT_HOST {
+    let id = query_value(&request.target_id);
+    if request.product_kind == PRODUCT_CLIENT_HOST {
         if audience == "provider" {
             "/client-market/?view=selling".into()
         } else {
-            format!("/client-market/?focus={}", query_value(target_id))
+            format!("/client-market/?focus={id}")
         }
     } else if audience == "provider" {
-        "/share-market/?view=selling".into()
+        format!(
+            "/account/provider-settings/?tab=access#access-request-{}",
+            query_value(&request.id)
+        )
+    } else if request.target_kind == TARGET_DAILY_POOL {
+        format!("/share-market/?view=pools&pool={id}")
+    } else if let Some((daily, whole)) = offer {
+        if whole {
+            format!("/share-market/?offer={id}&whole=1")
+        } else {
+            format!("/share-market/?offer={id}&dailyUsd={daily}")
+        }
     } else {
-        format!("/share-market/?focus={}", query_value(target_label))
+        format!(
+            "/share-market/?focus={}",
+            query_value(&request.target_label)
+        )
     }
 }
 
 fn access_request_payload(
+    tx: &Connection,
+    audience: &str,
     request: &AccessRequestView,
     resolution_note: Option<&str>,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, AppError> {
+    // Keep the original destination even after the seller closes the offer.
+    let offer = if request.target_kind == TARGET_DAILY_OFFER {
+        Some(tx.query_row(
+            "SELECT CASE WHEN o.whole THEN o.min_daily_usd
+                         ELSE max(p.min_daily_usd,coalesce(o.min_daily_usd,0)) END,
+                    coalesce(o.whole,0)
+             FROM share_daily_policy p LEFT JOIN share_daily_offers o ON o.id=?1 WHERE p.id=1",
+            params![request.target_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    } else {
+        None
+    };
     let mut payload = serde_json::json!({
+        "link": access_request_link(audience, request, offer),
         "requestId": request.id,
         "productKind": request.product_kind,
         "pricingKind": request.pricing_kind,
@@ -473,10 +507,14 @@ fn access_request_payload(
         "billingInterval": request.billing_interval,
         "currency": request.currency,
     });
+    if let Some((daily, whole)) = offer {
+        payload["dailyUsd"] = daily.into();
+        payload["whole"] = whole.into();
+    }
     if let Some(reason) = resolution_note {
         payload["reason"] = serde_json::json!(reason);
     }
-    payload
+    Ok(payload)
 }
 
 fn enqueue_access_resolution_notification_tx(
@@ -495,13 +533,7 @@ fn enqueue_access_resolution_notification_tx(
             ));
         }
     };
-    let mut payload = access_request_payload(request, resolution_note);
-    payload["link"] = serde_json::json!(access_request_link(
-        "buyer",
-        &request.product_kind,
-        &request.target_id,
-        &request.target_label,
-    ));
+    let payload = access_request_payload(tx, "buyer", request, resolution_note)?;
     crate::market_notifications::enqueue_user_notification_tx(
         tx,
         "buyer",
@@ -520,14 +552,8 @@ fn enqueue_opened_access_notification_tx(
     request: &AccessRequestView,
     now: &str,
 ) -> Result<(), AppError> {
-    let mut payload = access_request_payload(request, None);
+    let mut payload = access_request_payload(tx, "buyer", request, None)?;
     payload["opened"] = serde_json::json!(true);
-    payload["link"] = serde_json::json!(access_request_link(
-        "buyer",
-        &request.product_kind,
-        &request.target_id,
-        &request.target_label,
-    ));
     crate::market_notifications::enqueue_user_notification_tx(
         tx,
         "buyer",
@@ -625,6 +651,7 @@ fn policy_view_tx(
     supplier_user_id: &str,
     product_kind: &str,
     pricing_kind: &str,
+    daily_sales: bool,
 ) -> Result<AccessPolicyView, AppError> {
     conn.query_row(
         "SELECT mode, revision, risk_acknowledged_at, updated_at
@@ -649,7 +676,12 @@ fn policy_view_tx(
         Ok(AccessPolicyView {
             product_kind: product_kind.to_string(),
             pricing_kind: pricing_kind.to_string(),
-            mode: default_access_mode(product_kind, pricing_kind).into(),
+            mode: if daily_sales && product_kind == PRODUCT_SHARE && pricing_kind == PRICING_PAID {
+                MODE_BLACKLIST
+            } else {
+                default_access_mode(product_kind, pricing_kind)
+            }
+            .into(),
             revision: 0,
             risk_acknowledged_at: None,
             updated_at: String::new(),
@@ -778,54 +810,32 @@ impl AppStore {
         actor: &MarketAccessActor,
     ) -> Result<MarketAccessDashboardView, AppError> {
         let conn = self.conn.lock().await;
-        let stored_policies = conn
-            .prepare(
-                "SELECT product_kind, pricing_kind, mode, revision,
-                        risk_acknowledged_at, updated_at
-                 FROM market_supplier_access_policies
-                 WHERE supplier_user_id = ?1",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![actor.user_id], |row| {
-                        let product_kind = row.get::<_, String>(0)?;
-                        let pricing_kind = row.get::<_, String>(1)?;
-                        Ok((
-                            (product_kind.clone(), pricing_kind.clone()),
-                            AccessPolicyView {
-                                product_kind,
-                                pricing_kind,
-                                mode: row.get(2)?,
-                                revision: row.get(3)?,
-                                risk_acknowledged_at: row.get(4)?,
-                                updated_at: row.get(5)?,
-                            },
-                        ))
-                    })?
-                    .collect::<Result<HashMap<_, _>, _>>()
+        let daily_sales = crate::share_daily::policy(&conn)?.sales_enabled;
+        let mut policies = Vec::with_capacity(4);
+        for product in [PRODUCT_SHARE, PRODUCT_CLIENT_HOST] {
+            for pricing in [PRICING_FREE, PRICING_PAID] {
+                policies.push(policy_view_tx(
+                    &conn,
+                    &actor.user_id,
+                    product,
+                    pricing,
+                    daily_sales,
+                )?);
+            }
+        }
+        let configured = |pricing: &str| {
+            policies.iter().any(|p| {
+                p.product_kind == PRODUCT_SHARE && p.pricing_kind == pricing && p.revision > 0
             })
-            .map_err(map_db("list market access policies"))?;
-        let policies = [PRODUCT_SHARE, PRODUCT_CLIENT_HOST]
-            .into_iter()
-            .flat_map(|product_kind| {
-                [PRICING_FREE, PRICING_PAID]
-                    .into_iter()
-                    .map(move |pricing_kind| (product_kind, pricing_kind))
-            })
-            .map(|(product_kind, pricing_kind)| {
-                stored_policies
-                    .get(&(product_kind.to_string(), pricing_kind.to_string()))
-                    .cloned()
-                    .unwrap_or_else(|| AccessPolicyView {
-                        product_kind: product_kind.into(),
-                        pricing_kind: pricing_kind.into(),
-                        mode: default_access_mode(product_kind, pricing_kind).into(),
-                        revision: 0,
-                        risk_acknowledged_at: None,
-                        updated_at: String::new(),
-                    })
-            })
-            .collect();
+        };
+        let (has_seats, selling_seats): (bool, bool) = conn.query_row(
+            "SELECT count(*) > 0, count(CASE WHEN status='active' THEN 1 END) > 0
+             FROM share_market_listings WHERE owner_user_id=?1 AND deleted_at IS NULL",
+            params![actor.user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let show_old_seat_warning = daily_sales && selling_seats && !configured(PRICING_PAID);
+        let mut show_free_share = !daily_sales || has_seats || configured(PRICING_FREE);
 
         let mut counterparties = conn
             .prepare(
@@ -882,6 +892,10 @@ impl AppStore {
             });
         for counterparty in &mut counterparties {
             counterparty.access_rules = access_rules.remove(&counterparty.id).unwrap_or_default();
+            show_free_share |= counterparty
+                .access_rules
+                .iter()
+                .any(|r| r.product_kind == PRODUCT_SHARE && r.pricing_kind == PRICING_FREE);
         }
 
         let access_requests = conn
@@ -941,6 +955,8 @@ impl AppStore {
         }
         let access_requests = actionable_requests;
         Ok(MarketAccessDashboardView {
+            show_free_share,
+            show_old_seat_warning,
             policies,
             counterparties,
             access_requests,
@@ -975,7 +991,7 @@ pub(crate) fn pending_requests_tx(
     let mut query = conn.prepare(
         "SELECT r.id,r.product_kind,r.pricing_kind,r.buyer_user_id,p.mode,
                 coalesce(u.status,e.status),d.decision,
-                CASE WHEN r.product_kind='share' THEN h.subdomain ELSE r.target_label END
+                CASE WHEN r.target_kind='share_seat' THEN h.subdomain ELSE r.target_label END
          FROM market_access_requests r
          LEFT JOIN market_supplier_access_policies p ON p.supplier_user_id=r.supplier_user_id
             AND p.product_kind=r.product_kind AND p.pricing_kind=r.pricing_kind
@@ -983,7 +999,7 @@ pub(crate) fn pending_requests_tx(
          LEFT JOIN market_counterparties e ON u.id IS NULL AND e.supplier_user_id=r.supplier_user_id AND e.buyer_email=r.buyer_email
          LEFT JOIN market_counterparty_access_rules d ON d.counterparty_id=coalesce(u.id,e.id)
             AND d.product_kind=r.product_kind AND d.pricing_kind=r.pricing_kind
-         LEFT JOIN shares h ON r.product_kind='share' AND h.share_id=r.target_label
+         LEFT JOIN shares h ON r.target_kind='share_seat' AND h.share_id=r.target_label
          WHERE r.supplier_user_id=?1 AND r.status='requested'")?;
     let mut pending = vec![];
     for row in query.query_map(params![supplier], |r| {
@@ -1035,6 +1051,7 @@ fn resolve_access_target_tx(
     conn: &Connection,
     target_kind: &str,
     target_id: &str,
+    now_ms: i64,
 ) -> Result<ResolvedAccessTarget, AppError> {
     let target_kind = target_kind.trim().to_ascii_lowercase();
     let target_id = target_id.trim();
@@ -1042,6 +1059,35 @@ fn resolve_access_target_tx(
         return Err(AppError::BadRequest("targetId is required".into()));
     }
     match target_kind.as_str() {
+        TARGET_DAILY_OFFER | TARGET_DAILY_POOL => {
+            let is_pool = target_kind == TARGET_DAILY_POOL;
+            let (sql, args) = if is_pool {
+                ("SELECT provider_user_id,provider_email,plan FROM share_daily_pools
+                 WHERE id=?1 AND ((status='open' AND closes_ms>?2)
+                               OR (status='reached' AND bind_by_ms>?2))",params![target_id, now_ms])
+            } else {
+                ("SELECT o.provider_user_id,o.provider_email,s.subdomain
+                 FROM share_daily_offers o JOIN shares s ON s.share_id=o.share_id
+                 WHERE o.id=?1 AND o.status='active'",params![target_id])
+            };
+            conn.query_row(sql, args, |row| {
+                let name: String = row.get(2)?;
+                Ok(ResolvedAccessTarget {
+                    supplier_user_id: row.get(0)?,
+                    supplier_email: row.get(1)?,
+                    product_kind: PRODUCT_SHARE.into(),
+                    pricing_kind: PRICING_PAID.into(),
+                    target_kind: target_kind.clone(),
+                    target_id: target_id.into(),
+                    target_label: if is_pool { crate::share_daily::pool_name(&name).into() } else { name },
+                    daily_rate_minor: None,
+                    pricing_model: "daily_quota".into(),
+                    cycle_price_minor: None,
+                    billing_interval: None,
+                    currency: None,
+                })
+            }).optional()?.ok_or_else(|| AppError::NotFound("Share listing not found".into()))
+        }
         TARGET_SHARE_SEAT => conn
             .query_row(
                 "SELECT listing.owner_user_id, listing.owner_email, listing.share_id,
@@ -1126,31 +1172,44 @@ fn resolve_access_target_tx(
             })
         }
         _ => Err(AppError::BadRequest(
-            "targetKind must be share_seat or client_host".into(),
+            "unknown market access target".into(),
         )),
     }
 }
 
-fn create_access_request_tx(
+pub(crate) fn create_access_request_tx(
     tx: &Connection,
     actor: &MarketAccessActor,
     input: &CreateAccessRequest,
     now: chrono::DateTime<Utc>,
 ) -> Result<AccessRequestView, AppError> {
-    let target = resolve_access_target_tx(tx, &input.target_kind, &input.target_id)?;
+    let target = resolve_access_target_tx(
+        tx,
+        &input.target_kind,
+        &input.target_id,
+        now.timestamp_millis(),
+    )?;
     if target.supplier_user_id == actor.user_id {
         return Err(AppError::BadRequest(
             "cannot request access to your own market service".into(),
         ));
     }
-    if product_access_allowed_tx(
-        tx,
-        &target.supplier_user_id,
-        &actor.user_id,
-        &actor.email,
-        &target.product_kind,
-        &target.pricing_kind,
-    )? {
+    let allowed = if matches!(
+        target.target_kind.as_str(),
+        TARGET_DAILY_OFFER | TARGET_DAILY_POOL
+    ) {
+        listed_share_allowed_tx(tx, &target.supplier_user_id, &actor.user_id, &actor.email)?
+    } else {
+        product_access_allowed_tx(
+            tx,
+            &target.supplier_user_id,
+            &actor.user_id,
+            &actor.email,
+            &target.product_kind,
+            &target.pricing_kind,
+        )?
+    };
+    if allowed {
         return Err(AppError::Conflict(
             "this account already has access to the requested market scope".into(),
         ));
@@ -1167,53 +1226,27 @@ fn create_access_request_tx(
             "the supplier has denied access to this market scope".into(),
         ));
     }
-    if let Some(existing_id) = tx
-        .query_row(
-            "SELECT id FROM market_access_requests
-             WHERE supplier_user_id = ?1 AND buyer_user_id = ?2
-               AND product_kind = ?3 AND pricing_kind = ?4 AND status = 'requested'
-             ORDER BY requested_at DESC LIMIT 1",
-            params![
-                target.supplier_user_id,
-                actor.user_id,
-                target.product_kind,
-                target.pricing_kind,
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(map_db("read duplicate market access application"))?
-    {
-        return access_request_view_tx(tx, &existing_id);
+    if let Some(existing) = requested_access_request_tx(
+        tx,
+        &target.supplier_user_id,
+        &actor.user_id,
+        &target.product_kind,
+        &target.pricing_kind,
+    )? {
+        return access_request_view_tx(tx, &existing.id);
     }
-    if let Some(resolved_at) = tx
-        .query_row(
-            "SELECT resolved_at FROM market_access_requests
-             WHERE supplier_user_id = ?1 AND buyer_user_id = ?2
-               AND product_kind = ?3 AND pricing_kind = ?4 AND status = 'rejected'
-               AND resolved_at IS NOT NULL
-             ORDER BY resolved_at DESC LIMIT 1",
-            params![
-                target.supplier_user_id,
-                actor.user_id,
-                target.product_kind,
-                target.pricing_kind,
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(map_db("read rejected market access application"))?
-        && let Ok(resolved_at) = chrono::DateTime::parse_from_rfc3339(&resolved_at)
+    if let Some(available_at) = reapply_at_tx(
+        tx,
+        &target.supplier_user_id,
+        &actor.user_id,
+        &target.product_kind,
+        &target.pricing_kind,
+    )? && available_at > now
     {
-        let available_at = resolved_at.with_timezone(&Utc)
-            + Duration::hours(ACCESS_REQUEST_REAPPLY_COOLDOWN_HOURS);
-        if available_at > now {
-            return Err(AppError::RateLimited {
-                message: "wait before submitting another access application to this supplier"
-                    .into(),
-                retry_after_secs: (available_at - now).num_seconds().max(1) as u64,
-            });
-        }
+        return Err(AppError::RateLimited {
+            message: "wait before submitting another access application to this supplier".into(),
+            retry_after_secs: (available_at - now).num_seconds().max(1) as u64,
+        });
     }
     let id = Uuid::new_v4().to_string();
     let requested_at = now.to_rfc3339();
@@ -1264,13 +1297,7 @@ fn create_access_request_tx(
         &requested_at,
     )?;
     let view = access_request_view_tx(tx, &id)?;
-    let mut payload = access_request_payload(&view, None);
-    payload["link"] = serde_json::json!(access_request_link(
-        "provider",
-        &view.product_kind,
-        &view.target_id,
-        &view.target_label,
-    ));
+    let payload = access_request_payload(tx, "provider", &view, None)?;
     crate::market_notifications::enqueue_user_notification_tx(
         tx,
         "provider",
@@ -1388,7 +1415,7 @@ fn approve_access_request_tx(
     Ok(relationship_id)
 }
 
-fn approve_access_request_for_actor_tx(
+pub(crate) fn approve_access_request_for_actor_tx(
     tx: &Connection,
     actor: &MarketAccessActor,
     id: &str,
@@ -1453,7 +1480,7 @@ async fn approve_access_request(
     Ok(Json(state.store.market_access_dashboard(&actor).await?))
 }
 
-fn reject_access_request_for_actor_tx(
+pub(crate) fn reject_access_request_for_actor_tx(
     tx: &Connection,
     actor: &MarketAccessActor,
     id: &str,
@@ -1549,7 +1576,7 @@ async fn reject_access_request(
     Ok(Json(state.store.market_access_dashboard(&actor).await?))
 }
 
-fn cancel_access_request_for_actor_tx(
+pub(crate) fn cancel_access_request_for_actor_tx(
     tx: &Connection,
     actor: &MarketAccessActor,
     id: &str,
@@ -1691,32 +1718,31 @@ fn cancel_access_requests_for_scope_tx(
     Ok(changed)
 }
 
-async fn update_policy(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path((product_kind, pricing_kind)): Path<(String, String)>,
-    Json(input): Json<UpdatePolicyRequest>,
-) -> Result<Json<MarketAccessDashboardView>, AppError> {
-    let actor = require_actor(&state, &headers, "market:access:write").await?;
-    let product_kind = normalize_product_kind(&product_kind)?;
-    let pricing_kind = normalize_pricing_kind(&pricing_kind)?;
+pub(crate) fn update_policy_tx(
+    tx: &Connection,
+    actor: &MarketAccessActor,
+    product_kind: &str,
+    pricing_kind: &str,
+    input: &UpdatePolicyRequest,
+    now: &str,
+) -> Result<(), AppError> {
     let mode = normalize_mode(&input.mode)?;
-    {
-        let now = Utc::now().to_rfc3339();
-        let conn = state.store.conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_db("begin access policy update"))?;
-        let current = policy_view_tx(&tx, &actor.user_id, &product_kind, &pricing_kind)?;
-        if input.expected_revision != current.revision {
-            return Err(AppError::Conflict(
-                "market access policy revision changed; reload before saving".into(),
-            ));
-        }
-        if current.mode != mode {
-            validate_policy_transition(&current.mode, &mode, input.risk_acknowledged)?;
-            tx.execute(
-                "INSERT INTO market_supplier_access_policies (
+    let current = policy_view_tx(
+        tx,
+        &actor.user_id,
+        product_kind,
+        pricing_kind,
+        crate::share_daily::policy(tx)?.sales_enabled,
+    )?;
+    if input.expected_revision != current.revision {
+        return Err(AppError::Conflict(
+            "market access policy revision changed; reload before saving".into(),
+        ));
+    }
+    if current.mode != mode {
+        validate_policy_transition(&current.mode, &mode, input.risk_acknowledged)?;
+        tx.execute(
+            "INSERT INTO market_supplier_access_policies (
             supplier_user_id, supplier_email, product_kind, pricing_kind, mode, revision,
             risk_acknowledged_at, created_at, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)
@@ -1726,45 +1752,64 @@ async fn update_policy(
             revision = market_supplier_access_policies.revision + 1,
             risk_acknowledged_at = excluded.risk_acknowledged_at,
             updated_at = excluded.updated_at",
-                params![
-                    actor.user_id,
-                    actor.email,
-                    product_kind,
-                    pricing_kind,
-                    mode,
-                    if mode == MODE_BLACKLIST {
-                        Some(now.as_str())
-                    } else {
-                        None
-                    },
-                    now,
-                ],
-            )
-            .map_err(map_db("upsert market access policy"))?;
-            record_event_tx(
-                &tx,
+            params![
+                actor.user_id,
+                actor.email,
+                product_kind,
+                pricing_kind,
+                mode,
+                if mode == MODE_BLACKLIST {
+                    Some(now)
+                } else {
+                    None
+                },
+                now,
+            ],
+        )
+        .map_err(map_db("upsert market access policy"))?;
+        record_event_tx(
+            tx,
+            &actor.user_id,
+            None,
+            &actor.user_id,
+            "access_policy_updated",
+            serde_json::json!({
+                "productKind": product_kind,
+                "pricingKind": pricing_kind,
+                "mode": mode,
+            }),
+            now,
+        )?;
+        if mode == MODE_BLACKLIST {
+            cancel_access_requests_for_scope_tx(
+                tx,
                 &actor.user_id,
-                None,
+                product_kind,
+                pricing_kind,
                 &actor.user_id,
-                "access_policy_updated",
-                serde_json::json!({
-                    "productKind": product_kind,
-                    "pricingKind": pricing_kind,
-                    "mode": mode,
-                }),
-                &now,
+                now,
             )?;
-            if mode == MODE_BLACKLIST {
-                cancel_access_requests_for_scope_tx(
-                    &tx,
-                    &actor.user_id,
-                    &product_kind,
-                    &pricing_kind,
-                    &actor.user_id,
-                    &now,
-                )?;
-            }
         }
+    }
+    Ok(())
+}
+
+async fn update_policy(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((product_kind, pricing_kind)): Path<(String, String)>,
+    Json(input): Json<UpdatePolicyRequest>,
+) -> Result<Json<MarketAccessDashboardView>, AppError> {
+    let actor = require_actor(&state, &headers, "market:access:write").await?;
+    let product_kind = normalize_product_kind(&product_kind)?;
+    let pricing_kind = normalize_pricing_kind(&pricing_kind)?;
+    {
+        let now = Utc::now().to_rfc3339();
+        let conn = state.store.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_db("begin access policy update"))?;
+        update_policy_tx(&tx, &actor, &product_kind, &pricing_kind, &input, &now)?;
         tx.commit().map_err(map_db("commit access policy update"))?;
     }
     Ok(Json(state.store.market_access_dashboard(&actor).await?))
@@ -2067,8 +2112,17 @@ fn chosen_access_mode_tx(
     .map_err(map_db("read supplier access mode"))
 }
 
-/// Daily quota is listed for everybody, so there is nothing to apply for. A
-/// supplier who chose to approve buyers first, or refused this one, still does.
+/// Daily listings are open by default, unlike paid seats.
+pub(crate) fn listed_share_needs_approval_tx(
+    conn: &Connection,
+    seller: &str,
+) -> Result<bool, AppError> {
+    Ok(
+        chosen_access_mode_tx(conn, seller, PRODUCT_SHARE, PRICING_PAID)?.as_deref()
+            == Some(MODE_WHITELIST),
+    )
+}
+
 pub(crate) fn listed_share_allowed_tx(
     conn: &Connection,
     supplier_user_id: &str,
@@ -2177,6 +2231,40 @@ fn relationship_allows(mode: &str, status: Option<&str>, decision: Option<&str>)
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum AccessState {
+    Apply,
+    Requested { id: String, revision: i64 },
+    Denied,
+}
+
+/// Only for a buyer who cannot buy directly. An existing request comes first
+/// so the buyer can still withdraw it if the seller has changed their rules.
+pub(crate) fn blocked_access_tx(
+    conn: &Connection,
+    seller: &str,
+    buyer: &str,
+    email: &str,
+    product: &str,
+    pricing: &str,
+    now_ms: i64,
+) -> Result<AccessState, AppError> {
+    if let Some(request) = requested_access_request_tx(conn, seller, buyer, product, pricing)? {
+        Ok(AccessState::Requested {
+            id: request.id,
+            revision: request.revision,
+        })
+    } else if product_access_explicitly_blocked_tx(conn, seller, buyer, email, product, pricing)?
+        || reapply_at_tx(conn, seller, buyer, product, pricing)?
+            .is_some_and(|at| at.timestamp_millis() > now_ms)
+    {
+        Ok(AccessState::Denied)
+    } else {
+        Ok(AccessState::Apply)
+    }
+}
+
 pub(crate) fn product_access_explicitly_blocked_tx(
     conn: &Connection,
     supplier_user_id: &str,
@@ -2207,14 +2295,13 @@ pub(crate) fn product_access_explicitly_blocked_tx(
         == Some(DECISION_DENY))
 }
 
-pub(crate) fn access_reapply_cooldown_active_tx(
+fn reapply_at_tx(
     conn: &Connection,
     supplier_user_id: &str,
     buyer_user_id: &str,
     product_kind: &str,
     pricing_kind: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<bool, AppError> {
+) -> Result<Option<chrono::DateTime<Utc>>, AppError> {
     let Some(resolved_at) = conn
         .query_row(
             "SELECT resolved_at FROM market_access_requests
@@ -2228,15 +2315,14 @@ pub(crate) fn access_reapply_cooldown_active_tx(
         .optional()
         .map_err(map_db("read rejected market access application"))?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(resolved_at) = chrono::DateTime::parse_from_rfc3339(&resolved_at) else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(
-        resolved_at.with_timezone(&Utc) + Duration::hours(ACCESS_REQUEST_REAPPLY_COOLDOWN_HOURS)
-            > now,
-    )
+    Ok(Some(
+        resolved_at.with_timezone(&Utc) + Duration::hours(ACCESS_REQUEST_REAPPLY_COOLDOWN_HOURS),
+    ))
 }
 
 pub(crate) fn market_eligibility_tx(
@@ -2538,6 +2624,110 @@ mod tests {
             target_kind: TARGET_SHARE_SEAT.into(),
             target_id: seat_id.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn daily_dashboard_defaults_and_first_write_leave_old_seats_closed() {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let seller = test_actor("supplier", "supplier@example.com");
+        let check = |dashboard: MarketAccessDashboardView, mode: &str, revision, free, warning| {
+            let paid = dashboard
+                .policies
+                .iter()
+                .find(|p| p.product_kind == "share" && p.pricing_kind == "paid")
+                .unwrap();
+            assert_eq!((paid.mode.as_str(), paid.revision), (mode, revision));
+            assert_eq!(
+                (dashboard.show_free_share, dashboard.show_old_seat_warning),
+                (free, warning)
+            );
+        };
+        let dashboard = || store.market_access_dashboard(&seller);
+        store
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+            .unwrap();
+        check(dashboard().await.unwrap(), MODE_WHITELIST, 0, true, false);
+        store
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE share_daily_policy SET sales_enabled=1", [])
+            .unwrap();
+        check(dashboard().await.unwrap(), MODE_BLACKLIST, 0, false, false);
+        {
+            let c = store.conn.lock().await;
+            insert_paid_share_target(&c, "old");
+            assert!(
+                !product_access_allowed_tx(
+                    &c,
+                    "supplier",
+                    "buyer",
+                    "buyer@example.com",
+                    "share",
+                    "paid"
+                )
+                .unwrap()
+            );
+            assert!(listed_share_allowed_tx(&c, "supplier", "buyer", "buyer@example.com").unwrap());
+        }
+        check(dashboard().await.unwrap(), MODE_BLACKLIST, 0, true, true);
+        for (mode, revision) in [(MODE_WHITELIST, 1), (MODE_BLACKLIST, 2)] {
+            let input = UpdatePolicyRequest {
+                mode: mode.into(),
+                expected_revision: revision - 1,
+                risk_acknowledged: mode == MODE_BLACKLIST,
+            };
+            {
+                let c = store.conn.lock().await;
+                update_policy_tx(
+                    &c,
+                    &seller,
+                    "share",
+                    "paid",
+                    &input,
+                    &test_request_time().to_rfc3339(),
+                )
+                .unwrap();
+                assert_eq!(
+                    chosen_access_mode_tx(&c, "supplier", "share", "paid")
+                        .unwrap()
+                        .as_deref(),
+                    Some(mode)
+                );
+                assert!(matches!(
+                    update_policy_tx(&c, &seller, "share", "paid", &input, "now"),
+                    Err(AppError::Conflict(_))
+                ));
+            }
+            check(dashboard().await.unwrap(), mode, revision, true, false);
+        }
+        let other = test_actor("other", "other@example.com");
+        {
+            let c = store.conn.lock().await;
+            set_product_access_decision_tx(
+                &c,
+                "other",
+                &other.email,
+                "buyer",
+                "buyer@example.com",
+                "share",
+                "free",
+                "deny",
+                "other",
+                "now",
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .market_access_dashboard(&other)
+                .await
+                .unwrap()
+                .show_free_share
+        );
     }
 
     #[test]

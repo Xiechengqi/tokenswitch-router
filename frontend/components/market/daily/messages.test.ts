@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, messages } from "@/lib/i18n-all";
-import { changeText, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage } from "./messages";
+import { accessMessage, changeText, limitWarning, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, shareReason, subscriptionOutage } from "./messages";
 import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -213,5 +213,29 @@ test("daily concurrency and queue notices show the same counts in both languages
     assert.match(interpolate(m["shareMarket.queue.missed"], { missed: 1 }), cn ? /没轮到.*1 次/ : /1 couldn’t start/);
     assert.match(interpolate(m["shareMarket.queue.seller"], { missed: 4, sold: 37, total: 12 }),
       cn ? /4 次.*37.*12.*调高/ : /4 requests.*37.*12.*raising/);
+  }
+});
+
+test("daily offers and groups show the buyer's next step in both languages", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    const cn = locale === "zh-CN";
+    const t: Parameters<typeof accessMessage>[1] = (key) => messages[locale][key];
+    assert.deepEqual(accessMessage({ status: "apply" }, t), {
+      text: cn ? "需要车主先批准" : "The seller approves buyers first",
+      button: cn ? "申请购买" : "Ask to buy", variant: "outline",
+    });
+    assert.deepEqual(accessMessage({ status: "requested", id: "r1", revision: 1 }, t), {
+      text: cn ? "已申请，等车主批准" : "Request sent. Waiting for the seller’s approval",
+      button: cn ? "撤回申请" : "Withdraw request", variant: "ghost",
+    });
+    assert.deepEqual(accessMessage({ status: "denied" }, t), {
+      text: cn ? "车主没有对你开放" : "The seller has not opened it to you", button: null,
+    });
+    assert.equal(t("marketAccess.product.clientHost"), cn ? "Client 市场" : "Client Market");
+    for (const key of ["approvalRequired", "dailyOffer", "dailyPool", "oldSeats", "requestSent", "scopeHelp", "stopRenewing", "tokenHelp"] as const) {
+      const text = t(`marketAccess.${key}`);
+      assert.ok(text.trim());
+      assert.doesNotMatch(text, /Provider|Owner|反代|。 /);
+    }
   }
 });

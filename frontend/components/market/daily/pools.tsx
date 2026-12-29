@@ -13,6 +13,7 @@ import type { PublicProviderIdentity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Balance, FOOTER, TopUp, usePayment, useQuote } from "./checkout";
 import { Block, card, choice, chosen, daily, Discount, Facts, label, other, Points, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { BuyerAccess } from "./access";
 import { shareReason } from "./messages";
 import { booked, charge, choices, cost, dayFee, family, HOUR, joined, missingQuota, money, nearest, nextReset, poolDeadline, poolFull, poolMinimum, poolSections, remaining, type Candidate, type Item, type Offered, type Plan, type Policy, type Pool, type Pools } from "./model";
 import { SearchField, TermsFields, useRate } from "./selling";
@@ -218,6 +219,8 @@ function Group({ pool, wanted, deadline, fresh, join, bind, changed }: { pool: P
             </div>
           ) : mine ? (
             reached ? <span className={sub}>{w("等车主上线", "Waiting for the Share")}</span> : <Button size="sm" variant="outline" className="h-9" onPress={() => ask(true)}>{w("退出", "Leave")}</Button>
+          ) : pool.access ? (
+            <BuyerAccess access={pool.access} targetKind="share_daily_pool" targetId={pool.id} refresh={changed} expired={left <= 0} />
           ) : pool.blockedReason ? (
             <span className={sub}>{shareReason(pool.blockedReason, w)}</span>
           ) : full ? (

@@ -305,6 +305,23 @@ test("notification links use existing local routes and cannot follow payload URL
   assert.equal(notificationHref({ ...access, eventKind: "market_access_rejected", payload: { productKind: "share", targetLabel: "share/1?x=2", href: "javascript:alert(1)" } }), "/share-market/?focus=share%2F1%3Fx%3D2");
 });
 
+test("Share requests open the seller inbox and decisions return buyers to the right listing", () => {
+  const href = (eventKind: string, targetKind: string, fields = {}) => notificationHref({
+    ...item, eventKind, objectKind: "market_access_request", objectId: "req/1",
+    payload: { productKind: "share", targetId: "listing_1", targetLabel: "seat/1", targetKind,
+      link: "https://example.org/ignore", ...fields },
+  });
+  for (const target of ["share_seat", "share_daily_offer", "share_daily_pool"]) {
+    assert.equal(href("market_access_requested", target), "/account/provider-settings/?tab=access#access-request-req%2F1");
+  }
+  for (const event of ["market_access_approved", "market_access_rejected"]) {
+    assert.equal(href(event, "share_daily_offer", { dailyUsd: 35, whole: false }), "/share-market/?offer=listing_1&dailyUsd=35");
+    assert.equal(href(event, "share_daily_offer", { dailyUsd: 10, whole: true }), "/share-market/?offer=listing_1&whole=1");
+    assert.equal(href(event, "share_daily_pool"), "/share-market/?view=pools&pool=listing_1");
+    assert.equal(href(event, "share_seat"), "/share-market/?focus=seat%2F1");
+  }
+});
+
 test("market alert clicks land on the prefiltered market and never trust payloads", () => {
   const alert = { ...item, eventKind: "market_alert_matched", objectKind: "market_alert", objectId: "mal_1" };
   // Token models open the catalog drawer preselected.

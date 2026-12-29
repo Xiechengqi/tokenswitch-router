@@ -18,6 +18,7 @@ import type { AlertCriteria } from "@/components/market/alerts/messages";
 import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
 import { Block, choice, chosen, Discount, discountText, FixedModel, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
+import { BuyerAccess } from "./access";
 import { shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
@@ -96,7 +97,7 @@ export function Shop({
     if (linkedOffer) {
       setPicked({ value: "", pinned: true });
       setOpen(linkedOffer);
-      const frame = requestAnimationFrame(() => target.current?.scrollIntoView({ block: "center" }));
+      const frame = requestAnimationFrame(() => target.current?.scrollIntoView({ block: "start" }));
       return () => cancelAnimationFrame(frame);
     }
     if (linkedFamily) {
@@ -286,7 +287,7 @@ export function Shop({
           </div>
           <ul>
             {buyable.map((item) => (
-              <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
+              <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
                   <div className="contents min-w-0 lg:block">
                     <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
@@ -375,9 +376,10 @@ export function Shop({
               const byAmount = ["below_minimum", "not_enough", "remainder"].includes(refusal(item, wanted) ?? "");
               const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
               return (
-                <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
+                <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}</>}>
-                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w, clock.at)}
+                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)}
+                    {!item.access || item.subscriptionId ? <> · {whyNot(item, wanted, w, clock.at)}</> : null}
                     <SpeedLine speed={item.speed} showModel={sort === "first"} />
                     <MaintenanceLine plan={item.maintenance} shop />
                     {item.blockedReason !== "quota_blocked" && <LimitLine source={item} />}
@@ -387,6 +389,8 @@ export function Shop({
                     <span className={sub}>{w("你的商品", "Yours")}</span>
                   ) : item.subscriptionId ? (
                     <Button size="sm" variant="outline" className="h-9" onPress={() => openMine(item.subscriptionId!)}>{w("已订阅", "Subscribed")}</Button>
+                  ) : item.access ? (
+                    <BuyerAccess access={item.access} targetKind="share_daily_offer" targetId={item.id} refresh={refresh} />
                   ) : near ? (
                     <Button size="sm" variant="outline" className="h-9 tabular-nums" onPress={() => want(near)}>
                       {w(`改为 $${near}/天，${money(cost(near, item.rateMilli))}`, `Make it $${near} a day, ${money(cost(near, item.rateMilli))}`)}

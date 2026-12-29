@@ -205,7 +205,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             data={catalog.data}
             loading={catalog.loading}
             error={catalog.error}
-            refresh={catalog.refresh}
+            refresh={changed}
             linkedOffer={linked?.id}
             wanted={whole ? WHOLE : wanted}
             whole={whole}

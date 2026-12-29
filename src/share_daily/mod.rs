@@ -175,7 +175,7 @@ pub(crate) struct Policy {
     pub trial_hours: i64,
 }
 
-fn policy(c: &Connection) -> Result<Policy> {
+pub(crate) fn policy(c: &Connection) -> Result<Policy> {
     Ok(c.query_row(
         "SELECT version,sales_enabled,min_daily_usd,max_buyers,max_parallel,outage_minutes,outage_failures,
          trial_usd_micros,trial_hours FROM share_daily_policy WHERE id=1",

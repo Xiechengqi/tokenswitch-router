@@ -54,6 +54,8 @@ export const sellerClaimHref = (market: "share" | "token", id: string) =>
   `/${market}-market/?view=selling&claim=${encodeURIComponent(id)}`;
 export const shareTerminationHref = (id: string) => `/share-market/?terminationId=${encodeURIComponent(id)}`;
 
+export const accessRequestHref = (id: string) => `${PROVIDER_ACCESS_HREF}#access-request-${encodeURIComponent(id)}`;
+
 export function todoHref({ kind, market, objectId: id, amountUnits }: MarketTodo): string {
   switch (kind) {
     case "share_claim": return sellerClaimHref("share", id);
@@ -61,7 +63,7 @@ export function todoHref({ kind, market, objectId: id, amountUnits }: MarketTodo
     case "voucher_pay": return voucherMarketHref({ view: "mine", order: id });
     case "voucher_late":
     case "voucher_deliver": return voucherMarketHref({ view: "selling", order: id });
-    case "access_request": return `${PROVIDER_ACCESS_HREF}#access-request-${encodeURIComponent(id)}`;
+    case "access_request": return accessRequestHref(id);
     case "pool_bind": return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, poolParams(id));
     case "daily_confirm": return shareDailyHref("mine", id);
     case "daily_short":
