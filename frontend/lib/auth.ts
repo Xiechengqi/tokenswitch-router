@@ -548,7 +548,9 @@ async function requestEmailCodeWithIdentity(
     body: JSON.stringify({ email, ...signed }),
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data?.message || `request code failed (${response.status})`);
+  if (!response.ok) throw new AuthError(
+    data?.message || `request code failed (${response.status})`, data?.code, data?.details,
+  );
   return {
     ...(data as { maskedDestination: string }),
     identity,
@@ -642,7 +644,8 @@ async function interactiveLogin(
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new AuthError(data.message || "Login failed",
-      data.code || (response.status === 429 ? "password_rate_limited" : undefined));
+      data.code || (response.status === 429 && "password" in body ? "password_rate_limited" : undefined),
+      data.details);
     return acceptAuthResult(data, identity, started);
   });
 }
@@ -693,7 +696,11 @@ export async function verifyEmailCode(email: string, code: string, identity: Aut
 }
 
 export class AuthError extends Error {
-  constructor(message: string, public readonly code?: string) { super(message); }
+  constructor(
+    message: string,
+    public readonly code?: string,
+    public readonly details?: { retryAfterSeconds?: number },
+  ) { super(message); }
 }
 
 function acceptAuthResult(data: AuthResult, identity: AuthDeviceIdentity | undefined, started: AuthState) {

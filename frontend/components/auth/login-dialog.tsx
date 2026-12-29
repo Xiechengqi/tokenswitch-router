@@ -4,7 +4,7 @@ import * as React from "react";
 import { Alert, Button, Form, Input, InputOTP, Modal, REGEXP_ONLY_DIGITS } from "@heroui/react";
 import { Loader2, Mail } from "lucide-react";
 import { AuthError, loginWithPassword, requestEmailCode, verifyEmailCode } from "@/lib/auth";
-import { passwordErrorKey } from "@/lib/password-auth";
+import { loginErrorText } from "@/lib/password-auth";
 import { PasswordField } from "./password-field";
 import type { AuthDeviceIdentity } from "@/lib/auth";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -41,14 +41,13 @@ export function LoginForm({
   const [mode, setMode] = React.useState<"email" | "password">("email");
   const [password, setPassword] = React.useState("");
   const [resetIntent, setResetIntent] = React.useState(false);
-  const [unavailable, setUnavailable] = React.useState(false);
   const [email, setEmail] = React.useState("");
   const [code, setCode] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [resending, setResending] = React.useState(false);
   const [maskedDestination, setMaskedDestination] = React.useState("");
   const [challengeIdentity, setChallengeIdentity] = React.useState<AuthDeviceIdentity | null>(null);
-  const [error, setError] = React.useState("");
+  const [error, setError] = React.useState<unknown>(null);
   const sendingRef = React.useRef(false);
   const verifyingRef = React.useRef(false);
 
@@ -58,19 +57,20 @@ export function LoginForm({
       setEmail(initialEmail);
       setMode("email");
       setResetIntent(resetPassword);
-      setUnavailable(false);
       setStep("email");
       setCode("");
       setMaskedDestination("");
       setChallengeIdentity(null);
-      setError("");
+      setError(null);
     }
   }, [open, resetPassword, initialEmail]);
 
-  function loginError(err: unknown) {
-    if (err instanceof AuthError && err.code === "account_limit") return t("accounts.limit");
-    if (err instanceof AuthError && err.code === "accounts_changed") return t("accounts.refresh");
-    return err instanceof Error ? err.message : String(err);
+  const errorCode = error instanceof AuthError ? error.code : undefined;
+  function loginError() {
+    // The code from the earlier email stays valid when a resend fails.
+    if (isCodeStep && errorCode === "email_code_unavailable") return t("auth.emailCode.resendFailed");
+    const text = error instanceof AuthError ? loginErrorText(error, t) : undefined;
+    return text ?? (error instanceof Error ? error.message : String(error));
   }
 
   async function sendCode(options?: { resend?: boolean }) {
@@ -80,7 +80,7 @@ export function LoginForm({
     sendingRef.current = true;
     if (isResend) setResending(true);
     else setBusy(true);
-    setError("");
+    setError(null);
     try {
       const data = await requestEmailCode(source);
       setEmail(source);
@@ -89,7 +89,7 @@ export function LoginForm({
       setStep("code");
       if (isResend) setCode("");
     } catch (err) {
-      setError(loginError(err));
+      setError(err);
     } finally {
       sendingRef.current = false;
       if (isResend) setResending(false);
@@ -102,14 +102,14 @@ export function LoginForm({
     if (!email.trim() || submittedCode.length < 6 || !challengeIdentity || verifyingRef.current || sendingRef.current) return;
     verifyingRef.current = true;
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       const result = await verifyEmailCode(email.trim().toLowerCase(), submittedCode, challengeIdentity);
       await refresh();
       onOpenChange?.(false);
       emailLoginCompleted(result, resetIntent);
     } catch (err) {
-      setError(loginError(err));
+      setError(err);
     } finally {
       verifyingRef.current = false;
       setBusy(false);
@@ -117,20 +117,18 @@ export function LoginForm({
   }
 
   const isCodeStep = step === "code";
-  const switchToEmail = (reset = false) => {
-    setMode("email"); setStep("email"); setPassword(""); setError(""); setUnavailable(false); setResetIntent(reset);
+  const switchMode = (next: typeof mode, reset = false) => {
+    setMode(next); setStep("email"); setPassword(""); setError(null); setResetIntent(reset);
   };
   async function passwordLogin() {
     if (verifyingRef.current || sendingRef.current || !email.trim() || !password) return;
-    verifyingRef.current = true; setBusy(true); setError(""); setUnavailable(false);
+    verifyingRef.current = true; setBusy(true); setError(null);
     try {
       await loginWithPassword(email.trim().toLowerCase(), password);
       setPassword("");
       await refresh(); onOpenChange?.(false);
     } catch (err) {
-      const key = passwordErrorKey(err instanceof AuthError ? err.code : undefined);
-      setUnavailable(err instanceof AuthError && err.code === "password_unavailable");
-      setError(key ? t(key) : loginError(err));
+      setError(err);
       setPassword("");
     } finally { verifyingRef.current = false; setBusy(false); }
   }
@@ -156,8 +154,8 @@ export function LoginForm({
         {adding && !isCodeStep && <p className="text-sm text-slate-600">{t("accounts.trust")}</p>}
         {!isCodeStep ? <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label={t("auth.title")}>
           {(["email", "password"] as const).map((item) => <button key={item} type="button" disabled={busy}
-            aria-pressed={mode === item} className={`flex-1 rounded-md px-3 py-2 text-sm ${mode === item ? "bg-white font-medium shadow-sm" : "text-slate-500"}`}
-            onClick={() => { if (item === mode) return; if (item === "email") switchToEmail(); else { setMode(item); setError(""); setPassword(""); setResetIntent(false); } }}>
+            aria-pressed={mode === item} className={`flex-1 rounded-md px-3 py-2 text-sm focus-visible:outline-offset-[-2px] ${mode === item ? "bg-white font-medium shadow-sm" : "text-slate-500"}`}
+            onClick={() => { if (item !== mode) switchMode(item); }}>
             {t(item === "email" ? "auth.password.emailTab" : "auth.password.passwordTab")}
           </button>)}
         </div> : null}
@@ -197,7 +195,7 @@ export function LoginForm({
                 setStep("email");
                 setCode("");
                 setChallengeIdentity(null);
-                setError("");
+                setError(null);
               }}
               disabled={busy || resending}
               className="text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:opacity-50"
@@ -223,10 +221,15 @@ export function LoginForm({
         )}
         {mode === "password" ? <>
           <PasswordField label={t("auth.password.label")} value={password} onChange={setPassword} autoComplete="current-password" disabled={busy} />
-          <button type="button" disabled={busy} className="justify-self-start text-sm text-accent hover:underline" onClick={() => switchToEmail(true)}>{t("auth.password.forgot")}</button>
+          <button type="button" disabled={busy} className="justify-self-start text-sm text-accent hover:underline focus-visible:outline-offset-[-2px]" onClick={() => switchMode("email", true)}>{t("auth.password.forgot")}</button>
         </> : null}
-        {error ? <Alert status="danger" className="!text-slate-900" role="alert">{error}</Alert> : null}
-        {unavailable ? <button type="button" className="justify-self-start text-sm text-accent hover:underline" onClick={() => switchToEmail()}>{t("auth.password.useEmail")}</button> : null}
+        {error ? <Alert status="danger" className="!text-slate-900" role="alert">{loginError()}</Alert> : null}
+        {!isCodeStep && errorCode === (mode === "email" ? "email_code_unavailable" : "password_unavailable") ? (
+          <button type="button" className="justify-self-start text-sm text-accent hover:underline focus-visible:outline-offset-[-2px]"
+            onClick={() => switchMode(mode === "email" ? "password" : "email")}>
+            {t(mode === "email" ? "auth.emailCode.usePassword" : "auth.password.useEmail")}
+          </button>
+        ) : null}
       </Body>
       <Footer className={inline ? "grid" : undefined}>
         {mode === "password" ? <Button type="submit" variant="primary" className={submitClass} isDisabled={busy || !email.trim() || !password}>
