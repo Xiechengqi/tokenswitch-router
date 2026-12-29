@@ -8317,7 +8317,6 @@ export type MessageKey =
   | "walletPage.closeBody"
   | "walletPage.closeTitle"
   | "walletPage.closeTopup"
-  | "walletPage.closeUncreatedBody"
   | "walletPage.closed"
   | "walletPage.cnyNote"
   | "walletPage.continuePay"

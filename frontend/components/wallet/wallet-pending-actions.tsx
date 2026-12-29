@@ -96,7 +96,7 @@ export function WalletPendingActions({
                     : review ? review : awaiting && until ? t("walletPage.topupAwaitingUntil", { time: time(until) }) : t(reviewing ? "walletPage.topupReviewingNote" : uncreated ? "walletPage.topupUncreatedNote" : "walletPage.topupConfirmingNote")}
                 </p>
               </div>
-              {awaiting || (uncreated && !review && !reviewing) ? (
+              {awaiting ? (
                 <div className="flex flex-wrap gap-1">
                   {canPay ? (
                     <a className={LINK_BUTTON} href={walletTopupCheckoutHref(order.id)} target="_blank" rel="noopener noreferrer">
@@ -145,7 +145,7 @@ export function WalletPendingActions({
       <ConfirmAlertDialog
         open={!!closing}
         title={t("walletPage.closeTitle")}
-        description={t(closing && isUncreatedTopup(closing) ? "walletPage.closeUncreatedBody" : "walletPage.closeBody")}
+        description={t("walletPage.closeBody")}
         confirmLabel={t("walletPage.closeTopup")}
         cancelLabel={t("common.cancel")}
         tone="warning"

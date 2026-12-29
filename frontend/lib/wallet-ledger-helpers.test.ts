@@ -20,7 +20,7 @@ test("a top-up the gateway never confirmed is not shown as a payment being confi
   const order = (status: string) => ({ status }) as MarketWalletTopup;
   assert.equal(isUncreatedTopup(order("create_unknown")), true);
   for (const status of ["creating", "pending", "verifying", "review_required", "credited", "expired"]) assert.equal(isUncreatedTopup(order(status)), false, status);
-  for (const catalog of [messages.en, messages["zh-CN"]]) for (const key of ["walletPage.topupUncreated", "walletPage.topupUncreatedNote", "walletPage.closeUncreatedBody", "walletPage.topupState.uncreated"] as const) {
+  for (const catalog of [messages.en, messages["zh-CN"]]) for (const key of ["walletPage.topupUncreated", "walletPage.topupUncreatedNote", "walletPage.topupState.uncreated"] as const) {
     assert.ok(catalog[key]);
     assert.doesNotMatch(catalog[key], /automatically once|确认后自动到账/);
   }

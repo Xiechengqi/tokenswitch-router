@@ -1378,7 +1378,6 @@ export default {
  "walletPage.closeBody": "If you already paid, keep it: a confirmed payment credits automatically even after you stop.",
  "walletPage.closeTitle": "Stop this top-up?",
  "walletPage.closeTopup": "Don't pay",
- "walletPage.closeUncreatedBody": "This top-up has no payment address yet, so there is nothing to pay. Stopping it doesn't change your balance.",
  "walletPage.closed": "Stopped. Any payment you already made still credits automatically.",
  "walletPage.cnyNote": "Approximate CNY value · actual balance {amount}",
  "walletPage.continuePay": "Continue to pay",

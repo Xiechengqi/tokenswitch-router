@@ -1378,7 +1378,6 @@ export default {
  "walletPage.closeBody": "如果已经付款，请不要关闭：确认到的付款即使关闭后也会自动到账。",
  "walletPage.closeTitle": "不再支付这笔充值？",
  "walletPage.closeTopup": "不付了",
- "walletPage.closeUncreatedBody": "这笔还没有付款地址，不用付款。关闭后余额不变。",
  "walletPage.closed": "已关闭。如之前已付款，确认后会自动到账。",
  "walletPage.cnyNote": "人民币为估算 · 实际余额 {amount}",
  "walletPage.continuePay": "继续支付",
