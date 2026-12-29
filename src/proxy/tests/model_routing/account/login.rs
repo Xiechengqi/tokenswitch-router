@@ -362,6 +362,7 @@ async fn account_errors_and_purchase_failures_keep_each_protocol_and_the_setting
                 1,1,0,0,0,1,0,0,0,limit_units,0,0,0,0 FROM token_market_keys","每日上限"),
         ] {
             run(&f,sql).await;
+            if why == "每日上限" { fund(&f).await; }
             let r = protocol_attempt(&f,path,false).await;
             let r = if why.starts_with("打开") {
                 assert!(r.extensions().get::<overflow::Pending>().is_none());
@@ -442,7 +443,7 @@ async fn owner_and_invited_caller_keep_the_original_diagnostics() {
             run(
                 &f,
                 r#"UPDATE shares SET owner_email='seller@example.org',
-                user_grants_json='{"owner@example.com":{"email":"owner@example.com"}}'"#,
+                user_grants_json='{"owner@example.com":{"email":"owner@example.com","role":"shareto"}}'"#,
             )
             .await;
         }
@@ -554,8 +555,18 @@ async fn public_503_preserves_the_original_attempt_metrics_log_and_snapshot() {
         })
         .await
         .unwrap();
+        // The attempt's metric is written after its response is dropped.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while metrics.llm_inflight() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         metrics.project_once(store, &mut None).await.unwrap();
         let counts = metrics.store().llm_snapshot(300).await.unwrap().service;
-        assert_eq!((counts.succeeded, counts.failed), (0, 1));
+        // The original 401/403 without a cause counts as unknown; the buyer's
+        // 503 would have counted as a failure.
+        assert_eq!((counts.succeeded, counts.failed, counts.unknown), (0, 0, 1));
     }
 }
