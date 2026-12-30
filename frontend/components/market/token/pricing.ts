@@ -1,7 +1,8 @@
 import { decimalText, relativePrice } from "@/lib/market-price";
 import type { KeyScope, Model, Price, Rates, Words } from "./common";
 
-type Offers = { models: Pick<Model, "model" | "supplier" | "coefficientPpm" | "price">[] };
+type Offer = Pick<Model, "model" | "supplier" | "coefficientPpm" | "price"> &
+  Partial<Pick<Model, "quote" | "available" | "busy">>;
 
 export type OfficialChange = { from: Record<string, string>; to: Record<string, string>; atMs: number };
 
@@ -165,19 +166,19 @@ export function estimate100M(price: Price, ppm: number, mix?: EstimateMix | null
   return fallback && { ...fallback, asOfMs: null };
 }
 
-export function allowsOffer(m: Offers["models"][number], scope: KeyScope | null, cap?: number | null) {
+export function allowsOffer(m: Offer, scope: KeyScope | null, cap?: number | null) {
   const list = scope?.[m.supplier];
   return !!m.price && (cap == null || m.coefficientPpm <= cap) && (!scope || list === null || !!list?.includes(m.model));
 }
 
-type ScopeStatus = "listed" | "retired" | "capped";
+type ScopeStatus = "listed" | "retired" | "capped" | "offline";
 export type ScopeTag = {
   model: string | null;
   /** Keep the saved scope visible when a supplier raises its price. */
   suppliers: Map<string, ScopeStatus>;
 };
 
-export function scopeTags(scope: KeyScope, catalog: Offers, cap: number | null) {
+export function scopeTags(scope: KeyScope, catalog: { open?: boolean; models: Offer[] }, cap: number | null) {
   const tags = new Map<string, ScopeTag>();
   for (const [supplier, list] of Object.entries(scope)) {
     for (const model of list ?? [null]) {
@@ -189,12 +190,19 @@ export function scopeTags(scope: KeyScope, catalog: Offers, cap: number | null) 
   }
   // Keep an "all models" grant as one tag, but count that supplier for
   // explicitly named models it also serves. Never expand the saved rules.
-  for (const { model, supplier, coefficientPpm } of catalog.models) {
-    const status = cap != null && coefficientPpm > cap ? "capped" : "listed";
+  // Match the catalog's offline status. A busy or unpriced offer isn't offline.
+  const offline = (m: Offer) => catalog.open && m.price && m.quote && m.available === 0 && !m.busy;
+  const live = new Set(catalog.models.filter((m) => !offline(m)).map((m) => m.supplier));
+  for (const offer of catalog.models) {
+    const { model, supplier, coefficientPpm } = offer;
+    const capped = cap != null && coefficientPpm > cap;
     const all = tags.get("supplier/" + supplier);
-    if (all && all.suppliers.get(supplier) !== "listed") all.suppliers.set(supplier, status);
+    if (all && (!capped || all.suppliers.get(supplier) === "retired"))
+      all.suppliers.set(supplier, capped ? "capped" : live.has(supplier) ? "listed" : "offline");
     const tag = tags.get("model/" + model);
-    if (all || tag?.suppliers.has(supplier)) tag?.suppliers.set(supplier, status);
+    // One supplier can serve this model through several endpoints.
+    if (tag && (all || tag.suppliers.has(supplier)) && tag.suppliers.get(supplier) !== "listed")
+      tag.suppliers.set(supplier, capped ? "capped" : offline(offer) ? "offline" : "listed");
   }
   return [...tags];
 }

@@ -291,7 +291,7 @@ curl -iN "$MARKET_BASE/responses" \
 | 联网搜索 | 400 `token_market_search_unavailable`。只为搜索的请求在建单前被拒绝，不冻结、不收费、不计入缺货。Key 未开启时附设置链接。没有卖家开放或没有单价时指出模型。能搜的账号全忙时仍排队，超时返回 503 |
 | 续接搜索 | 400 `token_market_search_paused`。Messages 最后一条 assistant 消息有未完成的搜索，请重新发送完整问题 |
 | 准入失败 | 400 `model_not_found` 表示该入口不销售所请求的模型，调用 `GET /v1/models` 核对。其他 400 检查请求字段。403 Key 已暂停、过期、无权使用该模型或报价超过最高价格，402 余额不足或 Key 额度用尽，429 并发、请求速率或 Key 在途预留受限 |
-| 503 `model_temporarily_unavailable` | 按 `Accept-Language` 提示，默认英文。`details.reason=seller_failed` 表示卖家上游失败、订单已结束且实付为零。`busy` 表示卖家都忙或正在试探，`retryAfterSeconds` 和 `Retry-After` 均为 5。`no_supply` 表示没有可用卖家，有明确冷却时间时返回重试秒数，限流或额度用尽时用 `details.limited=true` 区分 |
+| 503 `model_temporarily_unavailable` | 按 `Accept-Language` 提示，默认英文。`details.reason=seller_failed` 表示卖家上游失败、订单已结束且实付为零。`busy` 表示卖家都忙或正在试探，`retryAfterSeconds` 和 `Retry-After` 均为 5。`no_supply` 表示没有可用卖家。未建单且只有范围外的供应商能按请求条件提供同型号、同接口时，返回 `supplier_scope`，`details.allowed` 和 `details.available` 各列出最多 3 个供应商 ID。提示买家修改 Key 或更换试用供应商，不自动切换。后两种情况有明确冷却时间时均返回重试秒数，限流或额度用尽时用 `details.limited=true` 区分 |
 | 买家、卖家、Owner | 控制域名下的 `/v1/token-market/me/orders`、`/v1/token-market/me/earnings`、`/v1/admin/token-market/orders` 通过同一订单 ID 对账。按 UTC 汇总 |
 
 推理入口产生的错误保留顶层 `message` 和原有的 `code`、`details`、`errorId` 字段，另按请求协议提供 `error.message`。OpenAI 和 Messages 使用 `error.type`，Messages 还带顶层 `type: "error"`。Gemini 使用数字 `error.code` 和 `error.status`。密钥错误头和稳定代码见[协议第 9.3 节](protocol.md#93-错误host-隔离与-cors)。

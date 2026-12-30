@@ -231,7 +231,10 @@ export function TrialPane({
           r.status === 402
             ? w("余额不足，至少需要 $0.10", "At least $0.10 is required")
             : r.status === 503
-              ? unavailableText(w, m.model, error.details?.reason, error.details?.retryAfterSeconds, error.details?.limited)
+              ? unavailableText(
+                  w, m.model, error.details?.reason, error.details?.retryAfterSeconds, error.details?.limited,
+                  providerName(m.supplier, w),
+                )
               : error.message || w("请求失败", "Request failed"),
         );
       }

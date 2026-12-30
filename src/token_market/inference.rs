@@ -501,7 +501,11 @@ pub(super) fn refusal_reason(error: &AppError) -> &'static str {
             code: "model_temporarily_unavailable",
             details,
             ..
-        } if details["reason"] == "busy" => "market_busy",
+        } => match details["reason"].as_str() {
+            Some("busy") => "market_busy",
+            Some("supplier_scope") => "token_market_supplier_scope",
+            _ => "model_temporarily_unavailable",
+        },
         AppError::RateLimited { .. } => "rate_limited",
         _ => error.code().unwrap_or("rejected"),
     }
@@ -618,14 +622,23 @@ async fn execute(
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
+    let edit_key = || {
+        format!(
+            "{}?view=keys&edit={}",
+            KeySite::Market.url(&state.config),
+            b.key
+        )
+    };
     let request_error = |error| {
-        if let AppError::Coded {
-            code: "model_temporarily_unavailable",
-            details,
-            ..
-        } = error
-        {
-            return availability_error(&model, details, zh);
+        match error {
+            AppError::Coded {
+                code: "model_temporarily_unavailable",
+                details,
+                ..
+            } if details["reason"] != "supplier_scope" => {
+                return availability_error(&model, details, zh);
+            }
+            _ => {}
         }
         if let AppError::Coded {
             code: "token_market_price_limit",
@@ -699,7 +712,8 @@ async fn execute(
             let locked = std::time::Instant::now();
             let closed = state.metrics.closed_buyer(&b.uid);
             let mut candidates = 0;
-            let result = atomic(&c, |c| {
+            let mut outside = None;
+            let mut result = atomic(&c, |c| {
                 let ts = now();
                 verify(c, &b, ts)?;
                 if let Some(v) = billing::replay_tx(c, &b.uid, &idem, &fingerprint)? {
@@ -732,12 +746,7 @@ async fn execute(
                     if b.session.is_some() {
                         return Err(request::explain(request::search_unavailable(), zh));
                     }
-                    let url = format!(
-                        "{}?view=keys&edit={}",
-                        KeySite::Market.url(&state.config),
-                        b.key
-                    );
-                    return Err(search::unavailable(&model, Some(&url), zh));
+                    return Err(search::unavailable(&model, Some(&edit_key()), zh));
                 }
                 let product = supply::products(c)?
                     .into_iter()
@@ -765,6 +774,8 @@ async fn execute(
                         digest
                     });
                 }
+                let full = (scope.is_some() || rules.as_ref().is_some_and(|r| r.scope.is_some()))
+                    .then(|| product.clone());
                 let product =
                     keys::Scope::narrow(allowed.as_ref(), product).ok_or_else(inactive)?;
                 let product = if let Some(rules) = &rules {
@@ -839,6 +850,17 @@ async fn execute(
                 search_result?;
                 candidates = projection.offers.len();
                 *trace.borrow_mut() = projection.excluded;
+                if let Some(mut other) = full.filter(|p| p.sources.len() > product.sources.len()) {
+                    other
+                        .sources
+                        .retain(|id, _| !product.sources.contains_key(id));
+                    outside = Some((
+                        other,
+                        product.sources.keys().cloned().collect::<Vec<_>>(),
+                        items,
+                        ts,
+                    ));
+                }
                 if projection.offers.is_empty() {
                     return Err(unavailable(&model, false));
                 }
@@ -922,6 +944,45 @@ async fn execute(
                 }
             } else {
                 ticket = None;
+            }
+            // The failed admission (including any provisional hold) has rolled
+            // back. Only diagnose a final refusal, never a restart or queue wait.
+            if returning.is_empty()
+                && let Err(AppError::Coded {
+                    code: "model_temporarily_unavailable",
+                    details,
+                    ..
+                }) = &mut result
+                && details["reason"] == "no_supply"
+                && let Some((other, ids, items, ts)) = outside
+            {
+                match supply::outside_suppliers(
+                    &c,
+                    &state.store,
+                    &snapshot,
+                    &items,
+                    &other,
+                    ts,
+                    &b.uid,
+                    closed,
+                    ceiling,
+                    request.search.as_ref(),
+                    search_enabled,
+                ) {
+                    Ok(available) if !available.is_empty() => {
+                        let edit = b.session.is_none().then(edit_key);
+                        result = Err(supplier_scope_error(
+                            &model,
+                            details.take(),
+                            &ids,
+                            &available.into_iter().collect::<Vec<_>>(),
+                            edit.as_deref(),
+                            zh,
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(error=%err, "market supplier scope check failed"),
+                }
             }
             drop(c);
             tracing::debug!(
@@ -1540,7 +1601,7 @@ pub(super) fn with_recovery_tx(
     else {
         return Ok(err);
     };
-    if details["reason"] == "busy" {
+    if matches!(details["reason"].as_str(), Some("busy" | "supplier_scope")) {
         return Ok(err);
     }
     // Only the final attempt of a settled, unpaid order can promise no charge.
@@ -2882,6 +2943,139 @@ pub(crate) mod tests {
             for part in [cap, low, "Astra", url] {
                 assert!(body["message"].as_str().unwrap().contains(part));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_real_shortage_keeps_the_same_message_and_count_with_or_without_a_scope() {
+        let state = market_state();
+        let (id, key) = issue(&state).await;
+        state.store.conn.lock().await.execute_batch(
+            r#"UPDATE token_market_settings SET enabled=1;
+               INSERT INTO token_market_products VALUES('m','gpt-6.3-astra',1,'{"codex_oauth":null,"codex":100000}',1);"#
+        ).unwrap();
+        for scope in [
+            None,
+            Some(r#"{"codex":null,"codex_oauth":null}"#),
+            Some(r#"{"codex":["m"]}"#),
+        ] {
+            state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute(
+                    "UPDATE token_market_keys SET scope_json=?1 WHERE id=?2",
+                    params![scope, id],
+                )
+                .unwrap();
+            let req = Request::builder()
+                .uri("/v1/responses")
+                .method("POST")
+                .header("x-api-key", &key)
+                .header(header::ACCEPT_LANGUAGE, "zh-CN")
+                .body(Body::from(r#"{"model":"m","input":"hi"}"#))
+                .unwrap();
+            let response = handle(state.clone(), req).await;
+            assert_eq!(response.status(), 503);
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            let body = payload(response).await;
+            assert_eq!(body["details"], json!({"reason":"no_supply"}));
+            assert_eq!(body["message"], "目前没有卖家能提供 m。");
+        }
+        let c = state.store.conn.lock().await;
+        let n: i64 = c.query_row("SELECT sum(requests) FROM token_market_refusals WHERE reason='model_temporarily_unavailable'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    #[tokio::test]
+    async fn supplier_scope_explains_the_key_or_trial_in_every_protocol() {
+        let config = crate::proxy::tests::proxy_test_config("supplier-scope");
+        let link = "https://example.org/token-market/?view=keys&edit=tm_id";
+        for (zh, url, expected) in [
+            (
+                true,
+                Some(link),
+                format!(
+                    "这个 Key 允许的供应商（OpenAI OAuth）现在没有 m 的卖家。有卖家的供应商：自定义来源。可到 {link} 修改 Key。"
+                ),
+            ),
+            (
+                false,
+                Some(link),
+                format!(
+                    "No seller from the suppliers this key allows (OpenAI OAuth) offers m right now. Custom source has sellers. Edit the key at {link}."
+                ),
+            ),
+            (
+                true,
+                None,
+                "供应商（OpenAI OAuth）现在没有 m 的卖家，请换一家。".into(),
+            ),
+            (
+                false,
+                None,
+                "OpenAI OAuth has no seller of m right now. Choose another supplier.".into(),
+            ),
+        ] {
+            for path in [
+                "/v1/responses",
+                "/v1/messages",
+                "/v1beta/models/m:generateContent",
+            ] {
+                let AppError::Coded { details, .. } = unavailable_until("m", Some(2002), 1, true)
+                else {
+                    unreachable!()
+                };
+                let err = supplier_scope_error(
+                    "m",
+                    details,
+                    &["codex_oauth".into()],
+                    &["router_verified".into()],
+                    url,
+                    zh,
+                );
+                let response = inference_error(&config, path, err);
+                assert_eq!(response.status(), 503);
+                assert_eq!(response.headers()[header::RETRY_AFTER], "3");
+                assert!(!response.headers().contains_key("x-should-retry"));
+                let body = payload(response).await;
+                assert_eq!(body["code"], "model_temporarily_unavailable");
+                assert_eq!(body["message"], expected);
+                assert_eq!(body["error"]["message"], expected);
+                assert_eq!(
+                    body["details"],
+                    json!({"reason":"supplier_scope","allowed":["codex_oauth"],
+                    "available":["router_verified"],"retryAfterSeconds":3,"limited":true})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn supplier_names_and_ids_are_bounded_separately() {
+        let ids = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
+        for (zh, suffix) in [(true, "等"), (false, " and others")] {
+            let AppError::Coded {
+                message, details, ..
+            } = supplier_scope_error(
+                "m",
+                json!({}),
+                &ids("a,b,c,private1"),
+                &ids("d,e,f,private2"),
+                Some("link"),
+                zh,
+            )
+            else {
+                unreachable!()
+            };
+            assert!(!message.contains("private"));
+            assert_eq!(message.matches(suffix).count(), 2);
+            assert_eq!(
+                details,
+                json!({"reason":"supplier_scope","allowed":["a","b","c"],"available":["d","e","f"]})
+            );
         }
     }
 

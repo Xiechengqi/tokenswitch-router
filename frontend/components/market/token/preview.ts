@@ -1,6 +1,11 @@
 import type { Words } from "./common";
 
-export function unavailableText(w: Words, model: string, reason: unknown, seconds?: unknown, limited?: unknown) {
+export function unavailableText(w: Words, model: string, reason: unknown, seconds?: unknown, limited?: unknown, supplier?: string) {
+  if (reason === "supplier_scope" && supplier)
+    return w(
+      `供应商（${supplier}）现在没有 ${model} 的卖家，请换一家。`,
+      `${supplier} has no seller of ${model} right now. Choose another supplier.`,
+    );
   if (reason === "seller_failed")
     return w(
       "卖家的上游服务出错了，这次没有收费。请重试。",

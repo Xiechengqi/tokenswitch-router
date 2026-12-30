@@ -121,6 +121,35 @@ mod load;
 pub(super) use group::Limits;
 use home::Absence;
 
+/// A full pool still offers this model. Read the same buyer restrictions and
+/// circuits as allocation, without selecting a pool or claiming a probe.
+pub(super) fn available_suppliers(
+    c: &Connection,
+    offers: &[Offer],
+    model: &str,
+    buyer: &str,
+    closed: bool,
+    now: i64,
+) -> Result<std::collections::BTreeSet<String>> {
+    if offers.is_empty() {
+        return Ok(Default::default());
+    }
+    let loads = loads(c, offers, model, Some(buyer), None, now)?;
+    let candidates = offers.iter().zip(&loads).filter(|(_, l)| !l.blocked);
+    let group = group::read(
+        c,
+        buyer,
+        candidates.clone().map(|(o, _)| o),
+        Limits::read(),
+        closed,
+        now,
+    )?;
+    Ok(candidates
+        .filter(|(o, l)| l.until == 0 && !group.refuses(o))
+        .map(|(o, _)| o.binding.supplier().to_owned())
+        .collect())
+}
+
 #[cfg(test)]
 pub(super) fn load(c: &Connection, o: &Offer, model: &str, now: i64) -> Result<Load> {
     load::batch(c, std::slice::from_ref(o), model, None, None, now)?

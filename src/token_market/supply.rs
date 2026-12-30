@@ -1108,6 +1108,35 @@ pub(super) fn evaluate(
     Ok(out)
 }
 
+/// Only for a refused request, after rollback. The product contains just the
+/// excluded suppliers for this endpoint. Never return their offers to dispatch.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn outside_suppliers(
+    c: &Connection,
+    store: &AppStore,
+    network: &Snapshot,
+    items: &[(String, ShareDescriptor)],
+    p: &Product,
+    ts: i64,
+    buyer: &str,
+    closed: bool,
+    ceiling: Option<i64>,
+    tool: Option<&search::Tool>,
+    search_enabled: bool,
+) -> Result<BTreeSet<String>> {
+    let mut offers = evaluate(c, store, network, items, p, ts, View::Dispatch)?.offers;
+    if let Some(cap) = ceiling {
+        offers.retain(|o| o.coefficient_ppm <= cap);
+    }
+    if let Err(e) = search::prepare(&mut offers, tool, search_enabled, &p.model, false) {
+        if e.code() == Some("token_market_search_unavailable") {
+            return Ok(BTreeSet::new());
+        }
+        return Err(e);
+    }
+    scheduler::available_suppliers(c, &offers, &p.model, buyer, closed, ts)
+}
+
 /// Claim the seller's payable identity. `false` means this seller cannot be
 /// paid now; the allocator moves on instead of failing the whole model.
 pub(super) fn confirm_seller(c: &Connection, o: &Offer, now: i64) -> Result<bool> {
@@ -1135,6 +1164,76 @@ pub(super) fn confirm_seller(c: &Connection, o: &Offer, now: i64) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn outside_scope_checks_live_dispatch_without_claiming_anything() {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let state = proxy_test_state(&proxy_test_config("outside-scope"), Default::default());
+        let mut network = Snapshot::new(&state).await;
+        let store = &state.store;
+        let c = super::super::tests::memory(500);
+        let ts = 1_800_000_000_000;
+        let market = store.market_email.as_ref();
+        let mut s = admission::tests::sample();
+        s.owner_email = Some("seller@example.org".into());
+        let source = s.market_source.as_mut().unwrap();
+        source.profile = "codex.openai_api_key".into();
+        source.listing = Some("listing".into());
+        let mut grant = s.user_grants.remove("token@router.test").unwrap();
+        grant.email = market.clone();
+        let scope = json!([{"api":"responses","supplier":"codex","model":"astra","follow":false,"binding":source.binding}]);
+        c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,
+            created_ms,applied_ms,grant_revision,consent) VALUES('listing','a','i',?1,'s',?2,'p',?3,1,2,?4,?5)",
+            params![s.owner_email,market,scope.to_string(),grant.revision,source.consent]).unwrap();
+        s.user_grants.insert(market.clone(), grant);
+        network.health.borrow_mut().insert(s.share_id.clone(), true);
+        network.routes.insert(s.subdomain.clone(), None);
+        let mut product: Product = serde_json::from_value(json!({
+            "model":"astra","priceKey":"gpt-6.3-astra","enabled":true,
+            "sources":{"codex":200000,"codex_oauth":50000}
+        }))
+        .unwrap();
+        product.configure(&routes::defaults());
+        let search = request::Endpoint {
+            api: Api::Responses,
+            gemini: None,
+        }
+        .parse(br#"{"model":"astra","input":"hi","tools":[{"type":"web_search"}]}"#)
+        .unwrap();
+        let items = [("i".to_string(), s)];
+        let check = |network: &Snapshot, p: &Product, cap, tool| {
+            outside_suppliers(
+                &c, store, network, &items, p, ts, "b", false, cap, tool, true,
+            )
+            .unwrap()
+        };
+        let changes = || {
+            c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = changes();
+        assert_eq!(
+            check(&network, &product, Some(200_000), None),
+            ["codex".to_owned()].into()
+        );
+        // A cheaper supplier without a listing cannot make this one affordable.
+        assert!(check(&network, &product, Some(199_999), None).is_empty());
+        assert!(check(&network, &product, None, search.search.as_ref()).is_empty());
+        product.effective.remove("codex");
+        assert!(check(&network, &product, None, None).is_empty());
+        product.configure(&routes::defaults());
+        network.routes.clear();
+        assert!(check(&network, &product, None, None).is_empty());
+        assert_eq!(changes(), before);
+        network.routes.insert(items[0].1.subdomain.clone(), None);
+        network.sources.borrow_mut().clear();
+        c.execute(
+            "UPDATE token_market_listings SET retired_ms=?1",
+            params![ts],
+        )
+        .unwrap();
+        assert!(check(&network, &product, None, None).is_empty());
+    }
 
     #[test]
     fn a_spent_quota_is_not_a_broken_account() {
