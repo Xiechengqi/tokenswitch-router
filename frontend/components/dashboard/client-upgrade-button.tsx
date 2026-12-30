@@ -4,7 +4,7 @@ import { toast } from "@heroui/react";
 import { CircleX, Clock3, Loader2, Rocket } from "lucide-react";
 import * as React from "react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
-import { clientTunnelDisplayUrl } from "@/components/dashboard/data-tables";
+import { clientTunnelDisplayUrl } from "@/components/dashboard/share-dashboard-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   ApiError,

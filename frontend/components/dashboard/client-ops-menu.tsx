@@ -18,7 +18,7 @@ import { ClientLifecycleDialog } from "./client-lifecycle";
 import { clientOpsAccess } from "@/components/dashboard/client-ops";
 import { useClientRestart, useClientShutdown } from "@/components/dashboard/client-process-ops";
 import { clientUpgradeInput, UpgradeStateIcon, useClientUpgrade } from "@/components/dashboard/client-upgrade-button";
-import { clientTunnelDisplayUrl } from "@/components/dashboard/data-tables";
+import { clientTunnelDisplayUrl } from "@/components/dashboard/share-dashboard-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { clientWebTerminalUrl } from "@/lib/client-web-view";
 import type { DashboardClient } from "@/lib/types";
