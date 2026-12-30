@@ -5,7 +5,7 @@ import { messages } from "./i18n-all";
 import { moveModelRouteTarget, supportedRoutingLayers, type DraftModelRoute } from "./model-routing";
 import {
   attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
-  gatewayToolList, requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
+  gatewayToolList, moveGatewayTool, requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
 import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
 
@@ -34,6 +34,32 @@ test("tools with rules stay checked, other tools can be hidden, appended and reo
   const added = toggleGatewayTool(hidden, "codex");
   assert.deepEqual(added, ["pi", "grok", "workbuddy", "codex"]);
   assert.deepEqual(gatewayToolList(moveModelRouteTarget(added, 2, 0), supported, own).order, ["workbuddy", "pi", "grok", "codex"]);
+});
+
+test("an unchecked open tool comes last only until the user switches away or checks it", () => {
+  const supported = supportedRoutingLayers([]);
+  const saved = ["codex"];
+  const list = gatewayToolList(saved, supported, ["grok"], "pi");
+  assert.deepEqual(list.visible, ["codex", "grok", "pi"]);
+  assert.deepEqual(list.order, ["codex", "grok"]);
+  assert.deepEqual(list.options.find(o => o.key === "pi"), { key: "pi", checked: false, locked: false });
+  assert.deepEqual(gatewayToolList(saved, supported, ["grok"], "codex").visible, list.order);
+  assert.deepEqual(toggleGatewayTool(list, "agy"), ["codex", "grok", "agy"]);
+
+  const pinned = gatewayToolList(toggleGatewayTool(list, "pi"), supported, ["grok"], "pi");
+  assert.deepEqual(pinned.order, list.visible);
+  assert.equal(pinned.options.find(o => o.key === "pi")?.checked, true);
+  assert.deepEqual(gatewayToolList(pinned.order, supported, ["grok"], "default").visible, list.visible);
+  assert.deepEqual(gatewayToolList(toggleGatewayTool(pinned, "pi"), supported, ["grok"], "default").visible, list.order);
+});
+
+test("sorting saves checked tools and tools with rules, adding a temporary row only when it moves", () => {
+  const list = gatewayToolList(["codex"], supportedRoutingLayers([]), ["grok"], "pi");
+  assert.deepEqual(moveGatewayTool(list, 0, 1), ["grok", "codex"]);
+  assert.deepEqual(moveGatewayTool(list, 0, 2), ["grok", "codex"]);
+  assert.deepEqual(moveGatewayTool(list, 1, 2), ["codex", "grok"]);
+  assert.deepEqual(moveGatewayTool(list, 2, 1), ["codex", "pi", "grok"]);
+  assert.deepEqual(moveGatewayTool(list, 2, 2), list.order);
 });
 
 const share = (shareId: string, extra: Partial<UserModelRoutingShare> = {}): UserModelRoutingShare => ({

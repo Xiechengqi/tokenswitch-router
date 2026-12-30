@@ -5,7 +5,7 @@ import * as React from "react";
 import { Layers } from "lucide-react";
 import { AgentLogo } from "@/components/common/agent-logo";
 import type { MessageKey } from "@/lib/i18n";
-import { AGENT_DISPLAY_NAMES, DEFAULT_MODEL_ROUTING_LAYER, moveModelRouteTarget, type ModelRoutingLayer } from "@/lib/model-routing";
+import { AGENT_DISPLAY_NAMES, DEFAULT_MODEL_ROUTING_LAYER, type ModelRoutingLayer } from "@/lib/model-routing";
 import { TRAFFIC_WINDOW_MS } from "@/lib/model-routing-traffic";
 import { shareDisplayName, type gatewayToolList, type ProtocolOutlet } from "@/lib/model-routing-view";
 import type { AgentKey } from "@/lib/types";
@@ -90,7 +90,7 @@ export function ModelHubToolList({ layers, value, outlets, requests, onSelect, a
   requests: Requests;
   onSelect: (layer: ModelRoutingLayer) => void;
   addTool?: React.ReactNode;
-  onReorder?: (keys: AgentKey[]) => void;
+  onReorder?: (from: number, to: number) => void;
   t: T;
 }) {
   const tools = layers.filter(layer => layer !== DEFAULT_MODEL_ROUTING_LAYER);
@@ -134,7 +134,7 @@ export function ModelHubToolList({ layers, value, outlets, requests, onSelect, a
         </div>
         <ModelHubSort ids={tools} names={tools.map(key => AGENT_DISPLAY_NAMES[key])} t={t}
           onMove={(from, to) => {
-            onReorder?.(moveModelRouteTarget(tools, from, to));
+            onReorder?.(from, to);
             return !!onReorder;
           }}>
           {onMove => <ul className="grid min-w-0 gap-0.5">
