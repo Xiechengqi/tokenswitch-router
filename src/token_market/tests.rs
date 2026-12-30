@@ -1668,6 +1668,112 @@ fn only_the_owner_can_reveal_the_current_key_and_audits_stay_redacted() {
 }
 
 #[test]
+fn a_scoped_key_waits_for_its_own_supplier_without_holding_funds() {
+    let c = memory(500);
+    catalog(&c);
+    c.execute(
+        "UPDATE token_market_products SET sources_json=json_set(sources_json,'$.codex',50000)",
+        [],
+    )
+    .unwrap();
+    let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", rules(None, "day"), T).unwrap();
+    let selected = || {
+        let p = supply::products(&c)
+            .unwrap()
+            .remove(0)
+            .variant(Api::Responses)
+            .unwrap();
+        keys::product(&keys::usable_tx(&c, &key, T).unwrap(), p).unwrap()
+    };
+    let mut other = offer("other", "private");
+    other.binding.provider_type = "codex".into();
+    let allowed = offer("own", "a");
+    let before = wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units;
+    let t = terms(&c);
+    let admit = |offers: &[Offer]| {
+        let p = selected();
+        let offers = offers
+            .iter()
+            .filter(|o| p.sources.contains_key(o.binding.supplier()))
+            .cloned()
+            .collect::<Vec<_>>();
+        start_as(&c, &key, &t, &offers, T)
+    };
+    let err = admit(std::slice::from_ref(&other)).unwrap_err();
+    assert_eq!(
+        inference::refusal_reason(&err),
+        "model_temporarily_unavailable"
+    );
+    let mut busy = allowed.clone();
+    busy.router_active = busy.share_limit;
+    assert_eq!(
+        inference::refusal_reason(&admit(&[busy, other.clone()]).unwrap_err()),
+        "market_busy"
+    );
+    let available =
+        scheduler::available_suppliers(&c, std::slice::from_ref(&other), MODEL, "b", false, T)
+            .unwrap();
+    let AppError::Coded { details, .. } = err else {
+        unreachable!()
+    };
+    let err = supplier_scope_error(
+        MODEL,
+        details,
+        &selected().sources.into_keys().collect::<Vec<_>>(),
+        &available.into_iter().collect::<Vec<_>>(),
+        Some("link"),
+        true,
+    );
+    assert_eq!(
+        inference::refusal_reason(&err),
+        "token_market_supplier_scope"
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM token_market_orders", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units,
+        before
+    );
+    assert_eq!(
+        admit(&[allowed, other]).unwrap().offer.binding.supplier(),
+        "codex_oauth"
+    );
+}
+
+#[test]
+fn supplier_scope_counts_full_but_not_resting_or_unreachable_pools() {
+    let c = memory(500);
+    let mut other = offer("other", "private");
+    other.binding.provider_type = "codex".into();
+    other.router_active = other.share_limit;
+    let suppliers = || {
+        scheduler::available_suppliers(&c, &[other.clone(), other.clone()], MODEL, "b", true, T)
+            .unwrap()
+    };
+    assert!(load(&c, &other, MODEL, T).unwrap().busy);
+    assert_eq!(suppliers(), ["codex".to_string()].into());
+    c.execute(
+        "INSERT INTO token_market_circuits(scope,until_ms,touched_ms) VALUES('account/other',?1,?2)",
+        params![T + 1, T],
+    ).unwrap();
+    assert!(suppliers().is_empty());
+    c.execute("UPDATE token_market_circuits SET until_ms=?1", params![T])
+        .unwrap();
+    assert_eq!(suppliers().len(), 1);
+    c.execute(
+        "INSERT INTO token_market_sessions(session_key,share_id,binding,expires_ms)
+        VALUES('reach/b/used','codex','used',?1)",
+        params![T + 1],
+    )
+    .unwrap();
+    assert!(suppliers().is_empty());
+}
+
+#[test]
 fn a_model_follows_its_supplier_unless_it_has_its_own_price() {
     let c = memory(100);
     c.execute_batch(

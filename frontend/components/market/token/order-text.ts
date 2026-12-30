@@ -1,5 +1,6 @@
 import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
-import { money, type Order, type Words } from "./common";
+import { formatWalletUnits } from "@/lib/market-wallet-money";
+import type { Order, Words } from "./common";
 
 export const TONES: Record<string, RentalTone> = {
   success: "ok",
@@ -135,6 +136,7 @@ export function names(w: Words): Record<string, string> {
     no_supply: w("供给不足", "No supply"),
     model_temporarily_unavailable: w("暂无可用卖家", "No seller available"),
     market_busy: w("卖家都在忙", "All sellers busy"),
+    token_market_supplier_scope: w("Key 限定的供应商没有卖家", "Key's suppliers have no seller"),
     reach: w("用户账号数已达上限", "Buyer's account limit"),
     token_market_price_limit: w("超出 Key 限价", "Over the key's price cap"),
     token_market_key_limit: w("Key 额度用完", "Key limit reached"),
@@ -175,6 +177,11 @@ export function names(w: Words): Record<string, string> {
     revoke_paid_key: w("撤销 Key", "Key revoked"),
   };
 }
+/** These refusals can have a routing decision with no candidates. */
+export function emptyRouteReason(labels: Record<string, string>, reason: string | null) {
+  if (reason === "model_temporarily_unavailable" || reason === "market_busy" || reason === "token_market_supplier_scope")
+    return labels[reason];
+}
 /** The codes whose name contains what someone typed, such as "超时" for every timeout. */
 export function codesLike(labels: Record<string, string>, text: string) {
   const wanted = text.toLowerCase();
@@ -183,6 +190,10 @@ export function codesLike(labels: Record<string, string>, text: string) {
 export function keyText(w: Words, o: Order) {
   return o.keyId === "web" ? w("网页体验", "Web preview") : o.keyLabel || w("已删除的 Key", "Removed key");
 }
-export function net(o: Order, seller: boolean, show: (units: bigint) => string = money) {
+export function net(
+  o: Order,
+  seller: boolean,
+  show: (units: bigint) => string = (units) => formatWalletUnits(String(units)),
+) {
   return show(BigInt(o.paidUnits) - (seller ? BigInt(o.feeUnits) : 0n));
 }

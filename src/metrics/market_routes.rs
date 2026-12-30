@@ -629,6 +629,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn supplier_scope_is_visible_but_only_real_shortages_can_trigger_an_alert() {
+        let mut items = [61_000, 121_000]
+            .map(|at_ms| {
+                let mut d = decision(at_ms, None);
+                d.requests = 2;
+                d.reason = Some("token_market_supplier_scope".into());
+                d.candidates = json!([]);
+                d
+            })
+            .to_vec();
+        let conn = routes(&items);
+        let row = &model_refusals(&conn, 0, 600_000, Some(10)).unwrap()[0];
+        assert_eq!(row.reason, "token_market_supplier_scope");
+        assert_eq!(
+            (row.limited, row.unavailable, row.busy, row.minutes),
+            (4, 0, 0, 0)
+        );
+        assert!(!supply_refused(&conn, 0, 600_000).unwrap());
+        assert!(at(&conn, 600_000).is_none());
+
+        for at_ms in [1_000, 1_001, 61_001] {
+            let mut real = decision(at_ms, None);
+            real.candidates = json!([]);
+            items.push(real);
+        }
+        let conn = routes(&items);
+        let row = &model_refusals(&conn, 0, 600_000, Some(10)).unwrap()[0];
+        assert_eq!(
+            (row.limited, row.unavailable, row.busy, row.minutes),
+            (4, 3, 0, 2)
+        );
+        assert!(supply_refused(&conn, 0, 600_000).unwrap());
+        let alert = at(&conn, 600_000).unwrap();
+        assert_eq!(alert["refused"], 3);
+        assert_eq!(alert["models"][0]["reason"], "not_listed");
+    }
+
+    #[test]
     fn buyer_limits_never_count_as_supply_or_extend_its_window() {
         let mut items = Vec::new();
         for (i, code) in [

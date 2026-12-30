@@ -243,3 +243,33 @@ test("a merged model retains capped and retired suppliers without expanding the 
   });
   assert.deepEqual(scope, { a: null, b: ["shared"], old: ["shared"] });
 });
+
+test("scope tags distinguish offline, busy, capped and retired suppliers of one model", () => {
+  const offer = { model: "m", coefficientPpm: 100_000, available: 0, busy: 0, price, quote: "q" };
+  const scope = { a: ["m"], b: ["m"], c: ["m"], d: ["m"], old: ["m"] };
+  const models = [
+    { ...offer, supplier: "a" },
+    { ...offer, supplier: "b", busy: 1 },
+    { ...offer, supplier: "c", coefficientPpm: 200_000 },
+    { ...offer, supplier: "d", quote: undefined },
+  ];
+  const states = (open: boolean) =>
+    Object.fromEntries(new Map(scopeTags(scope, { open, models }, 100_000)).get("model/m")!.suppliers);
+  assert.deepEqual(states(true), { a: "offline", b: "listed", c: "capped", d: "listed", old: "retired" });
+  assert.deepEqual(states(false), { a: "listed", b: "listed", c: "capped", d: "listed", old: "retired" });
+});
+
+test("all models and multi-API tags only warn if every matching offer is offline", () => {
+  const m = { supplier: "a", model: "m", coefficientPpm: 100_000, available: 0, busy: 0, price, quote: "q" };
+  const tags = (rows: (typeof m)[]) => {
+    const result = new Map(scopeTags({ a: null, b: ["m"] }, { open: true, models: rows }, 100_000));
+    return ["supplier/a", "model/m"].map((id) => result.get(id)!.suppliers.get("a"));
+  };
+  assert.deepEqual(tags([m, { ...m, model: "n" }]), ["offline", "offline"]);
+  for (const live of [{ ...m, available: 1 }, { ...m, busy: 1 }]) {
+    assert.deepEqual(tags([live, m]), ["listed", "listed"]);
+    assert.deepEqual(tags([m, live]), ["listed", "listed"]);
+    assert.deepEqual(tags([{ ...live, model: "n" }, m]), ["listed", "offline"]);
+  }
+  assert.deepEqual(tags([{ ...m, coefficientPpm: 200_000 }]), ["capped", "capped"]);
+});

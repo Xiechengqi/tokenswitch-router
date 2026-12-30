@@ -126,6 +126,54 @@ fn availability_error(model: &str, details: Value, zh: bool) -> AppError {
             (None, _, false) => format!("No seller of {model} is available right now."),
         },
     };
+    availability(message, details)
+}
+
+fn supplier_scope_error(
+    model: &str,
+    mut details: Value,
+    allowed: &[String],
+    available: &[String],
+    edit: Option<&str>,
+    zh: bool,
+) -> AppError {
+    const LIMIT: usize = 3;
+    let names = |ids: &[String]| {
+        let mut text = ids
+            .iter()
+            .take(LIMIT)
+            .map(|id| {
+                let (cn, en) = crate::secret_protection::supplier_name(id);
+                if zh { cn } else { en }
+            })
+            .collect::<Vec<_>>()
+            .join(if zh { "、" } else { ", " });
+        if ids.len() > LIMIT {
+            text.push_str(if zh { "等" } else { " and others" });
+        }
+        text
+    };
+    details["reason"] = json!("supplier_scope");
+    details["allowed"] = json!(&allowed[..allowed.len().min(LIMIT)]);
+    details["available"] = json!(&available[..available.len().min(LIMIT)]);
+    let allowed = names(allowed);
+    let available = names(available);
+    let message = match (edit, zh) {
+        (Some(link), true) => format!(
+            "这个 Key 允许的供应商（{allowed}）现在没有 {model} 的卖家。有卖家的供应商：{available}。可到 {link} 修改 Key。"
+        ),
+        (Some(link), false) => format!(
+            "No seller from the suppliers this key allows ({allowed}) offers {model} right now. {available} has sellers. Edit the key at {link}."
+        ),
+        (None, true) => format!("供应商（{allowed}）现在没有 {model} 的卖家，请换一家。"),
+        (None, false) => {
+            format!("{allowed} has no seller of {model} right now. Choose another supplier.")
+        }
+    };
+    availability(message, details)
+}
+
+fn availability(message: String, details: Value) -> AppError {
     AppError::Coded {
         status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
         code: "model_temporarily_unavailable",

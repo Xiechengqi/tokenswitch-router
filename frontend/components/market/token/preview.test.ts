@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readPreview, unavailableText } from "./preview";
 
+test("a trial names its selected supplier even when a cooldown is known", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  assert.equal(unavailableText(zh, "m", "supplier_scope", 5, true, "自定义来源"), "供应商（自定义来源）现在没有 m 的卖家，请换一家。");
+  assert.equal(unavailableText(en, "m", "supplier_scope", undefined, false, "Custom source"), "Custom source has no seller of m right now. Choose another supplier.");
+  assert.equal(unavailableText(en, "m", "new_reason"), "Service temporarily unavailable. Try again later.");
+});
+
 test("a preview distinguishes busy sellers from absent supply in both languages", () => {
   const zh = (text: string) => text;
   const en = (_: string, text: string) => text;

@@ -505,6 +505,7 @@ function ScopeBadge({ tag }: { tag: ScopeTag }) {
     listed: "",
     retired: w("已下架", "retired"),
     capped: w("超限价", "above cap"),
+    offline: w("暂无卖家", "no seller now"),
   };
   if (model === null || suppliers.size === 1) {
     const [[supplier, status]] = suppliers;
@@ -524,7 +525,8 @@ function ScopeBadge({ tag }: { tag: ScopeTag }) {
   const name = modelName(model);
   const count = suppliers.size + w(" 家供应商", " suppliers");
   const states = new Set(suppliers.values());
-  const unavailable = states.has("listed") ? "" : availability[states.has("capped") ? "capped" : "retired"];
+  const unavailable = states.has("listed") ? ""
+    : availability[states.has("offline") ? "offline" : states.has("capped") ? "capped" : "retired"];
   return (
     <InfoHint
       className="min-w-0 max-w-full"

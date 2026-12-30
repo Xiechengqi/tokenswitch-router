@@ -16,6 +16,7 @@ const KEY_LIMIT: &str = "The request would exceed your daily pay-as-you-go limit
 const BALANCE: &str = "Your wallet balance is too low.";
 const NO_MODEL: &str = "This model is not sold on the Token Market for this API.";
 const NO_SUPPLIER: &str = "No Token Market supplier is available.";
+const SUPPLIER_SCOPE: &str = "The suppliers this key allows have no seller right now.";
 const INACTIVE: &str = "Automatic pay-as-you-go is no longer active.";
 const RESERVED: &str = "Token Market capacity or funds are reserved for running requests.";
 const INCOMPLETE: &str = "The Token Market could not complete this request.";
@@ -525,6 +526,7 @@ pub(super) fn chinese_reason(why: &str) -> &'static str {
         BALANCE => "按量续用没有接上：钱包余额不足",
         NO_MODEL => "按量续用没有接上：Token 市场没有人用这个接口卖这个模型",
         NO_SUPPLIER => "按量续用没有接上：Token 市场暂时没有可用的供应",
+        SUPPLIER_SCOPE => "按量续用没有接上：所用 Key 允许的供应商现在没有卖家",
         INACTIVE => "按量续用已关闭",
         RESERVED => "按量续用没有接上：正在进行的请求占用了余额或供应",
         INCOMPLETE => "按量续用没有接上：Token 市场没能完成这次请求",
@@ -595,6 +597,9 @@ fn reason(error: &AppError) -> &'static str {
         Some("token_market_key_limit") => KEY_LIMIT,
         Some("token_market_balance_low") => BALANCE,
         Some("model_not_found") => NO_MODEL,
+        Some("model_temporarily_unavailable") if matches!(error, AppError::Coded { details, .. } if details["reason"] == "supplier_scope") => {
+            SUPPLIER_SCOPE
+        }
         Some("model_temporarily_unavailable" | "market_busy") => NO_SUPPLIER,
         _ => match error {
             AppError::NotFound(_) => UNSUPPORTED,
@@ -706,6 +711,28 @@ pub(super) async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_supplier_scope_refusal_names_the_key() {
+        let refusal = |why| AppError::Coded {
+            code: "model_temporarily_unavailable",
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: String::new(),
+            details: serde_json::json!({"reason":why}),
+        };
+        let why = reason(&refusal("supplier_scope"));
+        assert_eq!(
+            why,
+            "The suppliers this key allows have no seller right now."
+        );
+        assert_eq!(
+            chinese_reason(why),
+            "按量续用没有接上：所用 Key 允许的供应商现在没有卖家"
+        );
+        for other in ["busy", "no_supply", "seller_failed"] {
+            assert_eq!(reason(&refusal(other)), NO_SUPPLIER);
+        }
+    }
 
     #[tokio::test]
     async fn offline_is_retryable_in_each_protocol_and_only_buyers_see_refunds() {

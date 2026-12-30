@@ -41,6 +41,15 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.doesNotMatch(html, /token_market_search_unavailable/);
   });
 
+  test(`supplier scope is a translated buyer limit in ${locale}`, () => {
+    const html = render(locale, [{
+      ...row, unavailable: 0, busy: 0, limited: 4, admitted: 0, reason: "token_market_supplier_scope",
+    }]);
+    assert.match(html, /gpt-6\.3-astra.*>0<.*>0<.*>4<.*>0</);
+    assert.ok(html.includes(zh ? "Key 限定的供应商没有卖家" : "Key&#x27;s suppliers have no seller"));
+    assert.doesNotMatch(html, /token_market_supplier_scope/);
+  });
+
   test(`empty refusals show the range-specific message in ${locale}`, () => {
     const html = render(locale, []);
     assert.match(html, zh ? /这段时间没有被拒的请求。/ : /No requests were refused during this period\./);
