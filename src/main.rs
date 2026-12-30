@@ -1042,6 +1042,9 @@ async fn run() -> Result<()> {
     let backups = state.store.backups.clone();
     let backup_task =
         background_task_health.supervise(run_health::BACKUPS, move || backups.clone().run());
+    let offsite = state.store.backups.clone();
+    let offsite_task = background_task_health
+        .supervise(run_health::OFFSITE, move || offsite.clone().run_offsite());
     let metrics_task = background_task_health.supervise(run_health::METRICS, move || {
         let registry = metrics_registry.clone();
         let store = metrics_store.clone();
@@ -1261,6 +1264,7 @@ async fn run() -> Result<()> {
         ("Market Provider rank", market_provider_rank_task),
         ("Resend usage refresh", resend_usage_task),
         (run_health::BACKUPS, backup_task),
+        (run_health::OFFSITE, offsite_task),
         ("metrics collector", metrics_task),
         ("clock health", clock_health_task),
         ("database watch", database_task),

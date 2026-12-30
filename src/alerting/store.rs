@@ -2647,7 +2647,10 @@ fn alert_path(
     ) {
         return "/metrics/?tab=router".into();
     }
-    if kind == crate::database_backup::KIND {
+    if matches!(
+        kind,
+        crate::database_backup::KIND | crate::database_backup::offsite::KIND
+    ) {
         return "/operations/?section=service".into();
     }
     crate::notification_kinds::market_alert_path(kind, transition, entity, id, facts)

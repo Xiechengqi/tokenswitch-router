@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { Loader2, RefreshCw, Rocket, RotateCcw } from "lucide-react";
 import { Alert, Button, Card, Chip } from "@heroui/react";
 import * as React from "react";
@@ -7,6 +8,7 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useRouterUpgrade } from "./use-router-upgrade";
+import { OffsiteBackupStatus } from "./offsite-backup";
 import { DatabaseBackupStatus } from "./database-backup";
 import { useDatabaseBackup } from "./use-database-backup";
 import { LatestBinaryError } from "./latest-binary-error";
@@ -16,6 +18,8 @@ import { RouterUpgradeDialog } from "./router-upgrade-dialog";
 import { ApiError, getVersion, restartService, rollbackService } from "@/lib/api";
 import type { VersionResponse } from "@/lib/types";
 import { formatDateTime } from "@/lib/utils";
+
+const OffsiteDialog = dynamic(() => import("./offsite-backup-dialog"), { ssr: false });
 
 function formatUptime(secs: number) {
   if (!secs || secs < 0) return "--";
@@ -40,6 +44,8 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
   const { session } = useAuth();
   const [revision, refresh] = React.useReducer((value: number) => value + 1, 0);
   const backup = useDatabaseBackup(isAdmin ? session?.user?.id : undefined, revision);
+  const [editingBackup, setEditingBackup] = React.useState(false);
+  const offsite = isAdmin && backup.local ? backup.data?.offsite : undefined;
   const previous = rollbackStatus(info, rollbackError, { locale, t }, backup.hasUpgrade);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState<string | null>(null);
@@ -208,6 +214,20 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
                       {backup.busy ? <Loader2 aria-hidden className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : null}
                       {t(backup.busy ? "version.backup.running" : "version.backup.start")}
                     </Button>
+                  ) : null}
+                  {offsite ? (
+                    <div className="mt-2 flex min-w-0 flex-wrap items-start gap-2 border-t border-slate-300 pt-3">
+                      <OffsiteBackupStatus data={offsite} locale={locale} t={t} />
+                      {offsite.reason !== "settings_unreadable" ? (
+                        <Button size="sm" variant="primary" className="h-9 shrink-0 focus-visible:outline-offset-[-2px]"
+                          onClick={() => setEditingBackup(true)}>
+                          {t("version.offsite.setup")}
+                        </Button>
+                      ) : null}
+                      {editingBackup ? (
+                        <OffsiteDialog key={session?.user?.id} data={offsite} onClose={() => { setEditingBackup(false); refresh(); }} />
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
               } />

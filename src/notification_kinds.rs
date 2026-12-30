@@ -472,6 +472,19 @@ pub const KINDS: &[NoticeKind] = &[
         Some("检查磁盘空间和写入权限，再到运维的版本页立即备份。"),
     ),
     attention(
+        crate::database_backup::offsite::KIND,
+        NO_FLAP,
+        Some(("/operations/?section=service", "metrics.alerts.openBackups")),
+        "Offsite backup needs attention",
+        "异地备份异常",
+        "No successful offsite backup in over 48 hours.",
+        "已超过 48 小时没有成功上传备份。",
+        Some(
+            "Check offsite backup under Service & Version. Verify the machine fingerprint before reconnecting.",
+        ),
+        Some("请到运维的服务与版本页检查异地备份。重新连接前先核对备份机指纹。"),
+    ),
+    attention(
         "router_unexpected_exit",
         NO_FLAP,
         LOGS,
@@ -1508,6 +1521,7 @@ mod tests {
             "router_peer_down",
             "router_database_stuck",
             "database_backup_stale",
+            "database_backup_offsite_stale",
             "fd_pressure",
             "host_cpu_pressure",
             "host_memory_pressure",

@@ -134,6 +134,11 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
     let duration = facts["durationSecs"].as_u64();
     let trigger = &facts["trigger"];
     match kind {
+        crate::database_backup::offsite::KIND => {
+            copy.summary_zh = "异地备份告警已解除。".into();
+            copy.summary_en = "The offsite backup warning has cleared.".into();
+            return;
+        }
         crate::database_backup::KIND => {
             copy.summary_zh = "数据库已成功备份。".into();
             copy.summary_en = "The database backup succeeded.".into();
@@ -286,6 +291,7 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
 /// Task identifiers come from the spawn sites, never from exception text.
 pub(crate) fn task_names(name: &str) -> (&str, &str) {
     match name {
+        crate::run_health::OFFSITE => ("异地备份", "Offsite backup"),
         crate::run_health::BACKUPS => ("数据库备份", "Database backup"),
         crate::run_health::METRICS => ("指标采集", "Metrics collection"),
         crate::run_health::ALERTING => ("告警服务", "Alert service"),
@@ -911,7 +917,33 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         summary_zh: String::new(),
         summary_en: String::new(),
     };
-    if kind == crate::database_backup::KIND
+    if kind == crate::database_backup::offsite::KIND
+        && let Some(entry) = entry
+    {
+        let (zh, en) = match facts["reason"].as_str() {
+            Some("fingerprint_changed") => (
+                "备份机指纹已变，已拒绝连接。",
+                "The backup machine fingerprint changed. Connection refused.",
+            ),
+            Some("limit_too_small") => (
+                "空间上限太小，放不下新备份和最近一份备份。",
+                "The storage limit cannot fit both the latest backup and the new one.",
+            ),
+            Some("settings_unreadable") => (
+                "无法读取异地备份设置，已停止上传。",
+                "Offsite backup settings cannot be read. Uploads stopped.",
+            ),
+            Some("no_space") => ("备份机空间不够。", "The backup machine is low on space."),
+            Some("foreign_directory") => (
+                "备份目录不属于本站。",
+                "The backup directory does not belong to this site.",
+            ),
+            Some("login") => ("备份机拒绝登录。", "The backup machine refused sign-in."),
+            _ => (entry.copy.summary_zh, entry.copy.summary_en),
+        };
+        copy.summary_zh = zh.into();
+        copy.summary_en = en.into();
+    } else if kind == crate::database_backup::KIND
         && let Some(entry) = entry
     {
         let (zh, en) = if facts["beforeFailed"] == true {
@@ -1264,6 +1296,7 @@ impl ComposedNotice {
                         | PEER_KIND
                         | crate::database_watch::KIND
                         | crate::database_backup::KIND
+                        | crate::database_backup::offsite::KIND
                         | "router_unexpected_exit"
                         | "router_task_stopped"
                 ) {

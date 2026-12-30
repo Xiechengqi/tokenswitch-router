@@ -640,6 +640,8 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | X-13 | 管理员，中英文，1360 / 390 宽 | 分别模拟 `incompatible`、`check_failed`、`missing` 和缺少 `rollback`，展开详情 | 四种情况都不能回滚。依次提示等待修复版再升级、刷新后再试、未找到备份、正在检查。缺字段时稍后再查一次，仍缺失则保持禁用。长路径和错误可换行，页面无横向溢出 |
 | X-44 | 管理员，中英文，1360 / 390 宽 | 查看空列表、最近备份、各类失败和长路径，点「立即备份」，再模拟 409 | 时间、大小、份数和同机风险清晰。详情列出路径和三种密钥文件名，无下载。白底按钮高 36 像素，备份中禁用，每 3 秒刷新，完成即停。完成后显示「手动」，连点多次只留 3 份手动备份，每日备份不减少。长路径换行，页面无横向溢出 |
 | X-45 | 管理员，中英文，1360 / 390 宽 | 模拟旧后端、Turso、每日和升级前两类文件，切换回滚状态 | 旧后端隐藏整格。Turso 只说明由 Turso 备份。仅在旧版不兼容且有升级前备份时显示恢复说明，仍不能点回滚 |
+| X-46 | 管理员，中英文，1360 / 390 宽 | 打开异地备份设置，模拟剪贴板拒绝、长指纹、首次测试、指纹确认和保存 | 首开才准备公钥。命令只含公钥和固定文字，可选中复制。命令和指纹换行，无横向溢出。提示到备份机核对指纹，填写地址或端口后旧确认失效。输入框边框、焦点框和关闭按钮清晰，白底操作按钮页内 36 像素、弹窗底部 44 像素 |
+| X-47 | 管理员，中英文，本地库和 Turso | 模拟上传中、忙、指纹变化、容量不足、成功、设置损坏、停用及原地址再启用 | 显示地址、份数、总量和最近时间。上传时仍可做本机备份。失败显示时间和原因，忙时可重试。指纹变化时提示先在备份机核对，确认是自己重装后再停用并重新设置。再启用须重新确认指纹。保存成功后清除失败提示并立即重试待传文件。成功后提示另存密钥。设置损坏有明确提示，停用说明保留文件和密钥。Turso 和旧后端无异地备份入口 |
 | X-29 | 升级进行中 | 观察日志弹窗 | 实时追加时间戳日志行;完成后显示 done |
 | X-30 | 升级中断网 | 观察 | 显示断开提示并关闭 SSE,不无限转圈 |
 | X-14 | 管理员 | 打开日志面板 | SSE 自动连接,状态 chip 显示 live |
@@ -836,7 +838,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 
 | 域 | 代表 API 函数 | 覆盖用例 |
 |---|---|---|
-| 业务库备份 | `getDatabaseBackup`、`startDatabaseBackup` | X-44, X-45 |
+| 业务库备份 | `getDatabaseBackup`、`startDatabaseBackup`、异地备份设置与公钥 | X-44, X-45, X-46, X-47 |
 | Admin(设置/版本/日志/公告/地图/通知) | `getSettings*`、`saveSettings`、`getAlertingChannels`、`test*NotificationChannel` | X-02~X-08, X-10~X-13, X-17, X-19~X-24, X-39, X-43 |
 | 在线 Client 挂售与报价（`/v1/client-market/online/`） | `listings`、`installations/:id/preflight`、`installations/:id/verify-provider`、`installations/:id/listing`、`installations/:id/quote`、`quotes/:id/commit` | H-01~H-04、H-20~H-22、H-26、Q-01~Q-04 |
 | Client 租用生命周期 | `online/leases`、`online/leases/:id/upgrade`、`online/leases/:id/end`、`online/seller-inventory`、`me/rentals` | H-02、H-03、H-31、H-32、H-40、R-01、R-12、R-20、R-21、R-32 |
