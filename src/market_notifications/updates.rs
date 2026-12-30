@@ -148,6 +148,40 @@ fn ended(reason: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
+    let buyer = p["role"] == "buyer";
+    let (zh, en) = match reason {
+        "exit" if buyer => ("你已提前退出。", "You left early."),
+        "cancelled" if buyer => ("你关闭了续订。", "You turned off renewal."),
+        "balance" if buyer => ("余额不够，没有续订。", "Your balance was too low to renew."),
+        "price_not_confirmed" if buyer => (
+            "你没有确认新价格，没有续订。",
+            "You did not confirm the new price, so it was not renewed.",
+        ),
+        "content_not_confirmed" if buyer => (
+            "你没有确认服务变更，没有续订。",
+            "You did not accept the service changes, so it was not renewed.",
+        ),
+        _ => ended(reason),
+    };
+    match client::positive_units(p, "refundUnits") {
+        Some(amount) if buyer => (
+            format!("{zh}服务已停止，剩余时间的费用 {amount} 已退回钱包，不会再扣续订费。"),
+            format!(
+                "{en} The service has stopped. {amount} for the remaining time is back in your wallet. There will be no further renewal charges."
+            ),
+        ),
+        Some(amount) => (
+            format!("{zh}剩余时间的费用 {amount} 已退给买家。"),
+            format!("{en} {amount} for the remaining time was refunded to the buyer."),
+        ),
+        None => (
+            format!("{zh}这份订阅不会再扣续订费。"),
+            format!("{en} There will be no further renewal charges."),
+        ),
+    }
+}
+
 fn trial_body(reason: &str, p: &Value) -> (String, String) {
     let (mut zh, mut en) = match (reason, p["trialUsdMicros"].as_i64()) {
         // The policy may have changed since this trial started, so no length here.
@@ -306,10 +340,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             };
             trial_body(reason, p)
         }
-        "share_daily_ended" => {
-            let (zh, en) = ended(reason);
-            (format!("{zh}这份订阅不会再扣续订费。"), format!("{en} There will be no further renewal charges."))
-        }
+        "share_daily_ended" => paid_end_body(reason, p),
         "share_daily_declined" => {
             let end = utc(&p["atMs"]);
             if p["declined"] != true {
