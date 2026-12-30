@@ -788,7 +788,13 @@ async fn direct_share_non_api_and_internal_paths_stay_unchanged() {
         &[],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK, "/");
+    // CI compiles the tests without a frontend export.
+    let expected = if crate::api::has_ui_asset("index.html") {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    assert_eq!(response.status(), expected, "/");
     response.bytes().await.unwrap();
     assert_eq!(f.counts(), [0; 6], "/");
     for (method, path, expected) in [

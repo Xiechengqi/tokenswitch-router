@@ -5263,6 +5263,11 @@ fn ui_asset_response(asset: &'static ui_assets::UiAsset, req: &Request) -> Optio
 }
 
 #[cfg(test)]
+pub(crate) fn has_ui_asset(path: &str) -> bool {
+    ui_assets::ui_asset(path).is_some()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Utc;
