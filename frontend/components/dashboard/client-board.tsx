@@ -14,6 +14,7 @@ import { canConnectShare } from "@/lib/share-onboarding";
 import { ShareConnectDialog } from "@/components/dashboard/share-connect-dialog";
 import { ClientOnlineHeatmap } from "@/components/dashboard/client-online-heatmap";
 import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
+import { ShareEditStatusBanner } from "./share-edit/share-edit-section";
 import { ShareCard } from "@/components/dashboard/share-card";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import {
@@ -1637,6 +1638,9 @@ export function ClientBoard({
             <Drawer.Body className="overflow-y-auto">
               {selectedShare ? (
                 <div className="grid gap-5">
+                  {selectedShare.activeEdit?.status === "rejected" ? (
+                    <ShareEditStatusBanner share={selectedShare} t={t} refresh={() => handleSaved({ appliedSynchronously: false })} />
+                  ) : null}
                   <OperationalDiagnosis summary={shareOperationalSummary(selectedShare)} kind="share" routeHealth={selectedShare.routeHealth} />
                   <DrawerSection label={t("dashboard.providers")}>
                     <ShareProvidersPanel share={selectedShare} />

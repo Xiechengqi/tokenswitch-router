@@ -9,8 +9,9 @@ import { Alert, Button, Checkbox, Chip, Input, TextArea } from "@heroui/react";
 import { KeyRound, Loader2, LogOut, Save } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useGrantCapabilityConfirm } from "@/lib/grant-capability-confirm";
+import { useShareEditRetry } from "@/lib/use-share-edit-retry";
 import { ShareUserGrantsEditor } from "@/components/dashboard/share-edit/share-user-grants-editor";
-import { abandonSharePageSettingsEdit, getSharePageAccountResetDetails, previewSharePageAccountReset, getShareApiAuth, getShareContext, getSharePageShare, getSharePageSettingsEdit, updateSharePageSettings, readShareApiCredentials, writeShareApiCredentials, clearShareApiCredentials, ShareApiError } from "@/lib/share-api";
+import { dismissSharePageSettingsEdit, abandonSharePageSettingsEdit, getSharePageAccountResetDetails, previewSharePageAccountReset, getShareApiAuth, getShareContext, getSharePageShare, getSharePageSettingsEdit, updateSharePageSettings, readShareApiCredentials, writeShareApiCredentials, clearShareApiCredentials, ShareApiError } from "@/lib/share-api";
 import type { ShareApiAuthResponse, ShareApiContextResponse, ShareEditView, ShareView } from "@/lib/types";
 import {
   buildShareSettingsPatch,
@@ -31,7 +32,7 @@ import {
 } from "@/components/dashboard/share-edit/share-ceiling-bar";
 import { FieldGroup, TokenInputEcho } from "@/components/dashboard/share-edit/share-edit-shared";
 import { ShareAccessModeField, ShareAccessQuotaSection } from "@/components/dashboard/share-edit/share-access-quota";
-import { ShareEditSubheading } from "@/components/dashboard/share-edit/share-edit-section";
+import { ShareEditStatusBanner, ShareEditSubheading } from "@/components/dashboard/share-edit/share-edit-section";
 import { shareCardUrl } from "@/lib/dashboard-nav";
 import { compactTokens, formatDateTime } from "@/lib/utils";
 import { millionsInputToTokens, tokensToMillionsInput } from "@/lib/token-units";
@@ -212,10 +213,7 @@ function ShareSettingsForm({
   const [notice, setNotice] = React.useState("");
   const [error, setError] = React.useState("");
 
-  React.useEffect(() => {
-    if (baseline.shareId === share.shareId && !replaceDraftRef.current && (dirtyRef.current || savingRef.current)) return;
-    replaceDraftRef.current = false;
-    const next = draftFromShare(share);
+  const applyDraft = (next: ShareSettingsDraft) => {
     setBaseline(share);
     setDraft(next);
     setExpiryPermanent(next.expiresAt === PERMANENT_EXPIRES_AT_ISO || new Date(next.expiresAt).getUTCFullYear() >= 2099);
@@ -225,6 +223,12 @@ function ShareSettingsForm({
       next.tokenLimit === UNLIMITED_TOKEN_LIMIT ? "" : tokensToMillionsInput(next.tokenLimit),
     );
     setParallelUnlimited(next.parallelLimit === UNLIMITED_PARALLEL_LIMIT);
+  };
+
+  React.useEffect(() => {
+    if (baseline.shareId === share.shareId && !replaceDraftRef.current && (dirtyRef.current || savingRef.current)) return;
+    replaceDraftRef.current = false;
+    applyDraft(draftFromShare(share));
   }, [share, reloadKey]);
 
   // An edit queued earlier (another tab, or before a reload) still locks the
@@ -241,7 +245,7 @@ function ShareSettingsForm({
   const behindSavedRevision = savedRevision !== undefined && (share.configRevision ?? 0) < savedRevision;
   const awaitingRefresh = staleSnapshot || behindSavedRevision;
   const awaitingBaseline = savedRevision !== undefined && (baseline.configRevision ?? 0) < savedRevision;
-  const locked = busy || !!pendingEdit || (!!sharePendingEditId && !staleSnapshot) || awaitingBaseline;
+
 
   React.useEffect(() => {
     if (!pendingEdit) return;
@@ -289,6 +293,7 @@ function ShareSettingsForm({
           setNotice("");
           setError(edit.errorMessage || t("dashboard.operationRejected"));
           await onSaved().catch(() => false);
+          retry.recover({ error: edit.errorMessage, patch: edit.patch, baseRevision: edit.patch?.editContext?.expectedConfigRevision });
           return;
         }
         if (edit.status === "pending" && unconfirmedMessage !== undefined) {
@@ -345,12 +350,15 @@ function ShareSettingsForm({
       expiresAt,
     };
   }, [draft, expiryLocal, expiryPermanent, parallelUnlimited, tokenLimitInput, tokenUnlimited, baseline.expiresAt]);
+  const retry = useShareEditRetry(share, draftFromShare(baseline), effectiveDraft, draftFromShare,
+    previewSharePageAccountReset, (_, next) => applyDraft(next), setError, t);
+  const locked = busy || retry.refreshing || !!pendingEdit || (!!sharePendingEditId && !staleSnapshot) || awaitingBaseline;
   const settingsPatch = buildShareSettingsPatch(effectiveDraft, baseline);
   const capabilityReviewNeeded = !!baseline.grantCapabilityPolicy && needsGrantCapabilityReview(settingsPatch, baseline.userGrants ?? {});
   const dirty = Object.keys(settingsPatch).length > 0 || capabilityReviewNeeded;
   dirtyRef.current = dirty;
   const fieldErrors = shareSettingsFieldErrors(effectiveDraft);
-  const formInvalid = shareSettingsHasFieldErrors(fieldErrors);
+  const formInvalid = retry.needsConversion || shareSettingsHasFieldErrors(fieldErrors);
   const ceilingInvalid =
     fieldErrors.tokenLimit || fieldErrors.parallelLimit || fieldErrors.expiresAt;
   const firstValidationMessage = fieldErrors.description
@@ -426,6 +434,7 @@ function ShareSettingsForm({
       settingsAttempt.current = undefined;
       setError(message);
       await onSaved().catch(() => false);
+      if (!outcomeUnknown) retry.recover({ error: err, patch: settingsPatch, baseRevision: baseConfigRevision });
     } finally {
       savingRef.current = false;
       setBusy(false);
@@ -435,13 +444,19 @@ function ShareSettingsForm({
   return (
     <fieldset className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4" disabled={locked}>
       {grantConfirm.dialog}
+      {share.activeEdit?.status === "rejected" ? (
+        <ShareEditStatusBanner share={share} t={t} dismiss={(_, id) => dismissSharePageSettingsEdit(id)} refresh={() => {
+          if (error === share.activeEdit?.errorMessage) setError("");
+          return onSaved();
+        }} />
+      ) : null}
       {awaitingRefresh && !error ? <Alert status="warning">{t("dashboard.shareEditRefreshing")}</Alert>
         : notice ? <Alert status="success" className="!text-slate-900">{notice}</Alert> : null}
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {dirty && baseline.configRevision !== share.configRevision ? (
         <Alert status="warning">
           {t("dashboard.shareEditRemoteChanged")}
-          <Button variant="ghost" onClick={() => { settingsAttempt.current = undefined; replaceDraftRef.current = true; setReloadKey((value) => value + 1); }} isDisabled={busy}>
+          <Button variant="ghost" onClick={() => { settingsAttempt.current = undefined; replaceDraftRef.current = true; retry.clearProjection(); setReloadKey((value) => value + 1); }} isDisabled={busy}>
             {t("common.reset")}
           </Button>
         </Alert>
@@ -548,6 +563,7 @@ function ShareSettingsForm({
         users={
           editable ? (
             <ShareUserGrantsEditor grantCapabilities={baseline.grantCapabilityPolicy} shareTokenLimit={effectiveDraft.tokenLimit}
+              retryPreview={retry.projection}
               accountDetailsRequest={getSharePageAccountResetDetails} accountPreviewRequest={previewSharePageAccountReset}
               grantCapabilityRequest={previewSharePageGrantCapabilities} configRevision={baseline.configRevision}
               value={draft.userGrants}
@@ -562,9 +578,10 @@ function ShareSettingsForm({
               valueUsageInitializations={draft.userValueUsageInitializations}
               onValueUsageInitializationsChange={(userValueUsageInitializations) => setDraft((current) => ({ ...current, userValueUsageInitializations }))}
               onUsageEditsChange={(userUsageEdits) => setDraft((current) => ({ ...current, userUsageEdits }))}
-              onChange={(userGrants) =>
-                setDraft((current) => ({ ...current, capabilityConsent: undefined, userGrants }))
-              }
+              onChange={(userGrants) => {
+                retry.clearProjection();
+                setDraft((current) => ({ ...current, capabilityConsent: undefined, userGrants }));
+              }}
               freeAccess={draft.freeAccess}
             />
           ) : (

@@ -1,25 +1,18 @@
 import { parseRequestMetering } from "./share-request-metering";
 import { parseGrantCapabilityPreview, type GrantCapabilityInput } from "./share-grant-capabilities";
 import { parseCapabilityPreview } from "./share-capabilities";
-import { parseJson, parseShareEditAbandon } from "@/lib/api";
+import { ApiError, parseJson, parseShareEditAbandon } from "@/lib/api";
 import type { ShareApiAuthResponse, ShareApiContextResponse, ShareApiShareResponse, ShareSettingsPatch, ShareEditView } from "@/lib/types";
 
 const TOKEN_KEY = "tokenswitch_share_api_token_v1";
 const EMAIL_KEY = "tokenswitch_share_api_email_v1";
 
-export class ShareApiError extends Error {
-  status: number;
-
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
+export class ShareApiError extends ApiError {}
 
 async function parseShareJson<T>(response: Response): Promise<T> {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new ShareApiError(response.status, data?.message || `HTTP ${response.status}`);
+    throw new ShareApiError(response.status, data?.message || `HTTP ${response.status}`, data?.code, data?.details);
   }
   return data as T;
 }
@@ -131,6 +124,15 @@ export async function previewSharePageAccountReset(shareId: string, expectedConf
   assertCurrentShareCredentials(started);
   if (result.shareId !== shareId) throw new Error("Share changed");
   return result;
+}
+
+export async function dismissSharePageSettingsEdit(editId: string) {
+  const started = readShareApiCredentials();
+  await parseShareJson(await fetch(
+    `/share-api/share/settings-edits/${encodeURIComponent(editId)}/dismiss${shareEmailParam(started.email)}`,
+    { method: "POST", headers: shareAuthHeaders(started.token) },
+  ));
+  assertCurrentShareCredentials(started);
 }
 
 export async function getSharePageSettingsEdit(editId: string, started = readShareApiCredentials()) {

@@ -407,6 +407,13 @@ export async function updateAnnouncement(update: AnnouncementSettingsUpdate) {
   );
 }
 
+export async function dismissShareSettingsEdit(shareId: string, editId: string) {
+  return parseJson<{ ok: boolean }>(await authFetch(
+    `/v1/shares/${encodeURIComponent(shareId)}/settings-edits/${encodeURIComponent(editId)}/dismiss`,
+    { method: "POST" },
+  ));
+}
+
 export async function getShareSettingsEdit(shareId: string, editId: string, auth?: AuthState) {
   const edit = await parseJson<ShareEditView>(await authFetch(
     `/v1/shares/${encodeURIComponent(shareId)}/settings-edits/${encodeURIComponent(editId)}`,

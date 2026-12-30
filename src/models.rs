@@ -1971,6 +1971,23 @@ pub struct AccountQuotaCycle {
     pub event_id: String,
 }
 
+impl AccountQuotaCycle {
+    pub(crate) fn same_window(&self, other: &Self) -> bool {
+        const WINDOW_TOLERANCE_MS: u64 = 60_000;
+        self.stream_incarnation == other.stream_incarnation
+            && self.source_ref == other.source_ref
+            && self.source_epoch == other.source_epoch
+            && self.bucket_id == other.bucket_id
+            && self.cycle_id == other.cycle_id
+            && self.starts_at_ms.abs_diff(other.starts_at_ms) <= WINDOW_TOLERANCE_MS
+            && match (self.ends_at_ms, other.ends_at_ms) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= WINDOW_TOLERANCE_MS,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountResetCapability {

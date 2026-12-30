@@ -523,6 +523,10 @@ pub fn router(state: ServerState) -> Router {
             post(share_api_abandon_settings_edit),
         )
         .route(
+            "/share-api/share/settings-edits/:edit_id/dismiss",
+            post(share_api_dismiss_settings_edit),
+        )
+        .route(
             "/v1/me/api-token",
             get(get_default_api_token).post(share_keys::management),
         )
@@ -624,6 +628,10 @@ pub fn router(state: ServerState) -> Router {
         .route(
             "/v1/shares/:share_id/settings-edits/:edit_id/abandon",
             post(abandon_share_settings_edit),
+        )
+        .route(
+            "/v1/shares/:share_id/settings-edits/:edit_id/dismiss",
+            post(dismiss_share_settings_edit),
         )
         .route(
             "/v1/shares/:share_id/requested-model-blocks",
@@ -2806,6 +2814,27 @@ async fn share_api_get_settings_edit(
             .share_settings_edit_for_owner(share_id, &edit_id, &email)
             .await?,
     ))
+}
+
+async fn share_api_dismiss_settings_edit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<ShareApiAuthQuery>,
+    Path(edit_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let route = share_route_from_headers(&state, &headers).await?;
+    let share_id = route
+        .share_id()
+        .ok_or_else(|| AppError::NotFound("share route not found".into()))?;
+    let auth = share_api_auth_response(&state, &headers, share_id, query.email.as_deref()).await?;
+    let owner = auth.user.filter(|_| auth.can_manage).ok_or_else(|| {
+        AppError::Forbidden("only share owner can dismiss settings errors".into())
+    })?;
+    state
+        .store
+        .dismiss_rejected_share_edit(share_id, &edit_id, &owner.email)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn share_api_abandon_settings_edit(
@@ -8057,6 +8086,19 @@ async fn get_share_settings_edit(
     ))
 }
 
+async fn dismiss_share_settings_edit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((share_id, edit_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let email = require_user_email(&state, &headers, "share:write").await?;
+    state
+        .store
+        .dismiss_rejected_share_edit(&share_id, &edit_id, &email)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 async fn abandon_share_settings_edit(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -8250,7 +8292,9 @@ async fn read_share_account_reset(
     Ok(Json(result))
 }
 
-fn account_quota_control_conflict(error: &crate::ctl_client::CtlError) -> Option<AppError> {
+fn account_quota_conflict_snapshot(
+    error: &crate::ctl_client::CtlError,
+) -> Option<(Option<u64>, Option<crate::models::AccountQuotaCycle>)> {
     let crate::ctl_client::CtlError::Rejected {
         status: 409,
         code,
@@ -8270,6 +8314,11 @@ fn account_quota_control_conflict(error: &crate::ctl_client::CtlError) -> Option
     let cycle = raw.pointer("/details/accountQuotaCycle").and_then(|value| {
         serde_json::from_value::<crate::models::AccountQuotaCycle>(value.clone()).ok()
     });
+    Some((revision, cycle))
+}
+
+fn account_quota_control_conflict(error: &crate::ctl_client::CtlError) -> Option<AppError> {
+    let (revision, cycle) = account_quota_conflict_snapshot(error)?;
     Some(AppError::coded_conflict(
         "QUOTA_CYCLE_CONFLICT",
         "Share changed; reload and preview again",
@@ -9051,15 +9100,30 @@ pub(crate) async fn update_share_with_schedule_unboxed(
             .as_ref()
             .is_some_and(|context| context.requires_configured_support == Some(true));
     if direct_delivery_safe && let (Some(route), Some(secret)) = (route, control_secret) {
-        match crate::ctl_client::apply_share_settings(
-            route.route_target(),
-            &installation_id,
-            &secret,
-            share_id,
-            &response.edit.patch,
-        )
-        .await
-        {
+        let mut retried = false;
+        let result = loop {
+            let result = crate::ctl_client::apply_share_settings(
+                route.route_target(),
+                &installation_id,
+                &secret,
+                share_id,
+                &response.edit.patch,
+            )
+            .await;
+            if !retried
+                && let Err(error) = &result
+                && let Some((_, Some(current))) = account_quota_conflict_snapshot(error)
+                && state
+                    .store
+                    .refresh_edit_account_cycle(&mut response.edit, &current)
+                    .await?
+            {
+                retried = true;
+                continue;
+            }
+            break result;
+        };
+        match result {
             Ok((returned_share, receipt, quota_result)) => {
                 state
                     .store
@@ -9099,6 +9163,7 @@ pub(crate) async fn update_share_with_schedule_unboxed(
                         Some(err.retryable()),
                         err.current_config_revision(),
                         err.current_share(),
+                        true,
                     )
                     .await?;
                 if let Some(conflict) = account_quota_control_conflict(&err) {

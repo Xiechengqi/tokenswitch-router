@@ -1,7 +1,8 @@
 "use client";
 
 import * as React from "react";
-import { Alert } from "@heroui/react";
+import { Alert, Button } from "@heroui/react";
+import { dismissShareSettingsEdit } from "@/lib/api";
 import { InfoHint } from "@/components/common/info-hint";
 import type { TFn } from "@/components/dashboard/share-dashboard-utils";
 import type { ShareEditView, ShareView } from "@/lib/types";
@@ -65,7 +66,14 @@ export function shareEditPendingLabel(edit: ShareEditView, t: TFn) {
   return t("dashboard.pendingApply");
 }
 
-export function ShareEditStatusBanner({ share, t }: { share: ShareView; t: TFn }) {
+export function ShareEditStatusBanner({ share, t, refresh, dismiss = dismissShareSettingsEdit }: {
+  share: ShareView;
+  t: TFn;
+  refresh: () => Promise<unknown>;
+  dismiss?: (shareId: string, editId: string) => Promise<unknown>;
+}) {
+  const [busy, setBusy] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
   const edit = share.activeEdit;
   if (!share.canManage || !edit) return null;
   if (edit.status === "pending") {
@@ -78,7 +86,26 @@ export function ShareEditStatusBanner({ share, t }: { share: ShareView; t: TFn }
   if (edit.status === "rejected") {
     return (
       <Alert status="danger" className="!text-slate-900">
-        {edit.errorMessage || t("dashboard.applyFailedFallback")}
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="min-w-0 flex-1 break-words">{edit.errorMessage || t("dashboard.applyFailedFallback")}</span>
+          <Button type="button" size="sm" variant="primary" isDisabled={busy}
+            className="h-9 shrink-0 border border-slate-300 bg-white focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            onPress={async () => {
+              setBusy(true);
+              setFailed(false);
+              try {
+                await dismiss(share.shareId, edit.id);
+                await refresh();
+              } catch {
+                setFailed(true);
+              } finally {
+                setBusy(false);
+              }
+            }}>
+            {t("dashboard.shareEditDismiss")}
+          </Button>
+          {failed ? <span role="alert">{t("dashboard.shareEditDismissFailed")}</span> : null}
+        </div>
       </Alert>
     );
   }

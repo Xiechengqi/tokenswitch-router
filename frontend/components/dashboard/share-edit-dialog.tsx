@@ -62,7 +62,10 @@ function ShareSettingsDialog({ share, policyClient, onClose, onSaved }: ShareEdi
                   <ShareEditReadView share={liveShare} t={t} />
                 ) : liveShare && form ? (
                   <div className="grid grid-cols-[minmax(0,1fr)] gap-7">
-                    <ShareEditStatusBanner share={liveShare} t={t} />
+                    <ShareEditStatusBanner share={liveShare} t={t} refresh={() => {
+                      if (form.error === liveShare.activeEdit?.errorMessage) form.setError("");
+                      return onSaved({ appliedSynchronously: false });
+                    }} />
                     {form.locked ? (
                       <Alert status="warning" className="!text-slate-900">
                         {t("dashboard.shareEditLocked")}

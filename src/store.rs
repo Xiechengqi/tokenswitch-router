@@ -13388,6 +13388,54 @@ impl AppStore {
         })
     }
 
+    /// Only rebase an explicitly rejected delivery. The browser's request
+    /// fingerprint stays frozen for operationId replay. Receipts and async
+    /// delivery use the new patch, including every per-user expectation.
+    pub(crate) async fn refresh_edit_account_cycle(
+        &self,
+        edit: &mut ShareEditView,
+        current: &crate::models::AccountQuotaCycle,
+    ) -> Result<bool, AppError> {
+        let mut patch = edit.patch.clone();
+        let mut found = false;
+        for expected in patch.expected_account_cycle.iter_mut().chain(
+            patch
+                .user_usage_edits
+                .iter_mut()
+                .flat_map(|edits| edits.values_mut())
+                .filter_map(|usage| usage.expected_account_cycle.as_mut()),
+        ) {
+            if !expected.same_window(current) {
+                return Ok(false);
+            }
+            *expected = current.clone();
+            found = true;
+        }
+        if !found {
+            return Ok(false);
+        }
+        let encode = |p: &ShareSettingsPatch| {
+            serde_json::to_string(p).map_err(|e| {
+                AppError::Internal(format!("serialize share settings patch failed: {e}"))
+            })
+        };
+        let changed = self.conn.lock().await.execute(
+            "UPDATE share_edit_requests SET patch_json = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'pending' AND retired_at IS NULL AND patch_json = ?4",
+            params![
+                edit.id,
+                encode(&patch)?,
+                Utc::now().to_rfc3339(),
+                encode(&edit.patch)?
+            ],
+        )?;
+        if changed != 1 {
+            return Err(AppError::Conflict("share edit changed before retry".into()));
+        }
+        edit.patch = patch;
+        Ok(true)
+    }
+
     /// Read the installation-bound receipt mirror after verifying the current
     /// owner can access this exact Share and edit.
     pub async fn share_quota_conversion_receipts_for_owner(
@@ -13630,6 +13678,28 @@ impl AppStore {
             .ok_or_else(|| AppError::NotFound("share edit not found".into()))
     }
 
+    pub(crate) async fn dismiss_rejected_share_edit(
+        &self,
+        share_id: &str,
+        edit_id: &str,
+        email: &str,
+    ) -> Result<(), AppError> {
+        self.share_settings_edit_for_owner(share_id, edit_id, email)
+            .await?;
+        self.conn.lock().await.execute(
+            "UPDATE share_edit_requests SET retired_at = ?3
+             WHERE share_id = ?1 AND id = ?2 AND status = 'rejected' AND retired_at IS NULL
+               AND EXISTS (SELECT 1 FROM shares WHERE share_id = ?1 AND lower(owner_email) = ?4)",
+            params![
+                share_id,
+                edit_id,
+                Utc::now().to_rfc3339(),
+                normalize_email(email)?
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Settle a settings save the Dashboard could not find. Returns the edit
     /// when the PATCH landed; otherwise records a tombstone so a late PATCH
     /// with the same operationId is refused.
@@ -13701,10 +13771,19 @@ impl AppStore {
         edit_id: &str,
         error_message: &str,
     ) -> Result<(), AppError> {
-        self.mark_share_edit_rejected_with_metadata(edit_id, error_message, None, None, None, None)
-            .await
+        self.mark_share_edit_rejected_with_metadata(
+            edit_id,
+            error_message,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn mark_share_edit_rejected_with_metadata(
         &self,
         edit_id: &str,
@@ -13713,6 +13792,7 @@ impl AppStore {
         retryable: Option<bool>,
         current_config_revision: Option<u64>,
         current_share: Option<&ShareDescriptor>,
+        retire: bool,
     ) -> Result<(), AppError> {
         let error_message = client_chat::sanitize_system_event_text(error_message);
         let conn = self.conn.lock().await;
@@ -13732,9 +13812,10 @@ impl AppStore {
         )?;
         tx.execute(
             "UPDATE share_edit_requests
-             SET status = 'rejected', updated_at = ?2, error_message = ?3
+             SET status = 'rejected', updated_at = ?2, error_message = ?3, error_code = ?4,
+                 retired_at = CASE WHEN ?5 THEN ?2 ELSE retired_at END
              WHERE id = ?1 AND status = 'pending'",
-            params![edit_id, now, error_message],
+            params![edit_id, now, error_message, error_code, retire],
         )
         .map_err(|e| AppError::Internal(format!("reject share edit failed: {e}")))?;
         crate::share_market::handle_control_edit_ack_with_metadata(
@@ -18871,7 +18952,7 @@ fn reject_pending_share_edit_reply(
     })?;
     tx.execute(
         "UPDATE share_edit_requests
-         SET status = 'rejected', updated_at = ?2, error_message = ?3
+         SET status = 'rejected', updated_at = ?2, error_message = ?3, retired_at = ?2
          WHERE id = ?1 AND status = 'pending'",
         params![edit_id, now, message],
     )
@@ -25832,15 +25913,23 @@ fn parse_supported_user_token_periods(value: &str) -> Vec<ShareTokenPeriod> {
         .unwrap_or_else(legacy_supported_user_token_periods)
 }
 
+// Both dashboard views must suppress resolved failures. Older synchronous
+// rejections sometimes only stored the Client's fixed 409 message.
+const DASHBOARD_ACTIVE_EDITS: &str =
+    "SELECT id, share_id, installation_id, revision, status, patch_json, created_by_email, created_at, updated_at, applied_at, error_message
+     FROM share_edit_requests AS edit
+     WHERE retired_at IS NULL AND (status = 'pending' OR (
+        status = 'rejected' AND created_by_email <> ?1
+        AND COALESCE(error_code, '') <> 'QUOTA_CYCLE_CONFLICT'
+        AND NOT (error_code IS NULL AND COALESCE(error_message, '') = 'Account quota cycle changed; preview again')
+        AND NOT EXISTS (SELECT 1 FROM share_edit_requests AS newer
+                        WHERE newer.share_id = edit.share_id AND newer.revision > edit.revision
+                          AND newer.status = 'applied')
+     ))";
+
 fn list_active_share_edits(conn: &Connection) -> Result<HashMap<String, ShareEditView>, AppError> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, share_id, installation_id, revision, status, patch_json, created_by_email, created_at, updated_at, applied_at, error_message
-             FROM share_edit_requests
-             WHERE status IN ('pending', 'rejected') AND retired_at IS NULL
-               AND NOT (status = 'rejected' AND created_by_email = ?1)
-             ORDER BY revision DESC",
-        )
+        .prepare(&format!("{DASHBOARD_ACTIVE_EDITS} ORDER BY revision DESC"))
         .map_err(|e| AppError::Internal(format!("prepare active share edits failed: {e}")))?;
     let rows = stmt
         .query_map(
@@ -25860,15 +25949,10 @@ fn get_dashboard_active_share_edit(
     share_id: &str,
 ) -> Result<Option<ShareEditView>, AppError> {
     conn.query_row(
-        "SELECT id, share_id, installation_id, revision, status, patch_json, created_by_email, created_at, updated_at, applied_at, error_message
-         FROM share_edit_requests
-         WHERE share_id = ?1 AND status IN ('pending', 'rejected') AND retired_at IS NULL
-           AND NOT (status = 'rejected' AND created_by_email = ?2)
-         ORDER BY revision DESC
-         LIMIT 1",
+        &format!("{DASHBOARD_ACTIVE_EDITS} AND share_id = ?2 ORDER BY revision DESC LIMIT 1"),
         params![
-            share_id,
-            crate::share_market::SHARE_MARKET_CONTROL_ACTOR_EMAIL
+            crate::share_market::SHARE_MARKET_CONTROL_ACTOR_EMAIL,
+            share_id
         ],
         share_edit_from_row,
     )
@@ -34092,6 +34176,7 @@ pub(crate) mod tests {
     mod model_health_status;
     mod offline_unlisting;
     mod share_account_identity;
+    mod share_edit_cycles;
     mod share_market_control;
     mod share_token_periods;
     mod share_value_owner_prices;
@@ -63256,6 +63341,7 @@ pub(crate) mod tests {
                 Some(true),
                 Some(4),
                 Some(&current_share),
+                true,
             )
             .await
             .expect("apply authoritative conflict snapshot");

@@ -13,8 +13,10 @@ import {
   type TFn,
 } from "@/components/dashboard/share-dashboard-utils";
 import { resolveShareCoreApp, shareProviderSupportedApps } from "@/lib/share-app";
-import type { ShareEditView, ShareView } from "@/lib/types";
-import { abandonShareSettingsEdit, ApiError, getShareSettingsEdit, isShareEditAbandoned, previewShareGrantCapabilities, updateShareSettings } from "@/lib/api";
+import type { AccountResetPreview, ShareEditView, ShareView } from "@/lib/types";
+import { withLocalChanges } from "@/lib/share-settings-retry";
+import { useShareEditRetry } from "@/lib/use-share-edit-retry";
+import { abandonShareSettingsEdit, ApiError, getShareSettingsEdit, isShareEditAbandoned, previewShareAccountReset, previewShareGrantCapabilities, updateShareSettings } from "@/lib/api";
 import { readAuthState, type AuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import { publishValueQuotaStatuses } from "@/lib/use-share-value-quota";
@@ -65,6 +67,8 @@ export type ShareEditFormApi = {
   busy: boolean;
   locked: boolean;
   remoteRefreshPending: boolean;
+  retryPreview?: AccountResetPreview;
+  clearRetryPreview: () => void;
   error: string;
   notice: string;
   descriptionLength: number;
@@ -146,6 +150,18 @@ export function useShareEditForm({
   const applyDraft = React.useCallback((next: ShareEditDraft) => setDraft(next), []);
   const activeEdit = liveShare?.activeEdit;
   const stalePending = activeEdit?.status === "pending" && activeEdit.id === settledEditId;
+  const retry = useShareEditRetry(share, baseDraft, draft, buildShareEditDraft, previewShareAccountReset, (latest, next) => {
+    if (!share || !baseDraft || !draft) return;
+    // A limit and its unlimited switch form a single value.
+    if (draft.tokenLimitInput !== baseDraft.tokenLimitInput) next.tokenLimitUnlimited = draft.tokenLimitUnlimited;
+    if (draft.parallelLimitInput !== baseDraft.parallelLimitInput) next.parallelLimitUnlimited = draft.parallelLimitUnlimited;
+    if (draft.expiresAtInput !== baseDraft.expiresAtInput) next.expiresPermanent = draft.expiresPermanent;
+    next.enabledApps = withLocalChanges(baseDraft.enabledApps, draft.enabledApps, latest.enabledApps);
+    setBaseShare(share);
+    setBaseDraft(latest);
+    applyDraft(next);
+    setRemoteRefreshPending(false);
+  }, setError, t);
   const locked = Boolean(pendingEdit || (!stalePending && (activeEdit?.status === "pending" || liveShare?.canEditSettings === false)));
   draftRef.current = draft;
   baseDraftRef.current = baseDraft;
@@ -201,6 +217,7 @@ export function useShareEditForm({
           setNotice("");
           setError(edit.errorMessage || t("dashboard.operationRejected"));
           await onSaved({ appliedSynchronously: false }).catch(() => undefined);
+          retry.recover({ error: edit.errorMessage, patch: edit.patch, baseRevision: edit.patch?.editContext?.expectedConfigRevision });
           return;
         }
         if (pendingEdit.unconfirmed) {
@@ -220,7 +237,7 @@ export function useShareEditForm({
     };
     timer = setTimeout(check, 1000);
     return () => { disposed = true; clearTimeout(timer); };
-  }, [pendingEdit, share?.shareId, onSaved, onClose, t, translate]);
+  }, [pendingEdit, share?.shareId, onSaved, onClose, t, translate, retry.recover]);
 
   React.useEffect(() => {
     if (!share) {
@@ -232,6 +249,7 @@ export function useShareEditForm({
       setNotice("");
       return;
     }
+    if (retry.refreshing) return;
     const incoming = buildShareEditDraft(share);
     const currentBaseShare = baseShareRef.current;
     const currentBaseDraft = baseDraftRef.current;
@@ -270,7 +288,7 @@ export function useShareEditForm({
       return;
     }
     setRemoteRefreshPending(true);
-  }, [applyDraft, share]);
+  }, [applyDraft, share, retry.refreshing]);
 
   const onDraftChange = React.useCallback(
     (updater: (current: ShareEditDraft) => ShareEditDraft) => {
@@ -344,7 +362,7 @@ export function useShareEditForm({
     descriptionInvalid ||
     tokenInvalid ||
     parallelInvalid ||
-    expiryInvalid || appApiInvalid || !!policies?.invalid;
+    expiryInvalid || appApiInvalid || retry.needsConversion || !!policies?.invalid;
 
   const basePatch = buildShareEditPatch(baseDraft, baseShare || liveShare);
   const settingsDirty = shareEditPatchFingerprint(currentPatch) !== shareEditPatchFingerprint(basePatch);
@@ -355,6 +373,7 @@ export function useShareEditForm({
   const resetDraft = () => {
     if (!baseDraft || busy) return;
     policies?.reset();
+    retry.clearProjection();
     setSavedPolicyBundles([]);
     settingsAttempt.current = undefined;
     const latest = share ? buildShareEditDraft(share) : baseDraft;
@@ -367,7 +386,7 @@ export function useShareEditForm({
   };
 
   const save = async () => {
-    if (!liveShare || savingRef.current || busy || locked || formInvalid || !isDirty) return;
+    if (!liveShare || savingRef.current || busy || retry.refreshing || locked || formInvalid || !isDirty) return;
     savingRef.current = true;
     const session = sessionRef.current;
     const auth = readAuthState();
@@ -444,6 +463,7 @@ export function useShareEditForm({
         const reason = isShareEditAbandoned(err) ? translate("dashboard.shareEditNotSaved", { error: message }) : message;
         setError(reason);
         await onSaved({ appliedSynchronously: false }).catch(() => undefined);
+        if (!outcomeUnknown && stillCurrent()) retry.recover({ error: err, patch: currentPatch, baseRevision: revision });
       }
     } finally {
       if (session === sessionRef.current) {
@@ -458,9 +478,11 @@ export function useShareEditForm({
     draft,
     shareApp,
     activeShareApps,
-    busy,
+    busy: busy || retry.refreshing,
     locked,
     remoteRefreshPending,
+    retryPreview: retry.projection,
+    clearRetryPreview: retry.clearProjection,
     error,
     notice: [savedPolicyBundles.length > 0 && translate("dashboard.providerFilter.saved", { bundles: savedPolicyBundles.join(", ") }), notice].filter(Boolean).join(" "),
     descriptionLength,
@@ -673,6 +695,7 @@ export function ShareEditFormBody({
             disabled={fieldsDisabled}
             shareId={displayShare.shareId}
             configRevision={displayShare.configRevision}
+            retryPreview={form.retryPreview}
             usageEdits={draft.userUsageEdits}
             valueUsageInitializations={draft.userValueUsageInitializations}
             onValueUsageInitializationsChange={(userValueUsageInitializations) =>
@@ -682,9 +705,10 @@ export function ShareEditFormBody({
             onUsageEditsChange={(userUsageEdits) =>
               form.onDraftChange((current) => ({ ...current, userUsageEdits }))
             }
-            onChange={(userGrants) =>
-              form.onDraftChange((current) => ({ ...current, capabilityConsent: undefined, userGrants }))
-            }
+            onChange={(userGrants) => {
+              form.clearRetryPreview();
+              form.onDraftChange((current) => ({ ...current, capabilityConsent: undefined, userGrants }));
+            }}
             freeAccess={draft.freeAccess}
           />
           </ShareProtection>

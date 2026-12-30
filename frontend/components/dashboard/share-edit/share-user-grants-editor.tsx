@@ -324,6 +324,7 @@ export function ShareUserGrantsEditor({
   grantCapabilityRequest = previewShareGrantCapabilities,
   shareId,
   configRevision,
+  retryPreview,
   accountDetailsRequest = getShareAccountResetDetails,
   accountPreviewRequest = previewShareAccountReset,
   usageEdits = {},
@@ -347,6 +348,7 @@ export function ShareUserGrantsEditor({
   grantCapabilityRequest?: GrantCapabilityRequest;
   shareId?: string;
   configRevision?: number;
+  retryPreview?: AccountResetPreview;
   accountDetailsRequest?: typeof getShareAccountResetDetails;
   accountPreviewRequest?: typeof previewShareAccountReset;
   usageEdits?: ShareUserUsageEditMap;
@@ -372,11 +374,16 @@ export function ShareUserGrantsEditor({
   const setValueStatuses = (items: ValueQuotaStatus[]) => publishValueQuotaStatuses(shareId, items);
   const [previewIntent, setPreviewIntent] = React.useState("");
   const [previewBusy, setPreviewBusy] = React.useState(false);
-  const [draftCycle, setDraftCycle] = React.useState<ShareUserGrant["accountQuotaCycle"]>();
-  const [batchCycle, setBatchCycle] = React.useState<ShareUserGrant["accountQuotaCycle"]>();
   const scoped = (snapshot: AccountResetPreview | undefined) =>
     snapshot?.shareId === shareId && snapshot?.configRevision === configRevision ? snapshot : undefined;
   const accountPreview = scoped(previewIntent ? policyPreview : details);
+  React.useEffect(() => {
+    if (!retryPreview) return;
+    ++detailsSequence.current;
+    setDetails(retryPreview);
+    setDetailsState("available");
+    setPreviewIntent("");
+  }, [retryPreview]);
   const accountCapability = accountPreview?.accountResetCapability ?? Object.values(value).find((grant) => grant.accountResetCapability)?.accountResetCapability;
   const accountCycle = accountPreview?.accountQuotaCycle ?? Object.values(value).find((grant) => grant.accountQuotaCycle)?.accountQuotaCycle;
   const confirmAccountPreview = async (policies: Record<string, ShareUserPolicy>, intent: string) => {
@@ -692,7 +699,6 @@ export function ShareUserGrantsEditor({
     setCorrectionEmail(null);
     setPreviewIntent("");
     setAmountAttempted(false);
-    setDraftCycle(accountCycle);
     setEditingEmail(null);
     setError("");
     setGrantDraft({
@@ -709,7 +715,6 @@ export function ShareUserGrantsEditor({
     setCorrectionEmail(null);
     setPreviewIntent("");
     setAmountAttempted(false);
-    setDraftCycle(grant.accountQuotaCycle);
     setEditingEmail(grant.email);
     setError("");
     // Edit the policy the owner asked for; a scheduled one is that intent.
@@ -736,7 +741,6 @@ export function ShareUserGrantsEditor({
     }
     const firstSelected = grants.find((grant) => selectedEditableEmails.has(grant.email));
     if (!firstSelected) return;
-    setBatchCycle(firstSelected.accountQuotaCycle);
     setError("");
     setAmountAttempted(false);
     setBatchDraft(makeBatchDraft(firstSelected));
@@ -889,7 +893,7 @@ export function ShareUserGrantsEditor({
       initialization = parsed.initialization;
     }
     if (grantDraft.tokenPeriod === "accountReset") {
-      next.accountQuotaCycle = previous?.policy.tokenPeriod === "accountReset" ? draftCycle : accountCycle;
+      next.accountQuotaCycle = accountCycle;
       next.accountResetCapability = accountCapability;
     }
     if (!next.quotaUnitConversion && grantDraft.quotaUnit === "tokens" && grantDraft.usageAction === "set" && consumedTokens != null) {
@@ -1098,9 +1102,9 @@ export function ShareUserGrantsEditor({
         }
       }
     }
-    if (batchDraft.applyTokenLimit && batchDraft.tokenPeriod === "accountReset") {
-      for (const email of selectedEditableEmails) {
-        if (nextGrants[email]) nextGrants[email] = { ...nextGrants[email], accountQuotaCycle: batchCycle ?? accountCycle, accountResetCapability: accountCapability };
+    for (const email of selectedEditableEmails) {
+      if (nextGrants[email]?.policy.tokenPeriod === "accountReset") {
+        nextGrants[email] = { ...nextGrants[email], accountQuotaCycle: accountCycle, accountResetCapability: accountCapability };
       }
     }
     applyGrants(nextGrants);
@@ -1115,7 +1119,7 @@ export function ShareUserGrantsEditor({
             action: "set",
             targetTokens: consumedTokens,
             expectedGrantRevision: grant.revision,
-            expectedAccountCycle: period === "accountReset" ? batchCycle ?? accountCycle : undefined,
+            expectedAccountCycle: period === "accountReset" ? accountCycle : undefined,
             period: batchDraft.applyTokenLimit ? batchDraft.tokenPeriod : grant.policy.tokenPeriod,
             anchorAtMs: batchDraft.applyTokenLimit
               ? tokenPeriodAnchorAtMs
@@ -1126,7 +1130,7 @@ export function ShareUserGrantsEditor({
           nextEdits[email] = {
             action: "clear",
             expectedGrantRevision: grant.revision,
-            expectedAccountCycle: period === "accountReset" ? batchCycle ?? accountCycle : undefined,
+            expectedAccountCycle: period === "accountReset" ? accountCycle : undefined,
             period: batchDraft.applyTokenLimit ? batchDraft.tokenPeriod : grant.policy.tokenPeriod,
             anchorAtMs: batchDraft.applyTokenLimit
               ? tokenPeriodAnchorAtMs
@@ -1160,9 +1164,9 @@ export function ShareUserGrantsEditor({
   };
 
   const formatPreviewTokens = (value?: number | null) => value == null ? "—" : formatTokenMillions(value, locale);
-  const previewPanel = previewIntent && accountPreview ? <div role="status" className="mx-6 grid gap-1 rounded-xl bg-muted/40 px-3 py-2 text-xs">
+  const previewPanel = (preview?: AccountResetPreview) => preview ? <div role="status" className="mx-6 grid gap-1 rounded-xl bg-muted/40 px-3 py-2 text-xs">
     <p className="text-muted-foreground">{t("dashboard.userLimit.accountReset.preview")}</p>
-    {accountPreview.rows.map((row) => <div key={row.email} className="tabular-nums [overflow-wrap:anywhere]">
+    {preview.rows.map((row) => <div key={row.email} className="tabular-nums [overflow-wrap:anywhere]">
       <span className="font-medium text-foreground">{row.email}</span>
       {": "}{formatPreviewTokens(row.currentTokens)} → {formatPreviewTokens(row.expectedTokens)}
       {row.wouldExceed ? <span className="text-warning">{` · ${t("dashboard.userLimit.accountReset.exceeded")}`}</span> : null}
@@ -1209,6 +1213,7 @@ export function ShareUserGrantsEditor({
       </div>
       {freeAccess ? <p className="text-xs leading-relaxed text-muted-foreground">{t("dashboard.access.publicUsersNote")}</p> : null}
       {accountInUse || accountPreview?.diagnostics?.ledgerError ? accountStatus : null}
+      {!dialogOpen && previewPanel(scoped(retryPreview))}
 
       {grants.length ? (
         <ShareUserLimitsTable
@@ -1521,7 +1526,7 @@ export function ShareUserGrantsEditor({
                 </div>
                 {error ? <p role="alert" className="text-sm text-danger sm:col-span-2">{error}</p> : null}
               </Modal.Body>
-              {previewPanel}
+              {previewIntent && previewPanel(accountPreview)}
               <Modal.Footer>
                 <Button variant="outline" onClick={() => setGrantDraft(null)}>{t("common.cancel")}</Button>
                 <Button variant="primary" isDisabled={previewBusy || applying} aria-busy={applying || undefined} onClick={() => void save()}>
@@ -1754,7 +1759,7 @@ export function ShareUserGrantsEditor({
               </div>
               {error ? <p role="alert" className="text-sm text-danger sm:col-span-2">{error}</p> : null}
             </Modal.Body>
-            {previewPanel}
+            {previewIntent && previewPanel(accountPreview)}
             <Modal.Footer>
               <Button variant="outline" onClick={() => {
                 setBatchDraft(null);

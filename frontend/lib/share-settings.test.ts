@@ -13,7 +13,8 @@ import {
   routerShareMarketManagedEmails,
 } from "./share-settings";
 import { shareEnabledApps, shareProviderSupportedApps } from "./share-app";
-import type { ShareAppProvider, ShareUserGrant, ShareView } from "./types";
+import { rebaseShareDraft, sameAccountWindow } from "./share-settings-retry";
+import type { AccountQuotaCycle, ShareAppProvider, ShareUserGrant, ShareView } from "./types";
 
 function grant(
   email: string,
@@ -186,6 +187,81 @@ test("independent Share page sends explicit calibration separately from policy e
   assert.deepEqual(buildShareSettingsPatch(draft, share), {
     userUsageEdits: { "a@example.com": { action: "clear", expectedGrantRevision: 2 } },
   });
+});
+
+const accountCycle: AccountQuotaCycle = {
+  streamIncarnation: "stream", sourceRef: "account", sourceEpoch: 1, bucketId: "weekly",
+  cycleId: "first", cycleSequence: 1, cycleRevision: 4, startsAtMs: 1000, endsAtMs: 100000,
+  observedAtMs: 3000, eventId: "initial", basis: "upstreamWindow",
+};
+
+test("a reset keeps local limits, follows untouched fields and requires fresh usage confirmation", () => {
+  const email = "a@example.com";
+  const original = shareView({ [email]: grant(email, { revision: 2, accountQuotaCycle: accountCycle,
+    policy: { tokenLimit: 10, tokenPeriod: "accountReset", parallelLimit: 1 } }) });
+  const local = draftFromShare(original);
+  local.description = "my draft";
+  local.userGrants[email] = { ...local.userGrants[email], policy: { ...local.userGrants[email].policy, tokenLimit: 20 } };
+  local.userUsageEdits[email] = { action: "set", targetTokens: 9, expectedGrantRevision: 2,
+    period: "accountReset", expectedAccountCycle: accountCycle };
+  const remote = shareView({ [email]: grant(email, { revision: 3, accountQuotaCycle: accountCycle,
+    policy: { tokenLimit: 10, tokenPeriod: "accountReset", parallelLimit: 5 } }),
+    "new@example.com": grant("new@example.com") });
+  remote.parallelLimit = 7;
+  const cycle = { ...accountCycle, cycleId: "after-reset", cycleSequence: 2, cycleRevision: 1 };
+  const { draft, usageCleared } = rebaseShareDraft(draftFromShare(original), local, draftFromShare(remote), { cycle, conflict: true });
+  assert.equal(draft.description, "my draft");
+  assert.equal(draft.parallelLimit, 7);
+  assert.equal(draft.userGrants[email].policy.parallelLimit, 5);
+  assert.ok(draft.userGrants["new@example.com"]);
+  assert.ok(usageCleared);
+  assert.deepEqual(draft.userUsageEdits, {});
+  const patch = buildShareSettingsPatch(draft, remote);
+  assert.equal(patch.userGrantEdits?.[email].expectedRevision, 3);
+  assert.equal(patch.userGrantEdits?.[email].policy?.tokenLimit, 20);
+  assert.deepEqual(patch.expectedAccountCycle, cycle);
+  assert.equal(patch.userUsageEdits, undefined);
+  assert.equal(patch.parallelLimit, undefined);
+});
+
+test("retry follows grant revisions and binds a calibration to its own preview", () => {
+  const email = "b@example.com";
+  const a = grant("a@example.com", { accountQuotaCycle: accountCycle, policy: { tokenPeriod: "accountReset" } });
+  const original = shareView({ [a.email]: a, [email]: { ...a, email, revision: 2 } });
+  const draft = draftFromShare(original);
+  draft.userUsageEdits[email] = { action: "set", targetTokens: 15, expectedGrantRevision: 2,
+    period: "accountReset", expectedAccountCycle: accountCycle };
+  const cycle = { ...accountCycle, cycleRevision: 6, endsAtMs: 101000 };
+  const remote = shareView({ [a.email]: a, [email]: { ...a, email, revision: 3, accountQuotaCycle: cycle } });
+  const next = rebaseShareDraft(draftFromShare(original), draft, draftFromShare(remote));
+  const patch = buildShareSettingsPatch(next.draft, remote);
+  assert.equal(patch.userUsageEdits?.[email].targetTokens, 15);
+  assert.equal(patch.userUsageEdits?.[email].expectedGrantRevision, 3);
+  assert.deepEqual(patch.userUsageEdits?.[email].expectedAccountCycle, cycle);
+  assert.deepEqual(patch.expectedAccountCycle, cycle);
+  assert.ok(sameAccountWindow(cycle, { ...cycle, startsAtMs: 61000, endsAtMs: 161000 }));
+  assert.ok(!sameAccountWindow(cycle, { ...cycle, endsAtMs: 161001 }));
+  assert.ok(!sameAccountWindow(cycle, { ...cycle, endsAtMs: null }));
+  assert.ok(!sameAccountWindow(cycle, { ...cycle, sourceEpoch: 2 }));
+});
+
+test("a changed window cannot reuse a signed calibration or a staged opening balance", () => {
+  const email = "new@example.com";
+  const share = shareView({});
+  const local = draftFromShare(share);
+  local.userGrants[email] = grant(email, {
+    accountQuotaCycle: accountCycle,
+    policy: { tokenPeriod: "accountReset", valueQuota: { limitUsdMicros: "1000000", tariffPolicyId: "api-equivalent-v1" } },
+    quotaUnitConversion: { credential: "old", targetUsedPicos: "500" },
+  });
+  local.userValueUsageInitializations[email] = { windowId: "old", targetPicos: "500", reason: "opening" };
+  const reset = rebaseShareDraft(draftFromShare(share), local, draftFromShare(share), {
+    conflict: true, cycle: { ...accountCycle, sourceEpoch: 2 },
+  });
+  assert.equal(reset.draft.userGrants[email].policy.valueQuota?.limitUsdMicros, "1000000");
+  assert.equal(reset.draft.userGrants[email].quotaUnitConversion, undefined);
+  assert.deepEqual(reset.draft.userValueUsageInitializations, {});
+  assert.deepEqual(reset.reviewConversions, [email]);
 });
 
 test("Gemini requires a signed binding to connect and a signed candidate to edit", () => {

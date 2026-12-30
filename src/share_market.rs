@@ -14499,6 +14499,7 @@ pub(crate) async fn try_apply_dispatched_edit_via_ctl_unboxed(
                     Some(retryable),
                     current_config_revision,
                     current_share.as_ref(),
+                    false,
                 )
                 .await?;
             Ok(false)

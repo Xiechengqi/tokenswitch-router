@@ -283,10 +283,12 @@ export function changedShareSettings(next: ShareSettingsPatch, baseline: ShareSe
     return [[email, grant.quotaUnitConversion]];
   }));
   if (Object.keys(conversions).length) patch.userQuotaConversions = conversions;
-  if (Object.values(userGrantEdits).some((edit) => edit.policy?.tokenPeriod === "accountReset") ||
-      Object.values(activeUsageEdits).some((edit) => edit.expectedAccountCycle)) {
-    patch.expectedAccountCycle = Object.values(next.userGrants ?? {}).find((grant) => grant.active !== false && grant.policy.tokenPeriod === "accountReset")?.accountQuotaCycle;
-  }
+  // Bind the save to the preview of the edited grant, never an unrelated row.
+  const usageCycle = Object.values(activeUsageEdits).find((edit) => edit.expectedAccountCycle)?.expectedAccountCycle;
+  const policyCycle = Object.keys(userGrantEdits)
+    .filter((email) => userGrantEdits[email].policy?.tokenPeriod === "accountReset")
+    .map((email) => next.userGrants?.[email]?.accountQuotaCycle).find(Boolean);
+  if (usageCycle || policyCycle) patch.expectedAccountCycle = usageCycle ?? policyCycle;
   return patch;
 }
 
