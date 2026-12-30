@@ -16,6 +16,16 @@ import { targetReason, type QueueAction } from "./model-hub-share-queue";
 type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 const RANK = { ready: 0, cooling: 1, exhausted: 2, offline: 3, unavailable: 4 } as const;
 
+export function ModelHubOption({ checked, children, ...props }: React.ComponentProps<"button"> & { checked: boolean }) {
+  return <button type="button" role="checkbox" aria-checked={checked} {...props}
+    className="grid min-h-12 w-full grid-cols-[1.125rem_1rem_minmax(0,1fr)_auto] items-center gap-2.5 rounded-lg bg-white px-2 py-1.5 text-left transition-colors duration-150 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:bg-slate-50 motion-reduce:transition-none">
+    <span aria-hidden className={cn("grid size-[1.125rem] place-items-center rounded border", checked ? "border-sky-400 bg-sky-100 text-sky-800" : "border-slate-400 bg-white")}>
+      {checked ? <Check className="size-3" /> : null}
+    </span>
+    {children}
+  </button>;
+}
+
 export function ModelHubShareOptions({ options, selected, app, model, disabled = false, keepLast = false, onAction, locale, t }: {
   /** Every Share that serves this API, with its live state for this rule. */
   options: RouteTargetView[];
@@ -53,13 +63,9 @@ export function ModelHubShareOptions({ options, selected, app, model, disabled =
           const name = shareDisplayName(option.share, option.shareId);
           const locked = disabled || (on ? lastOne : full);
           return (
-            <button key={option.shareId} type="button" role="checkbox" aria-checked={on} disabled={locked}
+            <ModelHubOption key={option.shareId} checked={on} disabled={locked}
               title={on && lastOne ? t("gateway.queue.keepOne") : undefined}
-              onClick={() => onAction({ kind: on ? "remove_targets" : "append_targets", shareIds: [option.shareId] })}
-              className="grid min-h-12 w-full grid-cols-[1.125rem_1rem_minmax(0,1fr)_auto] items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors duration-150 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent">
-              <span aria-hidden className={cn("grid size-[1.125rem] place-items-center rounded border", on ? "border-sky-400 bg-sky-100 text-sky-800" : "border-slate-400 bg-white")}>
-                {on ? <Check className="size-3" /> : null}
-              </span>
+              onClick={() => onAction({ kind: on ? "remove_targets" : "append_targets", shareIds: [option.shareId] })}>
               {option.share ? <MarketProviderLogos source={option.share} size={16} /> : <span />}
               <span className="grid min-w-0">
                 <span className="truncate font-mono text-[13px] font-medium text-slate-900">{name}</span>
@@ -72,7 +78,7 @@ export function ModelHubShareOptions({ options, selected, app, model, disabled =
                   : daily ? t("gateway.quota.left", { amount: daily.amount, limit: daily.limit })
                     : meter ? `${meter.label} ${t("gateway.queue.left", { percent: meter.remaining })}` : ""}
               </span>
-            </button>
+            </ModelHubOption>
           );
         })}
         {!shown.length ? <p className="px-3 py-6 text-center text-xs text-slate-500">{t(options.length ? "modelHub.noSearchResults" : "modelHub.noEligibleShares")}</p> : null}

@@ -579,12 +579,12 @@ test("duplicate wildcard drafts remain visible and deletable instead of disappea
   assert.equal(validateModelRoutes([slot.passthrough!]), null);
 });
 
-test("queue limits mean six total targets, with no duplicate or implicit seventh target", () => {
-  const six = Array.from({ length: 6 }, (_, i) => `share-${i}`);
-  assert.equal(MAX_MODEL_ROUTE_TARGETS, 6);
-  const routes = replacePassthroughTargets([], "codex", six);
+test("queue limits mean 20 total targets, with no duplicate or implicit 21st target", () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `share-${i}`);
+  assert.equal(MAX_MODEL_ROUTE_TARGETS, 20);
+  const routes = replacePassthroughTargets([], "codex", ids);
   assert.equal(validateModelRoutes(routes), null);
-  for (const invalid of [[...six, "seventh"], ["one", "one"], ["one", " "]]) {
+  for (const invalid of [[...ids, "extra"], ["one", "one"], ["one", " "]]) {
     assert.equal(replacePassthroughTargets(routes, "codex", invalid), routes);
   }
   const full: DraftModelRoute[] = Array.from({ length: 100 }, (_, i) => ({
@@ -593,10 +593,10 @@ test("queue limits mean six total targets, with no duplicate or implicit seventh
   assert.equal(replacePassthroughTargets(full, "codex", ["two"]), full);
   const withWildcard = [...full.slice(1), routes[0]];
   assert.equal(replacePassthroughTargets(withWildcard, "codex", ["two"])[99].targetShareId, "two");
-  for (const [from, to] of [[-1, 0], [0, 7], [0.5, 1], [NaN, 0], [1, 1]]) {
-    assert.equal(moveModelRouteTarget(six, from, to), six);
+  for (const [from, to] of [[-1, 0], [0, 21], [0.5, 1], [NaN, 0], [1, 1]]) {
+    assert.equal(moveModelRouteTarget(ids, from, to), ids);
   }
-  assert.deepEqual(canonicalModelRoutes(routes)[0].candidates, six.slice(1));
+  assert.deepEqual(canonicalModelRoutes(routes)[0].candidates, ids.slice(1));
 });
 
 test("changing a primary removes it from backups, and validation catches duplicate and oversized backups", () => {
@@ -606,7 +606,7 @@ test("changing a primary removes it from backups, and validation catches duplica
   assert.deepEqual(modelRouteTargets(original[0]), ["a", "b", "c"]);
   assert.equal(validateModelRoutes([{ ...original[0], candidates: ["a"] }]), "duplicate_candidate");
   assert.equal(validateModelRoutes([{ ...original[0], candidates: ["b", " b "] }]), "duplicate_candidate");
-  assert.equal(validateModelRoutes([{ ...original[0], candidates: ["1", "2", "3", "4", "5", "6"] }]), "too_many_candidates");
+  assert.equal(validateModelRoutes([{ ...original[0], candidates: Array.from({ length: 20 }, (_, i) => String(i)) }]), "too_many_candidates");
 });
 
 test("backup eligibility drives attention and mine membership with protocol isolation", () => {
@@ -665,15 +665,16 @@ test("legacy routing responses retain strict per-protocol account and health mat
 
 test("Transfer batches preserve queue order, filter stale checks and enforce capacity atomically", () => {
   const selected = ["primary", "backup"];
-  const available = ["one", "two", "three", "four", "five"];
+  const extra = Array.from({ length: 14 }, (_, i) => `extra-${i}`);
+  const available = ["one", "two", "three", "four", ...extra, "five"];
   assert.deepEqual(modelRouteTransferSelection(available, ["two", "revoked", "one", "one"]), ["one", "two"]);
   assert.deepEqual(transferModelRouteTargets(selected, available, ["two", "one", "revoked"], "in"), ["primary", "backup", "one", "two"]);
   assert.equal(transferModelRouteTargets(selected, available, available, "in"), selected, "never silently truncate an over-capacity transfer");
   assert.equal(transferModelRouteTargets(selected, available, ["revoked", "primary"], "in"), selected);
-  const six = transferModelRouteTargets(selected, available, available.slice(0, 4), "in");
-  assert.equal(six.length, MAX_MODEL_ROUTE_TARGETS);
-  assert.deepEqual(transferModelRouteTargets(six, [], ["primary", "two", "revoked"], "out"), ["backup", "one", "three", "four"]);
-  assert.deepEqual(transferModelRouteTargets(six, [], six, "out"), []);
+  const full = transferModelRouteTargets(selected, available, available.slice(0, 18), "in");
+  assert.equal(full.length, MAX_MODEL_ROUTE_TARGETS);
+  assert.deepEqual(transferModelRouteTargets(full, [], ["primary", "two", "revoked"], "out"), ["backup", "one", "three", "four", ...extra]);
+  assert.deepEqual(transferModelRouteTargets(full, [], full, "out"), []);
   assert.deepEqual(transferModelRouteTargets(["revoked"], [], ["revoked"], "out"), [], "unavailable targets remain removable");
   assert.equal(transferModelRouteTargets(selected, available, [], "out"), selected);
   const filtered = ["two"];

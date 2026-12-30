@@ -82,17 +82,19 @@ pub(crate) fn occupies(c: &Connection, share: &str) -> Result<bool> {
     rented(c, share, "")
 }
 
-/// Asked for every request that has passed all other checks: while an account
-/// is rented out only the renter, on the rented Share, and the owner use it.
+/// For Share `s` and caller email `?2`. Keep single checks and gateway queues
+/// on the same policy, including other Shares on the rented account.
+pub(crate) const REFUSED_SQL: &str = "EXISTS(
+    SELECT 1 FROM share_daily_subscriptions r JOIN shares rented ON rented.share_id=r.share_id
+    WHERE r.whole=1 AND r.status='active'
+      AND (r.share_id=s.share_id OR (s.capacity_pool_id!='' AND rented.capacity_pool_id=s.capacity_pool_id))
+      AND NOT (r.share_id=s.share_id AND r.buyer_email=lower(?2))
+      AND lower(COALESCE(s.owner_email,''))!=lower(?2))";
+
 pub(crate) fn refused_tx(c: &Connection, share: &str, email: &str) -> Result<bool> {
     exists(
         c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions r
-            JOIN shares rented ON rented.share_id=r.share_id JOIN shares asked ON asked.share_id=?1
-            WHERE r.whole=1 AND r.status='active'
-              AND (r.share_id=?1 OR (asked.capacity_pool_id!='' AND rented.capacity_pool_id=asked.capacity_pool_id))
-              AND NOT (r.share_id=?1 AND r.buyer_email=lower(?2))
-              AND lower(COALESCE(asked.owner_email,''))!=lower(?2))",
+        &format!("SELECT EXISTS(SELECT 1 FROM shares s WHERE s.share_id=?1 AND {REFUSED_SQL})"),
         params![share, email],
     )
 }

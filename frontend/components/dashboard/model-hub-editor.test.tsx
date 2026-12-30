@@ -4,12 +4,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
 import { formatQuotaTime } from "@/lib/share-value-quota";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
-import { protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
+import { gatewayToolList, protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
 import type { ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
 import { OutletSentence, ResolveResult } from "./model-hub-destination";
 import { ModelHubRuleEditor } from "./model-hub-rule-editor";
 import { ModelHubShareOptions } from "./model-hub-share-options";
-import { ModelHubToolList, toolSummary } from "./model-hub-tool-list";
+import { ModelHubToolList, ModelHubToolOptions, toolSummary } from "./model-hub-tool-list";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 
 // Static markup only: no browser, screenshots or UI automation.
@@ -74,6 +74,25 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.doesNotMatch(html, />[^<]*p\*\*\*t@example.test/, "account identity stays in the tooltip");
     assert.equal([...html.matchAll(/data-model-route-target=/g)].length, 4);
     for (const button of html.matchAll(/<button\b[\s\S]*?<\/button>/g)) assert.doesNotMatch(button[0].slice(7), /<button\b/);
+  });
+
+  test(`${locale}: a full balanced queue keeps its handles, ranks and fallback hint`, () => {
+    const balanced = { ...rule, strategy: "balanced" as const,
+      candidates: ["b", "off", "gone", ...Array.from({ length: 16 }, (_, i) => `extra-${i}`)] };
+    const html = editor(balanced);
+    assert.equal([...html.matchAll(/data-model-route-target=/g)].length, 20);
+    for (const name of ["a-share", "b-share", "extra-15"]) {
+      assert.ok(html.includes(`aria-label="${t("gateway.queue.drag", { name })}"`));
+    }
+    assert.ok(html.includes(t("gateway.queue.toTop", { name: "extra-15" })));
+    assert.ok(html.includes(t("gateway.queue.position", { order: 20 })));
+    assert.ok(html.includes(t("gateway.queue.hintBalanced")) && html.includes(t("gateway.queue.hintFull", { max: 20 })));
+    assert.equal(html.split(t("gateway.queue.current")).length - 1, 1);
+    const folded = editor(balanced, { open: false });
+    assert.match(folded, /a-share[\s\S]*b-share[\s\S]*off-share/);
+    assert.ok(folded.includes(t("gateway.rule.totalShares", { count: 20 })));
+    assert.doesNotMatch(folded, /gone|extra-/);
+    assert.equal([...editor(balanced, { readOnly: true }).matchAll(/<button\b/g)].length, 1);
   });
 
   test(`${locale}: a deferred Share explains why another one goes first`, () => {
@@ -171,9 +190,29 @@ for (const locale of ["en", "zh-CN"] as const) {
     const box = (html: string, name: string) => [...html.matchAll(/<button\b[^>]*role="checkbox"[\s\S]*?<\/button>/g)].find(match => match[0].includes(name))![0];
     assert.match(box(render(["a"]), "a-share"), /aria-checked="true"/);
     assert.match(box(render(["a"], { keepLast: true }), "a-share"), /disabled=""/);
-    const full = render(["1", "2", "3", "4", "5", "a"]);
+    const full = render([...Array.from({ length: 19 }, (_, i) => String(i)), "a"]);
     assert.match(box(full, "b-share"), /disabled=""/, "a full queue takes no more");
     assert.doesNotMatch(box(full, "a-share"), /disabled=""/, "but its Shares can still be unticked");
+  });
+
+  test(`${locale}: the tool picker explains locked rules and shows recent requests for hidden tools`, () => {
+    const list = gatewayToolList([], ["default", "grok", "codex"], ["codex"]);
+    const requests = { grok: { count: 7, live: false } };
+    const html = renderToStaticMarkup(<ModelHubToolOptions options={list.options} requests={requests} onToggle={never} t={t} />);
+    const boxes = [...html.matchAll(/<button\b[^>]*role="checkbox"[\s\S]*?<\/button>/g)].map(match => match[0]);
+    assert.equal(boxes.length, 2);
+    assert.match(boxes[0], /aria-checked="false"[\s\S]*Grok/);
+    assert.ok(boxes[0].includes(t("gateway.tools.countTitle", { count: 7, minutes: 15 })));
+    assert.match(boxes[1], /aria-checked="true"[^>]*disabled=""[\s\S]*Codex/);
+    assert.ok(boxes[1].includes(t("gateway.tools.locked")));
+    const nav = (layers: typeof list.order) => renderToStaticMarkup(<ModelHubToolList layers={layers} value="default"
+      outlets={() => []} requests={requests} onSelect={never} onReorder={never} t={t} addTool={<button>{t("gateway.tools.add")}</button>} />);
+    assert.ok(nav([]).includes(t("gateway.tools.add")));
+    const shown = nav(list.order);
+    assert.ok(shown.indexOf(t("gateway.tools.default")) < shown.indexOf("Codex"));
+    assert.ok(!shown.includes(t("gateway.queue.drag", { name: t("gateway.tools.default") })));
+    assert.ok(shown.includes(t("gateway.queue.drag", { name: "Codex" })));
+    for (const button of shown.matchAll(/<button\b[\s\S]*?<\/button>/g)) assert.doesNotMatch(button[0].slice(7), /<button\b/);
   });
 
   test(`${locale}: every tool shows where it goes now and whose rules it uses`, () => {

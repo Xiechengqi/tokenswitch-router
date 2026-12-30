@@ -14,6 +14,13 @@ test("duplicate append fails atomically and move preserves explicit order", () =
   assert.deepEqual(moved.routes[0].candidates, ["a", "b"]);
   assert.deepEqual(moved.focus, { clientId: "r", shareId: "c", control: "target" });
 });
+test("moving a balanced target to the top changes fallback order and keeps the strategy", () => {
+  const routes = [{ ...saved[0], strategy: "balanced" as const }];
+  const moved = applyModelRouteCommand(routes, { kind: "move_target", clientId: "r", from: 2, to: 0 }, context);
+  assert.equal(moved.changed, true);
+  assert.deepEqual(moved.routes, [{ ...routes[0], targetShareId: "c", candidates: ["a", "b"] }]);
+});
+
 test("restore is fenced by revision and draft fingerprint", () => {
   const draft = saved.map(route => ({ ...route, requestedModel: "changed" }));
   const change = diffModelRoutes(saved, draft)[0];
@@ -67,10 +74,10 @@ test("model prefixes and temporary duplicate names remain editable; save validat
 });
 
 test("capacity rejects the entire batch and unavailable backups cannot be promoted", () => {
-  const many = Array.from({ length: 7 }, (_, index) => ({ ...shares[0], shareId: `s${index}` }));
-  const routes = [{ ...saved[0], targetShareId: "s0", candidates: ["s1", "s2", "s3", "s4"] }];
+  const many = Array.from({ length: 21 }, (_, index) => ({ ...shares[0], shareId: `s${index}` }));
+  const routes = [{ ...saved[0], targetShareId: "s0", candidates: many.slice(1, 19).map(s => s.shareId) }];
   const ctx = { ...context, eligibleShares: many, savedRoutes: routes };
-  assert.equal(applyModelRouteCommand(routes, { kind: "append_targets", clientId: "r", shareIds: ["s5", "s6"] }, ctx).routes, routes);
+  assert.equal(applyModelRouteCommand(routes, { kind: "append_targets", clientId: "r", shareIds: ["s19", "s20"] }, ctx).routes, routes);
   const unavailable = { ...context, eligibleShares: shares.filter(share => share.shareId !== "b") };
   assert.equal(applyModelRouteCommand(saved, { kind: "move_target", clientId: "r", from: 1, to: 0 }, unavailable).routes, saved);
 });

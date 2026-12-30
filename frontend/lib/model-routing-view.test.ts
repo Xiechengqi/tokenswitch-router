@@ -2,12 +2,39 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, type MessageKey, type MessageValues } from "./i18n";
 import { messages } from "./i18n-all";
-import type { DraftModelRoute } from "./model-routing";
+import { moveModelRouteTarget, supportedRoutingLayers, type DraftModelRoute } from "./model-routing";
 import {
   attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
-  requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, visibleLayerProtocols, type RoutingDraft,
+  gatewayToolList, requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
 import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
+
+test("gateway tools default to four on missing or corrupt preferences and accept an empty list", () => {
+  const supported = supportedRoutingLayers([]);
+  for (const value of [undefined, null, "codex", {}, ["pi", 1]]) {
+    assert.deepEqual(gatewayToolList(value, supported, []).order, ["claude-code", "codex", "grok", "agy"]);
+  }
+  assert.deepEqual(gatewayToolList([], supported, []).order, []);
+  const list = gatewayToolList(["pi", "unknown", "default", "pi", "workbuddy", "codex"], supported, []);
+  assert.deepEqual(list.order, ["pi", "codex"]);
+  assert.deepEqual(list.options.map(o => o.key), ["claude-code", "codex", "grok", "agy", "opencode", "pi"]);
+  assert.deepEqual(list.options.filter(o => o.checked).map(o => o.key), ["codex", "pi"]);
+});
+
+test("tools with rules stay checked, other tools can be hidden, appended and reordered", () => {
+  const supported = supportedRoutingLayers([{ agentKey: "workbuddy" }]);
+  const own = ["pi", "grok", "workbuddy"] as const;
+  const list = gatewayToolList(["pi", "codex"], supported, own);
+  assert.deepEqual(list.order, ["pi", "codex", "grok", "workbuddy"]);
+  assert.deepEqual(list.options.filter(o => o.locked && o.checked).map(o => o.key), ["grok", "pi", "workbuddy"]);
+  assert.equal(toggleGatewayTool(list, "pi"), list.order);
+  assert.equal(toggleGatewayTool(list, "freehand"), list.order);
+  const hidden = gatewayToolList(toggleGatewayTool(list, "codex"), supported, own);
+  assert.deepEqual(hidden.order, ["pi", "grok", "workbuddy"]);
+  const added = toggleGatewayTool(hidden, "codex");
+  assert.deepEqual(added, ["pi", "grok", "workbuddy", "codex"]);
+  assert.deepEqual(gatewayToolList(moveModelRouteTarget(added, 2, 0), supported, own).order, ["workbuddy", "pi", "grok", "codex"]);
+});
 
 const share = (shareId: string, extra: Partial<UserModelRoutingShare> = {}): UserModelRoutingShare => ({
   shareId, shareName: shareId, subdomain: shareId, directApiUrl: "", access: "owner", freeAccess: false, isOnline: true, apps: ["codex"], ...extra,

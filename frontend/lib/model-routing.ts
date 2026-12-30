@@ -27,7 +27,7 @@ import { modelHealthPresentation, shareAccountHealthPresentation } from "@/lib/s
 import type { ShareProviderStatusPanelView } from "@/components/dashboard/share-provider-status-panel";
 
 export const MAX_USER_MODEL_ROUTES = 100;
-export const MAX_MODEL_ROUTE_CANDIDATES = 5;
+export const MAX_MODEL_ROUTE_CANDIDATES = 19;
 export const MAX_MODEL_ROUTE_TARGETS = MAX_MODEL_ROUTE_CANDIDATES + 1;
 /**
  * Reserved `requestedModel` value meaning "every model for this app".
@@ -58,7 +58,7 @@ export function modelRouteTargets(route?: UserModelRouteInput | null): string[] 
   return route ? [route.targetShareId, ...(route.candidates || [])].filter(Boolean) : [];
 }
 
-export function moveModelRouteTarget(ids: string[], from: number, to: number): string[] {
+export function moveModelRouteTarget<T extends string>(ids: T[], from: number, to: number): T[] {
   if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < 0
     || from >= ids.length || to >= ids.length || from === to) return ids;
   const next = [...ids];

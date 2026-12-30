@@ -5,7 +5,8 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getUserModelRouting, replaceUserModelRouting } from "@/lib/api";
 import type { MessageKey } from "@/lib/i18n";
 import {
-  AGENT_DISPLAY_NAMES, DEFAULT_MODEL_ROUTING_LAYER, isAgentKey, modelRoutingErrorMessageKey, preferredModelRoutingApp,
+  AGENT_DISPLAY_NAMES, DEFAULT_MODEL_ROUTING_LAYER, MAX_MODEL_ROUTE_CANDIDATES, MAX_MODEL_ROUTE_TARGETS,
+  isAgentKey, modelRoutingErrorMessageKey, preferredModelRoutingApp,
   type DraftAgentLayer, type DraftModelRoute, type ModelRouteCommand, type ModelRouteCommandResult, type ModelRoutingLayer,
 } from "@/lib/model-routing";
 import { ModelRoutingSession, routingDraftIsDirty } from "@/lib/model-routing-session";
@@ -149,13 +150,14 @@ export function useModelRoutingController(active: boolean, viewerKey: string): M
   }) : "";
   const validationLayer = state.agentLayers && state.validationLayer && state.validationLayer !== DEFAULT_MODEL_ROUTING_LAYER
     ? state.validationLayer : null;
-  const validationMessage = state.validation ? t(validationKeys[state.validation]) : "";
+  const limits = { max: MAX_MODEL_ROUTE_TARGETS, backups: MAX_MODEL_ROUTE_CANDIDATES };
+  const validationMessage = state.validation ? t(validationKeys[state.validation], limits) : "";
   return {
     ...state,
     actorKey: JSON.stringify([viewerKey, loginContext]),
     error: translatedError || state.error || (validationMessage && validationLayer
       ? t("modelHub.agent.validation.inLayer", { layer: AGENT_DISPLAY_NAMES[validationLayer], message: validationMessage }) : validationMessage)
-      || (state.commandError ? t(`modelHub.command.${state.commandError}` as MessageKey) : ""),
+      || (state.commandError ? t(`modelHub.command.${state.commandError}` as MessageKey, limits) : ""),
     dirty: routingDraftIsDirty(state),
     load: async () => { await session.load(); },
     discardChanges: () => session.load(true),

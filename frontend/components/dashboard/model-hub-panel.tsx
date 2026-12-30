@@ -19,15 +19,16 @@ import {
 import { routingDrafts } from "@/lib/model-routing-session";
 import { routeShareTraffic, trafficEnded } from "@/lib/model-routing-traffic";
 import {
-  copyRulesForLayer, findRuleLayer, firstRoutingProblem, protocolOutlet, requestHadFailure, requestTool, requestedModelSuggestions,
-  routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets, visibleLayerProtocols,
+  DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, findRuleLayer, firstRoutingProblem, gatewayToolList, protocolOutlet, requestHadFailure,
+  requestTool, requestedModelSuggestions, routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets,
+  toggleGatewayTool, visibleLayerProtocols,
   type RoutingDraft, type RoutingEdit,
 } from "@/lib/model-routing-view";
 import type { ModelRoutingApp } from "@/lib/types";
 import { useModelRoutingTraffic } from "@/lib/use-model-routing-traffic";
 import { usePersistentState } from "@/lib/use-persistent-state";
 import { cn } from "@/lib/utils";
-import { ModelHubAddShare } from "./model-hub-add-share";
+import { ModelHubAddMenu, ModelHubAddShare } from "./model-hub-add-share";
 import { ModelHubConnectDrawer } from "./model-hub-connect-drawer";
 import type { ModelRoutingController } from "./model-hub-controller";
 import { OutletSentence } from "./model-hub-destination";
@@ -36,7 +37,7 @@ import { ModelHubRuleEditor, modelRouteEditorId } from "./model-hub-rule-editor"
 import { ModelHubSaveBar } from "./model-hub-save-bar";
 import { type QueueAction } from "./model-hub-share-queue";
 import { ModelHubTestDrawer } from "./model-hub-test-drawer";
-import { ModelHubLayerLogo, ModelHubToolList, modelHubLayerName, type ToolRequestStats } from "./model-hub-tool-list";
+import { ModelHubLayerLogo, ModelHubToolList, ModelHubToolOptions, modelHubLayerName, type ToolRequestStats } from "./model-hub-tool-list";
 
 type View = "routes" | "requests";
 const PROTOCOL_KEYS: Record<ModelRoutingProtocol, MessageKey> = {
@@ -77,6 +78,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   const [view, showView] = useGatewayView();
   const [savedProtocol, setSavedProtocol] = usePersistentState<ModelRoutingProtocol | null>("tokenswitch_router_model_hub_protocol_v1", null);
   const [savedLayer, setSavedLayer] = usePersistentState<ModelRoutingLayer>("tokenswitch_router_model_hub_layer_v1", DEFAULT_MODEL_ROUTING_LAYER);
+  const [toolKeys, setToolKeys, toolsReady] = usePersistentState("tokenswitch_router_model_hub_tools_v1", DEFAULT_GATEWAY_TOOLS);
   /** Phones show either the tool list or one tool. */
   const [detail, setDetail] = React.useState(false);
   const [openRules, setOpenRules] = React.useState<Record<string, boolean>>({});
@@ -96,6 +98,8 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   // page is the default rules alone.
   const layered = !!agentLayers && !!profile?.agentLayers;
   const layers = React.useMemo<ModelRoutingLayer[]>(() => layered ? supportedRoutingLayers(agentLayers) : [DEFAULT_MODEL_ROUTING_LAYER], [layered, agentLayers]);
+  const tools = gatewayToolList(toolKeys, layers, [...(saved.agentLayers || []), ...(agentLayers || [])]
+    .filter(item => item.routes.length).map(item => item.agentKey));
   const layer = isModelRoutingLayer(savedLayer) && layers.includes(savedLayer) ? savedLayer : DEFAULT_MODEL_ROUTING_LAYER;
   const agentKey = layer === DEFAULT_MODEL_ROUTING_LAYER ? null : layer;
   const protocols = visibleLayerProtocols(draft, layer);
@@ -123,6 +127,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
     }
     return stats;
   }, [events]);
+  const toolRequests = trafficStatus === "ready" ? requestStats : {};
   const troubled = React.useMemo(() => events.filter(requestHadFailure).length, [events]);
 
   const busy = controller.busy || controller.loading;
@@ -383,7 +388,15 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
         }} locale={locale} t={t} />
         : <div className={cn("grid min-w-0 rounded-xl border border-slate-200 bg-white shadow-sm", layers.length > 1 && "md:grid-cols-[17rem_minmax(0,1fr)] xl:grid-cols-[19rem_minmax(0,1fr)]")}>
           {layers.length > 1 ? <div className={cn("min-w-0 border-slate-200 md:border-r", detail && "max-md:hidden")}>
-            <ModelHubToolList layers={layers} value={layer} outlets={outlets} requests={trafficStatus === "ready" ? requestStats : {}} onSelect={selectTool} t={t} />
+            {toolsReady ? <ModelHubToolList layers={tools.order} value={layer} outlets={outlets} requests={toolRequests}
+              onSelect={selectTool} onReorder={setToolKeys} t={t}
+              addTool={<ModelHubAddMenu label={t("gateway.tools.add")} title={t("gateway.tools.addTitle")}>
+                <ModelHubToolOptions options={tools.options} requests={toolRequests} t={t} onToggle={key => {
+                  const next = toggleGatewayTool(tools, key);
+                  setToolKeys(next);
+                  if (key === layer && !next.includes(key)) setSavedLayer(DEFAULT_MODEL_ROUTING_LAYER);
+                }} />
+              </ModelHubAddMenu>} /> : null}
           </div> : null}
           {editor}
         </div>}

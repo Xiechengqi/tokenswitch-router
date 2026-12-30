@@ -32638,7 +32638,7 @@ const MAX_USER_MODEL_ROUTES: usize = 100;
 const MAX_USER_MODEL_ROUTE_EVENTS_PER_USER: usize = 100;
 /// Cap on failover candidates per route (after the primary target). Keeps the
 /// retry loop bounded and the UI list manageable.
-pub(crate) const MAX_USER_MODEL_ROUTE_CANDIDATES: usize = 5;
+pub(crate) const MAX_USER_MODEL_ROUTE_CANDIDATES: usize = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModelRouteTargetAccess {
@@ -33545,9 +33545,6 @@ fn unless_rented(
     Ok(access)
 }
 
-/// Loads the ordered failover candidates for one route, each live-validated
-/// against the current Share snapshot. Retain ineligible entries and their
-/// original priority so diagnostics never invent positions after filtering.
 fn read_model_routing_revision(conn: &Connection, user_id: &str) -> Result<u64, AppError> {
     Ok(conn
         .query_row(
@@ -33794,19 +33791,22 @@ fn read_route_target_by_id(
     .map_err(|e| AppError::Internal(format!("read model route target failed: {e}")))
 }
 
+/// Read all backups and rental restrictions together. Retain ineligible
+/// targets at their saved positions for diagnostics and restricted keys.
 fn load_route_candidates(
     conn: &Connection,
     route_id: &str,
     email: &str,
     app_type: &str,
 ) -> Result<Vec<RouteCandidate>, AppError> {
+    use crate::share_daily::whole::REFUSED_SQL;
     let mut statement = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT c.target_share_id,
                     s.share_id IS NOT NULL,
                     COALESCE(s.subdomain, ''),
                     s.owner_email,
-                    COALESCE(s.user_grants_json, '{}'),
+                    COALESCE(s.user_grants_json, '{{}}'),
                     COALESCE(s.free_access, 0),
                     COALESCE(s.enabled_claude, 0),
                     COALESCE(s.enabled_codex, 0),
@@ -33817,27 +33817,32 @@ fn load_route_candidates(
                     ),
                     EXISTS (SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id
                             WHERE b.share_id=c.target_share_id AND b.released_ms IS NULL AND u.email_normalized=?2),
-                    c.priority
+                    c.priority, {REFUSED_SQL}
              FROM user_model_route_candidates c
              LEFT JOIN shares s ON s.share_id = c.target_share_id
              WHERE c.route_id = ?1
-             ORDER BY c.priority ASC",
-        )
+             ORDER BY c.priority ASC"
+        ))
         .map_err(|e| AppError::Internal(format!("prepare route candidates failed: {e}")))?;
     let rows = statement
         .query_map(params![route_id, email, app_type], |row| {
             let target_share_id = row.get::<_, String>(0)?;
             let target = read_model_route_target(row, 1)?;
-            Ok((target_share_id, target, row.get::<_, usize>(11)?))
+            Ok((
+                target_share_id,
+                target,
+                row.get::<_, usize>(11)?,
+                row.get::<_, bool>(12)?,
+            ))
         })
         .map_err(|e| AppError::Internal(format!("query route candidates failed: {e}")))?;
     let mut candidates = Vec::new();
     for row in rows {
-        let (target_share_id, target, priority) =
+        let (target_share_id, target, priority, rented) =
             row.map_err(|e| AppError::Internal(format!("read route candidates failed: {e}")))?;
         let access = classify_model_route_target(target, email, app_type);
-        let (subdomain, unavailable) = match unless_rented(conn, access, &target_share_id, email)? {
-            ModelRouteTargetAccess::Eligible { subdomain } => (subdomain, None),
+        let (subdomain, unavailable) = match access {
+            ModelRouteTargetAccess::Eligible { subdomain } if !rented => (subdomain, None),
             ModelRouteTargetAccess::Missing => {
                 (String::new(), Some(ModelRoutePrimaryUnavailable::Missing))
             }
@@ -33845,7 +33850,7 @@ fn load_route_candidates(
                 String::new(),
                 Some(ModelRoutePrimaryUnavailable::AppUnavailable),
             ),
-            ModelRouteTargetAccess::Unauthorized => (
+            ModelRouteTargetAccess::Unauthorized | ModelRouteTargetAccess::Eligible { .. } => (
                 String::new(),
                 Some(ModelRoutePrimaryUnavailable::Unauthorized),
             ),
@@ -36940,6 +36945,132 @@ pub(crate) mod tests {
         assert_eq!(literal.target_share_id, "share-wild-c");
         assert!(literal.matched_wildcard);
 
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn twenty_model_route_targets_round_trip_and_match_individual_access_checks() {
+        let (store, config) = setup_store("model-route-twenty").await;
+        let email = "owner@example.com";
+        insert_installation(&store, "queue").await;
+        let ids: Vec<_> = (0..=20).rev().map(|i| format!("queue-{i}")).collect();
+        for id in &ids {
+            insert_share(&store, "queue", id, id, "active").await;
+        }
+        let mut route = UserModelRouteInput {
+            app_type: "codex".into(),
+            requested_model: "model".into(),
+            strategy: Default::default(),
+            target_share_id: ids[0].clone(),
+            candidates: ids[1..20].to_vec(),
+        };
+        let online = HashSet::new();
+        store
+            .replace_user_model_routing(&config, email, 0, vec![route.clone()], &online)
+            .await
+            .unwrap();
+        route.candidates.push(ids[20].clone());
+        let error = store
+            .replace_user_model_routing(&config, email, 1, vec![route], &online)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AppError::BadRequest(message) if message.contains("19 failover candidates"))
+        );
+        let saved = store
+            .get_user_model_routing(&config, email, &online)
+            .await
+            .unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.test_capabilities.max_attempts, 20);
+        assert_eq!(saved.test_capabilities.total_timeout_ms, 30_000);
+        assert_eq!(saved.routes[0].target_share_id, ids[0]);
+        assert_eq!(saved.routes[0].candidates, ids[1..20]);
+
+        let mut key = store.probe_actor(email).await.unwrap().unwrap();
+        key.share_ids = ids[1..5].to_vec();
+        {
+            let conn = store.conn.lock().await;
+            conn.execute_batch(
+                "DELETE FROM shares WHERE share_id='queue-19';
+                 UPDATE shares SET owner_email='other@example.com' WHERE share_id='queue-18';
+                 UPDATE shares SET enabled_codex=0 WHERE share_id='queue-17';
+                 UPDATE shares SET owner_email='other@example.com',free_access=1,capacity_pool_id='queue-15'
+                     WHERE share_id IN ('queue-16','queue-15');
+                 INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+                     app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms,whole)
+                     VALUES('offer','queue-15','queue','seller','other@example.com','codex','openai',10,5,1,'closed',1,1,1);
+                 INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+                     buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms,whole)
+                     VALUES('sub','paid','offer','queue-15','queue','buyer','owner@example.com','seller','grant','active',1,1,1);",
+            ).unwrap();
+        }
+        let names = async |key: &UserApiTokenPrincipal| {
+            store
+                .list_agent_model_names(&key.user_id, email, "codex", None, Some(key))
+                .await
+                .unwrap()
+        };
+        assert!(
+            names(&key).await.is_empty(),
+            "all allowed targets are unavailable"
+        );
+        key.share_ids.push(ids[5].clone());
+        assert_eq!(names(&key).await, ["model"]);
+        let resolved = store
+            .resolve_agent_model_route(
+                &key.user_id,
+                email,
+                "codex",
+                "model",
+                None,
+                None,
+                Some(&key),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.target_share_id, ids[0]);
+        assert_eq!(resolved.candidates.len(), 19);
+        let conn = store.conn.lock().await;
+        // Exercise the batch reader with 20 backups too, independently of the write limit.
+        conn.execute("INSERT INTO user_model_route_candidates (id,route_id,target_share_id,priority,created_at,updated_at)
+            SELECT 'extra',id,?2,20,created_at,updated_at FROM user_model_routes WHERE id=?1",
+            params![resolved.route_id, ids[20]]).unwrap();
+        let batch = load_route_candidates(&conn, &resolved.route_id, email, "codex").unwrap();
+        assert_eq!(batch.len(), 20);
+        assert_eq!(batch[..19], resolved.candidates);
+        for (i, target) in batch.iter().enumerate() {
+            let id = &ids[i + 1];
+            let access = inspect_model_route_target(&conn, email, id, "codex").unwrap();
+            let (domain, reason) = match access {
+                ModelRouteTargetAccess::Eligible { subdomain } => (subdomain, None),
+                ModelRouteTargetAccess::Missing => {
+                    (String::new(), Some(ModelRoutePrimaryUnavailable::Missing))
+                }
+                ModelRouteTargetAccess::AppUnavailable => (
+                    String::new(),
+                    Some(ModelRoutePrimaryUnavailable::AppUnavailable),
+                ),
+                ModelRouteTargetAccess::Unauthorized => (
+                    String::new(),
+                    Some(ModelRoutePrimaryUnavailable::Unauthorized),
+                ),
+            };
+            assert_eq!(&target.target_share_id, id);
+            assert_eq!(target.priority, i + 1);
+            assert_eq!(target.subdomain, domain);
+            assert_eq!(target.unavailable, reason);
+        }
+        assert_eq!(
+            batch
+                .iter()
+                .filter(|c| key.allows(&c.target_share_id) && c.unavailable.is_none())
+                .map(|c| c.priority)
+                .collect::<Vec<_>>(),
+            [5]
+        );
+        drop(conn);
         let _ = std::fs::remove_file(&config.database.path);
     }
 
