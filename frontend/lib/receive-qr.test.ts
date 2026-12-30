@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import * as jsqr from "jsqr";
+import jsQR from "jsqr";
 import { plainAmount } from "./market-vouchers";
 import { qrByteCapacity } from "./qr-code";
 import { qrRgba, receiveQrKind } from "./receive-qr";
 
-type Decode = typeof jsqr.default;
-const decode = (typeof jsqr.default === "function" ? jsqr.default : (jsqr.default as { default: Decode }).default) as Decode;
+// Node may hand over the whole CommonJS module as the default export.
+const decode = (jsQR as unknown as { default?: typeof jsQR }).default ?? jsQR;
 
 test("a receive code is told apart by its content", () => {
   assert.equal(receiveQrKind("https://qr.alipay.com/fkx000000000000"), "alipay");
