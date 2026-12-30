@@ -96,6 +96,13 @@ fn online_copy_includes_committed_wal_pages_and_generated_columns_during_a_write
     assert!(Backups::new(&config, 900).due(600 + 24 * HOUR).unwrap());
 }
 
+fn migration_version(db: &crate::db::Connection) -> i64 {
+    db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
 fn rewind_supplier_prices(db: &crate::db::Connection) {
     db.execute_batch(
         "DROP TABLE supplier_price_state;
@@ -116,6 +123,7 @@ fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() 
         crate::schema::apply_with_hook(&db, || b.before_migration(10)).unwrap();
         assert!(!b.dir.exists());
     }
+    let latest = migration_version(&db);
     rewind_supplier_prices(&db);
     crate::schema::apply_with_hook(&db, || b.before_migration(20)).unwrap();
     let files = b.view().unwrap().files;
@@ -138,12 +146,7 @@ fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() 
             .unwrap(),
         230
     );
-    assert_eq!(
-        db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        231
-    );
+    assert_eq!(migration_version(&db), latest);
 }
 
 #[test]
@@ -338,6 +341,7 @@ fn never_follows_backup_symlinks_and_migration_continues_after_failure() {
     use std::os::unix::fs::symlink;
     let (_dir, config) = fixture();
     let db = database_at(&config.database.path).unwrap();
+    let latest = migration_version(&db);
     rewind_supplier_prices(&db);
     let b = Backups::new(&config, 0);
     let other = config.data_dir.join("outside");
@@ -346,19 +350,16 @@ fn never_follows_backup_symlinks_and_migration_continues_after_failure() {
     crate::schema::apply_with_hook(&db, || b.before_migration(100)).unwrap();
     assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
     assert!(b.view().is_err());
-    assert_eq!(
-        db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        231
-    );
+    let version = migration_version(&db);
+    assert_eq!(version, latest);
     fs::remove_file(&b.dir).unwrap();
     fs::create_dir(&b.dir).unwrap();
     let victim = other.join("keep");
     fs::write(&victim, "intact").unwrap();
+    let daily = format!("19700101T000000Z-daily-{version:04}.db.zst");
     for name in [
         "status.json",
-        "19700101T000000Z-daily-0230.db.zst",
+        &daily,
         ".router-backup-00000000-0000-0000-0000-000000000000.db",
     ] {
         symlink(&victim, b.dir.join(name)).unwrap();
