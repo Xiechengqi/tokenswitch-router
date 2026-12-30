@@ -3670,23 +3670,12 @@ impl AppStore {
                 "unsupported protocolEpoch; expected {PROTOCOL_EPOCH}"
             )));
         }
-        validate_installation_upgrade_task_report(&input.payload)?;
+        let failure_json = validate_installation_upgrade_task_report(&input.payload)?;
         let logs_json = serde_json::to_string(&input.payload.logs).map_err(|error| {
             AppError::Internal(format!(
                 "serialize installation upgrade task logs failed: {error}"
             ))
         })?;
-        let failure_json = input
-            .payload
-            .failure
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "serialize installation upgrade failure failed: {error}"
-                ))
-            })?;
         let now = Utc::now().to_rfc3339();
         let client_reported_at_ms = input.timestamp_ms;
         let conn = self.conn.lock().await;
@@ -6879,9 +6868,28 @@ impl AppStore {
                 "decode installation upgrade task logs failed: {error}"
             ))
         })?;
+        let reference_at = DateTime::parse_from_rfc3339(&row.6)
+            .or_else(|_| DateTime::parse_from_rfc3339(&row.7))
+            .map(|value| value.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        // Only the view changes. Keep original diagnostics for the rollout
+        // guard, and never let a pre-upgrade "no update" hide a new failure.
+        let recovered = row.1 == "failed"
+            && get_installation(&conn, installation_id)?.is_some_and(|client| {
+                client
+                    .app_commit_id
+                    .as_deref()
+                    .zip(row.3.as_deref())
+                    .is_some_and(|(running, target)| upgrade_commits_match(running, target))
+                    || (client.update_available == Some(false)
+                        && client
+                            .status_reported_at
+                            .is_some_and(|at| at >= reference_at))
+            });
         let failure = row
             .8
             .as_deref()
+            .filter(|_| row.1 == "failed" && !recovered)
             .map(serde_json::from_str)
             .transpose()
             .map_err(|error| {
@@ -6889,10 +6897,6 @@ impl AppStore {
                     "decode installation upgrade failure failed: {error}"
                 ))
             })?;
-        let reference_at = DateTime::parse_from_rfc3339(&row.6)
-            .or_else(|_| DateTime::parse_from_rfc3339(&row.7))
-            .map(|value| value.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
         let age_secs = Utc::now()
             .signed_duration_since(reference_at)
             .num_seconds()
@@ -6908,8 +6912,8 @@ impl AppStore {
         };
         Ok(UpgradeInstallationStatusResponse {
             task_id: row.0,
-            status: row.1,
-            restart_pending: row.2 != 0,
+            status: if recovered { "success".into() } else { row.1 },
+            restart_pending: !recovered && row.2 != 0,
             target_commit_id: row.3,
             failure,
             logs,
@@ -6941,7 +6945,7 @@ impl AppStore {
         expected_task_id: &str,
         payload: InstallationUpgradeTaskReportPayload,
     ) -> Result<(), AppError> {
-        validate_installation_upgrade_task_report(&payload)?;
+        let failure_json = validate_installation_upgrade_task_report(&payload)?;
         let expected_task_id = expected_task_id.trim();
         if expected_task_id.is_empty() || expected_task_id.len() > 128 {
             return Err(AppError::BadRequest(
@@ -6958,16 +6962,6 @@ impl AppStore {
                 "serialize reconciled installation upgrade logs failed: {error}"
             ))
         })?;
-        let failure_json = payload
-            .failure
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "serialize reconciled installation upgrade failure failed: {error}"
-                ))
-            })?;
         let client_reported_at_ms = DateTime::parse_from_rfc3339(payload.updated_at.trim())
             .map_err(|_| {
                 AppError::BadRequest(
@@ -23905,7 +23899,7 @@ fn installation_upgrade_view(installation: &Installation) -> Option<Installation
 
 pub(crate) fn validate_installation_upgrade_task_report(
     payload: &InstallationUpgradeTaskReportPayload,
-) -> Result<(), AppError> {
+) -> Result<Option<String>, AppError> {
     let task_id = payload.task_id.trim();
     if task_id.is_empty() || task_id.len() > 128 {
         return Err(AppError::BadRequest(
@@ -23926,9 +23920,14 @@ pub(crate) fn validate_installation_upgrade_task_report(
             "installation upgrade target commit is invalid".into(),
         ));
     }
-    if let Some(failure) = payload.failure.as_ref() {
-        if payload.status != "failed"
-            || failure.failure_code.trim().is_empty()
+    // Old Clients can sign a recovered status with the previous diagnostic.
+    // Keep the original payload intact for verification and the wire size cap.
+    let failure = payload
+        .failure
+        .as_ref()
+        .filter(|_| payload.status == "failed");
+    if let Some(failure) = failure {
+        if failure.failure_code.trim().is_empty()
             || failure.failure_code.len() > 128
             || !failure
                 .failure_code
@@ -23981,7 +23980,14 @@ pub(crate) fn validate_installation_upgrade_task_report(
             "installation upgrade task report is too large".into(),
         ));
     }
-    Ok(())
+    failure
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| {
+            AppError::Internal(format!(
+                "serialize installation upgrade failure failed: {error}"
+            ))
+        })
 }
 
 fn upgrade_commits_match(left: &str, right: &str) -> bool {
@@ -49637,6 +49643,86 @@ pub(crate) mod tests {
             ))
         );
 
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn recovered_upgrade_accepts_a_signed_stale_diagnostic_and_clears_storage() {
+        let (store, config) = setup_store("upgrade-task-recovered").await;
+        let id = "inst-recovered-upgrade";
+        let key = insert_signed_installation(&store, id).await;
+        let mut payload = upgrade_task_report_payload("same-task", "failed", "error", "timeout");
+        payload.failure = Some(upgrade_failure("bad code", "startup", "timeout"));
+        assert!(matches!(
+            validate_installation_upgrade_task_report(&payload),
+            Err(AppError::BadRequest(_))
+        ));
+        payload.failure = Some(upgrade_failure("startup_stalled", "startup", "timeout"));
+        let start = Utc::now().timestamp_millis();
+        for (status, delta, nonce) in [
+            ("failed", 0, "upgrade-original-failed"),
+            ("success", 1, "upgrade-recovered-success"),
+        ] {
+            payload.status = status.into();
+            store
+                .report_installation_upgrade_task(signed_upgrade_task_report_request_at(
+                    &key,
+                    id,
+                    payload.clone(),
+                    nonce,
+                    start + delta,
+                ))
+                .await
+                .unwrap();
+            let result = store
+                .installation_upgrade_status_for_owner(id, Some("same-task"), "owner@example.com")
+                .await
+                .unwrap();
+            assert_eq!(result.status, status);
+            assert_eq!(result.failure.is_some(), status == "failed");
+        }
+        let cleared:bool=store.conn.lock().await.query_row(
+            "SELECT failure_json IS NULL FROM installation_upgrade_tasks WHERE installation_id=?1 AND task_id='same-task'",
+            params![id],|r|r.get(0)).unwrap();
+        assert!(cleared);
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn upgrade_view_recovers_from_reported_commit_or_later_no_update() {
+        let (store, config) = setup_store("upgrade-view-recovery").await;
+        let id = "inst-upgrade-view";
+        insert_installation(&store, id).await;
+        store
+            .record_installation_upgrade_started(id, "manual", "owner@example.com", true)
+            .await
+            .unwrap();
+        let mut failed = upgrade_task_report_payload("manual", "failed", "error", "timeout");
+        failed.failure = Some(upgrade_failure(
+            "health_check_timeout",
+            "startup",
+            "timeout",
+        ));
+        store
+            .reconcile_installation_upgrade_status_from_client(id, "manual", failed)
+            .await
+            .unwrap();
+        for (commit, available, age, expected) in [
+            ("aaaaaaa", false, -60, "failed"),
+            ("AABBCCD", true, 1, "success"),
+            ("bbbbbbb", true, 2, "failed"),
+            ("bbbbbbb", false, 3, "success"),
+        ] {
+            store.conn.lock().await.execute("UPDATE installations SET app_commit_id=?1,update_available=?2,status_reported_at=?3 WHERE id=?4",
+                params![commit,i64::from(available),(Utc::now()+Duration::seconds(age)).to_rfc3339(),id]).unwrap();
+            let view = store
+                .installation_upgrade_status_for_owner(id, Some("manual"), "owner@example.com")
+                .await
+                .unwrap();
+            assert_eq!(view.status, expected);
+            assert_eq!(view.failure.is_some(), expected == "failed");
+            assert!(!view.restart_pending);
+        }
         let _ = std::fs::remove_file(&config.database.path);
     }
 

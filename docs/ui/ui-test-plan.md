@@ -714,7 +714,8 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | D-07 | 配置被拒绝 | 观察 | 明确的拒绝 toast,而非静默 |
 | D-08 | 有可升级 client | 点升级 | 二次确认 → 进度可见 |
 | D-08a | 承 D-08 且升级失败 | 观察失败 toast | 标题为危险色；详情（如 `[resource_preflight/resource_preflight_failed] …`）为深色正文，不得浅灰 |
-| D-08b | 承 D-08a，Client 仍报同一 commit | 不刷新，观察按钮 | 保持「重试升级」；`updateAvailable=false` 且隧道在线也不得自行消失 |
+| D-08b | 承 D-08a，Client 仍报非目标 commit，未确认无更新 | 不刷新，观察按钮 | 保持「重试升级」，不因失败前的无更新报告消失，不重复提示失败 |
+| D-08e | 承 D-08a，Client 恢复 | 分别上报同一任务成功并携带旧诊断、只上报目标提交、只上报无更新 | 已打开的「运维」在下次复查后清除失败提示，查询该任务返回成功且无旧诊断 |
 | D-08c | 承 D-08a | 刷新同一标签 | 无 running task 时回到普通「升级」，不得从 sessionStorage 恢复「重试升级」 |
 | D-08d | 承 D-08a 后，机器已换成不同 commit 且隧道在线 | 等 Dashboard 刷新 | 同 tab 静默回到普通「升级」，不再 toast 成功 |
 | D-09 | 承 D-08 | 升级中刷新页面 | 进行中状态从 `tokenswitch_router_client_upgrade_v3:` 恢复 |

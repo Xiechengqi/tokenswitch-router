@@ -41,6 +41,10 @@ export function isClientUpgradeLocked(state: ClientUpgradeState) {
     && (state.phase === "starting" || !state.statusUnavailable || state.retryBlocked === true);
 }
 
+export function shouldRecheckFailedUpgrade(state: ClientUpgradeState) {
+  return state.phase === "failed" && !!state.taskId && !state.retryBlocked;
+}
+
 export function isPersistedClientUpgradePhase(phase: ClientUpgradePhase) {
   return phase === "starting" || phase === "recovering" || phase === "running";
 }
@@ -141,8 +145,7 @@ export function writeClientUpgradeSessionState(
 /**
  * Clear a failed or unavailable attempt when the online Client reports a
  * different commit. A confirmed running task and an in-flight POST stay locked.
- * Does not use updateAvailable (already-latest + preflight fail would wipe the
- * diagnostic).
+ * Router reconciles the task target and timestamped update reports on reads.
  * Circuit-open retryBlocked stays until the operator leaves the tab.
  */
 export function shouldClearClientUpgradeLatch(
