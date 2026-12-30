@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { priceDraftFromMicros, validatePriceDraft } from "./share-model-prices";
 import {
-  filterSupplierPrices, supplierPriceRows, supplierPriceShortcut, supplierTabs,
+  filterSupplierPrices, resolveSupplierFilter, supplierPriceRows, supplierPriceShortcut, supplierTabs,
   type PriceSupplier, type SupplierModelPrice,
 } from "./supplier-model-prices";
 
@@ -42,6 +42,23 @@ test("supplier and pending shortcuts work separately and together", () => {
   assert.deepEqual(read("status=unpriced"), { supplier: "", status: "unpriced" });
   assert.deepEqual(read("supplier=qoder_cosy"), { supplier: qoder.supplier, status: "all" });
   assert.equal(read("section=model_prices&status=other"), null);
+});
+
+test("unknown supplier shortcuts fall back to all suppliers without dropping the status filter", () => {
+  const shortcut = supplierPriceShortcut(new URLSearchParams("supplier=codex_oauth&status=unpriced"));
+  assert.ok(shortcut);
+  const supplier = resolveSupplierFilter(groups, shortcut.supplier);
+  assert.equal(supplier, "");
+  const rows = supplierPriceRows(groups);
+  assert.deepEqual(filterSupplierPrices(rows, supplier, "all", ""), rows);
+  assert.deepEqual(filterSupplierPrices(rows, supplier, shortcut.status, ""), [rows[0], rows[1]]);
+});
+
+test("a listed supplier with no models stays selected", () => {
+  const suppliers = [{ ...qoder, models: [] }, codebuddy];
+  const supplier = resolveSupplierFilter(suppliers, qoder.supplier);
+  assert.equal(supplier, qoder.supplier);
+  assert.deepEqual(filterSupplierPrices(supplierPriceRows(suppliers), supplier, "all", ""), []);
 });
 
 test("supplier rates allow free models and preserve optional and sub-cent rates", () => {

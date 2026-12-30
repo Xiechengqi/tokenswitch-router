@@ -8,7 +8,8 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import {
-  changeSupplierModelPrice, filterSupplierPrices, getSupplierModelPrices, PRICE_STATUSES, supplierPriceRows, supplierTabs,
+  changeSupplierModelPrice, filterSupplierPrices, getSupplierModelPrices, PRICE_STATUSES,
+  resolveSupplierFilter, supplierPriceRows, supplierTabs,
   type PriceSupplier, type SupplierPriceChange, type SupplierPriceRow,
 } from "@/lib/supplier-model-prices";
 import { formatDateTime, formatNumber } from "@/lib/utils";
@@ -40,6 +41,7 @@ export function SupplierModelPrices({ initial }: { initial: { supplier: string; 
       const { suppliers } = await getSupplierModelPrices(signal);
       if (signal?.aborted) return;
       setGroups(suppliers);
+      setSupplier(current => resolveSupplierFilter(suppliers, current));
       if (conflict) {
         // Refresh the revision without remounting the editor or replaying the write.
         const group = suppliers.find(g => g.supplier === conflict.group.supplier);
@@ -159,7 +161,7 @@ export function SupplierModelPrices({ initial }: { initial: { supplier: string; 
               const suggestion = item.status === "unpriced" && item.suggestion;
               return (
                 <li key={JSON.stringify([group.supplier, item.model])}
-                  className={`grid min-w-0 grid-cols-1 items-center gap-2 rounded-xl border border-slate-300 bg-white p-3 text-xs text-slate-700 lg:gap-3 lg:rounded-none lg:border-0 lg:border-t lg:border-slate-200 ${columns}`}>
+                  className={`grid min-w-0 grid-cols-1 items-center gap-2 rounded-xl border border-slate-300 bg-white p-3 text-xs text-slate-700 lg:gap-3 lg:rounded-none lg:last:rounded-b-xl lg:border-0 lg:border-t lg:border-slate-200 ${columns}`}>
                   <div className="grid min-w-0 gap-1 wrap-anywhere">
                     <span className="text-sm font-medium text-slate-900">{item.displayName || item.model}</span>
                     {item.displayName && item.model !== item.displayName && <code className="text-xs text-slate-500">{item.model}</code>}

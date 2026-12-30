@@ -115,6 +115,15 @@ try {
   await button(row, "编辑").click();
   await button(dialog, "手动填价").click();
   const fields = dialog.locator('input[inputmode="decimal"]');
+  await fields.first().waitFor();
+  for (const viewport of [{ width: 390, height: 844 }, page.viewportSize()]) {
+    await page.setViewportSize(viewport);
+    assert.ok(await fields.evaluateAll(inputs => {
+      const body = inputs[0].closest(".modal__body");
+      const right = body.getBoundingClientRect().left + body.clientWidth;
+      return inputs.every(input => input.getBoundingClientRect().right <= right + 1);
+    }), `manual price input exceeds dialog content at ${viewport.width}px`);
+  }
   for (let n = 0; n < 4; n++) await fields.nth(n).fill("0");
   await fields.nth(4).fill("-1");
   assert.ok(await button(dialog, "保存").isDisabled());
@@ -148,6 +157,10 @@ try {
   assert.equal(await rows.count(), 1);
   assert.equal(await panel.getByRole("button", { name: /CodeBuddy/ }).getAttribute("aria-pressed"), "true");
   assert.equal(new URL(page.url()).search, "");
+  await page.goto(settings + "&supplier=codex_oauth");
+  await row.waitFor();
+  const allSuppliers = panel.getByRole("group", { name: "供应商" }).getByRole("button", { name: /^全部/ });
+  assert.deepEqual([await allSuppliers.getAttribute("aria-pressed"), await rows.count()], ["true", 25]);
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

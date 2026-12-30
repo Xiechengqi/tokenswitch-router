@@ -71,6 +71,10 @@ export function supplierPriceShortcut(params: URLSearchParams) {
   return supplier || unpriced ? { supplier, status: unpriced ? "unpriced" : "all" } : null;
 }
 
+export function resolveSupplierFilter(groups: PriceSupplier[], supplier: string) {
+  return groups.some(group => group.supplier === supplier) ? supplier : "";
+}
+
 export function supplierTabs(groups: PriceSupplier[]) {
   return groups.map(group => ({
     group, count: group.models.filter(item => item.status === "unpriced").length,

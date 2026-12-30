@@ -96,9 +96,9 @@ export function SupplierPriceEditor({ row: { group, item }, busy, blocked, feedb
                 <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
                   <p className="col-span-full text-xs text-slate-600">{t("settings.modelPrices.units")}</p>
                   {PRICE_RATE_FIELDS.map(field => (
-                    <label className="grid min-w-0 content-start gap-1 text-xs" key={field}>
+                    <label className="grid min-w-0 grid-cols-1 content-start gap-1 text-xs" key={field}>
                       <span>{label(field)}</span>
-                      <Input className="h-9" inputMode="decimal" value={draft[field]} placeholder="0"
+                      <Input className="h-9 w-full min-w-0" inputMode="decimal" value={draft[field]} placeholder="0"
                         required={field !== "cacheWrite1h"} aria-invalid={!!errors[field] && !!draft[field]}
                         onChange={event => setDraft({ ...draft, [field]: event.target.value })} />
                       {errors[field] && draft[field] &&
