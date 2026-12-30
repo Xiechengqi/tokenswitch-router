@@ -8,6 +8,16 @@ export type PriceRateField = typeof PRICE_RATE_FIELDS[number];
 export type PriceDraft = Record<PriceRateField, string>;
 export const EMPTY_PRICE_DRAFT: PriceDraft = { input: "", output: "", cacheRead: "", cacheWrite5m: "", cacheWrite1h: "" };
 
+/** Admin lists return integer micro-USD, unlike the Share editor's decimal strings. */
+export function priceDraftFromMicros(rates?: Partial<Record<PriceRateField, number | null>> | null): PriceDraft {
+  const draft = { ...EMPTY_PRICE_DRAFT };
+  for (const field of PRICE_RATE_FIELDS) {
+    const value = rates?.[field];
+    if (value != null) draft[field] = (value / 1_000_000).toFixed(6).replace(/\.?0+$/, "");
+  }
+  return draft;
+}
+
 const WIRE_FIELD = {
   input: "inputUsdPer1m",
   output: "outputUsdPer1m",
@@ -67,9 +77,9 @@ export type PriceDraftValidation = {
 
 /**
  * Every required rate valid, the optional 1h rate valid when given and not
- * below the 5m rate (a 1h write never costs less), and input or output above zero.
+ * below the 5m rate. Share prices also require input or output above zero.
  */
-export function validatePriceDraft(draft: PriceDraft): PriceDraftValidation {
+export function validatePriceDraft(draft: PriceDraft, { allowFree = false } = {}): PriceDraftValidation {
   const errors: PriceDraftValidation["errors"] = {};
   const values: Partial<Record<PriceRateField, string>> = {};
   for (const field of PRICE_RATE_FIELDS) {
@@ -82,7 +92,7 @@ export function validatePriceDraft(draft: PriceDraft): PriceDraftValidation {
     errors.cacheWrite1h = "below5m";
   }
   const allZero = values.input != null && values.output != null && !isPositive(values.input) && !isPositive(values.output);
-  if (Object.keys(errors).length || allZero) return { errors, allZero };
+  if (Object.keys(errors).length || (allZero && !allowFree)) return { errors, allZero };
   return {
     errors,
     allZero,

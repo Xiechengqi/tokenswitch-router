@@ -6,10 +6,15 @@ import * as React from "react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ResourcePricesEditor } from "./resource-prices-editor";
+import { SupplierModelPrices } from "./supplier-model-prices";
+import { PriceChoice } from "./supplier-price-ui";
 import { ValueTariffStatus } from "./value-tariff-status";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { formatModelPriceEffectiveFrom, formatModelPriceHistoryRange, isRetroactiveModelPrice } from "@/lib/model-price-effectivity";
+import { EMPTY_PRICE_DRAFT, priceDraftFromMicros } from "@/lib/share-model-prices";
+import { supplierPriceShortcut } from "@/lib/supplier-model-prices";
+import { usePersistentState } from "@/lib/use-persistent-state";
 import {
   getAdminModelPriceHistory,
   getAdminModelPrices,
@@ -20,25 +25,41 @@ import type {
   AdminModelPriceHistoryItem,
   AdminModelPriceList,
   AdminModelPriceListItem,
-  AdminModelPriceRates,
 } from "@/lib/types";
 
 const PAGE_SIZE = 25;
-const EMPTY_DRAFT = { input: "", output: "", cacheRead: "", cacheWrite5m: "", cacheWrite1h: "" };
 
-function decimalFromMicros(value?: number) {
-  if (value == null) return "";
-  return (value / 1_000_000).toFixed(6).replace(/\.?0+$/, "");
-}
+export function ModelPricesPanel() {
+  const { t } = useLocaleText();
+  const [tab, setTab, ready] = usePersistentState("tokenswitch_router_settings_model_prices_v1", "supplier");
+  const [shortcut, setShortcut] = React.useState<ReturnType<typeof supplierPriceShortcut>>(null);
+  const [visitedAll, setVisitedAll] = React.useState(false);
 
-function draftFromRates(rates?: AdminModelPriceRates) {
-  return {
-    input: decimalFromMicros(rates?.input),
-    output: decimalFromMicros(rates?.output),
-    cacheRead: decimalFromMicros(rates?.cacheRead),
-    cacheWrite5m: decimalFromMicros(rates?.cacheWrite5m),
-    cacheWrite1h: decimalFromMicros(rates?.cacheWrite1h),
-  };
+  // Keep unsaved resource price edits when switching back to supplier prices.
+  React.useEffect(() => { if (ready && tab === "all") setVisitedAll(true); }, [ready, tab]);
+
+  React.useEffect(() => {
+    const url = new URL(window.location.href);
+    const filters = supplierPriceShortcut(url.searchParams);
+    if (!filters) return;
+    setShortcut(filters);
+    setTab("supplier");
+    url.searchParams.delete("supplier");
+    url.searchParams.delete("status");
+    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  }, [setTab]);
+
+  if (!ready) return null;
+  return (
+    <div className="grid min-w-0 gap-4">
+      <div role="group" aria-label={t("settings.modelPrices.title")} className="flex gap-1">
+        <PriceChoice selected={tab !== "all"} onClick={() => setTab("supplier")}>{t("settings.modelPrices.bySupplier")}</PriceChoice>
+        <PriceChoice selected={tab === "all"} onClick={() => { setTab("all"); setShortcut(null); }}>{t("settings.modelPrices.filter.all")}</PriceChoice>
+      </div>
+      {(tab === "all" || visitedAll) && <div hidden={tab !== "all"} className="min-w-0"><AllModelPrices /></div>}
+      {tab !== "all" && <SupplierModelPrices initial={shortcut} />}
+    </div>
+  );
 }
 
 function formatRate(value: number | undefined, locale: string) {
@@ -46,7 +67,7 @@ function formatRate(value: number | undefined, locale: string) {
   return new Intl.NumberFormat(locale, { maximumFractionDigits: 6 }).format(value / 1_000_000);
 }
 
-export function ModelPricesPanel() {
+function AllModelPrices() {
   const { locale, t } = useLocaleText();
   const [data, setData] = React.useState<AdminModelPriceList | null>(null);
   const [restoreTarget, setRestoreTarget] = React.useState<AdminModelPriceListItem | null>(null);
@@ -57,7 +78,7 @@ export function ModelPricesPanel() {
   const [filter, setFilter] = React.useState("all");
   const [page, setPage] = React.useState(0);
   const [editing, setEditing] = React.useState<AdminModelPriceListItem | null>(null);
-  const [draft, setDraft] = React.useState(EMPTY_DRAFT);
+  const [draft, setDraft] = React.useState(EMPTY_PRICE_DRAFT);
   const [displayName, setDisplayName] = React.useState("");
   const [modelKey, setModelKey] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -98,7 +119,7 @@ export function ModelPricesPanel() {
     setEditing(model);
     setModelKey(model.modelKey);
     setDisplayName(model.displayName || model.modelKey);
-    setDraft(draftFromRates(model.ratesMicrosPer1m));
+    setDraft(priceDraftFromMicros(model.ratesMicrosPer1m));
     setDialogError("");
   };
 

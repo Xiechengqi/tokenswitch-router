@@ -35,6 +35,8 @@
     "test:model-routing": "tsx --test lib/model-routing.test.ts lib/model-routing-session.test.ts lib/model-routing-test-session.test.ts lib/model-routing-commands.test.ts lib/model-routing-traffic.test.ts lib/model-routing-view.test.ts components/dashboard/model-hub-share-summary.test.tsx components/dashboard/model-hub-editor.test.tsx components/dashboard/model-hub-requests.test.tsx lib/agent-access.test.ts",
     "test:agent-detection": "tsx --test lib/agent-detection.test.ts lib/agent-logos.test.ts",
     "test:model-price-effectivity": "tsx --test lib/model-price-effectivity.test.ts",
+    "test:supplier-model-prices": "tsx --test lib/supplier-model-prices.test.ts lib/share-model-prices.test.ts",
+    "test:supplier-model-prices-browser": "node scripts/supplier-model-prices-browser-test.mjs",
     "test:share-model-health-heatmap": "tsx --test lib/share-health.test.ts components/dashboard/share-model-health-heatmap.test.ts components/dashboard/client-online-heatmap.test.ts",
     "test:client-upgrade-state": "tsx --test components/dashboard/client-upgrade-state.test.ts components/dashboard/client-ops.test.ts lib/client-rental-mode.test.ts",
     "test:router-upgrade": "tsx --test lib/router-upgrade.test.ts",
