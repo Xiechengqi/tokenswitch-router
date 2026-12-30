@@ -1,4 +1,5 @@
 use super::*;
+use crate::market_vouchers::tests::fx_listings;
 
 const BASE: &str = "https://pay.example.com";
 const KEY: &str = "ERERERERERERERERERERERERERERERERERERERERERE";
@@ -1473,6 +1474,165 @@ fn fx_health_follows_quote_deadlines_and_only_alerts_for_active_alipay() {
     tick();
     tick();
     assert_eq!(count("resolved"), 1);
+}
+
+fn fx_edges(c: &Connection, target: &str) -> (i64, i64) {
+    c.query_row(
+        "SELECT COUNT(*) FILTER (WHERE transition='firing'),COUNT(*) FILTER (WHERE transition='resolved')
+         FROM operator_alert_signal_outbox WHERE kind='market_payment_fx_stale' AND fingerprint=?1",
+        params![format!("market:payment_fx_stale:{target}")],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap()
+}
+
+fn voucher_alert(c: &Connection) -> Value {
+    let raw: String = c.query_row(
+        "SELECT details_json FROM operator_alert_signal_outbox WHERE entity_kind='voucher_market' AND transition='firing'",
+        [], |r| r.get(0),
+    ).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn voucher_fx_alert_uses_source_time_and_closes_independently_of_alipay() {
+    let (c, _, cl) = fixture();
+    let source = "2026-12-28T09:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let tick = |minutes| {
+        channel_health::sync_tx(
+            &c,
+            HashMap::new(),
+            source + chrono::Duration::minutes(minutes),
+        )
+        .unwrap()
+    };
+    let vouchers = || fx_edges(&c, "voucher_market:cny");
+    let perpay = || fx_edges(&c, &format!("payment_channel:{}", cl.channel));
+    fx_listings(&c, "seller", "CNY", &[100]);
+    c.execute(
+        "UPDATE market_fx_rate_cache SET source_timestamp=?1,fetched_at=?1+86400",
+        params![source.timestamp()],
+    )
+    .unwrap();
+    tick(24 * 60 - 1);
+    assert_eq!(vouchers(), (0, 0));
+    for _ in 0..3 {
+        tick(24 * 60 + 1);
+    }
+    assert_eq!(vouchers(), (1, 0));
+    assert_eq!(perpay(), (0, 0));
+    let details = voucher_alert(&c);
+    assert_eq!(
+        details["summaryZh"],
+        "人民币汇率自 12-28 09:00 UTC 起没有更新。到 12-30 09:00 UTC 还没更新，人民币卡密会停售，更新后自动恢复。"
+    );
+    let en = details["summary"].as_str().unwrap();
+    assert!(
+        en.contains("12-28 09:00 UTC")
+            && en.contains("12-30 09:00 UTC")
+            && !en.contains("DujiaoPay")
+    );
+
+    tick(25 * 60 + 1);
+    assert_eq!((vouchers(), perpay()), ((1, 0), (1, 0)));
+    c.execute("UPDATE market_payment_channels SET rollout_state='off'", [])
+        .unwrap();
+    tick(25 * 60 + 2);
+    assert_eq!((vouchers(), perpay()), ((1, 0), (1, 1)));
+    c.execute(
+        "UPDATE market_payment_channels SET rollout_state='canary'",
+        [],
+    )
+    .unwrap();
+    tick(25 * 60 + 3);
+    c.execute("UPDATE market_voucher_listings SET active=0", [])
+        .unwrap();
+    tick(25 * 60 + 4);
+    tick(25 * 60 + 5);
+    assert_eq!((vouchers(), perpay()), ((1, 1), (2, 1)));
+}
+
+#[test]
+fn missing_and_stale_voucher_rates_notify_only_stocked_sellers_once_per_source() {
+    let c = crate::test_support::database().unwrap();
+    let start = "2026-12-28T09:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let tick = |at| channel_health::sync_tx(&c, HashMap::new(), at).unwrap();
+    let update = |at: chrono::DateTime<Utc>| {
+        c.execute(
+            "INSERT OR REPLACE INTO market_fx_rate_cache VALUES(1,7200000,?1,?1)",
+            params![at.timestamp()],
+        )
+        .unwrap();
+        tick(at);
+    };
+    let alerts = || fx_edges(&c, "voucher_market:cny");
+    let notices = || {
+        c.prepare(
+            "SELECT recipient_user_id,dedupe_key,payload_json FROM market_notification_outbox
+                   WHERE event_kind='voucher_seller_changed' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    fx_listings(&c, "usd", "USD", &[100]);
+    tick(start);
+    assert_eq!(alerts(), (0, 0));
+    fx_listings(&c, "seller", "CNY", &[100, 1000, 2000]);
+    for user in ["suspended", "frozen", "empty", "delisted"] {
+        fx_listings(&c, user, "CNY", &[100]);
+    }
+    c.execute_batch(
+        "INSERT INTO market_voucher_seller_suspensions(user_id,version,suspended,reason,updated_at)
+        VALUES('suspended',1,1,'test','2026-12-28T09:00:00Z');
+        UPDATE market_voucher_cards SET frozen=1 WHERE holder='frozen';
+        UPDATE market_voucher_cards SET state='held',listing_id=NULL WHERE holder='empty';
+        UPDATE market_voucher_listings SET active=0 WHERE seller='delisted';",
+    )
+    .unwrap();
+    tick(start);
+    tick(start);
+    assert_eq!(alerts(), (1, 0));
+    assert_eq!(
+        voucher_alert(&c)["summaryZh"],
+        "还没有取到过人民币汇率，人民币卡密暂时卖不了，取到后自动开售。"
+    );
+    let mut expected = vec![(
+        "seller".to_owned(),
+        "voucher-rate:0:seller".to_owned(),
+        json!({"rate":"missing"}).to_string(),
+    )];
+    assert_eq!(notices(), expected);
+    for (i, source) in [start, start + chrono::Duration::days(3)]
+        .into_iter()
+        .enumerate()
+    {
+        update(source);
+        assert_eq!(alerts(), (i as i64 + 1, i as i64 + 1));
+        let deadline = source + chrono::Duration::hours(48);
+        tick(deadline - chrono::Duration::minutes(1));
+        tick(deadline);
+        assert_eq!(notices(), expected);
+        tick(deadline + chrono::Duration::minutes(1));
+        tick(deadline + chrono::Duration::minutes(2));
+        expected.push((
+            "seller".to_owned(),
+            format!("voucher-rate:{}:seller", source.timestamp()),
+            json!({"rate":"stale"}).to_string(),
+        ));
+        assert_eq!(notices(), expected);
+    }
 }
 
 #[test]

@@ -161,7 +161,7 @@ pub(super) fn notice_current_tx(
                 field("role"), field("action"), item.payload.get("version").and_then(Value::as_i64)],
             |row| row.get(0),
         ).map_err(db_error("verify voucher order notice")),
-        "voucher_seller_changed" => super::voucher_seller_notice_current_tx(conn, item),
+        "voucher_seller_changed" => super::voucher_seller_notice_current_tx(conn, item, time),
         "wallet_transfer_return_requested" => conn.query_row("SELECT EXISTS(SELECT 1 FROM market_transfer_returns r JOIN market_wallet_transfers t ON t.id=r.transfer_id WHERE r.id=?1 AND r.status='requested' AND t.recipient_user_id=?2)",params![field("returnId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck return request")),
         "topup_refunded" | "topup_closed_unpaid" if field("channel") == Some("perpay") => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_topup_orders t JOIN market_perpay_decisions d ON d.order_id=t.id

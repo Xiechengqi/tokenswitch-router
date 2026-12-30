@@ -20,6 +20,7 @@ import {
   type VoucherSellerRecord,
 } from "@/lib/market-vouchers";
 import { cn } from "@/lib/utils";
+import type { VoucherText } from "@/lib/voucher-text";
 import {
   actionButton,
   errorLine,
@@ -42,10 +43,20 @@ const hiddenText: Record<ListingHiddenReason, [string, string]> = {
   unverified: ["Email not verified", "账户邮箱未验证"],
   suspended: ["Selling suspended", "出售资格已暂停"],
   overdue: ["A paid order is overdue", "有逾期未处理的已付款订单"],
-  rate: ["Exchange rate unavailable", "汇率暂不可用"],
+  rate: ["Sales are paused because the exchange rate hasn't updated. They'll resume automatically when it updates.", "汇率没有更新，暂停出售，更新后自动恢复"],
 };
 const amberNote =
   "rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800";
+
+export function HiddenListing({ listing, trading, t }: { listing: Listing; trading: boolean; t: VoucherText }) {
+  const reason = !trading && listing.hiddenReason === "rate" ? "closed" : listing.hiddenReason;
+  return reason ? (
+    <li className="tabular-nums">
+      {faceLabel(listing.faceMinor)} · {voucherPrice(listing.effectiveBps, t)} ·{" "}
+      {t(`${listing.stock} card(s)`, `${listing.stock} 张`)} — {t(...hiddenText[reason])}
+    </li>
+  ) : null;
+}
 
 type Dialog =
   | { kind: "issue"; face?: number; quantity?: number }
@@ -204,12 +215,8 @@ export function VoucherInventory({
             )}
           </span>
           <ul className="grid gap-0.5 text-xs">
-            {hidden.map((l) => (
-              <li key={l.id} className="tabular-nums">
-                {faceLabel(l.faceMinor)} · {voucherPrice(l.effectiveBps, t)} ·{" "}
-                {t(`${l.stock} card(s)`, `${l.stock} 张`)} —{" "}
-                {t(...hiddenText[l.hiddenReason!])}
-              </li>
+            {hidden.map((listing) => (
+              <HiddenListing key={listing.id} listing={listing} trading={access.outflowsOpen} t={t} />
             ))}
           </ul>
         </div>

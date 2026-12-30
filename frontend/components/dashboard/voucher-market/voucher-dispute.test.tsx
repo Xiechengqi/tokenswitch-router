@@ -2,9 +2,11 @@ import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { Order, VoucherDisputeDetail } from "@/lib/market-vouchers";
+import type { Listing, Order, VoucherDisputeDetail } from "@/lib/market-vouchers";
 import type { VoucherText } from "@/lib/voucher-text";
 import { runOrderWrite } from "./voucher-controls";
+import { HiddenListing } from "./voucher-inventory";
+import { VoucherRateNote } from "./voucher-shop";
 import {
   BuyerRecord, canAppeal, canReportReversal, decisionWait, replyPrompt, ReversalActions, ReversalReport, VoucherDispute,
 } from "./voucher-dispute";
@@ -20,6 +22,30 @@ const opened: VoucherDisputeDetail = {
 
 for (const zh of [true, false]) {
   const t: VoucherText = (en, cn) => zh ? cn : en;
+  test(`voucher rate notices in the shop and inventory in ${zh ? "Chinese" : "English"}`, () => {
+    const usd: Listing = {
+      id: "usd", faceMinor: 1000, currency: "USD", method: "PayPal", priceMinor: 1000,
+      multiplierBps: 10000, effectiveBps: 10000, stock: 1, sellerTag: "seller", version: 1,
+    };
+    const shop = (items: Listing[], usdCnyRateMicros: number | null, trading = true) =>
+      renderToStaticMarkup(<VoucherRateNote t={t} market={{
+        items, next: null, trading, paymentMinutes: 15,
+        pricing: { minMultiplierBps: 5000, maxMultiplierBps: 15000, usdCnyRateMicros },
+      }} />);
+    for (const items of [[], [usd]]) {
+      assert.match(shop(items, null), zh
+        ? /人民币汇率暂时没有更新，人民币卡密暂不显示，更新后自动恢复。/
+        : /CNY vouchers are hidden.*reappear automatically/);
+      assert.equal(shop(items, 7_000_000), "");
+      assert.equal(shop(items, null, false), "");
+    }
+    const row = (trading: boolean) => renderToStaticMarkup(
+      <HiddenListing t={t} trading={trading} listing={{ ...usd, currency: "CNY", priceMinor: null, hiddenReason: "rate" }} />,
+    );
+    assert.match(row(true), zh ? /汇率没有更新，暂停出售，更新后自动恢复/ : /Sales are paused.*resume automatically/);
+    assert.doesNotMatch(row(false), /汇率|exchange rate/);
+  });
+
   const render = (dispute: VoucherDisputeDetail | null, role: Order["role"] = "buyer") =>
     renderToStaticMarkup(<VoucherDispute t={t} order={{ role, dispute,
       state: dispute?.decision ? "returned" : "disputed", lateState: null, restricted: true }} />);

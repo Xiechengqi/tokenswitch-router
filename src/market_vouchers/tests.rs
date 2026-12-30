@@ -133,6 +133,23 @@ fn listing(c: &Connection, a: &AuthSession, card: &str) -> String {
         .unwrap()
         .into()
 }
+pub(crate) fn fx_listings(c: &Connection, user: &str, currency: &str, faces: &[i64]) {
+    let seller = actor(c, user);
+    crate::market_wallet::credit_verified_topup_tx(
+        c,
+        user,
+        &format!("opening-{user}"),
+        faces.iter().sum(),
+        "topup",
+        AT,
+    )
+    .unwrap();
+    save_payment(c, &seller, 0, &payment(currency)).unwrap();
+    for &face in faces {
+        listing(c, &seller, &issue(c, &seller, face));
+    }
+}
+
 /// Shows the codes of unused cards, as one flip or an export does.
 fn reveal(
     c: &Connection,

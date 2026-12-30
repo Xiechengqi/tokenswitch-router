@@ -10,6 +10,21 @@ import sellerNotices from "./seller-notices.test.json";
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
 
+test("the bell uses voucher rate copy only for paused CNY sales and opens Selling", () => {
+  const seller = { ...item, eventKind: "voucher_seller_changed", objectKind: "voucher_seller" };
+  for (const rate of ["stale", "missing"]) {
+    const payload = { rate, titleZh: "人民币卡密暂停出售", title: "CNY voucher sales paused",
+      summaryZh: "汇率更新后自动恢复。", summaryEn: "Sales resume automatically when the rate updates." };
+    const notice = { ...seller, payload };
+    assert.deepEqual(localizedNotice(notice, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(notice, "en"), { title: payload.title, summary: payload.summaryEn });
+    assert.equal(notificationHref(notice), "/vouchers/?view=selling");
+  }
+  for (const suspended of [true, false]) {
+    assert.equal(localizedNotice({ ...seller, payload: { suspended } }, "zh-CN"), null);
+  }
+});
+
 test("owner decisions use the bilingual snapshot and the open alert's dashboard path", () => {
   const voucher = "a".repeat(48);
   const incident = "/metrics/?tab=alerts&incident=a%2Fb";

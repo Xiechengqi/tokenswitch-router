@@ -41,6 +41,7 @@ fn visible_sql(query: &str) -> String {
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND event_kind NOT IN ('email_check','owner_alert')
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
+        AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND o.buyer=?1 AND o.state='awaiting_payment' AND julianday(o.deadline)>julianday('now')))
@@ -289,6 +290,7 @@ fn feed_tx(
             || item.payload.get("overflowLimitUsd").is_some()
             || item.payload["overdue"] == true
             || item.payload["validUntilMs"].is_i64()
+            || (item.event_kind == "voucher_seller_changed" && item.payload["rate"].is_string())
             || matches!(
                 item.event_kind.as_str(),
                 "finance_hold"
@@ -793,6 +795,37 @@ mod tests {
             email: "seller@example.com",
             owner: false,
         }
+    }
+
+    #[test]
+    fn voucher_rate_bell_shows_the_reason_and_skips_superseded_notices() {
+        let c = memory();
+        crate::market_vouchers::tests::fx_listings(&c, "seller", "CNY", &[100]);
+        crate::market_vouchers::notify_cny_sellers_tx(&c, None, "2026-12-30T09:00:00Z").unwrap();
+        let page = feed_tx(&c, &seller(), None).unwrap();
+        let notice = page
+            .items
+            .iter()
+            .find(|n| n.event_kind == "voucher_seller_changed")
+            .unwrap();
+        assert_eq!(notice.payload["titleZh"], "人民币卡密暂停出售");
+        assert_eq!(notice.payload["title"], "CNY voucher sales paused");
+        assert!(
+            notice.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .starts_with("暂时取不到汇率，")
+        );
+        assert!(
+            notice.payload["summaryEn"]
+                .as_str()
+                .unwrap()
+                .contains("automatically")
+        );
+        c.execute("UPDATE market_notification_outbox SET delivered_channels='superseded' WHERE event_kind='voucher_seller_changed'", []).unwrap();
+        let after = feed_tx(&c, &seller(), None).unwrap();
+        assert_eq!(after.unread, page.unread - 1);
+        assert!(after.items.iter().all(|n| n.id != notice.id));
     }
 
     #[test]

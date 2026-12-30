@@ -290,6 +290,7 @@ const FX: &str = "payment_fx_stale";
 const AUTH: &str = "payment_channel_auth_failed";
 const STOPPED: &str = "payment_channel_stopped";
 const CHANNEL: &str = "payment_channel";
+const VOUCHERS: &str = "voucher_market";
 const ACCOUNT: &str = "binance_pay_account";
 type Open = HashMap<String, String>;
 
@@ -347,6 +348,22 @@ pub(super) fn details(kind: &str, reason: &str, since: &str) -> serde_json::Valu
     let gap = if zh.is_ascii() { " " } else { "" };
     json!({"summary":format!("{en} since {started}: {why_en}."),
         "summaryZh":format!("{zh}{gap}自 {started} 起，{why}。"), "since":since})
+}
+
+fn voucher_fx_details(source: Option<i64>) -> serde_json::Value {
+    let Some(start) = source.and_then(|ts| DateTime::from_timestamp(ts, 0)) else {
+        return json!({
+            "summary": "We haven't received a USD/CNY rate yet. Sales of CNY vouchers will start automatically when the rate arrives.",
+            "summaryZh": "还没有取到过人民币汇率，人民币卡密暂时卖不了，取到后自动开售。"
+        });
+    };
+    let stop = start + Duration::seconds(crate::market_fx::MAX_SOURCE_AGE_SECS);
+    let since = start.format("%m-%d %H:%M UTC");
+    let deadline = stop.format("%m-%d %H:%M UTC");
+    json!({
+        "summary": format!("The USD/CNY rate hasn't updated since {since}. If it hasn't updated by {deadline}, CNY voucher sales will pause and resume automatically when the rate updates."),
+        "summaryZh": format!("人民币汇率自 {since} 起没有更新。到 {deadline} 还没更新，人民币卡密会停售，更新后自动恢复。")
+    })
 }
 
 // Preserve the old audience before the rollout trigger resets enabled. The
@@ -565,6 +582,20 @@ pub(super) fn sync_tx(c: &Connection, mut open: Open, at: DateTime<Utc>) -> Resu
             facts["observedAt"] = json!(time);
             enqueue_owner_signal_tx(c, FAILING, CHANNEL, &id, facts, &time)?;
         }
+    }
+    let fx = crate::market_fx::load_snapshot(c, 0)?;
+    let warn = fx.needs_voucher_alert_at(at.timestamp())
+        && crate::market_vouchers::has_cny_listing_tx(c, None)?;
+    if open.contains_key(&key(FX, VOUCHERS, "cny")) != warn {
+        if warn {
+            let facts = voucher_fx_details(fx.source_timestamp);
+            enqueue_owner_signal_tx(c, FX, VOUCHERS, "cny", facts, &time)?;
+        } else {
+            resolve_tx(c, FX, VOUCHERS, "cny", &time)?;
+        }
+    }
+    if warn && !fx.is_fresh_at(at.timestamp()) {
+        crate::market_vouchers::notify_cny_sellers_tx(c, fx.source_timestamp, &time)?;
     }
     sync_accounts_tx(c, &open, &time)
 }
