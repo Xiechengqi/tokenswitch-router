@@ -244,7 +244,7 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 export function notificationHref(item: UserNotification): string {
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
   if (item.category === "system" && item.objectKind === "incident"
-    && item.payload.kind === "database_backup_stale") return "/operations/?section=service";
+    && (item.payload.kind === "database_backup_stale" || item.payload.kind === "database_backup_offsite_stale")) return "/operations/?section=service";
   if (item.category === "system" && item.objectKind === "incident"
     && (item.payload.kind === "router_entry_unreachable" || item.payload.kind === "router_peer_down" || item.payload.kind === "router_database_stuck")) return "/metrics/?tab=router";
   if (["topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed"].includes(item.eventKind)

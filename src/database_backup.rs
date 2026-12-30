@@ -1,5 +1,7 @@
 //! Online copies of the business database. Never open the live file with File:
 //! closing even an unrelated descriptor drops this process's SQLite record locks.
+pub(crate) mod offsite;
+
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Seek};
@@ -29,6 +31,8 @@ use crate::{
     error::AppError,
     secure_file,
 };
+
+pub(crate) type Alerts = (Result<Option<Warning>>, Option<offsite::Warning>);
 
 pub(crate) const KIND: &str = "database_backup_stale";
 const HOUR: i64 = 3600;
@@ -163,6 +167,8 @@ pub(crate) struct View {
     failure: Option<Failure>,
     directory: PathBuf,
     key_files: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offsite: Option<offsite::View>,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,6 +188,7 @@ pub(crate) struct Backups {
     pub(crate) process_lock: std::sync::OnceLock<Arc<crate::process_lock::ProcessLock>>,
     // If even status.json could not be written, keep the retry deadline.
     unsaved: Mutex<Option<Status>>,
+    offsite: offsite::Manager,
 }
 
 pub(crate) fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -257,12 +264,12 @@ fn compress(temp: &Path, compressed: &Path) -> Result<()> {
 /// The newest files to keep, from a list sorted newest first. A start that
 /// keeps failing part way through an upgrade copies the same version again and
 /// again, which must not push out the copy from before the upgrade.
-fn kept(files: &[Entry], kind: Kind) -> Vec<&Entry> {
+fn kept(files: &[Entry], kind: Kind, limit: usize) -> Vec<&Entry> {
     let mut versions = HashSet::new();
     files
         .iter()
         .filter(|f| f.kind == kind && (kind != Kind::BeforeMigration || versions.insert(f.version)))
-        .take(kind.keep())
+        .take(limit)
         .collect()
 }
 
@@ -305,6 +312,7 @@ impl Backups {
             gate: Arc::default(),
             process_lock: Default::default(),
             unsaved: Mutex::default(),
+            offsite: Default::default(),
         })
     }
 
@@ -394,7 +402,7 @@ impl Backups {
         let files = self.scan(Some(guard))?;
         let keep: Vec<_> = Kind::ALL
             .into_iter()
-            .flat_map(|kind| kept(&files, kind))
+            .flat_map(|kind| kept(&files, kind, kind.keep()))
             .collect();
         for entry in &files {
             if !keep.iter().any(|k| k.path == entry.path)
@@ -488,6 +496,7 @@ impl Backups {
         let elapsed_ms = start.elapsed().as_millis();
         match result {
             Ok(()) => {
+                self.offsite.wake.notify_one();
                 status.failure = None;
                 status.before_failed = false;
                 tracing::info!(?kind, bytes, elapsed_ms, "database backup complete");
@@ -600,9 +609,18 @@ impl Backups {
         }))
     }
 
-    pub(crate) async fn alert(self: &Arc<Self>, now: i64) -> Result<Option<Warning>> {
+    pub(crate) async fn alert(self: &Arc<Self>, now: i64) -> Alerts {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.stale(now)).await?
+        tokio::task::spawn_blocking(move || (this.stale(now), this.offsite_alert(now)))
+            .await
+            .unwrap_or_else(|err| {
+                (
+                    Err(err.into()),
+                    Some(offsite::Warning {
+                        reason: Some(offsite::Reason::SettingsUnreadable),
+                    }),
+                )
+            })
     }
 
     fn view(&self) -> Result<View> {
@@ -613,6 +631,7 @@ impl Backups {
             failure: None,
             directory: PathBuf::new(),
             key_files: vec![],
+            offsite: (!self.turso).then(|| self.offsite_view()),
         };
         if !self.turso {
             view.running = self.gate.try_lock().is_err();
@@ -621,7 +640,8 @@ impl Backups {
             view.failure = self.saved_or_pending()?.and_then(|s| s.failure);
             let files = self.scan(None)?;
             for kind in Kind::ALL {
-                view.files.extend(kept(&files, kind).into_iter().cloned());
+                view.files
+                    .extend(kept(&files, kind, kind.keep()).into_iter().cloned());
             }
             view.files.sort_unstable_by_key(|e| std::cmp::Reverse(e.at));
         }

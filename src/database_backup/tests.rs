@@ -425,6 +425,49 @@ async fn both_handlers_require_admin_and_manual_start_reserves_the_same_gate() {
         state.store.list_admin_audit(1).await.unwrap()[0].action,
         "database_backup.start"
     );
+    let invalid = || {
+        Ok(Json(serde_json::from_value(serde_json::json!({"settings":{
+        "host":"bad address","port":22,"username":"test","directory":"test","daily":14,"limitGb":20
+    }})).unwrap()))
+    };
+    for result in [
+        offsite::key(State(state.clone()), auth("member"), addr).await,
+        offsite::put(State(state.clone()), auth("member"), addr, invalid()).await,
+        offsite::delete(State(state.clone()), auth("member"), addr).await,
+    ] {
+        assert!(matches!(result, Err(AppError::Forbidden(_))));
+    }
+    assert!(matches!(
+        offsite::key(State(state.clone()), auth("owner"), addr)
+            .await
+            .unwrap()
+            .0,
+        offsite::Reply::Key { .. }
+    ));
+    assert!(matches!(
+        offsite::put(State(state.clone()), auth("owner"), addr, invalid())
+            .await
+            .unwrap()
+            .0,
+        offsite::Reply::Failed {
+            reason: offsite::Reason::Invalid
+        }
+    ));
+    assert!(matches!(
+        offsite::delete(State(state.clone()), auth("owner"), addr)
+            .await
+            .unwrap()
+            .0,
+        offsite::Reply::Ok
+    ));
+    let audits = state.store.list_admin_audit(4).await.unwrap();
+    for expected in [
+        "database_backup.offsite.key",
+        "database_backup.offsite.save",
+        "database_backup.offsite.disable",
+    ] {
+        assert!(audits.iter().any(|entry| entry.action == expected));
+    }
 }
 
 #[test]
@@ -437,6 +480,7 @@ fn turso_has_no_local_job_or_paths() {
     assert!(b.stale(72 * HOUR).unwrap().is_none());
     let view = b.view().unwrap();
     assert!(view.turso && view.files.is_empty() && view.key_files.is_empty());
+    assert!(view.offsite.is_none());
     assert!(!b.dir.exists());
 }
 

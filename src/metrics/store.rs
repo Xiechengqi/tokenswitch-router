@@ -1621,7 +1621,7 @@ mod tests {
             None,
             &Default::default(),
             email,
-            Ok(None),
+            (Ok(None), None),
         )
     }
 
@@ -1640,7 +1640,7 @@ mod tests {
             None,
             run,
             Default::default(),
-            Ok(None),
+            (Ok(None), None),
         );
         store
             .reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
@@ -1664,7 +1664,7 @@ mod tests {
                 None,
                 &Default::default(),
                 Default::default(),
-                backup,
+                (backup, None),
             );
             store.reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
         };
@@ -1692,6 +1692,50 @@ mod tests {
         }
         assert!(tick(210, Ok(None)).await.unwrap().is_empty());
         let closed = tick(270, Ok(None)).await.unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].transition, "resolved");
+        assert_eq!(closed[0].incident_id, warning[0].incident_id);
+    }
+
+    #[tokio::test]
+    async fn offsite_alert_has_only_a_fixed_reason_and_recovers() {
+        use crate::database_backup::offsite::{KIND, Reason, Warning};
+        let dir = TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("offsite.db"));
+        let tick = |now, reason: Option<Reason>| {
+            let conditions = crate::metrics::build_alert_conditions(
+                &host_sample(now, 0),
+                None,
+                &Default::default(),
+                None,
+                &Default::default(),
+                Some(&[]),
+                None,
+                &Default::default(),
+                Default::default(),
+                (
+                    Ok(None),
+                    reason.map(|reason| Warning {
+                        reason: Some(reason),
+                    }),
+                ),
+            );
+            store.reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
+        };
+        let changed = Some(Reason::FingerprintChanged);
+        assert!(tick(100, changed).await.unwrap().is_empty());
+        let warning = tick(130, changed).await.unwrap();
+        assert_eq!(warning.len(), 1);
+        assert_eq!(warning[0].severity, "warning");
+        assert_eq!(
+            warning[0].details,
+            serde_json::json!({"reason":"fingerprint_changed"})
+        );
+        assert_eq!(store.list_incidents(10, true).await.unwrap()[0].kind, KIND);
+        let copy = crate::notification_compose::alert_copy(KIND, "", "firing", &warning[0].details);
+        assert!(copy.summary_zh.contains("指纹") && copy.summary_en.contains("fingerprint"));
+        assert!(tick(140, None).await.unwrap().is_empty());
+        let closed = tick(200, None).await.unwrap();
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].transition, "resolved");
         assert_eq!(closed[0].incident_id, warning[0].incident_id);
@@ -1897,7 +1941,7 @@ mod tests {
                 None,
                 &Default::default(),
                 email,
-                Ok(None),
+                (Ok(None), None),
             );
             store.reconcile_conditions("metrics".into(), conditions, now, 3600, Default::default())
         };
@@ -1960,7 +2004,7 @@ mod tests {
                 None,
                 &Default::default(),
                 email.snapshot(),
-                Ok(None),
+                (Ok(None), None),
             );
             store.reconcile_conditions(
                 "metrics".into(),
@@ -2045,7 +2089,7 @@ mod tests {
             None,
             &Default::default(),
             Default::default(),
-            Ok(None),
+            (Ok(None), None),
         )
     }
 

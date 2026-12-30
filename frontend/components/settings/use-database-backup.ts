@@ -35,7 +35,7 @@ export function useDatabaseBackup(admin: string | undefined, revision: number) {
       }
       timer = window.setTimeout(() => void load(true), 3000);
     }
-    void load(!!data?.running);
+    void load(state.poll);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
@@ -43,7 +43,7 @@ export function useDatabaseBackup(admin: string | undefined, revision: number) {
   }, [admin, revision, posting]);
 
   async function start() {
-    if (!admin || !data || !state.local || posting || state.poll) return;
+    if (!admin || !data || !state.local || posting || data.running) return;
     setPosting(true);
     setError(undefined);
     try {
@@ -59,5 +59,5 @@ export function useDatabaseBackup(admin: string | undefined, revision: number) {
     setResult({ admin, data: { ...data, running: true } });
   }
 
-  return { ...state, data, error, start, busy: posting || state.poll };
+  return { ...state, data, error, start, busy: posting || !!data?.running };
 }

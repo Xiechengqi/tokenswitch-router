@@ -829,6 +829,15 @@ pub fn router(state: ServerState) -> Router {
             "/v1/admin/database-backup",
             get(crate::database_backup::get).post(crate::database_backup::post),
         )
+        .route(
+            "/v1/admin/database-backup/offsite",
+            put(crate::database_backup::offsite::put)
+                .delete(crate::database_backup::offsite::delete),
+        )
+        .route(
+            "/v1/admin/database-backup/offsite/key",
+            post(crate::database_backup::offsite::key),
+        )
         .route("/v1/admin/restart", post(admin_restart))
         .route("/v1/admin/upgrade", post(admin_upgrade_start))
         .route("/v1/admin/upgrade/start", post(admin_upgrade_with_options))

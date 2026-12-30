@@ -2320,7 +2320,35 @@ export type RouterRollback = {
 };
 
 export type BackupKind = "daily" | "manual" | "before-migration";
+export type OffsiteReason =
+  | "invalid" | "busy" | "settings_unreadable" | "save_failed" | "connect" | "timeout"
+  | "login" | "fingerprint_changed" | "directory" | "foreign_directory" | "invalid_listing"
+  | "no_space" | "limit_too_small" | "verify" | "local_file" | "transfer";
+
+export type OffsiteSettings = {
+  host: string;
+  port: number;
+  username: string;
+  directory: string;
+  daily: number;
+  limitGb: number;
+};
+
+export type OffsiteBackup = {
+  enabled: boolean;
+  uploading: boolean;
+  settings: OffsiteSettings | null;
+  publicKey: string | null;
+  reason: OffsiteReason | null;
+  lastSuccess: number | null;
+  fileAt: number | null;
+  count: number;
+  bytes: number;
+  failure: { at: number; reason: OffsiteReason } | null;
+};
+
 export type DatabaseBackup = {
+  offsite?: OffsiteBackup;
   turso: boolean;
   running: boolean;
   directory: string;

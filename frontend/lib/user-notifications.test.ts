@@ -110,6 +110,7 @@ test("owner decisions use the bilingual snapshot and the open alert's dashboard 
     }
     assert.equal(notificationHref({ ...notice, payload: { ...payload, kind: "host_disk_pressure" } }), incident);
     assert.equal(notificationHref({ ...notice, payload: { ...payload, kind: "database_backup_stale" } }), "/operations/?section=service");
+    assert.equal(notificationHref({ ...notice, payload: { ...payload, kind: "database_backup_offsite_stale" } }), "/operations/?section=service");
   }
 });
 

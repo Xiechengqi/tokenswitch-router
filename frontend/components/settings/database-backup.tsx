@@ -17,7 +17,7 @@ export function backupState(data?: DatabaseBackup | null) {
   return {
     visible,
     local,
-    poll: local && !!data?.running,
+    poll: local && !!(data?.running || data?.offsite?.uploading),
     hasUpgrade: local && !!data?.files.some(file => file.kind === "before-migration"),
   };
 }
@@ -31,7 +31,7 @@ export function DatabaseBackupStatus({ data, locale, t }: Text & { data: Databas
   const details = [
     data.directory,
     ...files.map(file => `${describe(file)}\n${file.path}`),
-    [t("version.backup.keys"), ...data.keyFiles].join("\n"),
+    [t(data.offsite?.enabled ? "version.offsite.keys" : "version.backup.keys"), ...data.keyFiles].join("\n"),
   ].join("\n\n");
   return (
     <div className="min-w-0 wrap-anywhere">
@@ -46,7 +46,7 @@ export function DatabaseBackupStatus({ data, locale, t }: Text & { data: Databas
           })}
         </p>
       ) : null}
-      <p className="mt-1 text-xs font-normal leading-5 text-slate-600">{t("version.backup.risk")}</p>
+      <p className="mt-1 text-xs font-normal leading-5 text-slate-600">{t(data.offsite?.enabled ? "version.offsite.risk" : "version.backup.risk")}</p>
       <VersionDetails details={details} t={t} />
     </div>
   );

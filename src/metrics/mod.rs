@@ -1409,7 +1409,7 @@ fn build_alert_conditions(
     client_metrics_error: Option<&str>,
     run: &crate::run_health::RunStatus,
     email: crate::email_health::EmailHealth,
-    backup: anyhow::Result<Option<crate::database_backup::Warning>>,
+    (backup, offsite): crate::database_backup::Alerts,
 ) -> AlertConditions {
     let mut conditions = AlertConditions::default();
     let mut push_entity = |kind: &str,
@@ -1445,6 +1445,15 @@ fn build_alert_conditions(
     let mut push = |kind: &str, severity: &str, title: &str, message: &str, details| {
         push_entity(kind, "router", "router", severity, title, message, details);
     };
+    if let Some(warning) = offsite {
+        push(
+            crate::database_backup::offsite::KIND,
+            "warning",
+            "Offsite backup needs attention",
+            "Check offsite backup under Service & Version",
+            serde_json::json!(warning),
+        );
+    }
     match backup {
         Ok(Some(warning)) => push(
             crate::database_backup::KIND,
@@ -1932,7 +1941,7 @@ mod tests {
                 None,
                 &Default::default(),
                 Default::default(),
-                Ok(None),
+                (Ok(None), None),
             )
         };
         for count in [None, Some(0), Some(19)] {
@@ -2022,7 +2031,7 @@ mod tests {
             None,
             &Default::default(),
             Default::default(),
-            Ok(None),
+            (Ok(None), None),
         );
         let kinds = conditions
             .firing
