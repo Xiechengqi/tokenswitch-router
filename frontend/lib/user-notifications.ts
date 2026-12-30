@@ -168,6 +168,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     && typeof payload.subscriptionId === "string" && payload.subscriptionId;
   // A renewal asked for before the custom source check ran out names its deadline.
   if (category !== "system" && !overflowLimit && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
+    && !(eventKind === "voucher_seller_changed" && typeof payload.rate === "string")
     && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
     "client_lease_expiring", "client_termination_settled", "client_termination_claim", "renewal_upcoming_shortfall",

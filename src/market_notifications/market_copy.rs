@@ -585,6 +585,30 @@ fn key_limit(n: &mut Notice, event: &str, p: &Value) -> &'static str {
     action
 }
 
+pub(super) fn voucher_rate_copy(p: &Value) -> Option<LocalizedCopy> {
+    let (zh, en) = match p["rate"].as_str()? {
+        "stale" => (
+            "汇率超过 48 小时没有更新",
+            "The USD/CNY rate hasn't updated in over 48 hours.",
+        ),
+        "missing" => (
+            "暂时取不到汇率",
+            "The USD/CNY rate is temporarily unavailable.",
+        ),
+        _ => return None,
+    };
+    Some(LocalizedCopy {
+        title_zh: "人民币卡密暂停出售".into(),
+        title_en: "CNY voucher sales paused".into(),
+        zh: format!(
+            "{zh}，你的人民币挂售暂时不对买家显示。汇率更新后自动恢复，不用重新上架。进行中的订单不受影响。"
+        ),
+        en: format!(
+            "{en} Buyers can't see your CNY listings for now. They'll reappear automatically when the rate updates. You don't need to relist them. Open orders are unaffected."
+        ),
+    })
+}
+
 pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
     let event = item.event_kind.as_str();
     let p = &item.payload;
@@ -607,6 +631,7 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
         }
         "voucher_seller_changed" => {
             match p["suspended"].as_bool() {
+                _ if p.get("rate").is_some() => n.localized(voucher_rate_copy(p)?),
                 Some(true) => {
                     n.title = "卡密出售已暂停 / Voucher selling suspended".into();
                     n.body("你的挂售已隐藏，不能新建挂售。请继续处理进行中的订单，详情请联系站长。",

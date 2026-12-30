@@ -98,6 +98,7 @@ fn close_modes_cover_market_producers_and_default_to_manual() {
         ("market_payment_channel_failing", "binance_pay_account"),
         ("market_payment_channel_failing", "payment_channel"),
         ("market_payment_fx_stale", "payment_channel"),
+        ("market_payment_fx_stale", "voucher_market"),
         ("market_gateway_orphan_paid_order", "binance_pay_transfer"),
     ];
     let manual = [

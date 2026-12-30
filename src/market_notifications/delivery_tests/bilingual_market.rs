@@ -418,6 +418,54 @@ fn access_and_stock_notices_show_only_the_intended_facts_and_open_the_market() {
 }
 
 #[test]
+fn voucher_rate_notices_recheck_sales_before_delivery() {
+    let c = crate::test_support::database().unwrap();
+    crate::market_vouchers::tests::fx_listings(&c, "user", "CNY", &[100]);
+    crate::market_vouchers::tests::fx_listings(&c, "other", "CNY", &[100]);
+    let at = "2026-12-30T09:00:00Z";
+    let now = DateTime::parse_from_rfc3339(at).unwrap().timestamp();
+    let current = |rate| {
+        notice_current_tx(
+            &c,
+            &item("voucher_seller_changed", json!({"rate":rate})),
+            at,
+        )
+        .unwrap()
+    };
+    assert!(current("missing"));
+    c.execute(
+        "INSERT INTO market_fx_rate_cache VALUES(1,7200000,?1,?1)",
+        params![now],
+    )
+    .unwrap();
+    assert!(!current("missing"));
+    c.execute(
+        "UPDATE market_fx_rate_cache SET source_timestamp=?1",
+        params![now - 48 * 3600 - 1],
+    )
+    .unwrap();
+    assert!(current("stale"));
+    c.execute(
+        "UPDATE market_fx_rate_cache SET source_timestamp=?1",
+        params![now],
+    )
+    .unwrap();
+    assert!(!current("stale"));
+    c.execute_batch(
+        "DELETE FROM market_fx_rate_cache;
+        UPDATE market_voucher_listings SET active=0 WHERE seller='user';",
+    )
+    .unwrap();
+    assert!(!current("missing"));
+    c.execute(
+        "UPDATE market_voucher_listings SET active=1,currency='USD' WHERE seller='user'",
+        [],
+    )
+    .unwrap();
+    assert!(!current("missing"));
+}
+
+#[test]
 fn voucher_roles_and_deadlines_use_only_confirmed_facts() {
     let actions: Value = serde_json::from_str(include_str!(
         "../../../frontend/lib/voucher-order-notices.json"
@@ -460,6 +508,15 @@ fn voucher_roles_and_deadlines_use_only_confirmed_facts() {
         assert!(!text.contains("12.34") && !text.contains("已收") && !text.contains("receipt of"));
     }
     assert!(check("voucher_seller_changed", json!({"suspended":false})).contains("可以重新挂售"));
+    for (rate, reason) in [
+        ("missing", "暂时取不到汇率，"),
+        ("stale", "汇率超过 48 小时没有更新，"),
+    ] {
+        let text = check("voucher_seller_changed", json!({"rate":rate}));
+        assert!(text.starts_with("人民币卡密暂停出售 / CNY voucher sales paused"));
+        assert!(text.contains(reason) && text.contains("不用重新上架。进行中的订单不受影响。"));
+        assert!(text.ends_with("/vouchers/?view=selling"));
+    }
 }
 
 #[test]

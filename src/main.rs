@@ -386,7 +386,7 @@ async fn run() -> Result<()> {
         tracing::warn!(%error, "USD quota tariff could not be derived from model prices at startup");
     }
     if let Err(error) = market_fx::refresh_on_startup(&store).await {
-        tracing::warn!(error = %error, "initial USD/CNY rate refresh failed; using verified cache if fresh");
+        tracing::warn!(error = %format_args!("{error:#}"), "initial USD/CNY rate refresh failed; using verified cache if fresh");
     }
     let share_abuse = Arc::new(ShareAbuseTracker::new(
         store.load_active_share_client_bans().await?,

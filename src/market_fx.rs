@@ -34,7 +34,8 @@ async fn get_config(
 pub(crate) const SOURCE_URL: &str = "https://api.exchangerate.fun/latest";
 const POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const MAX_SOURCE_AGE_SECS: i64 = 48 * 60 * 60;
+const VOUCHER_ALERT_AGE_SECS: i64 = 24 * 60 * 60;
+pub(crate) const MAX_SOURCE_AGE_SECS: i64 = 48 * 60 * 60;
 const MAX_FUTURE_SKEW_SECS: i64 = 5 * 60;
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +52,11 @@ impl MarketFxSnapshot {
             source_timestamp: None,
             fetched_at: None,
         }
+    }
+
+    pub fn needs_voucher_alert_at(self, now: i64) -> bool {
+        self.source_timestamp
+            .is_none_or(|source| now.saturating_sub(source) >= VOUCHER_ALERT_AGE_SECS)
     }
 
     pub fn is_fresh_at(self, now: i64) -> bool {
@@ -159,7 +165,7 @@ pub(crate) async fn run_service(
         tokio::select! {
             _ = interval.tick() => {
                 if let Err(error) = refresh_once(&store, &client).await {
-                    tracing::warn!(error = %error, "USD/CNY rate refresh failed; retaining last verified quote");
+                    tracing::warn!(error = %format_args!("{error:#}"), "USD/CNY rate refresh failed; retaining last verified quote");
                 }
             }
             changed = shutdown.changed() => {

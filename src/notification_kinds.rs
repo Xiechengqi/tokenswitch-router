@@ -925,8 +925,8 @@ pub const KINDS: &[NoticeKind] = &[
         "market_payment_fx_stale",
         NO_FLAP,
         PAYMENTS,
-        "Exchange rate expired, Alipay payments paused",
-        "汇率过期，支付宝停收",
+        "The USD/CNY exchange rate hasn't updated",
+        "人民币汇率没有更新",
         "{summary}",
         "{summaryZh}",
         Some(

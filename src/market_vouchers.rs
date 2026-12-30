@@ -20,7 +20,7 @@ mod listings;
 mod orders;
 mod read;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod trust;
 pub(crate) use audit::{audit_tx, evidence_broken_tx};
 pub use http::router;
@@ -284,6 +284,51 @@ fn multiplier(bps: i64) -> Result<(), AppError> {
     }
     Ok(())
 }
+
+pub(crate) fn has_cny_listing_tx(c: &Connection, seller: Option<&str>) -> Result<bool, AppError> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_voucher_listings
+         WHERE active=1 AND currency='CNY' AND (?1 IS NULL OR seller=?1))",
+        params![seller],
+        |r| r.get(0),
+    )
+    .storage()
+}
+
+/// Only look at inventory once the rate can no longer be used for sales.
+pub(crate) fn notify_cny_sellers_tx(
+    c: &Connection,
+    source: Option<i64>,
+    time: &str,
+) -> Result<(), AppError> {
+    let mut stmt = c
+        .prepare(
+            "SELECT DISTINCT l.seller FROM market_voucher_listings l
+         WHERE l.active=1 AND l.currency='CNY'
+           AND NOT EXISTS(SELECT 1 FROM market_voucher_seller_suspensions s
+                          WHERE s.user_id=l.seller AND s.suspended=1)
+           AND EXISTS(SELECT 1 FROM market_voucher_cards v
+                      WHERE v.listing_id=l.id AND v.state='listed' AND v.frozen=0)",
+        )
+        .storage()?;
+    let rate = if source.is_some() { "stale" } else { "missing" };
+    for row in stmt.query_map([], |r| r.get::<_, String>(0)).storage()? {
+        let seller = row.storage()?;
+        crate::market_notifications::enqueue_user_notification_tx(
+            c,
+            "buyer",
+            &seller,
+            "voucher_seller_changed",
+            "voucher_seller",
+            &seller,
+            &format!("voucher-rate:{}:{seller}", source.unwrap_or_default()),
+            json!({"rate": rate}),
+            time,
+        )?;
+    }
+    Ok(())
+}
+
 /// What a listing costs now: the face value, converted at the verified
 /// USD/CNY rate for CNY, times the seller's multiplier clamped to the Owner's
 /// range. CNY has no price while the rate feed is stale.

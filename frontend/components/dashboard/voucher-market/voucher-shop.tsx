@@ -36,6 +36,7 @@ import {
 } from "@/lib/market-vouchers";
 import { sortVoucherListings, voucherErrandAlertCriteria, voucherErrandCoverage, type VoucherErrandCoverage } from "@/lib/market-voucher-errand";
 import { shortfallMinor as walletShortfallMinor } from "@/lib/market-wallet-money";
+import type { VoucherText } from "@/lib/voucher-text";
 import { cn } from "@/lib/utils";
 import {
   actionButton,
@@ -53,6 +54,17 @@ import { VoucherListingCard } from "./voucher-card";
 
 export const VOUCHER_CARD_GRID =
   "grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4";
+
+export function VoucherRateNote({ market, t }: { market: PublicVoucherMarket; t: VoucherText }) {
+  return market.trading && market.pricing.usdCnyRateMicros === null ? (
+    <p role="status" className="text-xs text-slate-500">
+      {t(
+        "The USD/CNY rate hasn't updated. CNY vouchers are hidden for now and will reappear automatically when the rate updates.",
+        "人民币汇率暂时没有更新，人民币卡密暂不显示，更新后自动恢复。",
+      )}
+    </p>
+  ) : null;
+}
 
 /**
  * The listing as it is now, looked up by id, with the pricing it was read at.
@@ -375,6 +387,7 @@ export function VoucherShop({
         </div>
       ) : null}
 
+      {!showMine && market ? <VoucherRateNote market={market} t={t} /> : null}
       {showMine ? null : market && !market.trading ? (
         <div className={emptyState}>
           <p>

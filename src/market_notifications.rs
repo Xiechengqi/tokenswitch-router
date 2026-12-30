@@ -830,6 +830,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
              FROM market_notification_outbox WHERE recipient_user_id = ?1
                AND event_kind NOT IN ('email_check','owner_alert')
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
+               AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
              ORDER BY created_at DESC, id DESC LIMIT 51",
         )
@@ -867,7 +868,8 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
                AND event_kind NOT IN ('email_check','owner_alert')
-               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')",
+               AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
+               AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)",
             params![user_id],
             |row| row.get(0),
         )
@@ -1816,6 +1818,7 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "voucher_seller_changed" => market_copy::voucher_rate_copy(p),
         "topup_review_required" | "topup_payment_not_found" => topup::copy(event, p),
         "topup_closed_unpaid" if p["channel"] == "perpay" => Some(LocalizedCopy {
             title_zh: "支付宝充值已关闭".into(),
@@ -2270,7 +2273,19 @@ fn render_email(item: &Claimed, dashboard: &str) -> (String, String, String) {
     email::render(item, dashboard)
 }
 
-fn voucher_seller_notice_current_tx(conn: &Connection, item: &Claimed) -> Result<bool, AppError> {
+fn voucher_seller_notice_current_tx(
+    conn: &Connection,
+    item: &Claimed,
+    time: &str,
+) -> Result<bool, AppError> {
+    if item.payload.get("rate").is_some() {
+        let at = DateTime::parse_from_rfc3339(time)
+            .map_err(|_| AppError::Internal("invalid voucher rate notice time".into()))?;
+        return Ok(
+            !crate::market_fx::load_snapshot(conn, 0)?.is_fresh_at(at.timestamp())
+                && crate::market_vouchers::has_cny_listing_tx(conn, Some(&item.recipient_user_id))?,
+        );
+    }
     let suspended = item.payload.get("suspended").and_then(Value::as_bool) != Some(false);
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM market_voucher_seller_suspensions WHERE user_id=?1 AND suspended=?2)",
@@ -2476,7 +2491,8 @@ mod tests {
             payload: json!({"suspended":true}),
             attempts: 1,
         };
-        assert!(voucher_seller_notice_current_tx(&c, &item).unwrap());
+        let time = "2026-12-30T09:00:00Z";
+        assert!(voucher_seller_notice_current_tx(&c, &item, time).unwrap());
         let (_, text) = render(&item, "https://router.example");
         assert!(text.contains("卡密出售已暂停"));
         assert!(text.ends_with("/vouchers/?view=selling"));
@@ -2485,9 +2501,9 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(!voucher_seller_notice_current_tx(&c, &item).unwrap());
+        assert!(!voucher_seller_notice_current_tx(&c, &item, time).unwrap());
         item.payload = json!({"suspended":false});
-        assert!(voucher_seller_notice_current_tx(&c, &item).unwrap());
+        assert!(voucher_seller_notice_current_tx(&c, &item, time).unwrap());
         let (_, text) = render(&item, "https://router.example");
         assert!(text.contains("已恢复"));
     }
