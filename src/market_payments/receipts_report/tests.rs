@@ -193,6 +193,24 @@ fn local_midnight_and_later_full_reversal() {
 }
 
 #[test]
+fn client_cover_is_one_cost_and_never_a_receipt() {
+    let c = crate::test_support::database().unwrap();
+    let before = summary(&c, range("0")).unwrap();
+    for inserted in [true, false] {
+        let j =
+            crate::market_wallet::credit_client_cover_tx(&c, "seller", 120, "segment", AT).unwrap();
+        assert_eq!(j.inserted, inserted);
+    }
+    let report = summary(&c, range("0")).unwrap();
+    assert_eq!(report["total"], before["total"]);
+    assert_eq!(
+        report["costs"],
+        json!([{"kind":"cover","count":1,"units":"120"}])
+    );
+    assert_eq!(report["days"][0]["costs"], report["costs"]);
+}
+
+#[test]
 fn downtime_covers_and_reversal_shortfalls_stay_out_of_receipts() {
     let c = crate::test_support::database().unwrap();
     fixture(&c);

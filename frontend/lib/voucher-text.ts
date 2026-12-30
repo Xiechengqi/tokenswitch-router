@@ -22,6 +22,10 @@ export function money(minor: number | bigint, currency = "USD") {
   const symbol = currencySymbol[currency];
   return symbol ? symbol + amount : `${currency} ${amount}`;
 }
+/** The amount to type into a payment app: `1234.50`, no symbol or separators. */
+export function plainAmount(minor: number) {
+  return money(minor).slice(1).replaceAll(",", "");
+}
 /** A face value: whole dollars without cents (`$10`). */
 export function faceLabel(minor: number) {
   return minor % 100 === 0

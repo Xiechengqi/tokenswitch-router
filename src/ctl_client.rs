@@ -18,7 +18,8 @@ use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::models::{ShareDescriptor, ShareSettingsPatch};
 
@@ -320,6 +321,102 @@ fn signature_bytes_for_method(
     mac.finalize().into_bytes().to_vec()
 }
 
+const SIGNATURE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_PENDING_GETS: usize = 10_000;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ControlTime {
+    pub wall_ms: i64,
+    pub monotonic: Instant,
+}
+
+impl ControlTime {
+    pub(crate) fn now() -> Self {
+        Self {
+            wall_ms: chrono::Utc::now().timestamp_millis(),
+            monotonic: Instant::now(),
+        }
+    }
+}
+
+/// Shared by the sending and receiving sides of this Router's public tunnel GETs.
+#[derive(Default)]
+pub(crate) struct TunnelGets(Mutex<PendingGets>);
+
+#[derive(Default)]
+struct PendingGets {
+    by_nonce: hashlink::LinkedHashMap<String, (Instant, String)>,
+    last_warning: Option<Instant>,
+}
+
+impl TunnelGets {
+    fn pending(&self, now: Instant) -> std::sync::MutexGuard<'_, PendingGets> {
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while pending
+            .by_nonce
+            .front()
+            .is_some_and(|(_, (sent, _))| now.saturating_duration_since(*sent) > SIGNATURE_WINDOW)
+        {
+            pending.by_nonce.pop_front();
+        }
+        pending
+    }
+
+    pub(crate) fn authorize(
+        &self,
+        request: reqwest::RequestBuilder,
+        path: &str,
+        installation: &str,
+        secret: &str,
+        now: ControlTime,
+    ) -> reqwest::RequestBuilder {
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let signed = sign_control_request(
+            request,
+            "GET",
+            path,
+            installation,
+            secret,
+            &[],
+            now.wall_ms,
+            &nonce,
+        );
+        let mut pending = self.pending(now.monotonic);
+        let mut warn = false;
+        if pending.by_nonce.len() >= MAX_PENDING_GETS {
+            pending.by_nonce.pop_front();
+            if pending.last_warning.is_none_or(|last| {
+                now.monotonic.saturating_duration_since(last) >= Duration::from_secs(60)
+            }) {
+                pending.last_warning = Some(now.monotonic);
+                warn = true;
+            }
+        }
+        pending
+            .by_nonce
+            .insert(nonce, (now.monotonic, installation.to_owned()));
+        drop(pending);
+        if warn {
+            tracing::warn!("pending tunnel GET limit reached, evicted oldest nonce");
+        }
+        signed
+    }
+
+    pub(crate) fn take(&self, installation: &str, nonce: &str, now: Instant) -> bool {
+        let mut pending = self.pending(now);
+        let Some((sent, owner)) = pending.by_nonce.get(nonce) else {
+            return false;
+        };
+        // Concurrent signers can acquire the lock out of timestamp order.
+        if owner != installation {
+            return false;
+        }
+        let expired = now.saturating_duration_since(*sent) > SIGNATURE_WINDOW;
+        pending.by_nonce.remove(nonce);
+        !expired
+    }
+}
+
 pub(crate) fn verify_control_request_signature(
     method: &str,
     path: &str,
@@ -330,8 +427,9 @@ pub(crate) fn verify_control_request_signature(
     provided_signature: &str,
     now_ms: i64,
 ) -> bool {
-    const SIGNATURE_WINDOW_MS: i64 = 5 * 60 * 1_000;
-    if nonce.trim().is_empty() || now_ms.abs_diff(timestamp_ms) > SIGNATURE_WINDOW_MS as u64 {
+    if nonce.trim().is_empty()
+        || now_ms.abs_diff(timestamp_ms) > SIGNATURE_WINDOW.as_millis() as u64
+    {
         return false;
     }
     let Ok(provided) = base64::engine::general_purpose::STANDARD.decode(provided_signature) else {
@@ -361,9 +459,29 @@ pub(crate) fn authorize_control_request(
     control_secret: &str,
     body: &[u8],
 ) -> reqwest::RequestBuilder {
-    let timestamp_ms = chrono::Utc::now().timestamp_millis();
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let signature = signature_for_method(method, path, control_secret, body, timestamp_ms, &nonce);
+    sign_control_request(
+        request,
+        method,
+        path,
+        installation_id,
+        control_secret,
+        body,
+        chrono::Utc::now().timestamp_millis(),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+}
+
+fn sign_control_request(
+    request: reqwest::RequestBuilder,
+    method: &str,
+    path: &str,
+    installation_id: &str,
+    control_secret: &str,
+    body: &[u8],
+    timestamp_ms: i64,
+    nonce: &str,
+) -> reqwest::RequestBuilder {
+    let signature = signature_for_method(method, path, control_secret, body, timestamp_ms, nonce);
     request
         .header("x-ctl-installation-id", installation_id)
         .header("x-ctl-timestamp-ms", timestamp_ms.to_string())
@@ -973,6 +1091,115 @@ mod tests {
             &signature,
             now_ms + 5 * 60 * 1_000 + 1,
         ));
+    }
+
+    fn registered_get(gets: &TunnelGets, path: &str, time: ControlTime) -> reqwest::Request {
+        gets.authorize(
+            reqwest::Client::new().get(format!("http://router.test{path}")),
+            path,
+            "inst-a",
+            "secret-a",
+            time,
+        )
+        .build()
+        .unwrap()
+    }
+
+    fn request_nonce(request: &reqwest::Request) -> String {
+        request.headers()["x-ctl-nonce"]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn tunnel_get_nonces_are_single_use_and_expire_on_monotonic_time() {
+        let gets = TunnelGets::default();
+        let base = Instant::now();
+        let sent = ControlTime {
+            wall_ms: 1_700_000_000_000,
+            monotonic: base,
+        };
+        let path = "/_share-router/health";
+        let request = registered_get(&gets, path, sent);
+        let nonce = request_nonce(&request);
+        assert!(gets.take("inst-a", &nonce, base + Duration::from_millis(1)));
+        assert!(!gets.take("inst-a", &nonce, base + Duration::from_millis(2)));
+        assert!(!gets.take("inst-a", "not-registered", base));
+
+        let expired = registered_get(&gets, path, sent);
+        let expired_nonce = request_nonce(&expired);
+        let expired_at = base + SIGNATURE_WINDOW + Duration::from_millis(1);
+        assert!(!gets.take("inst-a", &expired_nonce, expired_at));
+        assert!(
+            gets.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .by_nonce
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tunnel_get_nonce_take_is_atomic_across_threads() {
+        let gets = std::sync::Arc::new(TunnelGets::default());
+        let time = ControlTime::now();
+        let request = registered_get(&gets, "/_share-router/health", time);
+        let nonce = request_nonce(&request);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for _ in 0..2 {
+                let gets = gets.clone();
+                let barrier = barrier.clone();
+                let nonce = nonce.clone();
+                threads.push(scope.spawn(move || {
+                    barrier.wait();
+                    gets.take("inst-a", &nonce, time.monotonic)
+                }));
+            }
+            let successes = threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|passed| *passed)
+                .count();
+            assert_eq!(successes, 1);
+        });
+    }
+
+    #[test]
+    fn tunnel_get_nonce_limit_evicts_only_the_oldest_entry() {
+        let gets = TunnelGets::default();
+        let time = ControlTime {
+            wall_ms: 1_700_000_000_000,
+            monotonic: Instant::now(),
+        };
+        let path = "/_share-router/health";
+        let mut nonces = Vec::new();
+        for _ in 0..MAX_PENDING_GETS {
+            nonces.push(request_nonce(&registered_get(&gets, path, time)));
+        }
+        let newest = request_nonce(&registered_get(&gets, path, time));
+
+        assert!(!gets.take("inst-a", &nonces[0], time.monotonic));
+        assert!(gets.take("inst-a", &nonces[1], time.monotonic));
+        assert!(gets.take("inst-a", &newest, time.monotonic));
+    }
+
+    #[test]
+    fn poisoned_tunnel_get_nonce_lock_recovers() {
+        let gets = std::sync::Arc::new(TunnelGets::default());
+        let poisoned = gets.clone();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.0.lock().unwrap();
+            panic!("fixture");
+        }));
+        assert!(panic.is_err());
+
+        let time = ControlTime::now();
+        let request = registered_get(&gets, "/_share-router/health", time);
+        let nonce = request_nonce(&request);
+        assert!(gets.take("inst-a", &nonce, time.monotonic));
     }
 
     #[test]

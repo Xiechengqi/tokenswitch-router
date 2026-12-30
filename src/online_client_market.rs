@@ -2305,7 +2305,7 @@ fn buyer_leases(
 ) -> Result<Vec<Value>, AppError> {
     use crate::store::client_web_sessions::WORKSPACE_ACCESS;
     let mut stmt=c.prepare(&format!("SELECT r.id,r.installation_id,coalesce(r.host_label,r.alias),r.state,r.activated_at,r.cutoff_at,r.released_at,
-        COALESCE((SELECT json_group_array(json_object('kind',kind,'at',recorded_at,'count',occurrences)) FROM (SELECT kind,recorded_at,occurrences FROM online_client_events WHERE lease_id=r.id ORDER BY id DESC LIMIT 50)),'[]'),
+        COALESCE((SELECT json_group_array(json_object('kind',kind,'at',recorded_at,'count',occurrences)) FROM (SELECT kind,recorded_at,occurrences FROM online_client_events WHERE lease_id=r.id AND kind!='probe_skipped' ORDER BY id DESC LIMIT 50)),'[]'),
         (SELECT id FROM client_market_terminations t WHERE t.installation_id=r.id),coalesce(c.cycle_price_minor,q.cycle_price_minor),coalesce(c.renewal_policy='automatic',q.auto_renew),l.country_code,
         h.status,r.created_at,
         l.title,

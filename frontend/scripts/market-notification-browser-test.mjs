@@ -347,10 +347,21 @@ try {
     role: "provider", shareId: offer.shareId, share: offer.shareName, subscriptionId: "sub-9", buyerEmail,
     dailyUsd: 20, amountUnits: "26611200", title: "Share quota sold", summaryEn: "$20 a day for 7 days. The buyer paid $3.08.",
   }), objectKind: "share_daily", objectId: "sub-9", readAt: at };
+  const clientSettlement = { ...notice("market:client-settled", "service", "client_termination_settled", {
+    role: "provider", reason: "voluntary", terminationId: "term-1", clientReference: "hempro", amountUnits: "0",
+    titleZh: "hempro 的租约已结束", title: "Rental of hempro has ended",
+    summaryZh: "租客主动退租。", summaryEn: "The renter ended the rental.",
+  }), objectKind: "client_termination", objectId: "term-1", readAt: at };
+  const clientClaim = { ...notice("market:client-claim", "service", "client_termination_claim", {
+    role: "provider", action: "opened", terminationId: "term-2", clientReference: "hempro", responseDeadline: "2027-01-01T12:00:00Z",
+    titleZh: "hempro 的租客申请减免退租补偿", title: "The renter of hempro requested a lower exit fee",
+    summaryZh: "请在 2027-01-01 12:00 UTC 前减免补偿或申请站长裁决。逾期未回复，剩余补偿自动免除。",
+    summaryEn: "By 2027-01-01 12:00 UTC, reduce or waive the exit fee, or ask the site owner to decide. Otherwise the remaining fee is waived.",
+  }), objectKind: "client_termination", objectId: "term-2", readAt: at };
   let gone = false, details, above;
   await inbox.route("**/v1/**", async route => {
     const path = new URL(route.request().url()).pathname;
-    if (path === "/v1/notifications") return json(route, { items: [sale], unread: 0 });
+    if (path === "/v1/notifications") return json(route, { items: [sale, clientSettlement, clientClaim], unread: 0 });
     if (path === "/v1/market-maintenance/clients") return json(route, { items: [] });
     if (path.startsWith("/v1/share-market/me/")) return json(route, { listings: [], subscriptions: [] });
     if (!path.startsWith("/v1/share-daily/")) return route.fallback();
@@ -384,6 +395,15 @@ try {
     assert.equal(text.split("$20").length, 2);
     assert.equal(text.split("$3.08").length, 2);
     assert.ok(await entry.evaluate(el => el.scrollWidth <= el.clientWidth));
+    const settlementEntry = center.locator("li").filter({ hasText: "Rental of hempro has ended" });
+    await settlementEntry.getByText("The renter ended the rental.", { exact: false }).waitFor();
+    assert.doesNotMatch(await settlementEntry.innerText(), /\$0\.00/);
+    assert.ok(await settlementEntry.evaluate(el => el.scrollWidth <= el.clientWidth));
+    const claimEntry = center.locator("li").filter({ hasText: "The renter of hempro requested a lower exit fee" });
+    await claimEntry.getByText("By 2027-01-01 12:00 UTC", { exact: false }).waitFor();
+    assert.doesNotMatch(await claimEntry.innerText(), /\$0\.00|PRIVATE/);
+    assert.ok(await claimEntry.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await noOverflow();
     await entry.getByRole("link").click();
     await inbox.waitForURL(listing + "&buyer=sub-9");
     await card.waitFor();
@@ -393,6 +413,8 @@ try {
     release();
     await selected.waitFor();
     assert.equal(await selected.locator("[title]").getAttribute("title"), buyerEmail);
+    // The frame leaves room around the text.
+    assert.ok(await selected.evaluate(el => el.querySelector("[title]").getBoundingClientRect().left - el.getBoundingClientRect().left >= 8));
     assert.ok(await selected.evaluate(el => el.classList.contains("ring-inset") && el.classList.contains("ring-sky-200")));
     await inbox.waitForFunction(el => {
       const { top, bottom } = el.getBoundingClientRect();

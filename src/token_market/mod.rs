@@ -91,16 +91,40 @@ fn inactive() -> AppError {
 }
 
 fn unavailable(model: &str, busy: bool) -> AppError {
-    let (message, details) = if busy {
-        (
-            format!("All sellers of {model} are busy right now. Retry in a few seconds."),
-            json!({"reason":"busy","retryAfterSeconds":5}),
-        )
+    let details = if busy {
+        json!({"reason":"busy","retryAfterSeconds":5})
     } else {
-        (
-            format!("No seller of {model} is available right now."),
-            json!({"reason":"no_supply"}),
-        )
+        json!({"reason":"no_supply"})
+    };
+    availability_error(model, details, false)
+}
+
+fn availability_error(model: &str, details: Value, zh: bool) -> AppError {
+    let message = match (details["reason"].as_str(), zh) {
+        (Some("seller_failed"), true) => "卖家的上游服务出错了，这次没有收费。请重试。".into(),
+        (Some("seller_failed"), false) => {
+            "The seller's upstream service failed. You weren't charged. Please try again.".into()
+        }
+        (Some("busy"), true) => format!("{model} 的卖家现在都在忙，请过几秒再试。"),
+        (Some("busy"), false) => {
+            format!("All sellers of {model} are busy right now. Retry in a few seconds.")
+        }
+        _ => match (
+            details["retryAfterSeconds"].as_i64(),
+            details["limited"] == true,
+            zh,
+        ) {
+            (Some(n), true, true) => format!("{model} 的卖家暂时接不了单，约 {n} 秒后恢复。"),
+            (Some(n), true, false) => format!(
+                "Sellers of {model} can't take orders right now. Try again in about {n} seconds."
+            ),
+            (Some(n), false, true) => format!("{model} 的卖家刚出过错，约 {n} 秒后恢复。"),
+            (Some(n), false, false) => format!(
+                "Sellers of {model} are recovering from an error. Try again in about {n} seconds."
+            ),
+            (None, _, true) => format!("目前没有卖家能提供 {model}。"),
+            (None, _, false) => format!("No seller of {model} is available right now."),
+        },
     };
     AppError::Coded {
         status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -110,14 +134,31 @@ fn unavailable(model: &str, busy: bool) -> AppError {
     }
 }
 
-fn unavailable_until(model: &str, until: Option<i64>, ts: i64) -> AppError {
-    let mut err = unavailable(model, false);
-    if let Some(end) = until.filter(|&t| t > ts && t < i64::MAX)
-        && let AppError::Coded { details, .. } = &mut err
-    {
+fn limited(reason: &str) -> bool {
+    matches!(
+        reason,
+        "model_throttled"
+            | "model_capacity"
+            | "account_unavailable"
+            | "account_busy"
+            | "grant_busy"
+            | "share_busy"
+            | "client_busy"
+            | "window_exhausted"
+            | "grant_exhausted"
+            | "grant_unavailable"
+    )
+}
+
+fn unavailable_until(model: &str, until: Option<i64>, ts: i64, limited: bool) -> AppError {
+    let mut details = json!({"reason":"no_supply"});
+    if let Some(end) = until.filter(|&t| t > ts && t < i64::MAX) {
         details["retryAfterSeconds"] = json!(1 + (end - ts - 1) / 1000);
+        if limited {
+            details["limited"] = json!(true);
+        }
     }
-    err
+    availability_error(model, details, false)
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ use crate::ServerGeo;
 use crate::abuse::{ShareBanDecision, ShareClientBan, ShareClientBanPage};
 use crate::alerting::models::OperatorAlertSignal;
 use crate::config::{Config, DatabaseMode, tunnel_domain_host};
-use crate::ctl_client::authorize_control_request;
+use crate::ctl_client::{ControlTime, TunnelGets, authorize_control_request};
 use crate::database_lock::DatabaseLock;
 use crate::error::AppError;
 use crate::key_errors::{KeyError, KeyLookup};
@@ -1061,6 +1061,7 @@ fn build_dashboard_country_aggregation(
 pub struct AppStore {
     pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
+    pub(crate) tunnel_gets: Arc<TunnelGets>,
     /// The public Token Market catalog, shared by every visitor for a moment.
     pub(crate) token_market_catalog:
         Arc<Mutex<Option<(std::time::Instant, i64, serde_json::Value)>>>,
@@ -1957,6 +1958,7 @@ impl AppStore {
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
+            tunnel_gets: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             token_market_estimates: Default::default(),
@@ -2246,6 +2248,7 @@ impl AppStore {
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
+            tunnel_gets: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             token_market_estimates: Default::default(),
@@ -11640,22 +11643,6 @@ impl AppStore {
         Ok(lease)
     }
 
-    pub async fn consume_control_request_nonce(
-        &self,
-        installation_id: &str,
-        nonce: &str,
-    ) -> Result<(), AppError> {
-        validate_request_nonce(nonce)?;
-        let conn = self.conn.lock().await;
-        consume_request_nonce(
-            &conn,
-            installation_id,
-            "ctl_control_request",
-            nonce,
-            Utc::now(),
-        )
-    }
-
     pub async fn mark_lease_ready(
         &self,
         connection_id: &str,
@@ -11697,77 +11684,85 @@ impl AppStore {
             let conn = self.conn.lock().await;
             let installation = get_installation(&conn, &input.installation_id)?
                 .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
-            verify_signed_tunnel_request(
-                &conn,
-                &installation.public_key,
-                &input.installation_id,
-                "tunnel_lease_renew",
-                &input.renewal,
-                input.timestamp_ms,
-                &input.nonce,
-                &input.signature,
-            )?;
-            let lease = conn
-                .query_row(
-                    "SELECT subdomain, tunnel_type, used_at, state
+            // request_nonces and installations only. After power loss the
+            // tunnel is gone and the Client must request a new lease.
+            conn.write_at_risk_on_power_loss(|conn| {
+                verify_signed_tunnel_request(
+                    conn,
+                    &installation.public_key,
+                    &input.installation_id,
+                    "tunnel_lease_renew",
+                    &input.renewal,
+                    input.timestamp_ms,
+                    &input.nonce,
+                    &input.signature,
+                )?;
+                let lease = conn
+                    .query_row(
+                        "SELECT subdomain, tunnel_type, used_at, state
                      FROM leases
                      WHERE id = ?1 AND installation_id = ?2 AND connection_id = ?3
                        AND protocol_epoch = ?4 AND router_id = ?5 AND route_id = ?6
                        AND rotation_id = ?7 AND generation = ?8 AND expected_generation = ?9",
-                    params![
-                        input.renewal.lease_id,
-                        input.installation_id,
-                        input.renewal.connection_id,
-                        input.renewal.protocol_epoch,
-                        input.renewal.router_id,
-                        input.renewal.route_id,
-                        input.renewal.rotation_id,
-                        input.renewal.generation as i64,
-                        input.renewal.expected_generation as i64,
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, String>(3)?,
+                        params![
+                            input.renewal.lease_id,
+                            input.installation_id,
+                            input.renewal.connection_id,
+                            input.renewal.protocol_epoch,
+                            input.renewal.router_id,
+                            input.renewal.route_id,
+                            input.renewal.rotation_id,
+                            input.renewal.generation as i64,
+                            input.renewal.expected_generation as i64,
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|error| {
+                        AppError::Internal(format!(
+                            "query tunnel lease for renewal failed: {error}"
                         ))
-                    },
-                )
-                .optional()
-                .map_err(|error| {
-                    AppError::Internal(format!("query tunnel lease for renewal failed: {error}"))
-                })?
-                .ok_or_else(|| AppError::Conflict("tunnel lease is no longer renewable".into()))?;
-            if lease.2.is_none() {
-                return Err(AppError::Conflict(
-                    "tunnel lease has not established an SSH session".into(),
-                ));
-            }
-            if lease.3 != "active" {
-                return Err(AppError::Conflict("tunnel generation is not active".into()));
-            }
-            let head_generation = conn
-                .query_row(
-                    "SELECT active_generation FROM tunnel_route_heads
+                    })?
+                    .ok_or_else(|| {
+                        AppError::Conflict("tunnel lease is no longer renewable".into())
+                    })?;
+                if lease.2.is_none() {
+                    return Err(AppError::Conflict(
+                        "tunnel lease has not established an SSH session".into(),
+                    ));
+                }
+                if lease.3 != "active" {
+                    return Err(AppError::Conflict("tunnel generation is not active".into()));
+                }
+                let head_generation = conn
+                    .query_row(
+                        "SELECT active_generation FROM tunnel_route_heads
                      WHERE router_id = ?1 AND route_id = ?2 AND subdomain = ?3",
-                    params![input.renewal.router_id, input.renewal.route_id, lease.0],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(|error| {
-                    AppError::Internal(format!(
-                        "query tunnel route head for renewal failed: {error}"
-                    ))
-                })?
-                .ok_or_else(|| AppError::Conflict("tunnel route head is missing".into()))?;
-            if head_generation as u64 != input.renewal.generation {
-                return Err(AppError::Conflict(
-                    "tunnel route head belongs to another generation".into(),
-                ));
-            }
-            touch_installation_activity(&conn, &input.installation_id, &metadata, now)?;
-            (lease.0, lease.1)
+                        params![input.renewal.router_id, input.renewal.route_id, lease.0],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .map_err(|error| {
+                        AppError::Internal(format!(
+                            "query tunnel route head for renewal failed: {error}"
+                        ))
+                    })?
+                    .ok_or_else(|| AppError::Conflict("tunnel route head is missing".into()))?;
+                if head_generation as u64 != input.renewal.generation {
+                    return Err(AppError::Conflict(
+                        "tunnel route head belongs to another generation".into(),
+                    ));
+                }
+                touch_installation_activity(conn, &input.installation_id, &metadata, now)?;
+                Ok((lease.0, lease.1))
+            })?
         };
 
         let route = proxy
@@ -11789,35 +11784,42 @@ impl AppStore {
 
         let expires_at = Utc::now() + Duration::seconds(config.lease_ttl_secs);
         let conn = self.conn.lock().await;
-        let updated = conn
-            .execute(
-                "UPDATE leases
+        // leases and installation_client_tunnels only. A new lease replaces
+        // these expiry and last-seen times when the Client reconnects.
+        conn.write_at_risk_on_power_loss(|conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE leases
                  SET expires_at = ?4
                  WHERE id = ?1 AND installation_id = ?2 AND connection_id = ?3",
-                params![
-                    input.renewal.lease_id,
-                    input.installation_id,
-                    input.renewal.connection_id,
-                    expires_at.to_rfc3339()
-                ],
-            )
-            .map_err(|error| AppError::Internal(format!("renew tunnel lease failed: {error}")))?;
-        if updated != 1 {
-            return Err(AppError::Conflict(
-                "tunnel lease changed during renewal".into(),
-            ));
-        }
-        if tunnel_type == "client-web-http" {
-            conn.execute(
-                "UPDATE installation_client_tunnels
+                    params![
+                        input.renewal.lease_id,
+                        input.installation_id,
+                        input.renewal.connection_id,
+                        expires_at.to_rfc3339()
+                    ],
+                )
+                .map_err(|error| {
+                    AppError::Internal(format!("renew tunnel lease failed: {error}"))
+                })?;
+            if updated != 1 {
+                return Err(AppError::Conflict(
+                    "tunnel lease changed during renewal".into(),
+                ));
+            }
+            if tunnel_type == "client-web-http" {
+                conn.execute(
+                    "UPDATE installation_client_tunnels
                  SET last_seen_at = ?2, updated_at = ?2
                  WHERE installation_id = ?1",
-                params![input.installation_id, Utc::now().to_rfc3339()],
-            )
-            .map_err(|error| {
-                AppError::Internal(format!("touch renewed client tunnel failed: {error}"))
-            })?;
-        }
+                    params![input.installation_id, Utc::now().to_rfc3339()],
+                )
+                .map_err(|error| {
+                    AppError::Internal(format!("touch renewed client tunnel failed: {error}"))
+                })?;
+            }
+            Ok(())
+        })?;
         Ok(RenewLeaseResponse {
             protocol_epoch: input.renewal.protocol_epoch,
             router_id: input.renewal.router_id,
@@ -11990,7 +11992,7 @@ impl AppStore {
         } else {
             request
         };
-        let probe = crate::ctl_client::authorize_control_request(
+        let probe = authorize_control_request(
             request,
             "GET",
             PROBE_PATH,
@@ -17120,7 +17122,8 @@ impl AppStore {
         let observed_at = Utc::now();
         let now = observed_at.timestamp();
         let conn = self.conn.lock().await;
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO share_health_checks (
                 share_id, checked_at, is_healthy, status, reason, router_epoch
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -17135,18 +17138,19 @@ impl AppStore {
         )
         .map_err(|e| AppError::Internal(format!("insert route health failed: {e}")))?;
         client_chat::record_share_presence_observation_tx(
-            &conn,
+            &tx,
             share_id,
             status,
             reason,
             router_epoch,
             observed_at,
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM share_health_checks WHERE checked_at < ?1",
             params![now - 86_400],
         )
         .map_err(|e| AppError::Internal(format!("prune route health failed: {e}")))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -17159,7 +17163,8 @@ impl AppStore {
     ) -> Result<(), AppError> {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().await;
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO installation_health_checks (
                 installation_id, checked_at, is_healthy, status, reason, router_epoch
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -17173,13 +17178,14 @@ impl AppStore {
             ],
         )
         .map_err(|e| AppError::Internal(format!("insert installation route health failed: {e}")))?;
-        record_installation_online_day_minute_conn(&conn, installation_id, now, status)?;
-        conn.execute(
+        record_installation_online_day_minute_conn(&tx, installation_id, now, status)?;
+        tx.execute(
             "DELETE FROM installation_health_checks WHERE checked_at < ?1",
             params![now - 86_400],
         )
         .map_err(|e| AppError::Internal(format!("prune installation route health failed: {e}")))?;
-        prune_installation_online_days_conn(&conn, now)?;
+        prune_installation_online_days_conn(&tx, now)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -18243,17 +18249,18 @@ async fn fetch_share_request_logs_from_route(
         .await?
         .filter(|secret| !secret.trim().is_empty())
         .ok_or_else(|| AppError::Unauthorized("installation control secret is missing".into()))?;
-    let response = authorize_control_request(
-        client.get(&url),
-        "GET",
-        &path,
-        installation_id,
-        &control_secret,
-        &[],
-    )
-    .send()
-    .await
-    .map_err(|e| AppError::Internal(format!("fetch share request logs failed: {e}")))?;
+    let response = store
+        .tunnel_gets
+        .authorize(
+            client.get(&url),
+            &path,
+            installation_id,
+            &control_secret,
+            ControlTime::now(),
+        )
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("fetch share request logs failed: {e}")))?;
 
     if !response.status().is_success() {
         return Err(AppError::Internal(format!(
@@ -18288,17 +18295,18 @@ pub async fn fetch_share_runtime_snapshot_from_route(
         .await?
         .filter(|secret| !secret.trim().is_empty())
         .ok_or_else(|| AppError::Unauthorized("installation control secret is missing".into()))?;
-    let response = authorize_control_request(
-        client.get(&url),
-        "GET",
-        &path,
-        installation_id,
-        &control_secret,
-        &[],
-    )
-    .send()
-    .await
-    .map_err(|e| AppError::Internal(format!("fetch share runtime failed: {e}")))?;
+    let response = store
+        .tunnel_gets
+        .authorize(
+            client.get(&url),
+            &path,
+            installation_id,
+            &control_secret,
+            ControlTime::now(),
+        )
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("fetch share runtime failed: {e}")))?;
 
     if !response.status().is_success() {
         return Err(AppError::Internal(format!(
@@ -49966,46 +49974,46 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    #[tokio::test]
-    async fn renew_lease_extends_active_connection_without_replacing_route() {
-        let (store, mut config) = setup_store("renew-active-lease").await;
+    struct ActiveRenewalFixture {
+        store: AppStore,
+        config: Config,
+        proxy: Arc<ProxyRegistry>,
+        signing_key: SigningKey,
+        installation_id: String,
+        lease: IssueLeaseResponse,
+    }
+
+    async fn active_renewal_fixture(name: &str) -> ActiveRenewalFixture {
+        let (store, mut config) = setup_store(name).await;
         config.lease_ttl_secs = 300;
-        let signing_key = insert_signed_installation(&store, "inst-active-renew").await;
-        insert_share(
-            &store,
-            "inst-active-renew",
-            "share-active-renew",
-            "active-renew-sub",
-            "active",
-        )
-        .await;
-        let proxy = ProxyRegistry::default();
+        let installation_id = "inst-active-renew".to_owned();
+        let share_id = "share-active-renew";
+        let subdomain = "active-renew-sub";
+        let signing_key = insert_signed_installation(&store, &installation_id).await;
+        insert_share(&store, &installation_id, share_id, subdomain, "active").await;
+        let proxy = Arc::new(ProxyRegistry::default());
         let issued_at_ms = Utc::now().timestamp_millis();
-        let issue_nonce = Uuid::new_v4().to_string();
         let mut issue_request = IssueLeaseRequest {
             protocol_epoch: PROTOCOL_EPOCH.into(),
             router_id: "127.0.0.1".into(),
-            installation_id: "inst-active-renew".into(),
-            route_id: "share:share-active-renew".into(),
+            installation_id: installation_id.clone(),
+            route_id: format!("share:{share_id}"),
             rotation_id: Uuid::new_v4().to_string(),
             generation: 1,
             expected_generation: 0,
-            requested_subdomain: "active-renew-sub".into(),
+            requested_subdomain: subdomain.into(),
             tunnel_type: "http".into(),
             timestamp_ms: issued_at_ms,
-            nonce: issue_nonce,
+            nonce: Uuid::new_v4().to_string(),
             signature: String::new(),
-            share: Some(test_share_descriptor(
-                "share-active-renew",
-                "active-renew-sub",
-            )),
+            share: Some(test_share_descriptor(share_id, subdomain)),
             signed_share: None,
         };
         issue_request.signature = sign_issue_lease_request(&signing_key, &issue_request);
         let lease = store
             .issue_lease(
                 &config,
-                &proxy,
+                proxy.as_ref(),
                 issue_request,
                 ClientMetadata {
                     ip: Some("127.0.0.1".into()),
@@ -50025,12 +50033,12 @@ pub(crate) mod tests {
             .expect("mark lease ready");
         proxy
             .register_candidate_with_kind(
-                "active-renew-sub".into(),
+                subdomain.into(),
                 "127.0.0.1:65530".into(),
                 RouteKind::Share,
-                Some("inst-active-renew".into()),
+                Some(installation_id.clone()),
                 Some(lease.connection_id.clone()),
-                Some("share-active-renew".into()),
+                Some(share_id.into()),
                 Some("Active Renew".into()),
                 false,
                 -1,
@@ -50042,7 +50050,7 @@ pub(crate) mod tests {
             .expect("register active test candidate");
         proxy
             .promote_candidate(
-                "active-renew-sub",
+                subdomain,
                 &lease.connection_id,
                 &lease.rotation_id,
                 lease.generation,
@@ -50074,8 +50082,18 @@ pub(crate) mod tests {
             )
             .expect("seed active route head");
         }
+        ActiveRenewalFixture {
+            store,
+            config,
+            proxy,
+            signing_key,
+            installation_id,
+            lease,
+        }
+    }
 
-        let renewal = RenewLeasePayload {
+    fn renewal_payload(lease: &IssueLeaseResponse) -> RenewLeasePayload {
+        RenewLeasePayload {
             protocol_epoch: lease.protocol_epoch.clone(),
             router_id: lease.router_id.clone(),
             lease_id: lease.lease_id.clone(),
@@ -50084,27 +50102,60 @@ pub(crate) mod tests {
             rotation_id: lease.rotation_id.clone(),
             generation: lease.generation,
             expected_generation: lease.expected_generation,
-        };
+        }
+    }
+
+    fn signed_renewal_payload(
+        signing_key: &SigningKey,
+        installation_id: &str,
+        renewal: RenewLeasePayload,
+    ) -> RenewLeaseRequest {
         let timestamp_ms = Utc::now().timestamp_millis();
         let nonce = Uuid::new_v4().to_string();
-        let request = RenewLeaseRequest {
-            installation_id: "inst-active-renew".into(),
+        let signature = sign_tunnel_test_payload(
+            signing_key,
+            installation_id,
+            "tunnel_lease_renew",
+            &renewal,
             timestamp_ms,
-            nonce: nonce.clone(),
-            signature: sign_tunnel_test_payload(
-                &signing_key,
-                "inst-active-renew",
-                "tunnel_lease_renew",
-                &renewal,
-                timestamp_ms,
-                &nonce,
-            ),
+            &nonce,
+        );
+        RenewLeaseRequest {
+            installation_id: installation_id.into(),
+            timestamp_ms,
+            nonce,
+            signature,
             renewal,
-        };
-        let renewed = store
+        }
+    }
+
+    fn signed_renewal_request(
+        signing_key: &SigningKey,
+        installation_id: &str,
+        lease: &IssueLeaseResponse,
+    ) -> RenewLeaseRequest {
+        signed_renewal_payload(signing_key, installation_id, renewal_payload(lease))
+    }
+
+    async fn assert_main_database_full(store: &AppStore) {
+        let conn = store.conn.lock().await;
+        assert_eq!(conn.synchronous().expect("read synchronous"), 2);
+    }
+
+    #[tokio::test]
+    async fn renew_lease_extends_active_connection_without_replacing_route() {
+        let fixture = active_renewal_fixture("renew-active-lease").await;
+        assert_main_database_full(&fixture.store).await;
+        let request = signed_renewal_request(
+            &fixture.signing_key,
+            &fixture.installation_id,
+            &fixture.lease,
+        );
+        let renewed = fixture
+            .store
             .renew_lease(
-                &config,
-                &proxy,
+                &fixture.config,
+                fixture.proxy.as_ref(),
                 request.clone(),
                 ClientMetadata {
                     ip: Some("127.0.0.1".into()),
@@ -50113,20 +50164,47 @@ pub(crate) mod tests {
             )
             .await
             .expect("renew active lease");
+        assert_main_database_full(&fixture.store).await;
 
-        assert!(renewed.expires_at >= lease.expires_at);
-        let route = proxy
+        assert!(renewed.expires_at >= fixture.lease.expires_at);
+        let route = fixture
+            .proxy
             .backend_for_host(
-                &format!("active-renew-sub.{}", config.tunnel_domain),
-                &config.tunnel_domain,
+                &format!("active-renew-sub.{}", fixture.config.tunnel_domain),
+                &fixture.config.tunnel_domain,
             )
             .await
             .expect("active route remains registered");
-        assert_eq!(route.connection_id(), Some(lease.connection_id.as_str()));
-        let replay = store
+        assert_eq!(
+            route.connection_id(),
+            Some(fixture.lease.connection_id.as_str())
+        );
+
+        let mut missing = renewal_payload(&fixture.lease);
+        missing.lease_id = "missing-lease".into();
+        let rejection_request =
+            signed_renewal_payload(&fixture.signing_key, &fixture.installation_id, missing);
+        let business_error = fixture
+            .store
             .renew_lease(
-                &config,
-                &proxy,
+                &fixture.config,
+                fixture.proxy.as_ref(),
+                rejection_request,
+                ClientMetadata {
+                    ip: None,
+                    country_code: None,
+                },
+            )
+            .await
+            .expect_err("a correctly signed missing lease must be rejected");
+        assert!(business_error.to_string().contains("no longer renewable"));
+        assert_main_database_full(&fixture.store).await;
+
+        let replay = fixture
+            .store
+            .renew_lease(
+                &fixture.config,
+                fixture.proxy.as_ref(),
                 request,
                 ClientMetadata {
                     ip: None,
@@ -50136,8 +50214,111 @@ pub(crate) mod tests {
             .await
             .expect_err("renewal nonce replay must fail");
         assert!(replay.to_string().contains("nonce already used"));
+        assert_main_database_full(&fixture.store).await;
 
+        let _ = std::fs::remove_file(&fixture.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn new_store_defaults_main_database_to_full_synchronous() {
+        let (store, config) = setup_store("main-database-full-default").await;
+        assert_main_database_full(&store).await;
         let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn balance_write_after_renewal_still_runs_at_full_synchronous() {
+        let fixture = active_renewal_fixture("renew-then-balance-full").await;
+        let request = signed_renewal_request(
+            &fixture.signing_key,
+            &fixture.installation_id,
+            &fixture.lease,
+        );
+        fixture
+            .store
+            .renew_lease(
+                &fixture.config,
+                fixture.proxy.as_ref(),
+                request,
+                ClientMetadata {
+                    ip: None,
+                    country_code: None,
+                },
+            )
+            .await
+            .expect("renew active lease");
+
+        let conn = fixture.store.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("begin balance write");
+        crate::market_wallet::credit_verified_topup_tx(
+            &tx,
+            "buyer",
+            "renewal-followup-topup",
+            100,
+            "renewal-followup-receipt",
+            &Utc::now().to_rfc3339(),
+        )
+        .expect("write a real wallet credit");
+        assert_eq!(tx.synchronous().expect("read synchronous"), 2);
+        tx.commit().expect("commit wallet credit");
+        drop(conn);
+        assert_main_database_full(&fixture.store).await;
+        let _ = std::fs::remove_file(&fixture.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiting_renewal_leaves_full_and_the_lock_reusable() {
+        let fixture = active_renewal_fixture("renew-cancelled-while-waiting").await;
+        let blocker = fixture.store.conn.lock().await;
+        let store = fixture.store.clone();
+        let config = fixture.config.clone();
+        let proxy = fixture.proxy.clone();
+        let request = signed_renewal_request(
+            &fixture.signing_key,
+            &fixture.installation_id,
+            &fixture.lease,
+        );
+        let task = tokio::spawn(async move {
+            store
+                .renew_lease(
+                    &config,
+                    proxy.as_ref(),
+                    request,
+                    ClientMetadata {
+                        ip: None,
+                        country_code: None,
+                    },
+                )
+                .await
+        });
+        for _ in 0..100 {
+            if fixture.store.conn.waiter_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fixture.store.conn.waiter_count(), 1);
+
+        task.abort();
+        let join = task.await;
+        assert!(matches!(join, Err(error) if error.is_cancelled()));
+        assert_eq!(fixture.store.conn.waiter_count(), 0);
+        drop(blocker);
+
+        let conn = fixture.store.conn.lock().await;
+        assert_eq!(conn.synchronous().expect("read synchronous"), 2);
+        let renewal_nonces: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_nonces WHERE action = 'tunnel_lease_renew'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count renewal nonces");
+        assert_eq!(renewal_nonces, 0);
+        drop(conn);
+        let _ = std::fs::remove_file(&fixture.config.database.path);
     }
 
     #[tokio::test]
@@ -66098,6 +66279,184 @@ pub(crate) mod tests {
         assert_eq!(healthy_count, 1);
         drop(conn);
         let _ = std::fs::remove_file(config.database.path);
+    }
+
+    fn route_health_wal_path(path: &std::path::Path) -> std::path::PathBuf {
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        std::path::PathBuf::from(wal)
+    }
+
+    /// Starts an empty WAL, so an automatic checkpoint cannot hide a commit.
+    async fn reset_wal(store: &AppStore, path: &std::path::Path) {
+        let conn = store.conn.lock().await;
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .expect("truncate WAL");
+        assert_eq!(busy, 0);
+        let wal = std::fs::metadata(route_health_wal_path(path)).expect("stat WAL");
+        assert_eq!(wal.len(), 0);
+    }
+
+    fn wal_commit_frames(path: &std::path::Path) -> usize {
+        let bytes = std::fs::read(route_health_wal_path(path)).expect("read WAL");
+        assert!(bytes.len() > 32, "WAL has no frames");
+        let page_size = match u32::from_be_bytes(bytes[8..12].try_into().unwrap()) {
+            1 => 65_536,
+            size => size as usize,
+        };
+        let frames = bytes[32..].chunks_exact(24 + page_size);
+        assert!(frames.remainder().is_empty(), "WAL must end on a frame");
+        // A commit frame stores the database size in pages. Others store zero.
+        frames.filter(|frame| frame[4..8] != [0; 4]).count()
+    }
+
+    #[tokio::test]
+    async fn route_health_writes_use_one_full_transaction_each() {
+        let (store, config) = setup_store("route-health-single-commit").await;
+        insert_installation(&store, "inst-health-commit").await;
+        insert_share(
+            &store,
+            "inst-health-commit",
+            "share-health-commit",
+            "health-commit-sub",
+            "active",
+        )
+        .await;
+        let reader = {
+            let conn = store.conn.lock().await;
+            conn.open_reader().expect("open route health reader")
+        };
+        let data_version = || {
+            reader
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .expect("read data version")
+        };
+
+        let before_share_version = data_version();
+        reset_wal(&store, &config.database.path).await;
+        store
+            .record_share_route_health(
+                "share-health-commit",
+                RouteHealthStatus::Healthy,
+                "healthy",
+                "router-test",
+            )
+            .await
+            .expect("record Share health");
+        let after_share_version = data_version();
+        assert_ne!(before_share_version, after_share_version);
+        assert_eq!(
+            wal_commit_frames(&config.database.path),
+            1,
+            "Share health must commit exactly once"
+        );
+        assert_main_database_full(&store).await;
+
+        let before_installation_version = data_version();
+        reset_wal(&store, &config.database.path).await;
+        store
+            .record_installation_route_health(
+                "inst-health-commit",
+                RouteHealthStatus::Healthy,
+                "healthy",
+                "router-test",
+            )
+            .await
+            .expect("record installation health");
+        let after_installation_version = data_version();
+        assert_ne!(before_installation_version, after_installation_version);
+        assert_eq!(
+            wal_commit_frames(&config.database.path),
+            1,
+            "Client health must commit exactly once"
+        );
+        assert_main_database_full(&store).await;
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn route_health_midwrite_errors_leave_no_rows_behind() {
+        let (store, config) = setup_store("route-health-rollback").await;
+        insert_installation(&store, "inst-health-rollback").await;
+        insert_share(
+            &store,
+            "inst-health-rollback",
+            "share-health-rollback",
+            "health-rollback-sub",
+            "active",
+        )
+        .await;
+        {
+            let conn = store.conn.lock().await;
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_share_presence_insert
+                 BEFORE INSERT ON share_presence_state BEGIN
+                   SELECT RAISE(ABORT, 'fixture share presence failure');
+                 END;
+                 CREATE TEMP TRIGGER fail_installation_online_day_insert
+                 BEFORE INSERT ON installation_online_days BEGIN
+                   SELECT RAISE(ABORT, 'fixture installation online failure');
+                 END;",
+            )
+            .expect("install health failure triggers");
+        }
+
+        let share_error = store
+            .record_share_route_health(
+                "share-health-rollback",
+                RouteHealthStatus::Healthy,
+                "healthy",
+                "router-test",
+            )
+            .await
+            .expect_err("injected Share presence write must fail");
+        assert!(
+            share_error
+                .to_string()
+                .contains("fixture share presence failure")
+        );
+        let installation_error = store
+            .record_installation_route_health(
+                "inst-health-rollback",
+                RouteHealthStatus::Healthy,
+                "healthy",
+                "router-test",
+            )
+            .await
+            .expect_err("injected Client online-day write must fail");
+        assert!(
+            installation_error
+                .to_string()
+                .contains("fixture installation online failure")
+        );
+
+        let conn = store.conn.lock().await;
+        for (sql, label) in [
+            (
+                "SELECT COUNT(*) FROM share_health_checks WHERE share_id = 'share-health-rollback'",
+                "Share health rows",
+            ),
+            (
+                "SELECT COUNT(*) FROM share_presence_state WHERE share_id = 'share-health-rollback'",
+                "Share presence rows",
+            ),
+            (
+                "SELECT COUNT(*) FROM installation_health_checks WHERE installation_id = 'inst-health-rollback'",
+                "Client health rows",
+            ),
+            (
+                "SELECT COUNT(*) FROM installation_online_days WHERE installation_id = 'inst-health-rollback'",
+                "Client online-day rows",
+            ),
+        ] {
+            let rows: i64 = conn
+                .query_row(sql, [], |row| row.get(0))
+                .expect("count rollback rows");
+            assert_eq!(rows, 0, "{label} must roll back");
+        }
+        drop(conn);
+        let _ = std::fs::remove_file(&config.database.path);
     }
 
     #[tokio::test]

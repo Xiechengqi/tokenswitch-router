@@ -6,9 +6,9 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { canMarkNotificationRead, clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
+import { canMarkNotificationRead, clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
   reconcileNotificationPage, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
-import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
+import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
 import { familyKeyName } from "@/components/market/daily/model";
@@ -22,12 +22,6 @@ import { MarketTodoList } from "./market-todo-list";
 
 const REFRESH_MS = 60_000;
 type FeedRequest = { cursor?: string; reconcile?: boolean };
-
-function payloadAmount(payload: Record<string, unknown>) {
-  if (typeof payload.amountMinor === "number" && Number.isSafeInteger(payload.amountMinor)) return formatMinorUsd(payload.amountMinor);
-  if (typeof payload.amountUnits === "string" && /^-?\d+$/.test(payload.amountUnits)) return formatWalletUnits(payload.amountUnits);
-  return null;
-}
 
 /** A business-event feed, independent from email delivery and chat unread state. */
 export function NotificationsBell() {
@@ -258,7 +252,7 @@ export function NotificationsBell() {
             const alertCopy = localizedNotice(item, locale);
             const quotaSummary = (item.eventKind === "share_daily_sold" || item.eventKind === "share_daily_started") && alertCopy?.summary;
             const buyerEmail = item.payload.role === "provider" && typeof item.payload.buyerEmail === "string" ? item.payload.buyerEmail : null;
-            const amount = order || leaseActions || dailyGroup || quotaSummary ? null : payloadAmount(item.payload);
+            const amount = order || leaseActions || dailyGroup || quotaSummary ? null : notificationAmount(item);
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const trial = shareTrialAction(item);

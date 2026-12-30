@@ -369,7 +369,7 @@ const COSTS: &str = "SELECT p.created_at,
     CROSS JOIN market_journal_transactions j ON j.id=p.journal_id
     WHERE p.account_kind='owner_loss' AND p.subject_id='owner'
       AND p.created_at>=?1 AND p.created_at<?2
-      AND (j.source_kind='topup' OR (j.source_kind='share_daily_day' AND j.action='platform_cover'))";
+      AND (j.source_kind='topup' OR (j.source_kind IN ('share_daily_day','monthly_segment') AND j.action='platform_cover'))";
 
 type Costs = BTreeMap<String, (usize, i64)>;
 

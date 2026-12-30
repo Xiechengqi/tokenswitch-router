@@ -1,7 +1,7 @@
 import { accessRequestHref, sellerClaimHref, shareTerminationHref } from "./market-todos";
 import { workspaceHref } from "./client-workspace";
 import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
-import { suggestedTokenTopupUnits, walletTopupCheckoutHref, walletTopupHref } from "./market-wallet-money";
+import { formatMinorUsd, formatWalletUnits, suggestedTokenTopupUnits, walletTopupCheckoutHref, walletTopupHref } from "./market-wallet-money";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { interpolate, messages, type MessageKey } from "@/lib/i18n";
@@ -54,6 +54,14 @@ export async function getNotifications(cursor?: string) {
 
 export function canMarkNotificationRead(item: UserNotification, pending: ReadonlySet<string>) {
   return !item.readAt && !pending.has(item.id);
+}
+
+export function notificationAmount(item: UserNotification) {
+  if (item.eventKind === "client_termination_settled" || item.eventKind === "client_termination_claim") return null;
+  const { payload } = item;
+  if (typeof payload.amountMinor === "number" && Number.isSafeInteger(payload.amountMinor)) return formatMinorUsd(payload.amountMinor);
+  if (typeof payload.amountUnits === "string" && /^-?\d+$/.test(payload.amountUnits)) return formatWalletUnits(payload.amountUnits);
+  return null;
 }
 
 /** After concurrent reads, keep the loaded tail if the fresh first page still joins it. */
@@ -160,7 +168,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
   if (category !== "system" && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
     && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
-    "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
+    "client_lease_expiring", "client_termination_settled", "client_termination_claim", "renewal_upcoming_shortfall",
     "contract_suspended", "contract_terminating_soon", "contract_resumed",
     "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",

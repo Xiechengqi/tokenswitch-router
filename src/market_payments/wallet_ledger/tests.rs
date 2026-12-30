@@ -50,6 +50,31 @@ fn bills(c: &Connection, user: &str) -> Vec<WalletTransactionView> {
 }
 
 #[test]
+fn client_cover_is_seller_income_without_a_buyer_link() {
+    let c = crate::test_support::database().unwrap();
+    let net = crate::market_platform_contracts::client_cover::tests::covered_hour(&c);
+    c.execute("UPDATE online_client_leases SET host_label='east'", [])
+        .unwrap();
+    for rows in [
+        bills(&c, "provider"),
+        recent_journals_tx(&c, "provider").unwrap(),
+    ] {
+        assert_eq!(rows.len(), 1);
+        let item = &rows[0];
+        assert_eq!(item.kind, Kind::EarningConversion);
+        assert_eq!(item.market, Some(Market::Client));
+        assert_eq!(item.title.as_deref(), Some("east"));
+        assert_eq!(item.delta_units, net);
+        assert!(item.target_id.is_none());
+    }
+    let buyer = bills(&c, "buyer");
+    assert!(buyer.iter().all(|r| r.action != "platform_cover"));
+    let refund = buyer.iter().find(|r| r.kind == Kind::ClientRefund).unwrap();
+    assert_eq!(refund.target_id.as_deref(), Some("lease:installation-1"));
+    assert!(refund.delta_units > net);
+}
+
+#[test]
 fn token_requests_net_both_accounts_and_keep_refunds_and_income_separate() {
     let c = crate::test_support::database().unwrap();
     topup(&c, "buyer", "initial", Z);
@@ -578,6 +603,7 @@ fn every_known_wallet_action_has_a_name() {
         ("metered_batch", "capture", -1, ServiceUsage),
         ("metered_accrual", "debit_and_earn", -1, ServiceUsage),
         ("monthly_segment", "refund", 1, ServiceRefund),
+        ("monthly_segment", "platform_cover", 1, EarningConversion),
     ];
     for (source, action, delta, expected) in cases {
         let daily = Daily {

@@ -163,7 +163,7 @@ function codedErrorText(
   t: (en: string, zh: string) => string,
 ): string | undefined {
   if (e.code === "VOUCHER_QUESTION_LIMIT") return t("This order already has 10 questions.", "这笔订单已提问 10 次。");
-  if (e.code === "VOUCHER_REVERSAL_WINDOW") return t("Report a payment reversal within 180 days of delivery.", "请在交卡后 180 天内报告付款撤回。");
+  if (e.code === "VOUCHER_REVERSAL_WINDOW") return t("Report a payment reversal within 365 days of delivery.", "请在交卡后 365 天内报告付款撤回。");
   if (e.code === "VOUCHER_REVERSAL_REPORTED") return t("A reversal was already reported for this order.", "这笔订单已报告过付款撤回。");
   if (e.code === "VOUCHER_DECISION_TOO_EARLY") {
     const { role, dueAt } = e.details ?? {};

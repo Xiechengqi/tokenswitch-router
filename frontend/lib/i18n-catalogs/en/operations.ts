@@ -901,7 +901,7 @@ export default {
  "version.backup.title": "Database backups",
  "version.backup.turso": "Turso hosts and backs up the database.",
  "version.backup.unavailable": "Couldn’t read backup status. Refresh to try again.",
- "version.backup.upgrade": "Before upgrade",
+ "version.backup.upgrade": "Pre-upgrade",
  "version.backup.write_failed": "Could not write the backup.",
  "version.binaryPath": "Program path",
  "version.built": "Built",

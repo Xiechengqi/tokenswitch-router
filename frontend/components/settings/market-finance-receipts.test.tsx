@@ -8,6 +8,7 @@ import { messages } from "@/lib/i18n-all";
 import { differenceAmounts, presetPeriod, receiptHref, receiptPeriod, zoneLabel, type Receipts } from "@/lib/market-finance-receipts";
 import { CaseCounts, unexplainedLoss } from "./market-finance-overview";
 import { ReceiptSummary } from "./market-finance-receipts";
+import { codeLabel } from "./market-finance-shared";
 
 const period = receiptPeriod("2026-12-01", "2026-12-02", "480")!;
 const totals = { count: 1, grossMinor: 1000, creditMinor: 980, feeMinor: 20, reversedMinor: 0 };
@@ -62,6 +63,11 @@ test("losses stand out only beyond the downtime payments", () => {
 
 for (const locale of ["zh-CN", "en"] as const) {
   const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+  test(`Client downtime payment cases have their own labels in ${locale}`, () => {
+    const label = (code: string) => codeLabel(t, "settings.marketFinance.case.", code);
+    assert.equal(label("client_cover_mismatch"), t("settings.marketFinance.case.client_cover_mismatch"));
+    assert.equal(label("client_cover_orphan_journal"), t("settings.marketFinance.case.client_cover_orphan_journal"));
+  });
   test(`pending receipts precede daily amounts and totals contain only USD in ${locale}`, () => {
     const render = (report: Receipts) => renderToStaticMarkup(<ReceiptSummary data={report} period={period} t={t} owner />);
     const html = render(data);

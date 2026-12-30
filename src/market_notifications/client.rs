@@ -90,9 +90,8 @@ fn notice_time(at: &str) -> Option<String> {
     )
 }
 
-pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
-    p.get("leaseId")?.as_str()?;
-    let label = p["clientLabel"]
+fn label(p: &Value) -> &str {
+    p["clientLabel"]
         .as_str()
         .or_else(|| p["clientReference"].as_str())
         .filter(|s| {
@@ -101,7 +100,164 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 && s.chars()
                     .all(|c| (c.is_ascii() && !c.is_control()) || ('一'..='鿿').contains(&c))
         })
-        .unwrap_or("Client");
+        .unwrap_or("Client")
+}
+
+pub(super) fn positive_units(p: &Value, key: &str) -> Option<String> {
+    let units = p[key].as_str()?;
+    if units.parse::<i64>().ok()? <= 0 {
+        return None;
+    }
+    dollars(&json!({"amountUnits":units}))
+}
+
+fn seller_settlement(p: &Value, label: &str) -> LocalizedCopy {
+    use crate::client_market_termination::{
+        AI_REASON, COUNTRY_REASON, OUTAGE_REASON, PRICE_REASON,
+    };
+    let compensation = positive_units(p, "compensationUnits");
+    let held = positive_units(p, "heldUnits");
+    let service_issue = matches!(
+        p["reason"].as_str(),
+        Some("provider_issue" | "platform_issue")
+    );
+    // Receipts from before `disputeUsed` can only tell when a service issue ended in a fee.
+    // A zero cap can skip the claim entirely.
+    let decided =
+        held.is_none() && (p["disputeUsed"] == true || service_issue && compensation.is_some());
+    let (zh, en) = match p["reason"].as_str().unwrap_or_default() {
+        "voluntary" => ("租客主动退租。", "The renter ended the rental."),
+        "provider_issue" | "platform_issue" => (
+            "租客因服务问题退租。",
+            "The renter left over a service issue.",
+        ),
+        "provider_reclaim" => ("你收回了机器。", "You reclaimed the machine."),
+        "trial_completed" => ("试用已结束。", "The trial ended."),
+        "workspace_expired" => (
+            "租约到期，没有续租。",
+            "The rental expired without renewal.",
+        ),
+        "insufficient_funds" => (
+            "租客余额不足，扣款失败。",
+            "The renter's balance was too low for the charge.",
+        ),
+        "client_price_unconfirmed" => (
+            "租客没有同意新价格，租约到期结束。",
+            "The renter did not accept the new price, so the rental ended.",
+        ),
+        PRICE_REASON => (
+            "你提出涨价后，租客退租，免补偿。",
+            "The renter left after your price increase. No exit fee applies.",
+        ),
+        "client_unreachable" => (
+            "机器一直连不上，租约已结束。",
+            "The rental ended because the machine stayed offline.",
+        ),
+        OUTAGE_REASON => (
+            "机器中断，租客免补偿退租。",
+            "The renter left after an outage. No exit fee applies.",
+        ),
+        COUNTRY_REASON => (
+            "出口国家变了，租客免补偿退租。",
+            "The renter left after the country changed. No exit fee applies.",
+        ),
+        AI_REASON => (
+            "机器连续 48 小时连不上模型服务，租客免补偿退租。",
+            "The renter left after 48 hours without access to an AI service. No exit fee applies.",
+        ),
+        _ => ("租约已结束。", "The rental ended."),
+    };
+    let (mut zh, mut en) = (zh.to_owned(), en.to_owned());
+    if decided {
+        zh += "申诉已处理。";
+        en += " The claim is closed.";
+        if compensation.is_none() {
+            zh += "这次退租没有补偿。";
+            en += " You do not receive an exit fee.";
+        }
+    }
+    if let Some(amount) = compensation {
+        zh += &format!("退租补偿 {amount}，结算 7 天后自动转入钱包，不收服务费。");
+        en += &format!(
+            " You receive an exit fee of {amount}. It goes to your wallet automatically 7 days after settlement, with no service fee."
+        );
+    }
+    if let Some(amount) = positive_units(p, "walletReturnUnits") {
+        zh += &format!("已退给租客 {amount}。");
+        en += &format!(" The renter received a refund of {amount}.");
+    }
+    if let Some(amount) = held {
+        zh += &format!("有争议的 {amount} 暂时冻结。");
+        en += &format!(" The disputed {amount} is on hold.");
+    }
+    let (title_zh, title_en) = if decided {
+        (
+            format!("{label} 的退租申诉已处理"),
+            format!("Exit fee claim for {label} is closed"),
+        )
+    } else if label == "Client" {
+        ("Client 租约已结束".into(), "Client rental has ended".into())
+    } else {
+        (
+            format!("{label} 的租约已结束"),
+            format!("Rental of {label} has ended"),
+        )
+    };
+    LocalizedCopy {
+        title_zh,
+        title_en,
+        zh,
+        en,
+    }
+}
+
+// Email and Telegram give the exact deadline its own row and keep the 72-hour rule.
+pub(super) fn claim_copy(p: &Value, deadline: Option<&str>) -> LocalizedCopy {
+    let label = label(p).trim();
+    if p["action"] == "responded" {
+        LocalizedCopy {
+            title_zh: format!("{label} 的退租申诉已有回复"),
+            title_en: format!("The seller responded to the claim for {label}"),
+            zh: "卖家已正式回复。仍有争议的补偿会冻结到站长裁决或买家撤回申诉。聊天消息不影响结算。".into(),
+            en: "The seller has responded. Disputed compensation stays on hold for an Owner decision unless the buyer withdraws the claim. Chat messages do not settle the claim.".into(),
+        }
+    } else if p["role"] == "provider" {
+        let (zh, en) = if let Some(at) = deadline.and_then(notice_time) {
+            (
+                format!("请在 {at} 前减免补偿或申请站长裁决。"),
+                format!("By {at}, reduce or waive the exit fee, or ask the site owner to decide."),
+            )
+        } else {
+            ("买家申请减免退租补偿。请在 72 小时内减免补偿或申请站长裁决。".into(),
+             "The buyer asked to reduce or waive the fee for ending the rental early. Reduce or waive it, or ask the site owner to decide, within 72 hours.".into())
+        };
+        LocalizedCopy {
+            title_zh: format!("{label} 的租客申请减免退租补偿"),
+            title_en: format!("The renter of {label} requested a lower exit fee"),
+            zh: zh + "逾期未回复，剩余补偿自动免除。",
+            en: en + " Otherwise the remaining fee is waived.",
+        }
+    } else {
+        LocalizedCopy {
+            title_zh: format!("已收到你对 {label} 的退租申诉"),
+            title_en: format!("Your exit fee claim for {label} is open"),
+            zh: "已收到你的申诉。仅冻结有争议的补偿，其他未用租金在清理确认后退回。卖家 72 小时内未回复，剩余补偿自动免除。你可以在退租记录中撤回申诉。".into(),
+            en: "Your claim is open. Only disputed compensation is on hold. Other unused rent is returned after cleanup. If the seller does not respond within 72 hours, the remaining fee is waived. You can withdraw your claim in the rental record.".into(),
+        }
+    }
+}
+
+pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
+    if event == "client_termination_claim" {
+        return Some(claim_copy(p, p["responseDeadline"].as_str()));
+    }
+    if event != "client_termination_settled" {
+        p.get("leaseId")?.as_str()?;
+    }
+    let label = label(p);
+    if event == "client_termination_settled" && p["role"] == "provider" {
+        return Some(seller_settlement(p, label.trim()));
+    }
     if matches!(event, changes::CHANGED | changes::RESTORED) {
         return change_copy(p, label, event == changes::RESTORED);
     }
@@ -319,7 +475,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "client_termination_settled" if p["role"] == "buyer" => {
             title_zh = "Client 租约已结束";
             title_en = "Your Client rental has ended";
-            let (reason_zh, reason_en) = match p["reason"].as_str()? {
+            let (reason_zh, reason_en) = match p["reason"].as_str().unwrap_or_default() {
                 "client_price_unconfirmed" => (
                     "未同意新价格，租约已到期，未扣款",
                     "The rental ended without a charge because the new price was not accepted.",
@@ -356,28 +512,22 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 "trial_completed" => ("试用期已结束，未扣款", "The trial ended without a charge."),
                 _ => ("租约已结束", "The rental ended."),
             };
-            let (data_zh, data_en) = if p["deleted"] == true {
-                (
-                    "机器上的工作区数据已删除。",
-                    "The workspace data on this machine has been deleted.",
-                )
-            } else {
-                (
-                    "访问已关闭，尚未确认工作区数据已删除。",
-                    "Access has ended. Workspace deletion has not yet been confirmed.",
-                )
-            };
-            let mut zh = format!("{label} · {reason_zh}。{data_zh}");
-            let mut en = format!("{label} · {reason_en} {data_en}");
-            let paid = |key: &str| {
-                let raw = p[key].as_str().filter(|v| *v != "0")?;
-                dollars(&json!({"amountUnits":raw}))
-            };
-            if let Some(amount) = paid("walletReturnUnits") {
+            let mut zh = format!("{label} · {reason_zh}。");
+            let mut en = format!("{label} · {reason_en}");
+            if let Some(deleted) = p["deleted"].as_bool() {
+                if deleted {
+                    zh += "机器上的工作区数据已删除。";
+                    en += " The workspace data on this machine has been deleted.";
+                } else {
+                    zh += "访问已关闭，尚未确认工作区数据已删除。";
+                    en += " Access has ended. Workspace deletion has not yet been confirmed.";
+                }
+            }
+            if let Some(amount) = positive_units(p, "walletReturnUnits") {
                 zh += &format!("已退回钱包 {amount}。");
                 en += &format!(" {amount} was returned to your wallet.");
             }
-            if let Some(amount) = paid("compensationUnits") {
+            if let Some(amount) = positive_units(p, "compensationUnits") {
                 zh += &format!("付给卖家的提前退租补偿 {amount}。");
                 en += &format!(" The seller received {amount} for the early end.");
             }
