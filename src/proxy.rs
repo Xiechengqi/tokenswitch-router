@@ -154,7 +154,7 @@ struct RouteTransportState {
     inflight: AtomicUsize,
     idle: Notify,
     successful_probes: AtomicUsize,
-    share_probes: crate::share_route_probe::Pending,
+    pending_probes: crate::share_route_probe::Pending,
 }
 
 #[derive(Debug)]
@@ -438,8 +438,8 @@ impl RouteEntry {
     }
 
     // Scoped to this transport. A replacement never inherits a pending failure.
-    pub(crate) fn share_probes(&self) -> &crate::share_route_probe::Pending {
-        &self.transport.share_probes
+    pub(crate) fn pending_probes(&self) -> &crate::share_route_probe::Pending {
+        &self.transport.pending_probes
     }
 
     pub(crate) async fn web_probe_slot(
@@ -1503,6 +1503,7 @@ pub struct ProxyRegistry {
     routes: Arc<RwLock<HashMap<String, LogicalRoute>>>,
     pending_routes: RwLock<HashMap<String, PendingRouteEntry>>,
     health_probe_failures: Mutex<HashMap<String, Instant>>,
+    client_requests: StdMutex<HashMap<String, i64>>,
     share_requests: Arc<ShareRequestRegistry>,
     responses_ws_limiter: Arc<KeyedConcurrencyLimiter>,
     responses_traces: responses_trace::Traces,
@@ -2190,6 +2191,22 @@ impl ProxyRegistry {
             _slot: permit,
             _route: active.acquire(),
         }))
+    }
+
+    fn record_client_request(&self, route: &RouteEntry, source: &str) {
+        if source == "user"
+            && route.is_client_web()
+            && let Some(id) = route.installation_id()
+        {
+            self.client_requests
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), Utc::now().timestamp());
+        }
+    }
+
+    pub(crate) fn last_client_request(&self, id: &str) -> Option<i64> {
+        self.client_requests.lock().unwrap().get(id).copied()
     }
 
     pub(crate) async fn active_client_route(&self, subdomain: &str) -> Option<RouteEntry> {
@@ -6380,19 +6397,22 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             return refusals::unknown(&state.config, &parts, response);
         }
     };
-    if route.is_client_web() && alias.is_none() {
-        match client_lifecycle::binding(&state, &route, &parts).await {
-            Ok(Some(response)) => return response,
-            Err(e) => return e.into_response(),
-            Ok(None) => {}
-        }
-    }
     let physical_subdomain = route.subdomain.clone();
     if let Some((_, installation, _)) = &alias {
         if !route.is_client_web() || route.installation_id() != Some(installation.as_str()) {
             return simple_response(StatusCode::NOT_FOUND, "lease-route-unavailable");
         }
         route.subdomain = hostname_label.clone().unwrap_or_default();
+    }
+    // Even a login redirect proves the public host was reached. The physical
+    // host and its rent- alias share the same installation ID.
+    state.proxy.record_client_request(&route, request_source);
+    if route.is_client_web() && alias.is_none() {
+        match client_lifecycle::binding(&state, &route, &parts).await {
+            Ok(Some(response)) => return response,
+            Err(e) => return e.into_response(),
+            Ok(None) => {}
+        }
     }
     error_capture
         .lock()
@@ -6891,7 +6911,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     // cause a cached failure, so the Router's own check always goes through.
     if is_health_check_request
         && !route.is_client_web()
-        && !route.share_probes().expects(&parts.headers)
+        && !route.pending_probes().expects(&parts.headers)
         && state
             .proxy
             .has_cached_health_probe_failure(&route.subdomain)
@@ -7897,9 +7917,8 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     body_context.stage("tunnel_send", live_request_id.as_deref());
     let continuation = continuation.map(|grant| (grant, body.clone()));
     let forwarded_probe = is_health_check_request
-        && route.is_share()
         && method == axum::http::Method::GET
-        && route.share_probes().forward(&parts.headers);
+        && route.pending_probes().forward(&parts.headers);
     let upstream = match send_proxy_upstream_request(
         builder.body(outgoing_body(&state, exposure, compressed.unwrap_or(body))),
         header_timeout,
@@ -15470,6 +15489,37 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
                 .state,
             RouteAvailability::Reconnecting
         );
+    }
+
+    #[tokio::test]
+    async fn client_entry_requests_follow_the_installation_across_both_public_labels() {
+        for label in ["client-probe", "rent-lease"] {
+            let registry = ProxyRegistry::default();
+            registry
+                .set_route_with_kind(
+                    "client-probe".into(),
+                    "127.0.0.1:3000".into(),
+                    RouteKind::ClientWeb,
+                    Some("inst".into()),
+                    None,
+                    None,
+                    None,
+                    false,
+                    -1,
+                    None,
+                )
+                .await;
+            let mut route = registry.active_client_route("client-probe").await.unwrap();
+            route.subdomain = label.into();
+            for source in ["health_probe", "internal", "dashboard_test"] {
+                registry.record_client_request(&route, source);
+            }
+            assert_eq!(registry.last_client_request("inst"), None);
+            registry.record_client_request(&route, "user");
+            assert!(registry.last_client_request("inst").is_some());
+            assert_eq!(registry.last_client_request("different"), None);
+            assert_eq!(ProxyRegistry::default().last_client_request("inst"), None);
+        }
     }
 
     #[tokio::test]

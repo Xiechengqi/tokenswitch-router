@@ -602,7 +602,8 @@ fn apply_status(
     .market()?;
     Ok(true)
 }
-fn sample(c: &Connection, id: &str, healthy: bool, now: i64) -> Result<(), AppError> {
+/// Only a newly recorded healthy lease sample can carry entry evidence.
+fn sample(c: &Connection, id: &str, healthy: bool, now: i64) -> Result<Option<String>, AppError> {
     let rental = current(c, id)?;
     let scope = rental.as_ref().map(|r| r.id.as_str()).unwrap_or("");
     let available = healthy
@@ -621,8 +622,11 @@ fn sample(c: &Connection, id: &str, healthy: bool, now: i64) -> Result<(), AppEr
         && let Some(l) = rental.filter(|l| l.state == "active")
     {
         outage::notify_tx(c, &l.id, &l.buyer, &l.label, now)?;
+        if available {
+            return Ok(Some(l.id));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 async fn probe(s: &ServerState, id: String) -> Result<bool, AppError> {
     if s.proxy
@@ -743,7 +747,9 @@ async fn probe(s: &ServerState, id: String) -> Result<bool, AppError> {
         && st.as_ref().is_ok_and(|status| {
             status.grant.is_some() || !status.upgrade_busy && status.awaiting_return.is_none()
         });
-    sample(&tx, &id, available, now)?;
+    if let Some(lease) = sample(&tx, &id, available, now)? {
+        entry::mark_tx(&tx, &s.store, &s.proxy, &id, &lease, now)?;
+    }
     let changed = before != dashboard_permissions(&tx)?;
     tx.commit().market()?;
     if changed {
@@ -1173,6 +1179,86 @@ mod tests {
 
     const MONTH_START: &str = "2026-01-01T00:00:00+00:00";
     const MONTH_END: &str = "2026-02-01T00:00:00+00:00";
+
+    #[tokio::test]
+    async fn entry_marks_follow_healthy_active_samples_and_never_rewrite_seller_health() {
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let proxy = crate::proxy::ProxyRegistry::default();
+        let c = store.conn.lock().await;
+        let tx = c.transaction().unwrap();
+        wallet::tests::client_monthly_fixture(&tx, MONTH_START, 0);
+        let start = chrono::DateTime::parse_from_rfc3339(MONTH_START)
+            .unwrap()
+            .timestamp()
+            + 3600;
+        let marks = || {
+            tx.query_row(
+                "SELECT count(*) FROM online_client_events WHERE kind='entry_down'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let record =
+            |at| entry::mark_tx(&tx, &store, &proxy, "host-1", "installation-1", at).unwrap();
+        let fail = |at| {
+            for offset in [60, 30] {
+                tx.execute("INSERT INTO installation_health_checks(installation_id,checked_at,is_healthy,status,reason)
+                            VALUES('host-1',?1,0,'unknown',?2)", params![at-offset, crate::client_web_probe::ENTRY_FAILURE]).unwrap();
+            }
+        };
+        tx.execute("INSERT INTO installation_health_checks(installation_id,checked_at,is_healthy,status,reason)
+                    VALUES('host-1',?1,1,'healthy','probe_succeeded')", params![start-86_400]).unwrap();
+        for slot in 0..3 {
+            let at = start + slot * 300;
+            fail(at);
+            assert_eq!(
+                sample(&tx, "host-1", true, at).unwrap().as_deref(),
+                Some("installation-1")
+            );
+            record(at);
+            record(at);
+            assert_eq!(marks(), slot + 1); // Only the previous mark survives after slot zero.
+        }
+        let status = outage::status_tx(&tx, "installation-1", start + 600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.week_seconds, 0);
+        assert!(!status.exit_free);
+        assert_eq!(
+            tx.query_row(
+                "SELECT sum(healthy) FROM online_client_probes WHERE seller_id='provider'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(tx.query_row("SELECT count(*) FROM market_notification_outbox WHERE event_kind IN ('client_lease_down','client_lease_back')", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        fail(start + 900);
+        assert!(sample(&tx, "host-1", false, start + 900).unwrap().is_none());
+        fail(start + 1200);
+        assert!(sample(&tx, "host-1", true, start + 1200).unwrap().is_some());
+        record(start + 1200);
+        assert_eq!(marks(), 3); // A missing previous mark breaks continuity.
+        tx.execute("UPDATE online_client_leases SET state='ending'", [])
+            .unwrap();
+        assert!(sample(&tx, "host-1", true, start + 1500).unwrap().is_none());
+        tx.execute(
+            "UPDATE online_client_leases SET state='released',released_at=?1",
+            params![start + 1800],
+        )
+        .unwrap();
+        assert!(sample(&tx, "host-1", true, start + 1800).unwrap().is_none());
+        drop(tx);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM online_client_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
     fn grant_fixture(trial: i64, grace: i64) -> (Connection, String, i64) {
         let c = crate::test_support::database().unwrap();
         let id = wallet::tests::client_monthly_fixture(&c, MONTH_START, trial);

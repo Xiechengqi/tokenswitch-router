@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 pub(crate) mod ai_reach;
 pub(crate) mod changes;
+mod entry;
 pub(crate) mod expiry;
 pub(crate) mod lifecycle;
 pub(crate) mod moves;
@@ -2297,6 +2298,8 @@ async fn mine(
     Ok(Json(json!({ "leases": leases })))
 }
 
+pub(crate) const INTERNAL_EVENT_KINDS: &str = "'probe_skipped','entry_down'";
+
 fn buyer_leases(
     c: &Connection,
     config: &crate::config::Config,
@@ -2305,7 +2308,7 @@ fn buyer_leases(
 ) -> Result<Vec<Value>, AppError> {
     use crate::store::client_web_sessions::WORKSPACE_ACCESS;
     let mut stmt=c.prepare(&format!("SELECT r.id,r.installation_id,coalesce(r.host_label,r.alias),r.state,r.activated_at,r.cutoff_at,r.released_at,
-        COALESCE((SELECT json_group_array(json_object('kind',kind,'at',recorded_at,'count',occurrences)) FROM (SELECT kind,recorded_at,occurrences FROM online_client_events WHERE lease_id=r.id AND kind!='probe_skipped' ORDER BY id DESC LIMIT 50)),'[]'),
+        COALESCE((SELECT json_group_array(json_object('kind',kind,'at',recorded_at,'count',occurrences)) FROM (SELECT kind,recorded_at,occurrences FROM online_client_events WHERE lease_id=r.id AND kind NOT IN ({INTERNAL_EVENT_KINDS}) ORDER BY id DESC LIMIT 50)),'[]'),
         (SELECT id FROM client_market_terminations t WHERE t.installation_id=r.id),coalesce(c.cycle_price_minor,q.cycle_price_minor),coalesce(c.renewal_policy='automatic',q.auto_renew),l.country_code,
         h.status,r.created_at,
         l.title,
@@ -3152,6 +3155,34 @@ mod inventory_tests {
         let json = serde_json::to_value(&rows[0]).unwrap();
         assert!(json.get("expiresAt").is_none());
         assert!(json.get("nextChargeAt").is_some());
+    }
+
+    #[test]
+    fn rental_history_omits_internal_samples_before_limiting_events() {
+        let c = crate::test_support::database().unwrap();
+        crate::test_support::online_listing(&c, "host", "seller", "seller@example.test");
+        crate::test_support::online_lease(
+            &c,
+            "lease",
+            "host",
+            "seller",
+            "buyer",
+            "2026-01-01T00:00:00Z",
+        );
+        c.execute("INSERT INTO online_client_events(lease_id,event_key,kind,recorded_at)
+                   VALUES('lease','visible','assistance',10),('lease','probe_skipped:1','probe_skipped',300),
+                         ('lease','entry_down:2','entry_down',600)", []).unwrap();
+        let config = crate::store::tests::test_config("client-internal-events");
+        let query = LeaseListQuery {
+            current: false,
+            focus: None,
+            lease_id: None,
+        };
+        let rows = buyer_leases(&c, &config, "buyer", &query).unwrap();
+        assert_eq!(
+            rows[0]["events"],
+            json!([{"kind":"assistance","at":10,"count":1}])
+        );
     }
 
     #[test]

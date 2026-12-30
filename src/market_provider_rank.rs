@@ -2147,6 +2147,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn client_entry_marks_do_not_change_the_sellers_rank_signals() {
+        let conn = database();
+        insert_profile(&conn, "mp_client", Some("seller"));
+        crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
+        let now = Utc::now();
+        crate::test_support::online_lease(
+            &conn,
+            "lease",
+            "physical",
+            "seller",
+            "buyer",
+            &now.to_rfc3339(),
+        );
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id)
+                    VALUES('physical','lease',?1/300,?1,1,'seller')",params![now.timestamp()]).unwrap();
+        let signals = || candidate_tx(&tx, "mp_client", now).unwrap().signals;
+        let before = signals();
+        tx.execute(
+            "INSERT INTO online_client_events(lease_id,event_key,kind,recorded_at)
+                    VALUES('lease','entry_down:'||(?1/300),'entry_down',?1)",
+            params![now.timestamp()],
+        )
+        .unwrap();
+        assert_eq!(signals(), before);
+    }
+
+    #[test]
     fn only_listed_clients_publish_the_provider_and_probes_count_as_observations() {
         let conn = database();
         insert_profile(&conn, "mp_client", Some("seller"));

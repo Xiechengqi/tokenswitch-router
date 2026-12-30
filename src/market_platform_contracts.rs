@@ -4016,7 +4016,9 @@ fn settle_online_month_tx(
         let first_slot = cursor.timestamp().div_euclid(300);
         let last_slot = (end.timestamp_millis() - 1).div_euclid(300_000);
         let window_end = (end.timestamp_millis() + 999) / 1000;
-        let successful:i64=conn.query_row("SELECT count(*) FROM online_client_probes WHERE lease_id=?1 AND bucket BETWEEN ?2 AND ?3 AND healthy=1 AND checked_at>=?4 AND checked_at<?5",
+        let successful:i64=conn.query_row("SELECT count(*) FROM online_client_probes p
+            WHERE lease_id=?1 AND bucket BETWEEN ?2 AND ?3 AND healthy=1 AND checked_at>=?4 AND checked_at<?5
+              AND NOT EXISTS(SELECT 1 FROM online_client_events WHERE lease_id=?1 AND event_key='entry_down:'||p.bucket)",
             params![lease,first_slot,last_slot,cursor.timestamp(),window_end],|r|r.get(0)).map_err(db_error("read rental hour health"))?;
         let sampled = |slot: i64| -> Result<bool, AppError> {
             conn.query_row("SELECT EXISTS(SELECT 1 FROM online_client_probes WHERE lease_id=?1 AND bucket=?2 AND checked_at>=?3 AND checked_at<?4)",

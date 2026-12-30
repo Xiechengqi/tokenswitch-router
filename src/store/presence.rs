@@ -15,6 +15,7 @@ const HOUR: i64 = 3600;
 #[derive(Clone, Copy, Default)]
 struct Evidence {
     entry_since: Option<i64>,
+    main_site_since: Option<i64>,
     entry_end: i64,
     database_stuck: bool,
     database_end: i64,
@@ -83,6 +84,7 @@ impl AppStore {
                     .unwrap_or_default();
                 Evidence {
                     entry_since,
+                    main_site_since: entries.as_ref().and_then(|e| e.main_site_outage_since()),
                     entry_end,
                     database_stuck: matches!(database.snapshot(), Some(Status::Stuck { .. })),
                     database_end: database.last_pause_end(),
@@ -92,6 +94,32 @@ impl AppStore {
         });
         self
     }
+
+    /// Clients normally send heartbeats to the main site. They can still get
+    /// through when a wildcard outage affects the API and workspaces together.
+    pub(crate) fn entry_heartbeats_tx(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<(i64, i64)>, AppError> {
+        heartbeats(conn, (self.presence.read)().main_site_since)
+    }
+}
+
+fn heartbeats(conn: &Connection, since: Option<i64>) -> Result<Option<(i64, i64)>, AppError> {
+    since
+        .map(|since| {
+            conn.query_row(
+                "SELECT COUNT(*), COUNT(CASE WHEN ns.last_heartbeat_at > ?1 THEN 1 END)
+                 FROM installation_notification_state ns
+                 JOIN installations i ON i.id = ns.installation_id
+                 WHERE ns.monitoring_enabled = 1 AND ns.presence_state = 'online'
+                   AND i.client_activated_at IS NOT NULL",
+                params![Utc.timestamp_opt(since, 0).unwrap().to_rfc3339()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| AppError::Internal(format!("count online Client heartbeats: {e}")))
+        })
+        .transpose()
 }
 
 impl Presence {
@@ -102,20 +130,7 @@ impl Presence {
         now: DateTime<Utc>,
     ) -> Result<DateTime<Utc>, AppError> {
         let evidence = (self.read)();
-        let (online, heard) = if let Some(since) = evidence.entry_since {
-            conn.query_row(
-                "SELECT COUNT(*), COUNT(CASE WHEN ns.last_heartbeat_at > ?1 THEN 1 END)
-                 FROM installation_notification_state ns
-                 JOIN installations i ON i.id = ns.installation_id
-                 WHERE ns.monitoring_enabled = 1 AND ns.presence_state = 'online'
-                   AND i.client_activated_at IS NOT NULL",
-                params![Utc.timestamp_opt(since, 0).unwrap().to_rfc3339()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|e| AppError::Internal(format!("count online Client heartbeats: {e}")))?
-        } else {
-            (0, 0)
-        };
+        let (online, heard) = heartbeats(conn, evidence.entry_since)?.unwrap_or_default();
         let mut state = self.state.lock().unwrap();
         let next = state.advance(now.timestamp(), evidence, online, heard);
         match (state.reason, next.reason) {

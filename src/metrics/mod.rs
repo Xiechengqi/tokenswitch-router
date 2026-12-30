@@ -710,7 +710,9 @@ impl MetricsRegistry {
     pub(crate) fn record_web_probe_result(&self, reason: &str) {
         match reason {
             "probe_busy" => &self.web_probe_busy,
-            "public_probe_failed_backend_reachable" => &self.web_probe_recoveries,
+            "public_probe_failed_backend_reachable" | crate::client_web_probe::ENTRY_FAILURE => {
+                &self.web_probe_recoveries
+            }
             "probe_failure_confirmed" => {
                 self.health_probe_failures_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -1852,6 +1854,24 @@ mod tests {
         MetricsRegistry, RouterMetricsStatus, build_alert_conditions, error_kind_from_status,
         normalize_llm_status, run_sample_sinks,
     };
+
+    #[test]
+    fn both_client_web_recoveries_count_without_retiring_a_route() {
+        let metrics = MetricsRegistry::new(MetricsConfig {
+            enabled: false,
+            db_path: Default::default(),
+            retention_days: 7,
+            sample_interval_secs: 5,
+            alerting: AlertingSettings::default(),
+        });
+        metrics.record_web_probe_result("public_probe_failed_backend_reachable");
+        metrics.record_web_probe_result(crate::client_web_probe::ENTRY_FAILURE);
+        assert_eq!(metrics.web_probe_recoveries.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            metrics.health_probe_failures_total.load(Ordering::Relaxed),
+            0
+        );
+    }
 
     #[test]
     fn route_failover_window_expires_buckets_and_resets_without_negative_deltas() {

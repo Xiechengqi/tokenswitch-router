@@ -1,5 +1,4 @@
-//! Platform-funded replacement of lost Client rent. The buyer's availability
-//! decision and refund use the original probe records alone.
+//! Platform-funded replacement of lost Client rent for Router and entry outages.
 use super::*;
 
 #[cfg(test)]
@@ -17,8 +16,9 @@ pub(crate) fn skipped_probe(c: &Connection, host: &str, at: i64) -> crate::db::R
     Ok(())
 }
 
-/// Count only complete missing slots, or actual failures in the first five
-/// minutes after a start. Seek back by lease, even across UTC hours and renewals.
+/// Union by slot: entry outages require a healthy sample inside the window.
+/// Missing slots must be complete; failed samples need a recent restart.
+/// Seek back by lease, even across UTC hours and renewals.
 /// lastSeenMs is the Share watch's clock and may be stale or zero. The last
 /// Client sample before startup is the evidence of this machine's health.
 pub(super) fn platform_probes_tx(
@@ -35,7 +35,7 @@ pub(super) fn platform_probes_tx(
             WHERE subject='router' AND kind='router_started'
               AND created_ms BETWEEN (?2-300)*1000 AND ?3*1000-1
          ), candidates AS MATERIALIZED (
-            SELECT CASE WHEN p.bucket IS NULL THEN n*300 ELSE (
+            SELECT n, CASE WHEN p.bucket IS NULL THEN n*300 ELSE (
                 SELECT max(boot) FROM starts WHERE p.checked_at>=boot AND p.checked_at<boot+300
             ) END AS cutoff
             FROM slots LEFT JOIN online_client_probes p ON p.lease_id=?1 AND p.bucket=n
@@ -43,14 +43,20 @@ pub(super) fn platform_probes_tx(
                OR (p.bucket IS NULL AND n*300>=?2 AND (n+1)*300<=?4
                    AND NOT EXISTS(SELECT 1 FROM online_client_events
                        WHERE lease_id=?1 AND event_key='probe_skipped:'||n))
+         ), covered AS (
+            SELECT n FROM candidates
+            WHERE cutoff IS NOT NULL AND (
+                SELECT healthy FROM online_client_probes
+                WHERE lease_id=?1 AND bucket<=(cutoff-1)/300 AND checked_at<cutoff
+                  AND checked_at>=coalesce((SELECT unixepoch(health_fence_at)
+                      FROM market_platform_contracts WHERE product_kind='client_host' AND product_ref=?1),0)
+                ORDER BY bucket DESC LIMIT 1)
+            UNION
+            SELECT n FROM slots JOIN online_client_probes p ON p.lease_id=?1 AND p.bucket=n
+            WHERE p.healthy=1 AND p.checked_at>=?2 AND p.checked_at<?3
+              AND EXISTS(SELECT 1 FROM online_client_events WHERE lease_id=?1 AND event_key='entry_down:'||n)
          )
-         SELECT count(*) FROM candidates
-         WHERE cutoff IS NOT NULL AND (
-            SELECT healthy FROM online_client_probes
-            WHERE lease_id=?1 AND bucket<=(cutoff-1)/300 AND checked_at<cutoff
-              AND checked_at>=coalesce((SELECT unixepoch(health_fence_at)
-                  FROM market_platform_contracts WHERE product_kind='client_host' AND product_ref=?1),0)
-            ORDER BY bucket DESC LIMIT 1)",
+         SELECT count(*) FROM covered",
         params![lease,start.timestamp(),(end.timestamp_millis()+999)/1000,end.timestamp()],
         |r| r.get(0),
     ).map_err(db_error("count Client probes lost during Router downtime"))
