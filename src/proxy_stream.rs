@@ -1,3 +1,4 @@
+use crate::proxy::Language;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
@@ -130,52 +131,239 @@ impl ProxyStreamDetector {
         &mut self,
         chunk: &Bytes,
     ) -> Result<ProxyStreamObservation, ProxyStreamParseError> {
-        let previous_pending = self.pending.len();
+        self.consume(chunk, None)
+    }
+
+    fn consume(
+        &mut self,
+        chunk: &Bytes,
+        mut output: Option<&mut StreamOutput>,
+    ) -> Result<ProxyStreamObservation, ProxyStreamParseError> {
+        let previous = self.pending.len();
+        // All offsets below refer to pending, including any prefix already
+        // sent. Never attempt to replace bytes the client has already seen.
+        let sent = previous - output.as_ref().map_or(0, |out| out.held);
         self.pending.extend_from_slice(chunk);
         let mut observation = ProxyStreamObservation::default();
-        let mut consumed: usize = 0;
+        let mut consumed = 0;
 
-        while let Some((event_end, delimiter_len)) =
-            next_event_boundary(&self.pending, self.scan_from)
-        {
-            if event_end > self.max_event_bytes {
+        while let Some((end, sep)) = next_event_boundary(&self.pending, self.scan_from) {
+            if end - consumed > self.max_event_bytes {
                 return Err(ProxyStreamParseError::EventTooLarge);
             }
-            let boundary_end = event_end + delimiter_len;
-            let event = self.pending[..event_end].to_vec();
-            let parsed = parse_event(self.protocol, &event, self.usage.as_mut());
+            let parsed = parse_event(
+                self.protocol,
+                &self.pending[consumed..end],
+                self.usage.as_mut(),
+            );
             observation.meaningful_progress |= parsed.meaningful;
             observation.policy = crate::request_moderation::feedback::Signal::merge(
                 observation.policy,
                 parsed.policy,
             );
+            if let (Some(out), Some(value)) = (output.as_deref_mut(), parsed.value) {
+                out.fields.observe(&value);
+                if consumed >= sent
+                    && matches!(value["type"].as_str(), Some("response.failed" | "error"))
+                {
+                    out.failure = Some((consumed - sent, value));
+                }
+            }
+            consumed = end + sep;
+            self.scan_from = consumed;
             if parsed.terminal {
                 observation.terminal_status = parsed.status;
-                observation.terminal_chunk_end = Some(
-                    consumed
-                        .saturating_add(boundary_end)
-                        .saturating_sub(previous_pending)
-                        .min(chunk.len()),
-                );
-                self.pending.clear();
-                self.scan_from = 0;
-                return Ok(observation);
+                observation.terminal_chunk_end = Some(consumed - previous);
+                self.pending.truncate(consumed);
+                break;
             }
-            self.pending.drain(..boundary_end);
-            self.scan_from = 0;
-            consumed = consumed.saturating_add(boundary_end);
         }
 
-        if self.pending.len() > self.max_event_bytes {
+        let tail = &self.pending[consumed..];
+        if tail.len() > self.max_event_bytes {
             return Err(ProxyStreamParseError::EventTooLarge);
         }
+        if let Some(out) = output {
+            let hold = consumed >= sent && !tail.is_empty() && possible_failure(tail);
+            if out.held != 0 && (consumed != 0 || !hold) {
+                let end = if hold { consumed } else { self.pending.len() };
+                out.released = Some(Bytes::copy_from_slice(&self.pending[..end]));
+            }
+            out.held = if hold { tail.len() } else { 0 };
+            out.partial = !hold && !tail.is_empty();
+        }
+        self.pending.drain(..consumed);
         self.scan_from = self.pending.len().saturating_sub(3);
         Ok(observation)
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// The detector owns the sole unfinished event. Only a possible failure at
+/// its very beginning can withhold bytes. Never search delta text for a name.
+fn possible_failure(mut bytes: &[u8]) -> bool {
+    const NAMES: [&[u8]; 2] = [b"response.failed", b"error"];
+    if let Some(event) = bytes.strip_prefix(b"event:") {
+        let mut lines = event.splitn(2, |b| *b == b'\n');
+        let first = lines.next().unwrap().trim_ascii_start();
+        if lines.next().is_some() {
+            return NAMES.contains(&first.trim_ascii_end());
+        }
+        return NAMES
+            .iter()
+            .any(|name| name.starts_with(first) || first.trim_ascii_end() == *name);
+    }
+    if b"event:".starts_with(bytes) {
+        return true;
+    }
+    for part in [b"data:".as_slice(), b"{", b"\"type\"", b":"] {
+        let Some(rest) = bytes.strip_prefix(part) else {
+            return part.starts_with(bytes);
+        };
+        bytes = rest.trim_ascii_start();
+    }
+    let Some(bytes) = bytes.strip_prefix(b"\"") else {
+        return bytes.is_empty();
+    };
+    NAMES.iter().any(|name| {
+        name.starts_with(bytes)
+            || bytes
+                .strip_prefix(*name)
+                .is_some_and(|s| s.starts_with(b"\""))
+    })
+}
+
+/// On the internal market hop, the delivery observer must see the original
+/// terminal before the buyer receives a repaired one. The pump can be several
+/// chunks ahead of the relay, so associate the edit with its byte offset.
+#[derive(Clone, Default)]
+pub(crate) struct DeliveryOutput {
+    offset: u64,
+    terminal: std::sync::Arc<std::sync::Mutex<Option<(u64, DeliveryEnd)>>>,
+}
+
+enum DeliveryEnd {
+    Share(ResponseFields, usize, Value),
+    Missing,
+}
+
+impl DeliveryOutput {
+    fn defer(&self, end: DeliveryEnd) {
+        *self.terminal.lock().unwrap() = Some((self.offset, end));
+    }
+
+    pub(crate) fn forward(&mut self, bytes: Bytes, observe: impl FnOnce(&[u8])) -> Bytes {
+        let end = self
+            .terminal
+            .lock()
+            .unwrap()
+            .take_if(|(offset, _)| *offset == self.offset);
+        self.offset += bytes.len() as u64;
+        if matches!(end, Some((_, DeliveryEnd::Missing))) {
+            // The original stream ended at EOF, without delivery evidence.
+            return bytes;
+        }
+        observe(&bytes);
+        if let Some((_, DeliveryEnd::Share(fields, start, value))) = end {
+            return fields.patch(bytes, start, value);
+        }
+        bytes
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StreamOutput {
+    language: Language,
+    fields: ResponseFields,
+    delivery: Option<DeliveryOutput>,
+    held: usize,
+    // Only until forward() on this chunk. The original event is still used
+    // for usage, policy, terminal accounting and the response lifecycle.
+    released: Option<Bytes>,
+    failure: Option<(usize, Value)>,
+    partial: bool,
+}
+
+impl StreamOutput {
+    pub(crate) fn new(model: Option<String>, language: Language) -> Self {
+        Self {
+            language,
+            fields: ResponseFields::new(model),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn defer_until_delivery(&mut self) -> DeliveryOutput {
+        self.delivery.insert(DeliveryOutput::default()).clone()
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        detector: &mut ProxyStreamDetector,
+        bytes: &Bytes,
+    ) -> Result<ProxyStreamObservation, ProxyStreamParseError> {
+        if detector.protocol == ProxyStreamProtocol::OpenAiResponses {
+            detector.consume(bytes, Some(self))
+        } else {
+            detector.push(bytes)
+        }
+    }
+
+    pub(crate) fn forward(&mut self, mut bytes: Bytes) -> Bytes {
+        if let Some(released) = self.released.take() {
+            bytes = released;
+        } else if self.held != 0 {
+            bytes.truncate(bytes.len().saturating_sub(self.held));
+        }
+        if let Some(delivery) = &mut self.delivery {
+            if let Some((start, value)) = self.failure.take() {
+                delivery.defer(DeliveryEnd::Share(
+                    std::mem::take(&mut self.fields),
+                    start,
+                    value,
+                ));
+            }
+            delivery.offset += bytes.len() as u64;
+        } else if let Some((start, value)) = self.failure.take() {
+            return self.fields.patch(bytes, start, value);
+        }
+        bytes
+    }
+
+    pub(crate) fn missing_terminal(&self, progress: bool) -> bool {
+        if !progress && self.held == 0 {
+            return false;
+        }
+        if let Some(delivery) = &self.delivery {
+            delivery.defer(DeliveryEnd::Missing);
+        }
+        true
+    }
+
+    pub(crate) fn error_frame(
+        &self,
+        protocol: Option<ProxyStreamProtocol>,
+        failure: ProxyStreamFailure,
+    ) -> Bytes {
+        let frame = stream_error_frame(
+            protocol,
+            failure.code(),
+            &failure.message(self.language),
+            failure.http_status(),
+            &self.fields,
+        );
+        // A non-failure fragment may already be on the wire. End it before
+        // starting the new SSE event. Withheld fragments never leave here.
+        if self.partial {
+            Bytes::from([b"\n\n".as_slice(), &frame].concat())
+        } else {
+            frame
+        }
+    }
+}
+
+#[derive(Default)]
 struct ParsedEvent {
+    value: Option<Value>,
     policy: Option<crate::request_moderation::feedback::Signal>,
     meaningful: bool,
     terminal: bool,
@@ -189,6 +377,7 @@ fn parse_event(
 ) -> ParsedEvent {
     let Ok(text) = std::str::from_utf8(event) else {
         return ParsedEvent {
+            value: None,
             policy: None,
             meaningful: event.iter().any(|byte| !byte.is_ascii_whitespace()),
             terminal: false,
@@ -257,6 +446,7 @@ fn parse_event(
                 policy.is_some(),
             )
         }),
+        value,
     }
 }
 
@@ -510,19 +700,31 @@ impl ProxyStreamFailure {
         }
     }
 
-    /// The client-facing wording. Deliberately fixed rather than derived from the
-    /// upstream error: a transport error's `Display` can quote the upstream URL,
-    /// and the detail belongs in the router log, which already records it.
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            Self::UpstreamError => "upstream response stream failed",
-            Self::FirstEventTimeout => {
-                "upstream sent no stream event before the first-event timeout"
-            }
-            Self::IdleTimeout => "upstream stream went idle beyond the idle timeout",
-            Self::HardLifetime => "request exceeded its maximum lifetime",
-            Self::EventTooLarge => "upstream stream event exceeded the parser capacity",
-        }
+    // Transport errors may contain a private upstream URL. Use only fixed wording.
+    pub(crate) fn message(self, language: Language) -> String {
+        let (en, zh) = match self {
+            Self::UpstreamError => (
+                "The Share disconnected before the answer finished. Please send it again.",
+                "回答没写完，Share 的连接就断了。请再发一次。",
+            ),
+            Self::FirstEventTimeout => (
+                "The Share took too long to start answering. Try again or use another model.",
+                "Share 太久没有开始回答。请再试一次，或换一个模型。",
+            ),
+            Self::IdleTimeout => (
+                "The answer stopped partway for too long and was ended. Please send it again.",
+                "回答中途停了太久，已经结束。请再发一次。",
+            ),
+            Self::HardLifetime => (
+                "This answer reached the time limit for one request. Try splitting the task into smaller steps.",
+                "这次回答用的时间到了上限，已经结束。可以把任务拆小一点再发。",
+            ),
+            Self::EventTooLarge => (
+                "The Share sent a piece of data too large to pass on. Try again or use another model.",
+                "Share 发来的一段数据太大，没法转发。请再试一次，或换一个模型。",
+            ),
+        };
+        language.text(en.into(), zh.into())
     }
 
     /// The status this failure would have carried had it happened before the
@@ -536,38 +738,128 @@ impl ProxyStreamFailure {
     }
 }
 
-/// The SSE frame a proxied stream ends with once it can no longer fail with a
-/// status code.
-///
-/// After the 200 and `content-type: text/event-stream` have reached the client
-/// the status is spent, so a failure that merely stops the body is
-/// indistinguishable from a completed stream: every client that checks for a
-/// terminal event reports "stream ended before …" and blames the provider. An
-/// explicit error frame is the only channel left, and it has to be framed in the
-/// protocol the client is already parsing — an Anthropic client ignores a bare
-/// `data:` payload, and a Responses client ignores an `error` event it cannot
-/// decode.
-///
-/// `[DONE]` is appended only for the chat-completions protocol, where it is the
-/// documented terminator. The Responses, Anthropic and Gemini streams have no
-/// such sentinel and their error frame is itself terminal.
-pub(crate) fn proxy_stream_error_frame(
-    protocol: Option<ProxyStreamProtocol>,
-    failure: ProxyStreamFailure,
-) -> Bytes {
-    stream_error_frame(
-        protocol,
-        failure.code(),
-        failure.message(),
-        failure.http_status(),
-    )
+/// The only response state retained across events. Seed the model with the
+/// requested name so a failure before response.created still identifies it.
+#[derive(Default)]
+pub(crate) struct ResponseFields {
+    id: Option<String>,
+    model: Option<String>,
+    created_at: Option<serde_json::Number>,
+    sequence: Option<u64>,
 }
 
+impl ResponseFields {
+    pub(crate) fn new(model: Option<String>) -> Self {
+        Self {
+            model,
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, event: &Value) {
+        let response = &event["response"];
+        for (key, slot, limit) in [("id", &mut self.id, 512), ("model", &mut self.model, 256)] {
+            if let Some(s) = response[key]
+                .as_str()
+                .or_else(|| event[key].as_str())
+                .filter(|s| !s.trim().is_empty() && s.len() <= limit)
+            {
+                *slot = Some(s.to_owned());
+            }
+        }
+        if let Some(t) = response["created_at"]
+            .as_number()
+            .or_else(|| event["created_at"].as_number())
+        {
+            self.created_at = Some(t.clone());
+        }
+        self.sequence = self.sequence.max(event["sequence_number"].as_u64());
+    }
+
+    // Replace only the data lines. Preserve the SSE name, id, comments,
+    // line endings and any preceding events delivered in the same chunk.
+    fn patch(&self, bytes: Bytes, start: usize, mut value: Value) -> Bytes {
+        let failed = value["type"] == "response.failed";
+        if !self.fill(&mut value, failed) {
+            return bytes;
+        }
+        let mut result = bytes[..start].to_vec();
+        let mut written = false;
+        for line in bytes[start..].split_inclusive(|b| *b == b'\n') {
+            if line.starts_with(b"data:") {
+                if !written {
+                    result.extend_from_slice(b"data: ");
+                    serde_json::to_writer(&mut result, &value).expect("serialize JSON value");
+                    result.extend_from_slice(if line.ends_with(b"\r\n") {
+                        b"\r\n"
+                    } else {
+                        b"\n"
+                    });
+                    written = true;
+                }
+            } else {
+                result.extend_from_slice(line);
+            }
+        }
+        if written { Bytes::from(result) } else { bytes }
+    }
+
+    // Shared by generated and repaired failures. Even an explicit null belongs
+    // to the Share. Return false to keep the original wire bytes intact.
+    fn fill(&self, value: &mut Value, failed: bool) -> bool {
+        let Some(event) = value.as_object_mut() else {
+            return false;
+        };
+        let missing_sequence = !event.contains_key("sequence_number");
+        event
+            .entry("sequence_number")
+            .or_insert_with(|| self.sequence.map_or(0, |s| s.saturating_add(1)).into());
+        if !failed {
+            return missing_sequence;
+        }
+        let Some(r) = event
+            .entry("response")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        else {
+            return missing_sequence;
+        };
+        let before = r.len();
+        r.entry("id").or_insert_with(|| {
+            self.id
+                .clone()
+                .unwrap_or_else(|| format!("resp_{}", uuid::Uuid::new_v4().simple()))
+                .into()
+        });
+        r.entry("object").or_insert_with(|| "response".into());
+        r.entry("status").or_insert_with(|| "failed".into());
+        r.entry("created_at").or_insert_with(|| {
+            self.created_at
+                .clone()
+                .unwrap_or_else(|| chrono::Utc::now().timestamp().into())
+                .into()
+        });
+        r.entry("model").or_insert_with(|| {
+            self.model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("unknown")
+                .into()
+        });
+        r.entry("output").or_insert_with(|| json!([]));
+        missing_sequence || r.len() != before
+    }
+}
+
+/// After HTTP 200 the terminal SSE event carries the failure. Responses needs
+/// a complete response.failed, including its sequence and response identity.
+/// Images retain their flat error event. Only Chat Completions appends [DONE].
 pub(crate) fn stream_error_frame(
     protocol: Option<ProxyStreamProtocol>,
     code: &str,
     message: &str,
     http_status: u16,
+    fields: &ResponseFields,
 ) -> Bytes {
     let frame = match protocol {
         Some(ProxyStreamProtocol::AnthropicMessages) => format!(
@@ -577,7 +869,15 @@ pub(crate) fn stream_error_frame(
                 "error": {"type": "api_error", "code": code, "message": message},
             })
         ),
-        Some(ProxyStreamProtocol::OpenAiResponses | ProxyStreamProtocol::OpenAiImages) => format!(
+        Some(ProxyStreamProtocol::OpenAiResponses) => {
+            let mut event = json!({
+                "type": "response.failed",
+                "response": {"error": {"code": code, "message": message}},
+            });
+            fields.fill(&mut event, true);
+            format!("event: response.failed\ndata: {event}\n\n")
+        }
+        Some(ProxyStreamProtocol::OpenAiImages) => format!(
             "event: error\ndata: {}\n\n",
             json!({
                 "type": "error",
@@ -607,10 +907,7 @@ pub(crate) fn stream_error_frame(
                 },
             })
         ),
-        // An unrecognised path still gets a frame: `event: error` is what the
-        // three protocols that name their events use, and a client that does not
-        // understand the event name skips it rather than mistaking the stream for
-        // one that completed.
+        // An unrecognised path still gets a named error event.
         None => format!(
             "event: error\ndata: {}\n\n",
             json!({
@@ -991,100 +1288,347 @@ mod tests {
         );
     }
 
-    /// The frame has to be terminal by the same rules the detector applies to the
-    /// upstream, or the router would emit an error the client parses as one more
-    /// intermediate event and keep waiting for a terminal one.
+    const RESPONSES: ProxyStreamProtocol = ProxyStreamProtocol::OpenAiResponses;
+    const CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":7,\"response\":{\"id\":\"resp_1\",\"model\":\"snapshot\",\"created_at\":123}}\n\n";
+    const TEXT: &str = "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":5,\"delta\":\"abcd\"}\n\n";
+    const CLIENT: &str = r#"{"type":"response.failed","response":{"object":"response","status":"failed","error":{"type":"upstream_error","code":"upstream_stream_break","message":"upstream stream error: error decoding response body","status":502}}}"#;
+    const FAILURES: [ProxyStreamFailure; 5] = [
+        ProxyStreamFailure::UpstreamError,
+        ProxyStreamFailure::FirstEventTimeout,
+        ProxyStreamFailure::IdleTimeout,
+        ProxyStreamFailure::HardLifetime,
+        ProxyStreamFailure::EventTooLarge,
+    ];
+
+    fn output(language: Option<&'static str>) -> StreamOutput {
+        let header = language.map(axum::http::HeaderValue::from_static);
+        StreamOutput::new(Some("requested".into()), Language::from(header.as_ref()))
+    }
+
+    fn payload(frame: &[u8]) -> Value {
+        let mut data = std::str::from_utf8(frame)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "));
+        let value = serde_json::from_str(data.next().unwrap()).unwrap();
+        assert_eq!(data.next(), None, "expected exactly one event");
+        value
+    }
+
+    fn forward(out: &mut StreamOutput, chunks: &[&[u8]]) -> Vec<u8> {
+        let mut detector = ProxyStreamDetector::new(RESPONSES);
+        let mut result = Vec::new();
+        for chunk in chunks {
+            let bytes = Bytes::copy_from_slice(chunk);
+            let observed = out.observe(&mut detector, &bytes).unwrap();
+            let end = observed.terminal_chunk_end.unwrap_or(bytes.len());
+            result.extend_from_slice(&out.forward(bytes.slice(..end)));
+        }
+        result
+    }
+
+    #[test]
+    fn responses_failures_reuse_identity_and_highest_sequence_or_request_defaults() {
+        for failure in FAILURES {
+            for (prefix, seq) in [
+                (format!("{CREATED}{TEXT}"), 8),
+                (String::new(), 0),
+                (
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n".into(),
+                    0,
+                ),
+            ] {
+                let mut out = output(None);
+                assert_eq!(forward(&mut out, &[prefix.as_bytes()]), prefix.as_bytes());
+                let before = chrono::Utc::now().timestamp();
+                let frame = out.error_frame(Some(RESPONSES), failure);
+                assert!(frame.starts_with(b"event: response.failed\ndata: "));
+                assert!(frame.ends_with(b"\n\n"));
+                let v = payload(&frame);
+                assert_eq!(v["type"], "response.failed");
+                assert_eq!(v["sequence_number"], seq);
+                let r = &v["response"];
+                assert_eq!(r["object"], "response");
+                assert_eq!(r["status"], "failed");
+                assert_eq!(r["output"], json!([]));
+                assert_eq!(r["error"]["code"], failure.code());
+                if seq > 0 {
+                    assert_eq!(r["id"], "resp_1");
+                    assert_eq!(r["model"], "snapshot");
+                    assert_eq!(r["created_at"], 123);
+                } else {
+                    assert!(!r["id"].as_str().unwrap().is_empty());
+                    assert_eq!(r["model"], "requested");
+                    assert!(
+                        (before..=chrono::Utc::now().timestamp())
+                            .contains(&r["created_at"].as_i64().unwrap())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responses_repairs_the_real_client_failure_across_chunk_boundaries() {
+        let mut expected: Value = serde_json::from_str(CLIENT).unwrap();
+        expected["sequence_number"] = json!(8);
+        for (key, value) in [
+            ("id", json!("resp_1")),
+            ("model", json!("snapshot")),
+            ("created_at", json!(123)),
+            ("output", json!([])),
+        ] {
+            expected["response"][key] = value;
+        }
+        for nl in ["\n", "\r\n"] {
+            for name in [String::new(), format!("event: response.failed{nl}")] {
+                let event = format!("{name}data: {CLIENT}{nl}{nl}");
+                let raw = event.as_bytes();
+                let check = |parts: &[&[u8]]| {
+                    let result = forward(&mut output(None), parts);
+                    let tail = result.strip_prefix(CREATED.as_bytes()).unwrap();
+                    assert_eq!(payload(tail), expected);
+                    assert_eq!(
+                        tail.starts_with(b"event: response.failed"),
+                        !name.is_empty()
+                    );
+                };
+                for i in 1..raw.len() {
+                    check(&[CREATED.as_bytes(), &raw[..i], &raw[i..]]);
+                }
+                let joined = format!("{CREATED}{event}");
+                check(&[joined.as_bytes()]);
+                check(&joined.as_bytes().chunks(1).collect::<Vec<_>>());
+                check(&[&joined.as_bytes()[..CREATED.len() + 5], &raw[5..]]);
+            }
+        }
+    }
+
+    #[test]
+    fn responses_patch_only_absent_fields_and_preserve_whole_frames() {
+        for event in [
+            "event: response.failed\r\ndata: { \"sequence_number\":22, \"type\":\"response.failed\",\"response\":{\"id\":\"i\",\"status\":\"failed\",\"object\":\"response\",\"created_at\":12,\"model\":\"m\",\"error\":{\"code\":\"e\",\"message\":\"msg\"},\"output\":[]} }\r\n\r\n",
+            "event: error\ndata: { \"type\": \"error\", \"error\":{\"code\":\"x\"}, \"sequence_number\": 4 }\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.failed event: error\"}\n\n",
+        ] {
+            assert_eq!(
+                forward(
+                    &mut output(None),
+                    &event.as_bytes().chunks(1).collect::<Vec<_>>()
+                ),
+                event.as_bytes()
+            );
+        }
+        let event = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"extra\":42,\"sequence_number\":1,\"response\":{\"id\":\"own\",\"model\":\"own\",\"output\":[1],\"status\":\"failed\",\"object\":\"response\",\"error\":{\"retryable\":false}}}\n\n";
+        let mut expected = payload(event);
+        expected["response"]["created_at"] = json!(123);
+        let result = forward(&mut output(None), &[CREATED.as_bytes(), event]);
+        assert_eq!(payload(&result[CREATED.len()..]), expected);
+        for event in [
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"x\",\"status\":400,\"retryable\":true}}\n\n",
+            "data: { \"type\" : \"error\",\"message\":\"x\",\"code\":\"bad\",\"param\":null}\n\n",
+        ] {
+            let mut expected = payload(event.as_bytes());
+            expected["sequence_number"] = json!(0);
+            let result = forward(
+                &mut output(None),
+                &event.as_bytes().chunks(1).collect::<Vec<_>>(),
+            );
+            assert_eq!(payload(&result), expected);
+            assert_eq!(
+                result.starts_with(b"event: error"),
+                event.starts_with("event: error")
+            );
+        }
+    }
+
+    #[test]
+    fn responses_hold_only_possible_failures_within_the_detector_limit() {
+        let mut d = ProxyStreamDetector::with_limit(RESPONSES, 32);
+        let mut out = output(None);
+        let half = Bytes::from_static(b"event: response.failed\ndata: {");
+        assert!(!out.observe(&mut d, &half).unwrap().meaningful_progress);
+        assert!(out.forward(half).is_empty());
+        assert_eq!(
+            out.observe(&mut d, &Bytes::from_static(b"1234")),
+            Err(ProxyStreamParseError::EventTooLarge)
+        );
+        for normal in [
+            "event: response.o",
+            "data: {\"type\":\"response.o",
+            "data: {\"delta\":\"error",
+            ": ping",
+        ] {
+            assert_eq!(
+                forward(&mut output(None), &[normal.as_bytes()]),
+                normal.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn responses_forwarding_keeps_usage_and_terminal_evidence_on_the_original_event() {
+        let mut d = ProxyStreamDetector::new(RESPONSES);
+        d.usage = Some(Default::default());
+        let mut out = output(None);
+        let data = Bytes::from(format!(
+            "{TEXT}event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"content_policy_violation\"}}}}}}\n\n"
+        ));
+        let original = ProxyStreamDetector::new(RESPONSES).push(&data).unwrap();
+        let seen = out.observe(&mut d, &data).unwrap();
+        assert_eq!(seen, original);
+        assert_eq!(seen.terminal_status, Some("client_error"));
+        let result = out.forward(data);
+        assert_eq!(payload(&result[TEXT.len()..])["sequence_number"], 6);
+        assert_eq!(d.usage.unwrap().tokens(), 1);
+    }
+
+    #[test]
+    fn delivery_observes_original_bytes_even_when_the_pump_is_ahead() {
+        for missing in [false, true] {
+            let mut d = ProxyStreamDetector::new(RESPONSES);
+            d.usage = Some(Default::default());
+            let mut out = output(None);
+            let mut relay = out.defer_until_delivery();
+            let text = Bytes::from_static(TEXT.as_bytes());
+            let observed = out.observe(&mut d, &text).unwrap();
+            assert_eq!(observed.terminal_status, None);
+            let first = out.forward(text);
+            let original = Bytes::from(format!("event: response.failed\ndata: {CLIENT}\n\n"));
+            let last = if missing {
+                assert!(out.missing_terminal(observed.meaningful_progress));
+                out.error_frame(Some(RESPONSES), ProxyStreamFailure::UpstreamError)
+            } else {
+                out.observe(&mut d, &original).unwrap();
+                out.forward(original.clone())
+            };
+            let mut seen = Vec::new();
+            assert_eq!(
+                relay.forward(first, |raw| seen.extend_from_slice(raw)),
+                TEXT
+            );
+            assert_eq!(seen, TEXT.as_bytes());
+            seen.clear();
+            let frame = relay.forward(last, |raw| seen.extend_from_slice(raw));
+            if missing {
+                assert!(seen.is_empty());
+            } else {
+                assert_eq!(seen.as_slice(), original.as_ref());
+            }
+            assert_eq!(payload(&frame)["sequence_number"], 6);
+            assert_eq!(d.usage.unwrap().tokens(), 1);
+        }
+    }
+
     #[test]
     fn error_frames_are_terminal_in_their_own_protocol() {
         for protocol in [
-            ProxyStreamProtocol::OpenAiResponses,
+            RESPONSES,
             ProxyStreamProtocol::OpenAiChat,
             ProxyStreamProtocol::OpenAiImages,
             ProxyStreamProtocol::AnthropicMessages,
             ProxyStreamProtocol::Gemini,
         ] {
             let frame =
-                proxy_stream_error_frame(Some(protocol), ProxyStreamFailure::FirstEventTimeout);
+                output(None).error_frame(Some(protocol), ProxyStreamFailure::FirstEventTimeout);
             let mut detector = ProxyStreamDetector::new(protocol);
             let observation = detector.push(&frame).unwrap();
-            assert!(
-                observation.terminal_chunk_end.is_some(),
-                "frame is not terminal for {protocol:?}: {}",
-                String::from_utf8_lossy(&frame)
-            );
+            assert!(observation.terminal_chunk_end.is_some(), "{protocol:?}");
+            if protocol == RESPONSES {
+                assert_eq!(observation.terminal_chunk_end, Some(frame.len()));
+                assert_eq!(observation.terminal_status, Some("upstream_error"));
+            }
         }
     }
 
     #[test]
     fn error_frames_carry_the_failure_code() {
-        for failure in [
-            ProxyStreamFailure::UpstreamError,
-            ProxyStreamFailure::FirstEventTimeout,
-            ProxyStreamFailure::IdleTimeout,
-            ProxyStreamFailure::HardLifetime,
-            ProxyStreamFailure::EventTooLarge,
-        ] {
-            let frame =
-                proxy_stream_error_frame(Some(ProxyStreamProtocol::AnthropicMessages), failure);
-            let frame = String::from_utf8(frame.to_vec()).unwrap();
-            assert!(frame.starts_with("event: error\ndata: "), "{frame}");
-            assert!(frame.ends_with("\n\n"), "{frame}");
-            assert!(frame.contains(failure.code()), "{frame}");
-            assert!(frame.contains(failure.message()), "{frame}");
+        for failure in FAILURES {
+            let out = output(Some("en"));
+            for protocol in [RESPONSES, ProxyStreamProtocol::AnthropicMessages] {
+                let frame = out.error_frame(Some(protocol), failure);
+                let v = payload(&frame);
+                let error = &v.get("response").unwrap_or(&v)["error"];
+                assert_eq!(error["code"], failure.code());
+                assert_eq!(error["message"], failure.message(Language::English));
+            }
         }
     }
 
-    /// Only chat-completions terminates on `[DONE]`; appending it elsewhere would
-    /// hand a Responses or Gemini client a sentinel its protocol never defines.
     #[test]
     fn done_sentinel_is_chat_completions_only() {
-        for (protocol, expected) in [
-            (ProxyStreamProtocol::OpenAiChat, true),
-            (ProxyStreamProtocol::OpenAiResponses, false),
-            (ProxyStreamProtocol::OpenAiImages, false),
-            (ProxyStreamProtocol::AnthropicMessages, false),
-            (ProxyStreamProtocol::Gemini, false),
+        use ProxyStreamProtocol::*;
+        for protocol in [
+            OpenAiChat,
+            RESPONSES,
+            OpenAiImages,
+            AnthropicMessages,
+            Gemini,
         ] {
-            let frame = proxy_stream_error_frame(Some(protocol), ProxyStreamFailure::UpstreamError);
-            let frame = String::from_utf8(frame.to_vec()).unwrap();
-            assert_eq!(frame.contains("[DONE]"), expected, "{protocol:?}: {frame}");
+            let frame = output(None).error_frame(Some(protocol), ProxyStreamFailure::UpstreamError);
+            assert_eq!(frame.ends_with(b"data: [DONE]\n\n"), protocol == OpenAiChat);
+            assert_eq!(
+                frame.starts_with(b"event: response.failed\n"),
+                protocol == RESPONSES
+            );
+        }
+    }
+
+    #[test]
+    fn non_responses_error_frames_keep_the_original_wire_format() {
+        use ProxyStreamProtocol::*;
+        // Frozen wire bytes, with only the English message changed.
+        for (protocol, expected) in [
+            (
+                OpenAiChat,
+                "data: {\"error\":{\"code\":\"router_upstream_stream_failed\",\"message\":\"The Share disconnected before the answer finished. Please send it again.\",\"param\":null,\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                AnthropicMessages,
+                "event: error\ndata: {\"error\":{\"code\":\"router_upstream_stream_failed\",\"message\":\"The Share disconnected before the answer finished. Please send it again.\",\"type\":\"api_error\"},\"type\":\"error\"}\n\n",
+            ),
+            (
+                Gemini,
+                "data: {\"error\":{\"code\":502,\"message\":\"The Share disconnected before the answer finished. Please send it again.\",\"status\":\"UNAVAILABLE\"}}\n\n",
+            ),
+            (
+                OpenAiImages,
+                "event: error\ndata: {\"code\":\"router_upstream_stream_failed\",\"message\":\"The Share disconnected before the answer finished. Please send it again.\",\"param\":null,\"type\":\"error\"}\n\n",
+            ),
+        ] {
+            let frame =
+                output(Some("en")).error_frame(Some(protocol), ProxyStreamFailure::UpstreamError);
+            assert_eq!(frame, expected, "{protocol:?}");
         }
     }
 
     #[test]
     fn unknown_protocol_still_emits_a_named_error_event() {
-        let frame = proxy_stream_error_frame(None, ProxyStreamFailure::HardLifetime);
-        let frame = String::from_utf8(frame.to_vec()).unwrap();
-        assert!(frame.starts_with("event: error\n"), "{frame}");
-        assert!(
-            frame.contains(ProxyStreamFailure::HardLifetime.code()),
-            "{frame}"
+        let frame = output(None).error_frame(None, ProxyStreamFailure::HardLifetime);
+        assert!(frame.starts_with(b"event: error\n"));
+        assert_eq!(
+            payload(&frame)["error"]["code"],
+            ProxyStreamFailure::HardLifetime.code()
         );
     }
 
-    /// The upstream transport error's own text never reaches the client: it can
-    /// quote the upstream URL, and the router log already records it in full. The
-    /// frame carries exactly the fields the Responses error event defines.
     #[test]
     fn upstream_error_frame_quotes_no_upstream_detail() {
-        let frame = proxy_stream_error_frame(
-            Some(ProxyStreamProtocol::OpenAiResponses),
-            ProxyStreamFailure::UpstreamError,
-        );
-        let frame = String::from_utf8(frame.to_vec()).unwrap();
-        let payload = frame
-            .strip_prefix("event: error\ndata: ")
-            .and_then(|rest| rest.strip_suffix("\n\n"))
-            .unwrap_or_else(|| panic!("unexpected framing: {frame}"));
-        let payload: Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(
-            payload,
-            json!({
-                "type": "error",
-                "code": ProxyStreamFailure::UpstreamError.code(),
-                "message": ProxyStreamFailure::UpstreamError.message(),
-                "param": Value::Null,
-            })
-        );
+        let en = "The Share disconnected before the answer finished. Please send it again.";
+        let zh = "回答没写完，Share 的连接就断了。请再发一次。";
+        for (lang, message) in [
+            (Some("zh-CN"), zh.into()),
+            (Some("en"), en.into()),
+            (None, format!("{en} {zh}")),
+        ] {
+            let frame =
+                output(lang).error_frame(Some(RESPONSES), ProxyStreamFailure::UpstreamError);
+            assert!(frame.starts_with(b"event: response.failed\ndata: "));
+            let v = payload(&frame);
+            assert_eq!(
+                v["response"]["error"],
+                json!({"code":"router_upstream_stream_failed","message":message})
+            );
+        }
     }
 }

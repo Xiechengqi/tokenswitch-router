@@ -236,6 +236,7 @@ async fn pump_distinguishes_explicit_limits_missing_terminals_and_neutral_stops(
                 .chain(futures_util::stream::pending().take(usize::from(pending))),
             protocol,
             protocol.is_some(),
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: if pending && !hard {
                     Duration::from_millis(20)
@@ -331,7 +332,13 @@ async fn pump_distinguishes_explicit_limits_missing_terminals_and_neutral_stops(
     assert!(last().get("answerEnd").is_none());
     assert!(!deferred());
 
-    drain(frame(OpenAiResponses, "data: {}\n\n")).await;
+    let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+    let raw = axum::body::to_bytes(frame(OpenAiResponses, text), 4096)
+        .await
+        .unwrap();
+    let failure = raw.strip_prefix(text.as_bytes()).unwrap();
+    assert!(failure.starts_with(b"event: response.failed\n"));
+    assert!(String::from_utf8_lossy(failure).contains("router_upstream_stream_failed"));
     assert_eq!(last()["answerEnd"], "ended_early");
     assert!(!deferred());
     drain(pump(

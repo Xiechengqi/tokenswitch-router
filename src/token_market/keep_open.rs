@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     ServerState,
     proxy::long_answer,
-    proxy_stream::{ProxyStreamDetector, ProxyStreamProtocol, stream_error_frame},
+    proxy_stream::{ProxyStreamDetector, ProxyStreamProtocol, ResponseFields, stream_error_frame},
     server_state::DashboardSnapshotCache,
 };
 use axum::{
@@ -65,16 +65,18 @@ pub(super) struct Order {
     api: Api,
     stream: bool,
     id: String,
+    model: String,
     fields: String,
     removed: Mutex<(String, String)>,
 }
 
 impl Order {
-    pub(super) fn new(api: Api, stream: bool, id: &str, fields: String) -> Self {
+    pub(super) fn new(api: Api, stream: bool, id: &str, fields: String, model: &str) -> Self {
         Self {
             api,
             stream,
             id: id.into(),
+            model: model.into(),
             fields,
             removed: Mutex::default(),
         }
@@ -168,6 +170,7 @@ impl Entry {
             let order = progress.order.get().unwrap();
             let api = order.api;
             let id = order.id.clone();
+            let model = order.model.clone();
             let protocol = order.protocol();
             let result = async move {
                 let r = forward.await.unwrap_or_else(IntoResponse::into_response);
@@ -177,7 +180,7 @@ impl Entry {
                     }
                     return r.into_body();
                 }
-                Body::from(failure(r, api, protocol, &id, &origin, zh).await)
+                Body::from(failure(r, api, protocol, &id, &origin, zh, model).await)
             };
             let mut response = match protocol {
                 Some(protocol) => {
@@ -244,6 +247,7 @@ async fn failure(
     id: &str,
     origin: &str,
     zh: bool,
+    model: String,
 ) -> Bytes {
     // Only the Router's machine code survives. Never forward a message or details.
     let (parts, body) = r.into_parts();
@@ -271,7 +275,13 @@ async fn failure(
         format!("This answer didn't finish. See order {id} for any charge: {link}")
     };
     if protocol.is_some() {
-        return stream_error_frame(protocol, code, &message, parts.status.as_u16());
+        return stream_error_frame(
+            protocol,
+            code,
+            &message,
+            parts.status.as_u16(),
+            &ResponseFields::new(Some(model)),
+        );
     }
     crate::key_errors::protocol_body(
         &api.path("", false),
@@ -305,7 +315,7 @@ mod tests {
         entry.run(move |progress| {
             Box::pin(async move {
                 if let Some(p) = progress {
-                    let order = p.admit(Order::new(api, stream, "o1", "extra".into()));
+                    let order = p.admit(Order::new(api, stream, "o1", "extra".into(), "requested"));
                     order.removed("web_search".into(), "1".into());
                 }
                 sleep(Duration::from_secs(seconds)).await;
@@ -422,6 +432,7 @@ mod tests {
                                 false,
                                 "o1",
                                 String::new(),
+                                "requested",
                             ));
                             sleep(Duration::from_secs(40)).await;
                         }
@@ -470,8 +481,13 @@ mod tests {
         let held = lock.clone().lock_owned().await;
         let mut call = buyer(false).run(move |p| {
             Box::pin(async move {
-                p.unwrap()
-                    .admit(Order::new(Api::Responses, false, "o1", String::new()));
+                p.unwrap().admit(Order::new(
+                    Api::Responses,
+                    false,
+                    "o1",
+                    String::new(),
+                    "requested",
+                ));
                 let _guard = lock.lock().await;
                 Ok(OK.into_response())
             })
@@ -600,14 +616,23 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn late_stream_failure_uses_the_callers_error_frame_and_ends_normally() {
-        for api in [Api::Responses, Api::Chat, Api::Messages] {
-            let r = delayed(buyer(true), api, true, 106, rejected())
+        for (api, zh) in [
+            (Api::Responses, false),
+            (Api::Responses, true),
+            (Api::Chat, true),
+            (Api::Messages, true),
+        ] {
+            let r = delayed(buyer(zh), api, true, 106, rejected())
                 .await
                 .unwrap();
             assert_eq!(r.status(), 200);
             let data = String::from_utf8(bytes(r).await.to_vec()).unwrap();
             let frame = data.strip_prefix(&PING.repeat(2)).unwrap();
-            assert_eq!(frame.starts_with("event: error\n"), api != Api::Chat);
+            assert_eq!(frame.starts_with("event: error\n"), api == Api::Messages);
+            assert_eq!(
+                frame.starts_with("event: response.failed\n"),
+                api == Api::Responses
+            );
             assert_eq!(frame.ends_with("data: [DONE]\n\n"), api == Api::Chat);
             let line = frame
                 .lines()
@@ -615,14 +640,28 @@ mod tests {
                 .unwrap();
             let v: Value = serde_json::from_str(line).unwrap();
             let error = if api == Api::Responses {
-                &v
+                assert_eq!(frame.matches("data: ").count(), 1);
+                assert_eq!(v["type"], "response.failed");
+                assert_eq!(v["sequence_number"], 0);
+                let r = &v["response"];
+                assert!(!r["id"].as_str().unwrap().is_empty());
+                assert!(r["created_at"].is_u64());
+                assert_eq!(r["object"], "response");
+                assert_eq!(r["status"], "failed");
+                assert_eq!(r["model"], "requested");
+                assert_eq!(r["output"], json!([]));
+                &r["error"]
             } else {
                 &v["error"]
             };
             assert_eq!(error["code"], "model_temporarily_unavailable");
             assert_eq!(
                 error["message"],
-                format!("这次回答没有完成。是否收费以订单 o1 为准：{URL}")
+                if zh {
+                    format!("这次回答没有完成。是否收费以订单 o1 为准：{URL}")
+                } else {
+                    format!("This answer didn't finish. See order o1 for any charge: {URL}")
+                }
             );
             assert!(!frame.contains("private") && !frame.contains("internal"));
         }

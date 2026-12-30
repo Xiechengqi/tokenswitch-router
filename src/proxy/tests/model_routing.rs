@@ -2826,7 +2826,7 @@ async fn only_a_lost_tunnel_before_headers_defers_and_a_live_route_beats_an_open
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ] {
             let (mut stream, _) = listener.accept().await.unwrap();
-            stream.read(&mut [0; 8192]).await.unwrap();
+            assert!(stream.read(&mut [0; 8192]).await.unwrap() > 0);
             stream.write_all(bytes.as_bytes()).await.unwrap();
         }
     });

@@ -50,15 +50,16 @@ fn encoded(id: &str) -> String {
     url::form_urlencoded::byte_serialize(id.as_bytes()).collect()
 }
 
-#[derive(Clone, Copy)]
-enum Language {
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Language {
     English,
     Chinese,
+    #[default]
     Both,
 }
 
 impl Language {
-    fn from(value: Option<&HeaderValue>) -> Self {
+    pub(crate) fn from(value: Option<&HeaderValue>) -> Self {
         if chinese(value) {
             Self::Chinese
         } else if value
@@ -80,7 +81,7 @@ impl Language {
         }
     }
 
-    fn text(self, en: String, zh: String) -> String {
+    pub(crate) fn text(self, en: String, zh: String) -> String {
         match self {
             Self::English => en,
             Self::Chinese => zh,
