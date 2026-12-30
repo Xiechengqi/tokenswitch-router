@@ -958,6 +958,34 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
     )
 }
 
+/// Start with this seller's subscriptions on this Share. The event index
+/// finds their orders by subject, then the lot is a primary-key lookup.
+fn order_failure(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
+    Ok(c.query_row(
+        "SELECT e.kind,e.created_ms,l.failure,l.amount_units
+         FROM share_daily_subscriptions s INDEXED BY idx_share_daily_sub_share
+         CROSS JOIN share_daily_events e ON e.subject=s.id
+         CROSS JOIN share_daily_lots l ON l.id=e.detail_json->>'lotId'
+         WHERE s.share_id=?1 AND s.provider_user_id=?2 AND s.kind='paid'
+           AND e.created_ms BETWEEN ?3 AND ?4
+           AND (e.kind='lot_started' OR (e.kind='lot_failed' AND (l.kind='expand' OR l.period_seq=1)
+                AND l.failure IN ('client_refused','client_silent')))
+         ORDER BY e.created_ms DESC,e.seq DESC LIMIT 1",
+        params![o.share, o.seller, ts - WEEK_MS, ts],
+        |r| {
+            if r.get::<_, String>(0)? == "lot_started" {
+                return Ok(Value::Null);
+            }
+            Ok(
+                json!({"atMs":r.get::<_, i64>(1)?, "reason":r.get::<_, String>(2)?,
+                "amountUnits":units(r.get(3)?)}),
+            )
+        },
+    )
+    .optional()?
+    .unwrap_or(Value::Null))
+}
+
 fn offer_view(
     c: &Connection,
     o: &Offer,
@@ -1055,6 +1083,7 @@ fn offer_view(
     let performance = speeds.get(&o.id);
     view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
     view["failures"] = json!(performance.map_or(&[][..], |row| row.failures.as_slice()));
+    view["orderFailure"] = order_failure(c, o, ts)?;
     view["ending"] = match &share {
         Some(share) => ending::card(c, o, share, ts)?,
         None => Value::Null,

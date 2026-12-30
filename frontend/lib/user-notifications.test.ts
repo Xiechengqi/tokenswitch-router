@@ -731,6 +731,20 @@ test("an ending account opens the focused Share and uses the Router copy", () =>
   assert.deepEqual(localizedNotice(entry, "en"), { title: entry.payload.title, summary: entry.payload.summaryEn });
 });
 
+test("a failed order opens the focused seller listing with the bilingual refund notice", () => {
+  const eventKind = "share_daily_order_failed";
+  const entry = { ...item, eventKind, objectKind: "share_daily", objectId: "one/two", payload: {
+    role: "provider", titleZh: "有一笔订单没开通", title: "An order could not be activated",
+    summaryZh: "night-pro 的一笔订单没开通，$18.00 已退给买家。Client 拒绝了开通。请在 Client 确认存储和供应商状态。",
+    summaryEn: "An order for night-pro could not be activated. The buyer was refunded $18.00. The Client refused activation. Check storage and provider status in the Client.",
+  } };
+  assert.equal(notificationHref(entry), "/share-market/?view=selling&focus=one%2Ftwo");
+  assert.equal(notificationKindKey(eventKind), "notificationCenter.kind.share_daily_order_failed");
+  assert.equal(notificationTypeKey(eventKind), "marketNotifications.kind.share_daily_order_failed");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: entry.payload.titleZh, summary: entry.payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: entry.payload.title, summary: entry.payload.summaryEn });
+});
+
 test("usage notices open the affected subscription or the seller's listings", () => {
   const notice = { ...item, eventKind: "usage_high", objectKind: "usage_comparison",
     payload: { role: "buyer", subscriptionId: "s/1", summaryZh: "输入偏高", summaryEn: "High reported input" } };

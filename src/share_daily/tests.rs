@@ -14,6 +14,7 @@ mod ending;
 mod entry;
 mod interruptions;
 mod listings;
+mod order_failures;
 mod performance;
 mod periods;
 mod plan_advice;

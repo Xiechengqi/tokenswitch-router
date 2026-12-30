@@ -328,6 +328,7 @@ export type Offer = Offered &
     outageSinceMs?: number | null;
     affectedBuyers?: number;
     ending?: (Ending & { buyers: number; lastEndMs: number }) | null;
+    orderFailure?: { atMs: number; reason: "client_refused" | "client_silent"; amountUnits: string } | null;
     refundedUnits: string;
     creditedUnits: string;
     escrowUnits: string;

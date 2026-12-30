@@ -11958,12 +11958,16 @@ fn expire_stale_control_edits_tx(
     Ok(())
 }
 
-fn control_retry_at(now: &str, attempts: i64) -> Result<String, AppError> {
+fn control_retry_at(now: &str, attempts: i64, until: Option<i64>) -> Result<String, AppError> {
     let exponent = u32::try_from(attempts.saturating_sub(1).clamp(0, 16)).unwrap_or(0);
     let delay = CONTROL_RETRY_BASE_SECS
         .saturating_mul(2_i64.saturating_pow(exponent))
         .min(CONTROL_RETRY_MAX_SECS);
-    Ok((parse_time(now)? + Duration::seconds(delay)).to_rfc3339())
+    let next = parse_time(now)? + Duration::seconds(delay);
+    Ok(until
+        .and_then(DateTime::from_timestamp_millis)
+        .map_or(next, |end| end.min(next))
+        .to_rfc3339())
 }
 
 fn finish_release_tx(
@@ -12646,6 +12650,11 @@ impl AppStore {
         let tx = conn
             .transaction()
             .map_err(map_db("begin Share Market reconciliation"))?;
+        // Release the Share before selecting the next operation, including
+        // after a restart or when the last retry never got an ACK.
+        for id in crate::share_daily::control::expired_retries(&tx, now_dt.timestamp_millis())? {
+            daily::expire_retry_tx(&tx, &id, &now)?;
+        }
         expire_stale_control_edits_tx(&tx, now_dt)?;
         rentals::expire_undispatched(&tx, now_dt)?;
         rentals::settle_retired(&tx, now_dt)?;
@@ -13595,6 +13604,27 @@ pub(crate) fn handle_control_edit_ack_with_effect(
         return Ok(());
     }
     let is_daily = daily::owns_tx(conn, &operation_id)?;
+    let quota_refused = is_daily
+        && action == "upsert"
+        && status == "rejected"
+        && error_message == Some(crate::share_daily::control::QUOTA_NOT_READY);
+    let retry_until = if is_daily && action == "upsert" && (quota_refused || attempts > 1) {
+        let ts = parse_time(now)?.timestamp_millis();
+        let mut until = crate::share_daily::control::retry_until(conn, &operation_id)?;
+        if quota_refused && until.is_none() {
+            until = Some(crate::share_daily::control::start_retry(
+                conn,
+                &operation_id,
+                ts,
+            )?);
+        }
+        if until.is_some_and(|end| ts >= end) {
+            return daily::expire_retry_tx(conn, &operation_id, now);
+        }
+        until
+    } else {
+        None
+    };
     if is_daily && status == "applied" {
         return daily::applied_tx(
             conn,
@@ -13779,7 +13809,7 @@ pub(crate) fn handle_control_edit_ack_with_effect(
         .map_err(map_db("complete Share control operation"))?;
         return Ok(());
     }
-    let retry_requested = retryable == Some(true);
+    let retry_requested = retryable == Some(true) || quota_refused;
     let explicitly_nonretryable = retryable == Some(false);
     let should_retry = retry_requested && attempts < MAX_CONTROL_ATTEMPTS;
     let revision_conflict = error_code == Some(SHARE_REVISION_CONFLICT_CODE);
@@ -13804,7 +13834,7 @@ pub(crate) fn handle_control_edit_ack_with_effect(
                 "wait for Share revision refresh before control retry",
             ))?;
         } else {
-            let next_attempt_at = control_retry_at(now, attempts)?;
+            let next_attempt_at = control_retry_at(now, attempts, retry_until)?;
             conn.execute(
                 "UPDATE share_control_operations
                  SET status = 'pending', edit_id = NULL, updated_at = ?2, last_error = ?3,
@@ -17668,6 +17698,44 @@ pub(crate) mod tests {
             second_batch.first().map(String::as_str),
             Some("subscription-200")
         );
+    }
+
+    #[tokio::test]
+    async fn quota_negotiation_refusals_do_not_retry_legacy_seats() {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let owner = session("owner", "owner@example.com");
+        let renter = session("renter", "renter@example.com");
+        let share = "share-seat-refusal";
+        insert_share(&store, share, &owner.email, &[ShareTokenPeriod::Day]).await;
+        let (_, seat) = create_listing(&store, &owner, share, free_seat()).await;
+        store
+            .rent_fixture_share(&renter, &seat, RentSeatRequest { offer_revision: 1 })
+            .await
+            .unwrap();
+        store
+            .share_market_reconcile_and_dispatch(Utc::now())
+            .await
+            .unwrap();
+        let c = store.conn.lock().await;
+        let edit = crate::store::get_active_share_edit(&c, share)
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().to_rfc3339();
+        let error = crate::share_daily::control::QUOTA_NOT_READY;
+        c.execute(
+            "UPDATE share_edit_requests SET status='rejected',error_message=?2 WHERE id=?1",
+            params![edit.id, error],
+        )
+        .unwrap();
+        handle_control_edit_ack(&c, &edit.id, "rejected", Some(error), &now).unwrap();
+        let status: String = c
+            .query_row(
+                "SELECT status FROM share_control_operations WHERE edit_id=?1 AND product='seat'",
+                params![edit.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "rejected");
     }
 
     #[tokio::test]

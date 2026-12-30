@@ -13684,6 +13684,11 @@ impl AppStore {
     ) -> Result<Option<ShareEditView>, AppError> {
         let conn = self.conn.lock().await;
         let edit = get_active_share_edit(&conn, share_id)?;
+        if let Some(edit) = &edit
+            && daily_retry_expired(&conn, edit)?
+        {
+            return Ok(None);
+        }
         Ok(edit.filter(|value| value.revision == revision))
     }
 
@@ -25903,6 +25908,17 @@ pub(crate) fn get_share_edit_by_id(
     .map_err(|e| AppError::Internal(format!("query share edit failed: {e}")))
 }
 
+// A Client can pull a retry between its deadline and the next queue sweep.
+fn daily_retry_expired(conn: &Connection, edit: &ShareEditView) -> Result<bool, AppError> {
+    let Some(grant) = &edit.patch.managed_grant else {
+        return Ok(false);
+    };
+    Ok(
+        crate::share_daily::control::retry_until(conn, &grant.operation_id)?
+            .is_some_and(|until| until <= Utc::now().timestamp_millis()),
+    )
+}
+
 fn list_pending_share_edits_for_installation(
     conn: &Connection,
     installation_id: &str,
@@ -25942,7 +25958,13 @@ fn list_pending_share_edits_for_installation(
     if !requested.is_empty() {
         edits.retain(|edit| requested.contains(&edit.share_id));
     }
-    Ok(edits)
+    let mut pending = Vec::with_capacity(edits.len());
+    for edit in edits {
+        if !daily_retry_expired(conn, &edit)? {
+            pending.push(edit);
+        }
+    }
+    Ok(pending)
 }
 
 fn next_share_edit_revision(conn: &Connection, share_id: &str) -> Result<i64, AppError> {

@@ -20,7 +20,7 @@ import { Dialog, Empty, field, heading } from "@/components/market/token/common"
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { changeText, endingHint, endingNotice, listingAdvice, renewalLossText, sellingOutage, shareReason } from "./messages";
+import { changeText, endingHint, endingNotice, listingAdvice, orderFailureNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
@@ -466,6 +466,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
   const impact = offer.contentImpact;
   const outage = sellingOutage(offer, now, w, clock.at);
   const ending = endingNotice(offer, now, w, clock.day);
+  const orderFailure = orderFailureNotice(offer, now, w, clock.day);
   const load = sellerLoad(offer);
   const advice = !load?.advice && !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
   const listed = offer.status === "active" && !offer.outage ? shop.find((item) => item.id === offer.id) : undefined;
@@ -575,6 +576,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
       </header>
       <LimitLine source={offer} context="seller" />
       {outage ? <Notice compact tone="danger" title={outage.title}>{outage.fix}</Notice> : null}
+      {orderFailure ? <Notice compact tone="warn" title={orderFailure} /> : null}
       {ending ? <Notice compact tone={ending.tone} title={ending.text} /> : null}
       {offer.whole ? (
         renter?.account ? <SelfUse s={renter} /> : offer.buyers ? null : <div className="mt-4"><Estimate rate={offer.rateMilli} capacity={offer.capacity} /></div>

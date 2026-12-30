@@ -191,6 +191,17 @@ export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) 
   };
 }
 
+export function orderFailureNotice({ orderFailure }: Pick<Offer, "orderFailure">, now: number, w: Words, day: (ms: number) => string) {
+  if (!orderFailure || orderFailure.atMs < now - 7 * DAY) return;
+  const date = day(orderFailure.atMs);
+  const amount = money(orderFailure.amountUnits);
+  const reason = orderFailure.reason === "client_refused"
+    ? w("Client 拒绝了开通", "The Client refused activation")
+    : w("Client 10 分钟没有回应", "The Client did not respond for 10 minutes");
+  return w(`${date} 有一笔订单没开通：${reason}，${amount} 已退给买家。`,
+    `An order could not be activated on ${date}. ${reason}. The buyer was refunded ${amount}.`);
+}
+
 /** Buyers have paid past the day the account or the Share ends. */
 export function endingNotice({ ending }: Pick<Offer, "ending">, now: number, w: Words, day: (ms: number) => string) {
   if (!ending || ending.buyers < 1 || ending.atMs < now - 3 * DAY) return;
@@ -395,6 +406,8 @@ export function endReason(reason: string | null, w: Words) {
       return w("已转为正式订阅", "Became a subscription");
     case "client_silent":
       return w("车主的 Client 没有响应，没有扣款", "The seller's Client did not answer; nothing was charged");
+    case "client_refused":
+      return w("车主的 Client 没有接受，没有扣款", "The seller’s Client declined the order. You were not charged.");
     case "trial_failed":
       return w("没有开通，试用次数已还给你", "It did not start; you can try again");
     default:
