@@ -1426,7 +1426,7 @@ export default {
  "dashboard.userLimit.usersHeading": "授权用户",
  "dashboard.userLimit.value.adjustment": "校准美元等值用量（独立于 Token 用量）",
  "dashboard.userLimit.value.adjustmentInvalid": "请填写原因，目标金额不得低于已观测用量。真实消耗不可删除。",
- "dashboard.userLimit.value.amountError.empty": "请输入金额；如需不限额，请切换为 Token。",
+ "dashboard.userLimit.value.amountError.empty": "请输入额度，或勾选“无限制”。",
  "dashboard.userLimit.value.amountError.format": "请输入美元金额，例如 10 或 1,250.50。",
  "dashboard.userLimit.value.amountError.too_large": "金额不能超过 $1,000,000,000。",
  "dashboard.userLimit.value.amountError.too_many_decimals": "最多保留 6 位小数。",

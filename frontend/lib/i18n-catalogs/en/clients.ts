@@ -1426,7 +1426,7 @@ export default {
  "dashboard.userLimit.usersHeading": "Users",
  "dashboard.userLimit.value.adjustment": "Adjust USD-equivalent usage (independent of Token usage)",
  "dashboard.userLimit.value.adjustmentInvalid": "Enter a reason and a target not below observed usage. Observed consumption cannot be deleted.",
- "dashboard.userLimit.value.amountError.empty": "Enter an amount, or switch to Tokens for unlimited.",
+ "dashboard.userLimit.value.amountError.empty": "Enter an amount, or tick unlimited.",
  "dashboard.userLimit.value.amountError.format": "Enter a USD amount such as 10 or 1,250.50.",
  "dashboard.userLimit.value.amountError.too_large": "The amount can't exceed $1,000,000,000.",
  "dashboard.userLimit.value.amountError.too_many_decimals": "Use at most 6 decimal places.",

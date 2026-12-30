@@ -58,6 +58,14 @@ function Harness() {
   window.protectionDialog = owner => { setShare({...structuredClone(initial),shareId:owner?"free-owner":"free-visitor",freeAccess:true,canManage:owner}); setFull(true); };
   window.fullDialog = () => { setShare(structuredClone(initial)); setFull(true); };
   window.capabilityDialog = () => { setShare({...structuredClone(initial), grantCapabilityPolicy:true}); setFull(true); };
+  window.usdDialog = () => {
+    const usd = grant("a@example.com", 0, 3);
+    usd.policy = { tokenPeriod: "accountReset", valueQuota: { limitUsdMicros: "700000000", tariffPolicyId: "api-equivalent-v1" } };
+    delete usd.usageQuota;
+    setShare({...structuredClone(initial), shareId:"usd-share", supportedUserTokenPeriods:["lifetime","accountReset"],
+      userGrants:{...initial.userGrants,[usd.email]:usd}});
+    setFull(true);
+  };
   window.hoursDialog = () => {
     const market = grant("token@example.com", 0, 8);
     market.role = "token_market";
@@ -167,6 +175,7 @@ try {
   });
   const writes = [];
   const legacyWrites = [];
+  const quotaPreviews = [];
   let legacyPolicy = { shareId: "filter-share", revision: 1, blockedModelsByApp: { codex: ["retired"] } };
   let mode = "applied";
   let status = "pending";
@@ -205,6 +214,12 @@ try {
       return route.fulfill({ status: mode === "conflict" ? 409 : 200, json: mode === "conflict"
         ? { message: "share changed; reload the editor" }
         : { ok: true, appliedSynchronously: mode !== "queued", edit: { id: input.operationId ?? "edit-1", status: mode === "queued" ? "pending" : "applied" } } });
+    }
+    if (request.url().endsWith("/value-quota-preview")) {
+      const input = request.postDataJSON();
+      quotaPreviews.push(input.policies);
+      return route.fulfill({ json: { shareId: "usd-share", configRevision: input.expectedConfigRevision, ready: true, capabilityReady: true,
+        checks: [], invalidRows: [], rows: Object.keys(input.policies).map(email => ({ email, ready: true, reasonCode: "ready", effectiveFromMs: 1 })) } });
     }
     if (request.url().endsWith("/capability-preview")) {
       const input = request.postDataJSON(), operation = "tool.web_search";
@@ -255,7 +270,7 @@ try {
   const dialog = page.getByRole("dialog");
   const assertBatchDefaults = async (batch) => {
     const checkboxes = batch.getByRole("checkbox");
-    assert.equal(await checkboxes.count(), 5);
+    assert.equal(await checkboxes.count(), 6);
     for (const checkbox of await checkboxes.all()) {
       assert.equal(await checkbox.isChecked(), false);
     }
@@ -266,7 +281,8 @@ try {
   };
   await assertBatchDefaults(dialog);
   for (const checkbox of await dialog.getByRole("checkbox").all()) {
-    await checkbox.evaluate(element => element.click());
+    // Enabling the Token quota with no amount already ticks its "Unlimited".
+    if (!await checkbox.isChecked()) await checkbox.evaluate(element => element.click());
     assert.equal(await checkbox.isChecked(), true);
   }
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -860,6 +876,37 @@ try {
   assert.equal(await roleRow.getByRole("button", {name:"Remove", exact:true}).count(),0);
   await page.keyboard.press("Escape");
   console.log("PASS protected market grant links to the Share listing without a generic editor");
+
+  // Lifting a USD-equivalent limit: one tick, no conversion to Tokens, no projection.
+  const usdRow = page.getByRole("row").filter({ hasText: "a@example.com" });
+  const quotaUnlimited = page.getByRole("checkbox", { name: /limit: unlimited$/i });
+  const applyQuota = page.getByRole("button", { name: "Apply", exact: true });
+  await page.evaluate(() => window.usdDialog());
+  await usdRow.getByRole("button", { name: "Edit", exact: true }).click();
+  await quotaUnlimited.waitFor();
+  const quotaAmount = page.locator("input[value='700']");
+  assert.equal(await quotaUnlimited.isChecked(), false);
+  assert.equal(await quotaAmount.count(), 1);
+  await quotaAmount.fill("");
+  await applyQuota.click();
+  await page.getByText("Enter an amount, or tick unlimited.", { exact: false }).first().waitFor();
+  assert.equal(await quotaUnlimited.isChecked(), false);
+  await quotaUnlimited.evaluate(element => element.click());
+  assert.equal(await quotaUnlimited.isChecked(), true);
+  await page.clock.runFor(1000);
+  await runUntil(() => quotaPreviews.at(-1)?.["a@example.com"]?.valueQuota === undefined
+    && !!quotaPreviews.at(-1)?.["a@example.com"], "the preview of the lifted limit");
+  assert.deepEqual(quotaPreviews.at(-1), { "a@example.com": { tokenPeriod: "accountReset" } });
+  await runUntil(() => applyQuota.isEnabled(), "a ready preview");
+  await applyQuota.click();
+  await quotaUnlimited.waitFor({ state: "hidden" });
+  const writesBeforeLift = writes.length;
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await runUntil(() => writes.length > writesBeforeLift, "the lifted limit");
+  const lifted = writes.at(-1).patch.userGrantEdits["a@example.com"];
+  assert.deepEqual(lifted.policy, { tokenPeriod: "accountReset" });
+  assert.equal(lifted.quotaUnitConversion, undefined);
+  console.log("PASS a USD-equivalent limit can be lifted with one tick");
 
   // Pass a built tokenswitch-client web-dist to exercise both Web applications together.
   if (process.argv[2]) {

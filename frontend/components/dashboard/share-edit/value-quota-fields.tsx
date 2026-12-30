@@ -1,7 +1,7 @@
 // Hallmark · pre-emit critique: P4 H4 E4 S5 R5 V4 · component-scope, existing Router tokens.
 "use client";
 import * as React from "react";
-import { Input } from "@heroui/react";
+import { Checkbox, Input } from "@heroui/react";
 import type { TFn } from "@/components/dashboard/share-dashboard-utils";
 import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
@@ -46,18 +46,21 @@ export function QuotaUnitSwitch({value, onChange, usdDisabled, disabled, readine
 }
 
 /** The amount field for either unit; USD shows a `$` prefix and an inline, specific error. */
-export function QuotaLimitField({id, unit, value, onChange, error, disabled, labelHidden, t}: {
+export function QuotaLimitField({id, unit, value, onChange, error, disabled, labelHidden, unlimited, onUnlimitedChange, t}: {
   id: string; unit: QuotaUnit; value: string; onChange: (value: string) => void; error?: string; disabled?: boolean;
   /** Keep the accessible name when a checkbox already labels the row visually. */
-  labelHidden?: boolean; t: TFn;
+  labelHidden?: boolean;
+  /** Ticked: the field shows blank whatever was typed; typing unticks it. */
+  unlimited: boolean; onUnlimitedChange: (unlimited: boolean) => void; t: TFn;
 }) {
   const usd = unit === "usdEquivalent";
+  const label = t(usd ? "dashboard.userLimit.value.limit" : "dashboard.field.tokenLimit");
   const errorId = `${id}-error`;
   const echoId = `${id}-echo`;
   return <div className="grid gap-1.5">
     <span className={cn("flex items-center gap-1", labelHidden && !usd && "sr-only")}>
       <label htmlFor={id} className={cn(FIELD_LABEL_CLASS, labelHidden && "sr-only")}>
-        {t(usd ? "dashboard.userLimit.value.limit" : "dashboard.field.tokenLimit")}
+        {label}
       </label>
       {usd ? <InfoHint label={t("dashboard.userLimit.value.details")}>
         <span className="grid gap-1.5"><span>{t("dashboard.userLimit.value.hint")}</span><span>{t("dashboard.userLimit.value.start")}</span></span>
@@ -67,11 +70,17 @@ export function QuotaLimitField({id, unit, value, onChange, error, disabled, lab
       {usd ? <span aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-sm text-muted-foreground">$</span> : null}
       <Input id={id} type="text" inputMode="decimal" autoComplete="off" disabled={disabled}
         className={cn("w-full", usd && "pl-6")}
-        placeholder={usd ? t("dashboard.userLimit.value.amountPlaceholder") : t("common.unlimited")}
+        placeholder={usd && !unlimited ? t("dashboard.userLimit.value.amountPlaceholder") : t("common.unlimited")}
         aria-invalid={error ? true : undefined} aria-describedby={error ? errorId : usd ? undefined : echoId}
-        value={value} onChange={event => onChange(event.target.value)} />
+        value={unlimited ? "" : value} onChange={event => onChange(event.target.value)} />
     </div>
-    {!usd && !error ? <TokenInputEcho id={echoId} value={value} /> : null}
+    <Checkbox aria-label={`${label}: ${t("common.unlimited")}`} isSelected={unlimited && !disabled} isDisabled={disabled} onChange={onUnlimitedChange}>
+      <Checkbox.Control className="border border-slate-300 bg-white shadow-none">
+        <Checkbox.Indicator />
+      </Checkbox.Control>
+      <Checkbox.Content>{t("common.unlimited")}</Checkbox.Content>
+    </Checkbox>
+    {!usd && !error ? <TokenInputEcho id={echoId} value={unlimited ? "" : value} /> : null}
     {error ? <p id={errorId} className="text-xs text-danger">{error}</p> : null}
   </div>;
 }
@@ -121,7 +130,7 @@ function invalidRowReason(row: ValuePreviewInvalidRow, t: TFn) {
  * One line under the amount: when the policy starts and what it carries over.
  * Batches add a compact per-user list. Blocking reasons are translated per row.
  */
-export function ValuePreviewLine({state, t, calibrations}: {state: ValuePreviewState; t: TFn; calibrations?: Record<string, {amount: string; reason: string}>}) {
+export function ValuePreviewLine({state, t, calibrations, problemsOnly}: {state: ValuePreviewState; t: TFn; /** Lifting a limit has no usage or start time to report. */ problemsOnly?: boolean; calibrations?: Record<string, {amount: string; reason: string}>}) {
   const {locale} = useLocaleText();
   if (!state.intent) return null;
   if (state.loading) return <p className="text-xs text-muted-foreground" role="status">{state.preparedRecords == null ? t("dashboard.userLimit.value.previewLoading") : t("dashboard.userLimit.value.preparationProgress", {count: state.preparedRecords})}</p>;
@@ -148,6 +157,7 @@ export function ValuePreviewLine({state, t, calibrations}: {state: ValuePreviewS
       {preview.rows.filter(row=>row.coverage && (!blocker.email || row.email===blocker.email)).map(row=><span key={row.email} className="mt-1 block">{t("dashboard.userLimit.value.evidence",{tokens:formatTokenAmount(row.coverage!.evidenceTokens,locale),requests:row.coverage!.evidenceRequests,missing:row.coverage!.missingFacts})}</span>)}
     </p>;
   }
+  if (problemsOnly) return null;
   const unpriced = valuePreviewUnpriced(preview.rows);
   if (preview.rows.length <= 1) {
     if (!preview.rows[0]) return null;
