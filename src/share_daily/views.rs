@@ -39,16 +39,22 @@ pub(super) fn fixed_model(cap: &crate::share_market::ShareMarketAppCapability) -
 }
 
 fn shown(c: &Connection, share: &str, ts: i64) -> Result<Shown> {
-    let name = share_name(c, share)?;
-    let bound = daily::share_tx(c, share)?;
-    let limits = bound
-        .as_ref()
-        .map(|s| limits::view(s, ts))
-        .unwrap_or_default();
-    let search = search::support(c, share, bound.as_ref())?;
-    let parallel_limit = bound.as_ref().and_then(|s| s.parallel_limit);
+    shown_from(c, share, daily::share_tx(c, share)?.as_ref(), ts)
+}
+
+/// For seller views that also need the Share itself. Read it only once.
+fn shown_from(
+    c: &Connection,
+    share: &str,
+    bound: Option<&daily::DailyShare>,
+    ts: i64,
+) -> Result<Shown> {
+    let name = bound.and_then(|s| s.name.clone());
+    let limits = bound.map(|s| limits::view(s, ts)).unwrap_or_default();
+    let search = search::support(c, share, bound)?;
+    let parallel_limit = bound.and_then(|s| s.parallel_limit);
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
-        (json!(share.identity), share.capability)
+        (json!(share.identity), share.capability.as_ref())
     });
     let mut models: Vec<String> = capability
         .iter()
@@ -56,19 +62,19 @@ fn shown(c: &Connection, share: &str, ts: i64) -> Result<Shown> {
         .cloned()
         .collect();
     models.dedup();
-    let fixed_model = capability.as_ref().and_then(fixed_model).map(str::to_owned);
+    let fixed_model = capability.and_then(fixed_model).map(str::to_owned);
     Ok(Shown {
         limits,
         search,
         name,
         parallel_limit,
-        provider: capability.as_ref().map_or(Value::Null, |capability| {
+        provider: capability.map_or(Value::Null, |capability| {
             json!({"family": capability.provider_family, "name": capability.provider_name})
         }),
         identity,
         models,
         fixed_model,
-        subscription_level: capability.and_then(|capability| capability.subscription_level),
+        subscription_level: capability.and_then(|capability| capability.subscription_level.clone()),
     })
 }
 
@@ -824,7 +830,7 @@ pub(super) fn candidates(
         let Some(share) = daily::share_tx(c, &id)? else {
             continue;
         };
-        let shown = shown(c, &id, ts)?;
+        let shown = shown_from(c, &id, Some(&share), ts)?;
         let listed: Option<String> = c
             .query_row(
                 "SELECT id FROM share_daily_offers WHERE share_id=?1 AND status!='closed'",
@@ -851,6 +857,7 @@ pub(super) fn candidates(
                 "blockedReason": offers::obstacle(c, &id, &share.installation, None, false)?,
                 "wholeBlockedReason": offers::obstacle(c, &id, &share.installation, None, true)?,
                 "currentIssue": daily::blocking_reason_tx(c, &id, &share.app, at)?,
+                "ending": ending::date(&share, ts),
             }),
             share: id,
             installation: share.installation,
@@ -860,7 +867,7 @@ pub(super) fn candidates(
     Ok(out)
 }
 
-const PAYING_BUYERS: &str = "kind='paid' AND status IN ('active','renewing')";
+pub(super) const PAYING_BUYERS: &str = "kind='paid' AND status IN ('active','renewing')";
 
 pub(crate) fn affected_buyers_by_share(
     c: &Connection,
@@ -960,7 +967,8 @@ fn offer_view(
     policy: &Policy,
     speeds: &speed::Book,
 ) -> Result<Value> {
-    let shown = shown(c, &o.share, ts)?;
+    let share = daily::share_tx(c, &o.share)?;
+    let shown = shown_from(c, &o.share, share.as_ref(), ts)?;
     let (fees, refunds, commissions, credited, waiting, cover): (
         Option<i64>,
         Option<i64>,
@@ -1047,6 +1055,10 @@ fn offer_view(
     let performance = speeds.get(&o.id);
     view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
     view["failures"] = json!(performance.map_or(&[][..], |row| row.failures.as_slice()));
+    view["ending"] = match &share {
+        Some(share) => ending::card(c, o, share, ts)?,
+        None => Value::Null,
+    };
     view["ownLimits"] = json!(performance.map_or(0, |row| row.own_limits));
     Ok(view)
 }

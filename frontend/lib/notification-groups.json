@@ -10,7 +10,7 @@
   {
     "id": "sales",
     "bell": false,
-    "kinds": ["market_sold", "seller_income_week", "share_daily_listing_idle"]
+    "kinds": ["market_sold", "seller_income_week", "share_daily_listing_idle", "share_daily_ending"]
   },
   {
     "id": "usage",

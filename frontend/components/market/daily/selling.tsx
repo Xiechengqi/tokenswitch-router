@@ -20,7 +20,7 @@ import { Dialog, Empty, field, heading } from "@/components/market/token/common"
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { changeText, listingAdvice, renewalLossText, sellingOutage, shareReason } from "./messages";
+import { changeText, endingHint, endingNotice, listingAdvice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
@@ -212,7 +212,9 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   // The form is the page until something is on sale, one button afterwards.
   const [adding, add] = React.useState<boolean>();
   const visible = [...open, ...closed];
-  const target = visible.find((offer) => offer.shareId === focus);
+  // A relisted Share can still have paid buyers on the closed offer.
+  const target = visible.find((offer) => offer.shareId === focus && !buyer && offer.ending)
+    ?? visible.find((offer) => offer.shareId === focus);
   const gone = !!(offers.data && focus && buyer && !target);
   const firstEarned = visible.find((offer) => BigInt(offer.escrowUnits) > 0n || BigInt(offer.creditedUnits) > 0n);
   const form = !!shares.data && !!free.length && !!offers.data && (gone ? adding : (adding ?? (!!focus && !target)) || !open.length);
@@ -292,6 +294,7 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
   const set = whole ? price.rate : rate.rate;
   const rents = shop.filter((item) => item.whole && !item.own && planName(item) === planName(share)).map((item) => item.rateMilli);
   const peers = peerRates(shop, share);
+  const ending = endingHint(share.ending, useNow(), w, useClock().day);
   const [bps, setBps] = React.useState<number>();
   React.useEffect(() => {
     let active = true;
@@ -345,6 +348,7 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
           {share.clientListed ? (
             <p className={sub}>{w("这台 Client 也在整台出租。有人买下这个 Share 后，整台会暂停出租，直到买家用完。", "This Client is also listed for rent. If someone buys this Share, the Client won’t be available to rent until they finish using it.")}</p>
           ) : null}
+          {ending ? <p className={cn(sub, "[overflow-wrap:anywhere]")}>{ending}</p> : null}
           {blocked(share) ? (
             <p role="status" className="text-xs leading-5 text-amber-800">{shareReason(blocked(share), w)}</p>
           ) : (
@@ -461,6 +465,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
   const { t, locale } = useLocaleText();
   const impact = offer.contentImpact;
   const outage = sellingOutage(offer, now, w, clock.at);
+  const ending = endingNotice(offer, now, w, clock.day);
   const load = sellerLoad(offer);
   const advice = !load?.advice && !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
   const listed = offer.status === "active" && !offer.outage ? shop.find((item) => item.id === offer.id) : undefined;
@@ -570,6 +575,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
       </header>
       <LimitLine source={offer} context="seller" />
       {outage ? <Notice compact tone="danger" title={outage.title}>{outage.fix}</Notice> : null}
+      {ending ? <Notice compact tone={ending.tone} title={ending.text} /> : null}
       {offer.whole ? (
         renter?.account ? <SelfUse s={renter} /> : offer.buyers ? null : <div className="mt-4"><Estimate rate={offer.rateMilli} capacity={offer.capacity} /></div>
       ) : (

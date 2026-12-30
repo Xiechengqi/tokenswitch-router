@@ -4,8 +4,8 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, continuationMessage, explain, limitWarning, listingAdvice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
-import { downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
+import { accessMessage, buyerCause, changeText, continuationMessage, endingHint, endingNotice, explain, limitWarning, listingAdvice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -152,6 +152,45 @@ test("seller cards allow missing fields and use the affected count and known res
   assert.match(sellingOutage(model, HOUR, en, at)!.fix, /^Check the upstream account and model settings/);
   assert.equal(outageReason("model_unavailable", zh), "模型检测连续失败");
   assert.equal(outageReason("model_unavailable", en), "Model checks keep failing");
+});
+
+test("a seller is told when buyers have paid past the end of the account or the Share", () => {
+  const day = (ms: number) => `D${ms / DAY}`;
+  const offer = (kind: "account" | "share", atMs: number, buyers = 3) => ({ ending: { kind, atMs, buyers, lastEndMs: 27 * DAY } });
+  assert.deepEqual(endingNotice(offer("account", 17 * DAY), 0, zh, day),
+    { tone: "neutral", text: "账号套餐 D17 到期，3 位付费买家用到 D27。没开自动续费的话，请在那之前续上。" });
+  assert.equal(endingNotice(offer("account", 17 * DAY), 14 * DAY - 1, zh, day)!.tone, "neutral");
+  assert.equal(endingNotice(offer("account", 17 * DAY), 14 * DAY, zh, day)!.tone, "warn");
+  assert.equal(endingNotice(offer("share", 5 * DAY), 0, zh, day)!.text,
+    "这个 Share D5 到期，3 位付费买家用到 D27。要继续卖，请先延长到期时间。");
+  assert.deepEqual(endingNotice(offer("account", 17 * DAY), 17 * DAY, zh, day),
+    { tone: "warn", text: "账号套餐显示 D17 已到期。已经续费的话，在 Client 刷新账号额度。" });
+  assert.match(endingNotice(offer("account", 17 * DAY, 1), 0, en, day)!.text, /ends on D17, and 1 paying buyer is covered until D27\. If it doesn’t renew/);
+  assert.match(endingNotice(offer("share", 5 * DAY), 0, en, day)!.text, /3 paying buyers are covered until D27\. Extend it first/);
+  assert.match(endingNotice(offer("account", 17 * DAY), 18 * DAY, en, day)!.text, /shows as ended on D17.*refresh the account quota/);
+  for (const w of [zh, en]) {
+    // The outage notice already covers a Share that has ended.
+    assert.equal(endingNotice(offer("share", 5 * DAY), 5 * DAY, w, day), undefined);
+    assert.equal(endingNotice(offer("account", 17 * DAY, 0), 0, w, day), undefined);
+    assert.equal(endingNotice(offer("account", 17 * DAY), 20 * DAY + 1, w, day), undefined);
+    assert.equal(endingNotice({ ending: null }, 0, w, day), undefined);
+    assert.equal(endingNotice({}, 0, w, day), undefined);
+  }
+});
+
+test("the listing form mentions an end within the next 30 days only", () => {
+  const day = (ms: number) => `D${ms / DAY}`;
+  const account = { kind: "account", atMs: 30 * DAY } as const;
+  assert.equal(endingHint(account, 0, zh, day), "账号套餐 D30 到期。没续上的话，之后停用的时间会退给买家。");
+  assert.equal(endingHint({ kind: "share", atMs: 5 * DAY }, 0, zh, day), "这个 Share D5 到期，之后停用的时间会退给买家。");
+  assert.match(endingHint(account, 0, en, day)!, /ends on D30\. If it isn’t renewed, buyers are refunded/);
+  assert.match(endingHint({ kind: "share", atMs: 5 * DAY }, 0, en, day)!, /This Share ends on D5/);
+  assert.equal(endingHint(account, -1, zh, day), undefined);
+  assert.equal(endingHint(account, 30 * DAY, zh, day), undefined);
+  for (const w of [zh, en]) {
+    assert.equal(endingHint(null, 0, w, day), undefined);
+    assert.equal(endingHint(undefined, 0, w, day), undefined);
+  }
 });
 
 test("buyers see platform downtime and sellers and site owners see the restart", () => {

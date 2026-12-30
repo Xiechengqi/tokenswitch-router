@@ -304,6 +304,9 @@ type OfferLoad = {
   account: { shares: number; soldDailyUsd: number; listedDailyUsd: number; peakPicos: string };
   advice: { kind: "full" | "over" } | { kind: "room"; addDailyUsd: number } | null;
 };
+/** When the account plan or the Share itself ends. Sellers only. */
+export type Ending = { kind: "account" | "share"; atMs: number };
+
 export type Offer = Offered &
   Terms & {
     webSearch?: SearchSupport;
@@ -324,6 +327,7 @@ export type Offer = Offered &
     outageReason?: string | null;
     outageSinceMs?: number | null;
     affectedBuyers?: number;
+    ending?: (Ending & { buyers: number; lastEndMs: number }) | null;
     refundedUnits: string;
     creditedUnits: string;
     escrowUnits: string;
@@ -373,6 +377,7 @@ export type Candidate = Offered & {
   /** The same question for renting all of it out. */
   wholeBlockedReason: string | null;
   currentIssue: string | null;
+  ending?: Ending | null;
   pricedModels: string[];
 };
 

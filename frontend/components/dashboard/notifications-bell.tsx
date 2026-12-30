@@ -262,6 +262,7 @@ export function NotificationsBell() {
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const trial = shareTrialAction(item);
+            const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending";
             const channelNotice = isChannelNotice(item);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
@@ -353,9 +354,9 @@ export function NotificationsBell() {
                       <a key={label} href={href} className="inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(label)}</a>
                     ))}
                   </div>
-                ) : trial || hasQuotaFit(item) || item.eventKind === "share_daily_listing_idle" ? (
+                ) : trial || hasQuotaFit(item) || sellerListings ? (
                   <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">
-                    {trial ? alertWords(trial.zh, trial.en) : t(item.eventKind === "share_daily_listing_idle" ? "notificationCenter.viewListings" : "shareMarket.fit.action")}
+                    {trial ? alertWords(trial.zh, trial.en) : t(sellerListings ? "notificationCenter.viewListings" : "shareMarket.fit.action")}
                   </a>
                 ) : channelNotice || item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("notificationCenter.view")}</a>

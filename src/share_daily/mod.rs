@@ -27,6 +27,7 @@ mod content;
 pub(crate) mod content_notices;
 pub(crate) mod control;
 pub(crate) mod covers;
+pub(crate) mod ending;
 mod fit;
 mod limits;
 mod listing_advice;

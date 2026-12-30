@@ -354,19 +354,24 @@ pub(crate) fn model_unavailable_since_tx(
 fn account_quota(
     metadata: &AppMetadata,
     app: &str,
-) -> (Option<crate::models::ShareUpstreamQuota>, bool, bool) {
+) -> (
+    Option<crate::models::ShareUpstreamQuota>,
+    bool,
+    bool,
+    Option<i64>,
+) {
     let Some(id) = metadata
         .bindings
         .get(app)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     else {
-        return (None, false, false);
+        return (None, false, false, None);
     };
     let candidates = app_provider_candidates(&metadata.providers, app);
     let bound = candidates.iter().find(|p| p.id == id);
     if !candidates.is_empty() && bound.is_none() {
-        return (None, false, false);
+        return (None, false, false, None);
     }
     let runtime = app_runtime(&metadata.runtimes, app);
     let blocked = runtime.and_then(|p| p.quota_blocked) == Some(true)
@@ -383,7 +388,23 @@ fn account_quota(
         && !bound.is_some_and(|p| !p.enabled)
         && (provider_auth_failed(runtime.and_then(|p| p.health.as_ref()))
             || provider_auth_failed(bound.and_then(|p| p.health.as_ref())));
-    (quota, blocked, auth_failed)
+    // A renewed runtime can be ahead of the provider snapshot. Devin's
+    // planPeriodEndAt only describes billing, never account expiry.
+    let expiry = |direct: Option<&str>, quota: Option<&crate::models::ShareUpstreamQuota>| {
+        parse_provider_expiry(direct)
+            .or_else(|| parse_provider_expiry(quota?.subscription_period_end.as_deref()))
+    };
+    let account_end = runtime
+        .and_then(|p| expiry(p.subscription_expires_at.as_deref(), p.quota.as_ref()))
+        .or_else(|| {
+            bound.and_then(|p| expiry(p.subscription_expires_at.as_deref(), p.quota.as_ref()))
+        });
+    (
+        quota,
+        blocked,
+        auth_failed,
+        account_end.map(|at| at.timestamp_millis()),
+    )
 }
 
 /// Only the bound runtime's public model ID may appear in a buyer's curl example.
@@ -425,6 +446,9 @@ pub(crate) fn sample_model_tx(
 pub(crate) struct DailyShare {
     pub installation: String,
     pub owner_email: String,
+    pub name: Option<String>,
+    pub account_end_ms: Option<i64>,
+    pub expires_ms: Option<i64>,
     pub app: String,
     pub parallel_limit: Option<i64>,
     /// The Share enforces per-operation permissions, so a grant must name them.
@@ -445,7 +469,8 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
             "SELECT installation_id, owner_email, app_type, parallel_limit,
                     capability_policy_json IS NOT NULL OR COALESCE(share_access_policy_version, 0) >= ?2,
                     COALESCE(user_grants_json, '{}'), COALESCE(bindings_json, '{}'),
-                    app_runtimes_json, app_providers_json, token_limit>=0 AND tokens_used>=token_limit
+                    app_runtimes_json, app_providers_json, token_limit>=0 AND tokens_used>=token_limit,
+                    subdomain, expires_at
              FROM shares WHERE share_id = ?1",
             params![share_id, crate::models::GRANT_CAPABILITY_CONTRACT_VERSION],
             |row| {
@@ -460,6 +485,8 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, bool>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(11)?,
                 ))
             },
         )
@@ -476,18 +503,26 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         runtimes,
         providers,
         tokens_exhausted,
+        name,
+        expires_at,
     )) = row
     else {
         return Ok(None);
     };
     let metadata = AppMetadata::parse(&bindings, runtimes.as_deref(), providers.as_deref());
-    let (quota, quota_blocked, authentication_failed) = account_quota(&metadata, &app);
+    let (quota, quota_blocked, authentication_failed, account_end_ms) =
+        account_quota(&metadata, &app);
     let capability = app_capabilities(&metadata, &app, false)
         .into_iter()
         .find(|capability| capability.app == app);
     Ok(Some(DailyShare {
         installation,
         owner_email: owner_email.trim().to_ascii_lowercase(),
+        name,
+        account_end_ms,
+        expires_ms: parse_provider_expiry(Some(&expires_at))
+            .filter(|at| chrono::Datelike::year(at) < 2090)
+            .map(|at| at.timestamp_millis()),
         app,
         parallel_limit: parallel_limit.filter(|limit| *limit > 0),
         adopted,
