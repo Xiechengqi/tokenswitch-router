@@ -10,6 +10,7 @@ mod overflow;
 mod overloaded;
 mod recovery;
 mod refusals;
+pub(crate) use refusals::Language;
 pub(crate) mod responses_trace;
 mod responses_ws;
 pub(crate) use overflow::restarting;
@@ -61,7 +62,7 @@ use crate::metrics::{MetricsPermit, MetricsRegistry};
 use crate::proxy_request_body::{BodyBudget, BodyContext, BodyFailure};
 use crate::proxy_stream::{
     MAX_PROXY_IMAGE_STREAM_EVENT_BYTES, ProxyStreamDetector, ProxyStreamFailure,
-    ProxyStreamParseError, ProxyStreamProtocol, proxy_stream_error_frame,
+    ProxyStreamParseError, ProxyStreamProtocol, StreamOutput,
 };
 use crate::recent_traffic::RecentTraffic;
 use crate::router_log::log_path;
@@ -950,6 +951,37 @@ async fn persistent_candidate_body(
         return false;
     };
     persistent_request(&decoded)
+}
+
+// Read the model before handing off the request body. Compressed requests
+// share the same bounded decode cache as moderation and model selection.
+fn responses_request_model<'a>(
+    state: &'a ServerState,
+    context: &'a BodyContext,
+    headers: &'a HeaderMap,
+    body: &'a Bytes,
+    path: &'a str,
+) -> futures_util::future::BoxFuture<'a, Option<String>> {
+    Box::pin(async move {
+        if body.is_empty()
+            || ProxyStreamProtocol::from_path(path) != Some(ProxyStreamProtocol::OpenAiResponses)
+        {
+            return None;
+        }
+        let config = &state.config.proxy_stream;
+        let decoded = context
+            .decoded(
+                body,
+                headers,
+                proxy_request_body_limit(path, config),
+                config,
+                &state.proxy.request_body_budget,
+                "responses",
+            )
+            .await
+            .ok()?;
+        extract_user_model_request_model("codex", path, &decoded)
+    })
 }
 
 fn stale_share_request_reason(
@@ -2886,6 +2918,14 @@ async fn gateway_proxy_handler_inner(
     } else {
         None
     };
+    let stream_model = responses_request_model(
+        &state,
+        &body_context,
+        &parts.headers,
+        &body_bytes,
+        &forwarded_path,
+    )
+    .await;
     let upstream = match send_proxy_upstream_request(
         builder.body(reqwest::Body::from(body_bytes)),
         Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs),
@@ -2979,6 +3019,10 @@ async fn gateway_proxy_handler_inner(
             .then(|| ProxyStreamProtocol::from_path(&path_and_query))
             .flatten(),
         is_event_stream,
+        StreamOutput::new(
+            stream_model,
+            Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)),
+        ),
         ProxyResponseTimeouts::from(&state.config.proxy_stream),
         state.metrics.clone(),
         ProxyResponseLifecycle {
@@ -7790,6 +7834,11 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         }
         _ => Default::default(),
     };
+    let stream_model = if let Some(d) = market {
+        Some(d.context.model.clone())
+    } else {
+        responses_request_model(&state, &body_context, &parts.headers, &body, &path).await
+    };
     let persistent_candidate = market.is_none()
         && share_permit.is_some()
         && model_route_dispatch.is_none()
@@ -8327,12 +8376,22 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     // Stream the response body instead of buffering it entirely.
     // This is critical for SSE (text/event-stream) responses so that
     // downstream clients receive chunks in real time.
+    let protocol = is_event_stream
+        .then(|| ProxyStreamProtocol::from_path(&path))
+        .flatten();
+    let language = parts
+        .extensions
+        .get::<Language>()
+        .copied()
+        .unwrap_or_else(|| Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)));
+    let mut output = StreamOutput::new(stream_model, language);
+    let delivery = (market.is_some() && protocol == Some(ProxyStreamProtocol::OpenAiResponses))
+        .then(|| output.defer_until_delivery());
     let body_stream = proxy_response_body_stream(
         upstream_body,
-        is_event_stream
-            .then(|| ProxyStreamProtocol::from_path(&path))
-            .flatten(),
+        protocol,
         is_event_stream,
+        output,
         response_timeouts,
         state.metrics.clone(),
         ProxyResponseLifecycle {
@@ -8390,6 +8449,9 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     *response.status_mut() = status;
     response.headers_mut().clear();
     copy_upstream_response_headers(&response_headers, response.headers_mut());
+    if let Some(delivery) = delivery {
+        response.extensions_mut().insert(delivery);
+    }
     if let Some(answer) = answer {
         response.extensions_mut().insert(answer);
     }
@@ -11472,11 +11534,12 @@ enum ProxyChunkSendError {
 fn proxy_stream_failure_chunk(
     protocol: Option<ProxyStreamProtocol>,
     is_event_stream: bool,
+    stream_output: &StreamOutput,
     failure: ProxyStreamFailure,
     fallback: std::io::Error,
 ) -> Result<Bytes, std::io::Error> {
     if is_event_stream {
-        Ok(proxy_stream_error_frame(protocol, failure))
+        Ok(stream_output.error_frame(protocol, failure))
     } else {
         Err(fallback)
     }
@@ -11492,12 +11555,14 @@ fn send_proxy_stream_failure(
     sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
     protocol: Option<ProxyStreamProtocol>,
     is_event_stream: bool,
+    stream_output: &StreamOutput,
     failure: ProxyStreamFailure,
     fallback: std::io::Error,
 ) {
     let _ = sender.try_send(proxy_stream_failure_chunk(
         protocol,
         is_event_stream,
+        stream_output,
         failure,
         fallback,
     ));
@@ -11556,6 +11621,7 @@ fn proxy_response_body_stream<S, E>(
     upstream_stream: S,
     protocol: Option<ProxyStreamProtocol>,
     is_event_stream: bool,
+    mut stream_output: StreamOutput,
     timeouts: ProxyResponseTimeouts,
     metrics: Arc<MetricsRegistry>,
     lifecycle: ProxyResponseLifecycle,
@@ -11585,6 +11651,7 @@ where
         let mut meaningful_progress_seen = false;
         let mut captured_error_body = Vec::new();
         let mut capture_failed = false;
+        let mut missing_terminal = false;
         let mut snapshot_ctx = lifecycle
             .as_mut()
             .and_then(|lifecycle| lifecycle.error_snapshot.take())
@@ -11619,6 +11686,7 @@ where
                         &sender,
                         protocol,
                         is_event_stream,
+                        &stream_output,
                         ProxyStreamFailure::HardLifetime,
                         std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -11663,6 +11731,7 @@ where
                         &sender,
                         protocol,
                         is_event_stream,
+                        &stream_output,
                         failure,
                         std::io::Error::new(std::io::ErrorKind::TimedOut, message),
                     );
@@ -11676,7 +11745,7 @@ where
                 Some(Ok(bytes)) => {
                     let mut terminal_end = None;
                     let meaningful_progress = if let Some(detector) = detector.as_mut() {
-                        match detector.push(&bytes) {
+                        match stream_output.observe(detector, &bytes) {
                             Ok(observation) => {
                                 terminal_end = observation.terminal_chunk_end;
                                 if let Some(observer) =
@@ -11709,6 +11778,7 @@ where
                                     &sender,
                                     protocol,
                                     is_event_stream,
+                                    &stream_output,
                                     ProxyStreamFailure::EventTooLarge,
                                     std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
@@ -11749,6 +11819,7 @@ where
                         final_guard = lifecycle.as_mut().and_then(|p| p._share_llm_metrics.take());
                         drop(lifecycle.take());
                     }
+                    let output = stream_output.forward(output);
                     if !output.is_empty()
                         && let Err(error) = send_proxy_response_chunk(
                             &sender,
@@ -11816,6 +11887,7 @@ where
                     let chunk = proxy_stream_failure_chunk(
                         protocol,
                         is_event_stream,
+                        &stream_output,
                         ProxyStreamFailure::UpstreamError,
                         std::io::Error::other(error.to_string()),
                     );
@@ -11850,6 +11922,9 @@ where
                     {
                         record.finish(counter.tokens());
                     }
+                    missing_terminal = is_event_stream
+                        && protocol == Some(ProxyStreamProtocol::OpenAiResponses)
+                        && stream_output.missing_terminal(meaningful_progress_seen);
                     record_proxy_terminal(
                         &mut lifecycle,
                         if matches!(
@@ -11876,6 +11951,18 @@ where
         }
         if let Some(ctx) = snapshot_ctx.take() {
             persist_stream_error_snapshot(ctx, &captured_error_body, capture_failed);
+        }
+        if missing_terminal {
+            drop(lifecycle);
+            let frame = stream_output.error_frame(protocol, ProxyStreamFailure::UpstreamError);
+            let _ = send_proxy_response_chunk(
+                &sender,
+                Ok(frame),
+                &cancellation,
+                timeouts.downstream_stall,
+                hard_deadline,
+            )
+            .await;
         }
     });
 
@@ -16011,6 +16098,176 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         assert!(!is_event_stream_response(&headers));
     }
 
+    pub(crate) fn responses_body(
+        upstream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+        model: &str,
+    ) -> Body {
+        responses_reply(upstream, model, false).into_body()
+    }
+
+    pub(crate) fn responses_reply(
+        upstream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+        model: &str,
+        market: bool,
+    ) -> Response {
+        let config = proxy_test_config("responses-failure");
+        let mut output = StreamOutput::new(Some(model.into()), Language::English);
+        let delivery = market.then(|| output.defer_until_delivery());
+        let mut response = Response::new(Body::from_stream(proxy_response_body_stream(
+            upstream,
+            Some(ProxyStreamProtocol::OpenAiResponses),
+            true,
+            output,
+            ProxyResponseTimeouts::from(&config.proxy_stream),
+            MetricsRegistry::new(config.metrics),
+            ProxyResponseLifecycle::default(),
+        )));
+        if let Some(delivery) = delivery {
+            response.extensions_mut().insert(delivery);
+        }
+        response
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_response_forwards_each_text_fragment_before_the_next_exists() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let upstream = async_stream::stream! {
+            while let Some(bytes) = rx.recv().await { yield Ok(bytes); }
+        };
+        let mut stream = responses_body(upstream, "requested").into_data_stream();
+        for fragment in [
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output",
+            "_text.delta\",\"delta\":\"response.failed",
+            " event: error\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"a",
+            "b\"}\n\n",
+        ] {
+            tx.send(Bytes::from_static(fragment.as_bytes()))
+                .await
+                .unwrap();
+            // No next fragment (or EOF) until this one arrives.
+            assert_eq!(stream.next().await.unwrap().unwrap(), fragment);
+        }
+        drop(tx);
+        let failure = stream.next().await.unwrap().unwrap();
+        assert!(failure.starts_with(b"event: response.failed\n"));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_response_discards_a_partial_failure_on_reset_eof_or_timeout() {
+        for (reset, pending, text, expected) in [
+            (true, false, true, ProxyStreamFailure::UpstreamError),
+            (false, false, true, ProxyStreamFailure::UpstreamError),
+            (false, true, true, ProxyStreamFailure::IdleTimeout),
+            (false, true, false, ProxyStreamFailure::FirstEventTimeout),
+            (false, false, false, ProxyStreamFailure::UpstreamError),
+        ] {
+            let prefix = if text {
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"abcd\"}\n\n"
+            } else {
+                ""
+            };
+            let half = Bytes::from(format!(
+                "{prefix}event: response.failed\ndata: {{\"type\":\"response.failed\",\"private\":"
+            ));
+            let upstream = futures_util::stream::iter([Ok(half)])
+                .chain(futures_util::stream::iter(
+                    reset.then(|| Err(std::io::Error::other("private upstream"))),
+                ))
+                .chain(futures_util::stream::pending().take(usize::from(pending)));
+            let body = axum::body::to_bytes(responses_body(upstream, "requested"), 4096)
+                .await
+                .unwrap();
+            let tail = std::str::from_utf8(&body)
+                .unwrap()
+                .strip_prefix(prefix)
+                .unwrap();
+            assert_eq!(tail.matches("event: response.failed").count(), 1);
+            assert!(!tail.contains("private"));
+            let data = tail.strip_prefix("event: response.failed\ndata: ").unwrap();
+            let v: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(v["response"]["error"]["code"], expected.code());
+            assert_eq!(v["response"]["model"], "requested");
+            assert_eq!(
+                v["response"]["error"]["message"],
+                expected.message(Language::English)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_response_clean_and_cancelled_ends_never_add_failures() {
+        for raw in [
+            "",
+            ": keepalive\n\n",
+            "data: [DONE]\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\"}\r\n\r\n",
+            "data: { \"type\": \"response.incomplete\" }\n\n",
+            "data: {\"type\":\"response.cancelled\"}\n\n",
+        ] {
+            let body = responses_body(
+                futures_util::stream::iter([Ok(Bytes::from_static(raw.as_bytes()))]),
+                "model",
+            );
+            assert_eq!(axum::body::to_bytes(body, 4096).await.unwrap(), raw);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_response_held_error_preserves_timeout_and_cancellation_release() {
+        for cancel in [false, true] {
+            let config = proxy_test_config("responses-release");
+            let registry = ProxyRegistry::default();
+            let permit = registry
+                .try_acquire_share_permit("req", "share", Some("codex"), 1, None)
+                .await
+                .unwrap();
+            let token = permit.cancellation_token();
+            let upstream = futures_util::stream::iter([
+                Ok::<_, std::io::Error>(Bytes::from_static(
+                    b"data: {\"type\":\"response.created\"}\n\n",
+                )),
+                Ok(Bytes::from_static(b"event: error\ndata: {")),
+            ])
+            .chain(futures_util::stream::pending());
+            let body = proxy_response_body_stream(
+                upstream,
+                Some(ProxyStreamProtocol::OpenAiResponses),
+                true,
+                StreamOutput::default(),
+                ProxyResponseTimeouts {
+                    first_event: Duration::from_secs(10),
+                    idle: Duration::from_secs(5),
+                    downstream_stall: Duration::from_secs(2),
+                    max_lifetime: Duration::from_secs(30),
+                },
+                MetricsRegistry::new(config.metrics),
+                ProxyResponseLifecycle {
+                    share: Some(permit),
+                    ..Default::default()
+                },
+            );
+            futures_util::pin_mut!(body);
+            assert!(body.next().await.unwrap().unwrap().starts_with(b"data: "));
+            tokio::time::advance(Duration::from_secs(4)).await;
+            assert!(futures_util::poll!(body.next()).is_pending());
+            assert!(!registry.inflight_by_share().await.is_empty());
+            if cancel {
+                token.cancel();
+            } else {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let frame = body.next().await.unwrap().unwrap();
+                assert!(
+                    String::from_utf8_lossy(&frame)
+                        .contains(ProxyStreamFailure::IdleTimeout.code())
+                );
+            }
+            assert!(body.next().await.is_none());
+            assert!(registry.inflight_by_share().await.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn protocol_terminal_ends_pending_upstream_and_releases_registry() {
         let config = proxy_test_config("terminal-pending-stream");
@@ -16036,6 +16293,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             upstream,
             Some(ProxyStreamProtocol::OpenAiResponses),
             true,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_secs(1),
                 idle: Duration::from_secs(1),
@@ -16131,6 +16389,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             upstream,
             Some(ProxyStreamProtocol::OpenAiResponses),
             true,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_millis(60),
                 idle: Duration::from_secs(1),
@@ -16177,6 +16436,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             futures_util::stream::pending::<Result<Bytes, std::io::Error>>(),
             Some(ProxyStreamProtocol::OpenAiResponses),
             true,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_millis(40),
                 idle: Duration::from_secs(1),
@@ -16285,6 +16545,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             upstream,
             None,
             false,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_secs(1),
                 idle: Duration::from_secs(1),
@@ -16328,6 +16589,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             upstream,
             None,
             false,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_secs(1),
                 idle: Duration::from_secs(1),
@@ -16398,6 +16660,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             futures_util::stream::once(async move { Ok::<_, std::io::Error>(body_bytes) }),
             None,
             false,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_secs(1),
                 idle: Duration::from_secs(1),
@@ -16551,6 +16814,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             futures_util::stream::once(async move { Ok::<_, std::io::Error>(body_bytes) }),
             None,
             true,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_secs(1),
                 idle: Duration::from_secs(1),
@@ -16632,6 +16896,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             futures_util::stream::once(async move { Ok::<_, std::io::Error>(body_bytes) }),
             None,
             false,
+            StreamOutput::default(),
             ProxyResponseTimeouts {
                 first_event: Duration::from_secs(1),
                 idle: Duration::from_secs(1),

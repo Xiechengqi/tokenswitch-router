@@ -1021,12 +1021,19 @@ async fn execute(
         }
         Admission::New(a, secret, scope) => (*a, secret, scope),
     };
-    let order = keep_open::Order::new(api, request.stream, &a.order, request.dropped.join(","));
+    let order = keep_open::Order::new(
+        api,
+        request.stream,
+        &a.order,
+        request.dropped.join(","),
+        &request.model,
+    );
     let order = match progress {
         Some(p) => p.admit(order),
         None => &order,
     };
     let plan = Generation {
+        language: crate::proxy::Language::from(h.get(header::ACCEPT_LANGUAGE)),
         search_enabled,
         has_secrets,
         // A cache key can be shared across conversations. Only an explicit
@@ -1061,6 +1068,7 @@ async fn execute(
 }
 
 struct Generation {
+    language: crate::proxy::Language,
     search_enabled: bool,
     has_secrets: bool,
     moderation_session: Option<String>,
@@ -1090,6 +1098,7 @@ async fn forward(
     order: &keep_open::Order,
 ) -> Result<Response> {
     let Generation {
+        language,
         search_enabled,
         has_secrets,
         moderation_session,
@@ -1257,6 +1266,7 @@ async fn forward(
                     "application/json"
                 },
             )
+            .extension(language)
             .extension(moderated.clone())
             .extension(dispatch)
             .body(Body::from(body.clone()))
@@ -1481,14 +1491,7 @@ async fn forward(
                 guard.settled();
                 return Err(order_error(&state.store, &a).await?);
             }
-            relay(
-                state.store.clone(),
-                a,
-                r.into_body(),
-                guard,
-                deadline,
-                comparison,
-            )
+            relay(state.store.clone(), a, r, guard, deadline, comparison)
         } else {
             let bytes = tokio::select! {
                 biased;
@@ -1927,12 +1930,15 @@ async fn delivered(
 fn relay(
     store: crate::store::AppStore,
     mut a: Attempt,
-    body: Body,
+    mut response: Response,
     guard: Running,
     deadline: i64,
     comparison: usage_check::Input,
 ) -> Response {
-    let mut input = body.into_data_stream();
+    let mut delivery = response
+        .extensions_mut()
+        .remove::<crate::proxy_stream::DeliveryOutput>();
+    let mut input = response.into_body().into_data_stream();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(2);
     crate::shutdown::spawn(async move {
         let mut guard = guard;
@@ -1989,7 +1995,12 @@ fn relay(
             let terminal_sent = obs.terminal_seen();
             let answered = obs.answer();
             let prior = obs.search.value();
-            obs.push(&bytes);
+            let bytes = if let Some(output) = &mut delivery {
+                output.forward(bytes, |raw| obs.push(raw))
+            } else {
+                obs.push(&bytes);
+                bytes
+            };
             let searched = a.offer.search.is_some() && obs.search.value() > prior;
             if !obs.terminal_seen() && !obs.matches_execution(&a.model) {
                 // A conflicting execution declaration also invalidates a
@@ -2157,6 +2168,7 @@ pub(crate) mod tests {
                         false,
                         &a.order,
                         String::new(),
+                        &a.model,
                     ));
                     std::future::pending().await
                 })
@@ -2199,7 +2211,7 @@ pub(crate) mod tests {
             let generation = state.dashboard_cache.generation();
             let r=test_entry(&state).run(move |progress| Box::pin(async move {
                 let mut guard=Running::new(&store,&a.order);
-                progress.unwrap().admit(keep_open::Order::new(Api::Responses,false,&a.order,String::new()));
+                progress.unwrap().admit(keep_open::Order::new(Api::Responses,false,&a.order,String::new(),&a.model));
                 tokio::time::sleep(Duration::from_secs(100)).await;
                 if status!=200 {
                     let error=reply(status,"rate_limit_exceeded",json!({"message":"private upstream"}));
@@ -2255,6 +2267,91 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn delivery_responses_stream_break_preserves_order_and_seller_cooldown() {
+        const CLIENT: &str = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"object\":\"response\",\"status\":\"failed\",\"error\":{\"type\":\"upstream_error\",\"code\":\"upstream_stream_break\",\"message\":\"upstream stream error: error decoding response body\",\"status\":502}}}\n\n";
+        const OLD_RESET: &str = "event: error\ndata: {\"code\":\"router_upstream_stream_failed\",\"message\":\"upstream response stream failed\",\"param\":null,\"type\":\"error\"}\n\n";
+        for answered in [false, true] {
+            let mut results = Vec::new();
+            for current in [false, true] {
+                let state = market_state();
+                let store = &state.store;
+                *store.conn.lock().await = fixtures::memory(500);
+                let mut turns = Vec::new();
+                // Two consecutive faults exercise both the first strike and the actual rest.
+                for (i, old) in [CLIENT, OLD_RESET].into_iter().enumerate() {
+                    let a = fixtures::live_attempt(&*store.conn.lock().await);
+                    let id = a.order.clone();
+                    let snapshot = format!("{}-2026-12-30", a.model);
+                    let mut chunks = vec![Ok(Bytes::from(format!(
+                        "data: {}\n\n",
+                        json!({
+                            "type":"response.created","response":{"id":"resp_a","model":snapshot,"created_at":123}
+                        })
+                    )))];
+                    if answered {
+                        chunks.push(Ok(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")));
+                    }
+                    chunks.push(if current && i == 1 {
+                        Err(std::io::Error::other("reset"))
+                    } else {
+                        Ok(Bytes::from_static(old.as_bytes()))
+                    });
+                    let upstream = futures_util::stream::iter(chunks);
+                    let body = if current {
+                        crate::proxy::tests::responses_reply(upstream, &a.model, true)
+                    } else {
+                        Response::new(Body::from_stream(upstream))
+                    };
+                    let r = relay(
+                        store.clone(),
+                        a,
+                        body,
+                        Running::new(store, &id),
+                        now() + 600_000,
+                        usage_check::Input::new(&json!({})),
+                    );
+                    let raw = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
+                    if current {
+                        let line = std::str::from_utf8(&raw)
+                            .unwrap()
+                            .lines()
+                            .filter_map(|l| l.strip_prefix("data: "))
+                            .next_back()
+                            .unwrap();
+                        let v: Value = serde_json::from_str(line).unwrap();
+                        assert_eq!(v["type"], "response.failed");
+                        assert_eq!(v["response"]["model"], snapshot);
+                        assert_eq!(v["response"]["output"], json!([]));
+                    }
+                    let c = store.conn.lock().await;
+                    let order: (String,String,i64,i64,bool) = c.query_row(
+                        "SELECT o.status,o.reason,o.due_units,o.paid_units,a.output_ms IS NOT NULL
+                        FROM token_market_orders o JOIN token_market_attempts a ON o.attempt_id=a.id WHERE o.id=?1",
+                        params![id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+                    let cooldown: (i64,i64,i64,String) = c.query_row(
+                        "SELECT failures,suspects,max(until_ms-touched_ms,0),reason FROM token_market_circuits WHERE scope LIKE 'model/%'",
+                        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+                    assert_eq!(
+                        order,
+                        (
+                            "interrupted".into(),
+                            "incomplete_response".into(),
+                            0,
+                            0,
+                            answered
+                        )
+                    );
+                    assert_eq!(cooldown.2, if i == 0 { 0 } else { 60_000 });
+                    turns.push((order, cooldown));
+                }
+                results.push(turns);
+                let _ = std::fs::remove_file(&state.config.database.path);
+            }
+            assert_eq!(results[0], results[1]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn comments_do_not_move_first_text_usage_or_the_upstream_idle_timeout() {
         let mut observations = Vec::new();
         for comments in [false, true] {
@@ -2283,13 +2380,14 @@ pub(crate) mod tests {
                                 true,
                                 &a.order,
                                 String::new(),
+                                &a.model,
                             ));
                         }
                         let guard = Running::new(&store, &a.order);
                         Ok(relay(
                             store,
                             a,
-                            upstream,
+                            Response::new(upstream),
                             guard,
                             now() + 600_000,
                             usage_check::Input::new(&json!({})),
@@ -2364,7 +2462,7 @@ pub(crate) mod tests {
         let mut stream = relay(
             store.clone(),
             a,
-            input,
+            Response::new(input),
             Running::new(store, &order),
             now() + 600_000,
             usage_check::Input::new(&json!({})),
@@ -2501,7 +2599,7 @@ pub(crate) mod tests {
         let _response = relay(
             store.clone(),
             a,
-            body,
+            Response::new(body),
             Running::new(store, &id),
             now() + 600_000,
             usage_check::Input::new(&json!({})),
@@ -2938,8 +3036,14 @@ pub(crate) mod tests {
                         details["retryAfterSeconds"].as_i64()
                     );
                     if details["reason"] == "seller_failed" {
-                        keep_open::Order::new(Api::Responses, false, "tm_1", String::new())
-                            .add_headers(&mut response);
+                        keep_open::Order::new(
+                            Api::Responses,
+                            false,
+                            "tm_1",
+                            String::new(),
+                            "requested",
+                        )
+                        .add_headers(&mut response);
                         assert_eq!(response.headers()["x-should-retry"], "false");
                     } else {
                         assert!(!response.headers().contains_key("x-should-retry"));

@@ -1056,7 +1056,17 @@ Token 市场的买家 Key 和网页试用也从收完请求正文起算。四种
 
 Token 市场的 Responses、Chat Completions 和 Messages 流式请求在建单后，若到第 90 秒仍未收到上游响应头，先发 HTTP 200、`Content-Type: text/event-stream` 和一条 `: keepalive\n\n` 注释。响应头发出后，每静默 15 秒发一条注释，收到字节就重新计时。注释只在事件之间发送，终态后停止，不计首字或输出，不延长任何时限。Gemini 流式不发注释，也不提前发 200，因为 Google SDK 从缓冲区开头匹配 `data:`。
 
-Token 市场先发 200 后若请求失败，工具应在 JSON 正文或对应协议的流式错误事件中读取原错误码。提示按 `Accept-Language` 返回，中文为“这次回答没有完成。是否收费以订单 {订单号} 为准：{订单页链接}”，英文为“This answer didn't finish. See order {id} for any charge: {link}”，默认用英文。已经转发部分流后中断时不补错误事件。是否能通过前置代理持续保持连接，仍需在实际域名验证。
+Token 市场先发 200 后若请求失败，工具应在 JSON 正文或对应协议的流式错误事件中读取原错误码。提示按 `Accept-Language` 返回，中文为“这次回答没有完成。是否收费以订单 {订单号} 为准：{订单页链接}”，英文为“This answer didn't finish. See order {id} for any charge: {link}”，默认用英文。已经开始转发 Share 的回答后，Responses 流中断按下文处理，Token 市场不再另发订单提示。是否能通过前置代理持续保持连接，仍需在实际域名验证。
+
+#### OpenAI Responses 流中途失败
+
+发出 HTTP 200 后，如果 Share 断线、首个事件超时、回答停顿过久、请求达到总时限或单个事件过大，Router 只发一个 `event: response.failed`，然后结束流。Token 市场提前发出 200 后等到请求失败，也用这个事件传递原错误码和订单链接。WebSocket 客户端收到的是同一份事件 JSON。
+
+事件的 `type` 为 `response.failed`，`sequence_number` 是流中已见的最大序号加一，没有序号时从 0 开始。`response` 包含 `id`、`object: "response"`、`created_at`、`status: "failed"`、`model`、`output: []` 和 `error`。工具从 `response.error.code` 和 `response.error.message` 读取错误。Router 沿用流中已有的 ID、创建时间和模型名。缺少这些值时，分别生成新 ID、取当前 Unix 秒数和使用请求中的模型名。
+
+Share 发来的 `response.failed` 只补缺少的字段，`error` 事件只补缺少的 `sequence_number`。事件名、原有字段和错误内容不变。字段齐全时按原字节转发。失败事件只收到一部分就断开或超时时，Router 丢弃这部分，改发自己的失败事件。
+
+如果已经收到回答事件，连接正常关闭却没有结束事件，Router 补发错误码为 `router_upstream_stream_failed` 的 `response.failed`。记录仍按缺少结束事件处理，用量按原流计算。收到 `response.completed`、`response.incomplete`、`response.cancelled`、其他结束事件或 `[DONE]` 后不再补发。工具先断开或请求被取消时也不补发。发出 200 后不换 Share。
 
 #### OpenAI Responses 的持续推理和后台续流
 
