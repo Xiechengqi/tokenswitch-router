@@ -3,8 +3,8 @@ use axum::body::Body;
 use axum::http::header;
 use std::fmt::Write;
 
-const LIMIT: i64 = 100_000;
-const BATCH: i64 = 512;
+pub(crate) const LIMIT: i64 = 100_000;
+pub(crate) const BATCH: i64 = 512;
 const USD: i128 = 100 * crate::market_common::MONEY_UNITS_PER_MINOR as i128;
 
 // Some fractions of 8,640,000 repeat. At 15 places even the accumulated
@@ -16,7 +16,7 @@ fn dollars(delta: i64) -> String {
     format!("{sign}{}.{:015}", scaled / SCALE, scaled % SCALE)
 }
 
-fn text(out: &mut String, value: &str) {
+pub(crate) fn text(out: &mut String, value: &str) {
     out.push('"');
     // Never export an address embedded in a user-defined label either.
     if !value.strip_prefix('@').unwrap_or(value).contains('@') {

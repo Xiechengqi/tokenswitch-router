@@ -140,6 +140,7 @@ const known: Record<string, MessageKey> = {
   DUJIAOPAY_UNAVAILABLE: "marketWallet.error.gatewayUnavailable",
   DUJIAOPAY_REJECTED: "marketWallet.error.gatewayRejected",
   DUJIAOPAY_AUTH_FAILED: "marketWallet.error.gatewayAuthFailed",
+  WALLET_CSV_LIMIT: "walletPage.statement.limit",
   WALLET_TRANSFER_INSUFFICIENT: "walletTransfer.insufficient",
   WALLET_TRANSFER_USER_UNVERIFIED: "walletTransfer.verify",
   WALLET_TRANSFER_RECIPIENT_UNAVAILABLE: "walletTransfer.recipientUnavailable",

@@ -14,7 +14,7 @@ use chrono::{Months, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-mod csv;
+pub(crate) mod csv;
 #[cfg(test)]
 mod tests;
 
@@ -30,14 +30,14 @@ struct Request {
     locale: Option<String>,
 }
 
-struct Month {
+pub(crate) struct Month {
     previous: String,
-    start: String,
-    end: String,
+    pub(crate) start: String,
+    pub(crate) end: String,
 }
 
 impl Month {
-    fn parse(month: &str) -> Result<Self, AppError> {
+    pub(crate) fn parse(month: &str) -> Result<Self, AppError> {
         let date = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
             .ok()
             .filter(|d| {
@@ -57,7 +57,7 @@ impl Month {
     }
 }
 
-async fn reader(
+pub(crate) async fn reader(
     state: &ServerState,
     headers: &HeaderMap,
     month: &str,

@@ -63,6 +63,46 @@ fn todo(c: &Connection, user: &str) -> Value {
 }
 
 #[test]
+fn monthly_sales_exclude_unrecovered_payments_until_settlement_or_correction() {
+    use crate::market_payments::wallet_ledger::statement::Month;
+    for confirmed in [false, true] {
+        let (c, s, b) = fixture(1000);
+        let h = actor(&c, "owner");
+        let id = paid(&c, &s, &b);
+        step(&c, &s, &id, 2, Deliver, 1).unwrap();
+        let month = Month::parse(&at(1)[..7]).unwrap();
+        let check = |unrecovered: bool| {
+            let view = sales::read(&c, &s.user_id, &month).unwrap();
+            let row = &view["totals"][0];
+            assert_eq!(row["totalMinor"], 500);
+            assert_eq!(row["unrecoveredOrders"], i64::from(unrecovered));
+            assert_eq!(row["unrecoveredMinor"], if unrecovered { 500 } else { 0 });
+            let csv = sales::export(&c, &s.user_id, &month, true).unwrap();
+            assert_eq!(csv.lines().count(), 2);
+            assert!(csv.contains(",10.00,1,USD,5.00,5.00,"));
+            assert!(csv.ends_with(if unrecovered {
+                ",付款被撤回\r\n"
+            } else {
+                ",\r\n"
+            }));
+        };
+        check(false);
+        step(&c, &s, &id, 3, Reversed, 10).unwrap();
+        check(true);
+        if confirmed {
+            decide(&c, &h, &id, 4, ReversalConfirmed, 1450).unwrap();
+            check(true);
+            step(&c, &b, &id, 5, Appeal, 1451).unwrap();
+            check(true);
+            decide(&c, &h, &id, 6, ClearRestriction, 1452).unwrap();
+        } else {
+            step(&c, &s, &id, 4, ReversalSettled, 11).unwrap();
+        }
+        check(false);
+    }
+}
+
+#[test]
 fn seller_reports_once_before_day_365_even_when_two_connections_race() {
     let (c, s, b) = fixture(1000);
     let h = actor(&c, "handler");

@@ -23,6 +23,8 @@ pub fn router() -> Router<ServerState> {
     Router::new()
         .route("/v1/public/voucher-listings", get(public_read))
         .route("/v1/market-wallet/vouchers", get(user_read))
+        .route("/v1/market-wallet/voucher-sales", get(sales::summary))
+        .route("/v1/market-wallet/voucher-sales.csv", get(sales::download))
         .route(USER_ACTIONS, axum::routing::post(user_write))
         .route("/v1/admin/market-finance/vouchers", get(admin_read))
         .route(

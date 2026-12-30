@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::{AppError, Connection, Page, db_error, params};
 use crate::db::{self, OptionalExtension, Row};
 
-pub(super) mod statement;
+pub(crate) mod statement;
 #[cfg(test)]
 mod tests;
 

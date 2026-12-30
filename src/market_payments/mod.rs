@@ -15,7 +15,7 @@ mod quotes;
 mod receipts_report;
 mod sweep;
 mod topup_bounds;
-mod wallet_ledger;
+pub(crate) mod wallet_ledger;
 
 pub(crate) use self::admin_finance::{RECHECK_PATH, recheck_cursor_tx};
 use self::wallet_ledger::wallet_transactions_tx;
@@ -237,7 +237,7 @@ async fn require_session(
         .ok_or_else(|| AppError::Unauthorized("login required".into()))
 }
 
-fn no_store() -> [(header::HeaderName, &'static str); 1] {
+pub(crate) fn no_store() -> [(header::HeaderName, &'static str); 1] {
     [(header::CACHE_CONTROL, "private, no-store")]
 }
 
