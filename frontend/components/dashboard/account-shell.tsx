@@ -6,6 +6,8 @@ import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { PageSkeleton } from "@/components/common/page-skeleton";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { AccountNotice } from "@/components/market/account-notice";
+import { signInTarget } from "@/components/market/personal-link";
 import { ACCOUNT_NAV_ITEMS as NAV_ITEMS, pendingBadgeLabel } from "@/components/dashboard/account-nav-items";
 import {
   accountNavHrefFromPathname,
@@ -94,7 +96,7 @@ export function AccountShell({ children }: { children: React.ReactNode }) {
         {/* Every section needs an account; say so once instead of in each page.
             Retired addresses still redirect first, keeping role, market and focus. */}
         {authed || legacyAccountHref(pathname) ? children : loading ? <PageSkeleton inset /> : (
-          <p className="py-6 text-sm text-muted-foreground">{t("account.signInRequiredAll")}</p>
+          <AccountNotice signIn={signInTarget("account")!} />
         )}
       </div>
     </main>

@@ -5,10 +5,49 @@ import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
 import { canMarkNotificationRead, clientLeaseActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
+import { linkedItem, loaded, signInTarget } from "../components/market/personal-link";
 import sellerNotices from "./seller-notices.test.json";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
+
+test("only personal destinations ask guests to sign in, without consuming the link", () => {
+  for (const [page, query, expected] of [
+    ["share", "view=mine&daily=s1&adjust=overflow", "subscriptions"],
+    ["share", "scope=mine", "subscriptions"],
+    ["share", "view=selling&focus=s1", "listings"],
+    ["share", "view=selling&buyer=b1", "listings"],
+    ["token", "view=keys&edit=k1&focus=price", "keys"],
+    ["token", "view=usage&order=o1", "usage"],
+    ["token", "view=selling&share=s1", "hours"],
+    ["client", "terminationId=t1", "settlement"],
+    ["client", "scope=mine&recordId=lease%3A1", "rentals"],
+    ["account", "amount=20.00", "account"],
+  ] as const) {
+    const params = new URLSearchParams(query);
+    assert.equal(signInTarget(page, params), expected);
+    assert.equal(params.toString(), query);
+  }
+  for (const page of ["share", "token", "client"] as const) {
+    for (const query of ["", "view=catalog", "offer=one&dailyUsd=30", "view=pools&pool=g1", "view=selling", "focus=one"]) {
+      assert.equal(signInTarget(page, new URLSearchParams(query)), undefined);
+    }
+  }
+});
+
+test("only successful reads can rule out a link, including ended subscriptions and older orders", () => {
+  const empty = { data: { items: [] }, loading: false };
+  const ended = { id: "one", status: "ended" };
+  assert.equal(linkedItem("", empty), undefined);
+  assert.equal(linkedItem("one", { ...empty, data: { items: [ended] } }), ended);
+  assert.equal(linkedItem("one", empty), null);
+  assert.equal(loaded(empty, empty), true);
+  for (const read of [{ loading: false }, { ...empty, loading: true }, { ...empty, error: "offline" }]) {
+    assert.equal(linkedItem("one", read), undefined);
+    assert.equal(loaded(read, empty), false);
+    assert.equal(loaded(empty, read), false);
+  }
+});
 
 test("owner decisions use the bilingual snapshot and the open alert's dashboard path", () => {
   const voucher = "a".repeat(48);

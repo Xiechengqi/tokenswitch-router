@@ -6,6 +6,8 @@ import { Alert, Button } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
+import { AccountNotice } from "../account-notice";
+import { signInTarget } from "../personal-link";
 import { FinanceHoldNotice, useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
 import { publicPages } from "@/lib/public-pages";
 import { useLoginContextKey } from "@/lib/use-login-context";
@@ -58,7 +60,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const w = useWords();
   const { t } = useLocaleText();
   const routed = useSearchParams().toString();
-  const [params] = React.useState(() =>
+  const [params, setParams] = React.useState(() =>
     openingSearch("/token-market/", routed, typeof window === "undefined" ? undefined : window.location),
   );
   const [version, bump] = React.useReducer((n) => n + 1, 0);
@@ -76,7 +78,8 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   );
   const earnings = params.get("tab") === "earnings" && ["usage", "selling"].includes(params.get("view") ?? "");
   const [requested, setView] = React.useState(() => (offer ? "catalog" : earnings ? "selling" : params.get("view")));
-  const view = items.find((i) => i.id === requested)?.id ?? "catalog";
+  const signInFor = !authed && signInTarget("token", params);
+  const view = signInFor ? "catalog" : items.find((i) => i.id === requested)?.id ?? "catalog";
   const [usage, setUsage] = React.useState<Usage>(() => {
     const id = params.get("order") ?? "";
     if (view === "usage" && /^tm_[0-9a-f]{32}$/.test(id)) return { mode: "usage", receipt: id };
@@ -102,6 +105,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         query.delete("order");
         query.delete("tab");
       } else query.delete("offer");
+      if (!authed) setParams(query);
     });
   };
   const changeView = (next: View, target: Usage = { mode: "usage" }) => {
@@ -117,6 +121,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       query.delete("order");
       if (target.mode === "earnings") query.set("tab", "earnings");
       else query.delete("tab");
+      if (!authed) setParams(query);
     });
   };
   const catalog = useData<Catalog>("models", version, 20000);
@@ -177,29 +182,10 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         show={(next) => {
           if (next !== view || usage.mode === "earnings") changeView(next);
         }}
-        signIn={authed || view === "selling" ? undefined : w("登录后调用或挂售", "Sign in to call or sell")}
+        signIn={authed || signInFor || view === "selling" ? undefined : w("登录后调用或挂售", "Sign in to call or sell")}
       />
+      {signInFor && <AccountNotice signIn={signInFor} />}
       <FinanceHoldNotice />
-      {!authed && requested === "selling" && params.has("share") && (
-        <Alert status="accent">
-          <div className="flex w-full flex-wrap items-center justify-between gap-2">
-            <span>
-              {w(
-                "请用这张 Share 的所有者账号登录，继续设置接单时段。",
-                "Sign in as the Share owner to set selling hours.",
-              )}
-            </span>
-            <Button
-              size="sm"
-              className="h-9"
-              variant="primary"
-              onPress={() => window.dispatchEvent(new CustomEvent("router-open-login"))}
-            >
-              {w("登录并继续", "Sign in to continue")}
-            </Button>
-          </div>
-        </Alert>
-      )}
       {catalog.error ? (
         <Alert status="danger">
           <div className="flex w-full flex-wrap items-center justify-between gap-2">

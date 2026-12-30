@@ -59,7 +59,7 @@ try {
   browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox"] });
   page = await browser.newPage({ viewport: { width: 768, height: 1000 } });
   page.setDefaultTimeout(10000);
-  page.on("pageerror", e => errors.push(e.message));
+  page.on("pageerror", error => { if (!error.message.startsWith("Transition was skipped")) errors.push(error.message); });
   await page.addInitScript(() => {
     localStorage.setItem("tokenswitch_router_locale_v1", new URL(location.href).searchParams.get("testLocale") || "en");
     localStorage.setItem("tokenswitch_router_client_market_shop_browse_v1", JSON.stringify({ scope: "all", country: "JP", rentableOnly: false }));
@@ -80,6 +80,9 @@ try {
       healthy:true,occupied:true,observedAt:Math.floor(Date.now()/1000),availability:"occupied",exclusiveManagement:true,
     }] : []});
     if (path === "/v1/client-market/me/rentals") return json(route, emptyClientRentalsPage(url));
+    if (path === "/v1/dashboard") return json(route, { clients: [], shares: [] });
+    if (path.startsWith("/v1/client-market/me/rentals/")) return json(route, { message: "private rental" }, path.endsWith("offline") ? 503 : 404);
+    if (path === "/v1/client-market/terminations/offline") return json(route, { message: "temporarily unavailable" }, 503);
     if (path.startsWith("/v1/client-market/termination-workspace")) {
       reads.push({ actor, path, query: url.search });
       if (!actor) anonymousPrivateReads++;
@@ -313,6 +316,38 @@ try {
   actor = "buyer"; await goto(); await page.waitForLoadState("networkidle");
   assert.equal(await page.getByRole("button", { name: /Handle termination|Decide termination|View termination/ }).count(), 0);
   actor = null; await goto(); assert.equal(anonymousPrivateReads, 0);
+  const settlementUrl = base + "/client-market/?terminationId=old-termination";
+  await page.goto(settlementUrl);
+  await page.getByText("Sign in to see this rental's settlement.", { exact: true }).waitFor();
+  assert.equal(anonymousPrivateReads, 0);
+  await switchActor("provider");
+  await loaded(dialog());
+  assert.equal(page.url(), settlementUrl);
+  assert.equal(await dialog().getByRole("alert").count(), 0);
+
+  actor = "stranger";
+  const rentalUrl = base + "/client-market/?view=catalog&scope=mine&recordId=lease%3A";
+  for (const zh of [true, false]) {
+    const locale = zh ? "&testLocale=zh-CN" : "&testLocale=en";
+    for (const [url, message] of [
+      [settlementUrl, zh ? "当前账号看不到这次退租，它可能属于你的另一个账号。"
+        : "The current account can't see this settlement. It may belong to another account of yours."],
+      [rentalUrl + "missing", zh ? "当前账号里没有这条租用记录，它可能属于你的另一个账号。"
+        : "This rental isn't in the current account. It may belong to another account of yours."],
+    ]) {
+      await page.goto(url + locale);
+      const modal = page.getByRole("dialog");
+      await modal.getByText(message, { exact: true }).waitFor();
+      assert.doesNotMatch(await modal.innerText(), /not allowed|private rental|@example\.test|original-client/);
+      assert.equal(await modal.getByRole("button", { name: /Retry|Reload|Switch account|重试|重新加载|切换账号/ }).count(), 0);
+    }
+  }
+  await page.goto(base + "/client-market/?terminationId=offline");
+  await dialog().getByText("temporarily unavailable", { exact: true }).waitFor();
+  await dialog().getByRole("button", { name: "Reload", exact: true }).waitFor();
+  await page.goto(rentalUrl + "offline");
+  await page.getByRole("dialog").getByRole("alert").filter({ hasText: "Rental details could not be loaded." }).waitFor();
+  await page.getByRole("dialog").getByRole("button", { name: "Retry", exact: true }).waitFor();
   assert.deepEqual(errors, []);
   console.log("Client termination browser: action-only red row buttons, no top queue or history buttons, Provider waiver/reply, Owner entry only after escalation, deleted-Host deep links, conflict review, stable edited versions, deadlines, finance holds, automatic workspace cleanup, dual roles, trial history, account-switch race, keyboard and four widths in both locales passed; no real operations.");
 } catch (cause) {

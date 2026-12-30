@@ -329,11 +329,12 @@ function Topbar({ active }: { active: DashboardShellActive }) {
   const [loginOpen, setLoginOpen] = React.useState(false);
   const [loginMounted, setLoginMounted] = React.useState(false);
   const [loginResetPassword, setLoginResetPassword] = React.useState(false);
-  const manage = (all = false) => {
-    controls.setError("");
+  const { setError, refresh } = controls;
+  const manage = React.useCallback((all = false) => {
+    setError("");
     setAccountsMounted(true);
     setAccountsOpen(all ? "all" : "choose");
-  };
+  }, [setError]);
   const signIn = (email = "") => {
     setLoginMounted(true);
     if (session?.authenticated && !controls.mayLeave()) return;
@@ -351,6 +352,16 @@ function Topbar({ active }: { active: DashboardShellActive }) {
   const authed = !!session?.authenticated;
   const displayEmail = session?.user?.email || "";
   const showDashboardNav = DASHBOARD_NAV_PAGES.includes(active);
+
+  React.useEffect(() => {
+    if (!authed) return;
+    const open = () => {
+      void refresh();
+      manage();
+    };
+    window.addEventListener("router-open-accounts", open);
+    return () => window.removeEventListener("router-open-accounts", open);
+  }, [authed, manage, refresh]);
 
   const inbox = useMarketAccessInboxSummary(authed ? session?.user?.id || session?.user?.email : null);
   const pendingAccessRequests = authed ? inbox.pendingRequests : 0;

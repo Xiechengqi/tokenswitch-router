@@ -1,6 +1,8 @@
 "use client";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
+import { AccountNotice } from "../account-notice";
+import { linkedItem, useMissing } from "../personal-link";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { CirclePause, KeyRound, Plus, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
@@ -263,22 +265,21 @@ export function Keys({
   // revision to values that were typed against the older one.
   const [editing, edit] = React.useState<(KeyInfo & { focusPrice?: boolean }) | "new">();
   const [access, view] = React.useState<KeyAccess>();
-  const editTarget = React.useMemo(
+  const [editTarget, setEditTarget] = React.useState(
     () => new URLSearchParams(typeof window === "undefined" ? "" : window.location.search).get("edit") ?? "",
-    [],
   );
-  const editHandled = React.useRef(false);
+  const target = linkedItem(editTarget, keys);
+  const missingKey = useMissing(editTarget, target === undefined ? undefined : target === null);
   React.useEffect(() => {
-    if (!editTarget || editHandled.current || !keys.data) return;
-    editHandled.current = true;
+    if (!target) return;
     const focusPrice = new URLSearchParams(window.location.search).get("focus") === "price";
+    edit({ ...target, focusPrice });
+    setEditTarget("");
     replaceCurrentSearch((query) => {
       query.delete("edit");
       if (focusPrice) query.delete("focus");
     });
-    const target = items.find((k) => k.id === editTarget);
-    if (target) edit({ ...target, focusPrice });
-  }, [editTarget, items, keys.data]);
+  }, [target]);
   const done = (issued?: KeyAccess) => {
     edit(undefined);
     view(issued);
@@ -286,6 +287,12 @@ export function Keys({
   };
   return (
     <>
+      {missingKey && (
+        <AccountNotice missing={w(
+          "当前账号里没找到这个 API Key，可能已撤销，也可能属于你的另一个账号。",
+          "This API key isn't in the current account. It may be revoked or belong to another account of yours.",
+        )} />
+      )}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <h3 className={heading}>
           {w("API Key", "API keys")}

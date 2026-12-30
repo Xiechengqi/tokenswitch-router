@@ -162,7 +162,7 @@ try {
   // HeroUI's toast region drops a view transition when the next one starts early. Chrome reports that; nothing breaks.
   inbox.on("pageerror", error => { if (!error.message.startsWith("Transition was skipped")) errors.push(error.message); });
   await inbox.addInitScript(() => {
-    localStorage.setItem("tokenswitch_router_locale_v1", "en");
+    localStorage.setItem("tokenswitch_router_locale_v1", sessionStorage.getItem("noticeLocale") || "en");
     localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({ authDeviceId: "test", publicKey: "test", privateKey: "test",
       accessToken: "test-center", expiresAt: "2099-01-01T00:00:00Z" }));
   });
@@ -385,6 +385,7 @@ try {
   const card = inbox.locator("article.ring-sky-200").filter({ hasText: offer.shareName });
   const selected = inbox.locator('tr[aria-current="true"]');
   const listing = base + "/share-market/?view=selling&focus=sh-night";
+  const listingMissing = "This listing isn't in the current account. It may be taken down or belong to another account of yours.";
   const noOverflow = async () => assert.ok(await inbox.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   for (const [width, height] of [[1360, 900], [390, 844]]) {
     await inbox.setViewportSize({ width, height });
@@ -463,7 +464,8 @@ try {
     }, await card.elementHandle());
     gone = true;
     await inbox.goto(listing + "&buyer=ended");
-    await inbox.getByRole("status").filter({ hasText: "This listing has been taken down." }).waitFor();
+    await inbox.getByRole("status").and(inbox.getByText(listingMissing, { exact: true })).waitFor();
+    assert.equal(await inbox.getByText("This listing has been taken down.", { exact: true }).count(), 0);
     await inbox.getByRole("button", { name: "Start a group", exact: true }).waitFor();
     assert.equal(await inbox.locator("#daily-create").count(), 0);
     await inbox.getByRole("button", { name: "Sell a Share", exact: true }).click();
@@ -472,6 +474,136 @@ try {
   }
   assert.deepEqual(errors, []);
   console.log("PASS Share seller notices locate late buyer rows, respect manual scroll and handle ended or delisted subscriptions at both widths");
+
+  // Follow the original external URL through the real topbar dialogs, using local accounts only.
+  await installFinancialBrowserIdentity(inbox);
+  const account = id => ({ id, email: id + "@example.test", active: actor === id, expired: false });
+  const ownSubscription = { ...offer, ...subscriptions[0], periodDays: 30, nextPeriodDays: 30, periodSeq: 1,
+    periodEndMs: Date.parse("2099-01-01T00:00:00Z"), lockedRateMilli: 22, overflow: { revision: 1 } };
+  const ownKey = { id: "edit-one", label: "Editor fixture", state: "active", revision: 1, paused: false,
+    limitUnits: null, limitPeriod: "month", spentUnits: "0", heldUnits: "0", monthUnits: "0", scope: null };
+  await inbox.route("**/v1/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/v1/auth/accounts") return json(route, { revision: "one", accounts: ["other", "seller"].map(account) });
+    if (path === "/v1/auth/accounts/switch") {
+      assert.equal(route.request().postDataJSON().id, "seller");
+      actor = "seller";
+      return json(route, { user: account(actor), accessToken: "test-switch", expiresAt: "2099-01-01T00:00:00Z" });
+    }
+    if (path === "/v1/share-daily/me/subscriptions") return json(route, { items: actor === "seller" ? [ownSubscription] : [] });
+    if (actor === "other" && path === "/v1/share-daily/me/offers") return json(route, { items: others });
+    if (path === "/v1/token-market/models") return json(route, { models: [], open: true, enabled: true, baseUrl: "https://example.test" });
+    if (path === "/v1/token-market/me/keys") return json(route, { items: actor === "seller" ? [ownKey] : [], nowMs: Date.now() });
+    if (path === "/v1/token-market/me/orders") return json(route, { items: [], summary: [], hasMore: false });
+    if (path === "/v1/token-market/me/spend") return json(route, { level: "ok", availableUnits: "864000", perDayUnits: "0", hoursLeft: null });
+    if (path === "/v1/client-market/online/listings") return json(route, { listings: [] });
+    return route.fallback();
+  });
+  const subscriptionUrl = base + "/share-market/?view=mine&daily=sub-0&adjust=overflow";
+  const saleUrl = listing + "&buyer=sub-9";
+  const editUrl = base + "/token-market/?view=keys&edit=edit-one&focus=price";
+  const orderUrl = base + "/token-market/?view=usage&order=tm_" + "f".repeat(32);
+  const settlementUrl = base + "/client-market/?terminationId=term-1";
+  const settlementMessage = "Sign in to see this rental's settlement.";
+  const main = inbox.locator("#main-content");
+  const loginButtons = main.getByRole("button", { name: /^(登录|Sign in)/ });
+  actor = "";
+  for (const zh of [true, false]) {
+    await inbox.evaluate(locale => sessionStorage.setItem("noticeLocale", locale), zh ? "zh-CN" : "en");
+    const login = zh ? "登录" : "Sign in";
+    for (const width of [1360, 390]) {
+      await inbox.setViewportSize({ width, height: 900 });
+      for (const [url, message] of [
+        [subscriptionUrl, zh ? "登录后即可查看你的订阅。" : "Sign in to see your subscriptions."],
+        [saleUrl, zh ? "登录后即可查看你的挂售和买家。" : "Sign in to see your listings and buyers."],
+        [editUrl, zh ? "登录后即可查看你的 API Key。" : "Sign in to see your API keys."],
+        [orderUrl, zh ? "登录后即可查看你的用量和订单。" : "Sign in to see your usage and orders."],
+        [settlementUrl, zh ? "登录后即可查看这次退租。" : settlementMessage],
+        [base + "/client-market/?scope=mine", zh ? "登录后即可查看你租用的 Client。" : "Sign in to see the Clients you rent."],
+        [base + "/account/wallet/?amount=20.00&returnTo=%2Ftoken-market%2F%3Fview%3Dkeys", zh ? "登录后可管理账户。" : "Sign in to manage your account."],
+      ]) {
+        await inbox.goto(url);
+        await main.getByText(message, { exact: true }).waitFor();
+        await main.getByRole("button", { name: login, exact: true }).waitFor();
+        assert.equal(await loginButtons.count(), 1);
+        assert.equal(await inbox.getByRole("dialog").count(), 0);
+        assert.equal(inbox.url(), url);
+        await noOverflow();
+        await loginButtons.click();
+        await inbox.getByRole("dialog", { name: login, exact: true }).waitFor();
+        assert.equal(inbox.url(), url);
+      }
+    }
+    for (const [market, label] of [
+      ["share", zh ? "登录后购买或挂售" : "Sign in to buy or sell"],
+      ["token", zh ? "登录后调用或挂售" : "Sign in to call or sell"],
+      ["client", zh ? "登录后租用或挂售" : "Sign in to rent or sell"],
+    ]) {
+      await inbox.goto(base + "/" + market + "-market/");
+      await main.locator("header").getByRole("button", { name: label, exact: true }).waitFor();
+      assert.equal(await loginButtons.count(), 1);
+      assert.equal(await inbox.getByRole("dialog").count(), 0);
+    }
+  }
+
+  await inbox.goto(settlementUrl);
+  const settlementNotice = main.getByText(settlementMessage, { exact: true });
+  await settlementNotice.waitFor();
+  await main.locator("header").getByRole("tab", { name: "Sell", exact: true }).click();
+  await main.getByRole("heading", { name: "Start selling", exact: true }).waitFor();
+  assert.equal(await settlementNotice.count(), 0);
+  assert.equal(new URL(inbox.url()).searchParams.has("terminationId"), false);
+
+  gone = false;
+  const switchButton = main.getByRole("button", { name: "Switch account", exact: true });
+  for (const [url, message, destination] of [
+    [subscriptionUrl, "This subscription isn't in the current account. It may belong to another account of yours.",
+      inbox.getByRole("dialog", { name: "When quota runs out or the seller is unavailable" })],
+    [saleUrl, listingMissing, selected],
+    [editUrl, "This API key isn't in the current account. It may be revoked or belong to another account of yours.",
+      inbox.getByRole("dialog", { name: "Manage key" })],
+    [orderUrl, "Order not found for this account."],
+  ]) {
+    actor = "other";
+    await inbox.goto(url);
+    await main.getByText(message, { exact: true }).waitFor();
+    assert.equal(await switchButton.count(), 1);
+    assert.equal(inbox.url(), url);
+    assert.doesNotMatch(await main.innerText(), /This listing has been taken down|这个挂售已下架|not allowed to view this termination/);
+    await noOverflow();
+    if (url === orderUrl) {
+      // Hold the ledger refresh independently of the order lookup by id.
+      const orders = "**/v1/token-market/me/orders?offset=*";
+      const hold = Promise.withResolvers();
+      await inbox.route(orders, async route => {
+        await hold.promise;
+        return route.fallback();
+      }, { times: 1 });
+      const reload = disabled => main.getByRole("button", { name: "Reload", exact: true, disabled });
+      const orderNotice = main.getByText(message, { exact: true });
+      const [request] = await Promise.all([inbox.waitForRequest(orders), reload(false).click()]);
+      try {
+        await reload(true).waitFor();
+        assert.ok(await orderNotice.isVisible());
+      } finally { hold.resolve(); }
+      assert.ok((await request.response())?.ok());
+      await reload(false).waitFor();
+      assert.ok(await orderNotice.isVisible());
+    }
+    await switchButton.click();
+    const accounts = inbox.getByRole("dialog", { name: "Switch account", exact: true });
+    await accounts.waitFor();
+    assert.equal(inbox.url(), url);
+    if (!destination) continue;
+    await accounts.getByRole("button", { name: "seller@example.test", exact: true }).click();
+    await destination.waitFor();
+    assert.equal(await switchButton.count(), 0);
+    assert.equal(await main.getByText(message, { exact: true }).count(), 0);
+    if (url === editUrl) assert.equal(new URL(inbox.url()).search, "?view=keys");
+    if (url === subscriptionUrl) assert.equal(new URL(inbox.url()).search, "?view=mine&daily=sub-0");
+  }
+  assert.deepEqual(errors, []);
+  console.log("PASS personal market links, guest sign-in, account selection and public shops");
 } finally {
   await browser?.close();
   await new Promise((closed) => server.close(closed));

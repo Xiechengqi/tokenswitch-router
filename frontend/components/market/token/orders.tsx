@@ -21,6 +21,8 @@ import {
   Wallet,
 } from "lucide-react";
 import { ClaimFields, ClaimPolicy, ClaimRecord, ClaimStatus, type Feedback, type Problem } from "../claims";
+import { AccountNotice } from "../account-notice";
+import { loaded, useMissing } from "../personal-link";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
@@ -215,6 +217,8 @@ export function Orders({
   );
   const keys = useData<{ items: KeyInfo[] }>(admin || seller ? null : "me/keys", version);
   const order = listed ?? lookup.data?.items[0];
+  const missingOrder = useMissing(receipt, order ? false : loaded(res, lookup) ? true : undefined)
+    && w("当前账号未找到该订单。", "Order not found for this account.");
   const today = requestText(
     w,
     rows.reduce((n, r) => n + r.todayRequests, 0),
@@ -262,9 +266,7 @@ export function Orders({
       </div>
       {res.error || lookup.error ? <Alert status="danger">{res.error || lookup.error}</Alert> : null}
       {keys.error && <Alert status="warning">{keys.error}</Alert>}
-      {lookup.data && !order ? (
-        <Alert status="warning">{w("当前账号未找到该订单。", "Order not found for this account.")}</Alert>
-      ) : null}
+      {missingOrder && (admin ? <Alert status="warning">{missingOrder}</Alert> : <AccountNotice missing={missingOrder} />)}
       {data?.claimSlots === 0 ? (
         <Alert status="warning">
           {w(
