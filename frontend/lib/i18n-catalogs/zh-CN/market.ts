@@ -418,6 +418,7 @@ export default {
  "marketNotifications.kind.share_daily_ended": "Share 额度或试用已结束",
  "marketNotifications.kind.share_daily_ending": "账号或 Share 3 天内到期，还有买家没用完",
  "marketNotifications.kind.share_daily_order_failed": "有一笔订单没开通",
+ "marketNotifications.kind.share_daily_order_waiting": "有订单在等你恢复",
  "marketNotifications.kind.share_daily_listing_idle": "Share 挂满 3 天还没有人买",
  "marketNotifications.kind.share_daily_paused": "Share 续订已暂停",
  "marketNotifications.kind.share_daily_quota_low": "每日额度快用完",

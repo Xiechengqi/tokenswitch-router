@@ -7,7 +7,7 @@ import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
-import { cost, DAY, duration, HOUR, money, percent, WHOLE, type DailyAccess, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, DAY, duration, HOUR, isPlatformOutage, money, percent, waitingStart, WHOLE, type DailyAccess, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function routerPerformance(speed: Offer["speed"], w: Words) {
   if (speed?.successMilli == null || speed.samples < 20) return;
@@ -191,13 +191,63 @@ export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) 
   };
 }
 
+export function startWaitNotice(s: Subscription, now: number, w: Words, at: (ms: number) => string) {
+  const p = waitingStart(s, now);
+  if (!p) return;
+  const amount = money(p.amountUnits);
+  const deadline = at((p.firstDay + 1) * DAY);
+  const platform = isPlatformOutage(s.outageReason);
+  const until = platform ? "" : w(
+    `最晚等到 ${deadline}，没恢复就全额退回。`, `If service hasn’t resumed by ${deadline}, you’ll get a full refund. `);
+  return {
+    tone: "warn" as const,
+    text: platform ? w("等待平台恢复", "Waiting for the platform to resume") : w("等待卖家恢复", "Waiting for the seller to restore service"),
+    title: w(`恢复后自动开始，算满 ${s.periodDays} 天`, `Your full ${s.periodDays} days start automatically when service resumes`),
+    detail: until + w(`${amount} 已冻结，没有扣款。`, `${amount} is reserved. You haven’t been charged.`),
+    action: w("不等了，退回", "Cancel and release funds"),
+    confirm: w(`退回 ${amount}？`, `Release ${amount}?`),
+    description: w(`订阅将结束，${amount} 全额退回钱包。恢复后不会再自动开通。`,
+      `The subscription will end and ${amount} will be available in your wallet again. It won’t start when service resumes.`),
+  };
+}
+
+export function orderWaitingNotice({ orderWaiting }: Pick<Offer, "orderWaiting">, w: Words, at: (ms: number) => string) {
+  if (!orderWaiting?.count) return;
+  const { count, amountUnits, deadlineMs } = orderWaiting;
+  const amount = money(amountUnits);
+  const orders = count === 1 ? "paid order is" : "paid orders are";
+  const waiting = w(`${count} 笔已付款的订单在等，共 ${amount}`, `${count} ${orders} waiting, totaling ${amount}`);
+  return deadlineMs == null ? waiting : waiting + w(`，最晚 ${at(deadlineMs)} 前恢复`, `. Restore service by ${at(deadlineMs)}.`);
+}
+
+export function closeListingDescription({ buyers, whole, orderWaiting }: Pick<Offer, "buyers" | "whole" | "orderWaiting">, w: Words) {
+  const count = orderWaiting?.count ?? 0;
+  const remaining = whole && count > 0 ? 0 : buyers - count;
+  const lines = [w("不再接新订单。", "No new orders.")];
+  if (remaining > 0) {
+    const keep = count > 0 && remaining === 1 ? "1 buyer keeps" : `${remaining} buyers keep`;
+    lines.push(w(`${whole ? "租客用到到期为止" : `${remaining} 个买家用到各自到期为止`}，之后不续订。`,
+      `${keep} it until their period ends and it does not renew.`));
+  }
+  if (orderWaiting && count > 0) {
+    const amount = money(orderWaiting.amountUnits);
+    const plural = count === 1 ? "" : "s";
+    lines.push(w(`${count} 笔在等的订单会取消，${amount} 退给买家。`,
+      `${count} waiting order${plural} will be cancelled and ${amount} returned to the buyer${plural}.`));
+  }
+  lines.push(w("下架后不能恢复，只能重新上架。", buyers ? "This cannot be undone." : "This cannot be undone; you can list it again."));
+  return lines.join(w("", " "));
+}
+
 export function orderFailureNotice({ orderFailure }: Pick<Offer, "orderFailure">, now: number, w: Words, day: (ms: number) => string) {
   if (!orderFailure || orderFailure.atMs < now - 7 * DAY) return;
   const date = day(orderFailure.atMs);
   const amount = money(orderFailure.amountUnits);
   const reason = orderFailure.reason === "client_refused"
     ? w("Client 拒绝了开通", "The Client refused activation")
-    : w("Client 10 分钟没有回应", "The Client did not respond for 10 minutes");
+    : orderFailure.reason === "start_unavailable"
+      ? w("Share 24 小时没有恢复", "The Share did not recover within 24 hours")
+      : w("Client 10 分钟没有回应", "The Client did not respond for 10 minutes");
   return w(`${date} 有一笔订单没开通：${reason}，${amount} 已退给买家。`,
     `An order could not be activated on ${date}. ${reason}. The buyer was refunded ${amount}.`);
 }
@@ -404,6 +454,10 @@ export function endReason(reason: string | null, w: Words) {
       return w("试用额度用完了", "The trial quota is used up");
     case "purchased":
       return w("已转为正式订阅", "Became a subscription");
+    case "start_cancelled":
+      return w("你取消了等待，款项已全额退回", "You cancelled before activation. The full amount was released.");
+    case "start_unavailable":
+      return w("等了 24 小时，卖家的 Share 一直不可用，没有扣款", "The seller’s Share was unavailable for 24 hours. You weren’t charged.");
     case "client_silent":
       return w("车主的 Client 没有响应，没有扣款", "The seller's Client did not answer; nothing was charged");
     case "client_refused":
@@ -462,6 +516,8 @@ export function explain(reason: unknown, w: Words): string {
       return w("试用的人太多，稍后再来", "Trials are taken for now; come back later");
     case "DAILY_DECLINE_TOO_LATE":
       return w("离到期不足 72 小时，这一次会照常续订", "Less than 72 hours are left; this renewal goes ahead");
+    case "DAILY_NOT_WAITING":
+      return w("订单不在等待开通中，请刷新订阅。", "This order isn’t waiting to start. Refresh your subscription.");
     case "DAILY_EXIT_NOT_ALLOWED":
       return w("当前不符合提前退出条件，请刷新订阅。", "Early exit is unavailable. Refresh your subscription.");
     case "DAILY_POOL_CLOSED":

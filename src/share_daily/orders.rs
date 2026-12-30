@@ -964,6 +964,64 @@ pub(super) fn activate(c: &Connection, s: &Sub, lot: &Lot, ts: i64) -> Result<()
     )
 }
 
+/// One buyer per subscription, one seller reminder per Share and scheduled day.
+pub(super) fn notify_waiting(
+    c: &Connection,
+    s: &Sub,
+    lot: &Lot,
+    deadline: Option<i64>,
+    reason: &str,
+    ts: i64,
+) -> Result<()> {
+    fn told(c: &Connection, subject: &str) -> Result<bool> {
+        exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM share_daily_events WHERE subject=?1 AND kind='start_waiting')",
+            params![subject],
+        )
+    }
+
+    if !told(c, &s.id)? {
+        notify(
+            c,
+            "buyer",
+            &s.buyer,
+            "share_daily_paused",
+            s,
+            &lot.id,
+            json!({"waitingStart":true,"days":lot.days,"amountUnits":units(lot.amount),
+                   "deadlineMs":deadline}),
+            ts,
+        )?;
+        event(
+            c,
+            &s.id,
+            ROUTER,
+            "start_waiting",
+            json!({"lotId":lot.id}),
+            ts,
+        )?;
+    }
+    let key = format!("start:{}:{}", s.share, lot.first_day);
+    if deadline.is_some() && !told(c, &key)? {
+        let payload = starts::seller_notice(c, &s.seller, &s.share, lot.first_day, reason)?;
+        crate::market_notifications::enqueue_user_notification_tx(
+            c,
+            "provider",
+            &s.seller,
+            "share_daily_order_waiting",
+            "share_daily",
+            &s.share,
+            &key,
+            payload,
+            &time(ts)?,
+        )?;
+        // Record the decision even when the seller opted out.
+        event(c, &key, ROUTER, "start_waiting", json!({}), ts)?;
+    }
+    Ok(())
+}
+
 /// No access, no charge. Whatever the Client may have applied is put back.
 pub(super) fn fail(c: &Connection, s: &Sub, lot: &Lot, reason: &str, ts: i64) -> Result<()> {
     if let Some(hold) = &lot.hold {
@@ -992,7 +1050,15 @@ pub(super) fn fail(c: &Connection, s: &Sub, lot: &Lot, reason: &str, ts: i64) ->
         json!({"lotId": lot.id, "reason": reason, "releasedUnits": units(lot.amount)}),
         ts,
     )?;
-    if (lot.expand || lot.seq == 1) && matches!(reason, "client_refused" | "client_silent") {
+    if reason == "start_cancelled" {
+        return Ok(());
+    }
+    if (lot.expand || lot.seq == 1)
+        && matches!(
+            reason,
+            "client_refused" | "client_silent" | "start_unavailable"
+        )
+    {
         crate::market_notifications::enqueue_user_notification_tx(
             c,
             "provider",

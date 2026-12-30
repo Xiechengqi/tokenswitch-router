@@ -319,6 +319,41 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 (format!("{zh}，已扣 {amount}。"), format!("{en}. You were charged {amount}."))
             }
         }
+        "share_daily_order_waiting" if !p["count"].is_i64() => (
+            "有已付款的订单没能开始，请查看挂售。".into(),
+            "Paid orders could not start. Check your listings.".into(),
+        ),
+        "share_daily_order_waiting" => {
+            let share = daily_share(p);
+            let amount = dollars(p)?;
+            let n = p["count"].as_i64()?;
+            let (until, by) = deadline(&p["deadlineMs"])?;
+            let (zh, en) = if p["offline"] == true {
+                ("Client 离线，请打开它。", "Your Client is offline. Please start it.")
+            } else {
+                ("Share 现在不可用。", "The Share is unavailable.")
+            };
+            let orders = if n == 1 { "paid order" } else { "paid orders" };
+            (format!("{share} 有 {n} 笔已付款的订单没能开始，共 {amount}。{zh}{until}前恢复就自动开通，否则退给买家。"),
+             format!("{n} {orders} for {share} could not start, totaling {amount}. {en} Restore service by {by} for automatic activation. Otherwise buyers will be refunded."))
+        }
+        "share_daily_paused" if p["waitingStart"] == true => {
+            title = ("订阅还没开始", "Your subscription hasn’t started yet");
+            let share = daily_share(p);
+            let days = p["days"].as_i64()?;
+            let amount = dollars(p)?;
+            let (zh, en) = deadline(&p["deadlineMs"]).map(|(zh,en)| (
+                format!("{zh}前没恢复就全额退回。"),
+                format!(" If service hasn’t resumed by {en}, you’ll get a full refund.")
+            )).unwrap_or_default();
+            (format!("{share} 暂时用不了。恢复后自动开始，算满 {days} 天。{zh}{amount} 已冻结，没有扣款。"),
+             format!("{share} is temporarily unavailable. Your full {days} days will start automatically when service resumes.{en} {amount} is reserved. You haven’t been charged."))
+        }
+        "share_daily_failed" if reason == "start_unavailable" => {
+            let amount = dollars(p)?;
+            (format!("等了 24 小时，卖家的 Share 一直不可用，没有扣款。{amount} 已退回钱包可用余额。"),
+             format!("The seller’s Share was unavailable for 24 hours. You weren’t charged. {amount} is available in your wallet again."))
+        }
         "share_daily_failed" => {
             let amount = dollars(p).unwrap_or_default();
             if p["expanded"] == true {

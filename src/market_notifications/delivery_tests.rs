@@ -431,6 +431,115 @@ fn idle_listings_are_optional_and_name_the_main_issue_in_both_channels() {
 }
 
 #[test]
+fn waiting_orders_default_on_and_link_both_external_channels_to_the_sellers_share() {
+    let event = "share_daily_order_waiting";
+    let c = db();
+    let pref = preferences_tx(&c, "user")
+        .unwrap()
+        .into_iter()
+        .find(|p| p.event_kind == event)
+        .unwrap();
+    assert!(pref.enabled && !pref.mandatory && !pref.in_app_only);
+    assert_eq!(purpose(&item(event, json!({"role":"buyer"}))), None);
+    for offline in [true, false] {
+        let notice = item(
+            event,
+            json!({"role":"provider","shareId":"one/two","share":"night-pro",
+            "count":2,"amountUnits":"311040000","offline":offline,"deadlineMs":1798675200000_i64}),
+        );
+        assert_eq!(purpose(&notice), Some(event));
+        let (subject, html, text) = render_email(&notice, "https://router.example");
+        assert!(subject.contains("有订单在等你恢复"));
+        assert!(html.contains("view=selling&amp;focus=one%2Ftwo"));
+        let cause = if offline {
+            "Client 离线，请打开它。"
+        } else {
+            "Share 现在不可用。"
+        };
+        for body in [text, render(&notice, "https://router.example").1] {
+            assert!(body.contains(&format!("night-pro 有 2 笔已付款的订单没能开始，共 $36.00。{cause}12月31日 00:00（UTC）前恢复就自动开通，否则退给买家。")));
+            assert!(
+                body.contains("Orders are waiting for your Share")
+                    && body.contains("2 paid orders")
+            );
+            assert!(body.contains("/share-market/?view=selling&focus=one%2Ftwo"));
+        }
+        c.execute(
+            "INSERT OR REPLACE INTO market_notification_preferences VALUES('user',?1,0,?2)",
+            params![event, AT],
+        )
+        .unwrap();
+        assert!(recipient_tx(&c, &notice).unwrap().opted_out);
+    }
+}
+
+#[test]
+fn waiting_buyers_get_start_copy_in_email_and_telegram_without_renewal_or_top_up() {
+    for platform in [true, false] {
+        let notice = item(
+            "share_daily_paused",
+            json!({"waitingStart":true, "role":"buyer","subscriptionId":"sub/1",
+            "share":"night-pro","amountUnits":"155520000","days":30,"deadlineMs":(!platform).then_some(1798675200000_i64)}),
+        );
+        assert_eq!(purpose(&notice), Some("share_daily_renewal_notice"));
+        let (subject, html, text) = render_email(&notice, "https://router.example");
+        let (title, telegram) = render(&notice, "https://router.example");
+        let until = if platform {
+            ""
+        } else {
+            "12月31日 00:00（UTC）前没恢复就全额退回。"
+        };
+        for header in [subject, title] {
+            assert!(
+                header.contains("订阅还没开始")
+                    && header.contains("Your subscription hasn’t started yet")
+            );
+        }
+        for body in [text, html, telegram] {
+            assert!(body.contains(&format!(
+                "night-pro 暂时用不了。恢复后自动开始，算满 30 天。{until}$18.00 已冻结，没有扣款。"
+            )));
+            assert!(body.contains("Your full 30 days") && body.contains("$18.00 is reserved"));
+            assert!(body.contains("daily=sub%2F1"));
+            assert!(
+                !body.contains("续订") && !body.contains("renewal") && !body.contains("去充值")
+            );
+            assert_eq!(body.contains("12月31日"), !platform);
+        }
+    }
+}
+
+#[test]
+fn unavailable_start_receipts_explain_the_full_wait_to_both_sides() {
+    for (kind, role, zh, en) in [
+        (
+            "share_daily_failed",
+            "buyer",
+            "等了 24 小时，卖家的 Share 一直不可用，没有扣款",
+            "unavailable for 24 hours",
+        ),
+        (
+            "share_daily_order_failed",
+            "provider",
+            "Share 24 小时没有恢复",
+            "did not recover within 24 hours",
+        ),
+    ] {
+        let notice = item(
+            kind,
+            json!({"role":role,"share":"night-pro","reason":"start_unavailable","amountUnits":"155520000"}),
+        );
+        for body in [
+            render_email(&notice, "https://router.example").2,
+            render(&notice, "https://router.example").1,
+        ] {
+            assert!(body.contains(zh) && body.contains(en) && body.contains("$18.00"));
+            assert!(!body.contains("start_unavailable"));
+        }
+    }
+}
+
+#[test]
 fn failed_order_receipts_explain_both_outcomes_and_link_to_the_sellers_share() {
     let event = "share_daily_order_failed";
     assert_eq!(purpose(&item(event, json!({"role":"buyer"}))), None);
@@ -1366,6 +1475,7 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                         | "share_daily_listing_idle"
                         | "share_daily_ending"
                         | "share_daily_order_failed"
+                        | "share_daily_order_waiting"
                         | "share_daily_changed"
                         | "share_daily_down"
                         | "share_daily_back"

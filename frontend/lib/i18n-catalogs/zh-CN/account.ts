@@ -396,6 +396,7 @@ export default {
  "notificationCenter.kind.share_daily_failed": "Share 额度没有开通，未扣款",
  "notificationCenter.kind.share_daily_ending": "账号或 Share 快到期",
  "notificationCenter.kind.share_daily_order_failed": "有一笔订单没开通",
+ "notificationCenter.kind.share_daily_order_waiting": "有订单在等你恢复",
  "notificationCenter.kind.share_daily_listing_idle": "还没有人买的 Share 挂售",
  "notificationCenter.kind.share_daily_paused": "Share 额度已暂停",
  "notificationCenter.kind.share_daily_private_use": "整租期间私用，已记录",

@@ -4,12 +4,114 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, orderFailureNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
-import { DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
+import { accessMessage, buyerCause, changeText, closeListingDescription, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
 const active = { kind: "paid", status: "active", outage: true, outageSinceMs: 0, outageReason: "offline" } as Subscription;
+
+const reserved = { ...active, status: "pending", periodDays: 30, pending: {
+  firstDay: 1, dailyUsd: 30, amountUnits: "155520000", scheduled: true, expand: false,
+} } as const;
+
+test("scheduled starts only wait during an outage in both languages", () => {
+  const ready = { ...reserved, outage: false };
+  for (const w of [zh, en]) {
+    assert.equal(currentQuota(ready, false, w, () => "D1", DAY - 1), w("D1起 $30/天", "From D1: $30/day"));
+    assert.equal(startWaitNotice(ready, DAY, w, String), undefined);
+    assert.equal(currentQuota(ready, false, w, String, DAY), w("开通中", "Starting"));
+    assert.equal(currentQuota({ ...reserved, outageReason: "share_offline" }, false, w, String, DAY),
+      w("等你恢复后开始", "Starts when you restore service"));
+  }
+});
+
+test("platform waits name the platform and both cancellation dialogs stay neutral in both languages", () => {
+  for (const w of [zh, en]) {
+    const notice = startWaitNotice({ ...reserved, outageReason: "platform" }, DAY, w, String)!;
+    assert.equal(notice.text, w("等待平台恢复", "Waiting for the platform to resume"));
+    assert.equal(notice.description, w("订阅将结束，$18.00 全额退回钱包。恢复后不会再自动开通。",
+      "The subscription will end and $18.00 will be available in your wallet again. It won’t start when service resumes."));
+    assert.equal(startWaitNotice(reserved, DAY, w, String)!.description, notice.description);
+    for (const outageReason of ["platform", "router_gap", "router_restart", "router_entry"]) {
+      assert.equal(currentQuota({ ...reserved, outageReason }, false, w, String, DAY),
+        w("平台恢复后开始", "Starts when the platform resumes"));
+    }
+  }
+});
+
+test("closing a listing without waiting orders keeps the original copy in both languages", () => {
+  for (const w of [zh, en]) {
+    assert.equal(closeListingDescription({ buyers: 0, whole: false }, w),
+      w("不再接新订单。下架后不能恢复，只能重新上架。", "No new orders. This cannot be undone; you can list it again."));
+    assert.equal(closeListingDescription({ buyers: 2, whole: false, orderWaiting: null }, w),
+      w("不再接新订单。2 个买家用到各自到期为止，之后不续订。下架后不能恢复，只能重新上架。",
+        "No new orders. 2 buyers keep it until their period ends and it does not renew. This cannot be undone."));
+    const orderWaiting = { count: 0, amountUnits: "0", deadlineMs: null };
+    assert.equal(closeListingDescription({ buyers: 1, whole: true, orderWaiting }, w),
+      w("不再接新订单。租客用到到期为止，之后不续订。下架后不能恢复，只能重新上架。",
+        "No new orders. 1 buyers keep it until their period ends and it does not renew. This cannot be undone."));
+  }
+});
+
+test("closing a listing refunds some, all or whole Share waiting orders in both languages", () => {
+  const one = { count: 1, amountUnits: reserved.pending.amountUnits, deadlineMs: null };
+  const two = { count: 2, amountUnits: "311040000", deadlineMs: 2 * DAY };
+  for (const w of [zh, en]) {
+    assert.equal(closeListingDescription({ buyers: 2, whole: false, orderWaiting: one }, w),
+      w("不再接新订单。1 个买家用到各自到期为止，之后不续订。1 笔在等的订单会取消，$18.00 退给买家。下架后不能恢复，只能重新上架。",
+        "No new orders. 1 buyer keeps it until their period ends and it does not renew. 1 waiting order will be cancelled and $18.00 returned to the buyer. This cannot be undone."));
+    assert.equal(closeListingDescription({ buyers: 2, whole: false, orderWaiting: two }, w),
+      w("不再接新订单。2 笔在等的订单会取消，$36.00 退给买家。下架后不能恢复，只能重新上架。",
+        "No new orders. 2 waiting orders will be cancelled and $36.00 returned to the buyers. This cannot be undone."));
+    assert.equal(closeListingDescription({ buyers: 1, whole: true, orderWaiting: one }, w),
+      w("不再接新订单。1 笔在等的订单会取消，$18.00 退给买家。下架后不能恢复，只能重新上架。",
+        "No new orders. 1 waiting order will be cancelled and $18.00 returned to the buyer. This cannot be undone."));
+  }
+});
+
+test("buyer cards offer cancellation only after a scheduled start and omit platform deadlines in both languages", () => {
+  for (const w of [zh, en]) {
+    const at = (ms: number) => { assert.equal(ms, 2 * DAY); return "12/31 08:00"; };
+    assert.equal(startWaitNotice(reserved, DAY - 1, w, at), undefined);
+    assert.equal(startWaitNotice({ ...reserved, pending: { ...reserved.pending, scheduled: false } }, DAY, w, at), undefined);
+    assert.equal(startWaitNotice({ ...reserved, status: "active" }, DAY, w, at), undefined);
+    const notice = startWaitNotice(reserved, DAY, w, at)!;
+    assert.equal(notice.tone, "warn");
+    assert.equal(notice.text, w("等待卖家恢复", "Waiting for the seller to restore service"));
+    assert.equal(notice.action, w("不等了，退回", "Cancel and release funds"));
+    assert.ok(notice.title.includes(w("算满 30 天", "full 30 days")));
+    assert.ok(notice.detail.includes("12/31 08:00"));
+    assert.ok(notice.detail.includes(w("$18.00 已冻结，没有扣款。", "$18.00 is reserved. You haven’t been charged.")));
+    assert.ok(notice.description.includes("$18.00"));
+    const platform = startWaitNotice({ ...reserved, outageReason: "platform", periodDays: 7 }, 3 * DAY, w, at)!;
+    assert.doesNotMatch(platform.detail, /12\/31|08:00/);
+    assert.ok(platform.title.includes(w("7 天", "7 days")));
+  }
+});
+
+test("seller cards total waiting orders and replace past start dates in the buyer list in both languages", () => {
+  const orderWaiting = { count: 2, amountUnits: "311040000", deadlineMs: 2 * DAY };
+  assert.equal(orderWaitingNotice({ orderWaiting }, zh, () => "12月31日 08:00"), "2 笔已付款的订单在等，共 $36.00，最晚 12月31日 08:00 前恢复");
+  assert.equal(orderWaitingNotice({ orderWaiting }, en, () => "Dec 31 08:00"), "2 paid orders are waiting, totaling $36.00. Restore service by Dec 31 08:00.");
+  for (const w of [zh, en]) {
+    assert.equal(orderWaitingNotice({}, w, String), undefined);
+    assert.doesNotMatch(orderWaitingNotice({ orderWaiting: { ...orderWaiting, deadlineMs: null } }, w, String)!, /最晚|Restore/);
+    assert.match(currentQuota(reserved, false, w, () => "tomorrow", DAY - 1), /tomorrow/);
+    assert.equal(currentQuota(reserved, true, w, String, DAY), w("等你恢复后开始", "Starts when you restore service"));
+    const orderFailure = { atMs: DAY, reason: "start_unavailable", amountUnits: "155520000" } as const;
+    assert.ok(orderFailureNotice({ orderFailure }, DAY, w, String)?.includes(w("Share 24 小时没有恢复", "The Share did not recover within 24 hours")));
+  }
+});
+
+test("waiting cancellations, expiry and stale cancellation errors have bilingual explanations", () => {
+  for (const w of [zh, en]) {
+    assert.equal(endReason("start_unavailable", w), w("等了 24 小时，卖家的 Share 一直不可用，没有扣款", "The seller’s Share was unavailable for 24 hours. You weren’t charged."));
+    assert.equal(endReason("start_cancelled", w), w("你取消了等待，款项已全额退回", "You cancelled before activation. The full amount was released."));
+    assert.equal(explain(new ApiError(409, "", "DAILY_NOT_WAITING", {}), w),
+      w("订单不在等待开通中，请刷新订阅。", "This order isn’t waiting to start. Refresh your subscription."));
+  }
+});
 
 test("listing warnings explain both activation failures and disappear after success or seven days", () => {
   for (const [reason, cn, english] of [

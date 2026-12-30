@@ -969,7 +969,7 @@ fn order_failure(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
          WHERE s.share_id=?1 AND s.provider_user_id=?2 AND s.kind='paid'
            AND e.created_ms BETWEEN ?3 AND ?4
            AND (e.kind='lot_started' OR (e.kind='lot_failed' AND (l.kind='expand' OR l.period_seq=1)
-                AND l.failure IN ('client_refused','client_silent')))
+                AND l.failure IN ('client_refused','client_silent','start_unavailable')))
          ORDER BY e.created_ms DESC,e.seq DESC LIMIT 1",
         params![o.share, o.seller, ts - WEEK_MS, ts],
         |r| {
@@ -1084,6 +1084,13 @@ fn offer_view(
     view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
     view["failures"] = json!(performance.map_or(&[][..], |row| row.failures.as_slice()));
     view["orderFailure"] = order_failure(c, o, ts)?;
+    if outage.is_some() {
+        let mut waiting = starts::summary(c, &o.seller, &o.share, day_of(ts), Some(&o.id))?;
+        if !waiting.is_null() && reason.is_some_and(outage::is_platform) {
+            waiting["deadlineMs"] = Value::Null;
+        }
+        view["orderWaiting"] = waiting;
+    }
     view["ending"] = match &share {
         Some(share) => ending::card(c, o, share, ts)?,
         None => Value::Null,

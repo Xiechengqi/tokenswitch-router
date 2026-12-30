@@ -59,6 +59,10 @@ pub(crate) fn router() -> Router<ServerState> {
         )
         .route("/v1/share-daily/me/subscriptions/:id/exit", post(exit))
         .route(
+            "/v1/share-daily/me/subscriptions/:id/cancel-start",
+            post(cancel_start),
+        )
+        .route(
             "/v1/share-daily/me/subscriptions/:id/switch-quotes",
             post(switch_quote),
         )
@@ -442,6 +446,16 @@ async fn confirm(
         )
     })
     .await?;
+    subscription(&state, &who.id, &id).await
+}
+
+async fn cancel_start(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    write(&state, |c| starts::cancel(c, &who, &id, now())).await?;
     subscription(&state, &who.id, &id).await
 }
 

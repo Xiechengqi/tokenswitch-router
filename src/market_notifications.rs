@@ -206,6 +206,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "账号或 Share 快到期",
     },
     NotificationKind {
+        kind: "share_daily_order_waiting",
+        mandatory: false,
+        subject_en: "Orders are waiting for your Share",
+        subject_zh: "有订单在等你恢复",
+    },
+    NotificationKind {
         kind: "share_daily_order_failed",
         mandatory: false,
         subject_en: "An order could not be activated",
@@ -694,6 +700,7 @@ pub(crate) fn enqueue_user_notification_tx(
             | "share_daily_listing_idle"
             | "share_daily_ending"
             | "share_daily_order_failed"
+            | "share_daily_order_waiting"
     ) && opted_out_tx(conn, recipient_user_id, event_kind)?
     {
         return Ok(());
@@ -2015,11 +2022,15 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "share_daily_refunded" => refund_copy(p),
         "share_daily_listing_idle" => Some(idle_copy(p)),
         "share_daily_ending" => Some(ending_copy(p)),
+        "share_daily_order_waiting" => updates::copy(event, p),
+        "share_daily_paused" if p["waitingStart"] == true => updates::copy(event, p),
         "share_daily_order_failed" => {
             let entry = kind(event)?;
             let name = daily_share(p);
             let amount = dollars(p)?;
-            let (zh, en) = if p["reason"] == "client_refused" {
+            let (zh, en) = if p["reason"] == "start_unavailable" {
+                ("Share 24 小时没有恢复。", "The Share did not recover within 24 hours.")
+            } else if p["reason"] == "client_refused" {
                 ("Client 拒绝了开通。请在 Client 确认存储和供应商状态。",
                  "The Client refused activation. Check storage and provider status in the Client.")
             } else {
@@ -2114,9 +2125,10 @@ fn overflow_link(item: &Claimed, link: &str) -> Option<String> {
 
 fn daily_action(item: &Claimed) -> Option<&'static str> {
     match item.event_kind.as_str() {
-        "share_daily_listing_idle" | "share_daily_ending" | "share_daily_order_failed" => {
-            Some("查看挂售 / View listings")
-        }
+        "share_daily_listing_idle"
+        | "share_daily_ending"
+        | "share_daily_order_failed"
+        | "share_daily_order_waiting" => Some("查看挂售 / View listings"),
         "share_daily_renewal" if item.payload["fit"]["dailyUsd"].is_i64() => {
             Some("改额度 / Change quota")
         }

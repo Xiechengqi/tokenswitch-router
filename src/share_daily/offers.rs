@@ -355,6 +355,10 @@ pub(super) fn set_status(c: &Connection, seller: &str, id: &str, to: &str, ts: i
             sub_row,
         )?;
         for s in running {
+            if let Some(lot) = starts::waiting(c, &s, ts)? {
+                orders::fail(c, &s, &lot, "offer_closed", ts)?;
+                continue;
+            }
             notify(
                 c,
                 "buyer",

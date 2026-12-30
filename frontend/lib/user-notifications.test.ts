@@ -793,6 +793,27 @@ test("a failed order opens the focused seller listing with the bilingual refund 
   assert.deepEqual(localizedNotice(entry, "en"), { title: entry.payload.title, summary: entry.payload.summaryEn });
 });
 
+test("waiting notices use bilingual Router copy and open the seller listing or buyer subscription", () => {
+  const eventKind = "share_daily_order_waiting";
+  assert.equal(notificationKindKey(eventKind), "notificationCenter.kind.share_daily_order_waiting");
+  assert.equal(notificationTypeKey(eventKind), "marketNotifications.kind.share_daily_order_waiting");
+  const listing = { ...item, eventKind, objectKind: "share_daily", objectId: "one/two", payload: {
+    role: "provider", titleZh: "有订单在等你恢复", title: "Orders are waiting for your Share",
+    summaryZh: "Client 离线，请打开它。", summaryEn: "Your Client is offline. Please start it.",
+  } };
+  const subscription = { ...listing, eventKind: "share_daily_paused", payload: {
+    role: "buyer", waitingStart: true, titleZh: "订阅还没开始", title: "Your subscription hasn’t started yet",
+    summaryZh: "$18.00 已冻结，没有扣款。", summaryEn: "$18.00 is reserved. You haven’t been charged.",
+  } };
+  assert.equal(notificationHref(listing), "/share-market/?view=selling&focus=one%2Ftwo");
+  assert.equal(notificationHref(subscription), "/share-market/?view=mine&daily=one%2Ftwo");
+  for (const notice of [listing, subscription]) {
+    const p = notice.payload;
+    assert.deepEqual(localizedNotice(notice, "zh-CN"), { title: p.titleZh, summary: p.summaryZh });
+    assert.deepEqual(localizedNotice(notice, "en"), { title: p.title, summary: p.summaryEn });
+  }
+});
+
 test("usage notices open the affected subscription or the seller's listings", () => {
   const notice = { ...item, eventKind: "usage_high", objectKind: "usage_comparison",
     payload: { role: "buyer", subscriptionId: "s/1", summaryZh: "输入偏高", summaryEn: "High reported input" } };

@@ -642,7 +642,7 @@ pub(super) fn bind(
     p.terms.allow_web_search = allow_web_search;
     let offer_id = offers::list(c, seller, share_id, &p.terms, ts)?;
     let o = offer(c, &offer_id)?;
-    // A Share that is down now would lose every member at the first reset.
+    // Check delivery now. Each reservation checks availability again at the first reset.
     offers::ready(c, &o, ts)?;
     let first = day_of(ts) + 1;
     for member in &all {

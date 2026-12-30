@@ -6,7 +6,7 @@ use control::QUOTA_NOT_READY;
 
 const KIND: &str = "share_daily_order_failed";
 
-fn reopen(c: &Connection) -> Connection {
+pub(super) fn reopen(c: &Connection) -> Connection {
     let path: String = c
         .query_row(
             "SELECT file FROM pragma_database_list WHERE name='main'",
@@ -54,7 +54,7 @@ fn reply(c: &Connection, edit: &ShareEditView, error: Option<&str>, ts: i64) {
     .unwrap();
 }
 
-fn refunded(c: &Connection, id: &str, reason: &str) {
+pub(super) fn refunded(c: &Connection, id: &str, reason: &str) {
     let failure: String = c.query_row(
         "SELECT failure FROM share_daily_lots WHERE subscription_id=?1 AND status='failed' AND debit_journal_id IS NULL",
         params![id], |r| r.get(0)).unwrap();
@@ -362,4 +362,27 @@ fn seller_opt_out_skips_the_outbox_but_keeps_the_listing_warning() {
     assert_eq!(note_count(&c, "seller", KIND), 0);
     assert_eq!(note_count(&c, "ann", "share_daily_failed"), 1);
     assert_eq!(card(&c, &offer, T)["reason"], "client_refused");
+}
+
+#[test]
+fn a_healthy_reset_starts_immediately_and_an_outage_after_dispatch_does_not_extend_confirmation() {
+    let (c, offer) = market();
+    let who = buyer("ann");
+    let q = orders::quote(&c, &who, &offer, 30, 30, true, T).unwrap();
+    let id = atomic(&c, |c| orders::purchase(c, &who, &q.id, "healthy-reset", T)).unwrap();
+    let start = (day_of(T) + 1) * DAY_MS;
+    let timeout = start + orders::CONFIRM_MS;
+    pass(&c, start);
+    assert_eq!(
+        code(atomic(&c, |c| starts::cancel(c, &who, &id, start))),
+        "DAILY_NOT_WAITING"
+    );
+    assert_eq!(open_lot(&c, &id).unwrap().unwrap().deadline, Some(timeout));
+    for ts in [start + 1, timeout] {
+        outage::judge_for_test(&c, SHARE, Some(outage::OFFLINE), None, 0, ts);
+        worker::sweep_for_test(&c, ts);
+    }
+    assert_eq!(note_count(&c, "ann", "share_daily_paused"), 0);
+    assert_eq!(note_count(&c, "seller", "share_daily_order_waiting"), 0);
+    refunded(&c, &id, "client_silent");
 }

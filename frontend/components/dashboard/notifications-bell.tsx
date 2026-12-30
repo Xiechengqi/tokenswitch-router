@@ -253,11 +253,12 @@ export function NotificationsBell() {
             const alertCopy = localizedNotice(item, locale);
             const quotaSummary = (item.eventKind === "share_daily_sold" || item.eventKind === "share_daily_started") && alertCopy?.summary;
             const buyerEmail = item.payload.role === "provider" && typeof item.payload.buyerEmail === "string" ? item.payload.buyerEmail : null;
-            const amount = order || leaseActions || dailyGroup || quotaSummary ? null : notificationAmount(item);
+            const waiting = item.eventKind === "share_daily_order_waiting" || (item.eventKind === "share_daily_paused" && item.payload.waitingStart === true);
+            const amount = order || leaseActions || dailyGroup || quotaSummary || waiting ? null : notificationAmount(item);
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
-            const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
+            const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || (item.eventKind === "share_daily_paused" && !waiting);
             const trial = shareTrialAction(item);
-            const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed";
+            const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed" || item.eventKind === "share_daily_order_waiting";
             const channelNotice = isChannelNotice(item);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
@@ -310,7 +311,7 @@ export function NotificationsBell() {
                 ) : null}
                 {advice ? <p className="mt-1 break-words text-xs leading-5 text-slate-600 tabular-nums">{alertWords(advice.zh, advice.en)}</p> : null}
                 {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
-                : !sellerListings && item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
+                : !waiting && !sellerListings && item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
                   <p className="mt-1 wrap-anywhere text-xs text-muted-foreground">
                     {typeof item.payload.share === "string" ? item.payload.share : "Share"}
                     {buyerEmail ? ` · ${buyerEmail}` : ""}

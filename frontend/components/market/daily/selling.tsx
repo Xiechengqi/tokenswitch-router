@@ -22,12 +22,12 @@ import { Dialog, Empty, field, heading } from "@/components/market/token/common"
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { changeText, endingHint, endingNotice, listingAdvice, orderFailureNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
+import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
 import { SpeedLine } from "./speed";
-import { buyerUsage, choices, closedWithBuyers, cost, currentQuota, DAY, dayFee, family, familyKeyName, HOUR, listedOffers, money, nextQuota, offerStatus, paidBuyers, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Subscription, type Terms, WHOLE } from "./model";
+import { buyerUsage, choices, closedWithBuyers, cost, currentQuota, DAY, dayFee, family, familyKeyName, HOUR, listedOffers, money, nextQuota, offerStatus, paidBuyers, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -471,6 +471,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
   const impact = offer.contentImpact;
   const outage = sellingOutage(offer, now, w, clock.at);
   const ending = endingNotice(offer, now, w, clock.day);
+  const orderWaiting = orderWaitingNotice(offer, w, clock.at);
   const orderFailure = orderFailureNotice(offer, now, w, clock.day);
   const load = sellerLoad(offer);
   const advice = !load?.advice && !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
@@ -501,7 +502,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
   }, [focused, buyer]);
   const [editing, edit] = React.useState<ListingEdit>();
   const [closing, close] = React.useState(false);
-  const [declining, decline] = React.useState<Subscription>();
+  const [declining, decline] = React.useState<SellerSubscription>();
   const task = useTask();
   const refresh = () => {
     bump();
@@ -519,7 +520,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
   const status = offerStatus(offer, w, true);
   const trials = (data?.subscriptions ?? []).filter((s) => s.kind === "trial" && s.status === "active").length;
   const pause = <Button size="sm" variant="outline" className="h-9 bg-white" isDisabled={task.busy} onPress={() => void set("pause")}>{t("shareMarket.load.pause")}</Button>;
-  const decide = (s: Subscription, declined: boolean) =>
+  const decide = (s: SellerSubscription, declined: boolean) =>
     task.run(async () => {
       await daily(`me/subscriptions/${s.id}/decline-renewal`, "PUT", { declined });
       decline(undefined);
@@ -527,7 +528,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
     });
   const columns: [string, (s: SellerSubscription) => React.ReactNode][] = [
     [w("买家", "Buyer"), (s) => <span title={s.buyerEmail} className="block lg:max-w-56 lg:truncate">{s.buyerEmail}</span>],
-    [w("本期", "Now"), (s) => currentQuota(s, offer.whole, w, clock.day)],
+    [w("本期", "Now"), (s) => currentQuota(s, offer.whole, w, clock.day, now)],
     [w("下期", "Next"), (s) => {
       const next = nextQuota(s, offer.whole, w);
       return <>{next.text}{next.pending && <p className={sub}>{t("shareMarket.load.pending")}</p>}</>;
@@ -581,6 +582,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
       </header>
       <LimitLine source={offer} context="seller" />
       {outage ? <Notice compact tone="danger" title={outage.title}>{outage.fix}</Notice> : null}
+      {orderWaiting ? <Notice compact tone="warn" title={orderWaiting} /> : null}
       {orderFailure ? <Notice compact tone="warn" title={orderFailure} /> : null}
       {ending ? <Notice compact tone={ending.tone} title={ending.text} /> : null}
       {offer.whole ? (
@@ -707,11 +709,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
         open={closing}
         busy={task.busy}
         title={offer.whole ? w("下架这个整租？", "Close this listing?") : w("下架这块额度？", "Close this listing?")}
-        description={
-          offer.buyers
-            ? w(`不再接新订单。${offer.whole ? "租客用到到期为止" : `${offer.buyers} 个买家用到各自到期为止`}，之后不续订。下架后不能恢复，只能重新上架。`, `No new orders. ${offer.buyers} buyers keep it until their period ends and it does not renew. This cannot be undone.`)
-            : w("不再接新订单。下架后不能恢复，只能重新上架。", "No new orders. This cannot be undone; you can list it again.")
-        }
+        description={closeListingDescription(offer, w)}
         confirmLabel={w("下架", "Close")}
         cancelLabel={w("先不下架", "Keep it")}
         onConfirm={() => void set("close")}
@@ -732,7 +730,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
 }
 
 /** How much of the allowance for checks is left today, before it matters. */
-function SelfUse({ s }: { s: Subscription }) {
+function SelfUse({ s }: { s: SellerSubscription }) {
   const w = useWords();
   const clock = useClock();
   const rental = s.account!;

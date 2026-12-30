@@ -27,7 +27,7 @@ import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { SpeedLine } from "./speed";
 import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { buyerCause, changeText, continuationMessage, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
+import { buyerCause, changeText, continuationMessage, endReason, renewalPause, renewalSummary, startWaitNotice, subscriptionOutage } from "./messages";
 import { adjustPrefill, canExpand, cardFit, continuationReason, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, enableContinuation, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, searchStatus, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
@@ -254,6 +254,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   const [settings, setSettings] = React.useState(false);
   const [adjusting, setAdjusting] = React.useState<{ suggested?: number } | null>(null);
   const [leaving, leave] = React.useState(false);
+  const [cancelStart, setCancelStart] = React.useState(false);
   const [switching, swap] = React.useState(false);
   const [cancelling, cancel] = React.useState(false);
   const task = useTask();
@@ -337,7 +338,8 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
     ? [[w("卖家", "Seller"), <ProviderContactButton key="seller" seller={s.seller} />]]
     : [];
   const lets = renewal?.declined ? w("卖家不再续订，到期结束", "The seller will not renew. The subscription will end.") : null;
-  const state = s.pending?.scheduled
+  const waiting = startWaitNotice(s, now, w, clock.at);
+  const state = waiting ?? (s.pending?.scheduled && s.pending.firstDay > today
     ? { tone: "sky" as const, text: w(`${clock.at(s.pending.firstDay * DAY)} 开始`, `Starts ${clock.at(s.pending.firstDay * DAY)}`) }
     : s.status === "pending"
       ? { tone: "idle" as const, text: w("正在开通", "Starting") }
@@ -356,7 +358,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
               ? { tone: "danger" as const, text: w("今日额度已用完", "Daily quota used up") }
               : quota === "low"
                 ? { tone: "warn" as const, text: w("今日额度快用完", "Daily quota low") }
-                : { tone: "ok" as const, text: w("正常", "Working") };
+                : { tone: "ok" as const, text: w("正常", "Working") });
   // What leaving gives back: the days that have not begun. Today is settled
   // on top, for the part that could not be used.
   const daysLeft = Math.max(0, Math.round((end - (today + 1) * DAY) / DAY));
@@ -470,7 +472,13 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
             : w(`等待卖家的 Client 确认。${money(s.pending.amountUnits)} 已冻结，确认后才扣款。`, `Waiting for the seller's Client. ${money(s.pending.amountUnits)} is reserved until it confirms.`)}
         </p>
       ) : null}
-      {s.pending?.scheduled ? (
+      {waiting ? (
+        <Notice title={waiting.title} action={
+          <Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => setCancelStart(true)}>{waiting.action}</Button>
+        }>
+          {waiting.detail}
+        </Notice>
+      ) : s.pending?.scheduled ? (
         <p className={cn(sub, "mt-4 rounded-lg bg-slate-50 px-4 py-3")}>
           {s.whole ? w(`整租 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `The whole Share for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`) : t("shareMarket.term.scheduled", { daily: s.pending.dailyUsd, days: s.periodDays, amount: money(s.pending.amountUnits) })}
         </p>
@@ -584,6 +592,16 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       {settings && overflow && <OverflowSettings s={s} close={() => setSettings(false)} done={() => { setSettings(false); refresh(); }} />}
       {adjusting ? <Adjust sub={s} suggested={adjusting.suggested} close={closeAdjust} done={() => { closeAdjust(); refresh(); }} /> : null}
       {switching ? <Switch from={s} shop={offers} policy={policy} close={() => swap(false)} done={(id) => { swap(false); refresh(); open(id); }} /> : null}
+      {waiting && <ConfirmAlertDialog
+        open={cancelStart}
+        busy={task.busy}
+        title={waiting.confirm}
+        description={waiting.description}
+        confirmLabel={waiting.action}
+        cancelLabel={w("继续等", "Keep waiting")}
+        onOpenChange={setCancelStart}
+        onConfirm={() => { setCancelStart(false); void act("cancel-start", {}); }}
+      />}
       <ConfirmAlertDialog
         open={cancelling}
         busy={task.busy}
