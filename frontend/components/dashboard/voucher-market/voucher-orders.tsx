@@ -12,6 +12,7 @@ import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import {
   faceLabel,
   money,
+  plainAmount,
   voucherPriceLine,
   voucherNow,
   voucherEvidenceHint,
@@ -529,6 +530,14 @@ function useOrderDetail(
   };
 }
 
+/** Saves the shown image as it is. The name carries only the order's tail. */
+function saveQr(qr: string, orderId: string) {
+  const link = document.createElement("a");
+  link.href = qr;
+  link.download = `payment-qr-${orderId.slice(-8)}.${qr.startsWith("data:image/jpeg") ? "jpg" : "png"}`;
+  link.click();
+}
+
 /** Time left to pay, as m:ss (h:mm:ss past an hour). */
 function countdown(ms: number) {
   const total = Math.max(0, Math.ceil(ms / 1000));
@@ -818,28 +827,58 @@ function OrderView({
       {order.instructions &&
         ((awaiting && clock < deadline && !order.noResolver) || reviewable || late || reversal) && (
           <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <h3 className="min-w-0 font-semibold text-slate-900">
-                {awaiting
-                  ? t("Payment instructions", "本单转账资料")
-                  : t("Payment details on record", "下单时的收款资料")}{" "}
-                · {order.method}
-              </h3>
+            <h3 className="min-w-0 font-semibold text-slate-900">
+              {awaiting
+                ? t("Payment instructions", "本单转账资料")
+                : t("Payment details on record", "下单时的收款资料")}{" "}
+              · {order.method}
+            </h3>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <p className="min-w-0">
+                {awaiting ? t("Amount to pay", "应付") : t("Order amount", "订单金额")}{" "}
+                <span className="font-semibold tabular-nums text-slate-900">
+                  {money(order.priceMinor * order.quantity, order.currency)}
+                </span>
+              </p>
               <CopyButton
-                text={order.instructions}
-                label={t("Copy", "复制")}
+                text={plainAmount(order.priceMinor * order.quantity)}
+                label={t("Copy amount", "复制金额")}
               />
             </div>
-            <p className="whitespace-pre-wrap break-words">
-              {order.instructions}
-            </p>
             {order.qr && (
-              <img
-                alt={t("Order payment QR", "本单收款码")}
-                className="max-h-44 max-w-full object-contain object-left"
-                src={order.qr}
-              />
+              <div className="grid min-w-0 grid-cols-1 justify-items-start gap-2">
+                <img
+                  alt={t("Order payment QR", "本单收款码")}
+                  className="h-auto w-64 max-w-full rounded-md border border-slate-300 bg-white"
+                  src={order.qr}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={actionButton}
+                  onPress={() => saveQr(order.qr!, id)}
+                >
+                  {t("Save QR code", "保存收款码")}
+                </Button>
+                {awaiting && buyer && (
+                  <p className="text-xs leading-5 text-slate-600">
+                    {t(
+                      "Paying on this phone? Save the code, then pick it from your album in Alipay or WeChat.",
+                      "用手机付款时，先保存，再在支付宝或微信里从相册选图。",
+                    )}
+                  </p>
+                )}
+              </div>
             )}
+            <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+              <p className="min-w-0 whitespace-pre-wrap break-words">
+                {order.instructions}
+              </p>
+              <CopyButton
+                text={order.instructions}
+                label={t("Copy instructions", "复制说明")}
+              />
+            </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <p className="min-w-0 break-all">
                 {t("Payment reference", "付款备注")}{" "}

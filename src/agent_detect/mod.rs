@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a rule in `rules.rs` changes. Written to the traffic view
 /// and to audit samples so results under different rule sets can be compared.
-pub const AGENT_DETECT_RULESET: &str = "2026-12-25.1";
+pub const AGENT_DETECT_RULESET: &str = "2026-12-29.1";
 
 /// Request headers whose raw value is kept by audit redaction (§10.4) and is
 /// the only header *value* a rule may read. Every other header is visible to
@@ -94,6 +94,21 @@ impl AgentKey {
             AgentKey::CodeBuddy => "codebuddy",
             AgentKey::WorkBuddy => "workbuddy",
             AgentKey::FreeHand => "freehand",
+        }
+    }
+
+    // Keep in sync with AGENT_DISPLAY_NAMES in frontend/lib/agent-detection.ts.
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Grok => "Grok",
+            Self::Agy => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Pi => "pi",
+            Self::CodeBuddy => "CodeBuddy",
+            Self::WorkBuddy => "WorkBuddy",
+            Self::FreeHand => "FreeHand",
         }
     }
 

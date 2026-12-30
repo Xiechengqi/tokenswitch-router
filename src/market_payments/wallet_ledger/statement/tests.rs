@@ -83,6 +83,18 @@ fn view(c: &Connection, user: &str, month: &str) -> Value {
     v
 }
 
+#[test]
+fn a_client_cover_adds_income_only_to_the_seller_statement() {
+    let c = crate::test_support::database().unwrap();
+    let net = crate::market_platform_contracts::client_cover::tests::covered_hour(&c);
+    let seller = view(&c, "provider", "2026-01");
+    assert_eq!(units(&seller, "incomeUnits"), net);
+    assert_eq!(units(&seller["spend"], "refundUnits"), 0);
+    let buyer = view(&c, "buyer", "2026-01");
+    assert_eq!(units(&buyer, "incomeUnits"), 0);
+    assert!(units(&buyer["spend"], "refundUnits") > net);
+}
+
 #[tokio::test]
 async fn buyer_and_seller_reconcile_every_category_and_export_exact_movements() {
     let c = crate::test_support::database().unwrap();

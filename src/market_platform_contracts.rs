@@ -21,6 +21,8 @@ use crate::market_wallet::{
 use crate::models::AuthSession;
 use crate::online_client_market::price_changes::{self, NEXT_PRICE, PRICE_JOIN};
 
+pub(crate) mod client_cover;
+
 fn db_error(context: &'static str) -> impl FnOnce(crate::db::Error) -> AppError {
     move |error| AppError::Internal(format!("{context} failed: {error}"))
 }
@@ -4039,6 +4041,10 @@ fn settle_online_month_tx(
             conn.query_row("SELECT coalesce((SELECT healthy=1 FROM online_client_probes WHERE lease_id=?1 AND checked_at<?2 ORDER BY checked_at DESC LIMIT 1),0)",
                 params![lease,window_end],|r|r.get(0)).map_err(db_error("read rental slot sample"))?
         };
+        let platform_down = !available
+            && slots > 0
+            && (successful + client_cover::platform_probes_tx(conn, lease, cursor, end)?) * 6
+                >= slots * 5;
         let now = posted_at.to_rfc3339();
         let source = record_service_evidence_tx(
             conn,
@@ -4048,10 +4054,14 @@ fn settle_online_month_tx(
             end,
             if available { "healthy" } else { "unhealthy" },
             available,
-            "utc_hour_10_of_12",
+            if platform_down {
+                "platform_down"
+            } else {
+                "utc_hour_10_of_12"
+            },
             &now,
         )?;
-        settle_monthly_segment_tx(
+        let settled = settle_monthly_segment_tx(
             conn,
             contract,
             &source,
@@ -4060,6 +4070,9 @@ fn settle_online_month_tx(
             available,
             &now,
         )?;
+        if platform_down && !settled.replayed && settled.amount_units > 0 {
+            client_cover::credit_tx(conn, &source, &now)?;
+        }
         conn.execute(
             "UPDATE market_platform_contracts SET last_evaluated_at=?2,updated_at=?3 WHERE id=?1",
             params![contract, end.to_rfc3339(), now],
@@ -6038,7 +6051,7 @@ pub(crate) mod tests {
         reconcile_wallet_tx(&conn, "buyer").unwrap();
     }
 
-    fn probe_client_fixture(conn: &Connection, at: DateTime<Utc>, healthy: bool) {
+    pub(crate) fn probe_client_fixture(conn: &Connection, at: DateTime<Utc>, healthy: bool) {
         conn.execute("INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id)
             VALUES('host-1','installation-1',?1,?2,?3,'provider')
             ON CONFLICT(installation_id,lease_id,bucket) DO UPDATE SET checked_at=excluded.checked_at,healthy=excluded.healthy",

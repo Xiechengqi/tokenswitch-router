@@ -624,7 +624,7 @@ fn sample(c: &Connection, id: &str, healthy: bool, now: i64) -> Result<(), AppEr
     }
     Ok(())
 }
-async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
+async fn probe(s: &ServerState, id: String) -> Result<bool, AppError> {
     if s.proxy
         .active_client_route_for_installation(&id)
         .await
@@ -639,7 +639,7 @@ async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
             sample(&tx, &id, false, stamp())?;
         }
         tx.commit().market()?;
-        return Ok(());
+        return Ok(true);
     }
     let (seq, p, ack) = {
         let c = s.store.conn.lock().await;
@@ -709,7 +709,7 @@ async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
         )
         .market()?;
     if latest != seq {
-        return Ok(());
+        return Ok(false);
     }
     let now = stamp();
     let dashboard_permissions = |conn: &Connection| {
@@ -749,7 +749,7 @@ async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
     if changed {
         s.dashboard_cache.invalidate();
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Shortest time between two checks of an idle Client that just reconnected.
@@ -1014,7 +1014,18 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
     };
     stream::iter(ids)
         .for_each_concurrent(12, |id| async move {
-            if let Err(e) = probe(s, id.clone()).await {
+            let at = stamp();
+            let result = probe(s, id.clone()).await;
+            if (!matches!(result, Ok(true)) || stamp() / 300 != at / 300)
+                && let Err(e) = crate::market_platform_contracts::client_cover::skipped_probe(
+                    &*s.store.conn.lock().await,
+                    &id,
+                    at,
+                )
+            {
+                tracing::warn!(installation_id=id,error=%e,"recording skipped Client probe failed");
+            }
+            if let Err(e) = result {
                 tracing::warn!(installation_id=id,error=%e,"online Client probe deferred");
             }
         })

@@ -6,7 +6,7 @@ import { sameLoginContext } from "@/lib/password-auth";
 import type { MessageKey, MessageValues } from "./i18n";
 import { money, type VoucherText } from "./voucher-text";
 
-export { faceLabel, money, voucherReopenReason } from "./voucher-text";
+export { faceLabel, money, plainAmount, voucherReopenReason } from "./voucher-text";
 
 const USER = "/v1/market-wallet/vouchers";
 const ADMIN = "/v1/admin/market-finance/vouchers";

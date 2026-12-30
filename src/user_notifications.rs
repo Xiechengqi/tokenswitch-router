@@ -21,7 +21,7 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 // Recipient and role checks apply to every operation, including cursor lookup,
 // unread counts and mark-all. The client cannot choose an audience or recipient.
 fn visible_sql(query: &str) -> String {
-    format!("WITH visible AS (
+    format!("WITH scoped AS (
     SELECT 'market:' || id AS id,
         CASE WHEN event_kind IN ('client_price_increase','client_price_changed','client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
@@ -71,6 +71,15 @@ fn visible_sql(query: &str) -> String {
            WHERE personal.id = json_extract(e.payload_json, '$.clientEventId')
              AND personal.scope = 'user' AND personal.recipient_email = ?2
        ))
+), visible AS (
+    SELECT * FROM scoped s
+    WHERE s.source != 'event' OR s.event_kind != 'client_termination_started'
+       OR s.object_kind != 'client_termination' OR NOT EXISTS (
+           SELECT 1 FROM market_notification_outbox m INDEXED BY idx_market_notification_outbox_service
+           WHERE m.object_kind = 'client_termination' AND m.object_id = s.object_id
+             AND m.event_kind = 'client_termination_settled'
+             AND m.recipient_user_id = ?1 AND m.audience = 'provider'
+       )
 ) {query}", crate::market_vouchers::restriction_sql(), crate::market_vouchers::open_reversal_sql("o.id"))
 }
 
@@ -137,8 +146,10 @@ struct ReadResult {
 }
 
 fn position_tx(conn: &Connection, viewer: &Viewer<'_>, id: &str) -> Result<i64, AppError> {
+    // A settlement can hide the last row between pages or before a click.
+    // Its position remains scoped to the same viewer. Writes still use visible.
     conn.query_row(
-        &visible_sql("SELECT sort_at FROM visible WHERE id = ?4"),
+        &visible_sql("SELECT sort_at FROM scoped WHERE id = ?4"),
         params![viewer.user_id, viewer.email, viewer.owner, id],
         |row| row.get(0),
     )
@@ -256,7 +267,16 @@ fn feed_tx(
         ) {
             item.payload["orderId"] = json!(item.object_id);
         }
+        let termination = matches!(
+            item.event_kind.as_str(),
+            "client_termination_settled" | "client_termination_claim"
+        );
+        if termination && let Some(fields) = item.payload.as_object_mut() {
+            fields.remove("claim");
+            fields.remove("note");
+        }
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || (termination && item.payload.is_object())
             || (matches!(
                 item.event_kind.as_str(),
                 "share_daily_sold" | "share_daily_started"
@@ -767,6 +787,14 @@ mod tests {
         }
     }
 
+    fn seller() -> Viewer<'static> {
+        Viewer {
+            user_id: "seller",
+            email: "seller@example.com",
+            owner: false,
+        }
+    }
+
     #[test]
     fn daily_bell_adds_the_buyer_email_only_for_the_subscription_seller() {
         let c = memory();
@@ -982,6 +1010,50 @@ mod tests {
         )
         .unwrap()
     }
+    fn termination_started(
+        conn: &Connection,
+        termination: &str,
+        email: &str,
+        millis: i64,
+    ) -> String {
+        let id = format!("termination:{termination}:started:provider");
+        conn.execute(
+            "INSERT INTO user_notification_events
+            (id, scope, recipient_email, category, event_kind, object_kind, object_id, payload_json, created_at_ms)
+            VALUES (?1, 'user', ?2, 'client', 'client_termination_started', 'client_termination', ?3, ?4, ?5)",
+            params![
+                id,
+                email,
+                termination,
+                json!({"terminationId":termination,"clientLabel":"machine-1"}).to_string(),
+                millis
+            ],
+        )
+        .unwrap();
+        id
+    }
+
+    fn termination_settled(
+        conn: &Connection,
+        user: &str,
+        termination: &str,
+        at: &str,
+        payload: Value,
+    ) {
+        crate::market_notifications::enqueue_user_notification_tx(
+            conn,
+            "provider",
+            user,
+            "client_termination_settled",
+            "client_termination",
+            termination,
+            &format!("test-settled:{user}:{termination}"),
+            payload,
+            at,
+        )
+        .unwrap();
+    }
+
     fn personal(conn: &Connection, id: &str, email: &str, millis: i64) {
         conn.execute("INSERT INTO user_notification_events
             (id, scope, recipient_email, category, event_kind, object_kind, object_id, created_at_ms)
@@ -1652,6 +1724,151 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn client_termination_settlement_hides_only_that_sellers_cleanup_notice() {
+        let c = memory();
+        let hidden = termination_started(&c, "term-one", seller().email, 1_793_145_600_000);
+        let other_termination =
+            termination_started(&c, "term-two", seller().email, 1_793_145_601_000);
+        let other_seller = Viewer {
+            user_id: "other-seller",
+            email: "other-seller@example.com",
+            owner: false,
+        };
+        let other_seller_notice =
+            termination_started(&c, "term-three", other_seller.email, 1_793_145_602_000);
+        termination_settled(
+            &c,
+            seller().user_id,
+            "term-one",
+            "2026-10-28T00:03:00Z",
+            json!({"terminationId":"term-one","role":"provider","reason":"voluntary","clientReference":"machine-1",
+                "amountUnits":"0","walletReturnUnits":"0","compensationUnits":"0","heldUnits":"0"}),
+        );
+
+        let page = feed_tx(&c, &seller(), None).unwrap();
+        assert!(!page.items.iter().any(|item| item.id == hidden));
+        assert!(page.items.iter().any(|item| item.id == other_termination));
+        let settled = page
+            .items
+            .iter()
+            .find(|item| item.event_kind == "client_termination_settled")
+            .unwrap();
+        assert_eq!(settled.payload["titleZh"], "machine-1 的租约已结束");
+        assert_eq!(settled.payload["title"], "Rental of machine-1 has ended");
+        assert!(
+            settled.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .contains("租客主动退租")
+        );
+        assert!(
+            !settled.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .contains("$0.00")
+        );
+        assert_eq!(page.unread, 2);
+        assert_eq!(unread_tx(&c, &seller()).unwrap(), 2);
+
+        let other = feed_tx(&c, &other_seller, None).unwrap();
+        assert_eq!(other.unread, 1);
+        assert_eq!(other.items[0].id, other_seller_notice);
+    }
+
+    #[test]
+    fn client_termination_feed_copy_is_generated_for_claims_and_legacy_buyer_rows() {
+        let c = memory();
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "provider",
+            seller().user_id,
+            "client_termination_claim",
+            "client_termination",
+            "term-claim",
+            "test-claim",
+            json!({"terminationId":"term-claim","role":"provider","action":"opened","clientReference":"machine-1",
+                "responseDeadline":"2027-01-01T12:00:00Z","claim":"PRIVATE_CLAIM","note":"PRIVATE_NOTE"}),
+            "2026-10-28T00:00:00Z",
+        )
+        .unwrap();
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "buyer",
+            buyer().user_id,
+            "client_termination_settled",
+            "client_termination",
+            "term-old",
+            "test-old-buyer",
+            json!({"terminationId":"term-old","role":"buyer","reason":"voluntary","clientReference":"old-machine",
+                "amountUnits":"0","walletReturnUnits":"0","compensationUnits":"0"}),
+            "2026-10-28T00:01:00Z",
+        )
+        .unwrap();
+
+        let seller_feed = feed_tx(&c, &seller(), None).unwrap();
+        let claim = &seller_feed.items[0];
+        assert_eq!(claim.event_kind, "client_termination_claim");
+        assert!(
+            claim.payload["titleZh"]
+                .as_str()
+                .unwrap()
+                .contains("machine-1")
+        );
+        assert!(
+            claim.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .contains("2027-01-01 12:00 UTC")
+        );
+        assert!(claim.payload.get("claim").is_none() && claim.payload.get("note").is_none());
+        assert!(!claim.payload.to_string().contains("PRIVATE"));
+
+        let buyer_feed = feed_tx(&c, &buyer(), None).unwrap();
+        let old = &buyer_feed.items[0];
+        assert_eq!(old.event_kind, "client_termination_settled");
+        assert!(
+            old.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .starts_with("old-machine · 你已退租。")
+        );
+        for bad in ["数据", "workspace data", "deletion", "$0.00"] {
+            assert!(!old.payload["summaryZh"].as_str().unwrap().contains(bad));
+            assert!(!old.payload["summaryEn"].as_str().unwrap().contains(bad));
+        }
+    }
+
+    #[test]
+    fn hidden_client_cleanup_notice_keeps_cursor_and_read_target_scoped() {
+        let c = memory();
+        let older = market(&c, seller().user_id, "older", "2026-10-28T00:00:00Z");
+        let millis = DateTime::parse_from_rfc3339("2026-10-28T00:01:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let hidden = termination_started(&c, "term-one", seller().email, millis);
+        termination_settled(
+            &c,
+            seller().user_id,
+            "term-one",
+            "2026-10-28T00:02:00Z",
+            json!({"terminationId":"term-one","role":"provider","reason":"voluntary","clientReference":"machine-1",
+                "amountUnits":"0","walletReturnUnits":"0","compensationUnits":"0","heldUnits":"0"}),
+        );
+
+        let first = feed_tx(&c, &seller(), None).unwrap();
+        assert!(!first.items.iter().any(|item| item.id == hidden));
+        let page = feed_tx(&c, &seller(), Some(&hidden)).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, older);
+
+        let before = unread_tx(&c, &seller()).unwrap();
+        let result = mark_read_tx(&c, &seller(), &hidden, &ReadRequest::default()).unwrap();
+        assert_eq!(result.unread, before);
+        assert!(mark_read_tx(&c, &buyer(), &hidden, &ReadRequest::default()).is_err());
+        assert!(feed_tx(&c, &buyer(), Some(&hidden)).is_err());
     }
 
     #[test]

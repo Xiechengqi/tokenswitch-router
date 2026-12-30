@@ -679,7 +679,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
           <tbody className="max-lg:block">
             {buyers.map((s) => (
               <tr key={s.id} ref={s.id === buyer ? buyerRow : undefined} aria-current={s.id === buyer ? "true" : undefined}
-                className={cn("border-b border-slate-200 last:border-b-0 max-lg:grid max-lg:grid-cols-2 max-lg:gap-2 max-lg:py-3", s.id === buyer && "ring-2 ring-inset ring-sky-200")}>
+                className={cn("border-b border-slate-200 last:border-b-0 max-lg:grid max-lg:grid-cols-2 max-lg:gap-2 max-lg:py-3", s.id === buyer && "ring-2 ring-inset ring-sky-200 max-lg:px-3 lg:[&>td:first-child]:pl-3 lg:[&>td:last-child]:pr-3")}>
                 {columns.map(([name, cell]) => (
                   <td key={name} className="min-w-0 first:col-span-2 first:text-left lg:py-2.5 lg:pr-3 lg:text-right lg:last:pr-0">
                     <span aria-hidden className={cn(sub, "block lg:hidden")}>{name}</span>

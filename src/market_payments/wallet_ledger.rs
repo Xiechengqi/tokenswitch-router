@@ -272,7 +272,8 @@ pub(super) fn upcoming_tx(conn: &Connection, user: &str, now: i64) -> Result<Val
                 )
             }
             Source::Monthly { contract, client } => {
-                let subject = lookup_service_subject(conn, user, "platform_contract", contract)?;
+                let subject =
+                    lookup_service_subject(conn, user, "platform_contract", contract, "renew")?;
                 let kind = if *client {
                     Kind::ClientRenewal
                 } else {
@@ -327,6 +328,13 @@ const SERVICE_SUBJECT: &str = "
         JOIN market_provider_earning_lots l ON l.id=a.earning_lot_id
         JOIN market_delivery_slices s ON s.id=l.delivery_slice_id
         WHERE a.conversion_id=j.source_id AND l.provider_user_id=?1)
+    ELSE CASE WHEN j.source_kind='monthly_segment' AND j.action='platform_cover' THEN (
+        SELECT json_array('client_host',l.host_label,NULL)
+        FROM market_platform_monthly_segments ms
+        JOIN market_platform_periods p ON p.id=ms.period_id
+        JOIN market_platform_contracts c ON c.id=p.contract_id
+        LEFT JOIN online_client_leases l ON l.id=c.product_ref AND l.seller_id=?1
+        WHERE ms.id=j.source_id AND c.provider_user_id=?1 AND c.product_kind='client_host')
     ELSE (
         SELECT json_array(c.product_kind,
             CASE c.product_kind WHEN 'share' THEN sh.subdomain
@@ -350,7 +358,7 @@ const SERVICE_SUBJECT: &str = "
             WHEN 'metered_accrual' THEN (SELECT contract_id FROM market_delivery_slices
                 WHERE source_kind='metered_accrual' AND source_id=j.source_id)
             WHEN 'service_dispute' THEN (SELECT contract_id FROM market_service_disputes WHERE id=j.source_id)
-        END)
+        END) END
     END";
 
 fn service_subject(source: &str, data: Option<String>) -> db::Result<Subject> {
@@ -377,10 +385,11 @@ fn lookup_service_subject(
     user: &str,
     source: &str,
     id: &str,
+    action: &str,
 ) -> db::Result<Subject> {
     conn.query_row(
-        &format!("SELECT {SERVICE_SUBJECT} FROM (SELECT ?2 AS source_kind, ?3 AS source_id) j"),
-        params![user, source, id],
+        &format!("SELECT {SERVICE_SUBJECT} FROM (SELECT ?2 AS source_kind, ?3 AS source_id, ?4 AS action) j"),
+        params![user, source, id, action],
         |r| service_subject(source, r.get(0)?),
     )
 }
@@ -440,6 +449,7 @@ fn classify(source: &str, action: &str, delta: i64, market: Option<Market>, dail
         "share_compensation" => ShareCompensation,
         "client_termination" => ClientRefund,
         "client_compensation" => ClientCompensation,
+        "monthly_segment" if action == "platform_cover" => EarningConversion,
         "service_dispute" => ServiceDispute,
         "earning_conversion" => EarningConversion,
         "buyer_refund" => ExternalRefund,
@@ -521,7 +531,7 @@ fn entry(
                 target_id: row.get(12)?,
             }
         }
-        _ => lookup_service_subject(conn, user, &source_kind, &row.get::<_, String>(2)?)?,
+        _ => lookup_service_subject(conn, user, &source_kind, &row.get::<_, String>(2)?, &action)?,
     };
     let kind = if legacy_trade {
         Kind::LegacyTrade

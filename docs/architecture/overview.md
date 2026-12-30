@@ -337,6 +337,10 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 **连接模型**。业务读写共用一个 `Arc<DatabaseLock>`。它封装原有的 `tokio::sync::Mutex<Connection>`，由 Tokio 负责排队和唤醒。外键开启，`busy_timeout = 5000ms`，local 模式额外启用 WAL。同步 facade 在专用 Tokio runtime 执行 libSQL async I/O，保持现有 store 的同步 SQL 边界。Turso 周期同步通过独立的 database handle 运行，健康快照通过共享原子状态读取，两者都不获取业务连接锁。
 
+**落盘规则**。local 模式的业务库保持 SQLite 默认的 `synchronous=FULL`，每次提交都等磁盘写完，余额和订单在断电后不会丢。唯一的例外是隧道续租 `renew_lease`，它的两段写入通过 `DatabaseGuard::write_at_risk_on_power_loss` 临时改为 NORMAL，只写 `request_nonces`、`installations`、`leases` 和 `installation_client_tunnels` 的续租编号、最近在线与到期时间。断电可能丢掉最后几次续租，但那时隧道已断，Client 会重新申请租约。进程崩溃不会丢。该方法只接受同步闭包，拒绝在事务里调用，结束时一定改回 FULL 并读回确认，改不回就终止进程。别处要用，必须写明写了哪些表、丢了会怎样。
+
+**Router 自己的请求编号**。健康检查、请求日志补拉、Share 运行状态和模型目录由 Router 签名后经公网隧道地址发出，再由同一进程验证。编号只记在内存（`ctl_client::TunnelGets`），签名和 5 分钟时间窗通过后取走一次，最多 10,000 条，满了清最旧的。重启前发出的请求会得到 404，下一轮重发。直连 Client 的请求和 POST 不登记。Client 发来的签名请求仍用 `request_nonces` 查重。
+
 **Schema 策略**:仅支持全新环境。空库首次启动在 `BEGIN IMMEDIATE` 事务中安装 `schema/0001_baseline.sql`,随后写入版本与 SHA-256 checksum。非空且没有迁移元数据的旧库、未知版本和 checksum 不匹配都会拒绝启动,不执行历史探测、补列或数据迁移。
 
 **baseline 不可再修改**:已部署的库都记录了 `schema/0001_baseline.sql` 的 SHA-256,改动该文件会让所有既有库以 `database migration 1 checksum mismatch` 拒绝启动,同时使自升级在 `check-db` 自检阶段静默失败。任何后续 schema 变更只能新增 `schema/00NN_*.sql`,`src/schema.rs` 的 `baseline_checksum_stays_frozen` 测试钉死了该文件的 checksum。

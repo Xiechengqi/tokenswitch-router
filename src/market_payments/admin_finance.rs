@@ -106,9 +106,9 @@ pub(super) fn overview_tx(conn: &Connection) -> Result<FinanceOverview, AppError
         platform_cover_units: conn.query_row(
             "SELECT coalesce(sum(p.signed_units),0) FROM market_journal_postings p
              JOIN market_journal_transactions j ON j.id=p.journal_id
-             WHERE p.account_kind='owner_loss' AND j.source_kind='share_daily_day' AND j.action='platform_cover'",
+             WHERE p.account_kind='owner_loss' AND j.source_kind IN ('share_daily_day','monthly_segment') AND j.action='platform_cover'",
             [], |r| r.get(0),
-        ).map_err(db_error("sum daily platform covers"))?,
+        ).map_err(db_error("sum platform covers"))?,
         estimated_gateway_cost_minor: cost,
         credited_topup_minor: credited,
         gross_topup_minor: gross,
@@ -302,6 +302,27 @@ pub(super) async fn user_finance_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_cost_includes_client_net_without_commission() {
+        let c = crate::test_support::database().unwrap();
+        let net = crate::market_platform_contracts::client_cover::tests::covered_hour(&c);
+        crate::market_wallet::credit_daily_cover_tx(
+            &c,
+            "seller",
+            123,
+            "lot:42",
+            "2026-01-01T02:00:00Z",
+        )
+        .unwrap();
+        let f = overview_tx(&c).unwrap();
+        assert_eq!(f.platform_cover_units, net + 123);
+        assert_eq!(f.owner_loss_units, f.platform_cover_units);
+        assert_eq!(
+            (f.commission_revenue_units, f.commission_pending_units),
+            (0, 0)
+        );
+    }
 
     #[test]
     fn daily_cover_is_a_subset_of_platform_losses_and_is_counted_once() {

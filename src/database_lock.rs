@@ -13,6 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncGuard, TryLockError};
 use tokio::time::Instant;
 
 use crate::db::Connection;
+use crate::error::AppError;
 
 type Site = (&'static str, u32);
 const MINUTES: u64 = 60;
@@ -39,6 +40,83 @@ pub(crate) struct DatabaseGuard<'a> {
     inner: Option<AsyncGuard<'a, Connection>>,
     db: &'a DatabaseLock,
     id: u64,
+}
+
+impl DatabaseGuard<'_> {
+    /// WAL NORMAL can lose recent writes on power loss. A process crash alone
+    /// preserves committed writes. Keep the closure synchronous under this lock.
+    /// Every new caller must document the tables written and the impact of loss.
+    pub(crate) fn write_at_risk_on_power_loss<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        if !self.is_local() {
+            return write(self);
+        }
+        if !self.is_autocommit() {
+            return Err(AppError::Internal(
+                "cannot change synchronous in a transaction".into(),
+            ));
+        }
+        let _restore = RestoreFull(self);
+        self.pragma_update(None, "synchronous", "NORMAL")?;
+        write(self)
+    }
+}
+
+struct RestoreFull<'a>(&'a Connection);
+
+impl Drop for RestoreFull<'_> {
+    fn drop(&mut self) {
+        let conn = self.0;
+        let rollback = if conn.is_autocommit() {
+            Ok(())
+        } else {
+            conn.execute_batch("ROLLBACK")
+        };
+        let restore = conn.pragma_update(None, "synchronous", "FULL");
+        let value = conn.synchronous();
+        if rollback.is_err() || restore.is_err() || !matches!(value, Ok(2)) {
+            tracing::error!(
+                ?rollback,
+                ?restore,
+                ?value,
+                "cannot guarantee synchronous=FULL on the main database"
+            );
+            terminate_unsafe_connection();
+        }
+    }
+}
+
+#[cfg(test)]
+type TerminationHook = Box<dyn Fn() + Send + Sync + 'static>;
+
+#[cfg(test)]
+static TERMINATION_HOOK: Mutex<Option<TerminationHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn replace_termination_hook_for_test(
+    hook: Option<TerminationHook>,
+) -> Option<TerminationHook> {
+    let mut current = TERMINATION_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    std::mem::replace(&mut current, hook)
+}
+
+fn terminate_unsafe_connection() -> ! {
+    #[cfg(not(test))]
+    std::process::abort();
+    #[cfg(test)]
+    {
+        let hook = TERMINATION_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(hook) = hook.as_ref() {
+            hook();
+        }
+        panic!("unsafe database connection");
+    }
 }
 
 impl Deref for DatabaseGuard<'_> {
@@ -186,6 +264,11 @@ impl DatabaseLock {
             db: self,
             id,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.stats().waiters.len()
     }
 
     pub(crate) fn blocker(&self, probe: Site) -> Option<Blocker> {

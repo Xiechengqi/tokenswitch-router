@@ -3,7 +3,7 @@ import test from "node:test";
 import { messages } from "./i18n-all";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { canMarkNotificationRead, clientLeaseActions, localizedNotice, markNotificationRead, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { canMarkNotificationRead, clientLeaseActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import sellerNotices from "./seller-notices.test.json";
 
@@ -274,13 +274,32 @@ test("Client deadlines open the exact rental and only offer valid actions", () =
 });
 
 test("seller receipts use the Router's localized snapshot and link to the matching seller view", () => {
-  for (const { zh, en, href, payload, ...fields } of sellerNotices) {
+  const terminationNotices = [
+    {
+      eventKind: "client_termination_settled", objectKind: "client_termination", objectId: "term-1",
+      payload: { role: "provider", reason: "voluntary", terminationId: "term-1", clientReference: "hempro", amountUnits: "0", walletReturnUnits: "0", compensationUnits: "0", heldUnits: "0" },
+      href: "/client-market/?terminationId=term-1",
+      zh: ["hempro 的租约已结束", "租客主动退租。"],
+      en: ["Rental of hempro has ended", "The renter ended the rental."],
+    },
+    {
+      eventKind: "client_termination_claim", objectKind: "client_termination", objectId: "term-2",
+      payload: { role: "provider", action: "opened", terminationId: "term-2", clientReference: "hempro", responseDeadline: "2027-01-01T12:00:00Z" },
+      href: "/client-market/?terminationId=term-2",
+      zh: ["hempro 的租客申请减免退租补偿", "请在 2027-01-01 12:00 UTC 前减免补偿或申请站长裁决。逾期未回复，剩余补偿自动免除。"],
+      en: ["The renter of hempro requested a lower exit fee", "By 2027-01-01 12:00 UTC, reduce or waive the exit fee, or ask the site owner to decide. Otherwise the remaining fee is waived."],
+    },
+  ];
+  for (const { zh, en, href, payload, ...fields } of [...sellerNotices, ...terminationNotices]) {
     const notice = { ...item, ...fields, payload: { ...payload, href: "https://evil.test",
       titleZh: zh[0], title: en[0], summaryZh: zh[1], summaryEn: en[1] } };
     assert.equal(notificationHref(notice), href);
     for (const [locale, [title, summary]] of [["zh-CN", zh], ["en", en]] as const) {
       assert.deepEqual(localizedNotice(notice, locale), { title, summary });
       assert.doesNotMatch(summary, /\$0\.00\b/);
+    }
+    if (fields.eventKind === "client_termination_settled" || fields.eventKind === "client_termination_claim") {
+      assert.equal(notificationAmount(notice), null);
     }
   }
 });

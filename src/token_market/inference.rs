@@ -620,6 +620,14 @@ async fn execute(
     };
     let request_error = |error| {
         if let AppError::Coded {
+            code: "model_temporarily_unavailable",
+            details,
+            ..
+        } = error
+        {
+            return availability_error(&model, details, zh);
+        }
+        if let AppError::Coded {
             code: "token_market_price_limit",
             ref details,
             ..
@@ -903,6 +911,14 @@ async fn execute(
                         &model,
                         deadline - now(),
                     );
+                    if let Some(slot) = &mut ticket
+                        && trace
+                            .borrow()
+                            .iter()
+                            .any(|x| x.state == "busy" && x.reason.as_deref() == Some("probing"))
+                    {
+                        slot.limit_probe_wait();
+                    }
                 }
             } else {
                 ticket = None;
@@ -1462,7 +1478,8 @@ async fn forward(
                     Some(http),
                 )
                 .await?;
-                return Err(inactive());
+                guard.settled();
+                return Err(order_error(&state.store, &a).await?);
             }
             relay(
                 state.store.clone(),
@@ -1479,12 +1496,14 @@ async fn forward(
                     Ok(data)=>data,
                     Err(_)=>{
                         interrupt(&state.store,&a,"invalid_response_body").await?;
-                        return Err(inactive())
+                        guard.settled();
+                        return Err(order_error(&state.store,&a).await?)
                     }
                 },
                 reason=stop(&state.store,&guard.token,&a.order,deadline)=>{
                     interrupt(&state.store,&a,reason).await?;
-                    return Err(inactive())
+                    guard.settled();
+                    return Err(order_error(&state.store,&a).await?)
                 }
             };
             let mut obs = delivery::Observer::new(a.offer.binding.api);
@@ -1492,18 +1511,17 @@ async fn forward(
             delivered(&state.store, &a, &obs, comparison).await?;
             guard.settled();
             if !readable {
-                let c = state.store.conn.lock().await;
-                return Err(with_recovery_tx(
-                    &c,
-                    &a,
-                    unavailable(&a.model, false),
-                    now(),
-                )?);
+                return Err(order_error(&state.store, &a).await?);
             }
             ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         };
         return Ok(response);
     }
+}
+
+async fn order_error(store: &crate::store::AppStore, a: &Attempt) -> Result<AppError> {
+    let c = store.conn.lock().await;
+    with_recovery_tx(&c, a, unavailable(&a.model, false), now())
 }
 
 // A replacement skips pools already used on this order. They can still
@@ -1525,13 +1543,35 @@ pub(super) fn with_recovery_tx(
     if details["reason"] == "busy" {
         return Ok(err);
     }
-    let hint:Option<i64>=c.query_row("SELECT min(retry_at_ms) FROM token_market_attempts WHERE order_id=?1 AND retry_at_ms>?2 AND retry_at_ms<9223372036854775807",params![a.order,ts],|r|r.get(0))?;
+    // Only the final attempt of a settled, unpaid order can promise no charge.
+    // A stop can race the response, and a transport failure can be ambiguous.
+    let (failed,hint,why):(bool,Option<i64>,Option<String>)=c.query_row(
+        "SELECT o.status IN ('failed','interrupted') AND o.settlement_seq IS NOT NULL
+           AND o.paid_units=0 AND o.cancel_ms IS NULL AND o.attempt_id=a.id AND o.reason IS a.result
+           AND a.effect IS 'model' AND a.result NOT IN ('model_capacity','model_throttled'),
+           h.retry_at_ms,h.result
+         FROM token_market_orders o JOIN token_market_attempts a ON a.order_id=o.id AND a.id=?2
+         LEFT JOIN token_market_attempts h ON h.order_id=o.id AND h.retry_at_ms>?3 AND h.retry_at_ms<9223372036854775807
+         WHERE o.id=?1 ORDER BY h.retry_at_ms LIMIT 1",
+        params![a.order,a.id,ts],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    if failed {
+        let mut details = json!({"reason":"seller_failed"});
+        if let Some(t) = hint {
+            details["retryAfterSeconds"] = json!(1 + (t - ts - 1) / 1000);
+        }
+        return Ok(availability_error(&a.model, details, false));
+    }
     if hint.is_some_and(|t| {
         details["retryAfterSeconds"]
             .as_i64()
             .is_none_or(|s| t - ts < s.saturating_mul(1000))
     }) {
-        return Ok(unavailable_until(&a.model, hint, ts));
+        return Ok(unavailable_until(
+            &a.model,
+            hint,
+            ts,
+            why.as_deref().is_some_and(limited),
+        ));
     }
     Ok(err)
 }
@@ -1714,8 +1754,8 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
         429 => verdict(Effect::Throttled, "model_throttled", false, after),
         400 | 413 | 422 => verdict(Effect::Neutral, "invalid_request", false, 0),
         403 | 404 | 409 => verdict(Effect::Suspect, "rejected", false, 0),
-        408 | 504 => verdict(Effect::Model, "upstream_timeout", false, 0),
-        500..=599 => verdict(Effect::Model, "upstream_error", false, 0),
+        408 | 504 => verdict(Effect::Model, "upstream_timeout", false, after),
+        500..=599 => verdict(Effect::Model, "upstream_error", false, after),
         _ => verdict(Effect::Suspect, "outcome_unknown", false, 0),
     }
 }
@@ -1869,6 +1909,11 @@ async fn delivered(
         }
         if c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000
             WHERE id=?1 AND attempt_id=?3 AND status='active'",params![a.order,ts,a.id])?==0{return Ok(())}
+        // A buffered answer yields here. Delivery wakes the queue under
+        // the same admission lock, so a waiter sees both changes together.
+        if a.recovering && obs.usable && obs.matches_execution(&a.model) {
+            scheduler::yield_probe(c, a)?;
+        }
         evidence::deliver(c, a, obs, ts)?;
         if let Err(error) = comparison.record_order(c, a, obs, ts) {
             tracing::warn!(%error,"order comparison unavailable");
@@ -1881,7 +1926,7 @@ async fn delivered(
 /// it. A buyer who hangs up holding the complete text still pays for it.
 fn relay(
     store: crate::store::AppStore,
-    a: Attempt,
+    mut a: Attempt,
     body: Body,
     guard: Running,
     deadline: i64,
@@ -1960,6 +2005,21 @@ fn relay(
                 break interrupt(&store, &a, "explicit_stop").await;
             }
             let grown = obs.answer() > answered;
+            if a.recovering
+                && grown
+                && obs.matches_execution(&a.model)
+                && (!obs.terminal_seen() || obs.evidence().is_ok())
+            {
+                a.recovering = false;
+                // Await this write directly, outside select. Autocommit and
+                // release the lock before waking a fresh admission.
+                let released = scheduler::yield_probe(&*store.conn.lock().await, &a);
+                match released {
+                    Ok(true) => queue::QUEUE.released(&a.model),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(error=%e,"market probe release deferred"),
+                }
+            }
             if !terminal_sent && obs.terminal_seen() {
                 let c = store.conn.lock().await;
                 match c.execute("UPDATE token_market_contracts SET candidate_ms=?2 WHERE order_id=?1 AND candidate_ms IS NULL AND stop_json IS NULL
@@ -2274,6 +2334,154 @@ pub(crate) mod tests {
             let _ = std::fs::remove_file(&state.config.database.path);
         }
         assert_eq!(observations[0], observations[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_first_answer_wakes_the_queue_and_a_later_stream_error_still_counts() {
+        use futures_util::FutureExt;
+        let state = market_state();
+        let store = &state.store;
+        let model = "stream-probe";
+        let a = {
+            let mut c = store.conn.lock().await;
+            *c = fixtures::memory(500);
+            fixtures::recovery_order(&c, model)
+        };
+        let offers = [a.offer.clone()];
+        let order = a.order.clone();
+        let admit = |c: &Connection| fixtures::queue_admit(c, model, &offers, now());
+        assert_eq!(
+            refusal_reason(&admit(&*store.conn.lock().await).unwrap_err()),
+            "market_busy"
+        );
+        let ticket = queue::QUEUE
+            .join(&Default::default(), "b", model, 90_000)
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
+        let input = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let mut stream = relay(
+            store.clone(),
+            a,
+            input,
+            Running::new(store, &order),
+            now() + 600_000,
+            usage_check::Input::new(&json!({})),
+        )
+        .into_body()
+        .into_data_stream();
+        for frame in [
+            ": keepalive\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"why\"}\n\n",
+        ] {
+            tx.send(Ok(Bytes::from_static(frame.as_bytes())))
+                .await
+                .unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap(), frame);
+            assert_eq!(ticket.wait().now_or_never(), None);
+        }
+        let text = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        );
+        tx.send(Ok(text.clone())).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), text);
+        assert_eq!(ticket.wait().now_or_never(), Some(true));
+        let next = admit(&*store.conn.lock().await).unwrap();
+        assert!(next.recovering);
+        tx.send(Ok(text.clone())).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), text);
+        assert_eq!(ticket.wait().now_or_never(), None);
+        drop(ticket);
+        tx.send(Err(std::io::Error::other("lost stream")))
+            .await
+            .unwrap();
+        assert!(stream.next().await.is_none());
+        let c = store.conn.lock().await;
+        let until = scheduler::load(&c, &offers[0], model, now()).unwrap().until;
+        assert!(until > now());
+        scheduler::finish_tx(
+            &c,
+            &next.id,
+            Effect::Success,
+            "completed",
+            Some(200),
+            0,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            scheduler::load(&c, &offers[0], model, now()).unwrap().until,
+            until
+        );
+        drop(c);
+        let _ = std::fs::remove_file(&state.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn a_buffered_probe_reopens_before_verification_and_settles_once() {
+        let state = market_state();
+        let store = &state.store;
+        let model = "buffered-probe";
+        let a = {
+            let mut c = store.conn.lock().await;
+            *c = fixtures::memory(500);
+            fixtures::recovery_order(&c, model)
+        };
+        let mut obs = delivery::Observer::default();
+        let data = json!({"status":"completed","model":model,"output":[{"type":"message","content":[{"text":"ok"}]}],
+           "usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":1000}});
+        assert!(obs.document(data.to_string().as_bytes()));
+        delivered(store, &a, &obs, usage_check::Input::new(&json!({})))
+            .await
+            .unwrap();
+        let c = store.conn.lock().await;
+        let next = fixtures::queue_admit(&c, model, std::slice::from_ref(&a.offer), now()).unwrap();
+        assert!(next.recovering);
+        fixtures::receipt(&c, &a, 1, 1000, now());
+        for _ in 0..2 {
+            atomic(&c, |c| evidence::settle(c, &a.order, now() + 300_001)).unwrap();
+        }
+        let state_after: (i64, i64) = c
+            .query_row(
+                "SELECT paid_units,
+            (SELECT count(*) FROM token_market_audit WHERE action='settle' AND subject=?1)
+            FROM token_market_orders WHERE id=?1",
+                params![a.order],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(state_after.0 > 0);
+        assert_eq!(state_after.1, 1);
+        scheduler::finish_tx(
+            &c,
+            &next.id,
+            Effect::Model,
+            "stream_error",
+            Some(200),
+            0,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            c.query_row(
+                "SELECT failures+suspects FROM token_market_circuits WHERE scope LIKE 'model/%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!scheduler::load(&c, &a.offer, model, now()).unwrap().busy);
+        billing::settle_tx(&c, &next.order, Outcome::Failed("stream_error"), now()).unwrap();
+        assert_eq!(
+            crate::market_wallet::wallet_snapshot_tx(&c, "b")
+                .unwrap()
+                .held_units,
+            0
+        );
+        drop(c);
+        let _ = std::fs::remove_file(&state.config.database.path);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2678,6 +2886,80 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn availability_messages_cover_all_protocols_and_keep_retry_headers() {
+        let config = crate::proxy::tests::proxy_test_config("availability");
+        for (details, zh, en) in [
+            (
+                json!({"reason":"seller_failed"}),
+                "卖家的上游服务出错了，这次没有收费。请重试。",
+                "The seller's upstream service failed. You weren't charged. Please try again.",
+            ),
+            (
+                json!({"reason":"busy","retryAfterSeconds":5}),
+                "m 的卖家现在都在忙，请过几秒再试。",
+                "All sellers of m are busy right now. Retry in a few seconds.",
+            ),
+            (
+                json!({"reason":"no_supply","retryAfterSeconds":3}),
+                "m 的卖家刚出过错，约 3 秒后恢复。",
+                "Sellers of m are recovering from an error. Try again in about 3 seconds.",
+            ),
+            (
+                json!({"reason":"no_supply","retryAfterSeconds":3,"limited":true}),
+                "m 的卖家暂时接不了单，约 3 秒后恢复。",
+                "Sellers of m can't take orders right now. Try again in about 3 seconds.",
+            ),
+            (
+                json!({"reason":"no_supply"}),
+                "目前没有卖家能提供 m。",
+                "No seller of m is available right now.",
+            ),
+        ] {
+            for (lang, expected) in [(None, en), (Some("zh-CN"), zh)] {
+                let language = lang.map(|v| v.parse().unwrap());
+                for path in [
+                    "/v1/responses",
+                    "/v1/messages",
+                    "/v1beta/models/m:generateContent",
+                ] {
+                    let err = availability_error(
+                        "m",
+                        details.clone(),
+                        crate::proxy::chinese(language.as_ref()),
+                    );
+                    let mut response = inference_error(&config, path, err);
+                    assert_eq!(response.status(), 503);
+                    assert_eq!(
+                        response.headers().get(header::RETRY_AFTER).map(|v| v
+                            .to_str()
+                            .unwrap()
+                            .parse::<i64>()
+                            .unwrap()),
+                        details["retryAfterSeconds"].as_i64()
+                    );
+                    if details["reason"] == "seller_failed" {
+                        keep_open::Order::new(Api::Responses, false, "tm_1", String::new())
+                            .add_headers(&mut response);
+                        assert_eq!(response.headers()["x-should-retry"], "false");
+                    } else {
+                        assert!(!response.headers().contains_key("x-should-retry"));
+                    }
+                    let body = payload(response).await;
+                    assert_eq!(body["code"], "model_temporarily_unavailable");
+                    assert_eq!(body["details"], details);
+                    assert_eq!(body["message"], expected);
+                    assert_eq!(body["error"]["message"], expected);
+                    match path {
+                        "/v1/messages" => assert_eq!(body["error"]["type"], "overloaded_error"),
+                        "/v1/responses" => assert_eq!(body["error"]["type"], "api_error"),
+                        _ => assert_eq!(body["error"]["status"], "UNAVAILABLE"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn protocol_errors_preserve_retry_advice_details_and_redaction() {
         let config = crate::proxy::tests::proxy_test_config("market-errors");
         let response = inference_error(
@@ -2692,7 +2974,7 @@ pub(crate) mod tests {
         let response = inference_error(
             &config,
             "/v1/messages",
-            unavailable_until("m", Some(4000), 1000),
+            unavailable_until("m", Some(4000), 1000, false),
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::RETRY_AFTER], "3");
@@ -2700,7 +2982,10 @@ pub(crate) mod tests {
         assert_eq!(json["error"]["type"], "overloaded_error");
         assert_eq!(json["code"], "model_temporarily_unavailable");
         assert_eq!(json["details"]["reason"], "no_supply");
-        assert_eq!(json["message"], "No seller of m is available right now.");
+        assert_eq!(
+            json["message"],
+            "Sellers of m are recovering from an error. Try again in about 3 seconds."
+        );
         assert_eq!(json["details"]["retryAfterSeconds"], 3);
         assert!(json["errorId"].is_string());
         let response = inference_error(&config, "/v1/responses", unavailable("m", true));
@@ -2803,6 +3088,17 @@ pub(crate) mod tests {
     async fn judge(r: Response, client: bool, sent: bool) -> (Effect, bool) {
         let v = classify(r, client, sent, now() + 2000).await;
         (v.effect, v.retry)
+    }
+
+    #[tokio::test]
+    async fn upstream_faults_keep_retry_after_without_authorizing_replay() {
+        for status in [408, 500, 503, 504] {
+            let mut r = reply(status, "", json!({}));
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, "90".parse().unwrap());
+            let v = classify(r, true, true, now() + 2000).await;
+            assert_eq!((v.effect, v.retry, v.after), (Effect::Model, false, 90));
+        }
     }
 
     #[tokio::test]

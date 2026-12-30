@@ -38,6 +38,14 @@ test("downtime payments have their own line with no extra fee", () => {
   assert.equal(zh.formula(item, units => roundWalletUnits(units, 2)), "+$0.10");
 });
 
+test("a Client downtime payment names the machine and is already credited", () => {
+  const item = { ...day.items[0], market: "client", kind: "platform_cover", label: "east",
+    state: "credited", pendingUnits: "0", unlockAt: null } as const;
+  assert.deepEqual(zh.headings(item), ["平台停机补给你", "east"]);
+  assert.deepEqual(en.headings(item), ["Platform downtime payment", "east"]);
+  assert.equal(en.state(item).tone, "success");
+});
+
 test("holds take precedence and only recorded credits show as credited", () => {
   assert.equal(zh.day(day).text, "1月2日 到账");
   assert.equal(en.day(day).text, "Arrives Jan 2");

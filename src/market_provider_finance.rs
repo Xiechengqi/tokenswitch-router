@@ -128,10 +128,20 @@ fn next_payout_tx(conn: &Connection, user: &str) -> Result<Option<NextPayout>, A
     .map_err(db_error("read next earning payout"))
 }
 
+// Like ordinary Client rent, group by the end of the service interval and
+// physical machine. A cover is already in the wallet and has no pending lot.
+const CLIENT_COVERS: &str = "SELECT date(s.ended_at) AS day,l.installation_id AS source_id,-w.signed_units AS amount
+    FROM market_journal_postings w JOIN market_journal_transactions j ON j.id=w.journal_id
+    JOIN market_platform_monthly_segments s ON s.id=j.source_id
+    JOIN market_platform_periods p ON p.id=s.period_id
+    JOIN market_platform_contracts c ON c.id=p.contract_id
+    LEFT JOIN online_client_leases l ON l.id=c.product_ref AND l.seller_id=?1
+    WHERE w.account_kind='wallet_available' AND w.subject_id=?1 AND c.provider_user_id=?1
+      AND c.product_kind='client_host' AND j.source_kind='monthly_segment' AND j.action='platform_cover'";
+
 fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError> {
     let summary = crate::market_finance::provider_summary_tx(conn, user)?;
-    // Only the read model includes Token and daily subscriptions. Their
-    // settlements have independent wallet and reconciliation evidence.
+    // Independent wallet credits belong only in the read model.
     let (gross, fees, market_pending, market_frozen, credited, sales): (
         i64,
         i64,
@@ -156,6 +166,7 @@ fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError
                   FROM share_daily_lots l JOIN share_daily_settlements d ON d.lot_id=l.id
                   WHERE l.provider_user_id=?1 AND d.payout!='none')
             UNION ALL SELECT amount,0,pending,restricted,credited FROM ({})
+            UNION ALL SELECT amount,0,0,0,amount FROM ({CLIENT_COVERS})
         )",
                 covers::INCOME
             ),
@@ -289,7 +300,7 @@ fn income_days_tx(
     // Pick the page before grouping or resolving display names. Token counters
     // already exclude refunds. Keep settlement_day independent of order start time.
     let mut stmt = conn.prepare(
-        &format!("WITH covers AS ({} AND ?4), token AS NOT MATERIALIZED (
+        &format!("WITH covers AS ({} AND ?4), client_covers AS ({CLIENT_COVERS} AND ?4), token AS NOT MATERIALIZED (
             SELECT date(settlement_day*86400,'unixepoch') AS day,*
             FROM token_market_daily
             WHERE audience='seller' AND subject=?1 AND (gross>0 OR first_sale_ms IS NOT NULL)
@@ -301,6 +312,7 @@ fn income_days_tx(
                 JOIN share_daily_settlements d ON d.lot_id=l.id
                 WHERE l.provider_user_id=?1 AND d.payout!='none'
                 UNION ALL SELECT day FROM covers
+                UNION ALL SELECT day FROM client_covers
                 UNION ALL SELECT day FROM token
             ) WHERE day<coalesce(?2,'9999-12-31') GROUP BY day ORDER BY day DESC LIMIT 30
         ), income AS (
@@ -316,6 +328,9 @@ fn income_days_tx(
             SELECT x.day,'share',s.share_id,'platform_cover',1,x.amount,0,0,x.credited,x.pending,x.restricted,x.unlock_at
             FROM covers x JOIN share_daily_subscriptions s ON s.id=x.subscription_id
             WHERE x.day IN (SELECT day FROM page_days)
+            UNION ALL
+            SELECT day,'client',source_id,'platform_cover',1,amount,0,0,amount,0,0,NULL
+            FROM client_covers WHERE day IN (SELECT day FROM page_days)
             UNION ALL
             SELECT day,'token',share_id,'token_order',requests,
                    gross,0,fee,credited,pending,disputed,
@@ -658,6 +673,37 @@ mod tests {
 
     const DAY_MS: i64 = 86_400_000;
     const DAILY_FEE: i64 = 432_000;
+
+    #[test]
+    fn client_cover_is_credited_income_for_the_seller_and_machine_only() {
+        let c = crate::test_support::database().unwrap();
+        let net = crate::market_platform_contracts::client_cover::tests::covered_hour(&c);
+        c.execute("UPDATE online_client_leases SET host_label='east'", [])
+            .unwrap();
+        let f = finance_tx(&c, "provider").unwrap();
+        assert!(f.has_finance_activity && f.next.is_none());
+        assert_eq!(
+            (f.summary.net_earned_units, f.summary.credited_units),
+            (net, net)
+        );
+        assert_eq!(
+            (f.summary.commission_units, f.summary.pending_units),
+            (0, 0)
+        );
+        let days = days_tx(&c, "provider", None).unwrap();
+        assert_eq!((days[0].client_units, days[0].credited_units), (net, net));
+        let line = &days[0].items[0];
+        assert_eq!(line.kind, "platform_cover");
+        assert_eq!(line.label.as_deref(), Some("east"));
+        assert_eq!(line.state, "credited");
+        assert_eq!((line.refunded_units, line.commission_units), (0, 0));
+        assert!(days_tx(&c, "buyer", None).unwrap().is_empty());
+        assert!(
+            income_days_tx(&c, "provider", None, false)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     fn day_text(day: i64) -> String {
         chrono::DateTime::from_timestamp(day * 86_400, 0)

@@ -181,10 +181,11 @@ export function ProviderFinancePanel() {
               <ul className="grid min-w-0 gap-3 border-t border-border bg-slate-50 p-3">
                 {day.items.map(item => {
                   const status = income.state(item);
+                  const [title, detail] = income.headings(item);
                   return <li key={`${item.kind}:${item.market}:${item.sourceId}`} className="grid min-w-0 gap-1 text-sm">
                     <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{item.label || item.sourceId || t("marketProviderFinance.unknownSource")}</span>
-                      <span className="text-xs text-slate-600">{income.source(item)}{item.count > 1 && ` × ${item.count}`}</span>
+                      <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{title}</span>
+                      <span className="min-w-0 text-xs text-slate-600 [overflow-wrap:anywhere]">{detail}{item.count > 1 && ` × ${item.count}`}</span>
                       <WalletBadge className="ml-auto min-w-0 whitespace-normal [overflow-wrap:anywhere]" tone={status.tone}>{status.text}</WalletBadge>
                       {BigInt(item.restrictedUnits) > 0n && <a href="#income-holds" className={linkClass}>{t("marketProviderFinance.viewReason")}</a>}
                     </div>

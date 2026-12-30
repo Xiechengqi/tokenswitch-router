@@ -5,6 +5,7 @@
 use crate::db::{Connection, OptionalExtension, params};
 use crate::error::AppError;
 use crate::market_finance::provider_summary_tx;
+use crate::market_platform_contracts::client_cover;
 use crate::market_wallet::reconcile_wallet_tx;
 use uuid::Uuid;
 
@@ -45,10 +46,19 @@ const SHARE_DAILY_ORPHAN_SQL: &str = "SELECT j.id FROM market_journal_transactio
         AND (j.action!='platform_cover' OR EXISTS(SELECT 1 FROM share_daily_covers x
             WHERE x.lot_id=s.lot_id AND x.day=s.day)))";
 
+const CLIENT_COVER_ORPHAN_SQL: &str = "SELECT j.id FROM market_journal_transactions j
+    WHERE j.source_kind='monthly_segment' AND j.action='platform_cover'
+      AND NOT EXISTS(SELECT 1 FROM market_platform_monthly_segments s
+          JOIN market_platform_periods p ON p.id=s.period_id
+          JOIN market_platform_service_evidence e ON e.id=s.source_id AND e.contract_id=p.contract_id
+          WHERE s.id=j.source_id AND e.source_kind='client_host_health' AND e.reason_code='platform_down')";
+
 const CRITICAL_CODES: &[&str] = &[
     "wallet_projection_mismatch",
     "provider_liability_mismatch",
     "period_unfulfilled_mismatch",
+    "client_cover_mismatch",
+    "client_cover_orphan_journal",
     "token_order_mismatch",
     "token_order_orphan_journal",
     "share_daily_mismatch",
@@ -169,6 +179,8 @@ const ACCOUNT_RULES: &[Rule] = {
     const RULES: &[Rule] = &[
         ("wallet_projection_mismatch", "", &[("c.object_id", User)]),
         ("provider_liability_mismatch", "", &[("c.object_id", Provider)]),
+        ("client_cover_mismatch", "JOIN market_platform_service_evidence e ON e.id=c.object_id
+            JOIN market_platform_contracts t ON t.id=e.contract_id", &[("t.provider_user_id", Both)]),
         ("credited_topup_missing_evidence", "JOIN market_topup_orders t ON t.id=c.object_id", &[("t.user_id", User)]),
         ("wallet_transfer_missing_evidence", "JOIN market_wallet_transfers t ON t.id=c.object_id", TRANSFERS),
         ("wallet_pending_transfer_mismatch", "JOIN market_wallet_pending_transfers t ON t.id=c.object_id", TRANSFERS),
@@ -255,6 +267,7 @@ fn person_cases_sql(role: Role) -> String {
 const CASES: &str = "market_finance_reconciliation_cases";
 const GLOBAL_CODES: &[&str] = &[
     "journal_unsealed",
+    "client_cover_orphan_journal",
     "token_order_orphan_journal",
     "share_daily_orphan_journal",
     "wallet_transfer_return_orphan_journal",
@@ -281,6 +294,9 @@ fn scope_checks(scope: FinanceScope<'_>) -> (String, Option<&str>) {
         }
         FinanceScope::Contract(id) => (
             "EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
+                JOIN market_platform_service_evidence e ON e.id=c.object_id
+                WHERE c.status='open' AND c.code='client_cover_mismatch' AND e.contract_id=?1)
+             OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
                 JOIN client_market_terminations t ON t.id=c.object_id
                 WHERE c.status='open' AND c.code='client_termination_evidence_mismatch' AND t.contract_id=?1)
              OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
@@ -597,6 +613,8 @@ fn critical_case_still_failed_tx(
         ("token_order_orphan_journal","journal")=>Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM market_journal_transactions j WHERE j.id=?1 AND j.source_kind='token_order'
         AND NOT EXISTS(SELECT 1 FROM token_market_orders o WHERE o.id=j.source_id))",params![object_id],|r|r.get(0))?),
         ("share_daily_mismatch","share_daily_lot")=>crate::share_daily::lot_mismatched_tx(conn,object_id),
+        ("client_cover_mismatch","service_evidence")=>client_cover::mismatch_tx(conn,object_id),
+        ("client_cover_orphan_journal","journal")=>Ok(conn.query_row(&format!("SELECT EXISTS({CLIENT_COVER_ORPHAN_SQL} AND j.id=?1)"),params![object_id],|r|r.get(0))?),
         ("share_daily_orphan_journal","journal")=>Ok(conn.query_row(&format!("SELECT EXISTS({SHARE_DAILY_ORPHAN_SQL} AND j.id=?1)"),params![object_id],|r|r.get(0))?),
         ("commission_orphan_journal", "journal") => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_journal_transactions j
@@ -1205,6 +1223,21 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
         opened += case_tx(conn, "period_unfulfilled_mismatch", "period", &id, now)?;
     }
 
+    // Older Client refunds have no platform attribution. Never infer a debt
+    // from missing historical probes, which are subject to retention.
+    for id in fair_ids_tx(
+        conn,
+        "client_covers",
+        "SELECT id FROM market_platform_service_evidence
+         WHERE source_kind='client_host_health' AND reason_code='platform_down'",
+        vec![],
+        now,
+    )? {
+        if client_cover::mismatch_tx(conn, &id)? {
+            opened += case_tx(conn, "client_cover_mismatch", "service_evidence", &id, now)?;
+        }
+    }
+
     for id in fair_ids_tx(
         conn,
         "share_addons",
@@ -1334,6 +1367,7 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
         ("SELECT id FROM market_journal_transactions j WHERE source_kind='token_order'
         AND NOT EXISTS(SELECT 1 FROM token_market_orders o WHERE o.id=j.source_id) LIMIT 100","token_order_orphan_journal","journal"),
         (SHARE_DAILY_ORPHAN_SQL, "share_daily_orphan_journal", "journal"),
+        (CLIENT_COVER_ORPHAN_SQL, "client_cover_orphan_journal", "journal"),
         ("SELECT id FROM market_journal_transactions j WHERE source_kind = 'earning_conversion'
              AND NOT EXISTS(SELECT 1 FROM market_earning_wallet_conversions c WHERE c.journal_id = j.id) LIMIT 100",
             "earning_conversion_orphan_journal", "journal"),
@@ -1467,6 +1501,94 @@ mod tests {
     const AT: &str = "2026-12-29T00:00:00Z";
 
     #[test]
+    fn client_cover_audit_rejects_missing_duplicate_wrong_amount_and_wrong_recipient() {
+        let c = crate::test_support::database().unwrap();
+        crate::market_platform_contracts::client_cover::tests::covered_hour(&c);
+        let evidence: String = c
+            .query_row(
+                "SELECT id FROM market_platform_service_evidence
+            WHERE reason_code='platform_down'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let failed = |db: &Connection| {
+            critical_case_still_failed_tx(
+                db,
+                "client_cover_mismatch",
+                "service_evidence",
+                &evidence,
+            )
+            .unwrap()
+        };
+        assert!(!failed(&c));
+        for damage in [
+            "DROP TRIGGER trg_market_journal_seals_no_delete;
+             DROP TRIGGER trg_market_journal_postings_no_delete;
+             DROP TRIGGER trg_market_journal_transactions_no_delete;
+             DELETE FROM market_journal_seals WHERE journal_id IN (SELECT id FROM market_journal_transactions WHERE action='platform_cover');
+             DELETE FROM market_journal_postings WHERE journal_id IN (SELECT id FROM market_journal_transactions WHERE action='platform_cover');
+             DELETE FROM market_journal_transactions WHERE action='platform_cover';",
+            "DROP TRIGGER trg_market_journal_postings_no_update;
+             UPDATE market_journal_postings SET signed_units=2*signed_units
+             WHERE journal_id IN (SELECT id FROM market_journal_transactions WHERE action='platform_cover');",
+            "DROP TRIGGER trg_market_journal_postings_no_update;
+             UPDATE market_journal_postings SET subject_id='other' WHERE subject_id='provider' AND account_kind='wallet_available';",
+            // Simulate a broken unique index without changing the real schema.
+            "CREATE TEMP VIEW market_journal_transactions AS SELECT * FROM main.market_journal_transactions
+             UNION ALL SELECT * FROM main.market_journal_transactions WHERE action='platform_cover';",
+        ] {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            tx.execute_batch(damage).unwrap();
+            audit_finance_tx(&tx,AT).unwrap();
+            assert!(failed(&tx));
+            let case: String = tx.query_row("SELECT id FROM market_finance_reconciliation_cases
+                WHERE code='client_cover_mismatch' AND object_id=?1 AND status='open'",params![evidence],|r|r.get(0)).unwrap();
+            assert!(resolve_case_tx(&tx,&case,"owner","checked",AT).is_err());
+        }
+    }
+
+    #[test]
+    fn old_client_refunds_need_no_cover_but_an_unearned_cover_is_an_orphan() {
+        let c = crate::test_support::database().unwrap();
+        let id = crate::market_platform_contracts::tests::client_monthly_fixture(
+            &c,
+            "2026-01-01T00:00:00+00:00",
+            0,
+        );
+        crate::market_platform_contracts::settle_client_termination_tail_tx(
+            &c,
+            &id,
+            "2026-01-01T01:00:00+00:00",
+        )
+        .unwrap();
+        audit_finance_tx(&c, AT).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM market_finance_reconciliation_cases WHERE code LIKE 'client_cover_%'",
+            [],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let segment: String = c
+            .query_row("SELECT id FROM market_platform_monthly_segments", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let j = crate::market_wallet::credit_client_cover_tx(&c, "provider", 123, &segment, AT)
+            .unwrap();
+        audit_finance_tx(&c, AT).unwrap();
+        assert!(
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases
+            WHERE code='client_cover_orphan_journal' AND object_id=?1)",
+                params![j.id],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert!(
+            critical_case_still_failed_tx(&c, "client_cover_orphan_journal", "journal", &j.id)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn case_people_match_the_two_write_scopes_for_every_critical_code() {
         let c = crate::test_support::database().unwrap();
         // Isolate the join keys from the unrelated payment evidence and
@@ -1489,6 +1611,7 @@ mod tests {
             CREATE TEMP VIEW share_daily_pool_members AS SELECT 'pool' id,'pool' pool_id,'a' buyer_user_id;
             CREATE TEMP VIEW share_daily_pools AS SELECT 'pool' id,'r' provider_user_id;
             CREATE TEMP VIEW market_platform_contracts AS SELECT * FROM share_daily_lots;
+            CREATE TEMP VIEW market_platform_service_evidence AS SELECT 'b' id,'b' contract_id;
             CREATE TEMP VIEW share_addon_orders AS SELECT 'b' id,'b' contract_id;
             CREATE TEMP VIEW client_market_terminations AS SELECT *, 'c' contract_id FROM share_daily_lots;
             CREATE TEMP VIEW share_market_terminations AS SELECT *, 'c' contract_id FROM share_daily_lots;
@@ -1511,7 +1634,7 @@ mod tests {
                 "voucher_batch_mismatch" => ("s", ""),
                 "provider_liability_mismatch" => ("", "b"),
                 "commission_evidence_mismatch" => ("", "s"),
-                "earning_conversion_allocation_mismatch" => ("s", "s"),
+                "client_cover_mismatch" | "earning_conversion_allocation_mismatch" => ("s", "s"),
                 "share_daily_mismatch" if object == "pool" => ("ar", "ar"),
                 "share_daily_mismatch"
                 | "token_order_mismatch"

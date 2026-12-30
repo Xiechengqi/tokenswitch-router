@@ -2,7 +2,7 @@ use super::*;
 use crate::market_notifications::enqueue_user_notification_tx;
 
 pub(crate) const ESCALATION_MINUTES: i64 = 24 * 60;
-pub(super) const REVERSAL_DAYS: i64 = 180;
+pub(super) const REVERSAL_DAYS: i64 = 365;
 const REMINDER_MINUTES: i64 = 20 * 60;
 const OVERDUE_KEY: &str = "voucher:overdue:";
 const REMINDER_KEY: &str = "voucher:reminder:";
@@ -670,7 +670,7 @@ pub(super) fn act(
             if now < delivered || now >= delivered + Duration::days(REVERSAL_DAYS) {
                 return Err(AppError::coded_conflict(
                     "VOUCHER_REVERSAL_WINDOW",
-                    "Report a payment reversal within 180 days of delivery",
+                    "Report a payment reversal within 365 days of delivery",
                     json!({}),
                 ));
             }

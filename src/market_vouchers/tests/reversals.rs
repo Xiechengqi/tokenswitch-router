@@ -63,7 +63,7 @@ fn todo(c: &Connection, user: &str) -> Value {
 }
 
 #[test]
-fn seller_reports_once_before_day_180_even_when_two_connections_race() {
+fn seller_reports_once_before_day_365_even_when_two_connections_race() {
     let (c, s, b) = fixture(1000);
     let h = actor(&c, "handler");
     trust::set_dispute_handler_tx(&c, "owner", &h.email, 0, true, AT).unwrap();
@@ -82,7 +82,7 @@ fn seller_reports_once_before_day_180_even_when_two_connections_race() {
     assert!(step(&c, &s, &id, 2, Reversed, 0).is_err());
     step(&c, &s, &id, 2, Deliver, 5).unwrap();
     let before = snapshot(&c, &s, &b, &id);
-    let end = 5 + 180 * 1440;
+    let end = 5 + orders::REVERSAL_DAYS * 1440;
     assert!(!read::handler_can_read(&c, "handler", &id).unwrap());
     for a in [&s, &b] {
         let detail = view(&c, a, "order", &id, &at(6)).unwrap();
