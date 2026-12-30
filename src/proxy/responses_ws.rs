@@ -946,6 +946,31 @@ mod tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn responses_ws_reads_one_complete_terminal_after_an_upstream_reset() {
+        let upstream = futures_util::stream::iter([
+            Ok(Bytes::from_static(b"data: {\"type\":\"response.created\",\"sequence_number\":2,\"response\":{\"id\":\"resp_a\",\"model\":\"snapshot\",\"created_at\":123}}\n\n")),
+            Err(std::io::Error::other("private")),
+        ]);
+        let mut stream =
+            crate::proxy::tests::responses_body(upstream, "requested").into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(!frame(&first).unwrap().unwrap().1);
+        let failed = stream.next().await.unwrap().unwrap();
+        let (data, terminal, kind, id) = frame(&failed).unwrap().unwrap();
+        assert!(terminal && id.is_none());
+        assert_eq!(kind, "response.failed");
+        let v: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(v["sequence_number"], 3);
+        let r = &v["response"];
+        assert_eq!(r["id"], "resp_a");
+        assert_eq!(r["created_at"], 123);
+        assert_eq!(r["model"], "snapshot");
+        assert_eq!(r["output"], json!([]));
+        assert_eq!(r["error"]["code"], "router_upstream_stream_failed");
+        assert!(stream.next().await.is_none());
+    }
+
     #[test]
     fn sse_events_preserve_multiline_data_and_terminal_state() {
         assert!(frame(b": ping").unwrap().is_none());
