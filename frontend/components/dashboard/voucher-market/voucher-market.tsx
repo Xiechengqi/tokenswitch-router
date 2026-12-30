@@ -14,6 +14,7 @@
 import { MoneyError } from "@/components/wallet/money-error";
 import { FinanceHoldNotice } from "@/components/market/market-wallet-balance-provider";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
+import { AccountNotice } from "@/components/market/account-notice";
 import { SellerSteps } from "@/components/market/seller-steps";
 import type { SegmentedControlItem } from "@/components/common/segmented-control";
 import { publicPages } from "@/lib/public-pages";
@@ -265,16 +266,7 @@ function SignedOutMarket({
     <>
       {header}
       {/* Order and card links from emails land here before sign-in. */}
-      {wanted !== "shop" ? (
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-700">
-          <span>
-            {t("Sign in to see your orders and cards.", "登录后即可查看你的订单和卡密。")}
-          </span>
-          <Button size="sm" variant="primary" className="h-9" onPress={signIn}>
-            {t("Sign in", "登录")}
-          </Button>
-        </div>
-      ) : null}
+      {!checking && wanted !== "shop" ? <AccountNotice signIn="cards" /> : null}
       <VoucherShop authed={false} work={work} onOrdered={() => {}} />
     </>
   );

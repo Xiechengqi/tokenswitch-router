@@ -33,7 +33,7 @@ import { ClientEgressLine, useBilledTime } from "./online-shop";
 import { ClientAiReachStatus } from "./client-ai-reach";
 
 export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onForbidden, beforeChat }: {
-  id: string; refreshKey: string; onChanged: () => void; onTerminationOpen: (id: string) => void; onForbidden: () => void;
+  id: string; refreshKey: string; onChanged: () => void; onTerminationOpen: (id: string) => void; onForbidden: (error: ApiError) => void;
   beforeChat?: () => void;
 }) {
   const { locale, t } = useLocaleText();
@@ -64,7 +64,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
     } catch (cause) {
       if (controller.signal.aborted) return;
       setError(true);
-      if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403 || cause.status === 404)) { setDetail(null); onForbidden(); }
+      if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403 || cause.status === 404)) { setDetail(null); onForbidden(cause); }
     } finally { if (request.current === controller) { request.current = null; setBusy(false); } }
   }, [id, onForbidden]);
   React.useEffect(() => { void load("refresh"); return () => request.current?.abort(); }, [load, refreshKey]);

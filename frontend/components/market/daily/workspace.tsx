@@ -3,6 +3,8 @@
 import * as React from "react";
 import { Alert } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { AccountNotice } from "../account-notice";
+import { linkedItem, signInTarget, useMissing } from "../personal-link";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { publicPages } from "@/lib/public-pages";
 import { getShareMarketOwnedListings, getShareMarketSubscriptions } from "@/lib/api";
@@ -79,6 +81,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     buy(undefined);
   };
   const focus = query.get("daily") ?? "";
+  const subscription = linkedItem(focus, mine);
+  const missingSubscription = useMissing(focus, subscription === undefined ? undefined : subscription === null);
   const running = mine.data?.items.filter((s) => s.status !== "ended" && s.status !== "closing").length;
   const items: { id: View; label: React.ReactNode; ariaLabel: string }[] = [{ id: "catalog", label: w("选购", "Shop"), ariaLabel: w("选购", "Shop") }];
   const waiting = pools.data?.items.filter(runningPool).length;
@@ -98,7 +102,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   items.push({ id: "selling", label: w("挂售", "Sell"), ariaLabel: w("挂售", "Sell") });
   if (owner) items.push({ id: "manage", label: w("管理", "Manage"), ariaLabel: w("管理", "Manage") });
   const requested = viewOf(query);
-  const view = items.find((item) => item.id === requested)?.id ?? "catalog";
+  const signInFor = !authed && signInTarget("share", query);
+  const view = signInFor ? "catalog" : items.find((item) => item.id === requested)?.id ?? "catalog";
   const { linked, gone } = target;
 
   React.useEffect(() => {
@@ -186,8 +191,9 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         view={view}
         items={items}
         show={(next) => next !== view && show(next)}
-        signIn={authed || view === "selling" ? undefined : w("登录后购买或挂售", "Sign in to buy or sell")}
+        signIn={authed || signInFor || view === "selling" ? undefined : w("登录后购买或挂售", "Sign in to buy or sell")}
       />
+      {!authLoading && signInFor && <AccountNotice signIn={signInFor} />}
       {catalog.data && !selling ? (
         <Alert status="warning">
           {w("销售还没有开启，这些页面目前只有管理员能看到。其他人看到的还是原来的 Share 市场。", "Sales are off: only administrators see these pages. Everyone else sees the seat market.")}
@@ -241,6 +247,12 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         />
       ) : view === "mine" ? (
         <>
+          {missingSubscription && (
+            <AccountNotice missing={w(
+              "当前账号里没找到这份订阅，它可能属于你的另一个账号。",
+              "This subscription isn't in the current account. It may belong to another account of yours.",
+            )} />
+          )}
           <LazySubscriptions
             summary={mine.data?.renewalSummary}
             loading={mine.loading}

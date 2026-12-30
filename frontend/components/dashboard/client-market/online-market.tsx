@@ -17,6 +17,8 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { ClientTerminationDialog as ClientTerminationDialogComponent } from "@/components/market/client-termination-dialog";
 import { useClientTerminationWorkspace } from "@/components/market/use-client-termination-workspace";
 import { MarketHeader } from "@/components/market/market-header";
+import type { AccountNotice as AccountNoticeComponent } from "@/components/market/account-notice";
+import { signInTarget } from "@/components/market/personal-link";
 import { useWords } from "@/components/market/token/common";
 import { publicPages } from "@/lib/public-pages";
 import { ApiError } from "@/lib/api";
@@ -40,9 +42,11 @@ import type { SellerWorkspace as SellerWorkspaceComponent } from "./seller-works
 import { ShopCatalog } from "./shop-catalog";
 
 type TerminationProps = React.ComponentProps<typeof ClientTerminationDialogComponent>;
+type AccountNoticeProps = React.ComponentProps<typeof AccountNoticeComponent>;
 type AuditProps = React.ComponentProps<typeof ClientRentalAuditPanelComponent>;
 type SellerProps = React.ComponentProps<typeof SellerWorkspaceComponent>;
 const [LazyTerminationDialog] = lazyModule<TerminationProps>(async () => (await import("@/components/market/client-termination-dialog")).ClientTerminationDialog);
+const [LazyAccountNotice] = lazyModule<AccountNoticeProps>(async () => (await import("@/components/market/account-notice")).AccountNotice, { quiet: true });
 const [LazyRentalAuditPanel] = lazyModule<AuditProps>(async () => (await import("./rental-audit-panel")).ClientRentalAuditPanel);
 const [LazySellerWorkspace] = lazyModule<SellerProps>(async () => (await import("./seller-workspace")).SellerWorkspace, { regions: ["clients"] });
 
@@ -51,10 +55,9 @@ const LISTING_POLL_MS = 15_000;
 
 type SellerInventory = { listings: OnlineListing[]; items: OnlineSellerItem[] };
 
-function ClientMarketHeader({ authed, checking, canManage, view, show }: {
+function ClientMarketHeader({ authed, hideSignIn, canManage, view, show }: {
   authed: boolean;
-  /** The session is still being read, so nobody is offered to sign in yet. */
-  checking?: boolean;
+  hideSignIn?: boolean;
   canManage?: boolean;
   view: ClientMarketWorkspace;
   show: (view: ClientMarketWorkspace) => void;
@@ -79,7 +82,7 @@ function ClientMarketHeader({ authed, checking, canManage, view, show }: {
         ...(canManage ? [{ id: "manage" as const, label: t("market.tab.manage") }] : []),
       ]}
       show={(next) => next !== view && show(next)}
-      signIn={authed || checking || view === "selling" ? undefined : w("登录后租用或挂售", "Sign in to rent or sell")}
+      signIn={authed || hideSignIn || view === "selling" ? undefined : w("登录后租用或挂售", "Sign in to rent or sell")}
     />
   );
 }
@@ -100,7 +103,7 @@ export function OnlineClientMarket() {
   }, [actor, loading, pageActor]);
   if (loading || !hydrated || pageActor !== actor) return (
     <ClientMarketHeader
-      checking
+      hideSignIn
       authed={false}
       view={clientMarketWorkspaceFromQuery(opening.get("view"), opening.get("tab"))}
       show={() => {}}
@@ -162,7 +165,8 @@ function OnlineMarketView({
 
   const explicitBrowse = ["provider", "focus", "country", "continent", "q", "rentable"].some(key => params.has(key));
   const explicitDestination = explicitBrowse || ["view", "scope", "tab", "add", "installation", "terminationId"].some(key => params.has(key));
-  const requested = explicitDestination
+  const signInFor = !authenticated && signInTarget("client", params);
+  const requested = signInFor ? "catalog" : explicitDestination
     ? clientMarketWorkspaceFromQuery(params.get("view"), params.get("tab"))
     : rememberedWorkspace ?? "catalog";
   const view = requested === "manage" && !canAudit ? "catalog" : requested;
@@ -261,7 +265,7 @@ function OnlineMarketView({
     rememberWorkspace(next);
     updateSearch((search) => {
       search.set("view", next);
-      for (const key of ["tab", "provider", "focus", "add", "installation", "recordId", "section", "scope"]) search.delete(key);
+      for (const key of ["tab", "provider", "focus", "add", "installation", "recordId", "section", "scope", "terminationId"]) search.delete(key);
     });
   }
 
@@ -316,20 +320,12 @@ function OnlineMarketView({
     .map(listing => checkout.requestedAccess.has(listing.installationId)
       ? { ...listing, buyerAction: "request_access" as const, buyerBlockReason: "approval_pending" as const }
       : listing);
-  const header = <ClientMarketHeader authed={authenticated} canManage={canAudit} view={view} show={selectWorkspace} />;
   const viewError = loadError?.view === view ? loadError.message : "";
 
-  if (view === "catalog" && !authenticated && params.get("scope") === "mine") return (
-    <>
-      {header}
-      <p role="status" className="rounded-md border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-600">
-        {t("clientMarket.mine.signIn")}
-      </p>
-    </>
-  );
   return (
     <section className="grid min-w-0 gap-5" aria-label={t("online.supply")}>
-      {header}
+      <ClientMarketHeader authed={authenticated} hideSignIn={!!signInFor} canManage={canAudit} view={view} show={selectWorkspace} />
+      {signInFor && <LazyAccountNotice signIn={signInFor} />}
       {view !== "manage" ? checkout.pendingBanner : null}
       {viewError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">

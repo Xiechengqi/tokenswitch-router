@@ -6,6 +6,7 @@ import { endReasonText } from "@/components/dashboard/client-market/host-utils";
 import { useAuth } from "@/components/auth/auth-provider";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ApiError } from "@/lib/api";
 import { WALLET_INPUT } from "./wallet-primitives";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { financeDeskHref } from "@/lib/finance-navigation";
@@ -50,6 +51,7 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
   const [busy, setBusy] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
+  const [unavailable, setUnavailable] = React.useState(false);
   const [saved, setSaved] = React.useState(false);
   const [reviewRequired, setReviewRequired] = React.useState(false);
   const [receivedAt, setReceivedAt] = React.useState(Date.now());
@@ -63,6 +65,12 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
   const actionRef = React.useRef(action); actionRef.current = action;
   const callbacks = React.useRef({ onChanged, onClose }); callbacks.current = { onChanged, onClose };
 
+  const readFailed = React.useCallback((cause: unknown) => {
+    const denied = cause instanceof ApiError && (cause.status === 403 || cause.status === 404);
+    if (denied) setDetail(null);
+    setUnavailable(denied);
+    setError(denied ? "" : cause instanceof Error ? cause.message : String(cause));
+  }, []);
   const load = React.useCallback(async (silent = false, preserveError = false) => {
     if (busyRef.current) return;
     requestRef.current?.abort();
@@ -79,19 +87,20 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
         const seen = new Set(value.events.map(event => event.id));
         return { ...value, events: [...value.events, ...previous.events.filter(event => !seen.has(event.id))], eventsNextCursor: previous.eventsNextCursor };
       });
+      setUnavailable(false);
       setReceivedAt(Date.now()); if (!preserveError) setError("");
       if (!silent) setReviewRequired(false);
       setRole(previous => previous && value.permissions[previous] ? previous
         : (value.attention === "owner_decision" || value.attention === "finance_review") && value.permissions.owner ? "owner"
         : value.permissions.provider ? "provider" : value.permissions.buyer ? "buyer" : "owner");
     } catch (cause) {
-      if (mounted.current && !controller.signal.aborted && read === sequence.current) setError(cause instanceof Error ? cause.message : String(cause));
+      if (mounted.current && !controller.signal.aborted && read === sequence.current) readFailed(cause);
     } finally {
       if (mounted.current && read === sequence.current) setLoading(false);
     }
-  }, [historyId]);
+  }, [historyId, readFailed]);
   React.useEffect(() => {
-    mounted.current = true; setDetail(null); setError(""); void load();
+    mounted.current = true; setDetail(null); setUnavailable(false); setError(""); void load();
     const timer = window.setInterval(() => {
       setClock(Date.now());
       if (document.visibilityState === "visible" && !actionRef.current && !busyRef.current) void load(true);
@@ -151,7 +160,7 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
           return { ...previous, events: [...previous.events, ...next.events.filter(event => !seen.has(event.id))], eventsNextCursor: next.eventsNextCursor };
         });
       }
-    } catch (cause) { if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause)); }
+    } catch (cause) { if (mounted.current) readFailed(cause); }
     finally { busyRef.current = false; if (mounted.current) setBusy(false); }
   };
 
@@ -202,9 +211,15 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
           {!action && (current.permissions.provider || current.permissions.owner) ? <details className="min-w-0 text-xs" open={hostHistoryOpen} onToggle={event => setHostHistoryOpen(event.currentTarget.open)}><summary className="min-h-9 cursor-pointer py-2 font-medium">{t("clientTermination.hostHistory")}</summary>{hostHistoryOpen ? <ClientTerminationWorkList hostId={current.hostId} excludeId={current.id} revision={current.version} onOpen={next => { if (!busyRef.current) { setHistoryId(next); setAction(null); setSaved(false); setHostHistoryOpen(false); } }} /> : null}</details> : null}
         </> : null}
         {saved ? <p role="status" className="text-sm text-success">{t("clientTermination.saved")}</p> : null}
-        {error ? <p role="alert" className="break-words text-sm text-danger">{error}</p> : null}
+        {unavailable ? <p role="alert" className="text-sm text-slate-700">{locale === "zh-CN"
+          ? "当前账号看不到这次退租，它可能属于你的另一个账号。"
+          : "The current account can't see this settlement. It may belong to another account of yours."}</p>
+          : error ? <p role="alert" className="break-words text-sm text-danger">{error}</p> : null}
       </Modal.Body>
-      <Modal.Footer><Button variant="ghost" className="whitespace-nowrap" isDisabled={busy || loading} onPress={() => void load()}>{t("common.reload")}</Button><Button variant="secondary" isDisabled={busy} onPress={close}>{t("common.close")}</Button></Modal.Footer>
+      <Modal.Footer>
+        {!unavailable && <Button variant="ghost" className="whitespace-nowrap" isDisabled={busy || loading} onPress={() => void load()}>{t("common.reload")}</Button>}
+        <Button variant="secondary" isDisabled={busy} onPress={close}>{t("common.close")}</Button>
+      </Modal.Footer>
     </Modal.Dialog></Modal.Container>
   </Modal.Backdrop>;
 }

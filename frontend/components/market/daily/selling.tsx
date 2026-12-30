@@ -2,6 +2,8 @@
 import { LimitLine } from "./limits";
 import { MaintenancePanel } from "@/components/market/maintenance";
 import { SellerClaims, type ClaimFeed } from "../claims";
+import { AccountNotice } from "../account-notice";
+import { loaded, useMissing } from "../personal-link";
 
 import * as React from "react";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
@@ -216,17 +218,20 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const target = visible.find((offer) => offer.shareId === focus && !buyer && offer.ending)
     ?? visible.find((offer) => offer.shareId === focus);
   const gone = !!(offers.data && focus && buyer && !target);
+  const missingListing = useMissing(JSON.stringify([focus, buyer]), loaded(offers, shares) ? gone : undefined);
   const firstEarned = visible.find((offer) => BigInt(offer.escrowUnits) > 0n || BigInt(offer.creditedUnits) > 0n);
   const form = !!shares.data && !!free.length && !!offers.data && (gone ? adding : (adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
-      {gone && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700">
-          <p role="status">{w("这个挂售已下架。", "This listing has been taken down.")}</p>
+      {missingListing && (
+        <AccountNotice missing={w(
+          "当前账号里没找到这个挂售，可能已下架，也可能属于你的另一个账号。",
+          "This listing isn't in the current account. It may be taken down or belong to another account of yours.",
+        )}>
           {!open.length && !!free.length && !form && (
-            <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售 Share", "Sell a Share")}</Button>
+            <Button size="sm" variant="outline" className="h-9 focus-visible:outline-offset-[-2px]" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售 Share", "Sell a Share")}</Button>
           )}
-        </div>
+        </AccountNotice>
       )}
       {offers.data?.sellerRecord && <SellerPreview record={offers.data.sellerRecord} />}
       {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
