@@ -941,7 +941,7 @@ pub fn router(state: ServerState) -> Router {
 
 async fn ip_blacklist_middleware(
     State(state): State<ServerState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     // Registered Axum routes otherwise also match user-controlled Share hosts.
@@ -964,6 +964,19 @@ async fn ip_blacklist_middleware(
     }
     let is_user_model_api =
         is_user_model_api_host(request_host(&req).as_str(), &state.config.tunnel_domain);
+    if !is_user_model_api
+        && let Some(corrected) = crate::proxy::base_path::corrected(req.uri().path())
+        && crate::proxy::is_direct_share_host(&state, &request_host(&req)).await
+        && let Some(uri) = crate::proxy::base_path::rewritten_uri(req.uri(), corrected)
+    {
+        // This runs before authentication, so limit each logged path to 80 characters.
+        tracing::info!(
+            original_path = %format_args!("{:.80}", req.uri().path()),
+            new_path = %format_args!("{:.80}", uri.path()),
+            "corrected direct share base path"
+        );
+        *req.uri_mut() = uri;
+    }
     let is_direct_share_model_api = !is_user_model_api
         && is_direct_share_model_api_request(
             &state,

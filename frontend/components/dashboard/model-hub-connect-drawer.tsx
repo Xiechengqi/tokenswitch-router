@@ -91,7 +91,7 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
             </label> : null}
             {block(snippet.code)}
             {snippet.notes.length ? <ul className="grid gap-1 text-xs text-slate-500">{snippet.notes.map(note =>
-              <li key={note} className={cn((note === "noVersion" || note === "noVersionPi") && "text-amber-700")}>{t(NOTE_KEYS[note])}</li>)}</ul> : null}
+              <li key={note}>{t(NOTE_KEYS[note])}</li>)}</ul> : null}
             {snippet.code.includes(AGENT_ACCESS_API_KEY_ENV) ? <><p>{t("gateway.connect.env")}</p>{block(`export ${AGENT_ACCESS_API_KEY_ENV}="${AGENT_ACCESS_API_KEY_PLACEHOLDER}"`)}</>
               : snippet.code.includes(AGENT_ACCESS_API_KEY_PLACEHOLDER) ? null : <><p>{t("gateway.connect.keyField")}</p>{block(AGENT_ACCESS_API_KEY_PLACEHOLDER)}</>}
           </> : null}

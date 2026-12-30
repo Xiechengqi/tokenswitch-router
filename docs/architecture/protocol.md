@@ -1206,13 +1206,15 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 - Claude 返回 `data[].id/type/display_name/created_at`、`first_id`、`last_id` 和 `has_more=false`，同时提供 OpenAI 的 `object` 和 `owned_by`。Gemini 返回 `models[].name`（`models/<id>`）、`displayName`、`supportedGenerationMethods`，已知上限时带 `inputTokenLimit` 和 `outputTokenLimit`。Codex 的 OpenAI 列表保留原字段并补齐 `owned_by`、`created`。带版本号的 Codex 清单保持原格式。`/v1/models?app=claude` 和 `?app=gemini` 在没有上述请求头时也返回 OpenAI 列表，没有任何提示、按唯一接口选中 Gemini 时同样如此。
 - `limit`、`before_id` 和 `pageSize` 不截断列表。首次返回全部可见模型，带 `after_id` 或 `pageToken` 时返回空列表，不发下一页令牌。未知参数忽略。在列表地址后追加 `/<id>` 可读单个对象，ID 按 UTF-8 百分号解码，允许 `/` 和 `%2F`。带 `:action` 的路径仍走原有动作处理。不存在、被屏蔽或不符合过滤规则的模型均返回对应协议的 `404 model_not_found`。
 
-**工具里的地址**可以填 `https://api.<域名>`。工具不会自己加 `/v1` 时，填 `https://api.<域名>/v1`。只有统一入口会在识别 Agent 前改正路径。网关只改一次，结果必须能唯一对应上表中的端点。
+**工具里的地址**可以填 `https://api.<域名>` 或 Share 的直连地址。工具不会自己加 `/v1` 时，在相应地址后补 `/v1`。统一入口和 Share 直连都会在识别 Agent 前改正路径。路径只改一次，结果必须能唯一对应上表中的端点。Share 直连先确认主机属于 Share；已经是标准路径时不多做查询。
 
 - 少写一个 `/v1` 时补上，多写一个时去掉。例如，`/messages` 和 `/v1/v1/messages` 都按 `/v1/messages` 处理。
 - Gemini 的 `/v1/v1beta/models/…` 和 `/v1beta/v1beta/models/…` 都改成 `/v1beta/models/…`。`/models/<模型>:<动作>` 补上 `/v1beta`，模型列表和单个模型的 `/models`、`/models/<模型>` 补上 `/v1`。
 - 端点名前重复的斜杠合并成一个，例如 `//v1/messages` 和 `/v1//messages`。模型名中的斜杠、百分号编码和查询参数原样保留。
 
-上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。地址写法不影响 Agent 识别、选层、鉴权或计费。像 `/v1/v1/v1/messages`、`/anthropic/v1/messages` 这样的路径仍返回 404，不转发，也不写入请求记录。
+上述表格是穷举白名单，不是示例或前缀匹配规则。即使某条路径可在 Share 直连入口使用，只要没有列在这里，也不能经统一 Host 转发。地址写法不影响 Agent 识别、选层、鉴权或计费。像 `/v1/v1/v1/messages`、`/anthropic/v1/messages` 这样的路径在统一入口仍返回 404，不转发，也不写入请求记录。
+
+Share 直连改正不了且不属于直连白名单的路径不转发。GET 和 HEAD 仍返回原来的 404 `non-api-path`。其他方法返回 404 JSON，错误代码 `user_model_route_path_unsupported`，`details.path` 是请求路径。提示说明地址填 `https://<Share 主机>`；工具不会自己加 `/v1` 时，填 `https://<Share 主机>/v1`。`/anthropic/v1/messages` 在直连上也按这个规则返回 404。`/v1/v1/v1/messages`、`/v1/embeddings` 这类以 `/v1/` 开头但认不出接口的路径，仍返回 403。
 
 白名单只收录 Client 已支持、网关能从请求中确定模型名的推理接口和辅助接口。网关用模型名选择 Share。
 

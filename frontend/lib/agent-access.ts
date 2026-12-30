@@ -3,15 +3,15 @@
 // Every snippet is built from the Router's `apiBaseUrl` and uses placeholders
 // for the API key and model. Each CLI supplies its own request fingerprint.
 //
-// The version segment is where these configs most often go wrong, so every
-// snippet records it, and the ones that must NOT end in `/v1` say so.
+// Every snippet records the base form the CLI documents. The Router accepts
+// that form with or without `/v1`, so these notes no longer warn about it.
 import type { AgentKey } from "@/lib/types";
 import type { ModelRoutingProtocol } from "@/lib/model-routing";
 
 /**
  * agy's `openai` gateway wire protocol appends `/v1/chat/completions` itself
- * (binary analysis of `buildGatewayHTTPRequest`), so its base carries no
- * version segment. Adding `/v1` here would also break the `genai` mode.
+ * (binary analysis of `buildGatewayHTTPRequest`), so its canonical base carries
+ * no version segment. Keep that form rather than relying on Router correction.
  */
 export const AGY_OPENAI_GATEWAY_BASE_SUFFIX = "" as "" | "/v1";
 /** Placeholders shown in snippets; the user substitutes their own values. */
@@ -191,7 +191,8 @@ function piSpecs(): Spec[] {
   });
   const specs: Spec[] = PI_APIS.map(({ api, protocol, segment }) => ({
     protocol, variant: api, file: "~/.pi/agent/models.json", language: "json", versionSegment: segment,
-    // pi's own Anthropic example ends in `/v1`, which would build `/v1/v1/messages`.
+    // pi's anthropic-messages API appends `/v1/messages` itself. The Router
+    // accepts either base form; this snippet keeps the no-suffix form.
     notes: segment === "none" ? ["noVersionPi"] : segment === "v1beta" ? ["v1beta"] : [],
     render: (baseUrl: string) => config(baseUrl, api),
   }) satisfies Spec);

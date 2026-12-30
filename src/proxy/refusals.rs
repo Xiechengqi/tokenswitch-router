@@ -89,12 +89,29 @@ impl Language {
     }
 }
 
-pub(super) fn unsupported_path(config: &Config, parts: &Parts) -> String {
-    let entry = config.tunnel_url("api");
+fn unsupported_path_text(parts: &Parts, entry: String, en_owner: &str, zh_owner: &str) -> String {
     let path: String = parts.uri.path().chars().take(80).collect();
     Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)).text(
-        format!("The gateway has no address {path}. Set your tool's base URL to {entry}, or {entry}/v1 if the tool doesn't add /v1 itself."),
-        format!("网关没有 {path} 这个地址。工具里的地址填 {entry}，工具不会自己加 /v1 的，填 {entry}/v1"),
+        format!("{en_owner} has no address {path}. Set your tool's base URL to {entry}, or {entry}/v1 if the tool doesn't add /v1 itself."),
+        format!("{zh_owner}没有 {path} 这个地址。工具里的地址填 {entry}，工具不会自己加 /v1 的，填 {entry}/v1"),
+    )
+}
+
+pub(super) fn unsupported_path(config: &Config, parts: &Parts) -> String {
+    unsupported_path_text(parts, config.tunnel_url("api"), "The gateway", "网关")
+}
+
+pub(super) fn direct_share_unsupported_path(
+    config: &Config,
+    parts: &Parts,
+    subdomain: &str,
+) -> String {
+    unsupported_path_text(
+        parts,
+        config.tunnel_url(subdomain),
+        "This Share",
+        // The trailing space separates “Share” from “没有” while “网关没有” stays unspaced.
+        "这份 Share ",
     )
 }
 
