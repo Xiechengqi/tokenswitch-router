@@ -628,22 +628,6 @@ export function PaymentDialog({
           </span>
         </label>
         {qr.reading && <span role="status" className={hint}>{t("Reading QR code…", "正在识别收款码…")}</span>}
-        {qr.qr ? (
-          <div className="flex min-w-0 flex-wrap items-end gap-3">
-            <div className="max-w-full rounded-md border border-slate-300 bg-white p-2">
-              <img alt={t("Payment QR", "收款码")} src={qr.qr} className="size-40 max-w-full object-contain" />
-            </div>
-            <Button
-              size="sm"
-              variant="outline"
-              className={actionButton}
-              isDisabled={work.busy || qr.reading}
-              onPress={qr.clear}
-            >
-              {t("Remove", "移除收款码")}
-            </Button>
-          </div>
-        ) : null}
         {qr.caption && <p role="status" className="text-sm wrap-anywhere text-slate-700">{qr.caption}</p>}
         {qr.error ? (
           <div
@@ -663,6 +647,22 @@ export function PaymentDialog({
               {qr.qr
                 ? t("Keep current image", "保留当前收款码")
                 : t("Dismiss", "知道了")}
+            </Button>
+          </div>
+        ) : null}
+        {qr.qr ? (
+          <div className="flex min-w-0 flex-wrap items-end gap-3">
+            <div className="max-w-full rounded-md border border-slate-300 bg-white p-2">
+              <img alt={t("Payment QR", "收款码")} src={qr.qr} className="size-40 max-w-full object-contain" />
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className={actionButton}
+              isDisabled={work.busy || qr.reading}
+              onPress={qr.clear}
+            >
+              {t("Remove", "移除收款码")}
             </Button>
           </div>
         ) : null}
