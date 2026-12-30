@@ -19,7 +19,7 @@ import {
 import { routingDrafts } from "@/lib/model-routing-session";
 import { routeShareTraffic, trafficEnded } from "@/lib/model-routing-traffic";
 import {
-  DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, findRuleLayer, firstRoutingProblem, gatewayToolList, protocolOutlet, requestHadFailure,
+  DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, findRuleLayer, firstRoutingProblem, gatewayToolList, moveGatewayTool, protocolOutlet, requestHadFailure,
   requestTool, requestedModelSuggestions, routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets,
   toggleGatewayTool, visibleLayerProtocols,
   type RoutingDraft, type RoutingEdit,
@@ -76,9 +76,9 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   const { locale, t } = useLocaleText();
   const { profile, routes, agentLayers } = controller;
   const [view, showView] = useGatewayView();
-  const [savedProtocol, setSavedProtocol] = usePersistentState<ModelRoutingProtocol | null>("tokenswitch_router_model_hub_protocol_v1", null);
-  const [savedLayer, setSavedLayer] = usePersistentState<ModelRoutingLayer>("tokenswitch_router_model_hub_layer_v1", DEFAULT_MODEL_ROUTING_LAYER);
-  const [toolKeys, setToolKeys, toolsReady] = usePersistentState("tokenswitch_router_model_hub_tools_v1", DEFAULT_GATEWAY_TOOLS);
+  const [savedProtocol, setSavedProtocol] = usePersistentState<ModelRoutingProtocol | null>("tokenswitch_router_model_hub_protocol_v1", null, { writeOnHydrate: false });
+  const [savedLayer, setSavedLayer] = usePersistentState<ModelRoutingLayer>("tokenswitch_router_model_hub_layer_v1", DEFAULT_MODEL_ROUTING_LAYER, { writeOnHydrate: false });
+  const [toolKeys, setToolKeys, toolsReady] = usePersistentState("tokenswitch_router_model_hub_tools_v1", DEFAULT_GATEWAY_TOOLS, { writeOnHydrate: false });
   /** Phones show either the tool list or one tool. */
   const [detail, setDetail] = React.useState(false);
   const [openRules, setOpenRules] = React.useState<Record<string, boolean>>({});
@@ -98,9 +98,9 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   // page is the default rules alone.
   const layered = !!agentLayers && !!profile?.agentLayers;
   const layers = React.useMemo<ModelRoutingLayer[]>(() => layered ? supportedRoutingLayers(agentLayers) : [DEFAULT_MODEL_ROUTING_LAYER], [layered, agentLayers]);
-  const tools = gatewayToolList(toolKeys, layers, [...(saved.agentLayers || []), ...(agentLayers || [])]
-    .filter(item => item.routes.length).map(item => item.agentKey));
   const layer = isModelRoutingLayer(savedLayer) && layers.includes(savedLayer) ? savedLayer : DEFAULT_MODEL_ROUTING_LAYER;
+  const tools = gatewayToolList(toolKeys, layers, [...(saved.agentLayers || []), ...(agentLayers || [])]
+    .filter(item => item.routes.length).map(item => item.agentKey), layer);
   const agentKey = layer === DEFAULT_MODEL_ROUTING_LAYER ? null : layer;
   const protocols = visibleLayerProtocols(draft, layer);
   const wanted = isProtocol(savedProtocol) ? savedProtocol : profile ? defaultModelRoutingProtocol(routes, profile.eligibleShares) : "codex";
@@ -388,8 +388,8 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
         }} locale={locale} t={t} />
         : <div className={cn("grid min-w-0 rounded-xl border border-slate-200 bg-white shadow-sm", layers.length > 1 && "md:grid-cols-[17rem_minmax(0,1fr)] xl:grid-cols-[19rem_minmax(0,1fr)]")}>
           {layers.length > 1 ? <div className={cn("min-w-0 border-slate-200 md:border-r", detail && "max-md:hidden")}>
-            {toolsReady ? <ModelHubToolList layers={tools.order} value={layer} outlets={outlets} requests={toolRequests}
-              onSelect={selectTool} onReorder={setToolKeys} t={t}
+            {toolsReady ? <ModelHubToolList layers={tools.visible} value={layer} outlets={outlets} requests={toolRequests}
+              onSelect={selectTool} onReorder={(from, to) => setToolKeys(moveGatewayTool(tools, from, to))} t={t}
               addTool={<ModelHubAddMenu label={t("gateway.tools.add")} title={t("gateway.tools.addTitle")}>
                 <ModelHubToolOptions options={tools.options} requests={toolRequests} t={t} onToggle={key => {
                   const next = toggleGatewayTool(tools, key);

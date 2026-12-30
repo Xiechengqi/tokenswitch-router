@@ -7,7 +7,7 @@ import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quot
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
-  agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, sharesForProtocol,
+  agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, moveModelRouteTarget, sharesForProtocol,
   type DraftAgentLayer, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
 import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
@@ -24,13 +24,23 @@ export { shareDisplayName } from "@/lib/share-display-name";
 export const DEFAULT_GATEWAY_TOOLS: AgentKey[] = ["claude-code", "codex", "grok", "agy"];
 
 /** The default layer stays outside both lists. An empty selection is intentional. */
-export function gatewayToolList(saved: unknown, supported: readonly ModelRoutingLayer[], own: readonly AgentKey[]) {
+export function gatewayToolList(
+  saved: unknown, supported: readonly ModelRoutingLayer[], own: readonly AgentKey[], current: ModelRoutingLayer = DEFAULT_MODEL_ROUTING_LAYER,
+) {
   const keys = supported.filter(isAgentKey);
   const selected = Array.isArray(saved) && saved.every(key => typeof key === "string") ? saved : DEFAULT_GATEWAY_TOOLS;
   const order = [...new Set(selected.filter(isAgentKey).filter(key => keys.includes(key)))];
   for (const key of keys) if (own.includes(key) && !order.includes(key)) order.push(key);
   const options = keys.map(key => ({ key, checked: order.includes(key), locked: own.includes(key) }));
-  return { order, options };
+  // Keep an open tool visible without adding it to the user's selection.
+  const visible = isAgentKey(current) && keys.includes(current) && !order.includes(current) ? [...order, current] : order;
+  return { order, visible, options };
+}
+
+export function moveGatewayTool({ order, visible }: ReturnType<typeof gatewayToolList>, from: number, to: number) {
+  const next = moveModelRouteTarget(visible, from, to);
+  if (next === visible) return order;
+  return next.filter(key => key === visible[from] || order.includes(key));
 }
 
 export function toggleGatewayTool({ order, options }: ReturnType<typeof gatewayToolList>, key: AgentKey) {
