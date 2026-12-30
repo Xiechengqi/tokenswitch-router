@@ -4,6 +4,85 @@ use agent_layers::error_json;
 const OWNER: &str = "owner@example.com";
 const UNSUPPORTED: &str = "user_model_route_path_unsupported";
 
+type ComparedResponse = (
+    reqwest::StatusCode,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<u8>,
+);
+
+async fn serve_api(f: &mut QueueFixture) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::api::router(f.state.clone());
+    f.servers.push(tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    }));
+    addr
+}
+
+fn direct_host(config: &Config, label: &str) -> String {
+    if label.is_empty() {
+        config.tunnel_domain.clone()
+    } else {
+        format!("{label}.{}", config.tunnel_domain)
+    }
+}
+
+async fn send_direct(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    host: &str,
+    method: reqwest::Method,
+    path: &str,
+    key: Option<&str>,
+    headers: &[(&str, &str)],
+) -> reqwest::Response {
+    let mut request = client
+        .request(method.clone(), format!("http://{addr}{path}"))
+        .header("host", host);
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    if method == reqwest::Method::POST {
+        request = request.json(&serde_json::json!({
+            "model":"test",
+            "input":"hello",
+            "prompt":"draw",
+            "messages":[{"role":"user","content":"hello"}],
+            "contents":[{"role":"user","parts":[{"text":"hello"}]}]
+        }));
+    }
+    request.send().await.unwrap()
+}
+
+async fn compared_response(response: reqwest::Response) -> ComparedResponse {
+    fn header(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+    let status = response.status();
+    let headers = response.headers().clone();
+    let error_code = header(&headers, "x-tokenswitch-error-code");
+    let reason = header(&headers, "x-share-router-error-reason");
+    let content_type = header(&headers, "content-type");
+    let body = response.bytes().await.unwrap().to_vec();
+    (status, error_code, reason, content_type, body)
+}
+
 #[test]
 fn only_one_unambiguous_base_path_correction_is_allowed() {
     for (path, expected) in [
@@ -240,7 +319,7 @@ async fn only_supported_calls_create_one_traffic_event_each() {
 }
 
 #[tokio::test]
-async fn direct_share_keeps_its_original_path_checks() {
+async fn direct_share_correction_is_middleware_only_when_proxy_handler_is_called_directly() {
     let f = token_counts::fixture(200).await;
     for (path, status) in [
         ("/messages", 404),
@@ -257,6 +336,537 @@ async fn direct_share_keeps_its_original_path_checks() {
     let res = call_with_key(&f, "queue-0", path, Some(&f.token)).await;
     assert_eq!(res.status(), 404);
     assert_eq!(f.take_seen(), [(0, path.into(), false)]);
+}
+
+#[tokio::test]
+async fn direct_share_corrects_inference_base_paths_through_the_api_router() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET enabled_claude=1,enabled_codex=0 WHERE share_id='queue-0';
+         INSERT INTO share_bindings(share_id,app_type,provider_id)
+         VALUES('queue-0','claude','fixture-provider');
+         UPDATE shares SET enabled_gemini=1,enabled_codex=0 WHERE share_id='queue-2';
+         INSERT INTO share_bindings(share_id,app_type,provider_id,gemini_profile_id,gemini_driver_id)
+         VALUES('queue-2','gemini','fixture-provider','gemini.google_api_key','http.gemini_native');",
+        )
+        .unwrap();
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    for (index, host, path, expected) in [
+        (0, "queue-0", "/messages", "/v1/messages"),
+        (0, "queue-0", "/v1/v1/messages", "/v1/messages"),
+        (0, "queue-0", "//v1/messages", "/v1/messages"),
+        (0, "queue-0", "/v1//messages", "/v1/messages"),
+        (
+            0,
+            "queue-0",
+            "/v1/v1/messages/count_tokens?beta=true",
+            "/v1/messages/count_tokens?beta=true",
+        ),
+        (1, "queue-1", "/responses", "/v1/responses"),
+        (1, "queue-1", "/v1/v1/responses", "/v1/responses"),
+        (1, "queue-1", "/chat/completions", "/v1/chat/completions"),
+        (
+            1,
+            "queue-1",
+            "/v1/v1/chat/completions",
+            "/v1/chat/completions",
+        ),
+        (
+            1,
+            "queue-1",
+            "/images/generations",
+            "/v1/images/generations",
+        ),
+        (
+            2,
+            "queue-2",
+            "/models/m:generateContent",
+            "/v1beta/models/m:generateContent",
+        ),
+        (
+            2,
+            "queue-2",
+            "/v1/v1beta/models/m:generateContent",
+            "/v1beta/models/m:generateContent",
+        ),
+        (
+            2,
+            "queue-2",
+            "/v1beta/v1beta/models/m:generateContent",
+            "/v1beta/models/m:generateContent",
+        ),
+    ] {
+        let host = direct_host(&f.config, host);
+        let response = send_direct(
+            &client,
+            addr,
+            &host,
+            reqwest::Method::POST,
+            path,
+            Some(&f.token),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        response.bytes().await.unwrap();
+        assert_eq!(f.take_seen(), [(index, expected.into(), false)], "{path}");
+    }
+}
+
+#[tokio::test]
+async fn direct_share_model_lists_match_the_standard_path() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    let standard = compared_response(
+        send_direct(
+            &client,
+            addr,
+            &host,
+            reqwest::Method::GET,
+            "/v1/models",
+            Some(&f.token),
+            &[],
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(standard.0, StatusCode::OK);
+    for path in ["/models", "/v1/v1/models"] {
+        let actual = compared_response(
+            send_direct(
+                &client,
+                addr,
+                &host,
+                reqwest::Method::GET,
+                path,
+                Some(&f.token),
+                &[],
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(actual, standard, "{path}");
+    }
+    assert_eq!(
+        f.take_seen(),
+        [
+            (0, "/v1/models".into(), false),
+            (0, "/v1/models".into(), false),
+            (0, "/v1/models".into(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn direct_share_responses_websocket_corrects_before_upgrade() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let app = crate::api::router(f.state.clone());
+    let handshake = responses::endpoint_for(&mut f, false, app).await;
+    for path in ["/v1/v1/responses", "/responses", "/v1/responses"] {
+        let mut req = handshake.clone();
+        let mut uri = req.uri().clone().into_parts();
+        uri.path_and_query = Some(path.parse().unwrap());
+        *req.uri_mut() = axum::http::Uri::from_parts(uri).unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        responses::complete(&mut ws).await;
+        assert_eq!(
+            f.take_seen(),
+            [(0, "/v1/responses".into(), false)],
+            "{path}"
+        );
+        ws.close(None).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_share_preflight_uses_the_corrected_path_without_upstream() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    for path in ["/responses", "/v1/v1/messages"] {
+        let response = send_direct(
+            &client,
+            addr,
+            &host,
+            reqwest::Method::OPTIONS,
+            path,
+            None,
+            &[
+                ("origin", "https://llm-api-test.xiecq.top"),
+                ("access-control-request-method", "POST"),
+                (
+                    "access-control-request-headers",
+                    "authorization, content-type",
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "authorization, content-type"
+        );
+    }
+    assert_eq!(f.counts(), [0; 6]);
+}
+
+#[tokio::test]
+async fn direct_share_app_mismatch_matches_the_standard_path() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET enabled_claude=1,enabled_codex=0 WHERE share_id='queue-0';
+         INSERT INTO share_bindings(share_id,app_type,provider_id)
+         VALUES('queue-0','claude','fixture-provider');",
+        )
+        .unwrap();
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    for (share, standard, corrected) in [
+        ("queue-0", "/v1/responses", "/responses"),
+        ("queue-1", "/v1/messages", "/v1/v1/messages"),
+    ] {
+        let host = direct_host(&f.config, share);
+        let expected = compared_response(
+            send_direct(
+                &client,
+                addr,
+                &host,
+                reqwest::Method::POST,
+                standard,
+                Some(&f.token),
+                &[],
+            )
+            .await,
+        )
+        .await;
+        let actual = compared_response(
+            send_direct(
+                &client,
+                addr,
+                &host,
+                reqwest::Method::POST,
+                corrected,
+                Some(&f.token),
+                &[],
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(actual, expected, "{corrected}");
+        assert_eq!(actual.0, StatusCode::FORBIDDEN);
+        assert_eq!(actual.1.as_deref(), Some("share_app_mismatch"));
+    }
+    assert_eq!(f.counts(), [0; 6]);
+}
+
+#[tokio::test]
+async fn direct_share_key_errors_match_the_standard_path_through_the_api_router() {
+    use crate::store::share_keys;
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let store = &f.state.store;
+    let user = store.ensure_user_by_email(OWNER).await.unwrap();
+    let restricted = share_keys::create(
+        &*store.conn.lock().await,
+        &user.id,
+        share_keys::Rules {
+            name: "Other Share".into(),
+            share_ids: vec!["queue-2".into()],
+            daily_limit_picos: None,
+            expires_ms: None,
+        },
+        Utc::now(),
+        None,
+    )
+    .unwrap();
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    for (key, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("ccrt_unknown"), StatusCode::UNAUTHORIZED),
+        (Some(restricted.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let standard = compared_response(
+            send_direct(
+                &client,
+                addr,
+                &host,
+                reqwest::Method::POST,
+                "/v1/responses",
+                key,
+                &[],
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(standard.0, status);
+        for path in ["/responses", "/v1/v1/responses"] {
+            let actual = compared_response(
+                send_direct(&client, addr, &host, reqwest::Method::POST, path, key, &[]).await,
+            )
+            .await;
+            assert_eq!(actual, standard, "{path}");
+        }
+    }
+    assert_eq!(f.counts(), [0; 6]);
+}
+
+#[tokio::test]
+async fn offline_direct_share_correction_matches_the_standard_path() {
+    let mut f = QueueFixture::new([false, true, true, true, true, true], [StatusCode::OK; 6]).await;
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    let standard = compared_response(
+        send_direct(
+            &client,
+            addr,
+            &host,
+            reqwest::Method::POST,
+            "/v1/responses",
+            Some(&f.token),
+            &[],
+        )
+        .await,
+    )
+    .await;
+    let actual = compared_response(
+        send_direct(
+            &client,
+            addr,
+            &host,
+            reqwest::Method::POST,
+            "/responses",
+            Some(&f.token),
+            &[],
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(actual, standard);
+    assert!(!actual.0.is_success());
+    assert_eq!(f.counts(), [0; 6]);
+}
+
+#[tokio::test]
+async fn direct_share_uncorrectable_posts_get_share_specific_404_json() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    let entry = f.config.tunnel_url("queue-0");
+    for path in ["/embeddings", "/api/v1/messages", "/V1/messages"] {
+        let en = format!(
+            "This Share has no address {path}. Set your tool's base URL to {entry}, or {entry}/v1 if the tool doesn't add /v1 itself."
+        );
+        let zh = format!(
+            "这份 Share 没有 {path} 这个地址。工具里的地址填 {entry}，工具不会自己加 /v1 的，填 {entry}/v1"
+        );
+        for (lang, message) in [
+            (Some("zh-CN"), zh.clone()),
+            (Some("en-US"), en.clone()),
+            (None, format!("{en} {zh}")),
+        ] {
+            let headers: Vec<_> = lang.map(|s| ("accept-language", s)).into_iter().collect();
+            let response = send_direct(
+                &client,
+                addr,
+                &host,
+                reqwest::Method::POST,
+                &format!("{path}?key=private"),
+                Some(&f.token),
+                &headers,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            let doc: Value = response.json().await.unwrap();
+            assert_eq!(doc["code"], UNSUPPORTED);
+            assert_eq!(doc["details"]["path"], path);
+            assert_eq!(doc["message"], message);
+            assert_eq!(doc["error"]["message"], message);
+            assert!(!doc.to_string().contains("private"));
+        }
+    }
+    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        let response = send_direct(
+            &client,
+            addr,
+            &host,
+            method.clone(),
+            "/embeddings",
+            Some(&f.token),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method}");
+        if method == reqwest::Method::GET {
+            assert_eq!(response.text().await.unwrap(), "non-api-path");
+        }
+    }
+    assert_eq!(f.counts(), [0; 6]);
+}
+
+#[tokio::test]
+async fn direct_share_uncorrected_allowlist_edges_stay_unchanged() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    for path in ["/v1/embeddings", "/v1/v1/v1/messages"] {
+        let response = send_direct(
+            &client,
+            addr,
+            &host,
+            reqwest::Method::POST,
+            path,
+            Some(&f.token),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        response.bytes().await.unwrap();
+    }
+    assert_eq!(f.counts(), [0; 6]);
+    let response = send_direct(
+        &client,
+        addr,
+        &host,
+        reqwest::Method::POST,
+        "/v1/completions",
+        Some(&f.token),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes().await.unwrap();
+    assert_eq!(f.take_seen(), [(0, "/v1/completions".into(), false)]);
+}
+
+#[tokio::test]
+async fn direct_share_non_api_and_internal_paths_stay_unchanged() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    for path in ["/foo", "/_share-router/health", "/_ctl/state"] {
+        let response = send_direct(
+            &client,
+            addr,
+            &host,
+            reqwest::Method::GET,
+            path,
+            Some(&f.token),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        response.bytes().await.unwrap();
+    }
+    assert_eq!(f.counts(), [0; 6]);
+    let response = send_direct(
+        &client,
+        addr,
+        &host,
+        reqwest::Method::GET,
+        "/",
+        Some(&f.token),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "/");
+    response.bytes().await.unwrap();
+    assert_eq!(f.counts(), [0; 6], "/");
+    for (method, path, expected) in [
+        (reqwest::Method::GET, "/assets/x", "/assets/x"),
+        (reqwest::Method::GET, "/web-api/context", "/web-api/context"),
+    ] {
+        let response = send_direct(&client, addr, &host, method, path, Some(&f.token), &[]).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        response.bytes().await.unwrap();
+        assert_eq!(f.take_seen(), [(0, expected.into(), false)], "{path}");
+    }
+    for (method, path) in [
+        (reqwest::Method::GET, "/muse-code/config"),
+        (reqwest::Method::POST, "/muse-code/search"),
+    ] {
+        let response = send_direct(&client, addr, &host, method, path, Some(&f.token), &[]).await;
+        let actual = compared_response(response).await;
+        assert_eq!(actual.0, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(actual.1.as_deref(), Some("share_app_mismatch"), "{path}");
+        assert!(f.take_seen().is_empty(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn base_path_correction_does_not_apply_off_direct_share_hosts() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let backend = f
+        .state
+        .proxy
+        .route_by_share_id("queue-0")
+        .await
+        .unwrap()
+        .backend;
+    f.state
+        .proxy
+        .set_route_with_kind(
+            "client-web".into(),
+            backend,
+            RouteKind::ClientWeb,
+            None,
+            None,
+            None,
+            None,
+            false,
+            -1,
+            None,
+        )
+        .await;
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    for host in [
+        direct_host(&f.config, "client-web"),
+        direct_host(&f.config, "rent-0123456789abcdef0123"),
+        direct_host(&f.config, ""),
+        direct_host(&f.config, "missing"),
+    ] {
+        for method in [reqwest::Method::POST, reqwest::Method::OPTIONS] {
+            let response = send_direct(
+                &client,
+                addr,
+                &host,
+                method,
+                "/messages",
+                Some(&f.token),
+                &[("origin", "https://llm-api-test.xiecq.top")],
+            )
+            .await;
+            assert_ne!(response.status(), StatusCode::NO_CONTENT, "{host}");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{host}"
+            );
+            response.bytes().await.unwrap();
+        }
+    }
+    assert_eq!(f.counts(), [0; 6]);
 }
 
 #[tokio::test]
@@ -377,6 +987,109 @@ fn every_recorded_fingerprint_is_detected_the_same_after_a_correction() {
         }
     }
     assert!(agents.contains(&None) && agents.len() > 6, "{agents:?}");
+}
+
+#[tokio::test]
+async fn direct_share_fingerprints_and_usage_rows_match_after_correction() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        path: String,
+        headers: Vec<(String, String)>,
+    }
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET enabled_claude=1,enabled_gemini=1 WHERE share_id='queue-0';
+         INSERT INTO share_bindings(share_id,app_type,provider_id)
+         VALUES('queue-0','claude','fixture-provider');
+         INSERT INTO share_bindings(share_id,app_type,provider_id,gemini_profile_id,gemini_driver_id)
+         VALUES('queue-0','gemini','fixture-provider','gemini.google_api_key','http.gemini_native');",
+        )
+        .unwrap();
+    let addr = serve_api(&mut f).await;
+    let client = reqwest::Client::new();
+    let host = direct_host(&f.config, "queue-0");
+    let mut dirs =
+        vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent_detect")];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let file = entry.unwrap().path();
+            if file.is_dir() {
+                dirs.push(file);
+            } else {
+                files.push(file);
+            }
+        }
+    }
+    files.sort();
+    let mut checked = 0;
+    for file in files {
+        let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for case in cases {
+            let (path, query) = case.path.split_once('?').unwrap_or((&case.path, ""));
+            if model_list::is_path(path) {
+                continue;
+            }
+            let wrong_path = format!("/v1{path}");
+            if base_path::corrected(&wrong_path).as_deref() != Some(path) {
+                continue;
+            }
+            let wrong = if query.is_empty() {
+                wrong_path
+            } else {
+                format!("{wrong_path}?{query}")
+            };
+            let headers: Vec<_> = case
+                .headers
+                .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization"))
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let mut events = Vec::new();
+            for uri in [&case.path, &wrong] {
+                let before = f.state.recent_traffic.snapshot().await.events.len();
+                let response = send_direct(
+                    &client,
+                    addr,
+                    &host,
+                    reqwest::Method::POST,
+                    uri,
+                    Some(&f.token),
+                    &headers,
+                )
+                .await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{} {uri}",
+                    file.display()
+                );
+                response.bytes().await.unwrap();
+                assert_eq!(
+                    f.take_seen(),
+                    [(0, case.path.clone(), false)],
+                    "{} {uri}",
+                    file.display()
+                );
+                let snapshot = f.state.recent_traffic.snapshot().await;
+                assert_eq!(
+                    snapshot.events.len(),
+                    before + 1,
+                    "{} {uri}",
+                    file.display()
+                );
+                events.push(snapshot.events.last().unwrap().agent_key.clone());
+            }
+            assert_eq!(events[0], events[1], "{} {}", file.display(), case.path);
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "checked {checked}");
 }
 
 #[tokio::test]

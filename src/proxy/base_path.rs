@@ -1,7 +1,7 @@
 use super::{infer_user_model_request_app, model_list};
 
 /// Correct only the base URL. Keep the endpoint and the entire model suffix verbatim.
-pub(super) fn corrected(path: &str) -> Option<String> {
+pub(crate) fn corrected(path: &str) -> Option<String> {
     fn segment(s: &str) -> (&str, &str) {
         let (head, rest) = s.split_once('/').unwrap_or((s, ""));
         (head, rest.trim_start_matches('/'))
@@ -26,4 +26,16 @@ pub(super) fn corrected(path: &str) -> Option<String> {
     let candidate = format!("{prefix}{endpoint}");
     (infer_user_model_request_app(&candidate).is_some() || model_list::is_path(&candidate))
         .then_some(candidate)
+}
+
+pub(crate) fn rewritten_uri(uri: &axum::http::Uri, corrected: String) -> Option<axum::http::Uri> {
+    let mut path = corrected;
+    if let Some(query) = uri.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let target = axum::http::Uri::try_from(path).ok()?;
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = target.into_parts().path_and_query;
+    Some(axum::http::Uri::from_parts(parts).unwrap())
 }
