@@ -19,6 +19,7 @@ mod http;
 mod listings;
 mod orders;
 mod read;
+mod sales;
 #[cfg(test)]
 pub(crate) mod tests;
 mod trust;

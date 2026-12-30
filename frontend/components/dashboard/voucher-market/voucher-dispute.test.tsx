@@ -1,11 +1,13 @@
 import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
+import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Listing, Order, VoucherDisputeDetail } from "@/lib/market-vouchers";
 import type { VoucherText } from "@/lib/voucher-text";
 import { runOrderWrite } from "./voucher-controls";
 import { HiddenListing } from "./voucher-inventory";
+import { VoucherSales } from "./voucher-sales";
 import { VoucherRateNote } from "./voucher-shop";
 import {
   BuyerRecord, canAppeal, canReportReversal, decisionWait, replyPrompt, ReversalActions, ReversalReport, VoucherDispute,
@@ -214,6 +216,100 @@ for (const zh of [true, false]) {
       const result = render(reviewed);
       for (const note of ["original finding", "new proof", "review finding"]) assert.ok(result.includes(note));
       assert.match(result, action === "upheld" ? /维持原判|Decision upheld/ : /限制已解除|restriction cleared/);
+    }
+  });
+}
+
+// Exercise the component's handlers and effect cleanup without a browser.
+for (const locale of ["zh-CN", "en"]) {
+  test(`monthly sales, month changes, retry and CSV in ${locale}`, async (ctx) => {
+    const zh = locale === "zh-CN";
+    const state: unknown[] = [];
+    let slot = 0, revision = 0;
+    let deps: unknown[] = [], cleanup: (() => void) | undefined;
+    ctx.mock.method(Date, "now", () => Date.parse("2026-01-02T00:00:00Z"));
+    ctx.mock.method(React, "useContext", () => ({ locale }));
+    ctx.mock.method(React, "useCallback", (fn: unknown) => fn);
+    ctx.mock.method(React, "useState", (initial: unknown) => {
+      const i = slot++;
+      if (!(i in state)) state[i] = initial;
+      return [state[i], (next: unknown) => { state[i] = next; }];
+    });
+    ctx.mock.method(React, "useEffect", (effect: () => () => void, next: unknown[]) => {
+      if (next.some((value, i) => value !== deps[i])) {
+        cleanup?.();
+        deps = next;
+        cleanup = effect();
+      }
+    });
+    const requests: { url: string; signal: AbortSignal; reply: (r: Response) => void }[] = [];
+    ctx.mock.method(globalThis, "fetch", (url: string, init: RequestInit) =>
+      new Promise<Response>((reply) => requests.push({ url, signal: init.signal!, reply })));
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+    type Field = { children?: React.ReactNode; onChange?: (e: { target: { value: string } }) => void; onPress?: () => void };
+    const fields = (node: React.ReactNode): Field[] => React.Children.toArray(node).flatMap((child) =>
+      React.isValidElement<Field>(child) ? [child.props, ...fields(child.props.children)] : []);
+    let controls: Field[];
+    const render = () => {
+      slot = 0;
+      const node = VoucherSales({ revision });
+      controls = fields(node);
+      return renderToStaticMarkup(node);
+    };
+    const select = (value: string) => {
+      controls.find((field) => field.onChange)!.onChange!({ target: { value } });
+      return render();
+    };
+    const months = ["2025-12", "2025-11"];
+    const usd = { currency: "USD", method: "PayPal", orders: 1, quantity: 1, faceMinor: 1000,
+      totalMinor: 850, unrecoveredOrders: 0, unrecoveredMinor: 0 };
+    const load = async (month: string, totals: typeof usd[], active = months) => {
+      const request = requests.at(-1)!;
+      assert.equal(request.url, "/v1/market-wallet/voucher-sales?month=" + month);
+      request.reply(Response.json({ month, months: active, totals }));
+      await flush();
+      return render();
+    };
+    render();
+    assert.equal(await load("2026-01", [], []), "");
+    revision++;
+    render();
+    assert.match(await load("2026-01", []), zh ? /这个月还没有卖出。/ : /No sales this month/);
+    select("2025-12");
+    const single = await load("2025-12", [usd]);
+    assert.match(single, zh ? /每月卖出.*应收.*\$8\.50.*1 单 · 1 张 · 面额 \$10\.00/ : /Monthly sales.*Amount due.*\$8\.50.*1 order · 1 voucher/);
+    assert.doesNotMatch(single, /PayPal|amber|¥/);
+
+    assert.doesNotMatch(select("2025-11"), /\$8\.50/);
+    const stale = requests.at(-1)!;
+    select("2026-01");
+    assert.ok(stale.signal.aborted);
+    requests.at(-1)!.reply(Response.json({}, { status: 500 }));
+    await flush();
+    assert.match(render(), zh ? /重试/ : /Retry/);
+    controls!.find((field) => field.children === (zh ? "重试" : "Retry"))!.onPress!();
+    render();
+    const both = await load("2026-01", [
+      usd, { ...usd, method: "Bank", orders: 2, quantity: 3, faceMinor: 3000, totalMinor: 1500, unrecoveredOrders: 1, unrecoveredMinor: 1000 },
+      { ...usd, currency: "CNY", totalMinor: 7200 },
+    ], ["2026-01", ...months]);
+    assert.match(both, /\$13\.50.*PayPal \$8\.50.*Bank \$5\.00.*text-amber-800.*¥72\.00/);
+    assert.match(both, zh ? /3 单 · 4 张 · 面额 \$40\.00.*另有 1 单付款被撤回，\$10\.00 未收回，没有算进来。/ : /3 orders · 4 vouchers.*1 payment was reversed.*\$10\.00/);
+    stale.reply(Response.json({ month: "2025-11", months, totals: [usd] }));
+    await flush();
+    assert.match(render(), /\$13\.50/);
+
+    const link = { href: "", download: "", click() {} };
+    Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => link } });
+    try {
+      const pending = controls!.find((field) => field.onPress)!.onPress!();
+      assert.match(render(), /<button[^>]*disabled=/);
+      await pending;
+      assert.equal(link.href, `/v1/market-wallet/voucher-sales.csv?month=2026-01&locale=${locale}`);
+      assert.doesNotMatch(render(), /<button[^>]*disabled=/);
+    } finally {
+      Reflect.deleteProperty(globalThis, "document");
+      cleanup?.();
     }
   });
 }

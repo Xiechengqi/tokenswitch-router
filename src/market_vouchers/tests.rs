@@ -1063,6 +1063,167 @@ fn seller_record(c: &Connection, seller: &AuthSession, at: &str) -> Value {
     view(c, seller, "paymentProfile", "", at).unwrap()["sellerRecord"].take()
 }
 
+#[tokio::test]
+async fn monthly_sales_follow_the_session_and_utc_delivery_month() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let state = proxy_test_state(&proxy_test_config("voucher-sales"), Default::default());
+    let dec = "2025-12-31T23:59:59.999Z";
+    let jan = "2026-01-01T00:00:00+00:00";
+    {
+        let c = state.store.conn.lock().await;
+        for user in ["chen", "ben", "buyer-id"] {
+            let session = crate::market_finance_auth::test_session(&c, user);
+            c.execute(
+                "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+                params![STANDARD.encode(Sha256::digest(user)), session.session_id],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO market_voucher_listings(id,seller,face_minor,currency,price_minor,method,instructions,active,version,created_at)
+            VALUES('item','chen',100,'USD',100,'Bank','private',1,1,?1)", params![dec]).unwrap();
+        let order = |id: &str,
+                     state: &str,
+                     at: &str,
+                     currency: &str,
+                     method: &str,
+                     qty: i64,
+                     price: i64| {
+            c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,
+                quantity,price_minor,currency,method,instructions,qr,state,created_at,deadline,created_ip,paid_at,delivered_at)
+                VALUES(?1,'item',1,'chen','buyer-id',100,?2,?3,?4,?5,'secret instructions','secret QR',?6,?7,?7,'',
+                    CASE WHEN ?6 IN ('paid','disputed','delivered','returned') THEN ?7 END,
+                    CASE WHEN ?6='delivered' THEN ?8 END)",
+                params![id,qty,price,currency,method,state,dec,at]).unwrap();
+        };
+        order("previous", "delivered", dec, "USD", "Bank", 1, 85);
+        order("one", "delivered", jan, "USD", "=Pay", 3, 101);
+        order("two", "delivered", jan, "USD", "=Pay", 1, 99);
+        order("three", "delivered", jan, "USD", "Bank", 1, 110);
+        order("four", "delivered", jan, "CNY", "Bank", 2, 712);
+        for state in [
+            "cancelled",
+            "expired",
+            "returned",
+            "awaiting_payment",
+            "paid",
+            "disputed",
+        ] {
+            order(state, state, jan, "USD", "Bank", 1, 500);
+        }
+    }
+    let app = router().with_state(state);
+    for ext in ["", ".csv"] {
+        for (user, month, status) in [
+            ("expired", "2026-01", 401),
+            ("chen", "2026-1", 400),
+            ("chen", "9999-01", 400),
+            ("ben", "2026-01&userId=chen", 400),
+            ("ben", "2026-01", 200),
+            ("buyer-id", "2026-01", 200),
+            ("chen", "2025-12", 200),
+            ("chen", "2026-01", 200),
+        ] {
+            let request = Request::builder()
+                .uri(format!(
+                    "/v1/market-wallet/voucher-sales{ext}?month={month}&locale=en"
+                ))
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{user} {month}{ext}");
+            if status != 200 {
+                continue;
+            }
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let body = String::from_utf8(
+                to_bytes(response.into_body(), 10000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            for private in ["buyer-id", "@", "secret", "instructions", "qr"] {
+                assert!(!body.contains(private));
+            }
+            if ext.is_empty() {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["month"], month);
+                if user != "chen" {
+                    assert_eq!(v["months"], json!([]));
+                    assert_eq!(v["totals"], json!([]));
+                    continue;
+                }
+                assert_eq!(v["months"], json!(["2026-01", "2025-12"]));
+                if month == "2025-12" {
+                    assert_eq!(v["totals"][0]["totalMinor"], 85);
+                    continue;
+                }
+                assert_eq!(
+                    v["totals"],
+                    json!([
+                        {"currency":"CNY","method":"Bank","orders":1,"quantity":2,"faceMinor":200,"totalMinor":1424,"unrecoveredOrders":0,"unrecoveredMinor":0},
+                        {"currency":"USD","method":"=Pay","orders":2,"quantity":4,"faceMinor":400,"totalMinor":402,"unrecoveredOrders":0,"unrecoveredMinor":0},
+                        {"currency":"USD","method":"Bank","orders":1,"quantity":1,"faceMinor":100,"totalMinor":110,"unrecoveredOrders":0,"unrecoveredMinor":0}
+                    ])
+                );
+            } else if user != "chen" {
+                assert_eq!(body.lines().count(), 1);
+            } else if month == "2025-12" {
+                assert_eq!(body.lines().count(), 2);
+                assert!(body.contains("\"previous\",\"VPPREVIOUS\""));
+            } else {
+                assert!(body.starts_with("\u{feff}Delivered (UTC)"));
+                assert_eq!(body.lines().count(), 5);
+                assert!(body.contains(&format!(
+                    "\"{jan}\",\"{dec}\",\"one\",\"VPONE\",1.00,3,USD,1.01,3.03,\"'=Pay\","
+                )));
+                assert!(body.contains(",1.00,1,USD,0.99,0.99,\"'=Pay\","));
+                assert!(body.contains(",1.00,1,USD,1.10,1.10,\"Bank\","));
+                assert!(body.contains(",1.00,2,CNY,7.12,14.24,\"Bank\","));
+            }
+        }
+    }
+}
+
+#[test]
+fn monthly_sales_use_the_seller_index_for_the_whole_range() {
+    let c = crate::test_support::database().unwrap();
+    for (sql, args) in [
+        (sales::totals_sql(), params!["chen", "2025-12", "2026-01"]),
+        (
+            sales::export_sql(),
+            params!["chen", "2025-12", "2026-01", 0, 512],
+        ),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<crate::db::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.lines().any(|l| l.contains("SEARCH o")
+                && l.contains("market_voucher_orders_seller")
+                && l.contains("delivered_at>")
+                && l.contains("delivered_at<")),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN o") && !plan.contains("SCAN market_voucher_orders"),
+            "{plan}"
+        );
+    }
+}
+
 #[test]
 fn seller_sales_use_delivery_time_and_publish_only_the_summary() {
     let (c, seller, buyer) = fixture(100);

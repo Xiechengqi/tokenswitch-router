@@ -33,7 +33,11 @@ const CARD_STATES: [&str; 9] = [
     "exported",
     "spent",
 ];
-fn json_rows<P: Params>(c: &Connection, sql: &str, args: P) -> Result<Vec<Value>, AppError> {
+pub(super) fn json_rows<P: Params>(
+    c: &Connection,
+    sql: &str,
+    args: P,
+) -> Result<Vec<Value>, AppError> {
     let rows = c
         .prepare(sql)
         .storage()?
@@ -243,7 +247,7 @@ WHEN o.late_state='open' THEN 'late_review' END,\
     )
 }
 // A withdrawn recovery may have one further, immediately delivered late order.
-const REFERENCE: &str = "'VP'||upper(substr(coalesce(
+pub(super) const REFERENCE: &str = "'VP'||upper(substr(coalesce(
     (SELECT p.reopened_from FROM market_voucher_orders p WHERE p.id=o.reopened_from),o.reopened_from,o.id),-14))";
 /// New orders need wallet outflows open; pausing transfers is the voucher
 /// market's emergency stop.

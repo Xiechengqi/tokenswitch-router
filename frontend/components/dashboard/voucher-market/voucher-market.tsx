@@ -64,6 +64,7 @@ const [LazyVoucherOperations] = lazyModule<OperationsProps>(async () => (await i
 const [LazyVoucherInventory] = lazyModule<InventoryProps>(async () => (await import("./voucher-inventory")).VoucherInventory);
 const [LazyVoucherMine] = lazyModule<MineProps>(async () => (await import("./voucher-mine")).VoucherMine);
 const [LazyVoucherOrders] = lazyModule<OrdersProps>(async () => (await import("./voucher-orders")).VoucherOrders);
+const [LazyVoucherSales] = lazyModule<{ revision: number }>(async () => (await import("./voucher-sales")).VoucherSales, { quiet: true });
 
 type Linked = { view: VoucherMarketView; order: string; cardOrder: string };
 type Choose = (
@@ -578,6 +579,7 @@ function SignedInMarket({
               </p>
             )}
           </LazyVoucherOrders>
+          <LazyVoucherSales revision={work.revision} />
         </div>
       ) : null}
       {view === "manage" && canAudit ? (
