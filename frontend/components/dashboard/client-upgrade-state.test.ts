@@ -11,6 +11,7 @@ import {
   persistedClientUpgradeState,
   readClientUpgradeSessionState,
   shouldClearClientUpgradeLatch,
+  shouldRecheckFailedUpgrade,
   upgradeCommitsMatch,
   writeClientUpgradeSessionState,
   type ClientUpgradeState,
@@ -230,4 +231,12 @@ test("a different online Client commit clears an unavailable attempt without unl
   assert.equal(shouldClearClientUpgradeLatch({
     phase: "starting", startedAt: 12, statusUnavailable: true, observedCommitId: baseline,
   }, { observedCommitId: observed, tunnelOnline: true }), false);
+});
+
+
+test("failed task rechecks exclude blocked starts and missing task IDs", () => {
+  assert.equal(shouldRecheckFailedUpgrade(failed), true);
+  assert.equal(shouldRecheckFailedUpgrade({ ...failed, taskId: undefined }), false);
+  assert.equal(shouldRecheckFailedUpgrade({ ...failed, retryBlocked: true }), false);
+  assert.equal(shouldRecheckFailedUpgrade({ ...failed, phase: "running" }), false);
 });

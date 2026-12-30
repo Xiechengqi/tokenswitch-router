@@ -19,6 +19,7 @@ import {
   isClientUpgradeState,
   readClientUpgradeSessionState,
   shouldClearClientUpgradeLatch,
+  shouldRecheckFailedUpgrade,
   writeClientUpgradeSessionState,
   type ClientUpgradeState,
 } from "@/components/dashboard/client-upgrade-state";
@@ -28,6 +29,7 @@ const CLIENT_UPGRADE_START_RECOVERY_TIMEOUT_MS = 60_000;
 // Router may spend 10 seconds querying the Client before returning a status.
 const CLIENT_UPGRADE_STATUS_REQUEST_TIMEOUT_MS = 15_000;
 const CLIENT_UPGRADE_POLL_INTERVAL_MS = 2_000;
+const FAILED_UPGRADE_RECHECK_MS = 60_000;
 const CLIENT_UPGRADE_STATE_EVENT = "tokenswitch-router-client-upgrade-state";
 
 function upgradeFailureMessage(
@@ -142,12 +144,12 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
     patchState(IDLE_CLIENT_UPGRADE_STATE);
   }, [patchState]);
 
-  const markUpgradeFailed = React.useCallback((errorMessage?: string, retryBlocked = false) => {
+  const markUpgradeFailed = React.useCallback((errorMessage?: string, retryBlocked = false, taskId?: string) => {
     startGuardRef.current = false;
     patchState((prev) => ({
       phase: "failed",
       startedAt: prev.startedAt || Date.now(),
-      taskId: prev.taskId,
+      taskId: taskId ?? prev.taskId,
       errorMessage,
       retryBlocked,
       observedCommitId: prev.observedCommitId ?? observedCommitId,
@@ -199,6 +201,7 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
   }, [canInspect, installationId]);
 
   const locked = isClientUpgradeLocked(state);
+  const recheckFailed = shouldRecheckFailedUpgrade(state);
 
   React.useEffect(() => {
     if (
@@ -215,9 +218,9 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
   React.useEffect(() => {
     const isRunning = state.phase === "running" && !!state.taskId;
     const isRecovering = state.phase === "recovering";
-    if (!isRunning && !isRecovering) return;
+    if (!isRunning && !isRecovering && !recheckFailed) return;
 
-    const taskId = isRunning || state.recoveryReason === "start" ? state.taskId : undefined;
+    const taskId = isRunning || recheckFailed || state.recoveryReason === "start" ? state.taskId : undefined;
     const recoveryReason = state.recoveryReason;
     const startedAt = state.startedAt;
     const epoch = statusPollEpochRef.current;
@@ -236,7 +239,7 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
 
     const retry = () => {
       if (isCurrent() && !finished) {
-        pollTimer = window.setTimeout(() => void poll(), CLIENT_UPGRADE_POLL_INTERVAL_MS);
+        pollTimer = window.setTimeout(() => void poll(), recheckFailed ? FAILED_UPGRADE_RECHECK_MS : CLIENT_UPGRADE_POLL_INTERVAL_MS);
       }
     };
 
@@ -264,13 +267,17 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
           }
           return;
         }
+        if (recheckFailed) {
+          retry();
+          return;
+        }
         if (result.status === "failed") {
           if (recoveryReason === "discovery") {
             finished = true;
             resetUpgradeState();
           } else {
             finished = true;
-            markUpgradeFailed(upgradeFailureMessage(result.logs, result.failure));
+            markUpgradeFailed(upgradeFailureMessage(result.logs, result.failure), false, result.taskId);
           }
           return;
         }
@@ -295,6 +302,10 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
       } catch (error) {
         if (!isCurrent()) return;
         const notFound = error instanceof ApiError && error.status === 404;
+        if (recheckFailed) {
+          if (!notFound) retry();
+          return;
+        }
         if (notFound && recoveryReason === "discovery") {
           finished = true;
           resetUpgradeState();
@@ -326,7 +337,8 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
       retry();
     };
 
-    void poll();
+    if (recheckFailed) retry();
+    else void poll();
     return () => {
       cancelled = true;
       requestController?.abort();
@@ -337,6 +349,7 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
     leased,
     markUpgradeFailed,
     patchState,
+    recheckFailed,
     resetUpgradeState,
     state.phase,
     state.recoveryReason,

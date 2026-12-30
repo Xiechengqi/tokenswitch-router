@@ -867,7 +867,9 @@ Share Market、Client Market 和统一账务不创建商品级聊天室。Router
 
 Server 使用 installation Ed25519 身份向 `POST /v1/installations/upgrade-task-report` 上报升级状态，签名 action 固定为 `installation_upgrade_task_report_v1`。canonical payload 顺序为 `taskId`、`status`、`restartPending`、`logs`、`targetCommitId`、可选 `failure`、`restartAfter`、`updatedAt`；为了兼容旧 Server，`failure` 不存在时不得序列化该字段，原有签名串保持不变。
 
-`failure` 结构为 `failureCode`、`stage`、可选 `exitCode`、`diagnostic`。它只允许出现在 `status=failed` 的报告中；原因码只接受小写 ASCII、数字与下划线，code/stage 最长 128 字节，diagnostic 必须非空且最多 4096 字节。Router 在 signed report、Client Web reconcile 和 status read 三条路径中持久化并返回同一对象；终态任务不得被迟到的 `running` report 清除诊断。
+`failure` 包含 `failureCode`、`stage`、可选 `exitCode` 与 `diagnostic`。Client 仅在 `status=failed` 时发送。原因码只接受小写 ASCII、数字与下划线，code/stage 最长 128 字节，diagnostic 必须非空且最多 4096 字节。失败诊断不合法时 Router 返回 400。旧 Client 可能在恢复成功后仍附带旧诊断，Router 按原文验签并保留报文大小限制，签名上报和 Client Web 对账都丢弃非失败状态的诊断。按时间顺序接受同一 `taskId` 从 `failed` 到 `success`，同时清空已存诊断。迟到的 `running` 不能覆盖终态或清除失败诊断。
+
+上报失败时 Client 从 2 秒开始指数退避，最长 5 分钟。收到 400、409 或 422 时直接等待 5 分钟。新任务或报告内容变化会重置退避并在下次轮询立即上报，单独修改 `updatedAt` 不触发重报。
 
 Router 在向 Client 发起目标 commit 可确定的升级前检查历史失败。同一目标（完整 SHA 与至少 7 位的大小写不敏感前缀视为同一 commit）在至少两个不同 installation 上出现同一种确定性原因时返回 `409 Conflict`（code=`CLIENT_UPGRADE_ROLLOUT_CIRCUIT_OPEN`）并打开 rollout circuit。当前确定性集合只有：
 
@@ -876,7 +878,9 @@ Router 在向 Client 发起目标 commit 可确定的升级前检查历史失败
 
 `upgrade_failed`、`resource_preflight_failed`、`health_check_timeout` 等不进入熔断计数。熔断按目标 commit 隔离，不影响其他 release；Router Web 收到该 409 后禁用当前 installation 的连续重试。
 
-Router Web 的升级按钮只把进行中的任务写入 `sessionStorage`（`tokenswitch_router_client_upgrade_v3:`）。`failed` / `idle` 不落盘，刷新走 discovery：没有 running task 则回到普通「升级」，不把历史失败闩回「重试升级」。同一标签里的失败闩只在隧道在线且 `installations.status` 上报的 `commitId` 相对失败时快照发生变化时静默清除；不使用 `updateAvailable=false`（已经是最新仍预检失败时会抹掉诊断）。`CLIENT_UPGRADE_ROLLOUT_CIRCUIT_OPEN` 的 `retryBlocked` 保持到离开该标签。`installation_upgrade_tasks` 终态仍以 Server 上报为准，手动换二进制不会把失败任务改成 success。
+Router Web 只把进行中的任务写入 `sessionStorage`（`tokenswitch_router_client_upgrade_v3:`）。刷新时只发现运行中的任务。当前标签页对有任务 ID 的失败每分钟复查一次，成功时沿用正常完成流程，失败时不重复弹窗。在线 Client 换到不同提交后，页面仍可静默清除旧尝试。熔断引起的 `retryBlocked` 保留到离开该标签。
+
+所有者和租户读取任务时，如果已报告的程序提交匹配失败任务的目标，或 Client 在失败后明确上报 `updateAvailable=false`，Router 返回 `success`、`restartPending=false` 并省略 `failure`。该展示规则保留原任务和熔断证据。缺失的更新状态和升级前报告的「无更新」不能覆盖新的失败。
 
 ---
 
