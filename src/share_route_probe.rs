@@ -1,6 +1,6 @@
 //! Public Share reachability and direct confirmation over the same SSH forward.
 //! A direct success alone cannot certify the public URL. No probe retires a Share.
-use crate::client_web_probe::{http, request};
+use crate::client_web_probe::{Target, http, request};
 use crate::config::Config;
 use crate::proxy::{self, ProxyRegistry, RouteEntry};
 use crate::store::{AppStore, RouteHealthStatus, ShareRouteTarget};
@@ -214,7 +214,14 @@ async fn check(
         Err(result) => return result,
     };
     let revision = route.probe_revision();
-    let Ok(public) = request(client, public_url, installation, &secret, false).build() else {
+    let Ok(public) = request(
+        client,
+        public_url,
+        installation,
+        &secret,
+        Target::Public(&store.tunnel_gets),
+    )
+    .build() else {
         return (RouteHealthStatus::Unknown, "probe_router_error");
     };
     let probe = route.share_probes().begin(&public.headers()["x-ctl-nonce"]);
@@ -242,9 +249,15 @@ async fn check(
     }
     let direct_url = format!("http://{}", route.route_target());
     let direct = Verdict::from_result(
-        request(client, &direct_url, installation, &secret, true)
-            .send()
-            .await,
+        request(
+            client,
+            &direct_url,
+            installation,
+            &secret,
+            Target::Direct(route),
+        )
+        .send()
+        .await,
     );
     if route.probe_revision() != revision {
         // A late successful response contradicts any negative tunnel verdict.
@@ -281,16 +294,19 @@ mod tests {
     #[test]
     fn only_the_pending_signed_probe_on_this_transport_can_be_forwarded_once() {
         let pending = Pending::default();
+        let gets = crate::ctl_client::TunnelGets::default();
         let request = request(
             http().unwrap(),
             "https://example.org",
             "id",
             "secret",
-            false,
+            Target::Public(&gets),
         )
         .build()
         .unwrap();
         let headers = request.headers();
+        let nonce = headers["x-ctl-nonce"].to_str().unwrap();
+        assert!(gets.take("id", nonce, std::time::Instant::now()));
         let probe = pending.begin(&headers["x-ctl-nonce"]);
         let mut other = headers.clone();
         other.remove("x-ctl-nonce");

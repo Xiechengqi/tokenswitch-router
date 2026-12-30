@@ -6396,8 +6396,14 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         .share_id = route.share_id.clone();
     if is_internal_share_router_path
         && method == axum::http::Method::GET
-        && !authorize_internal_share_router_get(&state, &route, &parts.headers, &path_and_query)
-            .await
+        && !authorize_internal_share_router_get(
+            &state,
+            &route,
+            &parts.headers,
+            &path_and_query,
+            crate::ctl_client::ControlTime::now,
+        )
+        .await
     {
         return simple_response(StatusCode::NOT_FOUND, "not-found");
     }
@@ -11055,6 +11061,7 @@ async fn authorize_internal_share_router_get(
     route: &RouteEntry,
     headers: &HeaderMap,
     path_and_query: &str,
+    clock: impl FnOnce() -> crate::ctl_client::ControlTime,
 ) -> bool {
     let Some(route_installation_id) = route.installation_id() else {
         return false;
@@ -11083,6 +11090,7 @@ async fn authorize_internal_share_router_get(
     else {
         return false;
     };
+    let now = clock();
     if !crate::ctl_client::verify_control_request_signature(
         "GET",
         path_and_query,
@@ -11091,25 +11099,22 @@ async fn authorize_internal_share_router_get(
         timestamp_ms,
         nonce,
         signature,
-        chrono::Utc::now().timestamp_millis(),
+        now.wall_ms,
     ) {
         return false;
     }
-    match state
+    let sent_here = state
         .store
-        .consume_control_request_nonce(route_installation_id, nonce)
-        .await
-    {
-        Ok(()) => true,
-        Err(error) => {
-            warn!(
-                installation_id = route_installation_id,
-                error = %error,
-                "rejected replayed or invalid control request nonce"
-            );
-            false
-        }
+        .tunnel_gets
+        .take(route_installation_id, nonce, now.monotonic);
+    if !sent_here {
+        warn!(
+            installation_id = route_installation_id,
+            path = path_and_query.split('?').next().unwrap_or_default(),
+            "rejected a signed tunnel GET that this process did not send or already used"
+        );
     }
+    sent_here
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -12171,6 +12176,201 @@ pub(crate) mod tests {
         }
     }
 
+    async fn internal_share_get_fixture(
+        name: &str,
+    ) -> (ServerState, RouteEntry, String, String, Config) {
+        let config = proxy_test_config(name);
+        let proxy = Arc::new(ProxyRegistry::default());
+        let state = proxy_test_state(&config, proxy.clone());
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[31_u8; 32]);
+        let registered = state
+            .store
+            .register_installation(
+                signed_registration_request(&signing_key, "nonce-internal-share-get"),
+                crate::models::ClientMetadata {
+                    ip: None,
+                    country_code: None,
+                },
+            )
+            .await
+            .unwrap();
+        proxy
+            .set_route_with_kind(
+                "share-a".into(),
+                "127.0.0.1:1".into(),
+                RouteKind::Share,
+                Some(registered.installation_id.clone()),
+                None,
+                Some("share-a".into()),
+                Some("Share A".into()),
+                false,
+                -1,
+                None,
+            )
+            .await;
+        let route = proxy.route_by_share_id("share-a").await.unwrap();
+        (
+            state,
+            route,
+            registered.installation_id,
+            registered.control_secret,
+            config,
+        )
+    }
+
+    fn signed_tunnel_get_headers(
+        gets: &crate::ctl_client::TunnelGets,
+        path: &str,
+        installation: &str,
+        secret: &str,
+        time: crate::ctl_client::ControlTime,
+    ) -> HeaderMap {
+        let signed = gets
+            .authorize(
+                reqwest::Client::new().get(format!("http://share-a.router.test{path}")),
+                path,
+                installation,
+                secret,
+                time,
+            )
+            .build()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        for (name, value) in signed.headers() {
+            headers.insert(name, value.clone());
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn every_public_internal_get_kind_validates_once_and_never_uses_database_nonces() {
+        let (state, route, installation, secret, config) =
+            internal_share_get_fixture("internal-get-kinds").await;
+        let scope = "a".repeat(64);
+        let paths = [
+            "/_share-router/health".to_owned(),
+            "/_share-router/request-logs?shareId=share-a&afterSequence=7&limit=20&imageHistory=true"
+                .to_owned(),
+            "/_share-router/share-runtime?shareId=share-a".to_owned(),
+            format!(
+                "/_share-router/model-catalog?shareId=share-a&app=claude&providerId=provider-test&scope={scope}"
+            ),
+        ];
+
+        for path in &paths {
+            let time = crate::ctl_client::ControlTime::now();
+            let headers = signed_tunnel_get_headers(
+                &state.store.tunnel_gets,
+                path,
+                &installation,
+                &secret,
+                time,
+            );
+            assert!(
+                authorize_internal_share_router_get(&state, &route, &headers, path, || time).await,
+                "first validation must pass for {path}"
+            );
+            assert!(
+                !authorize_internal_share_router_get(&state, &route, &headers, path, || time).await,
+                "replayed validation must fail for {path}"
+            );
+        }
+
+        let conn = state.store.conn.lock().await;
+        let database_nonces: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM request_nonces WHERE action = 'ctl_control_request'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(database_nonces, 0);
+        drop(conn);
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn internal_get_rejects_unregistered_expired_and_bad_signatures_without_consuming() {
+        let (state, route, installation, secret, config) =
+            internal_share_get_fixture("internal-get-negative").await;
+        let path = "/_share-router/health";
+
+        let other_registry = crate::ctl_client::TunnelGets::default();
+        let unregistered_time = crate::ctl_client::ControlTime::now();
+        let unregistered = signed_tunnel_get_headers(
+            &other_registry,
+            path,
+            &installation,
+            &secret,
+            unregistered_time,
+        );
+        assert!(
+            !authorize_internal_share_router_get(&state, &route, &unregistered, path, || {
+                unregistered_time
+            },)
+            .await
+        );
+
+        let base = Instant::now();
+        let sent = crate::ctl_client::ControlTime {
+            wall_ms: 1_700_000_000_000,
+            monotonic: base,
+        };
+        let expired_headers =
+            signed_tunnel_get_headers(&state.store.tunnel_gets, path, &installation, &secret, sent);
+        let expired = crate::ctl_client::ControlTime {
+            wall_ms: sent.wall_ms,
+            monotonic: base + Duration::from_secs(5 * 60) + Duration::from_millis(1),
+        };
+        assert!(
+            !authorize_internal_share_router_get(&state, &route, &expired_headers, path, || {
+                expired
+            })
+            .await
+        );
+
+        let time = crate::ctl_client::ControlTime::now();
+        let mut headers =
+            signed_tunnel_get_headers(&state.store.tunnel_gets, path, &installation, &secret, time);
+        let signature = headers["x-ctl-signature"].clone();
+        headers.insert("x-ctl-signature", HeaderValue::from_static("not-base64"));
+        assert!(
+            !authorize_internal_share_router_get(&state, &route, &headers, path, || time).await,
+            "a bad signature must fail before the nonce is consumed"
+        );
+        headers.insert("x-ctl-signature", signature);
+        assert!(
+            authorize_internal_share_router_get(&state, &route, &headers, path, || time).await,
+            "the same nonce remains usable after the bad-signature attempt"
+        );
+        assert!(
+            !authorize_internal_share_router_get(&state, &route, &headers, path, || time).await
+        );
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn internal_get_survives_the_wall_clock_moving_backwards() {
+        let (state, route, installation, secret, config) =
+            internal_share_get_fixture("internal-get-clock-backwards").await;
+        let path = "/_share-router/health";
+        let sent = crate::ctl_client::ControlTime {
+            wall_ms: 1_800_000_000_000,
+            monotonic: Instant::now(),
+        };
+        let headers =
+            signed_tunnel_get_headers(&state.store.tunnel_gets, path, &installation, &secret, sent);
+        let received = crate::ctl_client::ControlTime {
+            wall_ms: sent.wall_ms - 60_000,
+            monotonic: sent.monotonic + Duration::from_millis(1),
+        };
+
+        assert!(
+            authorize_internal_share_router_get(&state, &route, &headers, path, || received).await
+        );
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
     #[tokio::test]
     async fn public_free_share_route_still_requires_router_api_token() {
         let config = proxy_test_config("free-share-missing-token");
@@ -12402,16 +12602,18 @@ pub(crate) mod tests {
             .await;
 
         let path = "/_share-router/request-logs?shareId=share-a";
-        let signed = crate::ctl_client::authorize_control_request(
-            reqwest::Client::new().get(format!("http://share-a.router.test{path}")),
-            "GET",
-            path,
-            &registered.installation_id,
-            &control_secret,
-            &[],
-        )
-        .build()
-        .unwrap();
+        let signed = state
+            .store
+            .tunnel_gets
+            .authorize(
+                reqwest::Client::new().get(format!("http://share-a.router.test{path}")),
+                path,
+                &registered.installation_id,
+                &control_secret,
+                crate::ctl_client::ControlTime::now(),
+            )
+            .build()
+            .unwrap();
         let mut request = Request::builder()
             .method("GET")
             .uri(path)

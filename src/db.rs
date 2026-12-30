@@ -601,6 +601,18 @@ impl Connection {
         self.inner.last_insert_rowid()
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        self.mode == ConnectionMode::Local
+    }
+
+    pub(crate) fn is_autocommit(&self) -> bool {
+        self.inner.is_autocommit()
+    }
+
+    pub(crate) fn synchronous(&self) -> Result<i64> {
+        self.query_row("PRAGMA synchronous", [], |row| row.get(0))
+    }
+
     pub fn pragma_update<T: ToSql>(
         &self,
         _schema: Option<&str>,

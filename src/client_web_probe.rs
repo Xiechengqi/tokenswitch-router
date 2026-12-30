@@ -1,6 +1,7 @@
 //! Only the periodic Client Web coordinator can decide to retire an active
 //! Web route. Public proxy failures alone cannot identify a broken tunnel.
 use crate::config::Config;
+use crate::ctl_client::{ControlTime, TunnelGets};
 use crate::proxy::{self, ProxyRegistry, RouteEntry};
 use crate::store::{AppStore, ClientTunnelRouteTarget, RouteHealthStatus};
 use reqwest::{Client, StatusCode};
@@ -50,23 +51,38 @@ fn classify(status: StatusCode) -> Verdict {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Public(&'a TunnelGets),
+    Direct(&'a RouteEntry),
+}
+
 pub(crate) fn request(
     client: &Client,
     base: &str,
     installation: &str,
     secret: &str,
-    direct: bool,
+    target: Target<'_>,
 ) -> reqwest::RequestBuilder {
-    let mut request = client
+    let request = client
         .get(format!("{base}{PATH}"))
         .header("X-Share-Router-Probe", "1");
-    if direct {
-        request = request
-            .header("connection", "close")
-            .timeout(Duration::from_secs(2));
+    // The direct confirmation always gets a fresh signature and nonce.
+    match target {
+        Target::Public(gets) => {
+            gets.authorize(request, PATH, installation, secret, ControlTime::now())
+        }
+        Target::Direct(_) => crate::ctl_client::authorize_control_request(
+            request
+                .header("connection", "close")
+                .timeout(Duration::from_secs(2)),
+            "GET",
+            PATH,
+            installation,
+            secret,
+            &[],
+        ),
     }
-    // Never replay a signed request, including its nonce, on another path.
-    crate::ctl_client::authorize_control_request(request, "GET", PATH, installation, secret, &[])
 }
 
 async fn send(
@@ -74,16 +90,16 @@ async fn send(
     base: &str,
     installation: &str,
     secret: &str,
-    direct: Option<&RouteEntry>,
+    target: Target<'_>,
 ) -> Verdict {
-    match request(client, base, installation, secret, direct.is_some())
+    match request(client, base, installation, secret, target)
         .send()
         .await
     {
         Ok(response) => {
             let verdict = classify(response.status());
             if verdict == Verdict::Success
-                && let Some(route) = direct
+                && let Target::Direct(route) = target
             {
                 route.observe_web_capacity(response.headers());
             }
@@ -121,7 +137,7 @@ pub(super) async fn observe(
         &config.tunnel_url(&target.subdomain),
         &target.installation_id,
         &secret,
-        None,
+        Target::Public(&store.tunnel_gets),
     )
     .await;
     if !proxy.current_web_target(&route).await {
@@ -176,7 +192,7 @@ async fn confirm(
             return CHANGED;
         }
         let direct = format!("http://{}", route.route_target());
-        let result = send(client, &direct, installation, secret, Some(route)).await;
+        let result = send(client, &direct, installation, secret, Target::Direct(route)).await;
         if !proxy.current_web_target(route).await {
             return CHANGED;
         }

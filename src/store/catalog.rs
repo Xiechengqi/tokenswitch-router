@@ -350,17 +350,18 @@ impl AppStore {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| false)?;
-        let mut response = authorize_control_request(
-            client.get(format!("{}{path}", config.tunnel_url(&key.domain))),
-            "GET",
-            &path,
-            &key.installation,
-            &secret,
-            &[],
-        )
-        .send()
-        .await
-        .map_err(|_| true)?;
+        let mut response = self
+            .tunnel_gets
+            .authorize(
+                client.get(format!("{}{path}", config.tunnel_url(&key.domain))),
+                &path,
+                &key.installation,
+                &secret,
+                ControlTime::now(),
+            )
+            .send()
+            .await
+            .map_err(|_| true)?;
         if response.status() != StatusCode::OK {
             return Err(matches!(response.status().as_u16(), 429 | 502 | 504));
         }

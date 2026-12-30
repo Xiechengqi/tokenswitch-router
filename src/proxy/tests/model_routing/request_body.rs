@@ -474,16 +474,19 @@ async fn claude_tunnel_zstd_is_bound_to_verified_probe_and_original_body() {
         if step == 2 {
             // Use the production control GET path, including its nonce.
             let health = "/_share-router/health";
-            let signed = crate::ctl_client::authorize_control_request(
-                reqwest::Client::new().get("http://127.0.0.1/"),
-                "GET",
-                health,
-                id,
-                &secret,
-                &[],
-            )
-            .build()
-            .unwrap();
+            let signed = f
+                .state
+                .store
+                .tunnel_gets
+                .authorize(
+                    reqwest::Client::new().get("http://127.0.0.1/"),
+                    health,
+                    id,
+                    &secret,
+                    crate::ctl_client::ControlTime::now(),
+                )
+                .build()
+                .unwrap();
             let mut probe = Request::builder()
                 .uri(health)
                 .header("host", format!("queue-0.{}", f.config.tunnel_domain))
