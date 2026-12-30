@@ -76,6 +76,7 @@ jobs:
           npm run test:market-alerts
           npm run test:market-guide
           npm run test:usd-micros
+          npm run test:supplier-model-prices
           npm run test:subscription-usage
           npm run test:auth-password
           npm run test:market-wallet

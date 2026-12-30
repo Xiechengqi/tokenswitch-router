@@ -13,6 +13,8 @@ const DENOMINATOR: i128 = 3_125_000_000_000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Terms {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_supplier: Option<String>,
     pub price_key: String,
     pub price_revision: String,
     pub coefficient_ppm: i64,
@@ -23,7 +25,14 @@ pub(super) struct Terms {
     pub price: ExecutionModelPrice,
 }
 
-fn invalid() -> AppError {
+pub(super) fn output(price: &ExecutionModelPrice) -> i64 {
+    price
+        .rates
+        .get("standard/base")
+        .and_then(|r| r.output.as_deref()?.parse().ok())
+        .unwrap_or(i64::MAX)
+}
+pub(super) fn invalid() -> AppError {
     AppError::coded_bad_request(
         "market_price_unavailable",
         "Missing a complete tariff for this model or service tier",
@@ -31,20 +40,37 @@ fn invalid() -> AppError {
     )
 }
 
-/// Use exact catalog rows only. Neither display fallbacks nor a seller's
-/// installation-local overlay are a source of executable prices.
-pub(super) fn freeze(
-    catalog: &PricingCatalog,
+/// An explicitly selected product key remains the fallback for synthetic
+/// product names. The supplier decision always belongs to the sold model.
+pub(super) fn product_price<'a>(
+    catalog: &'a PricingCatalog,
+    supplier: &str,
+    model: &str,
     key: &str,
-    tier: &str,
     at: i64,
+) -> Option<&'a crate::model_pricing::ModelPrice> {
+    let at = at / 1000;
+    catalog.supplier_override(supplier, model, at).or_else(|| {
+        let name = model.trim().to_ascii_lowercase();
+        if key == name || catalog.canonical(&name) == Some(key) {
+            catalog.lookup(&name, at).map(|(_, p)| p)
+        } else {
+            catalog.price_at(key, at)
+        }
+    })
+}
+pub(super) fn freeze_model(
+    catalog: &PricingCatalog,
+    model: &crate::model_pricing::ModelPrice,
+    tier: ServiceTier,
     coefficient_ppm: i64,
     product_revision: i64,
     commission: &crate::market_commission::Terms,
 ) -> Result<Terms> {
-    let tier = ServiceTier::parse(tier).ok_or_else(invalid)?;
-    let price = tariff(catalog, key, tier, at)?;
+    let price = tariff_model(model, tier)?;
+    let key = &model.price_key;
     Ok(Terms {
+        price_supplier: None,
         price_key: key.into(),
         price_revision: catalog.revision().into(),
         coefficient_ppm,
@@ -56,6 +82,26 @@ pub(super) fn freeze(
     })
 }
 
+#[cfg(test)]
+pub(super) fn freeze(
+    catalog: &PricingCatalog,
+    key: &str,
+    tier: &str,
+    at: i64,
+    coefficient_ppm: i64,
+    product_revision: i64,
+    commission: &crate::market_commission::Terms,
+) -> Result<Terms> {
+    freeze_model(
+        catalog,
+        catalog.price_at(key, at / 1000).ok_or_else(invalid)?,
+        ServiceTier::parse(tier).ok_or_else(invalid)?,
+        coefficient_ppm,
+        product_revision,
+        commission,
+    )
+}
+#[cfg(test)]
 pub(super) fn tariff(
     catalog: &PricingCatalog,
     key: &str,
@@ -63,6 +109,12 @@ pub(super) fn tariff(
     at: i64,
 ) -> Result<ExecutionModelPrice> {
     let model = catalog.price_at(key, at / 1000).ok_or_else(invalid)?;
+    tariff_model(model, tier)
+}
+pub(super) fn tariff_model(
+    model: &crate::model_pricing::ModelPrice,
+    tier: ServiceTier,
+) -> Result<ExecutionModelPrice> {
     let mut rates = std::collections::BTreeMap::new();
     for ctx in [ContextTier::Base, ContextTier::Long] {
         if ctx == ContextTier::Long && model.long_context_threshold.is_none() {
@@ -72,12 +124,18 @@ pub(super) fn tariff(
         // Responses can read a prompt cache without a request-side opt-in.
         // The catalog also uses zero for a missing field. Do not publish a
         // tariff that can only be priced after seeing the upstream receipt.
-        if r.cache_read_micros_per_1m <= 0 {
+        // Manual supplier prices explicitly specify zero. A LiteLLM zero
+        // can still mean missing data, including on an anchored row.
+        let explicit = crate::model_price_catalog::supplier::manual(&model.price_key);
+        if !explicit && r.cache_read_micros_per_1m <= 0 {
             return Err(invalid());
         }
-        let positive = |n: i64| (n > 0).then(|| n.to_string());
+        let positive = |n: i64| (explicit || n > 0).then(|| n.to_string());
         let write = positive(r.cache_write_5m_micros_per_1m);
-        let long = r.cache_write_1h_micros_per_1m.and_then(positive);
+        let long = r
+            .cache_write_1h_micros_per_1m
+            .and_then(positive)
+            .or_else(|| explicit.then(|| write.clone()).flatten());
         let cache_write_policy = match (write.is_some(), long.is_some()) {
             (true, true) => CacheWritePolicy::Both,
             (true, false) => CacheWritePolicy::FiveMinutesOnly,

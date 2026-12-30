@@ -60,7 +60,6 @@ struct Switched {
 
 #[derive(Default)]
 struct Model {
-    price: Option<ExecutionModelPrice>,
     amount: Option<i128>,
     requests: u64,
     input: u64,
@@ -141,18 +140,27 @@ impl Day {
         json!({"expired": true, "usedPicos": self.used.to_string()})
     }
 
+    #[cfg(test)]
     pub fn view<'a>(
         &self,
         c: &Connection,
-        price_at: impl Fn(&str, i64) -> Option<&'a ModelPrice>,
+        price: impl Fn(&str, i64) -> Option<&'a ModelPrice>,
     ) -> Result<Value> {
+        self.view_for(c, |_, model, at| price(model, at))
+    }
+    pub fn view_for<'a>(
+        &self,
+        c: &Connection,
+        price_at: impl Fn(Option<&str>, &str, i64) -> Option<&'a ModelPrice>,
+    ) -> Result<Value> {
+        let bindings = crate::supplier_prices::Bindings::share(c, &self.sub.share)?;
         let mut models = BTreeMap::<String, Model>::new();
         let (mut latest, mut expensive) = (Vec::new(), Vec::new());
         let mut explained = 0;
         let mut by_key = BTreeMap::<(Option<String>, Option<String>), (i128, u64)>::new();
         let mut logs = c.prepare(&format!(
             "SELECT {USAGE_COLUMNS},client_family,status_code,t.id,t.name,k.usage_picos,
-                    x.input_count,x.output_count,x.thinking_off
+                    x.input_count,x.output_count,x.thinking_off,l.price_supplier,l.app_type
              FROM share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
              LEFT JOIN usage_observations x ON x.market='share' AND x.request_id=l.request_id
                   AND x.buyer=?7 AND x.share_id=l.share_id AND x.installation=l.installation_id
@@ -195,16 +203,18 @@ impl Day {
                     r.get::<_, Option<u64>>(15)?
                         .zip(r.get::<_, Option<u64>>(16)?)
                         .zip(r.get::<_, Option<bool>>(17)?),
+                    r.get::<_, Option<String>>(18)?,
+                    r.get::<_, String>(19)?,
                 ))
             },
         )?;
         let price_end = (self.end - 1) / 1000;
-        let canonical = |model: &str| {
+        let canonical = |supplier: Option<&str>, model: &str| {
             let clean = model.trim().to_ascii_lowercase();
             if clean.is_empty() {
                 return clean;
             }
-            price_at(&clean, price_end)
+            price_at(supplier, &clean, price_end)
                 .map(|price| price.price_key.clone())
                 .unwrap_or(clean)
         };
@@ -221,15 +231,16 @@ impl Day {
                 credential,
                 priced,
                 estimate,
+                stored,
+                app,
             ) = row?;
+            let supplier = stored.as_deref().or_else(|| bindings.get(&app));
             let cached = tokens.cache_read + writes;
-            let model = models.entry(key.clone()).or_insert_with_key(|key| Model {
-                price: price_at(key, price_end).and_then(execution_price),
-                ..Default::default()
-            });
+            let model = models.entry(key.clone()).or_default();
+            let price = price_at(supplier, &key, price_end).and_then(execution_price);
             let amount = priced
                 .and_then(|s| s.parse::<i128>().ok())
-                .or_else(|| amount(model.price.as_ref(), tier, &tokens));
+                .or_else(|| amount(price.as_ref(), tier, &tokens));
             let totals = by_key.entry(credential).or_default();
             totals.0 += amount.unwrap_or_default();
             totals.1 += 1;
@@ -243,11 +254,11 @@ impl Day {
             model.requests += 1;
             let switched = !key.is_empty()
                 && !requested.is_empty()
-                && canonical(&requested) != canonical(&key);
+                && canonical(supplier, &requested) != canonical(supplier, &key);
             if switched {
                 model.switched.requests += 1;
                 *model.switched.names.entry(requested.clone()).or_default() += 1;
-                let requested_amount = price_at(&requested, price_end)
+                let requested_amount = price_at(supplier, &requested, price_end)
                     .and_then(execution_price)
                     .and_then(|price| price.price(tier.as_str(), &tokens).ok())
                     .map(|price| price.usage_picos);

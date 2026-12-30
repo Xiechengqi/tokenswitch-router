@@ -234,6 +234,7 @@ pub(super) fn quote_tx(
     supplier: &str,
     coefficient_ppm: i64,
     now: i64,
+    selected: Option<&Terms>,
 ) -> Result<(String, i64)> {
     prices.check(prices.effective(supplier, coefficient_ppm))?;
     let (current, raw, buyer, key, held): (Option<String>, String, String, String, i64) = c.query_row(
@@ -241,11 +242,32 @@ pub(super) fn quote_tx(
         params![id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
-    // Same supplier, same frozen terms, even if its catalog changed.
-    let quote = if current.as_deref() == Some(supplier) {
+    // A retry at the same site keeps its original tariff even across edits.
+    // Orders predating site-aware pricing retain the old supplier-only rule.
+    let mut terms: Terms = decode(&raw)?;
+    let same_site = terms
+        .price_supplier
+        .as_ref()
+        .zip(selected.and_then(|s| s.price_supplier.as_ref()))
+        .is_none_or(|(old, new)| old == new);
+    let quote = if current.as_deref() == Some(supplier) && same_site {
         (raw, held)
     } else {
-        let mut terms: Terms = decode(&raw)?;
+        if let Some(selected) = selected {
+            let resources = std::mem::take(&mut terms.price.resources);
+            if key == "web" && terms.price != selected.price {
+                return Err(AppError::coded_conflict(
+                    "token_quote_changed",
+                    "Confirm the current price before buying",
+                    json!({}),
+                ));
+            }
+            terms.price.clone_from(&selected.price);
+            terms.price.resources = resources;
+            terms.price_supplier.clone_from(&selected.price_supplier);
+            terms.price_key.clone_from(&selected.price_key);
+            terms.price_revision.clone_from(&selected.price_revision);
+        }
         terms.coefficient_ppm = coefficient_ppm;
         let reserved = reserve(&terms, &bounds_tx(c, id)?)?;
         (encode(&terms)?, reserved)

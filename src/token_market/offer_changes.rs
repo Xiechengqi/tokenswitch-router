@@ -213,16 +213,15 @@ impl History {
         {
             return Ok(None);
         }
-        let covers = |(supplier, model): &Key, quote: &Quote| {
-            quote.apis.iter().any(|&api| {
-                listing.covers(s, api, supplier, model)
-                    && source.route(s, api, model, ts) == Some(supplier.as_str())
-                    && api.enabled(s)
-                    && api
-                        .provider(s)
-                        .is_some_and(|v| v.enabled && supply::allowed(model, v))
-            })
+        let covers_api = |(supplier, model): &Key, api: Api| {
+            listing.covers(s, api, supplier, model)
+                && source.route(s, api, model, ts) == Some(supplier.as_str())
+                && api.enabled(s)
+                && api
+                    .provider(s)
+                    .is_some_and(|v| v.enabled && supply::allowed(model, v))
         };
+        let covers = |key: &Key, quote: &Quote| quote.apis.iter().any(|&api| covers_api(key, api));
         let changes = self.select(applied, net, covers);
         let mut official = official_prices::Changes::new();
         if !self.official.is_empty()
@@ -232,10 +231,23 @@ impl History {
                     .is_none())
         {
             for (k, q) in &self.live {
-                if let Some(v) = self.official.get(&k.1)
+                if let Some(v) = q
+                    .apis
+                    .iter()
+                    .filter(|&&api| covers_api(k, api))
+                    .find_map(|&api| {
+                        let key = api
+                            .provider(s)
+                            .and_then(|p| crate::supplier_prices::provider_key(p, api.source(s)))
+                            .filter(|id| id.split_once('@').is_some_and(|(base, _)| base == k.0));
+                        official_prices::for_source(
+                            &self.official,
+                            &k.1,
+                            key.as_deref().unwrap_or(&k.0),
+                        )
+                    })
                     && v.at_ms > applied
                     && (!net || v.lower)
-                    && covers(k, q)
                 {
                     official.insert(k.1.clone(), v.clone());
                 }
@@ -483,7 +495,7 @@ pub(super) fn scan_tx(
         return Ok(watch);
     }
     if !prices.is_empty() {
-        prices.retain(|model, _| products.iter().any(|p| p.enabled && p.model == *model));
+        prices.retain(|_, v| products.iter().any(|p| p.enabled && p.model == v.model));
         price_notices::official_tx(c, &prices, price_seq, ts)?;
         if enabled {
             prices.retain(|_, v| v.lower);

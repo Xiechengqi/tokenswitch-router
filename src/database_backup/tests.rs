@@ -96,6 +96,20 @@ fn online_copy_includes_committed_wal_pages_and_generated_columns_during_a_write
     assert!(Backups::new(&config, 900).due(600 + 24 * HOUR).unwrap());
 }
 
+fn rewind_supplier_prices(db: &crate::db::Connection) {
+    db.execute_batch(
+        "DROP TRIGGER supplier_binding_added; DROP TRIGGER supplier_binding_removed;
+         DROP TRIGGER supplier_binding_changed; DROP TRIGGER supplier_product_added;
+         DROP TRIGGER supplier_product_removed; DROP TRIGGER supplier_product_changed;
+         DROP TABLE supplier_price_state;
+         DROP TABLE supplier_price_overlays; DROP TABLE supplier_model_usage;
+         DROP TABLE supplier_models; DROP TABLE supplier_price_history;
+         DROP TABLE supplier_model_prices; ALTER TABLE share_request_logs DROP COLUMN price_supplier;
+         ALTER TABLE share_usage_hours DROP COLUMN price_supplier; DELETE FROM schema_migrations WHERE version=231",
+    )
+    .unwrap();
+}
+
 #[test]
 fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() {
     let (_dir, config) = fixture();
@@ -105,16 +119,13 @@ fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() 
         crate::schema::apply_with_hook(&db, || b.before_migration(10)).unwrap();
         assert!(!b.dir.exists());
     }
-    db.execute_batch(
-        "DROP TABLE share_daily_covers; DELETE FROM schema_migrations WHERE version=230",
-    )
-    .unwrap();
+    rewind_supplier_prices(&db);
     crate::schema::apply_with_hook(&db, || b.before_migration(20)).unwrap();
     let files = b.view().unwrap().files;
     assert_eq!(files.len(), 1);
     assert_eq!(
         parse_name(files[0].path.file_name().unwrap().to_str().unwrap()),
-        Some((20, Kind::BeforeMigration, 229))
+        Some((20, Kind::BeforeMigration, 230))
     );
     let output = config.data_dir.join("previous.db");
     zstd::stream::copy_decode(
@@ -128,13 +139,13 @@ fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() 
             .query_row("SELECT max(version) FROM schema_migrations", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
-        229
+        230
     );
     assert_eq!(
         db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        230
+        231
     );
 }
 
@@ -330,10 +341,7 @@ fn never_follows_backup_symlinks_and_migration_continues_after_failure() {
     use std::os::unix::fs::symlink;
     let (_dir, config) = fixture();
     let db = database_at(&config.database.path).unwrap();
-    db.execute_batch(
-        "DROP TABLE share_daily_covers; DELETE FROM schema_migrations WHERE version=230",
-    )
-    .unwrap();
+    rewind_supplier_prices(&db);
     let b = Backups::new(&config, 0);
     let other = config.data_dir.join("outside");
     fs::create_dir(&other).unwrap();
@@ -345,7 +353,7 @@ fn never_follows_backup_symlinks_and_migration_continues_after_failure() {
         db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        230
+        231
     );
     fs::remove_file(&b.dir).unwrap();
     fs::create_dir(&b.dir).unwrap();

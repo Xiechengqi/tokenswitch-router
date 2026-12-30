@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) struct Product {
     pub model: String,
     pub price_key: String,
+    #[serde(skip)]
+    pub sites: std::sync::Arc<BTreeMap<String, BTreeSet<String>>>,
     /// Accepted provider types. A value is this model's own coefficient;
     /// `None` follows the supplier.
     pub sources: BTreeMap<String, Option<i64>>,
@@ -28,6 +30,15 @@ pub(super) struct Product {
 }
 
 impl Product {
+    pub fn price_sources<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
+        let sites = self.sites.get(id);
+        sites
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(sites.is_none().then_some(id))
+    }
+
     pub fn same_terms(&self, old: &Self) -> bool {
         self.model == old.model
             && self.price_key == old.price_key
@@ -65,6 +76,7 @@ pub(super) fn suppliers(c: &Connection) -> Result<BTreeMap<String, i64>> {
 
 pub(super) fn products(c: &Connection) -> Result<Vec<Product>> {
     let rates = suppliers(c)?;
+    let sites = crate::supplier_prices::Bindings::market_sites(c)?;
     let mut rules = routes::read(c)?;
     let global = rules.remove("").unwrap_or_else(routes::defaults);
     let rows=c.prepare("SELECT model,price_key,sources_json,enabled,revision FROM token_market_products ORDER BY model")?
@@ -82,6 +94,7 @@ pub(super) fn products(c: &Connection) -> Result<Vec<Product>> {
                 enabled,
                 revision,
                 rates: rates.clone(),
+                sites: sites.clone(),
             };
             p.configure(&global);
             Ok(p)
@@ -89,34 +102,57 @@ pub(super) fn products(c: &Connection) -> Result<Vec<Product>> {
         .collect()
 }
 
-/// Terms at the product's lowest price. Allocation replaces the coefficient
-/// with the chosen supplier's.
+pub(super) fn quotes(
+    c: &Connection,
+    store: &AppStore,
+    p: &Product,
+    now: i64,
+) -> Result<BTreeMap<String, std::sync::Arc<pricing::Terms>>> {
+    let commission = crate::market_commission::terms_at_tx(c, &time(now)?)?;
+    let catalog = store.pricing_catalog();
+    Ok(p.sources
+        .keys()
+        .flat_map(|id| p.price_sources(id).map(move |key| (id, key)))
+        .filter_map(|(id, key)| {
+            let price = pricing::product_price(&catalog, key, &p.model, &p.price_key, now)?;
+            let mut terms = pricing::freeze_model(
+                &catalog,
+                price,
+                crate::model_pricing::ServiceTier::Standard,
+                p.coefficient(id)?,
+                p.revision,
+                &commission,
+            )
+            .ok()?;
+            terms.price_supplier = Some(key.to_string());
+            Some((key.to_string(), std::sync::Arc::new(terms)))
+        })
+        .collect())
+}
+/// The initial coefficient is a lower bound for the key cap. Before reserving
+/// any usage the selected offer replaces the complete tariff in this same tx.
 pub(super) fn terms(
     c: &Connection,
     store: &AppStore,
     p: &Product,
     now: i64,
 ) -> Result<pricing::Terms> {
-    let coefficient = p
-        .sources
-        .keys()
-        .filter_map(|id| p.coefficient(id))
-        .min()
-        .ok_or_else(|| invalid("supplier price required"))?;
-    pricing::freeze(
-        &store.pricing_catalog(),
-        &p.price_key,
-        "standard",
-        now,
-        coefficient,
-        p.revision,
-        &crate::market_commission::terms_at_tx(c, &time(now)?)?,
-    )
+    quotes(c, store, p, now)?
+        .into_values()
+        .min_by_key(|t| (t.coefficient_ppm, pricing::output(&t.price)))
+        .map(std::sync::Arc::unwrap_or_clone)
+        .ok_or_else(pricing::invalid)
 }
 
 /// Keep the public purchasing error generic. In settings, identify the row to fix.
 pub(super) fn require_price(c: &Connection, store: &AppStore, p: &Product, ts: i64) -> Result<()> {
-    match terms(c, store, p, ts) {
+    match quotes(c, store, p, ts).and_then(|q| {
+        if !q.is_empty() && q.len() == p.sources.keys().flat_map(|id| p.price_sources(id)).count() {
+            Ok(())
+        } else {
+            Err(pricing::invalid())
+        }
+    }) {
         Err(AppError::Coded {
             code: "market_price_unavailable",
             ..
@@ -482,6 +518,7 @@ pub(super) fn price_book(
 
 #[derive(Default)]
 pub(super) struct Projection {
+    pub catalog_quote: Option<std::sync::Arc<pricing::Terms>>,
     pub reconnecting: Vec<Offer>,
     pub offers: Vec<Offer>,
     pub prices: BTreeMap<String, Price>,
@@ -658,9 +695,8 @@ pub(super) fn evaluate(
     let mut sellers = HashMap::<String, Option<String>>::new();
     let mut positions = Vec::new();
     let mut identities = HashMap::new();
-    let open = network.open(c, store)?
-        && (p.enabled || network.preview)
-        && terms(c, store, p, now).is_ok();
+    let quotes = quotes(c, store, p, now)?;
+    let open = network.open(c, store)? && (p.enabled || network.preview);
     // Keys can use any enabled protocol. Batch their offers and load
     // circuits once per model, regardless of the number of keys or sources.
     let variants;
@@ -683,6 +719,17 @@ pub(super) fn evaluate(
         let mut deadline = date(&s.expires_at).unwrap_or(i64::MAX);
         let source = network.source(c, installation, s, market)?;
         let route = source.route(s, p.api, &p.model, now);
+        let billing_id = route.map(|id| {
+            if p.sites.contains_key(id)
+                && let Some(key) =
+                    provider.and_then(|v| crate::supplier_prices::provider_key(v, p.api.source(s)))
+                && key.split_once('@').is_some_and(|(base, _)| base == id)
+            {
+                return key;
+            }
+            id.to_string()
+        });
+        let quote = billing_id.as_ref().and_then(|id| quotes.get(id));
         let policy_match = p.api.enabled(s)
             && route
                 .and_then(|r| p.effective.get(r))
@@ -895,7 +942,7 @@ pub(super) fn evaluate(
             if missing {
                 return Ok("catalog_required");
             }
-            if !open {
+            if !open || quote.is_none() {
                 return Ok("paused");
             }
             can_sell = true;
@@ -931,6 +978,7 @@ pub(super) fn evaluate(
                 return Ok("source_mismatch");
             }
             let offer = Offer {
+                quote: quote.cloned(),
                 search: if source.listing.allow_web_search && selected {
                     source.search.price(c, s, p.api, &p.model).ok()
                 } else {
@@ -1041,9 +1089,8 @@ pub(super) fn evaluate(
                 ))
         {
             let quote = route
-                .and_then(|id| p.by_supplier().find(|(r, _)| *r == id))
-                .and_then(|(r, one)| terms(c, store, &one, now).ok().map(|t| (r, t)))
-                .map(|(r, t)| inference::quote(&t, &p.model, r, p.api))
+                .zip(quote)
+                .map(|(r, t)| inference::quote(t, &p.model, r, p.api))
                 .transpose()?;
             out.rows.push(json!({"searchReason":source.search.price(c,s,p.api,&p.model).err(),"periods":s.supported_user_token_periods,"eligible":can_sell && quote.is_some(),"api":p.api,"supplier":route,"selected":selected,"follow":follow,"quote":quote,"coefficientPpm":route.and_then(|r|p.coefficient(r)),"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
                 "providerType":route,"verification":source.badge(now),"authorized":opt_in,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),"reason":reason,"available":can_sell,
@@ -1058,6 +1105,7 @@ pub(super) fn evaluate(
         return Ok(out);
     }
     let loads = scheduler::loads(c, &out.offers, &p.model, None, None, now)?;
+    let mut best = None;
     for (i, (offer, load)) in out.offers.iter().zip(loads).enumerate() {
         let reason = if load.until == i64::MAX {
             "model_denied"
@@ -1072,6 +1120,22 @@ pub(super) fn evaluate(
             pools.insert(&offer.pool);
             "ready"
         };
+        // One catalog row covers all sites of this supplier. Quote an
+        // available site first, then the cheapest one at that availability.
+        if view == View::Catalog
+            && matches!(reason, "ready" | "busy")
+            && let Some(t) = &offer.quote
+        {
+            let rank = (
+                reason != "ready",
+                pricing::output(&t.price),
+                t.price_supplier.as_deref(),
+            );
+            if best.is_none_or(|old| rank < old) {
+                best = Some(rank);
+                out.catalog_quote = Some(t.clone());
+            }
+        }
         if view == View::Prices && !load.blocked && load.until < i64::MAX {
             let price = out
                 .prices

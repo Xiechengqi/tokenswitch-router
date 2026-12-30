@@ -367,6 +367,7 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 Router 在心跳中声明 `dailyQuotaV1`。Client 声明支持后才能挂售：
 
 - 授权沿用 `managedGrant`，`policy.dailyQuota=true` 时并发上限为 10，其他市场授权仍为 4。
+- 站长给供应商设置的价格属于平台价。Router 将价差写入[原有额度快照](../architecture/protocol.md#131-不可变执行价目由模型价格自动派生)，旧 Client 沿用模型名查价。同一安装上同名模型有多种费率时，额度按较高的标准输出价计算。
 - 价目应答增加 `ownerPricedModels`。按日额度按平台价出售，只有卖家自定价的模型会被拒绝，错误码 `price_unavailable`，原因 `owner_priced`。没有任何价格的模型同样拒绝。
 - 每个结束的 UTC 日，Client 以 `share_daily_statements` 签名上报用量到 `POST /v1/shares/daily-statements`，每次最多 64 条，直到 Router 收下。结算最多等 72 小时，之后使用最后一次用量快照。首份报表为准，不同的重复报表会告警。
 

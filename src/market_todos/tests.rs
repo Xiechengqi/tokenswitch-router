@@ -3,6 +3,58 @@ use super::*;
 const TS: i64 = 1_800_000_000_000;
 
 #[test]
+fn supplier_pricing_todo_only_counts_recent_unpriced_pairs_for_admins() {
+    use crate::model_price_catalog::supplier::{Edit, edit};
+    use crate::store::share_value_quotas::owner_prices::OwnerRates;
+    let c = crate::test_support::database().unwrap();
+    let catalog = Default::default();
+    c.execute(
+        "INSERT INTO supplier_model_usage VALUES
+        ('a','model',?1,42),('a','model',?1-6,10),('b','model',?1-7,1)",
+        params![TS / 86_400_000],
+    )
+    .unwrap();
+    let kind = "owner_supplier_prices";
+    assert!(
+        !of(&c, "user", None, TS)
+            .unwrap()
+            .items
+            .iter()
+            .any(|t| t.kind == kind)
+    );
+    let page = of(&c, "admin", Some(("token@router.test", &catalog)), TS).unwrap();
+    let task = page.items.iter().find(|t| t.kind == kind).unwrap();
+    assert_eq!(task.count, Some(1));
+    assert_eq!(
+        task.object_id,
+        "/settings/?section=model_prices&status=unpriced"
+    );
+    let priced = edit(
+        &c,
+        "a",
+        "model",
+        None,
+        Edit::Manual(OwnerRates {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write_5m: 0,
+            cache_write_1h: None,
+        }),
+        "admin",
+        TS,
+    )
+    .unwrap();
+    assert!(
+        !of(&c, "admin", Some(("token@router.test", &priced)), TS)
+            .unwrap()
+            .items
+            .iter()
+            .any(|t| t.kind == kind)
+    );
+}
+
+#[test]
 fn inbox_excludes_open_policy_and_hides_the_buyer_and_non_public_share_name() {
     let c = crate::test_support::database().unwrap();
     c.execute_batch("INSERT INTO market_access_requests

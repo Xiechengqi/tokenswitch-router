@@ -360,3 +360,4 @@ separate and is not versioned here.
 | 0228 | `0228_topup_payment_reports.sql` | Record a buyer's report of a payment that did not arrive, with its reference, count and result. / 仅加列，记录买家上报的未到账付款、付款编号、上报次数和处理结果。 |
 | 0229 | `0229_share_service_hours.sql` | Store eight days of hourly Router counts by Share and caller. / 按 Share 和调用者汇总 Router 每小时的请求结果，保留 8 天。 |
 | 0230 | `0230_share_daily_covers.sql` | Track the platform's downtime payment to the seller once per Share lot and UTC day. / 按批次和 UTC 日记录平台停机给卖家的补款，不补历史结算。 |
+| 0231 | `0231_supplier_model_prices.sql` | Supplier model prices, history, candidates, daily counts and quota overlays. / 按供应商记录模型定价、历史、候选、每日请求量及额度价差。 |

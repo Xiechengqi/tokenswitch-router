@@ -340,7 +340,7 @@ pub(crate) async fn permit(s: &ServerState, d: &Dispatch) -> Result<()> {
             .map_or(&m.provider_type, |a| &a.supplier);
         let live = p.coefficient(supplier).ok_or_else(inactive)?;
         let rates = billing::Rates::read(c, &m.order_id)?;
-        billing::quote_tx(c, &m.order_id, &rates, supplier, live, ts)?;
+        billing::quote_tx(c, &m.order_id, &rates, supplier, live, ts, None)?;
         let mut items = crate::store::matching_share(c, &d.share, &d.email)?;
         items.retain(|(i, x)| *i == d.installation && x.share_id == d.share);
         let rejected =

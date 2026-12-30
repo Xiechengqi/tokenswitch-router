@@ -737,6 +737,7 @@ fn claim_row(r: &Row<'_>) -> crate::db::Result<Value> {
 /// The seller's Shares with the models a buyer could use, before pricing is
 /// looked up outside the database lock.
 pub(super) struct Candidate {
+    pub supplier: Option<String>,
     pub share: String,
     pub installation: String,
     pub models: Vec<String>,
@@ -839,6 +840,9 @@ pub(super) fn candidates(
             )
             .optional()?;
         out.push(Candidate {
+            supplier: crate::supplier_prices::Bindings::share(c, &id)?
+                .get(&share.app)
+                .map(String::from),
             view: json!({
                 "shareId": id,
                 "shareName": shown.name,

@@ -26,6 +26,9 @@ test("positive origin beats a majority, but free and regional variants do not", 
   assert.equal(pick(quote("bedrock/us-gov-east-1/m")), undefined);
   assert.equal(pick(quote("m"), quote("provider/m")), undefined);
   assert.equal(pick(quote("openai/o3-mini"), quote("a/o3-mini")), "openai/o3-mini");
+  assert.equal(pick(quote("gmi/hy4"), quote("tencent/hy4", "42")), "tencent/hy4");
+  assert.equal(pick(...majority, quote("bigmodel/glm-5.3-flash", "2"), quote(origin, "15")), origin);
+  assert.equal(pick(...majority, quote("bigmodel/glm-5.3-flash", "2")), "bigmodel/glm-5.3-flash");
   assert.equal(pick(quote("openai/other"), quote("a/other")), "a/other");
 });
 

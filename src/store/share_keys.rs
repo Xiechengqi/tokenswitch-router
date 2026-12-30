@@ -319,7 +319,7 @@ pub(super) fn save_log(
     let receipt = c
         .query_row(
             &format!(
-                "SELECT {USAGE_COLUMNS},k.key_id,k.day,k.usage_picos,l.is_health_check
+                "SELECT {USAGE_COLUMNS},k.key_id,k.day,k.usage_picos,l.is_health_check,l.price_supplier
         FROM share_key_requests k JOIN share_request_logs l ON l.request_id=k.request_id
         AND l.share_id=k.share_id AND l.installation_id=k.installation_id WHERE k.request_id=?1"
             ),
@@ -332,15 +332,15 @@ pub(super) fn save_log(
                     r.get::<_, String>(10)?,
                     r.get::<_, Option<i64>>(11)?,
                     r.get::<_, Option<String>>(12)?,
-                    r.get::<_, bool>(13)?,
+                    r.get::<_, bool>(13)?,r.get::<_,Option<String>>(14)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((ms, model, (tier, tokens, _), key, old_day, old, health)) = receipt {
+    if let Some((ms, model, (tier, tokens, _), key, old_day, old, health, supplier)) = receipt {
         let day = (!health).then_some(ms / DAY_MS);
         let price = book
-            .at(&model, ms / 1000)
+            .for_supplier(supplier.as_deref(), &model, ms / 1000)
             .and_then(crate::model_price_catalog::execution_price);
         let cost = amount(price.as_ref(), tier, &tokens);
         let previous = old.as_deref().map(picos).transpose()?.unwrap_or_default();

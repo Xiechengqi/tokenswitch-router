@@ -123,6 +123,20 @@ pub(crate) fn of(
         }
     }
     if let Some((market, catalog)) = owner_market {
+        let pending = crate::supplier_prices::usage::recent(c, ts / 1000)?
+            .into_iter()
+            .filter(|(s, m, _)| catalog.supplier_price(s, m, ts / 1000).is_none())
+            .count() as i64;
+        if pending > 0 {
+            let mut item = Todo::new(
+                "owner_supplier_prices",
+                "token",
+                "/settings/?section=model_prices&status=unpriced".into(),
+                format!("{pending} 个模型待定价"),
+            );
+            item.count = Some(pending);
+            list.push(item);
+        }
         list.queue(
             "owner_prices",
             "token",

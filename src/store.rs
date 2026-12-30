@@ -2454,18 +2454,28 @@ impl AppStore {
     ) -> Result<Arc<crate::model_price_catalog::PricingCatalog>, AppError> {
         let catalog = {
             let conn = self.conn.lock().await;
-            crate::model_price_catalog::load(&conn, Utc::now().timestamp())?
+            let catalog = crate::model_price_catalog::load(&conn, Utc::now().timestamp())?;
+            self.install_catalog(&catalog);
+            catalog
         };
-        match self.pricing_catalog.write() {
-            Ok(mut guard) => *guard = Arc::clone(&catalog),
-            Err(poisoned) => *poisoned.into_inner() = Arc::clone(&catalog),
-        }
+        self.publish_price_edit().await;
+        Ok(catalog)
+    }
+    pub(crate) fn install_catalog(
+        &self,
+        catalog: &Arc<crate::model_price_catalog::PricingCatalog>,
+    ) {
+        *self
+            .pricing_catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::clone(catalog);
+    }
+    pub(crate) async fn publish_price_edit(&self) {
         // A price edit is also a USD quota tariff edit; failing to republish
         // keeps the previous tariff and is retried by the delivery worker.
         if let Err(error) = self.sync_value_tariff_from_catalog().await {
             tracing::warn!(%error, "USD quota tariff was not republished after a price change");
         }
-        Ok(catalog)
     }
 
     pub(crate) async fn upsert_admin_model_price(
@@ -10616,30 +10626,34 @@ impl AppStore {
         let conn = self.conn.lock().await;
         let mut observed_stmt = conn
             .prepare(
-                "SELECT DISTINCT lower(COALESCE(NULLIF(trim(actual_model), ''),
+                "SELECT DISTINCT coalesce(price_supplier,''), lower(COALESCE(NULLIF(trim(actual_model), ''),
                                                 NULLIF(trim(model), ''), ''))
                    FROM share_request_logs
                   WHERE created_at >= ?1
                     AND is_health_check = 0",
             )
             .map_err(|e| AppError::Internal(format!("prepare rollup model keys failed: {e}")))?;
-        let observed_models: Vec<String> = observed_stmt
-            .query_map(params![horizon], |row| row.get::<_, String>(0))
+        let observed_models: Vec<(String, String)> = observed_stmt
+            .query_map(params![horizon], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|e| AppError::Internal(format!("query rollup model keys failed: {e}")))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| AppError::Internal(format!("read rollup model key failed: {e}")))?;
         drop(observed_stmt);
 
-        let mut thresholds: Vec<(String, i64, bool)> = Vec::new();
-        let mut seen_observed = BTreeSet::new();
-        for model_key in observed_models {
-            if model_key.is_empty() || !seen_observed.insert(model_key.clone()) {
+        let mut thresholds: Vec<(String, String, i64, bool)> = Vec::new();
+        for (supplier, model_key) in observed_models {
+            if model_key.is_empty() {
                 continue;
             }
-            if let Some((_, price)) = catalog.lookup(&model_key, now_unix)
+            if let Some((_, price)) = catalog.lookup_for(Some(&supplier), &model_key, now_unix)
                 && let Some(threshold) = price.long_context_threshold
             {
-                thresholds.push((model_key, threshold as i64, price.long_context_inclusive));
+                thresholds.push((
+                    supplier,
+                    model_key,
+                    threshold as i64,
+                    price.long_context_inclusive,
+                ));
             }
         }
 
@@ -10649,19 +10663,25 @@ impl AppStore {
             (String::new(), String::new(), "'base'".to_string())
         } else {
             let mut rendered = Vec::with_capacity(thresholds.len());
-            for (model_key, threshold, inclusive) in &thresholds {
+            for (supplier, model_key, threshold, inclusive) in &thresholds {
                 let base = values.len() + 1;
-                rendered.push(format!("(?{base}, ?{}, ?{})", base + 1, base + 2));
+                rendered.push(format!(
+                    "(?{base}, ?{}, ?{}, ?{})",
+                    base + 1,
+                    base + 2,
+                    base + 3
+                ));
+                values.push(crate::db::types::Value::Text(supplier.clone()));
                 values.push(crate::db::types::Value::Text(model_key.clone()));
                 values.push(crate::db::types::Value::Integer(*threshold));
                 values.push(crate::db::types::Value::Integer(i64::from(*inclusive)));
             }
             (
                 format!(
-                    "thresholds(model_key, threshold, inclusive) AS (VALUES {}),",
+                    "thresholds(supplier,model_key, threshold, inclusive) AS (VALUES {}),",
                     rendered.join(", ")
                 ),
-                " LEFT JOIN thresholds th ON th.model_key = e.model_key".to_string(),
+                " LEFT JOIN thresholds th ON th.model_key = e.model_key AND th.supplier=e.supplier".to_string(),
                 "CASE WHEN th.threshold IS NULL THEN 'base'
                       WHEN th.inclusive = 1 AND (e.input_tokens + e.cache_read_tokens + e.cache_write_tokens) >= th.threshold THEN 'long'
                       WHEN th.inclusive = 0 AND (e.input_tokens + e.cache_read_tokens + e.cache_write_tokens) >  th.threshold THEN 'long'
@@ -10677,7 +10697,7 @@ impl AppStore {
         let sql = format!(
             "WITH {thresholds_cte}
                   entries AS (
-                    SELECT sr.share_id AS share_id,
+                    SELECT sr.share_id AS share_id,coalesce(sr.price_supplier,'') AS supplier,
                            (sr.created_at / {ROLLUP_BUCKET_SECONDS}) * {ROLLUP_BUCKET_SECONDS} AS bucket_start,
                            lower(COALESCE(NULLIF(trim(sr.actual_model), ''), NULLIF(trim(sr.model), ''), '')) AS model_key,
                            CASE lower(COALESCE(NULLIF(trim(sr.effective_service_tier), ''),
@@ -10768,7 +10788,7 @@ impl AppStore {
         // calendar reads it), so this adds no new disclosure.
         let mut stmt = conn
             .prepare(
-                "SELECT DISTINCT lower(COALESCE(NULLIF(trim(actual_model), ''),
+                "SELECT DISTINCT app_type,lower(COALESCE(NULLIF(trim(actual_model), ''),
                                                 NULLIF(trim(requested_model), ''), ''))
                    FROM share_model_health_state
                   WHERE share_id = ?1
@@ -10776,7 +10796,9 @@ impl AppStore {
             )
             .map_err(|e| AppError::Internal(format!("prepare listing models failed: {e}")))?;
         let observed_models = stmt
-            .query_map(params![share_id], |row| row.get::<_, String>(0))
+            .query_map(params![share_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|e| AppError::Internal(format!("query listing models failed: {e}")))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| AppError::Internal(format!("read listing model failed: {e}")))?;
@@ -10784,13 +10806,21 @@ impl AppStore {
 
         let mut models = Vec::new();
         let mut seen_price_keys = BTreeSet::new();
-        for model_text in &observed_models {
-            let Some((price_key, price)) = catalog.lookup(model_text, now_unix) else {
+        let bindings = crate::supplier_prices::Bindings::share(&conn, &share_id)?;
+        for (app, model_text) in &observed_models {
+            let Some((price_key, price)) =
+                catalog.lookup_for(bindings.get(app), model_text, now_unix)
+            else {
                 continue;
             };
             if !seen_price_keys.insert(price_key.to_string()) {
                 continue;
             }
+            let price_key = if crate::model_price_catalog::supplier::reserved(price_key) {
+                model_text.as_str()
+            } else {
+                price_key
+            };
             // Standard/base is the headline rate. Tier and long-context
             // variants are a per-request property of the buyer's own traffic,
             // not of the listing, so they stay off the public card.
@@ -10902,8 +10932,14 @@ impl AppStore {
         // pricing time: the owner price history, else the catalog.
         let owner_prices =
             share_value_quotas::owner_prices::owner_price_generations(&conn, &installation_id)?;
-        let effective_lookup = |model_text: &str, at_unix: i64| {
-            effective.price_at(model_text, at_unix, &catalog, &owner_prices)
+        let bindings = crate::supplier_prices::Bindings::share(&conn, share_id)?;
+        let effective_lookup = |supplier: &str, app: &str, model_text: &str, at_unix: i64| {
+            let key = if supplier.is_empty() {
+                bindings.get(app)
+            } else {
+                Some(supplier)
+            };
+            effective.for_supplier(key, model_text, at_unix, &catalog, &owner_prices)
         };
 
         let wanted = email_filter.and_then(normalize_usage_email);
@@ -10964,12 +11000,14 @@ impl AppStore {
             .filter_map(|(_, _, end)| end.map(|ts| ts.timestamp()))
             .min()
             .map_or(now_unix, |end| end.min(now_unix));
-        let mut thresholds: Vec<(String, i64, bool)> = Vec::new();
-        for model_key in &model_keys {
-            if let Some((price, _)) = effective_lookup(model_key, pricing_at)
+        let mut thresholds = Vec::new();
+        for (supplier, app, model_key) in &model_keys {
+            if let Some((price, _)) = effective_lookup(supplier, app, model_key, pricing_at)
                 && let Some(threshold) = price.long_context_threshold
             {
                 thresholds.push((
+                    supplier.clone(),
+                    app.clone(),
                     model_key.clone(),
                     threshold as i64,
                     price.long_context_inclusive,
@@ -11039,7 +11077,12 @@ impl AppStore {
                     ContextTier::Base
                 };
 
-                let resolved = effective_lookup(&group.model_key, pricing_at);
+                let resolved = effective_lookup(
+                    &group.supplier,
+                    &group.app_type,
+                    &group.model_key,
+                    pricing_at,
+                );
                 // Unattributed-only groups have no billable split. Pricing
                 // them would emit a confident $0, which §6.4 forbids; the
                 // amount stays absent and the unattributed row carries the
@@ -11054,7 +11097,8 @@ impl AppStore {
 
                 let (price_key, display_name) = match &resolved {
                     Some((price, _)) => (
-                        Some(price.price_key.clone()),
+                        (!crate::model_price_catalog::supplier::reserved(&price.price_key))
+                            .then(|| price.price_key.clone()),
                         if price.display_name.is_empty() {
                             group.model_key.clone()
                         } else {
@@ -20646,6 +20690,7 @@ pub(crate) fn upsert_share_request_log_tx(
                 (None, None)
             }
         };
+    let counted = crate::supplier_prices::usage::previous(conn, &log.request_id)?;
     let changed = conn.execute(
         "INSERT INTO share_request_logs (
             request_id, installation_id, share_id, share_name, provider_id, provider_name,
@@ -20803,6 +20848,7 @@ pub(crate) fn upsert_share_request_log_tx(
         }
     }
     if changed > 0 {
+        crate::supplier_prices::usage::record(conn, &log, counted)?;
         let attribution = log.quota_attribution.as_ref();
         if attribution
             .is_some_and(|attribution| Some(attribution.started_at_ms) != log.started_at_ms)
@@ -25278,6 +25324,7 @@ struct UsageBreakdownTarget {
 /// makes "sum then price" equal to "price then sum".
 #[derive(Debug, Clone)]
 struct UsageBreakdownGroup {
+    supplier: String,
     email: String,
     model_key: String,
     tier_raw: String,
@@ -25326,7 +25373,7 @@ fn price_share_email_usage(
     let capacity_total = capacity_log_total_tokens_expr("ml");
     let sql = format!(
         "SELECT email, model_key, tier_raw, input_tokens, output_tokens,
-                cache_read_tokens, cache_write_tokens,write_short,write_long FROM (
+                cache_read_tokens, cache_write_tokens,write_short,write_long,supplier,app FROM (
            SELECT lower(trim(ml.user_email)) AS email,
                   lower(COALESCE(NULLIF(trim(sl.actual_model), ''), NULLIF(trim(sl.model), ''), '')) AS model_key,
                   lower(COALESCE(NULLIF(trim(sl.effective_service_tier), ''),
@@ -25340,7 +25387,7 @@ fn price_share_email_usage(
                   CASE WHEN ({capacity_total}) > 0 OR sl.request_id IS NULL
                        THEN COALESCE(ml.cache_creation_tokens, 0) ELSE COALESCE(sl.cache_creation_tokens, 0) END AS cache_write_tokens,
                   CASE WHEN ({capacity_total})=0 OR ml.cache_creation_tokens=sl.cache_creation_tokens THEN COALESCE(sl.cache_creation_5m_tokens,0) ELSE 0 END AS write_short,
-                  CASE WHEN ({capacity_total})=0 OR ml.cache_creation_tokens=sl.cache_creation_tokens THEN COALESCE(sl.cache_creation_1h_tokens,0) ELSE 0 END AS write_long
+                  CASE WHEN ({capacity_total})=0 OR ml.cache_creation_tokens=sl.cache_creation_tokens THEN COALESCE(sl.cache_creation_1h_tokens,0) ELSE 0 END AS write_long, sl.price_supplier AS supplier,sl.app_type AS app
              FROM capacity_request_observations ml
              LEFT JOIN share_request_logs sl
                ON sl.request_id = ml.request_id
@@ -25357,7 +25404,7 @@ fn price_share_email_usage(
                   COALESCE(sr.input_tokens, 0) AS input_tokens,
                   COALESCE(sr.output_tokens, 0) AS output_tokens,
                   COALESCE(sr.cache_read_tokens, 0) AS cache_read_tokens,
-                  COALESCE(sr.cache_creation_tokens, 0) AS cache_write_tokens,COALESCE(sr.cache_creation_5m_tokens,0),COALESCE(sr.cache_creation_1h_tokens,0)
+                  COALESCE(sr.cache_creation_tokens, 0) AS cache_write_tokens,COALESCE(sr.cache_creation_5m_tokens,0),COALESCE(sr.cache_creation_1h_tokens,0),sr.price_supplier,sr.app_type
              FROM share_request_logs sr
             WHERE sr.share_id = ?1 AND sr.created_at >= ?3
               AND sr.is_health_check = 0
@@ -25386,17 +25433,24 @@ fn price_share_email_usage(
                     write_short: row.get::<_, i64>(7)?.max(0) as u64,
                     write_long: row.get::<_, i64>(8)?.max(0) as u64,
                 },
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })
         .map_err(|e| AppError::Internal(format!("query share email pricing failed: {e}")))?;
-    let mut groups = HashMap::<(String, String, ServiceTier, ContextTier), TokenSplit>::new();
+    let bindings = crate::supplier_prices::Bindings::share(conn, share_id)?;
+    let mut groups =
+        HashMap::<(String, String, String, ServiceTier, ContextTier), TokenSplit>::new();
     for entry in entries {
-        let (email, model_key, tier_raw, split) = entry
+        let (email, model_key, tier_raw, split, stored, app) = entry
             .map_err(|e| AppError::Internal(format!("read share email pricing failed: {e}")))?;
+        let supplier = stored
+            .or_else(|| bindings.get(app.as_deref()?).map(String::from))
+            .unwrap_or_default();
         if split.is_empty() || model_key.is_empty() {
             continue;
         }
-        let Some((_, price)) = catalog.lookup(&model_key, pricing_at) else {
+        let Some((_, price)) = catalog.lookup_for(Some(&supplier), &model_key, pricing_at) else {
             continue;
         };
         let tier = ServiceTier::parse(&tier_raw).unwrap_or(ServiceTier::Standard);
@@ -25410,7 +25464,9 @@ fn price_share_email_usage(
         } else {
             ContextTier::Base
         };
-        let group = groups.entry((email, model_key, tier, context)).or_default();
+        let group = groups
+            .entry((email, supplier, model_key, tier, context))
+            .or_default();
         group.input = group.input.saturating_add(split.input);
         group.output = group.output.saturating_add(split.output);
         group.cache_read = group.cache_read.saturating_add(split.cache_read);
@@ -25419,8 +25475,8 @@ fn price_share_email_usage(
         group.write_long = group.write_long.saturating_add(split.write_long);
     }
     let mut summaries = HashMap::<String, ShareEmailPriceSummary>::new();
-    for ((email, model_key, tier, context), split) in groups {
-        let Some((_, price)) = catalog.lookup(&model_key, pricing_at) else {
+    for ((email, supplier, model_key, tier, context), split) in groups {
+        let Some((_, price)) = catalog.lookup_for(Some(&supplier), &model_key, pricing_at) else {
             continue;
         };
         let Some(priced) = price_usage_in_tier(price, tier, context, &split) else {
@@ -25472,7 +25528,7 @@ fn push_usage_breakdown_targets(
 /// (`actual_model` first, `model` as the fallback) because the equivalent price
 /// has to describe what actually ran, not what the client asked for.
 const USAGE_BREAKDOWN_ENTRIES_SQL: &str = "
-       SELECT t.email AS email,
+       SELECT t.email AS email, coalesce(sr.price_supplier,'') AS supplier,
               lower(COALESCE(NULLIF(trim(sr.actual_model), ''), NULLIF(trim(sr.model), ''), '')) AS model_key,
               lower(COALESCE(NULLIF(trim(sr.effective_service_tier), ''),
                              NULLIF(trim(sr.client_service_tier), ''), 'standard')) AS tier_raw,
@@ -25503,7 +25559,7 @@ fn query_share_user_model_keys(
     conn: &Connection,
     share_id: &str,
     targets: &[UsageBreakdownTarget],
-) -> Result<BTreeSet<String>, AppError> {
+) -> Result<BTreeSet<(String, String, String)>, AppError> {
     if targets.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -25512,13 +25568,15 @@ fn query_share_user_model_keys(
     let sql = format!(
         "WITH targets(email, start_ts, end_ts) AS (VALUES {targets_sql}),
               entries AS ({USAGE_BREAKDOWN_ENTRIES_SQL})
-         SELECT DISTINCT model_key FROM entries WHERE model_key != ''"
+         SELECT DISTINCT supplier,app_type,model_key FROM entries WHERE model_key != ''"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| {
         AppError::Internal(format!("prepare usage breakdown model keys failed: {e}"))
     })?;
     let rows = stmt
-        .query_map(params_from_iter(values), |row| row.get::<_, String>(0))
+        .query_map(params_from_iter(values), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .map_err(|e| AppError::Internal(format!("query usage breakdown model keys failed: {e}")))?;
     let mut keys = BTreeSet::new();
     for row in rows {
@@ -25540,7 +25598,7 @@ fn query_share_user_model_usage(
     conn: &Connection,
     share_id: &str,
     targets: &[UsageBreakdownTarget],
-    thresholds: &[(String, i64, bool)],
+    thresholds: &[(String, String, String, i64, bool)],
 ) -> Result<Vec<UsageBreakdownGroup>, AppError> {
     if targets.is_empty() {
         return Ok(Vec::new());
@@ -25552,19 +25610,27 @@ fn query_share_user_model_usage(
         (String::new(), String::new(), "0".to_string())
     } else {
         let mut rendered = Vec::with_capacity(thresholds.len());
-        for (model_key, threshold, inclusive) in thresholds {
+        for (supplier, app_type, model_key, threshold, inclusive) in thresholds {
             let base = values.len() + 1;
-            rendered.push(format!("(?{base}, ?{}, ?{})", base + 1, base + 2));
+            rendered.push(format!(
+                "(?{base}, ?{}, ?{}, ?{}, ?{})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4
+            ));
+            values.push(crate::db::types::Value::Text(supplier.clone()));
+            values.push(crate::db::types::Value::Text(app_type.clone()));
             values.push(crate::db::types::Value::Text(model_key.clone()));
             values.push(crate::db::types::Value::Integer(*threshold));
             values.push(crate::db::types::Value::Integer(i64::from(*inclusive)));
         }
         (
             format!(
-                ", thresholds(model_key, threshold, inclusive) AS (VALUES {})",
+                ", thresholds(supplier,app_type,model_key, threshold, inclusive) AS (VALUES {})",
                 rendered.join(", ")
             ),
-            " LEFT JOIN thresholds th ON th.model_key = e.model_key".to_string(),
+            " LEFT JOIN thresholds th ON th.model_key = e.model_key AND th.supplier=e.supplier AND th.app_type=e.app_type".to_string(),
             "CASE WHEN th.threshold IS NULL THEN 0
                   WHEN th.inclusive = 1 AND (e.input_tokens + e.cache_read_tokens + e.cache_write_tokens) >= th.threshold THEN 1
                   WHEN th.inclusive = 0 AND (e.input_tokens + e.cache_read_tokens + e.cache_write_tokens) >  th.threshold THEN 1
@@ -25579,9 +25645,9 @@ fn query_share_user_model_usage(
          SELECT e.email, e.model_key, e.tier_raw, {long_ctx_expr} AS long_ctx, e.app_type,
                 SUM(e.input_tokens), SUM(e.output_tokens), SUM(e.cache_read_tokens),
                 SUM(e.cache_write_tokens), SUM(e.unattributed_tokens),
-                COUNT(*), SUM(e.estimated), SUM(e.write_short), SUM(e.write_long)
+                COUNT(*), SUM(e.estimated), SUM(e.write_short), SUM(e.write_long), e.supplier
            FROM entries e{thresholds_join}
-          GROUP BY e.email, e.model_key, e.tier_raw, long_ctx, e.app_type"
+          GROUP BY e.email, e.model_key, e.tier_raw, long_ctx, e.app_type,e.supplier"
     );
 
     let mut stmt = conn
@@ -25590,6 +25656,7 @@ fn query_share_user_model_usage(
     let rows = stmt
         .query_map(params_from_iter(values), |row| {
             Ok(UsageBreakdownGroup {
+                supplier: row.get(14)?,
                 email: row.get::<_, String>(0)?,
                 model_key: row.get::<_, String>(1)?,
                 tier_raw: row.get::<_, String>(2)?,

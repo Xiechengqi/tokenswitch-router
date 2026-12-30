@@ -742,20 +742,28 @@ impl AppStore {
             }
             delivery::mark_target(&conn, &derived_from, now.timestamp_millis())?;
         }
-        let (resource_revision, resource_settings) = {
+        use crate::supplier_prices::quota;
+        let ((resource_revision, resource_settings), inputs) = {
             let conn = self.conn.lock().await;
-            resource_tariff::resource_settings(&conn)?
+            (
+                resource_tariff::resource_settings(&conn)?,
+                quota::Inputs::read(&conn)?,
+            )
         };
+        let bindings = inputs.version();
         let at_unix = now.timestamp();
         // Deriving and hashing a few MiB is CPU work; keep it off the runtime.
-        let (json, revision) = tokio::task::spawn_blocking(move || {
+        let (json, revision, overlays) = tokio::task::spawn_blocking(move || {
             let mut snapshot = catalog.execution_snapshot(at_unix).map_err(db_error)?;
+            let plan = inputs.derive(&catalog, at_unix, &resource_settings.exact_aliases);
+            let overlays = plan.serialize()?;
+            quota::apply(&mut snapshot, plan.global);
             resource_tariff::overlay_text_mappings(&mut snapshot, &resource_settings)?;
             let json = snapshot
                 .canonical_json()
                 .map_err(|e| AppError::Internal(format!("derive USD quota tariff failed: {e}")))?;
             let revision = PricingSnapshot::revision_of_canonical_json(&json);
-            Ok::<_, AppError>((json, revision))
+            Ok::<_, AppError>((json, revision, overlays))
         })
         .await
         .map_err(|e| AppError::Internal(format!("derive USD quota tariff failed: {e}")))??;
@@ -767,6 +775,7 @@ impl AppStore {
         // A concurrent price edit swapped the catalog meanwhile; its own sync
         // publishes the newer prices, and this older derivation must not win.
         if self.pricing_catalog().revision() != derived_from
+            || quota::version(&tx)? != bindings
             || resource_tariff::resource_settings(&tx)?.0 != resource_revision
         {
             return Ok(None);
@@ -801,6 +810,7 @@ impl AppStore {
                 ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,version=excluded.version",
                 params![revision,current.version.checked_add(1).ok_or_else(|| db_error("configuration version overflow"))?]).map_err(db_error)?;
         }
+        quota::publish(&tx, bindings, overlays)?;
         resource_tariff::publish(&tx, now_ms)?;
         tx.execute(
             "UPDATE share_value_pricing_snapshots SET payload_json='{}'

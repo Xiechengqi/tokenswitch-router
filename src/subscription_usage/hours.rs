@@ -25,6 +25,7 @@ fn window_start(now: i64, days: i64) -> i64 {
 /// known price: a new model's early hours are worth something, not nothing.
 fn price_for<'a>(
     book: &'a PriceBook,
+    supplier: Option<&str>,
     model: &str,
     hour: i64,
     now: i64,
@@ -32,12 +33,13 @@ fn price_for<'a>(
     if model.is_empty() {
         return None;
     }
-    book.at(model, (hour + HOUR - 1).min(now))
-        .or_else(|| book.at(model, now))
+    book.for_supplier(supplier, model, (hour + HOUR - 1).min(now))
+        .or_else(|| book.for_supplier(supplier, model, now))
 }
 
 #[derive(Default)]
 struct Tokens {
+    supplier: Option<String>,
     split: TokenSplit,
     unattributed: u64,
     unmetered: u64,
@@ -70,7 +72,7 @@ fn count_hour(
                 lower(COALESCE(NULLIF(trim(effective_service_tier),''),NULLIF(trim(client_service_tier),''),'standard')),
                 input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
                 COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0),
-                COALESCE(quota_tokens,0),request_kind IN ('image','video') AND status_code<400
+                COALESCE(quota_tokens,0),request_kind IN ('image','video') AND status_code<400,price_supplier,app_type
          FROM share_request_logs
          WHERE share_id=?1 AND created_at>=?2 AND created_at<?2+3600 AND is_health_check=0",
     )?;
@@ -92,15 +94,19 @@ fn count_hour(
             },
             n(9)?,
             r.get::<_, bool>(10)?,
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, String>(12)?,
         ))
     })?;
+    let bindings = crate::supplier_prices::Bindings::share(c, share)?;
     for row in rows {
-        let (provider, model, tier, split, quota, media) = row?;
+        let (provider, model, tier, split, quota, media, stored, app) = row?;
+        let supplier = stored.or_else(|| bindings.get(&app).map(str::to_string));
         let empty = split.is_empty();
         if empty && quota == 0 && !media {
             continue;
         }
-        let context = match price_for(book, &model, hour, now) {
+        let context = match price_for(book, supplier.as_deref(), &model, hour, now) {
             None => "unpriced",
             Some(price)
                 if price.is_long_context(split.input + split.cache_read + split.cache_write) =>
@@ -110,6 +116,7 @@ fn count_hour(
             Some(_) => "base",
         };
         let sum = groups.entry((provider, model, tier, context)).or_default();
+        sum.supplier = supplier;
         sum.split.input += split.input;
         sum.split.output += split.output;
         sum.split.cache_read += split.cache_read;
@@ -129,7 +136,7 @@ fn count_hour(
     let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     for ((provider, model, tier, context), sum) in groups {
         c.execute(
-            "INSERT INTO share_usage_hours VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            "INSERT INTO share_usage_hours VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 share,
                 hour,
@@ -144,7 +151,7 @@ fn count_hour(
                 n(sum.split.write_short),
                 n(sum.split.write_long),
                 n(sum.unattributed),
-                n(sum.unmetered)
+                n(sum.unmetered),sum.supplier
             ],
         )?;
     }
@@ -160,7 +167,7 @@ fn windows(c: &Connection, book: &PriceBook, share: &str, now: i64) -> Result<Sh
     let starts = WINDOWS.map(|days| window_start(now, days));
     let mut rows = c.prepare(
         "SELECT hour,provider_id,model_key,service_tier,context_tier,input_tokens,output_tokens,cache_read_tokens,
-                cache_write_tokens,write_short_tokens,write_long_tokens,unattributed_tokens,unmetered_requests
+                cache_write_tokens,write_short_tokens,write_long_tokens,unattributed_tokens,unmetered_requests,price_supplier
          FROM share_usage_hours WHERE share_id=?1 AND hour>=?2",
     )?;
     let rows = rows.query_map(params![share, starts[1]], |r| {
@@ -182,11 +189,12 @@ fn windows(c: &Connection, book: &PriceBook, share: &str, now: i64) -> Result<Sh
                 write_long: n(10)?,
             },
             n(11)? + n(12)?,
+            r.get::<_, Option<String>>(13)?,
         ))
     })?;
     for row in rows {
-        let (hour, provider, model, tier, context, split, uncounted) = row?;
-        let price = price_for(book, &model, hour, now);
+        let (hour, provider, model, tier, context, split, uncounted, supplier) = row?;
+        let price = price_for(book, supplier.as_deref(), &model, hour, now);
         let priced = price.and_then(|price| {
             let context = if context == "long" {
                 ContextTier::Long
@@ -309,20 +317,22 @@ impl Worker {
         now: i64,
         logs_from: i64,
     ) -> Result<()> {
-        let waiting: Vec<(String, String)> = {
+        let waiting: Vec<(String, String, Option<String>)> = {
             let c = store.conn.lock().await;
             let mut q = c.prepare(
-                "SELECT DISTINCT s.installation_id,h.model_key FROM share_usage_hours h JOIN shares s USING(share_id)
+                "SELECT DISTINCT s.installation_id,h.model_key,h.price_supplier FROM share_usage_hours h JOIN shares s USING(share_id)
                  WHERE h.context_tier='unpriced' AND h.model_key!='' AND h.hour>=?1",
             )?;
-            let rows = q.query_map(params![logs_from], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = q.query_map(params![logs_from], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
             rows.collect::<crate::db::Result<_>>()?
         };
-        for (installation, model) in waiting {
+        for (installation, model, supplier) in waiting {
             if !books.contains_key(&installation) {
                 books.insert(installation.clone(), store.price_book(&installation).await?);
             }
-            if price_for(&books[&installation], &model, now, now).is_none() {
+            if price_for(&books[&installation], supplier.as_deref(), &model, now, now).is_none() {
                 continue;
             }
             store.conn.lock().await.execute(

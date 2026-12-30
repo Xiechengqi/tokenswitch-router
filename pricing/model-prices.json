@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": "4707f0024dbd",
+  "revision": "f1099e7c5d38",
   "derivedAt": "2026-12-30",
   "source": {
     "name": "LiteLLM model_prices_and_context_window.json",
@@ -122010,7 +122010,7 @@
     {
       "pattern": "deep-research-preview-04-2026",
       "matchKind": "exact",
-      "priceKey": "vertex_ai/deep-research-preview-04-2026",
+      "priceKey": "gemini/deep-research-preview-04-2026",
       "priority": 50
     },
     {
@@ -123264,7 +123264,7 @@
     {
       "pattern": "gemma-4-26b-a4b-it",
       "matchKind": "exact",
-      "priceKey": "coreweave/google/gemma-4-26b-a4b-it",
+      "priceKey": "vertex_ai/gemma-4-26b-a4b-it",
       "priority": 50
     },
     {
@@ -123702,7 +123702,7 @@
     {
       "pattern": "glm-5.3-flashx",
       "matchKind": "exact",
-      "priceKey": "tencent/glm-5.3-flashx",
+      "priceKey": "bigmodel/glm-5.3-flashx",
       "priority": 50
     },
     {
@@ -124752,7 +124752,7 @@
     {
       "pattern": "hy3",
       "matchKind": "exact",
-      "priceKey": "deepinfra/tencent/hy3",
+      "priceKey": "tencent/hy3",
       "priority": 50
     },
     {
@@ -124764,7 +124764,7 @@
     {
       "pattern": "hy4",
       "matchKind": "exact",
-      "priceKey": "together_ai/tencent/hy4",
+      "priceKey": "tencent/hy4",
       "priority": 50
     },
     {
@@ -124788,7 +124788,7 @@
     {
       "pattern": "hy4-preview",
       "matchKind": "exact",
-      "priceKey": "deepinfra/tencent/hy4-preview",
+      "priceKey": "tencent/hy4-preview",
       "priority": 50
     },
     {

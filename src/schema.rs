@@ -696,6 +696,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (229, include_str!("../schema/0229_share_service_hours.sql")),
     (230, include_str!("../schema/0230_share_daily_covers.sql")),
+    (
+        231,
+        include_str!("../schema/0231_supplier_model_prices.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1916,7 +1920,8 @@ mod tests {
     // Migration 224 adds the tenant move receipts.
     // Migration 229 adds hourly Router outcomes by Share and caller.
     // Migration 230 adds the platform's downtime payments to Share sellers.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 438;
+    // Migration 231 adds supplier prices, history, candidates, usage, state and overlays.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 444;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -3983,6 +3988,7 @@ mod tests {
         assert_eq!(versions[227], (228, migration_checksum(MIGRATIONS[226].1)));
         assert_eq!(versions[228], (229, migration_checksum(MIGRATIONS[227].1)));
         assert_eq!(versions[229], (230, migration_checksum(MIGRATIONS[228].1)));
+        assert_eq!(versions[230], (231, migration_checksum(MIGRATIONS[229].1)));
     }
 
     #[test]

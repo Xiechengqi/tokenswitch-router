@@ -195,7 +195,8 @@ const ORIGIN = {
   deepseek: "deepseek", glm: "zai", kimi: "moonshot", moonshot: "moonshot",
   minimax: "minimax", qwen: "dashscope", grok: "xai", gemini: "gemini",
   mistral: "mistral", claude: "anthropic", gpt: "openai",
-  doubao: "volcengine", step: "stepfun", mimo: "xiaomi_mimo", hunyuan: "tencent",
+  doubao: "volcengine", step: "stepfun", mimo: "xiaomi_mimo", hunyuan: "tencent", hy: "tencent",
+  gemma: "gemini", "deep-research": "gemini", qwq: "dashscope",
 };
 const MAJOR = new Set(["azure_ai", "dashscope", "tencent", "together_ai", "bedrock"]);
 // Provider/model namespaces (e.g. together_ai/deepseek-ai/…) are not regions.
@@ -211,7 +212,9 @@ function representative(pattern, entries) {
   for (const { group } of candidates) counts.set(group, (counts.get(group) ?? 0) + 1);
   // Ranking every entry also picks the representative within the winning
   // group. Its other tiers are kept intact, never mixed across providers.
-  const native = (e) => e.paid && e.provider === origin;
+  // Prefer the vendor's primary API over its secondary paid endpoint.
+  const secondary = { glm: "bigmodel", gemma: "vertex_ai" }[family];
+  const native = (e) => !e.paid ? 0 : e.provider === origin ? 2 : e.provider === secondary ? 1 : 0;
   return candidates.sort((a, b) =>
     native(b) - native(a) || counts.get(b.group) - counts.get(a.group) ||
     b.cached - a.cached || MAJOR.has(b.provider) - MAJOR.has(a.provider) ||

@@ -30,6 +30,7 @@ impl Binding {
 
 #[derive(Debug, Clone)]
 pub(super) struct Offer {
+    pub quote: Option<std::sync::Arc<pricing::Terms>>,
     pub search: Option<i64>,
     pub window: schedule::Window,
     pub pool: String,
@@ -669,8 +670,15 @@ pub(super) fn select_tx(
         "shadowDiffers":original!=balanced,"qualityDiffers":adjusted!=balanced,
         "reason":if sticky{"session"}else if rate>lowest {"fallback"}else if original.as_ref()!=Some(&offer.share){"balance"}else{"rotation"}
     });
-    let (terms, reserve) =
-        billing::quote_tx(c, order, &rates, offer.binding.supplier(), rate, now)?;
+    let (terms, reserve) = billing::quote_tx(
+        c,
+        order,
+        &rates,
+        offer.binding.supplier(),
+        rate,
+        now,
+        offer.quote.as_deref(),
+    )?;
     group::touch(c, &buyer, offer, now)?;
     let id = Uuid::new_v4().to_string();
     let first_check = offer.unconfirmed && load.circuits[0].generation == 0;

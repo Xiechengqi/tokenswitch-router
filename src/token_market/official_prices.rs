@@ -23,15 +23,22 @@ impl Watch {
     }
 }
 
+#[cfg(test)]
 fn tariff(catalog: &PricingCatalog, key: &str, ts: i64) -> Option<Price> {
     pricing::tariff(catalog, key, ServiceTier::Standard, ts).ok()
 }
 
 pub(crate) fn missing(c: &Connection, catalog: &PricingCatalog, ts: i64) -> Result<i64> {
-    let mut rows = c.prepare("SELECT price_key FROM token_market_products WHERE enabled")?;
     let mut count = 0;
-    for key in rows.query_map([], |r| r.get::<_, String>(0))? {
-        count += i64::from(tariff(catalog, &key?, ts).is_none());
+    for p in supply::products(c)?.iter().filter(|p| p.enabled) {
+        for supplier in sources(p) {
+            if pricing::product_price(catalog, supplier, &p.model, &p.price_key, ts)
+                .and_then(|v| pricing::tariff_model(v, ServiceTier::Standard).ok())
+                .is_none()
+            {
+                count += 1;
+            }
+        }
     }
     Ok(count)
 }
@@ -50,8 +57,33 @@ const HISTORY: &str = "SELECT seq,created_ms,details_json FROM token_market_audi
     INDEXED BY token_market_audit_subject WHERE subject=?1 AND actor='router'
     AND action='official_price'";
 
-fn subject(model: &str) -> String {
-    format!("official-price:{model}")
+fn sources(p: &Product) -> impl Iterator<Item = &str> {
+    p.sources
+        .keys()
+        .flat_map(|id| p.price_sources(id))
+        .chain(p.sources.is_empty().then_some(""))
+}
+fn subject(model: &str, supplier: &str) -> String {
+    format!("official-price-by-supplier:{supplier}:{model}")
+}
+pub(super) fn for_source<'a>(
+    changes: &'a Changes,
+    model: &str,
+    supplier: &str,
+) -> Option<&'a Change> {
+    let matching = |key: &str| {
+        changes
+            .values()
+            .find(|v| v.model == model && v.supplier == key)
+    };
+    matching(supplier).or_else(|| matching(supplier.split_once('@')?.0))
+}
+fn label(p: &Product, supplier: &str) -> String {
+    if p.sources.len() <= 1 && !supplier.contains('@') {
+        p.model.clone()
+    } else {
+        format!("{} ({supplier})", p.model)
+    }
 }
 
 pub(crate) struct AliasChange {
@@ -106,10 +138,16 @@ pub(crate) fn follow_aliases(
         [],
         |r| r.get(0),
     )?;
+    let products = supply::products(c)?;
     for AliasChange { model, from, to } in changes {
         // Observe both real tariffs even if the worker has not scanned this
         // product yet. Leave its notification cursor and frozen orders alone.
-        observe(c, &model, &from, before, ts, None)?;
+        let Some(p) = products.iter().find(|p| p.model == model) else {
+            continue;
+        };
+        for supplier in sources(p) {
+            observe(c, &model, supplier, &from, before, ts, None)?;
+        }
         c.execute("UPDATE token_market_products SET price_key=?1,revision=?2 WHERE model=?3 AND price_key=?4",
             params![to, revision, model, from])?;
         audit(
@@ -120,7 +158,9 @@ pub(crate) fn follow_aliases(
             json!({"from":from, "to":to, "revision":revision}),
             ts,
         )?;
-        observe(c, &model, &to, after, ts, Some(from))?;
+        for supplier in sources(p) {
+            observe(c, &model, supplier, &to, after, ts, Some(from.clone()))?;
+        }
     }
     Ok(())
 }
@@ -128,13 +168,17 @@ pub(crate) fn follow_aliases(
 fn observe(
     c: &Connection,
     model: &str,
+    supplier: &str,
     key: &str,
     catalog: &PricingCatalog,
     ts: i64,
     previous_price_key: Option<String>,
 ) -> Result<Option<i64>> {
-    let (start, end) = catalog.price_boundaries(key, ts / 1000);
-    let id = subject(model);
+    let resolved = pricing::product_price(catalog, supplier, model, key, ts);
+    let (start, end) = catalog.price_boundaries(resolved.map_or(key, |p| &p.price_key), ts / 1000);
+    let (_, scheduled) = catalog.price_boundaries(&model.to_ascii_lowercase(), ts / 1000);
+    let end = scheduled.into_iter().chain(end).min();
+    let id = subject(model, supplier);
     let sql = format!("{HISTORY} ORDER BY seq DESC LIMIT 1");
     let last = c
         .query_row(&sql, params![id], |r| {
@@ -144,7 +188,22 @@ fn observe(
     let old = last
         .as_ref()
         .and_then(|(_, raw)| serde_json::from_str::<Record>(raw).ok());
-    let price = tariff(catalog, key, ts);
+    let price = resolved.and_then(|p| pricing::tariff_model(p, ServiceTier::Standard).ok());
+    // Seed the per-source stream once from an existing pre-upgrade observation.
+    if last.is_none()
+        && let Some((at, raw)) = c
+            .query_row(&sql, params![format!("official-price:{model}")], |r| {
+                Ok((r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })
+            .optional()?
+        && let Ok(record) = serde_json::from_str::<Record>(&raw)
+    {
+        let same = record.price_key == key && record.price == price;
+        audit(c, "router", "official_price", &id, json!(record), at)?;
+        if same {
+            return Ok(end);
+        }
+    }
     if old.is_some_and(|v| v.price_key == key && v.price == price) {
         return Ok(end);
     }
@@ -179,8 +238,11 @@ pub(super) fn record(
     ts: i64,
 ) -> Result<Watch> {
     let mut wake = i64::MAX;
-    for p in products {
-        if let Some(end) = observe(c, &p.model, &p.price_key, catalog, ts, None)? {
+    for (p, supplier) in products
+        .iter()
+        .flat_map(|p| sources(p).map(move |s| (p, s)))
+    {
+        if let Some(end) = observe(c, &p.model, supplier, &p.price_key, catalog, ts, None)? {
             wake = wake.min(end.saturating_mul(1000));
         }
     }
@@ -198,6 +260,10 @@ pub(super) type Changes = BTreeMap<String, Change>;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Change {
+    #[serde(skip)]
+    pub model: String,
+    #[serde(skip)]
+    pub supplier: String,
     from: Values,
     to: Values,
     pub at_ms: i64,
@@ -220,6 +286,8 @@ fn dollars(micros: &Option<String>) -> String {
 impl Change {
     fn between(before: &Price, after: &Price, at_ms: i64) -> Option<Self> {
         let mut v = Self {
+            model: String::new(),
+            supplier: String::new(),
             from: Values::new(),
             to: Values::new(),
             at_ms,
@@ -289,8 +357,11 @@ pub(super) fn read(
     let mut q = c.prepare(&sql)?;
     // Two gaps are never adjacent, so three records hold the previous price.
     let limit = if cursor.is_some() { -1 } else { 3 };
-    for p in products {
-        let mut rows = q.query_map(params![subject(&p.model), cursor, limit], |r| {
+    for (p, supplier) in products
+        .iter()
+        .flat_map(|p| sources(p).map(move |s| (p, s)))
+    {
+        let mut rows = q.query_map(params![subject(&p.model, supplier), cursor, limit], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -328,8 +399,10 @@ pub(super) fn read(
                 break;
             }
         }
-        if let Some(v) = old.and_then(|price| Change::between(&price, &new, at)) {
-            changes.insert(p.model.clone(), v);
+        if let Some(mut v) = old.and_then(|price| Change::between(&price, &new, at)) {
+            v.model = p.model.clone();
+            v.supplier = supplier.into();
+            changes.insert(label(p, supplier), v);
         }
     }
     Ok((through, changes))

@@ -785,28 +785,31 @@ async fn execute(
                     product
                 };
                 allowed = Some(keys::Scope::selected(&product));
-                let mut terms = supply::terms(c, &state.store, &product, ts)?;
                 if b.session.is_some() && product.sources.len() != 1 {
                     return Err(invalid("select one market supplier"));
                 }
-                if b.session.is_some()
-                    && header_text(h, "x-token-market-quote")?.as_deref()
-                        != Some(
-                            quote(
-                                &terms,
-                                &model,
-                                product.sources.keys().next().ok_or_else(inactive)?,
-                                product.api,
-                            )?
-                            .as_str(),
+                let mut terms = if b.session.is_some() {
+                    let supplier = product.sources.keys().next().ok_or_else(inactive)?;
+                    let confirmed = header_text(h, "x-token-market-quote")?;
+                    let mut selected = None;
+                    for t in supply::quotes(c, &state.store, &product, ts)?.into_values() {
+                        if confirmed.as_deref()
+                            == Some(quote(&t, &model, supplier, product.api)?.as_str())
+                        {
+                            selected = Some(std::sync::Arc::unwrap_or_clone(t));
+                            break;
+                        }
+                    }
+                    selected.ok_or_else(|| {
+                        AppError::coded_conflict(
+                            "token_quote_changed",
+                            "Confirm the current price before buying",
+                            json!({}),
                         )
-                {
-                    return Err(AppError::coded_conflict(
-                        "token_quote_changed",
-                        "Confirm the current price before buying",
-                        json!({}),
-                    ));
-                }
+                    })?
+                } else {
+                    supply::terms(c, &state.store, &product, ts)?
+                };
                 billing::require_price(ceiling, terms.coefficient_ppm)?;
                 // The price used for a Key limit must come from the actual
                 // supplier. Allocation verifies it before this transaction commits.
@@ -824,6 +827,13 @@ async fn execute(
                     ts,
                     supply::View::Dispatch,
                 )?;
+                // A web purchase only authorizes the exact displayed tariff.
+                // Two sites of the same market supplier can have different prices.
+                if b.session.is_some() {
+                    projection
+                        .offers
+                        .retain(|o| o.quote.as_ref().is_some_and(|v| v.price == terms.price));
+                }
                 if search_enabled {
                     let prices =
                         crate::store::share_value_quotas::owner_prices::market_resources(c)?;

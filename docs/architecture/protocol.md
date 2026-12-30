@@ -1673,7 +1673,32 @@ Share 直连隧道另有独立白名单:`/v1`、`/v1/`、`/v1beta`、`/v1beta/`�
 
 ### 13.1 不可变执行价目（由模型价格自动派生）
 
-Router 从随版本发布的 `pricing/model-prices.json` 读取 LiteLLM 派生价。查价按模型名进行。每个精确候选先取查询时刻生效的同名价格，再查派生别名。站长为别名本身定价时，Router 和执行快照都用站长价。覆盖到期或取消后恢复别名。历史窗口按当时有效的站长价查询，Share 主人的价格只补目录缺价。
+Router 从随版本发布的 `pricing/model-prices.json` 读取 LiteLLM 派生价。已知 Share 和 app 时，按实际绑定的 provider 识别供应商。编程套餐按 profile 或 family 区分，不能只看共用的 `claude` 类型。站点能确定时追加 `@cn` 或 `@intl`，自定义来源统一用 `custom_http`。Token 市场的准入键仍用原短名，自定义来源对应 `router_verified`。
+
+查价先用站长为该供应商和模型设置的手填价或锚定价。按量渠道如 OpenRouter、Bedrock、OpenCode Zen 接着查本渠道的 LiteLLM 条目。仍无结果时按模型名匹配。订阅类跳过渠道价，无法识别供应商的请求直接按模型名匹配。每个精确候选先取查询时刻生效的同名价格，再查派生别名。站长给别名本身定价时，按名查价和执行快照都用站长价。覆盖到期或取消后恢复别名。Share 主人的价格只补缺价。历史展示沿用窗口末价格，恢复自动会保留旧设置的有效区间。
+
+**供应商定价接口**
+
+以下接口与 `/v1/admin/model-prices` 共用 Router 管理员鉴权。模型名去掉首尾空白并转为小写，费率响应单位为微美元／百万 Token。
+
+| 方法与路径 | 约定 |
+| --- | --- |
+| `GET /v1/admin/supplier-model-prices` | 返回目录 `revision` 和 `suppliers`。每个供应商列出列表时间、陈旧状态和模型。每行有 `status`（`manual`、`anchored`、`auto`、`unpriced`）、`priceKey`、`ratesMicrosPer1m`、`settingRevision`、`anchorMissing`、`quotaConflict`、`requests7d` 和缺价建议 `suggestion`。 |
+| `GET /v1/admin/price-entries?q=deepseek%20flash&limit=20` | 仅搜索 LiteLLM 条目，空格分词全部命中，优先精确名和首选原厂条目。返回 `entries`。 |
+| `PUT /v1/admin/supplier-model-prices` | 请求带 `supplier`、`model`、`expectedRevision`（初次为 `null`）。`kind=anchor` 带 `priceKey`，按原价跟随全部档位。`kind=manual` 带 `rates`，使用管理员价格的美元小数字符串，允许全零。 |
+| `DELETE /v1/admin/supplier-model-prices` | 请求带 `supplier`、`model` 及当前 `expectedRevision`，恢复自动匹配。两种写操作都返回更新后的模型行，版本冲突返回 409。 |
+
+锚定时和重载目录时保存完整费率。条目消失后沿用最后的价格并置 `anchorMissing=true`。私有历史键不进入公开目录、模型别名、候选建议或执行快照。建议需管理员明确接受才会生效。请求量按日志去重和修订，保留 30 个 UTC 日，首次在后台分批回补近 7 天。近 7 日含今天。
+
+**Client 候选列表**
+
+Router 通过安装隧道以与 `/_share-router/health` 相同的安装级签名请求 `GET /_share-router/supplier-models`。响应含 `schemaVersion=1`、`revision` 和 `suppliers`。各组带 `familyId`（缺 family 时用 profileId）、`providerType`、`site`、`fetchedAtMs`、`stale`、`truncated`、`models`。模型只取 `id` 和可选的 `displayName`。Qoder 国际站使用 `intl`。自定义来源不参与上报。
+
+独立任务并发 2，在线约每 6 小时错开拉取，重连后尽快刷新。以 `ETag` 和 `If-None-Match` 协商，304 保留原列表。403 或 404（包括签名失败）静默退避 6 小时。响应限 1 MiB、64 组，每组最多 1,000 个模型，逐项校验。有效响应按安装整体替换，删除安装时清理。已出租或锁定的 Client 返回空数组，只清该安装的候选。候选和倍率不参与定价、额度派生或市场准入。
+
+**额度兼容**
+
+每日额度和美元额度沿用只含模型名的 v1/v2 快照。若已知使用该名称的供应商费率完全一致，且全局按名查不到价格，Router 把价格副本写入全局 `models`。其他差异只覆盖绑定对应供应商的安装，移除同名别名，保留资源价。一个安装内同名不同价时按标准档输出价较高者执行，输出价相同优先较低输入价，并标记 `quotaConflict`。被覆盖的 Share 主人价保留为 `shadowed`。价格或绑定变化后重新派生，内容相同的快照共用修订，没有价差的安装沿用全局版本。
 
 `scripts/pricing/derive-model-prices.mjs` 保留所有渠道条目。没有同名模型键时，才为路径末段生成精确别名。地区路径不参与选价。优先选有正价的原厂条目，否则按标准基础档的输入、输出、缓存读取三项相同分组，取条目最多的组。有正价时排除三项全零的条目。并列时依次优先有缓存读取价、含大渠道的组。组内优先大渠道，最后按计价键升序决定。大渠道为 `azure_ai`、`dashscope`、`tencent`、`together_ai` 和 `bedrock`。长上下文等其他档位沿用入选条目。可用 `node scripts/pricing/derive-model-prices.mjs --from-catalog pricing/model-prices.json` 离线重算别名和修订。
 

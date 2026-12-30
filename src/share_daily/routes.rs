@@ -305,7 +305,9 @@ async fn day_usage(
     }
     let book = state.store.price_book(&day.sub.installation).await?;
     let c = state.store.conn.lock().await;
-    Ok(Json(day.view(&c, |model, at| book.at(model, at))?))
+    Ok(Json(day.view_for(&c, |supplier, model, at| {
+        book.for_supplier(supplier, model, at)
+    })?))
 }
 
 #[derive(Deserialize)]
@@ -575,11 +577,23 @@ async fn decline(
 
 /// Models with a platform price. A Share whose models are unknown, because it
 /// passes everything through, is judged request by request instead.
-fn priced(prices: &EffectivePrices, candidate: &mut views::Candidate) -> Vec<String> {
+fn priced(
+    prices: &EffectivePrices,
+    catalog: &crate::model_price_catalog::PricingCatalog,
+    candidate: &mut views::Candidate,
+) -> Vec<String> {
     let models: Vec<_> = candidate
         .models
         .iter()
-        .filter(|model| matches!(prices.resolve(model), Some((_, false))))
+        .filter(|model| match candidate.supplier.as_deref() {
+            Some(s) => {
+                catalog
+                    .supplier_price(s, model, chrono::Utc::now().timestamp())
+                    .is_some()
+                    || prices.platform_mapping(model)
+            }
+            None => matches!(prices.resolve(model), Some((_, false))),
+        })
         .cloned()
         .collect();
     if models.is_empty()
@@ -603,7 +617,11 @@ async fn candidates(State(state): State<ServerState>, headers: HeaderMap) -> Ans
             .store
             .installation_effective_prices(&candidate.installation)
             .await?;
-        candidate.view["pricedModels"] = json!(priced(&prices, &mut candidate));
+        candidate.view["pricedModels"] = json!(priced(
+            &prices,
+            &state.store.pricing_catalog(),
+            &mut candidate
+        ));
         candidate.view["models"] = json!(candidate.models);
         items.push(candidate.view);
     }
@@ -629,7 +647,7 @@ async fn market_sales(
         let policy = policy(&c)?;
         for mut candidate in views::candidates(&c, &owner, Some(id), now())? {
             if let Some(token) = tokens.remove(&candidate.share) {
-                priced(&prices, &mut candidate);
+                priced(&prices, &state.store.pricing_catalog(), &mut candidate);
                 let mut sale = views::client_sale(&c, &candidate, &policy)?;
                 sale["token"] = token;
                 items.insert(candidate.share, sale);
@@ -683,7 +701,7 @@ async fn require_priced(state: &ServerState, who: &AuthSession, share: &str) -> 
         .store
         .installation_effective_prices(&found.installation)
         .await?;
-    if priced(&prices, &mut found).is_empty() {
+    if priced(&prices, &state.store.pricing_catalog(), &mut found).is_empty() {
         return Err(conflict(
             "DAILY_NO_PRICED_MODEL",
             "None of this Share's models has a platform price",

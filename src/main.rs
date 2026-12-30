@@ -123,6 +123,7 @@ mod stack_budget;
 mod startup_config;
 mod store;
 mod subscription_usage;
+mod supplier_prices;
 mod telegram;
 #[cfg(test)]
 mod test_support;
@@ -860,6 +861,11 @@ async fn run() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         },
     );
+    let supplier_models_task = spawn_background_task(
+        "Supplier models",
+        background_task_health.clone(),
+        crate::supplier_prices::run(state.store.clone(), state.proxy.clone()),
+    );
     let model_retention_task = spawn_background_task(
         "Share model health retention",
         background_task_health.clone(),
@@ -1257,6 +1263,7 @@ async fn run() -> Result<()> {
         ("Share runtime refresh", runtime_task),
         ("Share catalog refresh", catalog_task),
         ("Share model health", model_health_task),
+        ("Supplier models", supplier_models_task),
         ("Share model health retention", model_retention_task),
         ("Share request log recovery", request_log_recovery_task),
         ("Share listing usage rollup", usage_rollup_task),

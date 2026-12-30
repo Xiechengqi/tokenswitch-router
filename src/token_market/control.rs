@@ -174,7 +174,6 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         .filter(|p| p.enabled)
         .flat_map(|p| p.endpoints())
     {
-        let terms = supply::terms(&c, &state.store, &p, ts).ok();
         let view = supply::evaluate(
             &c,
             &state.store,
@@ -184,6 +183,16 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             ts,
             supply::View::Catalog,
         )?;
+        let terms = view
+            .catalog_quote
+            .as_deref()
+            .cloned()
+            .or_else(|| supply::terms(&c, &state.store, &p, ts).ok());
+        let priced_as = terms
+            .as_ref()
+            .and_then(|t| t.price_supplier.as_deref())
+            .unwrap_or(supplier);
+        let change = official_prices::for_source(&official, &p.model, priced_as);
         let (n,ok):(i64,i64)=c.query_row("SELECT count(*),coalesce(sum(status='success'),0) FROM token_market_orders
             WHERE model=?1 AND started_ms>=?2 AND supplier=?3 AND api=?4 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier,p.api.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let windows = hours(&c, &p.model, supplier, p.api, ts)?;
@@ -211,8 +220,17 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         let mix = terms
             .as_ref()
             .and_then(|terms| estimates.get(&p.model, terms, ts));
-        let search = view.offers.iter().find_map(|o| o.search);
-        rows.push(json!({"officialChange":official.get(&p.model),"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+        let search = view
+            .offers
+            .iter()
+            .filter(|o| {
+                o.quote
+                    .as_ref()
+                    .zip(terms.as_ref())
+                    .is_some_and(|(q, t)| q.price == t.price)
+            })
+            .find_map(|o| o.search);
+        rows.push(json!({"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
             "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
@@ -1317,13 +1335,14 @@ async fn settings(State(s): State<ServerState>, h: HeaderMap) -> Result<Json<Val
             .collect::<BTreeMap<_, _>>()
     );
     value["apiRules"] = json!(saved_rules(&c, &rates)?);
+    let catalog = s.store.pricing_catalog();
     value["priceKeys"] = json!(
-        s.store
-            .pricing_catalog()
+        catalog
             .effective_models(ts / 1000)
             .into_iter()
             .map(|(key, _)| key)
-            .collect::<Vec<_>>()
+            .chain(catalog.choices().map(|(_, model)| model))
+            .collect::<std::collections::BTreeSet<_>>()
     );
     value["providerTypes"] = json!(supplier_catalog());
     Ok(Json(value))
@@ -1483,13 +1502,26 @@ fn price_stamp(
     ts: i64,
 ) -> Result<String> {
     let mut entries = BTreeMap::new();
+    let sites = crate::supplier_prices::Bindings::market_sites(c)?;
     for p in &cfg.products {
         let mut p = p.clone();
+        p.sites = sites.clone();
         p.configure(&cfg.api_rules);
         p.rates = cfg.suppliers.clone();
-        let value = supply::terms(c, store, &p, ts)
-            .ok()
-            .map(|v| json!([v.price, v.commission_bps, v.commission_version]));
+        let quotes = supply::quotes(c, store, &p, ts)?;
+        let value = p
+            .sources
+            .keys()
+            .flat_map(|id| p.price_sources(id))
+            .map(|s| {
+                (
+                    s.to_string(),
+                    quotes.get(s).map(|v| {
+                        json!([v.price_key, v.price, v.commission_bps, v.commission_version])
+                    }),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         entries.insert(
             p.model,
             json!([p.price_key, p.sources, p.api_rules, p.enabled, value]),
@@ -1563,7 +1595,9 @@ async fn preview(
     validate_suppliers(&cfg, &supply::suppliers(&c)?, &live)?;
     let data = crate::store::matching_shares(&c, None, None)?;
     let stamp = price_stamp(&c, &s.store, &cfg, ts)?;
+    let sites = crate::supplier_prices::Bindings::market_sites(&c)?;
     for p in &mut cfg.products {
+        p.sites = sites.clone();
         p.configure(&cfg.api_rules);
         p.rates = cfg.suppliers.clone();
     }
@@ -1626,7 +1660,7 @@ async fn preview(
             if cfg.enabled && product.enabled {
                 ready_pools.extend(projection.ready_pools.iter().cloned());
             }
-            rows.push(json!({"officialChange":official.get(&product.model),"priceStamp":stamp,"blocked":projection.blocked,"api":product.api,"impact":admission::impact(&data,&prior,&projection),"actualReady":if cfg.enabled&&product.enabled{projection.pools}else{0},"model":product.model,"supplier":supplier,"price":supply::terms(&c,&s.store,&product,ts).ok().map(|t|t.price),"potential":projection.potential,
+            rows.push(json!({"officialChange":official_prices::for_source(&official,&product.model,supplier),"priceStamp":stamp,"blocked":projection.blocked,"api":product.api,"impact":admission::impact(&data,&prior,&projection),"actualReady":if cfg.enabled&&product.enabled{projection.pools}else{0},"model":product.model,"supplier":supplier,"price":supply::terms(&c,&s.store,&product,ts).ok().map(|t|t.price),"potential":projection.potential,
             "authorized":projection.authorized,"outsideSchedule":projection.outside_schedule,"ready":projection.pools}));
         }
     }
@@ -1700,7 +1734,9 @@ async fn update(
             ));
         }
         validate_suppliers(&config, &rates, &current)?;
+        let sites = crate::supplier_prices::Bindings::market_sites(c)?;
         for p in &mut config.products {
+            p.sites = sites.clone();
             p.configure(&config.api_rules);
         }
         let accepts_orders =

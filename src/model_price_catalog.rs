@@ -32,6 +32,8 @@ const EMBEDDED_CATALOG_GZIP: &[u8] =
 const DERIVED_EFFECTIVE_FROM: i64 = 0;
 
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+pub(crate) mod supplier;
+use supplier::reserved;
 
 #[derive(Debug, Clone)]
 pub struct AdminModelPriceInput {
@@ -206,6 +208,7 @@ fn parse_document(raw: &str) -> Result<CatalogDocument, AppError> {
 
 #[derive(Debug, Clone)]
 struct Generation {
+    derived: bool,
     effective_from: i64,
     effective_to: Option<i64>,
     price: ModelPrice,
@@ -213,6 +216,7 @@ struct Generation {
 
 #[derive(Debug, Default)]
 pub struct PricingCatalog {
+    suppliers: supplier::Index,
     /// Full lowercase SHA-256 hex of the canonicalised effective price set.
     revision: String,
     /// price_key -> generations, ascending by `effective_from`.
@@ -236,6 +240,7 @@ impl PricingCatalog {
                     (
                         price.price_key.clone(),
                         vec![Generation {
+                            derived: true,
                             effective_from: 0,
                             effective_to: None,
                             price,
@@ -256,7 +261,7 @@ impl PricingCatalog {
     }
 
     pub fn model_count(&self) -> usize {
-        self.models.len()
+        self.models.keys().filter(|k| !reserved(k)).count()
     }
 
     /// Maps observed model text to a catalog key (§6.2).
@@ -319,6 +324,9 @@ impl PricingCatalog {
     /// Resolve identity and generation at the same instant, including for
     /// historical windows. All exact candidates precede any prefix match.
     pub fn lookup(&self, model_text: &str, at_unix: i64) -> Option<(&str, &ModelPrice)> {
+        if model_text.contains('\x1f') {
+            return None;
+        }
         let candidates = identity_candidates(model_text);
         let price = candidates
             .iter()
@@ -338,6 +346,7 @@ impl PricingCatalog {
     pub fn effective_models(&self, at_unix: i64) -> Vec<(&str, &ModelPrice)> {
         self.models
             .keys()
+            .filter(|key| !reserved(key))
             .filter_map(|key| {
                 self.direct_price_at(key, at_unix)
                     .map(|price| (key.as_str(), price))
@@ -510,7 +519,7 @@ fn write_derived_rows(
 
     for model in &document.models {
         let price_key = model.price_key.trim().to_ascii_lowercase();
-        if price_key.is_empty() {
+        if price_key.is_empty() || reserved(&price_key) {
             return Err(AppError::Internal(
                 "model price catalog contains an empty priceKey".into(),
             ));
@@ -615,7 +624,10 @@ fn write_derived_rows(
         })?;
     }
 
-    let catalog = read_snapshot(&tx)?;
+    let mut catalog = read_snapshot(&tx)?;
+    if supplier::refresh_anchors(&tx, &catalog, now_unix)? {
+        catalog = read_snapshot(&tx)?;
+    }
     if let Some(previous) = previous {
         official_prices::follow_aliases(
             &tx,
@@ -636,6 +648,9 @@ pub fn upsert_admin_price(
     input: &AdminModelPriceInput,
     requested_at: i64,
 ) -> Result<i64, AppError> {
+    if reserved(&input.price_key) {
+        return Err(AppError::BadRequest("reserved price key".into()));
+    }
     if input.expected_effective_from.is_some() || input.expect_unpriced {
         let current: Option<i64> = conn
             .query_row(
@@ -675,6 +690,18 @@ pub fn upsert_admin_price(
         .map_err(|error| {
             AppError::Internal(format!("begin admin model price update failed: {error}"))
         })?;
+    insert_admin_price(&tx, input, effective_from)?;
+    tx.commit().map_err(|error| {
+        AppError::Internal(format!("commit admin model price update failed: {error}"))
+    })?;
+    Ok(effective_from)
+}
+
+fn insert_admin_price(
+    tx: &Connection,
+    input: &AdminModelPriceInput,
+    effective_from: i64,
+) -> Result<(), AppError> {
     tx.execute(
         "UPDATE model_price_catalog SET effective_to = ?2, updated_at = ?2
          WHERE price_key = ?1 AND source = 'admin' AND effective_to IS NULL",
@@ -713,10 +740,7 @@ pub fn upsert_admin_price(
     .map_err(|error| {
         AppError::Internal(format!("insert admin model price rates failed: {error}"))
     })?;
-    tx.commit().map_err(|error| {
-        AppError::Internal(format!("commit admin model price update failed: {error}"))
-    })?;
-    Ok(effective_from)
+    Ok(())
 }
 
 pub fn close_admin_override(
@@ -790,7 +814,7 @@ pub fn list_admin_prices(
             let key = row.map_err(|error| {
                 AppError::Internal(format!("read discovered model failed: {error}"))
             })?;
-            if !key.is_empty() {
+            if !key.is_empty() && !reserved(&key) {
                 let resolved = catalog
                     .lookup(&key, now_unix)
                     .map_or(key.as_str(), |(key, _)| key);
@@ -949,7 +973,7 @@ fn read_snapshot(conn: &Connection) -> Result<PricingCatalog, AppError> {
     let mut headers = conn
         .prepare(
             "SELECT price_key, effective_from, effective_to, display_name,
-                    long_context_threshold, long_context_inclusive, supports_cache_breakdown
+                    long_context_threshold, long_context_inclusive, supports_cache_breakdown, source='derived'
              FROM model_price_catalog
              ORDER BY price_key ASC, effective_from ASC",
         )
@@ -966,6 +990,7 @@ fn read_snapshot(conn: &Connection) -> Result<PricingCatalog, AppError> {
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
+                row.get::<_, bool>(7)?,
             ))
         })
         .map_err(|error| AppError::Internal(format!("read price catalog failed: {error}")))?;
@@ -980,6 +1005,7 @@ fn read_snapshot(conn: &Connection) -> Result<PricingCatalog, AppError> {
             threshold,
             inclusive,
             cache_breakdown,
+            derived,
         ) = row.map_err(|error| {
             AppError::Internal(format!("read price catalog row failed: {error}"))
         })?;
@@ -987,6 +1013,7 @@ fn read_snapshot(conn: &Connection) -> Result<PricingCatalog, AppError> {
             .entry(price_key.clone())
             .or_default()
             .push(Generation {
+                derived,
                 effective_from,
                 effective_to,
                 price: ModelPrice {
@@ -1085,6 +1112,9 @@ fn read_snapshot(conn: &Connection) -> Result<PricingCatalog, AppError> {
     for row in alias_rows {
         let (pattern, kind, price_key) = row
             .map_err(|error| AppError::Internal(format!("read price alias row failed: {error}")))?;
+        if reserved(&pattern) || reserved(&price_key) {
+            continue;
+        }
         match kind.as_str() {
             // §6.2 rule 1: exact wins over prefix, so they live in separate
             // structures and are consulted in order.
@@ -1096,8 +1126,10 @@ fn read_snapshot(conn: &Connection) -> Result<PricingCatalog, AppError> {
         }
     }
 
-    let revision = compute_revision(&models, &exact_aliases, &prefix_aliases);
+    let mut revision = compute_revision(&models, &exact_aliases, &prefix_aliases);
+    let suppliers = supplier::Index::read(conn, &models, &mut revision)?;
     Ok(PricingCatalog {
+        suppliers,
         revision,
         models,
         exact_aliases,

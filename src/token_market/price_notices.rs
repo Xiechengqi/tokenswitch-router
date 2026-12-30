@@ -76,13 +76,20 @@ pub(super) fn official_tx(
     let mut recipients = BTreeMap::new();
     let mut paid = c.prepare(
         "SELECT DISTINCT buyer FROM token_market_orders INDEXED BY token_market_orders_product
-        WHERE model=?1 AND started_ms>=?2 AND settled_ms BETWEEN ?3 AND ?4 AND key_id!='web'
+        WHERE model=?1 AND coalesce(json_extract(terms_json,'$.priceSupplier'),supplier)=?5 AND started_ms>=?2 AND settled_ms BETWEEN ?3 AND ?4 AND key_id!='web'
         AND status='success' AND paid_units>0 AND payout IS NOT 'refunded'",
     )?;
     for (model, change) in changes.iter().filter(|(_, v)| v.raised) {
-        for buyer in paid.query_map(params![model, now - WEEK - DAY, now - WEEK, now], |r| {
-            r.get::<_, String>(0)
-        })? {
+        for buyer in paid.query_map(
+            params![
+                change.model,
+                now - WEEK - DAY,
+                now - WEEK,
+                now,
+                change.supplier
+            ],
+            |r| r.get::<_, String>(0),
+        )? {
             recipients
                 .entry(buyer?)
                 .or_insert_with(BTreeMap::new)
@@ -434,7 +441,7 @@ pub(crate) fn current_tx(c: &Connection, buyer: &str, payload: &Value, now: i64)
         };
         let products = supply::products(c)?
             .into_iter()
-            .filter(|p| p.enabled && rows.contains_key(&p.model))
+            .filter(|p| p.enabled)
             .collect::<Vec<_>>();
         let (_, recent) = official_prices::read(c, &products, now, None)?;
         // Drop the notice only when every price in it has moved on. One model

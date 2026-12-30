@@ -97,6 +97,7 @@ use crate::scheduling_signals::{
 };
 use crate::shutdown::Feed;
 use crate::store::{ShareForTest, image_result_path};
+use crate::supplier_prices::admin as supplier_admin;
 use tower_http::cors::{Any, CorsLayer};
 
 pub(crate) fn public_cors_layer() -> CorsLayer {
@@ -667,6 +668,13 @@ pub fn router(state: ServerState) -> Router {
             get(share_user_usage_breakdown),
         )
         .route("/v1/admin/model-prices", get(admin_list_model_prices))
+        .route(
+            "/v1/admin/supplier-model-prices",
+            get(supplier_admin::list)
+                .put(supplier_admin::write)
+                .delete(supplier_admin::write),
+        )
+        .route("/v1/admin/price-entries", get(supplier_admin::search))
         .route(
             "/v1/admin/resource-prices",
             get(admin_resource_prices)
@@ -5901,6 +5909,32 @@ mod tests {
                 connection_test_live_health_result(false, 429, 100, None, Some(&failure), "p"),
                 None
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn supplier_prices_require_admin_for_search_read_and_both_edits() {
+        let (_dir, state) = llm_metrics_state().await;
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Bearer visitor".parse().unwrap());
+        assert!(matches!(
+            supplier_admin::list(State(state.clone()), h.clone()).await,
+            Err(AppError::Forbidden(_))
+        ));
+        let q = serde_json::from_value(serde_json::json!({"q":"test"})).unwrap();
+        assert!(matches!(
+            supplier_admin::search(State(state.clone()), h.clone(), Query(q)).await,
+            Err(AppError::Forbidden(_))
+        ));
+        for method in [Method::PUT, Method::DELETE] {
+            let req = serde_json::from_value(
+                serde_json::json!({"supplier":"codex","model":"test","expectedRevision":1}),
+            )
+            .unwrap();
+            assert!(matches!(
+                supplier_admin::write(State(state.clone()), h.clone(), method, Json(req)).await,
+                Err(AppError::Forbidden(_))
+            ));
         }
     }
 

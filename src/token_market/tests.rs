@@ -94,6 +94,7 @@ fn a_catalog_reload_cannot_reprice_an_inflight_order() {
 }
 fn offer(pool: &str, share: &str) -> Offer {
     Offer {
+        quote: None,
         search: None,
         window: Default::default(),
         pool: pool.into(),
@@ -576,6 +577,7 @@ fn same_binding_exact_model_and_passthrough_filters() {
     let p = supply::Product {
         model: MODEL.into(),
         price_key: "alias".into(),
+        sites: Default::default(),
         enabled: true,
         revision: 1,
         sources: [("codex_oauth".into(), None)].into(),
@@ -5458,3 +5460,66 @@ fn maintenance_prefers_other_clients_but_keeps_the_only_source() {
 }
 
 mod search_orders;
+
+#[test]
+fn supplier_prices_freeze_the_selected_tariff_not_just_its_discount() {
+    use crate::model_price_catalog::supplier::{Edit, edit};
+    use crate::store::share_value_quotas::owner_prices::OwnerRates;
+    let c = memory(10000);
+    let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+    let save = |s, n| {
+        edit(
+            &c,
+            s,
+            MODEL,
+            None,
+            Edit::Manual(OwnerRates {
+                input: n,
+                output: n,
+                cache_read: 0,
+                cache_write_5m: 0,
+                cache_write_1h: None,
+            }),
+            "owner",
+            T,
+        )
+        .unwrap()
+    };
+    save("codex_oauth", 1000000);
+    let catalog = save("kiro_oauth", 3000000);
+    store.install_catalog(&catalog);
+    let product:supply::Product=serde_json::from_value(json!({"model":MODEL,"priceKey":MODEL,"sources":{"codex_oauth":100000,"kiro_oauth":200000},"enabled":true})).unwrap();
+    let initial = supply::terms(&c, &store, &product, T).unwrap();
+    for (id, p) in product.by_supplier() {
+        let mut selected = offer(id, id);
+        selected.binding.provider_type = id.into();
+        selected.coefficient_ppm = p.coefficient(id).unwrap();
+        let quote = supply::terms(&c, &store, &p, T).unwrap();
+        selected.quote = Some(std::sync::Arc::new(quote.clone()));
+        let attempt = start(&c, &initial, &[selected], T).unwrap();
+        let raw: String = c
+            .query_row(
+                "SELECT terms_json FROM token_market_orders WHERE id=?1",
+                params![attempt.order],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let frozen: pricing::Terms = decode(&raw).unwrap();
+        assert_eq!(
+            frozen.price_key,
+            catalog
+                .supplier_price(id, MODEL, T / 1000)
+                .unwrap()
+                .price_key
+        );
+        assert_eq!(frozen.price, quote.price);
+        assert_eq!(
+            frozen.price.rates["standard/base"].output.as_deref(),
+            Some(if id == "kiro_oauth" {
+                "3000000"
+            } else {
+                "1000000"
+            })
+        );
+    }
+}

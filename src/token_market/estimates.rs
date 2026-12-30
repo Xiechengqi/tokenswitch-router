@@ -31,11 +31,11 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(crate) struct EstimateBook(BTreeMap<String, Entry>);
+pub(crate) struct EstimateBook(BTreeMap<(String, String), Entry>);
 
 impl EstimateBook {
     pub(super) fn get(&self, model: &str, terms: &pricing::Terms, ts: i64) -> Option<Mix> {
-        let entry = self.0.get(model)?;
+        let entry = self.0.get(&(model.to_string(), terms.price_key.clone()))?;
         // Reuse the basket on a simple price change. A remap or a change to
         // how requests split into tiers requires a fresh observation pass.
         (entry.price_key == terms.price_key
@@ -195,26 +195,34 @@ async fn refresh(store: &AppStore, ts: i64) -> Result<()> {
     let prices = store.pricing_catalog();
     let mut entries = BTreeMap::new();
     for product in products.into_iter().filter(|p| p.enabled) {
-        let Some(price) = prices.price_at(&product.price_key, ts / 1000) else {
-            continue;
-        };
-        let mix = match sample(&store.conn, &product.model, price, ts).await {
-            Ok(Some(mix)) => mix,
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!(error=%e, model=%product.model, "token market estimate unavailable");
-                continue;
-            }
-        };
-        entries.insert(
-            product.model,
-            Entry {
-                price_key: product.price_key,
-                threshold: price.long_context_threshold,
-                inclusive: price.long_context_inclusive,
-                mix,
-            },
-        );
+        let distinct = product
+            .sources
+            .keys()
+            .flat_map(|id| product.price_sources(id))
+            .filter_map(|id| {
+                pricing::product_price(&prices, id, &product.model, &product.price_key, ts)
+                    .map(|p| (&p.price_key, p))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for price in distinct.into_values() {
+            let mix = match sample(&store.conn, &product.model, price, ts).await {
+                Ok(Some(mix)) => mix,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(error=%e, model=%product.model, "token market estimate unavailable");
+                    continue;
+                }
+            };
+            entries.insert(
+                (product.model.clone(), price.price_key.clone()),
+                Entry {
+                    price_key: price.price_key.clone(),
+                    threshold: price.long_context_threshold,
+                    inclusive: price.long_context_inclusive,
+                    mix,
+                },
+            );
+        }
     }
     *store
         .token_market_estimates

@@ -10,6 +10,7 @@ use crate::model_pricing::{ContextTier, ModelPrice, RateSet, ServiceTier};
 use crate::share_value_pricing::{
     CacheWritePolicy, ContextInputBasis, ExecutionModelPrice, ExecutionRates,
 };
+use crate::supplier_prices::quota;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -460,6 +461,7 @@ pub(crate) fn active_resources(
         return Ok(None);
     };
     GlobalBase {
+        supplier: None,
         kind: RESOURCE,
         revision,
         source: TariffSource::Json(json),
@@ -494,6 +496,7 @@ struct GlobalBase {
     kind: &'static str,
     revision: String,
     source: TariffSource,
+    supplier: Option<String>,
 }
 impl GlobalBase {
     fn read(conn: &Connection, kind: &'static str) -> Result<Option<Self>, AppError> {
@@ -515,6 +518,7 @@ impl GlobalBase {
             kind,
             revision,
             source,
+            supplier: None,
         }))
     }
     fn read_all(conn: &Connection) -> Result<Vec<Self>, AppError> {
@@ -528,12 +532,17 @@ impl GlobalBase {
     }
     /// The base an installation is served: its negotiated kind, else text.
     fn read_served(conn: &Connection, installation: &str) -> Result<Option<Self>, AppError> {
-        if resource_tariff::installation_supports_resources(conn, installation)?
+        let mut base = if resource_tariff::installation_supports_resources(conn, installation)?
             && let Some(base) = Self::read(conn, RESOURCE)?
         {
-            return Ok(Some(base));
+            Some(base)
+        } else {
+            Self::read(conn, TEXT)?
+        };
+        if let Some(b) = &mut base {
+            b.supplier = quota::local(conn, installation)?;
         }
-        Self::read(conn, TEXT)
+        Ok(base)
     }
     /// CPU work: call it off the async runtime unless the base is cached.
     fn snapshot(&self) -> Result<Arc<PricingSnapshot>, AppError> {
@@ -547,11 +556,13 @@ impl GlobalBase {
         }
     }
     async fn snapshot_off_runtime(self) -> Result<Arc<PricingSnapshot>, AppError> {
-        match self.source {
-            TariffSource::Parsed(parsed) => Ok(parsed),
-            TariffSource::Json(_) => tokio::task::spawn_blocking(move || self.snapshot())
-                .await
-                .map_err(join_error)?,
+        match &self.source {
+            TariffSource::Parsed(parsed) if self.supplier.is_none() => Ok(parsed.clone()),
+            _ => tokio::task::spawn_blocking(move || {
+                quota::layered(&self.snapshot()?, self.supplier.as_deref())
+            })
+            .await
+            .map_err(join_error)?,
         }
     }
 }
@@ -560,16 +571,25 @@ impl GlobalBase {
 struct InstallationInputs {
     installation: String,
     prices: Vec<OwnerPriceRow>,
+    supplier: Option<String>,
     digest: String,
     /// `(base revision, owner digest)` of each stored tariff row.
     current: HashMap<&'static str, (String, String)>,
+}
+fn combined_digest(prices: &[OwnerPriceRow], supplier: Option<&str>) -> Result<String, AppError> {
+    let digest = owner_digest(prices)?;
+    Ok(match supplier {
+        Some(raw) => PricingSnapshot::revision_of_canonical_json(&format!("{digest}:{raw}")),
+        None => digest,
+    })
 }
 fn read_inputs(
     conn: &Connection,
     installation: String,
     prices: Vec<OwnerPriceRow>,
 ) -> Result<InstallationInputs, AppError> {
-    let digest = owner_digest(&prices)?;
+    let supplier = quota::local(conn, &installation)?;
+    let digest = combined_digest(&prices, supplier.as_deref())?;
     let mut current = HashMap::new();
     for kind in [TEXT, RESOURCE] {
         if let Some(row) = read_installation_tariff(conn, &installation, kind)? {
@@ -579,6 +599,7 @@ fn read_inputs(
     Ok(InstallationInputs {
         installation,
         prices,
+        supplier,
         digest,
         current,
     })
@@ -596,11 +617,13 @@ fn overlay_of(
     base: &PricingSnapshot,
     base_revision: &str,
     prices: &[OwnerPriceRow],
+    supplier: bool,
 ) -> Result<(String, Option<String>), String> {
     // Every price shadowed by the base: the base itself is served.
-    if prices
-        .iter()
-        .all(|price| shadowed_by(base, &price.model_key))
+    if !supplier
+        && prices
+            .iter()
+            .all(|price| shadowed_by(base, &price.model_key))
     {
         return Ok((base_revision.to_string(), None));
     }
@@ -628,13 +651,17 @@ fn derive_overlays(
         if parse_all {
             parsed[index] = Some(base.snapshot()?);
         }
-        for input in inputs.iter().filter(|input| !input.prices.is_empty()) {
-            if input
-                .current
-                .get(base.kind)
-                .is_some_and(|(revision, digest)| {
-                    *revision == base.revision && *digest == input.digest
-                })
+        for input in inputs
+            .iter()
+            .filter(|input| parse_all || !input.digest.is_empty())
+        {
+            if !parse_all
+                && input
+                    .current
+                    .get(base.kind)
+                    .is_some_and(|(revision, digest)| {
+                        *revision == base.revision && *digest == input.digest
+                    })
             {
                 continue;
             }
@@ -646,12 +673,21 @@ fn derive_overlays(
                     snapshot
                 }
             };
+            let snapshot = quota::layered(&snapshot, input.supplier.as_deref())?;
+            if parse_all {
+                parsed[index] = Some(snapshot.clone());
+            }
             overlays.insert(
                 (input.installation.clone(), base.kind),
                 DerivedOverlay {
                     base_revision: base.revision.clone(),
                     digest: input.digest.clone(),
-                    result: overlay_of(&snapshot, &base.revision, &input.prices),
+                    result: overlay_of(
+                        &snapshot,
+                        &base.revision,
+                        &input.prices,
+                        input.supplier.is_some(),
+                    ),
                 },
             );
         }
@@ -823,8 +859,9 @@ fn write_installation(
     now: i64,
 ) -> Result<Option<i64>, AppError> {
     let prices = read_owner_prices(conn, installation)?;
-    let digest = owner_digest(&prices)?;
-    let empty = prices.is_empty();
+    let supplier = quota::local(conn, installation)?;
+    let digest = combined_digest(&prices, supplier.as_deref())?;
+    let empty = digest.is_empty();
     let text_at = write_kind(conn, installation, TEXT, overlays, empty, &digest, now)?;
     let resource_at = write_kind(conn, installation, RESOURCE, overlays, empty, &digest, now)?;
     Ok(
@@ -1144,6 +1181,12 @@ pub(crate) struct EffectivePrices {
     owner_filled: HashSet<String>,
 }
 impl EffectivePrices {
+    pub(crate) fn platform_mapping(&self, model: &str) -> bool {
+        self.base
+            .exact_aliases
+            .contains_key(&model.trim().to_ascii_lowercase())
+            && self.base.model(model).is_ok()
+    }
     /// The model key a wire model meters under and whether an owner price
     /// supplies it, in exactly the materialized overlay's
     /// [`PricingSnapshot::model`] candidate order: the overlay is the base
@@ -1160,6 +1203,27 @@ impl EffectivePrices {
         })
     }
 
+    pub(crate) fn for_supplier<'a>(
+        &self,
+        supplier: Option<&str>,
+        model: &str,
+        at: i64,
+        catalog: &'a crate::model_price_catalog::PricingCatalog,
+        owner: &'a HashMap<String, Vec<OwnerPriceGeneration>>,
+    ) -> Option<(&'a ModelPrice, bool)> {
+        if let Some(price) = supplier.and_then(|s| catalog.supplier_override(s, model, at)) {
+            return Some((price, false));
+        }
+        self.price_at(model, at, catalog, owner).or_else(|| {
+            // A supplier-only mapping may have been removed since the window
+            // closed, or may currently shadow an older owner generation.
+            let key = model.trim().to_ascii_lowercase();
+            catalog
+                .lookup(model, at)
+                .map(|(_, p)| (p, false))
+                .or_else(|| owner_price_at(owner, &key, at.saturating_mul(1000)).map(|p| (p, true)))
+        })
+    }
     /// A served alias may have been a direct admin price in a closed window.
     /// Keep the served target for explicit mappings and older Client snapshots.
     pub(crate) fn price_at<'a>(
@@ -1191,9 +1255,18 @@ pub(crate) struct PriceBook {
     catalog: Arc<crate::model_price_catalog::PricingCatalog>,
 }
 impl PriceBook {
+    #[cfg(test)]
     pub(crate) fn at(&self, model: &str, at_unix: i64) -> Option<&ModelPrice> {
+        self.for_supplier(None, model, at_unix)
+    }
+    pub(crate) fn for_supplier(
+        &self,
+        supplier: Option<&str>,
+        model: &str,
+        at: i64,
+    ) -> Option<&ModelPrice> {
         self.effective
-            .price_at(model, at_unix, &self.catalog, &self.owner)
+            .for_supplier(supplier, model, at, &self.catalog, &self.owner)
             .map(|(price, _)| price)
     }
 }
@@ -1517,6 +1590,7 @@ impl AppStore {
                 let mut statement = conn
                     .prepare(
                         "SELECT installation_id FROM share_value_owner_model_prices
+                         UNION SELECT installation_id FROM supplier_price_overlays
                          UNION SELECT installation_id FROM share_value_pricing_installation_tariffs",
                     )
                     .map_err(db_error)?;

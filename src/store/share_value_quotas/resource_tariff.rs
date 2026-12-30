@@ -334,7 +334,19 @@ impl AppStore {
         }
         let catalog_revision = catalog.revision().to_string();
         let now = Utc::now().timestamp_millis();
-        let mut text = catalog.execution_snapshot(now / 1000).map_err(db_error)?;
+        use crate::supplier_prices::quota;
+        let inputs = quota::Inputs::read(&*self.conn.lock().await)?;
+        let bindings = inputs.version();
+        let mappings = input.settings.exact_aliases.clone();
+        let (mut text, overlays) = tokio::task::spawn_blocking(move || {
+            let mut text = catalog.execution_snapshot(now / 1000).map_err(db_error)?;
+            let plan = inputs.derive(&catalog, now / 1000, &mappings);
+            let overlays = plan.serialize()?;
+            quota::apply(&mut text, plan.global);
+            Ok::<_, AppError>((text, overlays))
+        })
+        .await
+        .map_err(db_error)??;
         overlay_text_mappings(&mut text, &input.settings)?;
         let text_json = text.canonical_json().map_err(db_error)?;
         let text_revision = PricingSnapshot::revision_of_canonical_json(&text_json);
@@ -345,7 +357,9 @@ impl AppStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_error)?;
-            if self.pricing_catalog().revision() != catalog_revision {
+            if self.pricing_catalog().revision() != catalog_revision
+                || quota::version(&tx)? != bindings
+            {
                 return Err(AppError::Conflict(
                     "model prices changed; reload before saving".into(),
                 ));
@@ -375,6 +389,7 @@ impl AppStore {
                 params![next, json, actor, now],
             )
             .map_err(db_error)?;
+            quota::publish(&tx, bindings, overlays)?;
             publish(&tx, now)?;
             // Owner-price overlays are re-derived by the sync below, off the lock.
             // Alias changes also affect text-only installations; force their
