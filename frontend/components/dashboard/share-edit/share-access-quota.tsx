@@ -165,6 +165,8 @@ export function AccountResetStatus({
   const cause = recovery?.count === 1 ? causes.find(key => key === recovery.cause) : undefined;
   const causeLabel = cause && t(`dashboard.userLimit.accountReset.cause.${cause}`);
   const manualOnly = recovery?.count === 1 && (cause === "store" || cause === "integrity" || cause === "provenance");
+  // Checked again automatically and nobody is stopped: one quiet line is enough.
+  const selfHealing = !manualOnly && !legacyLedger && recovery?.status === "recovering" && review?.impact === "none";
   const historyGap = !diagnostics?.ledgerError && capability?.reason === "QUOTA_HISTORY_INCOMPLETE"
     && !diagnostics?.pendingRequests && diagnostics?.coverageFromMs == null;
   const ready = status === "ready";
@@ -237,14 +239,16 @@ export function AccountResetStatus({
           })}
         </p>
       ) : null}
-      {!readFailed && (diagnostics?.ledgerError || legacyLedger) && (
+      {selfHealing && <p role="status" className="text-muted-foreground">{t("dashboard.userLimit.accountReset.selfHealing", { issues: recovery?.count ?? 1 })}</p>}
+      {!readFailed && !selfHealing && (diagnostics?.ledgerError || legacyLedger) && (
         <div className="grid min-w-0 gap-1 rounded-lg bg-amber-50 px-3 py-2 text-amber-900">
           <div className="flex flex-wrap items-center gap-2">
             <div role="status" className="min-w-0 flex-1 basis-48">
               <p className="font-medium">{manualOnly ? causeLabel : recovery?.status === "recovering" ? t("dashboard.userLimit.accountReset.recovering")
-                : recovery?.status === "needsReview" ? t("dashboard.userLimit.accountReset.needsReview", { issues: recovery.count })
+                : recovery?.status === "needsReview" ? t(review?.impact === "none" ? "dashboard.userLimit.accountReset.needsReviewOnly"
+                  : "dashboard.userLimit.accountReset.needsReview", { issues: recovery.count })
                   : t("dashboard.userLimit.accountReset.reason.QUOTA_LEDGER_UNAVAILABLE")}</p>
-              {review?.impact && <p>{t(`dashboard.userLimit.accountReset.impact.${review.impact}`, { count: recovery?.blockedUserCount ?? 0 })}</p>}
+              {review?.impact && review.impact !== "none" && <p>{t(`dashboard.userLimit.accountReset.impact.${review.impact}`, { count: recovery?.blockedUserCount ?? 0 })}</p>}
               {review?.reason && <p>{t(`dashboard.userLimit.accountReset.check.${review.reason}`)}</p>}
             </div>
             {review && !manualOnly && onRecheck && <Button type="button" size="sm" variant="outline" className="h-9" isPending={checking} onPress={onRecheck}>

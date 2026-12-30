@@ -80,7 +80,9 @@ try {
       if (url.pathname.endsWith("/account-reset-preview")) {
         checks.push([url.pathname,req.method(),req.postDataJSON()]);
         return route.fulfill({json:{shareId:share.shareId,configRevision:5,accountQuotaCycle:cycle,
-          accountResetCapability:capability,diagnostics:{ledgerError:false, recovery:{count:0,status:"healthy"}},rows:[]}});
+          accountResetCapability:capability,diagnostics:{ledgerError:true, recovery:{
+            count:1,status:"recovering",cause:"write",blockedUserCount:0,ownerBlocked:false,attempts:8,
+            firstAtMs:cycle.startsAtMs,lastAtMs:cycle.observedAtMs}},rows:[]}});
       }
       if (req.method() === "PATCH") quotaWrites.push(url.pathname);
       if (url.pathname.endsWith("/requested-model-blocks")) return route.fulfill({json:{shareId:share.shareId,revision:1,blockedModelsByApp:{}}});
@@ -123,6 +125,10 @@ try {
       assert.deepEqual(checks,[]);
       await dialog.getByRole("button",{name:"Recheck ledger"}).click();
       await preview.waitFor({ state:"detached", timeout:5000 });
+      // Checked again automatically and nobody is stopped: one quiet line, no warning box and nothing to press.
+      await dialog.getByText(/Verifying usage records automatically/).waitFor({ timeout: 5000 });
+      assert.equal(await dialog.getByRole("button",{name:"Recheck ledger"}).count(), 0);
+      assert.equal(await dialog.getByText("Review details",{exact:true}).count(), 0);
       assert.deepEqual(checks,[["/v1/shares/review-share/account-reset-preview","POST",{expectedConfigRevision:5,policies:{}}]]);
     }
     await dialog.locator('button[aria-haspopup="listbox"]').filter({hasText:"Lifetime"}).click();
