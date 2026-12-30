@@ -8,11 +8,11 @@ import { X } from "lucide-react";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
 import { shareDailyHref } from "@/lib/dashboard-nav";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
-import { modelRoutingShareAccountView } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
-import { fixedAnswerModel, isAnswerDeferred, myQuotaMeter, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
+import { fixedAnswerModel, isAnswerDeferred, myQuotaMeter, quotaMeters, routingShareDetails, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
 import { formatQuotaTime } from "@/lib/share-value-quota";
 import type { ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
+import { RoutingShareLine } from "./model-hub-share-summary";
 import { ModelHubSort, useModelHubSortable } from "./model-hub-sort";
 import { cooldownText } from "./share-gateway-cooldown";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
@@ -88,16 +88,10 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
   handle?: React.ReactNode; rank?: React.ReactNode; remove?: React.ReactNode; dragging?: boolean;
 }) {
   const { share, shareId, state } = target;
-  const capability = shareCapability(share, app);
+  const { capability, view, account, provider, plan } = routingShareDetails(share, app, locale, t);
   useBuddyCreditClock([capability?.quota]);
   const name = shareDisplayName(share, shareId);
-  const view = share ? modelRoutingShareAccountView(share, app, locale, {
-    passthrough: t("dashboard.modelPolicyPassthrough"), unavailable: t("dashboard.providerUnavailable"), t,
-  }) : null;
   const fixed = fixedAnswerModel(share, app, model);
-  const provider = capability?.providerName || share?.providerIdentity?.displayName || "";
-  const plan = capability?.quota?.plan || capability?.subscriptionLevel || "";
-  // The account line stays in the tooltip, like every other Share summary.
   const tooltip = [name, view?.primaryLine, view?.identityLine, view?.modelsLine, [view?.healthLabel, view?.panelTitle].filter(Boolean).join(" — ")]
     .filter(line => line && line !== "-").join("\n");
   const unhealthy = state === "ready" && view?.healthState === "unavailable";
@@ -123,10 +117,8 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
           {share ? <MarketProviderLogos source={share} size={16} /> : null}
           <strong className={cn("min-w-0 truncate font-mono text-[13px] font-medium", share ? "text-slate-900" : "text-slate-500 line-through decoration-slate-300")}>{name}</strong>
         </span>
-        {provider || plan || fixed ? <span className={cn("text-xs text-slate-500", fixed ? "[overflow-wrap:anywhere]" : "truncate")}>
-          {[...new Set([provider, plan])].filter(Boolean).join(" · ")}
-          {fixed ? <span className={cn(model !== "*" && "text-amber-700")}>{provider || plan ? " · " : ""}{t("gateway.queue.fixedModel", { model: fixed })}</span> : null}
-        </span> : null}
+        <RoutingShareLine account={account} details={[...new Set([provider, plan])].filter(Boolean).join(" · ")}
+          fixed={fixed && t("gateway.queue.fixedModel", { model: fixed })} warn={model !== "*"} />
       </span>
       {/* DOM order is reading order; the narrow layout only moves the button up. */}
       <span className="col-start-3 col-end-5 row-start-2 min-w-0 @2xl:col-auto @2xl:row-auto">

@@ -125,7 +125,7 @@ export default {
  "gateway.queue.ready": "Available",
  "gateway.queue.remove": "Remove {name} from the queue",
  "gateway.queue.resetsIn": "resets in {time}",
- "gateway.queue.search": "Search Shares or providers",
+ "gateway.queue.search": "Search Shares, providers or accounts",
  "gateway.queue.selected": "{count} / {max} chosen",
  "gateway.queue.toTop": "Move {name} to the top",
  "gateway.queue.unfinished": "Broke off, {when}",

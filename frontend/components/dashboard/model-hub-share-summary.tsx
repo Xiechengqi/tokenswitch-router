@@ -1,6 +1,7 @@
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
-import { modelRoutingShareAccountView, modelRoutingShareCompactLine } from "@/lib/model-routing";
+import { modelRoutingShareCompactLine } from "@/lib/model-routing";
+import { routingShareDetails } from "@/lib/model-routing-view";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import type { ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -20,13 +21,30 @@ const DOT_TONES = {
   unknown: "bg-sky-400",
 } as const;
 
-/** Phrasing-only markup: rows sit next to buttons, never inside them. The
- * second line names provider and models; quota, account identity and the
- * health detail stay in the native tooltip instead of a third panel. */
+/** Let long accounts yield space to the provider. A fixed-model warning can wrap. */
+export function RoutingShareLine({ account, details, fixed, warn, className }: {
+  account: string; details?: string; fixed?: string | null; warn?: boolean; className?: string;
+}) {
+  if (!account && !details && !fixed) return null;
+  return (
+    <span className={cn("flex min-w-0 items-baseline text-xs text-slate-500", className)}>
+      {account ? <span className="min-w-0 truncate text-slate-700">{account}</span> : null}
+      {details || fixed ? <span className={cn("min-w-0", account && "max-w-2/3 shrink-0", fixed ? "[overflow-wrap:anywhere]" : "truncate")}>
+        {account ? <span className="whitespace-pre"> · </span> : null}
+        {details}
+        {fixed ? <span className={cn(warn && "text-amber-700")}>{details ? " · " : ""}{fixed}</span> : null}
+      </span> : null}
+    </span>
+  );
+}
+
+/** The second line shows the account, provider and models. The native tooltip
+ * includes the full identity, quota and health details. */
 export function RoutingShareSummary({ share, shareId, app, locale, t }: RoutingShareSummaryProps) {
-  useBuddyCreditClock(share?.appCapabilities?.filter(item => item.app === app).map(item => item.quota) ?? []);
+  const { capability, view, account } = routingShareDetails(share, app, locale, t);
+  useBuddyCreditClock([capability?.quota]);
   const label = share?.subdomain || share?.shareName || shareId;
-  if (!share) {
+  if (!share || !view) {
     return (
       <span className="grid min-w-0 gap-0.5 text-left">
         <strong className="min-w-0 truncate font-mono text-[13px] font-medium text-muted-foreground line-through decoration-slate-300" title={label}>{label}</strong>
@@ -34,9 +52,6 @@ export function RoutingShareSummary({ share, shareId, app, locale, t }: RoutingS
       </span>
     );
   }
-  const view = modelRoutingShareAccountView(share, app, locale, {
-    passthrough: t("dashboard.modelPolicyPassthrough"), unavailable: t("dashboard.providerUnavailable"), t,
-  });
   const compact = modelRoutingShareCompactLine(share, app, t("dashboard.modelPolicyPassthrough"), t);
   const status = t(share.isOnline ? "common.online" : "common.offline");
   // panelTitle keeps the observed protocol: Share health may come from another App.
@@ -54,7 +69,7 @@ export function RoutingShareSummary({ share, shareId, app, locale, t }: RoutingS
           {status}
         </span>
       </span>
-      <span className="truncate pl-6 text-xs text-muted-foreground">{compact || view.healthLabel}</span>
+      <RoutingShareLine account={account} details={compact || view.healthLabel} className="pl-6" />
     </span>
   );
 }

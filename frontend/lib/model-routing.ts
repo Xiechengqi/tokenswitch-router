@@ -308,8 +308,7 @@ export function modelRoutingShareAccountView(
   };
 }
 
-/** One muted line for compact Share rows: provider, then the models this
- * protocol actually reaches. Full quota and account text stays in the title. */
+/** Provider and models for the part of a compact Share row after the account. */
 export function modelRoutingShareCompactLine(
   share: UserModelRoutingShare,
   app: ModelRoutingApp,

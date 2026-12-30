@@ -1,12 +1,13 @@
 // Where requests go: the sentence above a rule, and the answer of a preview.
 // Kept free of HeroUI so both can be rendered in unit tests.
 import type { useLocaleText } from "@/components/i18n/locale-provider";
-import type { MessageKey } from "@/lib/i18n";
+import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { DEFAULT_MODEL_ROUTING_LAYER, modelRoutingErrorMessageKey } from "@/lib/model-routing";
 import { isRetryDue, shareDisplayName, type ProtocolOutlet } from "@/lib/model-routing-view";
-import type { ModelRoutingResolveResponse } from "@/lib/types";
+import type { ModelRoutingResolveResponse, UserModelRoutingShare } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { targetReason } from "./model-hub-share-queue";
+import { RoutingShareSummary } from "./model-hub-share-summary";
 import { modelHubLayerName } from "./model-hub-tool-list";
 
 type Translate = ReturnType<typeof useLocaleText>["t"];
@@ -41,7 +42,10 @@ const CANDIDATE_STATUS_KEYS: Record<ModelRoutingResolveResponse["candidates"][nu
 };
 
 /** The saved configuration's answer, with no request sent. */
-export function ResolveResult({ result, protocol, name, t }: { result: ModelRoutingResolveResponse; protocol: string; name: (id: string) => string; t: Translate }) {
+export function ResolveResult({ result, protocol, shareById, locale, t }: {
+  result: ModelRoutingResolveResponse; protocol: string; shareById: (id: string) => UserModelRoutingShare | undefined;
+  locale: AppLocale; t: Translate;
+}) {
   const layer = modelHubLayerName(result.matchedLayer === "agent" && result.agentKey ? result.agentKey : DEFAULT_MODEL_ROUTING_LAYER, t);
   const rule = result.matchedWildcard || result.ruleModel === "*" ? t("gateway.rule.others") : result.ruleModel || result.model;
   const errorKey = result.error ? modelRoutingErrorMessageKey(result.error.code, result.error.details) : null;
@@ -50,14 +54,16 @@ export function ResolveResult({ result, protocol, name, t }: { result: ModelRout
   return (
     <div className="grid min-w-0 gap-2.5 rounded-lg border border-slate-300 p-3.5" role="status">
       <p className="font-semibold text-slate-900 [overflow-wrap:anywhere]">
-        {!result.matched ? t("modelHub.agent.resolve.unmatched") : first ? t("gateway.test.goes", { name: name(first.targetShareId) }) : t("gateway.tools.noneReady")}</p>
+        {!result.matched ? t("modelHub.agent.resolve.unmatched") : first
+          ? t("gateway.test.goes", { name: shareDisplayName(shareById(first.targetShareId), first.targetShareId) }) : t("gateway.tools.noneReady")}</p>
       {result.matched ? <p className="text-xs text-slate-500 [overflow-wrap:anywhere]">{layer} › {protocol} › {rule}</p> : null}
       {result.error ? <p className="text-danger">{errorKey ? t(errorKey) : result.error.message || result.error.code}</p> : null}
       {result.candidates.length ? <ol className="grid gap-1.5" aria-label={t("modelHub.agent.resolve.candidates")}>
-        {result.candidates.map((candidate, index) => <li key={`${candidate.targetShareId}:${index}`} className="flex min-w-0 flex-wrap items-baseline gap-x-2 [overflow-wrap:anywhere]">
-          <span className="w-4 text-xs tabular-nums text-slate-400">{candidate.position + 1}</span>
-          <span className="font-mono text-[13px] text-slate-900">{name(candidate.targetShareId)}</span>
-          <span className={cn("text-xs", candidate.status === "eligible" ? "text-emerald-700" : "text-slate-500")}>
+        {result.candidates.map((candidate, index) => <li key={`${candidate.targetShareId}:${index}`}
+          className="grid min-w-0 grid-cols-[1rem_minmax(0,1fr)] items-baseline gap-x-2 sm:grid-cols-[1rem_minmax(0,1fr)_fit-content(45%)]">
+          <span className="text-xs tabular-nums text-slate-400">{candidate.position + 1}</span>
+          <RoutingShareSummary share={shareById(candidate.targetShareId)} shareId={candidate.targetShareId} app={result.appType} locale={locale} t={t} />
+          <span className={cn("col-start-2 text-xs [overflow-wrap:anywhere] sm:col-auto", candidate.status === "eligible" ? "text-emerald-700" : "text-slate-500")}>
             {t(CANDIDATE_STATUS_KEYS[candidate.status] || "modelHub.agent.resolve.status.missing")}
             {candidate === first ? ` · ${t("modelHub.agent.resolve.first")}` : ""}
           </span>

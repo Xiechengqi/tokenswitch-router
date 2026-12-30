@@ -125,7 +125,7 @@ export default {
  "gateway.queue.ready": "可用",
  "gateway.queue.remove": "从队列移除 {name}",
  "gateway.queue.resetsIn": "{time} 后重置",
- "gateway.queue.search": "搜索 Share 或供应商",
+ "gateway.queue.search": "搜索 Share、供应商或账号",
  "gateway.queue.selected": "已选 {count} / {max}",
  "gateway.queue.toTop": "把 {name} 移到最前",
  "gateway.queue.unfinished": "最近没答完，{when}",

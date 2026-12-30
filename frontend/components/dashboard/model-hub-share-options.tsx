@@ -7,14 +7,29 @@ import { Check, Search, X } from "lucide-react";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { MAX_MODEL_ROUTE_TARGETS } from "@/lib/model-routing";
-import { fixedAnswerModel, myQuotaMeter, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
+import { fixedAnswerModel, myQuotaMeter, quotaMeters, routingShareDetails, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
 import type { ModelRoutingApp } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { cooldownText } from "./share-gateway-cooldown";
 import { targetReason, type QueueAction } from "./model-hub-share-queue";
+import { RoutingShareLine } from "./model-hub-share-summary";
 
 type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 const RANK = { ready: 0, cooling: 1, exhausted: 2, offline: 3, unavailable: 4 } as const;
+
+/** Prepare the visible accounts once, so typing doesn't rebuild the account views. */
+export function buildShareOptionSearch(options: RouteTargetView[], app: ModelRoutingApp, locale: AppLocale, t: T) {
+  const rows = options.map(option => {
+    const { capability, provider, account } = routingShareDetails(option.share, app, locale, t);
+    const text = [option.shareId, option.share?.subdomain, option.share?.shareName, provider, account]
+      .filter(Boolean).join(" ").toLocaleLowerCase();
+    return { option, capability, provider, account, text };
+  }).sort((a, b) => RANK[a.option.state] - RANK[b.option.state]);
+  return (query: string) => {
+    const needle = query.trim().toLocaleLowerCase();
+    return rows.filter(row => row.text.includes(needle));
+  };
+}
 
 export function ModelHubOption({ checked, children, ...props }: React.ComponentProps<"button"> & { checked: boolean }) {
   return <button type="button" role="checkbox" aria-checked={checked} {...props}
@@ -35,10 +50,8 @@ export function ModelHubShareOptions({ options, selected, app, model, disabled =
   locale: AppLocale; t: T;
 }) {
   const [query, setQuery] = React.useState("");
-  const needle = query.trim().toLocaleLowerCase();
-  const text = (option: RouteTargetView) => [option.shareId, option.share?.subdomain, option.share?.shareName,
-    shareCapability(option.share, app)?.providerName].filter(Boolean).join(" ").toLocaleLowerCase();
-  const shown = options.filter(option => text(option).includes(needle)).sort((a, b) => RANK[a.state] - RANK[b.state]);
+  const search = React.useMemo(() => buildShareOptionSearch(options, app, locale, t), [options, app, locale, t]);
+  const shown = search(query);
   const full = selected.length >= MAX_MODEL_ROUTE_TARGETS;
   const lastOne = keepLast && selected.length === 1;
   return (
@@ -54,24 +67,22 @@ export function ModelHubShareOptions({ options, selected, app, model, disabled =
         </button> : null}
       </label>
       <div role="group" aria-label={t("gateway.queue.addTitle")} className="min-h-0 flex-1 overflow-y-auto p-1.5">
-        {shown.map(option => {
+        {shown.map(({ option, capability, provider, account }) => {
           const on = selected.includes(option.shareId);
-          const capability = shareCapability(option.share, app);
           const daily = myQuotaMeter(option.share?.myQuota);
           const [meter] = quotaMeters(capability?.quota, locale).sort((a, b) => a.remaining - b.remaining);
           const fixed = fixedAnswerModel(option.share, app, model);
           const name = shareDisplayName(option.share, option.shareId);
           const locked = disabled || (on ? lastOne : full);
+          const title = [on && lastOne && t("gateway.queue.keepOne"), account].filter(Boolean).join("\n");
           return (
-            <ModelHubOption key={option.shareId} checked={on} disabled={locked}
-              title={on && lastOne ? t("gateway.queue.keepOne") : undefined}
+            <ModelHubOption key={option.shareId} checked={on} disabled={locked} title={title || undefined}
               onClick={() => onAction({ kind: on ? "remove_targets" : "append_targets", shareIds: [option.shareId] })}>
               {option.share ? <MarketProviderLogos source={option.share} size={16} /> : <span />}
               <span className="grid min-w-0">
                 <span className="truncate font-mono text-[13px] font-medium text-slate-900">{name}</span>
-                <span className="truncate text-xs text-slate-500">
-                  {[capability?.providerName || option.share?.providerIdentity?.displayName, fixed && t("gateway.queue.fixedModel", { model: fixed })].filter(Boolean).join(" · ")}
-                </span>
+                <RoutingShareLine account={account} details={provider}
+                  fixed={fixed && t("gateway.queue.fixedModel", { model: fixed })} warn={model !== "*"} />
               </span>
               <span className={cn("max-w-32 text-right text-xs tabular-nums", option.state === "cooling" || option.state === "exhausted" ? "text-amber-700" : "text-slate-500")}>
                 {option.state === "cooling" ? cooldownText(option.cooldown!, t) : option.state !== "ready" ? targetReason(option, t)

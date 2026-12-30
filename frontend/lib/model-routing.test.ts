@@ -1,4 +1,4 @@
-import "./i18n-all";
+import { messages, type MessageKey } from "./i18n-all";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -50,6 +50,7 @@ import {
   WILDCARD_MODEL,
   type DraftModelRoute,
 } from "@/lib/model-routing";
+import { routingShareDetails } from "@/lib/model-routing-view";
 import type {
   DashboardClient,
   ShareModelHealthStatus,
@@ -531,6 +532,25 @@ test("routing share options reuse the share card's three account lines", () => {
 
   const missing = modelRoutingShareAccountLines({ ...base, apps: ["codex"] }, "en", "Passthrough", "Provider details unavailable");
   assert.deepEqual(missing, { primaryLine: "-", identityLine: "Provider details unavailable", modelsLine: "-" });
+});
+
+test("gateway rows use the projected account and omit placeholders, provider names and plans", () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    const t = (key: MessageKey) => messages[locale][key];
+    const details = (share: UserModelRoutingShare) => routingShareDetails(share, "codex", locale, t);
+    const capability = { app: "codex", kind: "codex_oauth", providerName: "OpenAI", subscriptionLevel: "Plus" };
+    const row = (accountLabel: string) => details({ ...shares[0], appCapabilities: [{ ...capability, accountLabel }] });
+    assert.equal(row("StudioUser").account, "StudioUser");
+    assert.equal(details({ ...shares[0], access: "shared", canViewAccountIdentity: false,
+      appCapabilities: [{ ...capability, accountEmail: "p***t@example.test" }],
+    }).account, "p***t@example.test");
+    for (const value of ["", " ", "-", t("dashboard.providerUnavailable"), "OpenAI", "Plus"]) {
+      assert.equal(row(value).account, "");
+    }
+    assert.equal(details({ ...shares[0], appCapabilities: [{ ...capability, quota: { plan: "Pro" }, accountLabel: "Pro" }] }).account, "");
+    assert.equal(details(shares[0]).account, "", "no capability for the selected protocol");
+    assert.equal(details({ ...shares[0], appCapabilities: [{ app: "codex", kind: "openrouter", accountLabel: "ignored" }] }).account, "");
+  }
 });
 
 test("protocol share pickers stay inside the enabled app and prefer the first eligible Share", () => {

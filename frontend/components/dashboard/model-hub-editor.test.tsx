@@ -8,7 +8,7 @@ import { gatewayToolList, protocolOutlet, routeTargetViews, visibleLayerProtocol
 import type { ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
 import { OutletSentence, ResolveResult } from "./model-hub-destination";
 import { ModelHubRuleEditor } from "./model-hub-rule-editor";
-import { ModelHubShareOptions } from "./model-hub-share-options";
+import { buildShareOptionSearch, ModelHubShareOptions } from "./model-hub-share-options";
 import { ModelHubToolList, ModelHubToolOptions, toolSummary } from "./model-hub-tool-list";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 
@@ -21,8 +21,10 @@ const share = (id: string, extra: Partial<UserModelRoutingShare> = {}): UserMode
   shareId: id, shareName: id, subdomain: `${id}-share`, directApiUrl: "", access: "owner", freeAccess: false, isOnline: true, apps: ["codex"], ...extra,
 });
 const shares = [
-  share("a", { appCapabilities: [{ app: "codex", kind: "official_oauth", accountEmail: "p***t@example.test", modelPolicy: { mode: "single", upstreamModel: "fixed-model" },
-    quota: { status: "ok", tiers: [{ name: "five_hour", utilization: 90 }] } }] as UserModelRoutingShare["appCapabilities"] }),
+  share("a", { access: "shared", canViewAccountIdentity: false, appCapabilities: [{
+    app: "codex", kind: "official_oauth", providerName: "OpenAI", accountEmail: "p***t@example.test",
+    modelPolicy: { mode: "single", upstreamModel: "fixed-model" }, quota: { status: "ok", plan: "Plus", tiers: [{ name: "five_hour", utilization: 90 }] },
+  }] }),
   share("b"), share("off", { isOnline: false }),
 ];
 const rule: DraftModelRoute = { clientId: "r", appType: "codex", requestedModel: "*", targetShareId: "a", candidates: ["b", "off", "gone"] };
@@ -53,8 +55,9 @@ for (const locale of ["en", "zh-CN"] as const) {
       matchedLayer: "default", inherited: false, routeId: "r", ruleModel: "*", matchedWildcard: true, error: null,
       candidates: [{ position: 0, targetShareId: "off", status: "offline" }, { position: 1, targetShareId: "a", status: "last_resort" }],
     };
-    const html = renderToStaticMarkup(<ResolveResult result={result} protocol="OpenAI" name={id => `${id}-share`} t={t} />);
+    const html = renderToStaticMarkup(<ResolveResult result={result} protocol="OpenAI" shareById={id => shares.find(s => s.shareId === id)} locale={locale} t={t} />);
     assert.ok(html.includes(t("gateway.test.goes", { name: "a-share" })));
+    assert.match(html, />p\*\*\*t@example\.test</);
     assert.ok(html.includes(locale === "en" ? "Failed recently, still tried when nothing else is available" : "最近失败过，没有别的可用时仍会试"));
   });
 
@@ -68,12 +71,23 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(html.includes(t("modelHub.cooldown.minutes", { n: 9 })));
     assert.equal(html.split(t("gateway.queue.current")).length - 1, 1, "one Share in use: the first one ready");
     assert.ok(html.includes(t("gateway.reason.offline")) && html.includes(t("gateway.reason.unavailable")));
-    assert.ok(html.includes(t("gateway.queue.fixedModel", { model: "fixed-model" })));
+    const fixed = t("gateway.queue.fixedModel", { model: "fixed-model" });
+    assert.ok(html.replace(/<[^>]+>/g, "").includes(`p***t@example.test · OpenAI · Plus · ${fixed}`));
     assert.ok(html.includes(t("gateway.queue.left", { percent: 10 })));
     assert.ok(html.includes(`aria-label="${t("gateway.queue.remove", { name: "gone" })}"`), "a missing target stays removable");
-    assert.doesNotMatch(html, />[^<]*p\*\*\*t@example.test/, "account identity stays in the tooltip");
+    assert.match(html, /title="[^"]*p\*\*\*t@example\.test/, "the tooltip keeps the full masked value");
     assert.equal([...html.matchAll(/data-model-route-target=/g)].length, 4);
     for (const button of html.matchAll(/<button\b[\s\S]*?<\/button>/g)) assert.doesNotMatch(button[0].slice(7), /<button\b/);
+  });
+
+  test(`${locale}: a long account truncates separately from the fixed-model warning`, () => {
+    const account = `${"long".repeat(32)}@example.test`;
+    const item = share("a", { appCapabilities: [{ ...shares[0].appCapabilities![0], accountLabel: account }] });
+    const html = editor({ ...rule, requestedModel: "other" }, { targets: [{ shareId: "a", share: item, state: "ready" }] });
+    assert.ok(html.match(/title="[^"]*"/g)?.some(title => title.includes(account)));
+    assert.ok(html.includes(`truncate text-slate-700">${account}</span>`));
+    assert.ok(html.includes(`text-amber-700"> · ${t("gateway.queue.fixedModel", { model: "fixed-model" })}</span>`));
+    assert.doesNotMatch(html, /p\*\*\*t@example\.test/);
   });
 
   test(`${locale}: a full balanced queue keeps its handles, ranks and fallback hint`, () => {
@@ -188,11 +202,37 @@ for (const locale of ["en", "zh-CN"] as const) {
     const render = (selected: string[], props = {}) => renderToStaticMarkup(<ModelHubShareOptions options={routeTargetViews(profile, { ...rule, candidates: ["b", "off"] })}
       selected={selected} app="codex" model="*" onAction={never} locale={locale} t={t} {...props} />);
     const box = (html: string, name: string) => [...html.matchAll(/<button\b[^>]*role="checkbox"[\s\S]*?<\/button>/g)].find(match => match[0].includes(name))![0];
-    assert.match(box(render(["a"]), "a-share"), /aria-checked="true"/);
-    assert.match(box(render(["a"], { keepLast: true }), "a-share"), /disabled=""/);
+    const last = box(render(["a"], { keepLast: true }), "a-share");
+    assert.match(last, /aria-checked="true"/);
+    assert.match(last, /disabled=""/);
+    assert.match(last, />p\*\*\*t@example\.test</);
+    assert.ok(last.includes(t("gateway.queue.keepOne")));
+    assert.match(last, /title="[^"]*p\*\*\*t@example\.test/);
     const full = render([...Array.from({ length: 19 }, (_, i) => String(i)), "a"]);
     assert.match(box(full, "b-share"), /disabled=""/, "a full queue takes no more");
     assert.doesNotMatch(box(full, "a-share"), /disabled=""/, "but its Shares can still be unticked");
+  });
+
+  test(`${locale}: the checklist searches the displayed account for this protocol only`, () => {
+    const user = share("b", { apps: ["codex", "claude"], appCapabilities: [
+      { app: "codex", kind: "codex_oauth", accountLabel: "StudioUser", accountEmail: "secondary@example.test" },
+      { app: "claude", kind: "claude_oauth", accountLabel: "OtherProtocol" },
+    ] });
+    const api = share("api", { appCapabilities: [
+      { app: "codex", kind: "openai_apikey", apiUrl: "https://api.example.test/v1", providerName: "Custom API", accountLabel: "hidden@example.test" },
+    ] });
+    const options = routeTargetViews({ ...profile, eligibleShares: [shares[0], user, api] }, { ...rule, candidates: ["b", "api"] });
+    const search = buildShareOptionSearch(options, "codex", locale, t);
+    const ids = (query: string) => search(query).map(row => row.option.shareId);
+    assert.deepEqual(ids("  studiouSER "), ["b"]);
+    assert.deepEqual(ids("P***T@"), ["a"]);
+    assert.deepEqual(ids("OpenAI"), ["a"]);
+    assert.deepEqual(ids("api-share"), ["api"]);
+    for (const query of ["secondary@", "OtherProtocol", "hidden@"]) assert.deepEqual(ids(query), []);
+    const html = renderToStaticMarkup(<ModelHubShareOptions options={options} selected={[]} app="codex" model="*" onAction={never} locale={locale} t={t} />);
+    assert.match(html, />StudioUser</);
+    assert.match(html, />Custom API</);
+    assert.doesNotMatch(html, /hidden@|secondary@|OtherProtocol/);
   });
 
   test(`${locale}: the tool picker explains locked rules and shows recent requests for hidden tools`, () => {

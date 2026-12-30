@@ -12,10 +12,11 @@ import {
   DEFAULT_MODEL_ROUTING_LAYER, buildUnifiedModelCurl, isWildcardModel, modelRoutingErrorMessageKey, type ModelRoutingLayer,
 } from "@/lib/model-routing";
 import { ModelRoutingTestSession } from "@/lib/model-routing-test-session";
-import { attemptReason, shareDisplayName } from "@/lib/model-routing-view";
+import { attemptReason } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRoutingApp, ModelRoutingResolveResponse, UserModelRoutingResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { ResolveResult } from "./model-hub-destination";
+import { RoutingShareSummary } from "./model-hub-share-summary";
 import { ModelHubLayerLogo, modelHubLayerName } from "./model-hub-tool-list";
 
 type Translate = ReturnType<typeof useLocaleText>["t"];
@@ -39,7 +40,7 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
   model: string; suggestions: string[]; onModel: (model: string) => void;
   onComplete: () => Promise<void>; onCopy: (value: string) => void;
 }) {
-  const { t } = useLocaleText();
+  const { locale, t } = useLocaleText();
   // The Agent is sent only to Routers that return `agentLayers`.
   const layered = !!profile?.agentLayers;
   const agentKey: AgentKey | null = layered && layer !== DEFAULT_MODEL_ROUTING_LAYER ? layer : null;
@@ -76,7 +77,6 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
   };
   const curl = buildUnifiedModelCurl(profile?.apiBaseUrl || "https://api.example.test", "", { appType: app, requestedModel: model }, agentKey);
   const shareById = (id: string) => profile?.eligibleShares.find(share => share.shareId === id);
-  const name = (id: string) => shareDisplayName(shareById(id), id);
   const result = state.result;
   return (
     <Drawer.Backdrop isOpen={open} onOpenChange={onOpenChange}>
@@ -115,7 +115,7 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
           </div>
           <p className="text-xs leading-5 text-slate-500">{t(layered ? "gateway.test.hint" : "gateway.test.hintLive")}</p>
           {resolve.error ? <p role="alert" className="text-danger">{resolve.error}</p> : null}
-          {resolve.result ? <ResolveResult result={resolve.result} protocol={protocol} name={name} t={t} /> : null}
+          {resolve.result ? <ResolveResult result={resolve.result} protocol={protocol} shareById={shareById} locale={locale} t={t} /> : null}
           {state.error ? <div role="alert" className="grid gap-1 text-danger">
             <p>{state.error === "capability_missing" ? t("modelHub.test.capabilityMissing") : state.error === "snapshot_mismatch" ? t("modelHub.test.snapshotMismatch") : state.error === "invalidated" ? t("modelHub.test.invalidated") : state.error}</p>
             {state.unknown ? <p>{t("modelHub.test.unknown")}</p> : null}
@@ -127,12 +127,14 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
               {t("gateway.test.usedRules", { layer: modelHubLayerName(result.matchedLayer === "agent" && result.agentKey ? result.agentKey : DEFAULT_MODEL_ROUTING_LAYER, t) })}
             </p> : null}
             {result.bodyState && result.bodyState !== "complete" ? <p className="text-xs text-amber-700">{t(`modelHub.test.body.${result.bodyState}`)}</p> : null}
-            {result.attempts?.length ? <ol className="grid gap-1.5" aria-label={t("gateway.why.tried")}>{result.attempts.map((attempt, index, attempts) =>
-              <li key={index} className="flex min-w-0 flex-wrap items-baseline gap-x-2 [overflow-wrap:anywhere]">
-                <span className="font-mono text-[13px] text-slate-900">{name(attempt.targetShareId)}</span>
+            {result.attempts?.length ? <ol className="grid gap-1.5" aria-label={t("gateway.why.tried")}>{result.attempts.map((attempt, index, attempts) => {
+              const share = shareById(attempt.targetShareId);
+              return <li key={index} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 [overflow-wrap:anywhere]">
+                <RoutingShareSummary share={share} shareId={attempt.targetShareId} app={result.appType} locale={locale} t={t} />
                 {attempt.statusCode ? <span className="text-xs text-slate-500">HTTP {attempt.statusCode}</span> : null}
-                <span className="min-w-0 text-xs text-slate-500">{attemptReason(attempt, index === attempts.length - 1, shareById(attempt.targetShareId), t)}</span>
-              </li>)}</ol> : null}
+                <span className="col-span-full min-w-0 text-xs text-slate-500">{attemptReason(attempt, index === attempts.length - 1, share, t)}</span>
+              </li>;
+            })}</ol> : null}
             {result.response ? <details className="min-w-0"><summary className={summaryClass}>{t("modelHub.test.response")}</summary>
               <pre className={preClass}>{result.response.bodyText}</pre></details> : null}
           </div> : null}

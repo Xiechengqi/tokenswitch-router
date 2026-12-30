@@ -7,7 +7,8 @@ import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quot
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
-  agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, moveModelRouteTarget, sharesForProtocol,
+  agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets,
+  modelRoutingShareAccountView, moveModelRouteTarget, sharesForProtocol,
   type DraftAgentLayer, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
 import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
@@ -51,6 +52,22 @@ export function toggleGatewayTool({ order, options }: ReturnType<typeof gatewayT
 
 export function shareCapability(share: UserModelRoutingShare | undefined, app: ModelRoutingApp): UserModelRoutingShareCapability | undefined {
   return share?.apps.includes(app) ? share.appCapabilities?.find(item => item.app === app) : undefined;
+}
+
+/** Display and search the same account text the viewer can see for this protocol. */
+export function routingShareDetails(
+  share: UserModelRoutingShare | undefined, app: ModelRoutingApp, locale: AppLocale, t: (key: MessageKey) => string,
+) {
+  const capability = shareCapability(share, app);
+  const provider = capability?.providerName?.trim() || share?.providerIdentity?.displayName?.trim() || "";
+  const plan = capability?.quota?.plan?.trim() || capability?.subscriptionLevel?.trim() || "";
+  const unavailable = t("dashboard.providerUnavailable");
+  const view = share && modelRoutingShareAccountView(share, app, locale, {
+    passthrough: t("dashboard.modelPolicyPassthrough"), unavailable, t,
+  });
+  const identity = view?.identityLine?.trim() || "";
+  const account = ["-", unavailable, provider, plan].includes(identity) ? "" : identity;
+  return { capability, view, account, provider, plan };
 }
 
 // ---- Targets and the current outlet ----
