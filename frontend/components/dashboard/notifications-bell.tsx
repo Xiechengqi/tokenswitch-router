@@ -8,6 +8,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
 import { canMarkNotificationRead, clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
   reconcileNotificationPage, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
+import { retiredAlertLabel } from "@/lib/alerting";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
@@ -265,7 +266,7 @@ export function NotificationsBell() {
               ? voucherAlertNotificationText(voucherCriteria, alertWords)
               : null;
             const topup = renewal && renewalTopup(item.payload.shortfallUnits);
-            const retired = item.payload.reason === "rule_replaced";
+            const retired = retiredAlertLabel(item.payload.kind, item.payload.reason);
             const followLink = (event: React.MouseEvent) => {
               if ((event.button === 0 || event.button === 1) && event.target instanceof Element && event.target.closest("a[href]")) {
                 void markRead(item, true);
@@ -332,7 +333,7 @@ export function NotificationsBell() {
                 {item.category === "system" ? (() => {
                   const resolved = item.eventKind === "operator_alert_resolved";
                   return <>
-                    {resolved ? <span className={cn("mt-1 inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium", retired ? "text-muted-foreground" : "border-emerald-200 bg-emerald-50 text-emerald-700")}>{t(retired ? "metrics.llm.ruleReplaced" : "notificationCenter.resolvedBadge")}</span> : null}
+                    {resolved ? <span className={cn("mt-1 inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium", retired ? "text-muted-foreground" : "border-emerald-200 bg-emerald-50 text-emerald-700")}>{t(retired ?? "notificationCenter.resolvedBadge")}</span> : null}
                   </>;
                 })() : null}
                 <p className="mt-0.5 text-xs text-muted-foreground">

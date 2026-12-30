@@ -561,6 +561,11 @@ async fn run() -> Result<()> {
         background_task_health.clone(),
         federation::run(state.clone()),
     );
+    let peer_task = spawn_background_task(
+        entry_health::peers::TASK,
+        background_task_health.clone(),
+        entry_health::peers::run(state.clone()),
+    );
     let password_notice_store = state.store.clone();
     let password_notice_config = config.clone();
     let password_notice_task = spawn_background_task(
@@ -1235,6 +1240,7 @@ async fn run() -> Result<()> {
         ("gateway session writer", session_writer),
         ("moderation event writer", moderation_writer),
         ("Router federation", federation_task),
+        (entry_health::peers::TASK, peer_task),
         ("Router upgrade recovery", upgrade_recovery_task),
         ("password security notifications", password_notice_task),
         ("cleanup", cleanup_task),

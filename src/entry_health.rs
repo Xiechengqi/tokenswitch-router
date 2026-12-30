@@ -17,7 +17,9 @@ use uuid::Uuid;
 use crate::alerting::models::{AlertCondition, AlertConditions};
 use crate::config::Config;
 
+pub(crate) mod peers;
 pub(crate) const KIND: &str = "router_entry_unreachable";
+pub(crate) const PEER_KIND: &str = "router_peer_down";
 const HEADER: &str = "x-tokenswitch-entry-probe";
 const PATH: &str = "/v1/healthz";
 const LIMIT: usize = 4096;
@@ -104,28 +106,46 @@ impl Entry {
         self.failure.is_some() && self.streak >= 2 && self.last_success_at.is_some()
     }
 
-    fn add_condition(&self, conditions: &mut AlertConditions) {
-        let fingerprint = format!("{KIND}:entry:{}", self.id);
+    fn add_condition(&self, conditions: &mut AlertConditions, kind: &str, ready: bool) {
+        let (entity, id, title, message) = if kind == PEER_KIND {
+            (
+                "peer",
+                self.address.as_str(),
+                "Another Router is unreachable",
+                "The watched Router has been unreachable for at least three minutes",
+            )
+        } else {
+            (
+                "entry",
+                self.id,
+                "Public address unreachable",
+                "The public address failed three consecutive checks",
+            )
+        };
+        let fingerprint = format!("{kind}:{entity}:{id}");
         if let Some(failure) = self.failure
+            && ready
             && self.streak >= 3
             && self.last_success_at.is_some()
         {
             let mut details = json!(failure);
             details["address"] = json!(self.address);
-            details["entry"] = self.id.into();
+            if kind == KIND {
+                details["entry"] = self.id.into();
+            }
             details["since"] = self.since.into();
             conditions.firing.push(AlertCondition {
                 fingerprint,
                 scope: "metrics".into(),
-                kind: KIND.into(),
-                entity_kind: "entry".into(),
-                entity_id: Some(self.id.into()),
+                kind: kind.into(),
+                entity_kind: entity.into(),
+                entity_id: Some(id.into()),
                 severity: "critical".into(),
-                title: "Public address unreachable".into(),
-                message: "The public address failed three consecutive checks".into(),
+                title: title.into(),
+                message: message.into(),
                 details,
             });
-        } else if self.failure.is_none() && self.streak >= 2 {
+        } else if ready && self.failure.is_none() && self.streak >= 2 {
             conditions.recovered_at.insert(fingerprint, self.since);
         } else {
             // After restart, neither silence, early failures nor a single
@@ -156,6 +176,20 @@ fn write_record(path: &Path, record: &Record) -> anyhow::Result<()> {
         return Err(error.into());
     }
     Ok(())
+}
+
+// Refresh only the address that just succeeded, never its neighbours.
+fn save_success<'a>(
+    path: &Path,
+    entries: impl Iterator<Item = &'a Entry>,
+    address: &str,
+    now: i64,
+) -> bool {
+    let mut saved: Record = entries
+        .filter_map(|e| Some((e.address.clone(), e.saved_at?)))
+        .collect();
+    saved.insert(address.to_owned(), now);
+    write_record(path, &saved).is_ok()
 }
 
 #[derive(Debug)]
@@ -201,7 +235,7 @@ impl EntryHealth {
 
     pub(crate) fn add_conditions(&self, conditions: &mut AlertConditions) {
         for entry in self.entries.lock().unwrap().iter() {
-            entry.add_condition(conditions);
+            entry.add_condition(conditions, KIND, true);
         }
     }
 
@@ -210,12 +244,7 @@ impl EntryHealth {
         if entries[index].observe(outcome, now) {
             // Serialize the rare, bounded writes so concurrent first successes
             // cannot overwrite one another or refresh a different address.
-            let mut saved: Record = entries
-                .iter()
-                .filter_map(|e| Some((e.address.clone(), e.saved_at?)))
-                .collect();
-            saved.insert(entries[index].address.clone(), now);
-            if write_record(&self.path, &saved).is_ok() {
+            if save_success(&self.path, entries.iter(), &entries[index].address, now) {
                 entries[index].saved_at = Some(now);
             } else {
                 tracing::warn!("could not save Router entry health");
@@ -316,18 +345,21 @@ impl Pending {
     }
 
     async fn check(&self, url: &str, local: &str) -> Outcome {
-        // A new client also avoids reusing TLS sessions between checks.
-        let client = crate::client_web_probe::http_builder()
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| Failure::Connect)?;
+        let client = probe_client()?;
         let mut key = HeaderValue::from_str(&Uuid::new_v4().simple().to_string()).unwrap();
         key.set_sensitive(true);
         self.0.lock().unwrap().insert(key.clone(), None);
         let result = request(client.get(url).header(HEADER, key.clone())).await;
         let expected = self.0.lock().unwrap().remove(&key).flatten();
-        let result = result.and_then(|reply| classify(reply, expected));
+        let result = result.and_then(|reply| {
+            let (status, body) = &reply;
+            classify(
+                *status,
+                expected.as_ref() == Some(&reply)
+                    && body["ok"] == status.is_success()
+                    && body["database"]["available"] == status.is_success(),
+            )
+        });
         if result.is_err()
             && client
                 .get(local)
@@ -340,6 +372,15 @@ impl Pending {
         }
         result
     }
+}
+
+// A new client also avoids reusing TLS sessions between checks.
+fn probe_client() -> Result<reqwest::Client, Failure> {
+    crate::client_web_probe::http_builder()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| Failure::Connect)
 }
 
 async fn request(req: reqwest::RequestBuilder) -> Result<Reply, Failure> {
@@ -357,13 +398,8 @@ async fn request(req: reqwest::RequestBuilder) -> Result<Reply, Failure> {
     Ok((status, serde_json::from_slice(&bytes).unwrap_or_default()))
 }
 
-fn classify(reply: Reply, expected: Option<Reply>) -> Outcome {
-    let (status, body) = &reply;
-    if expected.as_ref() == Some(&reply)
-        && matches!(*status, StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE)
-        && body["ok"] == status.is_success()
-        && body["database"]["available"] == status.is_success()
-    {
+fn classify(status: StatusCode, verified: bool) -> Outcome {
+    if verified && matches!(status, StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE) {
         Ok(())
     } else if status.is_success() {
         Err(Failure::WrongServer)
@@ -381,23 +417,26 @@ fn transport_failure(error: reqwest::Error) -> Failure {
     // chain, never log it or save it as a fact.
     let mut cause = error.source();
     while let Some(source) = cause {
-        let text = source.to_string().to_ascii_lowercase();
-        if text.contains("dns")
-            || text.contains("lookup address")
-            || text.contains("name or service not known")
-        {
-            return Failure::Dns;
-        }
-        // A proxy without a certificate for this name answers with a TLS alert.
-        if ["certificate", "tls", "ssl", "fatal alert", "handshake"]
-            .iter()
-            .any(|word| text.contains(word))
-        {
-            return Failure::Tls;
+        if let Some(failure) = transport_cause(&source.to_string().to_ascii_lowercase()) {
+            return failure;
         }
         cause = source.source();
     }
     Failure::Connect
+}
+
+fn transport_cause(text: &str) -> Option<Failure> {
+    if text.contains("dns")
+        || text.contains("lookup address")
+        || text.contains("name or service not known")
+    {
+        return Some(Failure::Dns);
+    }
+    // A proxy without a certificate for this name answers with a TLS alert.
+    ["certificate", "tls", "ssl", "fatal alert", "handshake"]
+        .iter()
+        .any(|word| text.contains(word))
+        .then_some(Failure::Tls)
 }
 
 #[cfg(test)]
@@ -418,6 +457,15 @@ mod tests {
         let mut conditions = AlertConditions::default();
         health.add_conditions(&mut conditions);
         conditions
+    }
+
+    #[test]
+    fn certificate_errors_are_tls_failures() {
+        assert_eq!(
+            transport_cause("invalid peer certificate: expired"),
+            Some(Failure::Tls)
+        );
+        assert_eq!(transport_cause("connection refused"), None);
     }
 
     #[test]

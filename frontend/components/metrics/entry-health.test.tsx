@@ -1,16 +1,48 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { OwnerAlertEmail } from "@/lib/alerting";
+import { retiredAlertLabel, type OwnerAlertEmail } from "@/lib/alerting";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
-import type { RouterEntry } from "@/lib/types";
+import type { RouterEntry, RouterPeer } from "@/lib/types";
 import { formatDateTime } from "@/lib/utils";
-import { OffsiteAlertNotice, PublicEntries } from "./entry-health";
+import { OffsiteAlertNotice, OtherRouters, PublicEntries } from "./entry-health";
 
 for (const locale of ["zh-CN", "en"] as const) {
   const zh = locale === "zh-CN";
   const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
   const time = 1_767_225_600;
+  test(`other Routers show setup, check results and the first failure in ${locale}`, () => {
+    const empty = renderToStaticMarkup(<OtherRouters peers={[]} locale={locale} t={t} />);
+    assert.match(empty, zh ? /Router 整个停了，自己发不出告警/ : /A Router that stops cannot send alerts/);
+    assert.ok(empty.includes('href="/settings/?section=operator_alerts"'));
+    assert.ok(empty.includes(zh ? "去设置" : "Go to settings"));
+    assert.doesNotMatch(empty, /<h3|<dl/);
+    const address = `https://${"a".repeat(60)}.example.com:8443`;
+    const render = (changes: Partial<RouterPeer>) => renderToStaticMarkup(
+      <OtherRouters peers={[{
+        address, checkedAt: time, lastSuccessAt: time, since: null, unknown: false, skipped: false, ...changes,
+      }]} locale={locale} t={t} />,
+    );
+    const since = time - 180;
+    const failed = render({ reason: "http", httpStatus: 502, since });
+    for (const [html, text] of [
+      [render({}), zh ? "正常" : "Healthy"],
+      [failed, zh ? "打不开 · 代理返回 HTTP 502" : "Unreachable · Proxy returned HTTP 502"],
+      [render({ reason: "connect", unknown: true }), zh ? "这台 Router 自己也连不上外网，暂时没法判断" : "This Router cannot reach the internet either"],
+      [render({ reason: "dns", lastSuccessAt: null }), zh ? "还没连上过，请检查地址" : "No successful check yet. Check the address."],
+    ]) {
+      assert.ok(html.includes(zh ? "其他 Router" : "Other Routers"));
+      assert.ok(html.includes(address) && html.includes("overflow-wrap:anywhere"));
+      assert.ok(html.includes(text) && html.includes(formatDateTime(time * 1000, locale)));
+      assert.doesNotMatch(html, /metrics\.peer|router_peer_down|wrong_server|watch_removed/);
+    }
+    assert.ok(failed.includes(formatDateTime(since * 1000, locale)));
+    assert.ok(render({ skipped: true, checkedAt: null }).includes(zh ? "已跳过检查" : "Check skipped"));
+    const removed = retiredAlertLabel("router_peer_down", "watch_removed");
+    assert.ok(removed);
+    assert.equal(t(removed), zh ? "已停止检查" : "Watch removed");
+  });
+
   const rows = (changes: Partial<RouterEntry>) => {
     const entries = (["web", "api", "share"] as const).map((id) => ({
       id, address: `${id}.example.com:8443`, checkedAt: time, lastSuccessAt: time, ...changes,

@@ -144,6 +144,7 @@ pub struct MetricsRegistry {
     pub(crate) run_health: Arc<crate::run_health::RunHealth>,
     pub(crate) database: Arc<crate::database_watch::DatabaseWatch>,
     pub(crate) entry_health: Option<Arc<crate::entry_health::EntryHealth>>,
+    pub(crate) peers: crate::entry_health::peers::PeerHealth,
     enabled: bool,
     sample_interval_secs: u64,
     store: MetricsStore,
@@ -221,6 +222,7 @@ impl MetricsRegistry {
             run_health: Default::default(),
             database: Default::default(),
             entry_health,
+            peers: Default::default(),
             enabled: config.enabled,
             sample_interval_secs,
             store: MetricsStore::new(config.db_path, config.retention_days),
@@ -381,6 +383,7 @@ impl MetricsRegistry {
             .ok();
         let backup = app_store.backups.alert(host.timestamp).await;
         let empty = LlmMetricsSnapshot::default();
+        let mut peer_generation = None;
         let (persistence, reconciliation) = run_sample_sinks(
             || {
                 self.store.insert_sample(
@@ -417,6 +420,9 @@ impl MetricsRegistry {
                         .unavailable_kinds
                         .insert(crate::entry_health::KIND.into());
                 }
+                peer_generation = self
+                    .peers
+                    .add_conditions(&mut conditions, tokio::time::Instant::now());
                 alerting.reconcile_metrics(
                     conditions,
                     host.timestamp,
@@ -432,6 +438,9 @@ impl MetricsRegistry {
         )
         .await;
         if reconciliation.is_ok() {
+            if let Some(generation) = peer_generation {
+                self.peers.committed(generation);
+            }
             self.alert_router_baseline.lock().await.commit(router);
         }
         combine_sample_results(persistence, reconciliation)
@@ -540,6 +549,7 @@ impl MetricsRegistry {
             database,
             database_lock: app_store.conn.snapshot(),
             entries: self.entry_health.as_ref().map(|health| health.snapshot()),
+            peers: self.peers.snapshot(),
             stopped_tasks: self
                 .run_health
                 .status()

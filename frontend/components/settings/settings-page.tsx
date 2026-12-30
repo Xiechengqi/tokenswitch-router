@@ -107,6 +107,15 @@ type ClientServerReleaseCheck = {
 };
 
 const CLIENT_SERVER_RELEASE_KEY = "TOKENSWITCH_ROUTER_CLIENT_SERVER_RELEASE";
+const WATCH_ROUTERS_KEY = "TOKENSWITCH_ROUTER_ALERT_WATCH_ROUTERS";
+
+function watchError(message: string, t: Translate) {
+  if (message.includes("Only the Router owner can change watched Routers")) return t("settings.watch.owner");
+  if (!message.includes(WATCH_ROUTERS_KEY)) return message;
+  if (message.includes("at most 10")) return t("settings.watch.limit");
+  if (message.includes("belongs to this Router")) return t("settings.watch.self");
+  return t("settings.watch.invalid");
+}
 const LEGACY_WALLET_SECTION = "wallet_payments";
 const MAP_SECTION = "map";
 
@@ -528,6 +537,7 @@ function SettingsWorkspace() {
                       <SettingsFieldRow
                         key={field.key}
                         field={field}
+                        readOnly={field.tier === "bootstrap" || (field.key === WATCH_ROUTERS_KEY && !canManageFinance)}
                         entry={values[field.key]}
                         value={dirtyValue(field, values[field.key], dirty)}
                         dirty={Object.prototype.hasOwnProperty.call(dirty, field.key)}
@@ -845,7 +855,7 @@ function SettingsWorkspace() {
         kind: "destructive",
         text: settingsSaved
           ? t("settings.savedWithMapError", { reason: errorMessage(cause) })
-          : errorMessage(cause),
+          : watchError(errorMessage(cause), t),
       });
     } finally {
       setBusy("");
@@ -1219,6 +1229,7 @@ function SettingsSubnav({
 
 function SettingsFieldRow({
   field,
+  readOnly,
   entry,
   value,
   dirty,
@@ -1228,6 +1239,7 @@ function SettingsFieldRow({
   onChange,
 }: {
   field: SettingsField;
+  readOnly: boolean;
   entry?: SettingValueEntry;
   value: DirtyValue;
   dirty: boolean;
@@ -1237,7 +1249,6 @@ function SettingsFieldRow({
   onChange: (value: DirtyValue) => void;
 }) {
   const inputValue = String(value ?? "");
-  const readOnly = field.tier === "bootstrap";
   const description = settingsFieldDescription(t, field);
   const rowState = errors.length
     ? "bg-danger/5 hover:bg-danger/10"
@@ -1331,7 +1342,7 @@ function SettingsFieldRow({
         {clientServerReleaseCheck && clientServerReleaseCheck.phase !== "idle" ? (
           <ClientServerReleaseFeedback check={clientServerReleaseCheck} />
         ) : null}
-        {errors.map((error) => <p key={error} className="text-xs text-red-600">{error}</p>)}
+        {errors.map((error) => <p key={error} className="text-xs text-red-600">{watchError(error, t)}</p>)}
       </div>
     </div>
   );
@@ -1416,6 +1427,7 @@ function dependenciesSatisfied(
 
 function baseValue(field: SettingsField, entry?: SettingValueEntry): DirtyValue {
   const configured = entry?.value;
+  if (field.key === WATCH_ROUTERS_KEY) return (configured ?? "").split(",").join("\n");
   if (field.fieldType === "bool") {
     const raw = configured || field.default || "";
     return raw === "true" || raw === "1" || raw === "yes" || raw === "on";

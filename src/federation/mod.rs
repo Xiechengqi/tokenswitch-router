@@ -375,6 +375,17 @@ impl Federation {
             Mode::Off
         }
     }
+    pub(crate) fn last_verified_at(&self) -> Option<i64> {
+        let disk = self.disk.read().ok()?;
+        if self.mode(&disk.owner) == Mode::Off {
+            return None;
+        }
+        disk.peers
+            .values()
+            .map(|p| p.last_verified)
+            .max()
+            .filter(|&at| at > 0)
+    }
     fn public_dns(&self, time: i64) -> bool {
         self.dns_valid_until.load(Ordering::Relaxed) > time
     }

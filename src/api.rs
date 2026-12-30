@@ -10004,12 +10004,30 @@ async fn admin_client_notification_deliveries(
     Ok(Json(ClientNotificationDeliveriesResponse { deliveries }))
 }
 
+async fn settings_editor(
+    state: &ServerState,
+    headers: &HeaderMap,
+    input: &SettingsUpdateRequest,
+) -> Result<AuthSession, AppError> {
+    let session = require_admin_session(state, headers).await?;
+    // Watching a Router permits HTTPS requests to private network addresses.
+    if input.updates.contains_key(crate::config::WATCH_ROUTERS)
+        && !is_finance_owner(&state.config, &session.email)
+        && !(dev_auth_bypass_enabled() && extract_bearer_token(headers).is_none())
+    {
+        return Err(AppError::Forbidden(
+            "Only the Router owner can change watched Routers.".into(),
+        ));
+    }
+    Ok(session)
+}
+
 async fn admin_settings_validate(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(mut input): Json<SettingsUpdateRequest>,
 ) -> Result<Json<SettingsValidationResponse>, AppError> {
-    require_admin_session(&state, &headers).await?;
+    settings_editor(&state, &headers, &input).await?;
     let existing = read_env_file(&state.env_path)?;
     ensure_settings_revision(&existing, &input.expected_revision)?;
     provision_bark_credential_if_needed(&mut input.updates, &existing, &state.config.bark);
@@ -10063,7 +10081,7 @@ async fn admin_settings_apply(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(mut input): Json<SettingsUpdateRequest>,
 ) -> Result<Json<SettingsUpdateResponse>, AppError> {
-    let session = require_admin_session(&state, &headers).await?;
+    let session = settings_editor(&state, &headers, &input).await?;
     if input.updates.is_empty() {
         return Err(AppError::BadRequest("updates is empty".into()));
     }
@@ -10220,6 +10238,13 @@ async fn admin_settings_apply(
             }
             return Err(sync_error);
         }
+    }
+    if next_dynamic.alerting.watch_routers != dynamic_guard.alerting.watch_routers {
+        // Catch removal and re-addition between two polls.
+        state.metrics.peers.configure(
+            &state.config,
+            next_dynamic.alerting.watch_routers.as_deref(),
+        );
     }
     *dynamic_guard = next_dynamic.clone();
     drop(dynamic_guard);

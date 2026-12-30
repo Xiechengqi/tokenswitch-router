@@ -37,6 +37,9 @@ pub struct AlertConditions {
     pub firing: Vec<AlertCondition>,
     pub unavailable: HashSet<String>,
     pub unavailable_kinds: HashSet<String>,
+    /// Origins still on the same watch since the last committed sample.
+    /// None means settings are unavailable, not that the list is empty.
+    pub continuing_peers: Option<HashSet<String>>,
     /// First successful check in a confirmed recovery streak.
     pub recovered_at: std::collections::HashMap<String, i64>,
     /// Seconds between samples when it can exceed the default gap allowance.

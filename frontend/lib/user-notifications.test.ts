@@ -10,6 +10,15 @@ import sellerNotices from "./seller-notices.test.json";
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
 
+test("Router health alerts open the local Router tab for both transitions", () => {
+  for (const kind of ["router_entry_unreachable", "router_peer_down", "router_database_stuck"]) {
+    for (const eventKind of ["operator_alert_firing", "operator_alert_resolved"]) {
+      assert.equal(notificationHref({ ...item, category: "system", objectKind: "incident",
+        eventKind, payload: { kind, actionPath: "https://other.example" } }), "/metrics/?tab=router");
+    }
+  }
+});
+
 test("owner decisions use the bilingual snapshot and the open alert's dashboard path", () => {
   const voucher = "a".repeat(48);
   const incident = "/metrics/?tab=alerts&incident=a%2Fb";

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::config::{
     Config, MAX_REQUEST_LOG_RETENTION_DAYS, MIN_REQUEST_LOG_RETENTION_DAYS, SshTransportConfig,
+    WATCH_ROUTERS, local_watch_origins, watch_routers,
 };
 use crate::dynamic_settings::DynamicSettings;
 use crate::error::AppError;
@@ -1766,6 +1767,19 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
         tier: SettingsTier::Essential,
     },
     SettingsField {
+        key: "TOKENSWITCH_ROUTER_ALERT_WATCH_ROUTERS",
+        label: "Watch other Routers",
+        group: "Alerting",
+        field_type: FieldType::UrlList,
+        required: false,
+        restart_required: false,
+        default: None,
+        description: "Enter another Router’s HTTPS address, one per line. This Router alerts you after 3 minutes of downtime. Enter each address on the other Router to watch both ways.",
+        placeholder: Some("https://router.example.com"),
+        dynamic_group: Some(DynamicGroup::Alerting),
+        tier: SettingsTier::Essential,
+    },
+    SettingsField {
         key: "TOKENSWITCH_ROUTER_ALERT_REPEAT_INTERVAL_SECS",
         label: "Firing reminder interval",
         group: "Alerting",
@@ -2771,6 +2785,12 @@ fn constraints_for_field(key: &str) -> FieldConstraints {
         "TOKENSWITCH_ROUTER_BARK_GLOBAL_HOURLY_LIMIT" => Some((1.0, 10_000.0)),
         _ => None,
     };
+    if key == WATCH_ROUTERS {
+        return FieldConstraints {
+            max_items: Some(10),
+            ..FieldConstraints::default()
+        };
+    }
     if key == "TOKENSWITCH_ROUTER_CLOCK_SOURCES" {
         return FieldConstraints {
             min_items: Some(3),
@@ -3187,6 +3207,11 @@ fn dynamic_effective_value(
             non_empty_value(dynamic.footer_telegram_url.clone())
         }
         "TOKENSWITCH_ROUTER_ALERTING_ENABLED" => Some(dynamic.alerting.enabled.to_string()),
+        WATCH_ROUTERS => dynamic
+            .alerting
+            .watch_routers
+            .as_ref()
+            .and_then(|addresses| non_empty_value(addresses.join(","))),
         "TOKENSWITCH_ROUTER_ALERT_REPEAT_INTERVAL_SECS" => {
             Some(dynamic.alerting.repeat_interval_secs.to_string())
         }
@@ -3468,6 +3493,20 @@ fn validate_and_diff_inner(
             Some(v) => normalize_value(field, v)?,
             None => None,
         };
+        if key == WATCH_ROUTERS
+            && let Some(addresses) = &next_value
+            && let Some(domain) = runtime
+                .and_then(|r| r.startup_effective.get("TOKENSWITCH_ROUTER_TUNNEL_DOMAIN"))
+                .or_else(|| existing.get("TOKENSWITCH_ROUTER_TUNNEL_DOMAIN"))
+            && let Some(local) = local_watch_origins(domain)
+            && addresses
+                .split(',')
+                .any(|url| local.iter().any(|own| url == own))
+        {
+            return Err(AppError::BadRequest(format!(
+                "{WATCH_ROUTERS} This address belongs to this Router. It cannot send alerts when it stops."
+            )));
+        }
         let prev = existing.get(key).cloned();
         let prev_normalized = prev
             .as_deref()
@@ -3932,6 +3971,11 @@ fn normalize_value(field: &SettingsField, raw: &str) -> Result<Option<String>, A
 }
 
 fn normalize_url_list(key: &str, raw: &str) -> Result<String, AppError> {
+    if key == WATCH_ROUTERS {
+        return watch_routers(raw)
+            .map(|addresses| addresses.join(","))
+            .map_err(|reason| AppError::BadRequest(format!("{key} {reason}")));
+    }
     let mut values = Vec::new();
     let mut hosts = HashSet::new();
     for piece in raw.split([',', '\n', '\r']) {
@@ -4903,6 +4947,9 @@ pub fn apply_updates_to_dynamic(
             }
             "TOKENSWITCH_ROUTER_ALERTING_ENABLED" => {
                 current.alerting.enabled = value.map(parse_bool_truthy).unwrap_or(true);
+            }
+            WATCH_ROUTERS => {
+                current.alerting.watch_routers = watch_routers(value.unwrap_or_default()).ok();
             }
             "TOKENSWITCH_ROUTER_ALERT_REPEAT_INTERVAL_SECS" => {
                 current.alerting.repeat_interval_secs = value
@@ -6241,8 +6288,8 @@ mod tests {
     #[test]
     fn settings_contract_places_every_field_in_one_section() {
         let schema = schema_response();
-        assert_eq!(SETTINGS_FIELDS.len(), 140);
-        assert_eq!(schema.fields.len(), 140);
+        assert_eq!(SETTINGS_FIELDS.len(), 141);
+        assert_eq!(schema.fields.len(), 141);
         assert_eq!(schema.categories.len(), SettingsCategory::ALL.len());
         assert!(
             SETTINGS_FIELDS
@@ -6700,6 +6747,64 @@ mod tests {
             )]);
             assert!(validate_and_diff(&existing, &invalid).is_err());
         }
+    }
+
+    #[test]
+    fn watched_routers_are_canonical_live_origins_only() {
+        let existing = HashMap::from([(
+            "TOKENSWITCH_ROUTER_TUNNEL_DOMAIN".into(),
+            "Local.Example:443".into(),
+        )]);
+        let update =
+            |raw: &str| BTreeMap::from([(WATCH_ROUTERS.to_string(), Some(raw.to_string()))]);
+        let check = |raw: &str| validate_and_diff(&existing, &update(raw));
+        for raw in [
+            "http://other",
+            "https://other/path",
+            "https://other/a/..",
+            "https://x:y@other",
+            "https://other?key",
+            "https://other#part",
+            "https://other\\path",
+        ] {
+            let error = check(raw).unwrap_err().to_string();
+            assert!(error.contains("Use an HTTPS address") && !error.contains(raw));
+        }
+        for raw in ["https://LOCAL.example/", "https://api.local.example:443"] {
+            assert!(
+                check(raw)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot send alerts when it stops")
+            );
+        }
+        let ten = (1..=10)
+            .map(|n| format!("https://10.0.0.{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(check(&ten).is_ok());
+        assert!(
+            check(&format!("{ten},https://other"))
+                .unwrap_err()
+                .to_string()
+                .contains("at most 10")
+        );
+        let raw = "HTTPS://B.Example:443/\nhttps://b.example,https://[::1]:8443/";
+        let result = check(raw).unwrap();
+        let canonical = "https://b.example,https://[::1]:8443";
+        assert_eq!(result.new_env_kv[WATCH_ROUTERS], canonical);
+        assert!(result.restart_required_keys.is_empty());
+        let config = Config::from_env();
+        let mut settings = DynamicSettings::from_config(&config);
+        apply_updates_to_dynamic(&mut settings, &update(raw), &config);
+        assert_eq!(
+            dynamic_effective_value(field_by_key(WATCH_ROUTERS).unwrap(), &settings, &config)
+                .unwrap()
+                .as_deref(),
+            Some(canonical)
+        );
+        apply_updates_to_dynamic(&mut settings, &update(""), &config);
+        assert_eq!(settings.alerting.watch_routers, Some(vec![]));
     }
 
     #[test]
