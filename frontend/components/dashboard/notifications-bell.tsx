@@ -256,7 +256,7 @@ export function NotificationsBell() {
             const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const trial = shareTrialAction(item);
-            const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending";
+            const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed";
             const channelNotice = isChannelNotice(item);
             const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
@@ -309,7 +309,7 @@ export function NotificationsBell() {
                 ) : null}
                 {advice ? <p className="mt-1 break-words text-xs leading-5 text-slate-600 tabular-nums">{alertWords(advice.zh, advice.en)}</p> : null}
                 {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
-                : item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
+                : !sellerListings && item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
                   <p className="mt-1 wrap-anywhere text-xs text-muted-foreground">
                     {typeof item.payload.share === "string" ? item.payload.share : "Share"}
                     {buyerEmail ? ` · ${buyerEmail}` : ""}

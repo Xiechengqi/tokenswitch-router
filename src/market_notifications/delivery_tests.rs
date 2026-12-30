@@ -431,6 +431,75 @@ fn idle_listings_are_optional_and_name_the_main_issue_in_both_channels() {
 }
 
 #[test]
+fn failed_order_receipts_explain_both_outcomes_and_link_to_the_sellers_share() {
+    let event = "share_daily_order_failed";
+    assert_eq!(purpose(&item(event, json!({"role":"buyer"}))), None);
+    for (reason, zh, en) in [
+        (
+            "client_refused",
+            "Client 拒绝了开通。请在 Client 确认存储和供应商状态。",
+            "The Client refused activation. Check storage and provider status in the Client.",
+        ),
+        (
+            "client_silent",
+            "Client 10 分钟没有回应。请确认 Client 在线。",
+            "The Client did not respond for 10 minutes. Check that the Client is online.",
+        ),
+    ] {
+        let notice = item(
+            event,
+            json!({"role":"provider","shareId":"one/two","share":"night-pro",
+            "amountUnits":"155520000","reason":reason}),
+        );
+        assert_eq!(purpose(&notice), Some(event));
+        assert!(notice_current_tx(&db(), &notice, AT).unwrap());
+        let (_, html, text) = render_email(&notice, "https://router.example");
+        assert!(html.contains("view=selling&amp;focus=one%2Ftwo"));
+        for copy in [text, render(&notice, "https://router.example").1] {
+            assert!(
+                copy.contains("有一笔订单没开通")
+                    && copy.contains("An order could not be activated")
+            );
+            assert!(copy.contains(&format!(
+                "night-pro 的一笔订单没开通，$18.00 已退给买家。{zh}"
+            )));
+            assert!(copy.contains(&format!("The buyer was refunded $18.00. {en}")));
+            assert!(
+                copy.contains("查看挂售")
+                    && copy.contains("/share-market/?view=selling&focus=one%2Ftwo")
+            );
+            assert!(!copy.contains(reason));
+        }
+    }
+}
+
+#[test]
+fn failed_order_email_defaults_on_and_honors_opt_out_after_queueing() {
+    let c = db();
+    let event = "share_daily_order_failed";
+    c.execute(
+        "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
+               VALUES('user','seller@example.org',?1,?1,?1)",
+        params![AT],
+    )
+    .unwrap();
+    let notice = item(event, json!({"role":"provider","shareId":"one"}));
+    let pref = preferences_tx(&c, "user")
+        .unwrap()
+        .into_iter()
+        .find(|p| p.event_kind == event)
+        .unwrap();
+    assert!(pref.enabled && !pref.mandatory && !pref.in_app_only);
+    assert!(recipient_tx(&c, &notice).unwrap().email.is_some());
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('user',?1,0,?2)",
+        params![event, AT],
+    )
+    .unwrap();
+    assert!(recipient_tx(&c, &notice).unwrap().opted_out);
+}
+
+#[test]
 fn ending_email_respects_an_opt_out_after_queueing() {
     let c = db();
     let notice = item("share_daily_ending", json!({"role":"provider"}));
@@ -1296,6 +1365,7 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                         | "token_price_up"
                         | "share_daily_listing_idle"
                         | "share_daily_ending"
+                        | "share_daily_order_failed"
                         | "share_daily_changed"
                         | "share_daily_down"
                         | "share_daily_back"

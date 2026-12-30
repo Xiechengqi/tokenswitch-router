@@ -206,6 +206,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "账号或 Share 快到期",
     },
     NotificationKind {
+        kind: "share_daily_order_failed",
+        mandatory: false,
+        subject_en: "An order could not be activated",
+        subject_zh: "有一笔订单没开通",
+    },
+    NotificationKind {
         kind: "share_daily_sold",
         mandatory: false,
         subject_en: "Daily quota sold",
@@ -683,7 +689,11 @@ pub(crate) fn enqueue_user_notification_tx(
     // check preferences again at delivery in case they changed while queued.
     if matches!(
         event_kind,
-        "market_sold" | "seller_income_week" | "share_daily_listing_idle" | "share_daily_ending"
+        "market_sold"
+            | "seller_income_week"
+            | "share_daily_listing_idle"
+            | "share_daily_ending"
+            | "share_daily_order_failed"
     ) && opted_out_tx(conn, recipient_user_id, event_kind)?
     {
         return Ok(());
@@ -1999,6 +2009,24 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "share_daily_refunded" => refund_copy(p),
         "share_daily_listing_idle" => Some(idle_copy(p)),
         "share_daily_ending" => Some(ending_copy(p)),
+        "share_daily_order_failed" => {
+            let entry = kind(event)?;
+            let name = daily_share(p);
+            let amount = dollars(p)?;
+            let (zh, en) = if p["reason"] == "client_refused" {
+                ("Client 拒绝了开通。请在 Client 确认存储和供应商状态。",
+                 "The Client refused activation. Check storage and provider status in the Client.")
+            } else {
+                ("Client 10 分钟没有回应。请确认 Client 在线。",
+                 "The Client did not respond for 10 minutes. Check that the Client is online.")
+            };
+            Some(LocalizedCopy {
+                title_zh: entry.subject_zh.into(),
+                title_en: entry.subject_en.into(),
+                zh: format!("{name} 的一笔订单没开通，{amount} 已退给买家。{zh}"),
+                en: format!("An order for {name} could not be activated. The buyer was refunded {amount}. {en}"),
+            })
+        }
         "share_daily_changed" => Some(renewal::changed(p)),
         "share_daily_quota_low" | "share_daily_quota_used" => {
             let limit = p.get("overflowLimitUsd")?.as_i64().filter(|n| *n > 0)?;
@@ -2080,7 +2108,9 @@ fn overflow_link(item: &Claimed, link: &str) -> Option<String> {
 
 fn daily_action(item: &Claimed) -> Option<&'static str> {
     match item.event_kind.as_str() {
-        "share_daily_listing_idle" | "share_daily_ending" => Some("查看挂售 / View listings"),
+        "share_daily_listing_idle" | "share_daily_ending" | "share_daily_order_failed" => {
+            Some("查看挂售 / View listings")
+        }
         "share_daily_renewal" if item.payload["fit"]["dailyUsd"].is_i64() => {
             Some("改额度 / Change quota")
         }

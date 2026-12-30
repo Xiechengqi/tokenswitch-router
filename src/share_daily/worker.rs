@@ -10,6 +10,7 @@ enum Job {
     Unhandled,
     Begin,
     TimeOut,
+    RetryExpired,
     Trial,
     Heal,
     Content,
@@ -23,11 +24,12 @@ enum Job {
     Refund,
     Claim,
 }
-const JOBS: [Job; 16] = [
+const JOBS: [Job; 17] = [
     Job::Pool,
     Job::Unhandled,
     Job::Begin,
     Job::TimeOut,
+    Job::RetryExpired,
     Job::Trial,
     Job::Heal,
     Job::Content,
@@ -50,6 +52,7 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
     match job {
         Job::Pool => pools::due(c, ts),
         Job::Unhandled => control::unhandled(c),
+        Job::RetryExpired => control::expired_retries(c, ts),
         Job::Begin => ids(
             c,
             "SELECT id FROM share_daily_lots WHERE status='scheduled' AND first_day<=?1 LIMIT 200",
@@ -132,8 +135,10 @@ fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
             if lot.status != "pending" || lot.deadline.is_none_or(|deadline| deadline > ts) {
                 return Ok(());
             }
-            orders::fail(c, &sub(c, &lot.sub)?, &lot, "client_silent", ts)
+            let reason = control::timeout_reason(c, &lot)?;
+            orders::fail(c, &sub(c, &lot.sub)?, &lot, reason, ts)
         }
+        Job::RetryExpired => crate::share_market::daily::expire_retry_tx(c, id, &time(ts)?),
         Job::Trial => renewal::trial(c, id, ts),
         Job::Heal => control::heal(c, id, ts),
         Job::Content => content_notices::scan(c, id, ts),

@@ -1,14 +1,67 @@
 //! Access on the Client: what is asked for, and what a reply does to money.
 //!
 //! An operation carries a purpose. When its fate is known it is handled once.
-//! A refusal never waits in the per-Share queue, because every other buyer of
-//! the Share stands behind it; `heal` queues a fresh operation instead.
+//! Only a brief capability negotiation failure may hold up the per-Share
+//! queue. After a final refusal, `heal` queues a fresh repair if needed.
 use super::*;
 use crate::share_capabilities::ShareOperation;
 use crate::share_value_pricing::{TARIFF_POLICY, ValueQuota};
 
 /// A refused resize, restore or revocation is tried again after this long.
 const HEAL_MS: i64 = 10 * MINUTE_MS;
+
+pub(crate) const QUOTA_NOT_READY: &str = "VALUE_QUOTA_ROUTER_UPGRADE_OR_COMMITTED_STORAGE_REQUIRED";
+
+/// Redispatch clears last_error and replaces the edit. Keep the first refusal
+/// on the operation itself, independent of subsequent replies and restarts.
+pub(crate) fn retry_until(c: &Connection, operation: &str) -> Result<Option<i64>> {
+    Ok(c.query_row(
+        "SELECT detail_json->>'untilMs' FROM share_daily_events WHERE subject=?1 AND kind='grant_retry'",
+        params![operation], |r| r.get(0),
+    ).optional()?)
+}
+
+pub(crate) fn start_retry(c: &Connection, operation: &str, ts: i64) -> Result<i64> {
+    let deadline: Option<i64> = c.query_row(
+        "SELECT CASE WHEN d.purpose='trial' THEN d.created_ms+?2 ELSE l.deadline_ms END
+         FROM share_daily_operations d LEFT JOIN share_daily_lots l ON l.id=d.lot_id
+         WHERE d.operation_id=?1",
+        params![operation, orders::CONFIRM_MS],
+        |r| r.get(0),
+    )?;
+    let until = (ts + 3 * MINUTE_MS).min(deadline.unwrap_or(i64::MAX));
+    event(
+        c,
+        operation,
+        "client",
+        "grant_retry",
+        json!({"untilMs":until}),
+        ts,
+    )?;
+    Ok(until)
+}
+
+pub(crate) fn expired_retries(c: &Connection, ts: i64) -> Result<Vec<String>> {
+    rows(c,
+        "SELECT o.id FROM share_control_operations o CROSS JOIN share_daily_events e ON e.subject=o.id
+         WHERE o.status IN ('pending','dispatched') AND o.product='daily' AND o.action='upsert'
+           AND e.kind='grant_retry' AND e.detail_json->>'untilMs'<=?1",
+        params![ts], |r| r.get(0))
+}
+
+/// A timeout can win the race with the retry sweep. Check this lot before
+/// withdraw retires its operation, even when its last edit went unanswered.
+pub(super) fn timeout_reason(c: &Connection, lot: &Lot) -> Result<&'static str> {
+    let refused = exists(c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_operations d JOIN share_daily_events e ON e.subject=d.operation_id
+         WHERE d.subscription_id=?1 AND d.handled=0 AND d.lot_id=?2 AND e.kind='grant_retry')",
+        params![lot.sub, lot.id])?;
+    Ok(if refused {
+        "client_refused"
+    } else {
+        "client_silent"
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {

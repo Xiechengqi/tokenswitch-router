@@ -4,12 +4,37 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, continuationMessage, endingHint, endingNotice, explain, limitWarning, listingAdvice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, orderFailureNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
 const active = { kind: "paid", status: "active", outage: true, outageSinceMs: 0, outageReason: "offline" } as Subscription;
+
+test("listing warnings explain both activation failures and disappear after success or seven days", () => {
+  for (const [reason, cn, english] of [
+    ["client_refused", "Client 拒绝了开通", "The Client refused activation"],
+    ["client_silent", "Client 10 分钟没有回应", "The Client did not respond for 10 minutes"],
+  ] as const) {
+    const offer = { orderFailure: { atMs: DAY, reason, amountUnits: "155520000" } };
+    assert.equal(orderFailureNotice(offer, DAY, zh, () => "12月29日"),
+      `12月29日 有一笔订单没开通：${cn}，$18.00 已退给买家。`);
+    assert.equal(orderFailureNotice(offer, 8 * DAY, en, () => "Dec 29"),
+      `An order could not be activated on Dec 29. ${english}. The buyer was refunded $18.00.`);
+    for (const w of [zh, en]) {
+      assert.equal(orderFailureNotice(offer, 8 * DAY + 1, w, String), undefined);
+      assert.equal(orderFailureNotice({ orderFailure: null }, DAY, w, String), undefined);
+      assert.equal(orderFailureNotice({}, DAY, w, String), undefined);
+    }
+  }
+});
+
+test("buyers can distinguish a refusal from no response in both languages", () => {
+  assert.equal(endReason("client_refused", zh), "车主的 Client 没有接受，没有扣款");
+  assert.equal(endReason("client_refused", en), "The seller’s Client declined the order. You were not charged.");
+  assert.equal(endReason("client_silent", zh), "车主的 Client 没有响应，没有扣款");
+  assert.match(endReason("client_silent", en), /did not answer.*nothing was charged/);
+});
 
 test("Router rates use the service sample and only private views explain excluded calls", () => {
   const speed = { model: "a", firstMsP50: 500, tokensPerSecP50: null, slow: false, timingSamples: 30, samples: 204, successMilli: 931 };

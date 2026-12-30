@@ -80,6 +80,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
         "share_daily_listing_idle" => Some("share_daily_listing_idle"),
         "share_daily_ending" => Some("share_daily_ending"),
+        "share_daily_order_failed" if role == "provider" => Some("share_daily_order_failed"),
         "market_maintenance" => Some("market_maintenance"),
         "share_daily_changed" => Some("share_daily_changed"),
         "share_daily_refunded" if item.payload["items"].is_array() => {
@@ -789,11 +790,14 @@ pub(super) async fn deliver(
                 if item.event_kind == "token_source_expiring" {
                     return refresh_expiry_tx(&conn, &mut content);
                 }
-                if matches!(purpose, "share_daily_listing_idle" | "share_daily_ending") {
-                    let id = if purpose == "share_daily_ending" {
-                        "shareId"
-                    } else {
+                if matches!(
+                    purpose,
+                    "share_daily_listing_idle" | "share_daily_ending" | "share_daily_order_failed"
+                ) {
+                    let id = if purpose == "share_daily_listing_idle" {
                         "offerId"
+                    } else {
+                        "shareId"
                     };
                     let Some(live) =
                         policy::current_listings_tx(&conn, item, Utc::now().timestamp_millis())?
@@ -802,8 +806,8 @@ pub(super) async fn deliver(
                     };
                     envelope["listingIds"] = live["items"]
                         .as_array()
-                        .into_iter()
-                        .flatten()
+                        .map_or(std::slice::from_ref(&live), Vec::as_slice)
+                        .iter()
                         .map(|p| p[id].clone())
                         .collect();
                     content.payload = live;

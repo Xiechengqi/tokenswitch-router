@@ -30,7 +30,7 @@ fn visible_sql(query: &str) -> String {
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
-            'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_changed',
+            'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_order_failed', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
             'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'token_source_expiring'
@@ -303,6 +303,7 @@ fn feed_tx(
                     | "seller_income_week"
                     | "market_maintenance"
                     | "share_daily_changed"
+                    | "share_daily_order_failed"
                     | "token_claim"
                     | "share_daily_claim"
                     | "token_price_blocked"
@@ -793,6 +794,33 @@ mod tests {
             email: "seller@example.com",
             owner: false,
         }
+    }
+
+    #[test]
+    fn only_the_seller_gets_the_bilingual_failed_order_service_notice() {
+        let c = memory();
+        crate::market_notifications::enqueue_user_notification_tx(&c, "provider", "seller",
+            "share_daily_order_failed", "share_daily", "one", "failed-one",
+            json!({"share":"night-pro","shareId":"one","role":"provider","reason":"client_refused","amountUnits":"155520000"}),
+            "2026-12-29T00:01:38Z").unwrap();
+        let page = feed_tx(&c, &seller(), None).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let row = &page.items[0];
+        assert_eq!(row.category, "service");
+        assert_eq!(row.object_id, "one");
+        assert_eq!(row.payload["titleZh"], "有一笔订单没开通");
+        assert_eq!(
+            row.payload["summaryZh"],
+            "night-pro 的一笔订单没开通，$18.00 已退给买家。Client 拒绝了开通。请在 Client 确认存储和供应商状态。"
+        );
+        assert!(
+            row.payload["summaryEn"]
+                .as_str()
+                .unwrap()
+                .contains("The Client refused activation.")
+        );
+        assert!(row.payload.get("buyerEmail").is_none());
+        assert!(feed_tx(&c, &buyer(), None).unwrap().items.is_empty());
     }
 
     #[test]

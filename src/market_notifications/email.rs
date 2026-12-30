@@ -694,6 +694,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         | "share_daily_changed"
         | "share_daily_listing_idle"
         | "share_daily_ending"
+        | "share_daily_order_failed"
         | "share_daily_down"
         | "share_daily_back"
         | "share_daily_renewal"

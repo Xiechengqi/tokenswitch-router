@@ -12,7 +12,7 @@ use control::Purpose;
 
 const QUOTE_MS: i64 = 5 * MINUTE_MS;
 /// How long a Client may take to confirm before the money is released.
-const CONFIRM_MS: i64 = 10 * MINUTE_MS;
+pub(super) const CONFIRM_MS: i64 = 10 * MINUTE_MS;
 const MAX_TRIALS_ACTIVE: i64 = 2;
 const MAX_TRIALS_PER_DAY: i64 = 3;
 
@@ -992,6 +992,20 @@ pub(super) fn fail(c: &Connection, s: &Sub, lot: &Lot, reason: &str, ts: i64) ->
         json!({"lotId": lot.id, "reason": reason, "releasedUnits": units(lot.amount)}),
         ts,
     )?;
+    if (lot.expand || lot.seq == 1) && matches!(reason, "client_refused" | "client_silent") {
+        crate::market_notifications::enqueue_user_notification_tx(
+            c,
+            "provider",
+            &s.seller,
+            "share_daily_order_failed",
+            "share_daily",
+            &s.share,
+            &format!("daily-order-failed:{}:{}", s.share, day_of(ts)),
+            json!({"role":"provider", "shareId":s.share, "share":notice_label(views::share_name(c, &s.share)?),
+                "reason":reason, "amountUnits":units(lot.amount)}),
+            &time(ts)?,
+        )?;
+    }
     notify(
         c,
         "buyer",

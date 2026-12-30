@@ -140,6 +140,28 @@ pub(super) fn applied_tx(
     )
 }
 
+/// A retry may already be in the Client's inbox. Retire that edit before
+/// closing the operation so it cannot block the next buyer or charge twice.
+pub(crate) fn expire_retry_tx(
+    conn: &Connection,
+    operation_id: &str,
+    now: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE share_edit_requests SET status='cancelled',retired_at=?2,updated_at=?2
+         WHERE status='pending' AND id=(SELECT edit_id FROM share_control_operations
+             WHERE id=?1 AND status='dispatched')",
+        params![operation_id, now],
+    )?;
+    rejected_tx(
+        conn,
+        operation_id,
+        Some("Client refused activation"),
+        None,
+        now,
+    )
+}
+
 /// Never a dead letter: a rejected operation leaves the queue so other buyers
 /// are not blocked, and `share_daily` queues a fresh one.
 pub(super) fn rejected_tx(
