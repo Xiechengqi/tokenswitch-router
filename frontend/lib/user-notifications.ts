@@ -175,7 +175,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
     "share_daily_sold", "share_daily_started", "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
     "topup_review_required", "topup_payment_not_found", "topup_credited_received", "topup_refunded", "topup_duplicate_payment", "topup_reversed",
-    "finance_hold", "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_ending", "share_daily_order_failed", "share_daily_renewal",
+    "finance_hold", "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_ending", "share_daily_order_failed", "share_daily_order_waiting", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
   const title = zh && typeof payload.titleZh === "string" && payload.titleZh
@@ -291,7 +291,7 @@ export function notificationHref(item: UserNotification): string {
   if (item.objectKind === "share_daily") {
     const trial = shareTrialAction(item);
     if (trial) return trial.href;
-    if (item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed") return shareMarketHref({ workspace: "selling", shareId: item.objectId });
+    if (item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed" || item.eventKind === "share_daily_order_waiting") return shareMarketHref({ workspace: "selling", shareId: item.objectId });
     if (Array.isArray(item.payload.items)) return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine");
     if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back" || item.eventKind === "share_daily_changed")) {
       return shareMarketHref({ workspace: "selling", shareId: item.objectId });

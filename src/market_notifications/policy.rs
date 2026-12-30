@@ -30,6 +30,7 @@ pub(super) fn current_listings_tx(
                     .then(|| item.payload.clone()),
             );
         }
+        "share_daily_order_waiting" => crate::share_daily::starts::current_tx,
         "share_daily_ending" => crate::share_daily::ending::current_tx,
         "share_daily_listing_idle" => crate::share_daily::listing_notices::current_tx,
         _ => return Ok(None),
@@ -325,7 +326,7 @@ pub(super) fn notice_current_tx(
                 .map_err(|_| AppError::Internal("invalid change notice time".into()))?;
             crate::share_daily::content_notices::current_tx(conn,&item.recipient_user_id,&item.payload,at.timestamp_millis())
         }
-        "share_daily_listing_idle" | "share_daily_ending" | "share_daily_order_failed" => {
+        "share_daily_listing_idle" | "share_daily_ending" | "share_daily_order_failed" | "share_daily_order_waiting" => {
             let at = DateTime::parse_from_rfc3339(time)
                 .map_err(|_| AppError::Internal("invalid listing notice time".into()))?;
             Ok(current_listings_tx(conn, item, at.timestamp_millis())?.is_some())

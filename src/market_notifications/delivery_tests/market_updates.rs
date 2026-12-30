@@ -52,6 +52,7 @@ fn groups_cover_each_switch_once_and_identify_every_opt_out_that_skips_the_bell(
             "share_daily_ending",
             "share_daily_listing_idle",
             "share_daily_order_failed",
+            "share_daily_order_waiting",
             "share_daily_refunded",
         ]
     );
@@ -118,6 +119,7 @@ fn every_kind_has_a_delivery_purpose_or_is_explicitly_in_app_only() {
             "voucher_order_updated" => "seller",
             "share_daily_self_use"
             | "share_daily_order_failed"
+            | "share_daily_order_waiting"
             | "share_daily_private_use"
             | "token_restricted"
             | "token_released"

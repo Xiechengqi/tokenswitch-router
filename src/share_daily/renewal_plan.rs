@@ -479,6 +479,9 @@ pub(crate) fn current_tx(
         return Ok(false);
     };
     let s = sub(c, id)?;
+    if kind == "share_daily_paused" && p["waitingStart"] == true {
+        return starts::buyer_current(c, &s, buyer, p, ts);
+    }
     if s.buyer != buyer || p["periodSeq"] != s.seq {
         return Ok(false);
     }

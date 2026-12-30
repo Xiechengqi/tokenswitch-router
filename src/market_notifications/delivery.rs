@@ -80,6 +80,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
         "share_daily_listing_idle" => Some("share_daily_listing_idle"),
         "share_daily_ending" => Some("share_daily_ending"),
+        "share_daily_order_waiting" if role == "provider" => Some("share_daily_order_waiting"),
         "share_daily_order_failed" if role == "provider" => Some("share_daily_order_failed"),
         "market_maintenance" => Some("market_maintenance"),
         "share_daily_changed" => Some("share_daily_changed"),
@@ -792,7 +793,10 @@ pub(super) async fn deliver(
                 }
                 if matches!(
                     purpose,
-                    "share_daily_listing_idle" | "share_daily_ending" | "share_daily_order_failed"
+                    "share_daily_listing_idle"
+                        | "share_daily_ending"
+                        | "share_daily_order_failed"
+                        | "share_daily_order_waiting"
                 ) {
                     let id = if purpose == "share_daily_listing_idle" {
                         "offerId"

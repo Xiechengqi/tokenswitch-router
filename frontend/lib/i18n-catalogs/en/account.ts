@@ -396,6 +396,7 @@ export default {
  "notificationCenter.kind.share_daily_failed": "Share quota did not start; nothing was charged",
  "notificationCenter.kind.share_daily_ending": "Account or Share ending soon",
  "notificationCenter.kind.share_daily_order_failed": "An order could not be activated",
+ "notificationCenter.kind.share_daily_order_waiting": "Orders are waiting for your Share",
  "notificationCenter.kind.share_daily_listing_idle": "Share listings with no buyers yet",
  "notificationCenter.kind.share_daily_paused": "Share quota is paused",
  "notificationCenter.kind.share_daily_private_use": "Private use of a rented Share recorded",

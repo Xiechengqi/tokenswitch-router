@@ -293,7 +293,8 @@ export type ListingReason =
   | { kind: "noTrial" };
 export type ListingAdvice = { idleDays: number; everSold: boolean; rank: number; peers: number; reasons: ListingReason[] };
 export type ListingEdit = Partial<Pick<Terms, "totalDailyUsd" | "rateMilli" | "minDailyUsd" | "trialEnabled">>;
-export type SellerSubscription = Omit<Subscription, "seller"> & {
+export type SellerSubscription = Omit<Subscription, "seller" | "outageReason"> & {
+  outageReason?: string | null;
   usage?: { avgPicos: string; days: number; idleDays: number };
 };
 type OfferLoad = {
@@ -328,7 +329,8 @@ export type Offer = Offered &
     outageSinceMs?: number | null;
     affectedBuyers?: number;
     ending?: (Ending & { buyers: number; lastEndMs: number }) | null;
-    orderFailure?: { atMs: number; reason: "client_refused" | "client_silent"; amountUnits: string } | null;
+    orderWaiting?: { count: number; amountUnits: string; deadlineMs: number | null } | null;
+    orderFailure?: { atMs: number; reason: "client_refused" | "client_silent" | "start_unavailable"; amountUnits: string } | null;
     refundedUnits: string;
     creditedUnits: string;
     escrowUnits: string;
@@ -787,9 +789,21 @@ export function quotaSize(whole: boolean, dailyUsd: number, w: Words) {
   return whole ? w("整租", "Whole") : `$${dailyUsd}${w("/天", "/day")}`;
 }
 
-export function currentQuota(s: SellerSubscription, whole: boolean, w: Words, day: (ms: number) => string) {
+export function waitingStart(s: Pick<Subscription, "kind" | "status" | "pending" | "outage">, now: number) {
+  const p = s.pending;
+  return s.outage && s.kind === "paid" && s.status === "pending" && p?.scheduled && !p.expand && p.firstDay * DAY <= now ? p : null;
+}
+
+// Buyers see "platform", sellers see the raw reasons from src/share_daily/outage.rs.
+const PLATFORM_REASONS = ["platform", "router_gap", "router_restart", "router_entry"];
+export const isPlatformOutage = (reason?: string | null) => PLATFORM_REASONS.includes(reason ?? "");
+
+export function currentQuota(s: SellerSubscription, whole: boolean, w: Words, day: (ms: number) => string, now = Date.now()) {
   if (s.status === "pending") {
-    if (!s.pending?.scheduled) return w("开通中", "Starting");
+    if (waitingStart(s, now)) return isPlatformOutage(s.outageReason)
+      ? w("平台恢复后开始", "Starts when the platform resumes")
+      : w("等你恢复后开始", "Starts when you restore service");
+    if (!s.pending?.scheduled || s.pending.firstDay * DAY <= now) return w("开通中", "Starting");
     const start = day(s.pending.firstDay * DAY);
     return w(`${start}起 `, `From ${start}: `) + quotaSize(whole, s.pending.dailyUsd, w);
   }

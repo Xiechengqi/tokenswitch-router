@@ -30,7 +30,7 @@ fn visible_sql(query: &str) -> String {
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
-            'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_order_failed', 'share_daily_changed',
+            'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_order_failed', 'share_daily_order_waiting', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
             'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'token_source_expiring'
@@ -286,6 +286,7 @@ fn feed_tx(
                     .is_some())
             || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()
+            || (item.event_kind == "share_daily_paused" && item.payload["waitingStart"] == true)
             || item.payload.get("overflowLimitUsd").is_some()
             || item.payload["overdue"] == true
             || item.payload["validUntilMs"].is_i64()
@@ -304,6 +305,7 @@ fn feed_tx(
                     | "market_maintenance"
                     | "share_daily_changed"
                     | "share_daily_order_failed"
+                    | "share_daily_order_waiting"
                     | "token_claim"
                     | "share_daily_claim"
                     | "token_price_blocked"
@@ -794,6 +796,73 @@ mod tests {
             email: "seller@example.com",
             owner: false,
         }
+    }
+
+    #[test]
+    fn waiting_order_bells_keep_the_seller_total_separate_from_the_buyers_reserved_amount() {
+        let c = memory();
+        for (role, user, kind, id, detail) in [
+            (
+                "provider",
+                "seller",
+                "share_daily_order_waiting",
+                "one",
+                json!({"count":2,"amountUnits":"311040000","shareId":"one","offline":true}),
+            ),
+            (
+                "buyer",
+                "buyer",
+                "share_daily_paused",
+                "sub",
+                json!({"days":30,"amountUnits":"155520000","waitingStart":true,"subscriptionId":"sub"}),
+            ),
+        ] {
+            let mut p = detail;
+            p["role"] = json!(role);
+            p["share"] = json!("night-pro");
+            p["deadlineMs"] = json!(1798675200000_i64);
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                role,
+                user,
+                kind,
+                "share_daily",
+                id,
+                id,
+                p,
+                "2026-12-30T00:10:00Z",
+            )
+            .unwrap();
+        }
+        let feed = feed_tx(&c, &seller(), None).unwrap();
+        assert_eq!(feed.items.len(), 1);
+        let row = &feed.items[0];
+        assert_eq!(row.category, "service");
+        assert_eq!(row.payload["titleZh"], "有订单在等你恢复");
+        assert_eq!(row.payload["title"], "Orders are waiting for your Share");
+        assert!(
+            row.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .contains("共 $36.00。Client 离线，请打开它。")
+        );
+        assert!(row.payload.get("buyerEmail").is_none());
+        let mine = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(mine.items.len(), 1);
+        let p = &mine.items[0].payload;
+        assert_eq!(p["titleZh"], "订阅还没开始");
+        assert_eq!(p["title"], "Your subscription hasn’t started yet");
+        assert_eq!(
+            p["summaryZh"],
+            "night-pro 暂时用不了。恢复后自动开始，算满 30 天。12月31日 00:00（UTC）前没恢复就全额退回。$18.00 已冻结，没有扣款。"
+        );
+        assert!(
+            p["summaryEn"]
+                .as_str()
+                .unwrap()
+                .contains("$18.00 is reserved")
+        );
+        assert!(p.get("count").is_none() && !p.to_string().contains("续订"));
     }
 
     #[test]

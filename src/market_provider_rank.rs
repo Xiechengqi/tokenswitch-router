@@ -484,7 +484,7 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     JOIN market_provider_profiles p ON p.user_id=l.provider_user_id
     WHERE s.kind='paid' AND l.kind='base' AND l.buyer_user_id!=l.provider_user_id AND l.created_ms>=?6
       AND (l.status IN ('active','closed') OR
-           (l.status='failed' AND l.failure IN ('client_refused','client_silent')))
+           (l.status='failed' AND l.failure IN ('client_refused','client_silent','start_unavailable')))
 ), fulfillment AS (
     SELECT profile,SUM(success) AS fulfilled,COUNT(*) AS total FROM outcomes GROUP BY profile
 ), choices AS (
@@ -1224,6 +1224,31 @@ pub(crate) mod tests {
         )
         .unwrap();
         check(1);
+    }
+
+    #[test]
+    fn an_unavailable_start_counts_once_and_cancelling_a_wait_does_not() {
+        let c = database();
+        let now = Utc::now();
+        insert_profile(&c, "mp_seller", Some("seller"));
+        daily_listing(&c, "seller", "daily");
+        for reason in ["start_unavailable", "start_cancelled"] {
+            c.execute("INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,
+                buyer_user_id,buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms)
+                VALUES(?1,'paid','daily','daily','daily',?1,?1||'@example.org','seller',?1,'ended',?2,?2)",
+                params![reason, now.timestamp_millis()]).unwrap();
+            c.execute("INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,
+                daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,
+                status,failure,created_ms,updated_ms)
+                VALUES(?1,?1,?1,'seller',1,'base',15,1,1,30,15*8640*30,0,1,?1,'failed',?1,?2,?2)",
+                params![reason, now.timestamp_millis()]).unwrap();
+        }
+        let outcome: (i64, i64) = c
+            .query_row(HISTORY_SQL, history_params(now), |r| {
+                Ok((r.get(8)?, r.get(9)?))
+            })
+            .unwrap();
+        assert_eq!(outcome, (0, 1));
     }
 
     #[test]

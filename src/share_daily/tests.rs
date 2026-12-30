@@ -22,6 +22,7 @@ mod quota_fit;
 mod records;
 mod renewals;
 mod seller_load;
+mod start_wait;
 mod web_search;
 mod whole_share;
 
@@ -2342,7 +2343,7 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
         .unwrap();
     let held = (wallet_of(&c, "ann"), wallet_of(&c, "bob"));
-    // A Share that is down would lose every member at the first reset.
+    // The seller must deliver a working Share even though it is checked again at reset.
     let later = T + HOUR_MS;
     assert_eq!(code(bind("share-b", later)), "DAILY_SHARE_UNAVAILABLE");
     assert_eq!(pool_state(&c, &id).0, "reached");

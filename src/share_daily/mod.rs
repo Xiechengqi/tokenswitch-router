@@ -52,6 +52,7 @@ pub(crate) mod search;
 pub(crate) mod service_counts;
 mod settle;
 mod speed;
+pub(crate) mod starts;
 pub(crate) mod supply;
 mod switch;
 #[cfg(test)]

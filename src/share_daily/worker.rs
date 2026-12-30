@@ -9,6 +9,7 @@ enum Job {
     Pool,
     Unhandled,
     Begin,
+    WaitStart,
     TimeOut,
     RetryExpired,
     Trial,
@@ -24,10 +25,11 @@ enum Job {
     Refund,
     Claim,
 }
-const JOBS: [Job; 17] = [
+const JOBS: [Job; 18] = [
     Job::Pool,
     Job::Unhandled,
     Job::Begin,
+    Job::WaitStart,
     Job::TimeOut,
     Job::RetryExpired,
     Job::Trial,
@@ -55,9 +57,15 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
         Job::RetryExpired => control::expired_retries(c, ts),
         Job::Begin => ids(
             c,
-            "SELECT id FROM share_daily_lots WHERE status='scheduled' AND first_day<=?1 LIMIT 200",
+            "SELECT s.id FROM share_daily_lots l INDEXED BY idx_share_daily_lot_work
+             CROSS JOIN share_daily_subscriptions s ON s.id=l.subscription_id
+             WHERE l.status='scheduled' AND l.first_day<=?1 AND l.kind='base' AND l.period_seq=1
+               AND s.kind='paid' AND s.status='pending' AND NOT EXISTS (
+                 SELECT 1 FROM share_daily_outages o WHERE o.share_id=s.share_id AND o.ended_ms IS NULL)
+             LIMIT 200",
             day_of(ts),
         ),
+        Job::WaitStart => starts::due(c, ts),
         Job::TimeOut => ids(
             c,
             "SELECT id FROM share_daily_lots WHERE status='pending' AND deadline_ms<=?1 LIMIT 200",
@@ -122,14 +130,8 @@ fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
     match job {
         Job::Pool => pools::expire(c, id, ts),
         Job::Unhandled => control::finished_tx(c, id, ts),
-        Job::Begin => {
-            let lot = lot(c, id)?;
-            let s = sub(c, &lot.sub)?;
-            if lot.status != "scheduled" {
-                return Ok(());
-            }
-            orders::begin(c, &s, &lot, ts)
-        }
+        Job::Begin => starts::begin(c, id, ts),
+        Job::WaitStart => starts::wait(c, id, ts),
         Job::TimeOut => {
             let lot = lot(c, id)?;
             if lot.status != "pending" || lot.deadline.is_none_or(|deadline| deadline > ts) {

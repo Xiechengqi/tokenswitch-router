@@ -418,6 +418,7 @@ export default {
  "marketNotifications.kind.share_daily_ended": "Share quota or trial ended",
  "marketNotifications.kind.share_daily_ending": "Account or Share ending within 3 days while buyers are still covered",
  "marketNotifications.kind.share_daily_order_failed": "An order could not be activated",
+ "marketNotifications.kind.share_daily_order_waiting": "Orders are waiting for your Share",
  "marketNotifications.kind.share_daily_listing_idle": "Share listings with no buyers after 3 days",
  "marketNotifications.kind.share_daily_paused": "Share renewal paused",
  "marketNotifications.kind.share_daily_quota_low": "Daily quota is running low",
