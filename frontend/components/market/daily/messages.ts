@@ -7,7 +7,7 @@ import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
-import { cost, duration, HOUR, money, percent, WHOLE, type DailyAccess, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, DAY, duration, HOUR, money, percent, WHOLE, type DailyAccess, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function routerPerformance(speed: Offer["speed"], w: Words) {
   if (speed?.successMilli == null || speed.samples < 20) return;
@@ -189,6 +189,33 @@ export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) 
     title: w(`${label} · 已停 ${elapsed} · ${impact}`, `${label} · Down for ${elapsed} · ${impact}`),
     fix,
   };
+}
+
+/** Buyers have paid past the day the account or the Share ends. */
+export function endingNotice({ ending }: Pick<Offer, "ending">, now: number, w: Words, day: (ms: number) => string) {
+  if (!ending || ending.buyers < 1 || ending.atMs < now - 3 * DAY) return;
+  const { kind, buyers } = ending;
+  const [date, last] = [day(ending.atMs), day(ending.lastEndMs)];
+  const tone = ending.atMs - now > 3 * DAY ? "neutral" as const : "warn" as const;
+  if (ending.atMs <= now) {
+    return kind === "share" ? undefined : { tone, text: w(`账号套餐显示 ${date} 已到期。已经续费的话，在 Client 刷新账号额度。`,
+      `The account plan shows as ended on ${date}. If you have renewed it, refresh the account quota in the Client.`) };
+  }
+  const covered = `${buyers} paying ${buyers === 1 ? "buyer is" : "buyers are"} covered until ${last}`;
+  return { tone, text: kind === "share"
+    ? w(`这个 Share ${date} 到期，${buyers} 位付费买家用到 ${last}。要继续卖，请先延长到期时间。`,
+      `This Share ends on ${date}, and ${covered}. Extend it first to keep selling.`)
+    : w(`账号套餐 ${date} 到期，${buyers} 位付费买家用到 ${last}。没开自动续费的话，请在那之前续上。`,
+      `The account plan ends on ${date}, and ${covered}. If it doesn’t renew automatically, renew it before then.`) };
+}
+
+/** Under the Share picker, when it ends within the 30 days a buyer may pay for. */
+export function endingHint(ending: Ending | null | undefined, now: number, w: Words, day: (ms: number) => string) {
+  if (!ending || ending.atMs <= now || ending.atMs - now > 30 * DAY) return;
+  const date = day(ending.atMs);
+  return ending.kind === "share"
+    ? w(`这个 Share ${date} 到期，之后停用的时间会退给买家。`, `This Share ends on ${date}. Buyers are refunded for any downtime after that.`)
+    : w(`账号套餐 ${date} 到期。没续上的话，之后停用的时间会退给买家。`, `The account plan ends on ${date}. If it isn’t renewed, buyers are refunded for the downtime.`);
 }
 
 export function continuationMessage(s: Subscription, state: Exclude<ReturnType<typeof outageContinuation>, "prompt" | undefined>,

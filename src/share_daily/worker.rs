@@ -176,6 +176,7 @@ fn sweep(c: &Connection, ts: i64) -> Result<()> {
         }
     }
     listing_notices::scan(c, ts)?;
+    ending::scan(c, ts)?;
     pay(c, ts)
 }
 
@@ -248,6 +249,9 @@ async fn tick(
         let c = state.store.conn.lock().await;
         if let Err(error) = listing_notices::scan(&c, ts) {
             tracing::error!(%error, "idle listing notifications deferred");
+        }
+        if let Err(error) = ending::scan(&c, ts) {
+            tracing::error!(%error, "ending account notifications deferred");
         }
     }
     loop {

@@ -49,6 +49,7 @@ fn groups_cover_each_switch_once_and_identify_every_opt_out_that_skips_the_bell(
             "seller_income_week",
             "share_daily_back",
             "share_daily_down",
+            "share_daily_ending",
             "share_daily_listing_idle",
             "share_daily_refunded",
         ]

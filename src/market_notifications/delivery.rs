@@ -79,6 +79,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
         "share_daily_listing_idle" => Some("share_daily_listing_idle"),
+        "share_daily_ending" => Some("share_daily_ending"),
         "market_maintenance" => Some("market_maintenance"),
         "share_daily_changed" => Some("share_daily_changed"),
         "share_daily_refunded" if item.payload["items"].is_array() => {
@@ -788,13 +789,14 @@ pub(super) async fn deliver(
                 if item.event_kind == "token_source_expiring" {
                     return refresh_expiry_tx(&conn, &mut content);
                 }
-                if purpose == "share_daily_listing_idle" {
-                    let Some(live) = crate::share_daily::listing_notices::current_tx(
-                        &conn,
-                        &item.recipient_user_id,
-                        &item.payload,
-                        Utc::now().timestamp_millis(),
-                    )?
+                if matches!(purpose, "share_daily_listing_idle" | "share_daily_ending") {
+                    let id = if purpose == "share_daily_ending" {
+                        "shareId"
+                    } else {
+                        "offerId"
+                    };
+                    let Some(live) =
+                        policy::current_listings_tx(&conn, item, Utc::now().timestamp_millis())?
                     else {
                         return Ok(false);
                     };
@@ -802,7 +804,7 @@ pub(super) async fn deliver(
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .map(|p| p["offerId"].clone())
+                        .map(|p| p[id].clone())
                         .collect();
                     content.payload = live;
                     return Ok(true);

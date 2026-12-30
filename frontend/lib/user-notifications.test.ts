@@ -686,6 +686,19 @@ test("an idle listing digest opens the focused Share in the seller workspace", (
   assert.equal(localizedNotice(entry, "en")?.summary, entry.payload.summaryEn);
 });
 
+test("an ending account opens the focused Share and uses the Router copy", () => {
+  const eventKind = "share_daily_ending";
+  const entry = { ...item, eventKind, objectKind: "share_daily", objectId: "one/two", payload: {
+    items: [{ share: "one" }], role: "provider", titleZh: "账号套餐快到期", title: "Your account plan ends soon",
+    summaryZh: "one 的账号套餐 1月17日（UTC）到期", summaryEn: "one's account plan ends on Jan 17 (UTC)",
+  } };
+  assert.equal(notificationHref(entry), "/share-market/?view=selling&focus=one%2Ftwo");
+  assert.equal(notificationKindKey(eventKind), "notificationCenter.kind.share_daily_ending");
+  assert.equal(notificationTypeKey(eventKind), "marketNotifications.kind.share_daily_ending");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: entry.payload.titleZh, summary: entry.payload.summaryZh });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: entry.payload.title, summary: entry.payload.summaryEn });
+});
+
 test("usage notices open the affected subscription or the seller's listings", () => {
   const notice = { ...item, eventKind: "usage_high", objectKind: "usage_comparison",
     payload: { role: "buyer", subscriptionId: "s/1", summaryZh: "输入偏高", summaryEn: "High reported input" } };

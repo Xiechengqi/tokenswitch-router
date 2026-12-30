@@ -17,6 +17,19 @@ pub(super) async fn supply_live(state: &ServerState, item: &Claimed) -> Result<b
     crate::token_market::listing_notices::live(state, &item.recipient_user_id, &item.payload).await
 }
 
+pub(super) fn current_listings_tx(
+    conn: &Connection,
+    item: &Claimed,
+    ts: i64,
+) -> Result<Option<Value>, AppError> {
+    let current = match item.event_kind.as_str() {
+        "share_daily_ending" => crate::share_daily::ending::current_tx,
+        "share_daily_listing_idle" => crate::share_daily::listing_notices::current_tx,
+        _ => return Ok(None),
+    };
+    current(conn, &item.recipient_user_id, &item.payload, ts)
+}
+
 pub(super) fn notice_current_tx(
     conn: &Connection,
     item: &Claimed,
@@ -305,12 +318,10 @@ pub(super) fn notice_current_tx(
                 .map_err(|_| AppError::Internal("invalid change notice time".into()))?;
             crate::share_daily::content_notices::current_tx(conn,&item.recipient_user_id,&item.payload,at.timestamp_millis())
         }
-        "share_daily_listing_idle" => {
+        "share_daily_listing_idle" | "share_daily_ending" => {
             let at = DateTime::parse_from_rfc3339(time)
                 .map_err(|_| AppError::Internal("invalid listing notice time".into()))?;
-            Ok(crate::share_daily::listing_notices::current_tx(
-                conn, &item.recipient_user_id, &item.payload, at.timestamp_millis(),
-            )?.is_some())
+            Ok(current_listings_tx(conn, item, at.timestamp_millis())?.is_some())
         }
         "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
             let at = DateTime::parse_from_rfc3339(time)

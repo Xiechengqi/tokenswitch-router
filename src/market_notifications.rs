@@ -200,6 +200,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "还没有人买的 Share 挂售",
     },
     NotificationKind {
+        kind: "share_daily_ending",
+        mandatory: false,
+        subject_en: "Account or Share ending soon",
+        subject_zh: "账号或 Share 快到期",
+    },
+    NotificationKind {
         kind: "share_daily_sold",
         mandatory: false,
         subject_en: "Daily quota sold",
@@ -677,7 +683,7 @@ pub(crate) fn enqueue_user_notification_tx(
     // check preferences again at delivery in case they changed while queued.
     if matches!(
         event_kind,
-        "market_sold" | "seller_income_week" | "share_daily_listing_idle"
+        "market_sold" | "seller_income_week" | "share_daily_listing_idle" | "share_daily_ending"
     ) && opted_out_tx(conn, recipient_user_id, event_kind)?
     {
         return Ok(());
@@ -1252,6 +1258,65 @@ fn idle_copy(p: &Value) -> LocalizedCopy {
         title_en: "No buyers yet for your Share listings".into(),
         zh: zh.join(" "),
         en: en.join(" "),
+    }
+}
+
+fn ending_copy(p: &Value) -> LocalizedCopy {
+    let items = p["items"].as_array().map_or(&[][..], Vec::as_slice);
+    let day = |value: &Value| value.as_i64().and_then(DateTime::from_timestamp_millis);
+    let has = |kind: &str| items.iter().any(|part| part["kind"] == kind);
+    let (account, share) = (has("account"), has("share"));
+    let mut zh = String::new();
+    let mut en = String::new();
+    for part in items.iter().take(5) {
+        let (Some(at), Some(last)) = (day(&part["atMs"]), day(&part["lastEndMs"])) else {
+            continue;
+        };
+        let name = daily_share(part);
+        let buyers = part["buyers"].as_i64().unwrap_or_default();
+        let (cn, english) = if part["kind"] == "share" {
+            ("", "")
+        } else {
+            (" 的账号套餐", "'s account plan")
+        };
+        zh += &format!(
+            "{name}{cn} {}（UTC）到期，{buyers} 位付费买家用到 {}。",
+            at.format("%-m月%-d日"),
+            last.format("%-m月%-d日"),
+        );
+        en += &format!(
+            "{name}{english} ends on {} (UTC). {buyers} paying {} until {}. ",
+            at.format("%b %-d"),
+            if buyers == 1 {
+                "buyer is covered"
+            } else {
+                "buyers are covered"
+            },
+            last.format("%b %-d"),
+        );
+    }
+    if items.len() > 5 {
+        zh += &format!("另有 {} 个 Share 同一天到期。", items.len() - 5);
+        en += &format!("{} more end the same day. ", items.len() - 5);
+    }
+    if account {
+        zh += "账号没开自动续费的话，请在那之前续上。已开自动续费就不用管。";
+        en += "Renew the account before then, or do nothing if it renews automatically. ";
+    }
+    if share {
+        zh += "要继续卖，请先延长 Share 的到期时间。";
+        en += "To keep selling, extend the Share's expiry first.";
+    }
+    let (title_zh, title_en) = if share {
+        ("Share 快到期", "Your Share ends soon")
+    } else {
+        ("账号套餐快到期", "Your account plan ends soon")
+    };
+    LocalizedCopy {
+        title_zh: title_zh.into(),
+        title_en: title_en.into(),
+        zh,
+        en: en.trim_end().into(),
     }
 }
 
@@ -1933,6 +1998,7 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p)),
         "share_daily_refunded" => refund_copy(p),
         "share_daily_listing_idle" => Some(idle_copy(p)),
+        "share_daily_ending" => Some(ending_copy(p)),
         "share_daily_changed" => Some(renewal::changed(p)),
         "share_daily_quota_low" | "share_daily_quota_used" => {
             let limit = p.get("overflowLimitUsd")?.as_i64().filter(|n| *n > 0)?;
@@ -2014,7 +2080,7 @@ fn overflow_link(item: &Claimed, link: &str) -> Option<String> {
 
 fn daily_action(item: &Claimed) -> Option<&'static str> {
     match item.event_kind.as_str() {
-        "share_daily_listing_idle" => Some("查看挂售 / View listings"),
+        "share_daily_listing_idle" | "share_daily_ending" => Some("查看挂售 / View listings"),
         "share_daily_renewal" if item.payload["fit"]["dailyUsd"].is_i64() => {
             Some("改额度 / Change quota")
         }

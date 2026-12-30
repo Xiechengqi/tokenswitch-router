@@ -431,6 +431,85 @@ fn idle_listings_are_optional_and_name_the_main_issue_in_both_channels() {
 }
 
 #[test]
+fn ending_email_respects_an_opt_out_after_queueing() {
+    let c = db();
+    let notice = item("share_daily_ending", json!({"role":"provider"}));
+    c.execute(
+        "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
+         VALUES('user','seller@example.org',?1,?1,?1)",
+        params![AT],
+    )
+    .unwrap();
+    let recipient = recipient_tx(&c, &notice).unwrap();
+    assert!(recipient.email.is_some() && !recipient.opted_out);
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('user',?1,0,?2)",
+        params![notice.event_kind, AT],
+    )
+    .unwrap();
+    assert!(recipient_tx(&c, &notice).unwrap().opted_out);
+}
+
+#[test]
+fn ending_notices_name_the_date_the_buyers_and_the_next_step() {
+    let event = "share_daily_ending";
+    assert!(!kind(event).unwrap().mandatory);
+    // 2027-01-17 15:00 and 2027-01-27 00:00, both UTC.
+    let part = |share: &str, kind: &str, buyers: i64| {
+        json!({"shareId":share,"share":share,"kind":kind,"atMs":1_800_198_000_000_i64,
+            "buyers":buyers,"lastEndMs":1_801_008_000_000_i64})
+    };
+    let send = |items: Vec<Value>| {
+        let notice = item(
+            event,
+            json!({"role":"provider","shareId":"one/two","items":items}),
+        );
+        assert_eq!(purpose(&notice), Some(event));
+        let (_, html, text) = render_email(&notice, "https://router.example");
+        assert!(html.contains("view=selling&amp;focus=one%2Ftwo"));
+        let telegram = render(&notice, "https://router.example").1;
+        for copy in [&text, &telegram] {
+            assert!(copy.contains("/share-market/?view=selling&focus=one%2Ftwo"));
+            assert!(copy.contains("查看挂售") && !copy.contains("停服"));
+        }
+        text + &telegram
+    };
+    let account = send(vec![part("night-pro", "account", 3)]);
+    for copy in [
+        "账号套餐快到期",
+        "night-pro 的账号套餐 1月17日（UTC）到期，3 位付费买家用到 1月27日。",
+        "已开自动续费就不用管",
+        "night-pro's account plan ends on Jan 17 (UTC). 3 paying buyers are covered until Jan 27.",
+        "do nothing if it renews automatically",
+    ] {
+        assert!(account.contains(copy), "{copy}");
+    }
+    assert!(!account.contains("Share 快到期") && !account.contains("延长"));
+    let both = send(vec![
+        part("night-pro", "account", 3),
+        part("pass", "share", 1),
+    ]);
+    for copy in [
+        "Share 快到期",
+        "pass 1月17日（UTC）到期，1 位付费买家用到 1月27日。",
+        "要继续卖，请先延长 Share 的到期时间",
+        "已开自动续费就不用管",
+        "pass ends on Jan 17 (UTC). 1 paying buyer is covered until Jan 27.",
+    ] {
+        assert!(both.contains(copy), "{copy}");
+    }
+    assert!(!both.contains("账号套餐快到期"));
+    let share = send(vec![part("pass", "share", 1)]);
+    assert!(!share.contains("自动续费"));
+    let many = send(
+        (0..7)
+            .map(|n| part(&format!("s{n}"), "account", 1))
+            .collect(),
+    );
+    assert!(many.contains("另有 2 个 Share 同一天到期") && !many.contains("s5 "));
+}
+
+#[test]
 fn changed_service_names_both_sides_and_opens_the_right_card() {
     let event = "share_daily_changed";
     for (role, link) in [
@@ -1216,6 +1295,7 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
                         | "token_price_blocked"
                         | "token_price_up"
                         | "share_daily_listing_idle"
+                        | "share_daily_ending"
                         | "share_daily_changed"
                         | "share_daily_down"
                         | "share_daily_back"
