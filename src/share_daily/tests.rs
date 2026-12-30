@@ -329,6 +329,28 @@ fn note_count(c: &Connection, user: &str, kind: &str) -> i64 {
     .unwrap()
 }
 
+fn assert_paid_end(c: &Connection, buyer: &str, reason: &str, refund: i64) {
+    let kind = "share_daily_ended";
+    for (user, role) in [(buyer, "buyer"), ("seller", "provider")] {
+        assert_eq!(note_count(c, user, kind), 1);
+        let p = interruptions::payload(c, user, kind);
+        assert_eq!(p["role"], role);
+        assert_eq!(p["reason"], reason);
+        assert!(p.get("amountUnits").is_none());
+        if refund == 0 {
+            assert!(p.get("refundUnits").is_none());
+            let copy = crate::market_notifications::localized_copy(kind, &p).unwrap();
+            assert!(copy.zh.ends_with("这份订阅不会再扣续订费。"));
+            assert!(
+                copy.en
+                    .ends_with("There will be no further renewal charges.")
+            );
+        } else {
+            assert_eq!(p["refundUnits"], units(refund));
+        }
+    }
+}
+
 fn projection(
     s: &Sub,
     used_picos: i128,
@@ -663,6 +685,7 @@ fn a_month_is_held_taken_on_confirmation_and_paid_out_day_by_day() {
     }
     pass(&c, T + 30 * DAY_MS);
     assert_eq!(status(&c, &id), "closing");
+    assert_paid_end(&c, "ann", "cancelled", 0);
     assert_eq!(client(&c, true, T + 30 * DAY_MS), ["revoke"]);
     assert_eq!(status(&c, &id), "ended");
     // The first days are out of escrow, the last week is not.
@@ -1143,6 +1166,7 @@ fn a_dearer_renewal_needs_the_buyers_word() {
             assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH - MONTH * 6 / 5);
         } else {
             assert_eq!(s.end_reason.as_deref(), Some("price_not_confirmed"));
+            assert_paid_end(&c, "ann", "price_not_confirmed", 0);
             assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH);
         }
         sound(&c);
@@ -1199,6 +1223,7 @@ fn a_short_balance_pauses_for_a_day_and_the_quota_stays_reserved() {
             assert_eq!(status(&c, &id), "renewing");
             pass(&c, end + 24 * HOUR_MS);
             assert_eq!(sub(&c, &id).unwrap().end_reason.as_deref(), Some("balance"));
+            assert_paid_end(&c, "cat", "balance", 0);
             assert_eq!(wallet_of(&c, "cat"), (50 * USD - MONTH, 0));
         }
         sound(&c);
@@ -1247,13 +1272,17 @@ fn two_bad_days_let_the_buyer_go_with_the_rest_of_the_money() {
         "DAILY_EXIT_NOT_ALLOWED"
     );
     let at = broken + 48 * HOUR_MS;
+    let before = wallet_of(&c, "ann").0;
     atomic(&c, |c| settle::exit(c, &ann, &id, at)).unwrap();
     assert_eq!(status(&c, &id), "closing");
+    let refund = wallet_of(&c, "ann").0 - before;
+    assert_eq!(refund, MONTH / 30 * 23);
     // Five good days are owed. Days six and seven settle by statement.
     pass(&c, at + 80 * HOUR_MS);
     assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH / 30 * 5);
     // Pressing the button twice changes nothing.
     settle::exit(&c, &ann, &id, at + 1).unwrap();
+    assert_paid_end(&c, "ann", "exit", refund);
     pass(&c, at + 20 * DAY_MS);
     assert_eq!(lots(&c, &id)[0].status, "closed");
     let cut = total(
@@ -1399,6 +1428,7 @@ fn a_deleted_share_returns_every_day_that_was_not_delivered() {
     let id = subscribed(&c, &ann, &offer, 30, start);
     let waiting = buy(&c, &bob, &offer, 30, start + 10 * DAY_MS).unwrap();
     pass(&c, start + 10 * DAY_MS);
+    let before = wallet_of(&c, "ann").0;
     atomic(&c, |c| {
         c.execute("DELETE FROM shares WHERE share_id=?1", params![SHARE])?;
         retire_share_tx(
@@ -1426,6 +1456,7 @@ fn a_deleted_share_returns_every_day_that_was_not_delivered() {
     // Half of today was served and is paid for like any other half day.
     let kept = 1000 * USD - wallet_of(&c, "ann").0;
     assert_eq!(kept, MONTH / 30 * 11);
+    assert_paid_end(&c, "ann", "share_deleted", wallet_of(&c, "ann").0 - before);
     assert_eq!(wallet_of(&c, "bob"), (1000 * USD, 0));
     assert!(!occupies_share_tx(&c, SHARE).unwrap());
     sound(&c);
@@ -1437,10 +1468,13 @@ fn a_failed_increase_says_whether_the_subscription_goes_on() {
         let (c, offer) = market();
         let ann = buyer("ann");
         let id = subscribed(&c, &ann, &offer, 30, T);
+        let before = wallet_of(&c, "ann").0;
         let quote = orders::expansion_quote(&c, &ann, &id, 45, T).unwrap();
         orders::expand(&c, &ann, &id, &quote.id, "key-grow-kept", None, T).unwrap();
         if deleted {
             atomic(&c, |c| retire_share_tx(c, SHARE, "share_deleted", T + 1000)).unwrap();
+            // Measure from before the hold so its release is not a refund.
+            assert_paid_end(&c, "ann", "share_deleted", wallet_of(&c, "ann").0 - before);
         } else {
             client(&c, false, T + 1000);
         }

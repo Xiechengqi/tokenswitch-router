@@ -510,6 +510,106 @@ fn trial_copy_and_catalog_links_agree_across_channels() {
 }
 
 #[test]
+fn paid_end_reasons_address_each_recipient_even_on_old_notices() {
+    for (reason, buyer, seller) in [
+        (
+            "exit",
+            ("你已提前退出。", "You left early."),
+            ("买家已提前退出。", "The buyer left early."),
+        ),
+        (
+            "cancelled",
+            ("你关闭了续订。", "You turned off renewal."),
+            ("买家取消了续订。", "The buyer turned off renewal."),
+        ),
+        (
+            "balance",
+            ("余额不够，没有续订。", "Your balance was too low to renew."),
+            ("余额不够续订。", "There was not enough balance to renew."),
+        ),
+        (
+            "price_not_confirmed",
+            (
+                "你没有确认新价格，没有续订。",
+                "You did not confirm the new price, so it was not renewed.",
+            ),
+            (
+                "买家没有确认新价格。",
+                "The buyer did not confirm the new price.",
+            ),
+        ),
+        (
+            "content_not_confirmed",
+            (
+                "你没有确认服务变更，没有续订。",
+                "You did not accept the service changes, so it was not renewed.",
+            ),
+            (
+                "买家没有确认服务变更。",
+                "The buyer did not accept the service changes.",
+            ),
+        ),
+    ] {
+        for (role, (zh, en)) in [("buyer", buyer), ("provider", seller)] {
+            let p = json!({"role":role,"reason":reason});
+            let copy = localized_copy("share_daily_ended", &p).unwrap();
+            assert_eq!(copy.zh, format!("{zh}这份订阅不会再扣续订费。"));
+            assert_eq!(
+                copy.en,
+                format!("{en} There will be no further renewal charges.")
+            );
+            if role == "buyer" {
+                assert!(!copy.zh.contains("买家") && !copy.en.contains("The buyer"));
+            }
+        }
+    }
+}
+
+#[test]
+fn paid_end_refunds_use_the_same_copy_in_the_bell_email_and_telegram() {
+    let root = "https://router.example";
+    let event = "share_daily_ended";
+    for (role, zh, en) in [
+        (
+            "buyer",
+            "Share 已下架。服务已停止，剩余时间的费用 $10.80 已退回钱包，不会再扣续订费。",
+            "The Share was taken off the market. The service has stopped. $10.80 for the remaining time is back in your wallet. There will be no further renewal charges.",
+        ),
+        (
+            "provider",
+            "Share 已下架。剩余时间的费用 $10.80 已退给买家。",
+            "The Share was taken off the market. $10.80 for the remaining time was refunded to the buyer.",
+        ),
+    ] {
+        let mut n = item(
+            event,
+            json!({"role":role,"reason":"share_deleted","refundUnits":"93312000","subscriptionId":"sub"}),
+        );
+        assert_eq!(purpose(&n), Some(event));
+        let bell = localized_copy(event, &n.payload).unwrap();
+        assert_eq!(bell.zh, zh);
+        assert_eq!(bell.en, en);
+        let (_, html, text) = render_email(&n, root);
+        for output in [html, text, render(&n, root).1] {
+            assert!(output.contains(zh) && output.contains(en));
+            assert!(!output.contains("USD 10.80"));
+        }
+        n.payload["reason"] = json!("exit");
+        assert_eq!(purpose(&n), (role == "provider").then_some(event));
+        for bad in [json!("0"), json!("-1"), json!("invalid"), json!(123)] {
+            n.payload["refundUnits"] = bad;
+            let copy = localized_copy(event, &n.payload).unwrap();
+            assert!(!copy.zh.contains('$') && !copy.en.contains('$'));
+            assert!(copy.zh.ends_with("这份订阅不会再扣续订费。"));
+            assert!(
+                copy.en
+                    .ends_with("There will be no further renewal charges.")
+            );
+        }
+    }
+}
+
+#[test]
 fn subscription_updates_include_only_a_safe_share_name_and_keep_paid_copy() {
     let root = "https://router.example";
     for event in [

@@ -27,7 +27,7 @@ fn sweep(c: &Connection, ts: i64) {
     }
 }
 
-fn payload(c: &Connection, user: &str, kind: &str) -> Value {
+pub(super) fn payload(c: &Connection, user: &str, kind: &str) -> Value {
     let raw: String = c
         .query_row(
             "SELECT payload_json FROM market_notification_outbox
@@ -1228,6 +1228,38 @@ fn opting_out_of_refund_receipts_keeps_the_refund_out_of_the_bell_only() {
     assert!(wallet_of(&c, "ann").0 - before >= USD / 100);
     assert_eq!(note_count(&c, "ann", REFUND), 0);
     assert_eq!(note_count(&c, "bob", REFUND), 1);
+}
+
+#[test]
+fn exit_excludes_downtime_refunds_even_when_settled_at_the_same_instant() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let start = day_of(T) * DAY_MS;
+    let id = subscribed(&c, &ann, &offer, 30, start);
+    let paid = wallet_of(&c, "ann").0;
+    down(&c, start, Some(start + 2 * DAY_MS));
+    used(&c, &id, day_of(start), 0, true);
+    pass(&c, start + 2 * DAY_MS + HOUR_MS);
+    assert_eq!(note_count(&c, "ann", REFUND), 1);
+
+    // The second day's statement arrives just as the buyer leaves.
+    let at = start + 3 * DAY_MS;
+    used(&c, &id, day_of(start) + 1, 0, true);
+    pass(&c, at);
+    let before = wallet_of(&c, "ann").0;
+    atomic(&c, |c| settle::exit(c, &ann, &id, at)).unwrap();
+    let refund = wallet_of(&c, "ann").0 - before;
+    assert_eq!(refund, MONTH / 30 * 27);
+    assert_paid_end(&c, "ann", "exit", refund);
+    pass(&c, at + HOUR_MS);
+    assert_eq!(note_count(&c, "ann", REFUND), 2);
+    let receipts = total(
+        &c,
+        "SELECT SUM(CAST(payload_json->>'amountUnits' AS INTEGER))
+         FROM market_notification_outbox WHERE event_kind='share_daily_refunded'",
+    );
+    assert_eq!(receipts, MONTH / 30 * 2);
+    assert_eq!(receipts + refund, wallet_of(&c, "ann").0 - paid);
 }
 
 #[test]

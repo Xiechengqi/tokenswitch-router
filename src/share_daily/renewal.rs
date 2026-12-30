@@ -86,7 +86,17 @@ pub(super) fn close(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()
     if s.status == "pending" {
         return Ok(());
     }
-    let detail = json!({"reason": reason});
+    // refund_notices covers days settled at or after their UTC end.
+    let refund: i64 = c.query_row(
+        "SELECT COALESCE(SUM(refund_units),0) FROM share_daily_settlements
+         WHERE subscription_id=?1 AND settled_ms=?2 AND settled_ms<(day+1)*?3",
+        params![s.id, ts, DAY_MS],
+        |r| r.get(0),
+    )?;
+    let mut detail = json!({"reason": reason});
+    if refund > 0 {
+        detail["refundUnits"] = json!(units(refund));
+    }
     notify(
         c,
         "buyer",
