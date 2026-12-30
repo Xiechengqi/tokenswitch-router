@@ -21,19 +21,21 @@ const DOT_TONES = {
   unknown: "bg-sky-400",
 } as const;
 
-/** Let long accounts yield space to the provider. A fixed-model warning can wrap. */
+/** Keep each dot with the preceding text and let the warning wrap from the left edge. */
 export function RoutingShareLine({ account, details, fixed, warn, className }: {
   account: string; details?: string; fixed?: string | null; warn?: boolean; className?: string;
 }) {
   if (!account && !details && !fixed) return null;
+  const separator = "\u00a0· ";
   return (
-    <span className={cn("flex min-w-0 items-baseline text-xs text-slate-500", className)}>
-      {account ? <span className="min-w-0 truncate text-slate-700">{account}</span> : null}
-      {details || fixed ? <span className={cn("min-w-0", account && "max-w-2/3 shrink-0", fixed ? "[overflow-wrap:anywhere]" : "truncate")}>
-        {account ? <span className="whitespace-pre"> · </span> : null}
-        {details}
-        {fixed ? <span className={cn(warn && "text-amber-700")}>{details ? " · " : ""}{fixed}</span> : null}
+    <span className={cn("block min-w-0 text-xs whitespace-normal text-slate-500 [overflow-wrap:anywhere]", className)}>
+      {/* Clip the trailing dot first so the account can use the entire line. */}
+      {account ? <span className="inline-block max-w-full overflow-hidden align-bottom whitespace-pre">
+        <span className="inline-block max-w-full truncate align-bottom text-slate-700">{account}</span>
+        {details || fixed ? " · " : null}
       </span> : null}
+      {details && (fixed ? details.replaceAll(" · ", separator) : <span className="inline-block max-w-full truncate align-bottom">{details}</span>)}
+      {fixed ? <span className={cn(warn && "text-amber-700")}>{details ? separator : null}{fixed}</span> : null}
     </span>
   );
 }
