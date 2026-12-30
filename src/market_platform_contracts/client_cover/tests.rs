@@ -18,6 +18,138 @@ fn samples(c: &Connection, from: i64, slots: &str) {
     }
 }
 
+fn entry_samples(c: &Connection, from: i64, slots: &str) {
+    samples(c, from, &slots.replace('e', "+"));
+    for (slot, _) in slots.match_indices('e') {
+        let checked = at(from + slot as i64 * 300).timestamp();
+        c.execute(
+            "INSERT INTO online_client_events(lease_id,event_key,kind,recorded_at)
+                   VALUES(?1,'entry_down:'||?2,'entry_down',?3)",
+            params![LEASE, checked / 300, checked],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn entry_refunds_and_cover_use_the_same_hourly_threshold_and_balance_once() {
+    let gross = units_from_minor(1000).unwrap() / (31 * 24);
+    let net = gross - crate::market_commission::cumulative_fee(gross, 1000).unwrap();
+    for (slots, platform, refund, cover) in [
+        ("+++++++++eee", 3, gross, net),
+        ("++++++++++ee", 2, 0, 0),
+        ("+++++++++exx", 1, gross, net),
+        ("+++++++eexxx", 2, gross, 0),
+        ("+++++++++ee-", 3, gross, net),
+    ] {
+        let c = crate::test_support::database().unwrap();
+        crate::market_commission::freeze_quote_tx(&c, "quote-1", "provider", START).unwrap();
+        client_monthly_fixture(&c, START, 0);
+        entry_samples(&c, 0, slots);
+        assert_eq!(
+            platform_probes_tx(&c, LEASE, at(0), at(3600)).unwrap(),
+            platform,
+            "{slots}"
+        );
+        for _ in 0..2 {
+            reconcile_platform_contracts_tx(&c, at(3600)).unwrap();
+            assert_eq!(posted(&c, "buyer"), refund, "{slots}");
+            assert_eq!(posted(&c, "provider"), cover, "{slots}");
+            assert_eq!(covers(&c), i64::from(cover > 0));
+        }
+        let (reasons, balance): (i64,i64) = c.query_row(
+            "SELECT (SELECT count(*) FROM market_platform_service_evidence WHERE reason_code='platform_down'),
+                    sum(signed_units) FROM market_journal_postings", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((reasons, balance), (i64::from(cover > 0), 0));
+        for user in ["buyer", "provider"] {
+            reconcile_wallet_tx(&c, user).unwrap();
+        }
+    }
+}
+
+#[test]
+fn entry_uses_the_sample_in_the_partial_slot_and_counts_once_even_at_restart() {
+    let c = crate::test_support::database().unwrap();
+    client_monthly_fixture(&c, START, 0);
+    entry_samples(&c, 20, "+ee+");
+    restart(&c, 310, 200);
+    skipped_probe(&c, "host-1", at(315).timestamp()).unwrap();
+    let count = |from, to| platform_probes_tx(&c, LEASE, at(from), at(to)).unwrap();
+    assert_eq!(count(300, 900), 2);
+    assert_eq!(count(321, 620), 0);
+    assert_eq!(count(320, 620), 1);
+    assert_eq!(count(321, 621), 1);
+}
+
+#[test]
+fn latest_entry_mark_stops_only_trial_consumption_until_the_next_sample() {
+    let c = crate::test_support::database().unwrap();
+    let id = client_monthly_fixture(&c, START, 60);
+    entry_samples(&c, 0, "e+");
+    for second in (10..=310).step_by(10) {
+        reconcile_platform_contracts_tx(&c, at(second)).unwrap();
+        let (status, remaining): (String, i64) = c
+            .query_row(
+                "SELECT status,trial_seconds_remaining FROM market_platform_contracts WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "trialing");
+        assert_eq!(remaining, 60 - (second - 290).max(0));
+    }
+    assert_eq!(covers(&c), 0);
+    assert_eq!(posted(&c, "buyer"), units_from_minor(1000).unwrap());
+    let c = crate::test_support::database().unwrap();
+    client_monthly_fixture(&c, START, 0);
+    entry_samples(&c, 0, "e");
+    assert_eq!(
+        crate::market_common::effective_service_health_tx(
+            &c,
+            "client_host",
+            LEASE,
+            LEASE,
+            at(0),
+            at(10),
+        )
+        .unwrap(),
+        ("healthy".into(), "workspace_probe".into())
+    );
+}
+
+#[test]
+fn entry_outage_across_utc_hours_and_a_renewal_posts_once_per_period() {
+    let c = crate::test_support::database().unwrap();
+    let id = client_monthly_fixture(&c, START, 0);
+    let boundary = 31 * 86400;
+    let tail = at(boundary - 3600).to_rfc3339();
+    settle_monthly_segment_tx(&c, &id, "earlier", START, &tail, false, &tail).unwrap();
+    c.execute(
+        "UPDATE market_platform_contracts SET last_evaluated_at=?1",
+        params![tail],
+    )
+    .unwrap();
+    crate::market_wallet::credit_verified_topup_tx(&c, "buyer", "renewal", 1000, "second", &tail)
+        .unwrap();
+    entry_samples(&c, boundary - 3600, "+++++++++eeeeee+++++++++");
+    for t in [boundary, boundary, boundary + 3600, boundary + 3600] {
+        reconcile_platform_contracts_tx(&c, at(t)).unwrap();
+        assert_eq!(covers(&c), if t == boundary { 1 } else { 2 });
+    }
+    let periods: i64 = c
+        .query_row(
+            "SELECT count(DISTINCT s.period_id) FROM market_platform_monthly_segments s
+         JOIN market_journal_transactions j ON j.source_id=s.id AND j.action='platform_cover'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(periods, 2);
+    for user in ["buyer", "provider"] {
+        reconcile_wallet_tx(&c, user).unwrap();
+    }
+}
+
 fn restart(c: &Connection, started: i64, seen: i64) {
     c.execute(
         "INSERT INTO share_daily_events(subject,actor,kind,detail_json,created_ms)

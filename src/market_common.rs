@@ -253,8 +253,14 @@ fn latest_health_observation_tx(
 ) -> Result<Option<(i64, String, String)>, AppError> {
     match product_kind {
         "share" => crate::share_market::share_market_billing_observation_tx(tx, product_ref, observed_at),
+        // This query also serves active metered contracts. Only trial time
+        // follows an entry mark on the latest sample, never an older one.
         "client_host" if product_ref == service_ref => tx.query_row(
-            "SELECT p.checked_at,CASE WHEN p.healthy=1 THEN 'healthy' ELSE 'unhealthy' END,'workspace_probe'
+            "SELECT p.checked_at,CASE WHEN p.healthy=1 AND NOT EXISTS(
+                 SELECT 1 FROM market_platform_contracts k JOIN online_client_events e ON e.lease_id=k.service_ref
+                 WHERE k.product_kind='client_host' AND k.service_ref=p.lease_id AND k.status='trialing'
+                   AND e.event_key='entry_down:'||p.bucket
+             ) THEN 'healthy' ELSE 'unhealthy' END,'workspace_probe'
              FROM online_client_probes p JOIN online_client_leases r ON r.id=p.lease_id AND r.installation_id=p.installation_id
              WHERE r.id=?1 AND r.state='active' AND r.grant_until>?2 AND p.checked_at<=?2
              ORDER BY p.bucket DESC LIMIT 1", params![service_ref,observed_at.timestamp()],

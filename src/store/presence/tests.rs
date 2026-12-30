@@ -9,6 +9,7 @@ use chrono::Duration;
 fn entry(failing: bool, at: i64) -> Evidence {
     Evidence {
         entry_since: failing.then_some(at),
+        main_site_since: failing.then_some(at),
         entry_end: if failing { 0 } else { at },
         ..Default::default()
     }
@@ -200,6 +201,53 @@ async fn healthy_platform_still_reports_at_the_180_second_boundary() {
     fixture.heartbeat("one", at(9, 15)).await;
     assert_eq!(fixture.scan(at(12, 14)).await, 0);
     assert_eq!(fixture.scan(at(12, 15)).await, 1);
+}
+
+#[tokio::test]
+async fn api_only_outage_pauses_offline_detection_but_does_not_filter_billing() {
+    let fixture = Fixture::new().await;
+    let since = at(10, 0);
+    for id in ["one", "two", "three"] {
+        fixture.heartbeat(id, since).await;
+    }
+    *fixture.evidence.lock().unwrap() = Evidence {
+        entry_since: Some(since.timestamp()),
+        ..Default::default()
+    };
+    fixture.heartbeat("one", at(10, 10)).await;
+    {
+        let conn = fixture.store.conn.lock().await;
+        assert_eq!(
+            fixture.store.presence.floor(&conn, at(10, 20)).unwrap(),
+            at(10, 20)
+        );
+    }
+    fixture.heartbeat("two", at(10, 30)).await;
+    let conn = fixture.store.conn.lock().await;
+    assert_eq!(fixture.store.entry_heartbeats_tx(&conn).unwrap(), None);
+    assert_eq!(
+        fixture.store.presence.floor(&conn, at(10, 40)).unwrap(),
+        at(10, 20)
+    );
+}
+
+#[tokio::test]
+async fn billing_gets_the_actual_heartbeat_counts_even_after_an_hour() {
+    let fixture = Fixture::new().await;
+    let since = at(10, 0);
+    for id in ["one", "two", "three"] {
+        fixture.heartbeat(id, since).await;
+    }
+    let counts = || async {
+        let conn = fixture.store.conn.lock().await;
+        fixture.store.entry_heartbeats_tx(&conn).unwrap()
+    };
+    assert_eq!(counts().await, None);
+    *fixture.evidence.lock().unwrap() = entry(true, since.timestamp());
+    fixture.heartbeat("one", since + Duration::hours(2)).await;
+    assert_eq!(counts().await, Some((3, 1)));
+    fixture.heartbeat("two", since + Duration::hours(2)).await;
+    assert_eq!(counts().await, Some((3, 2)));
 }
 
 #[tokio::test]

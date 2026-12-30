@@ -109,16 +109,17 @@ fn events_tx(
     record: &Value,
     cursor: Option<&str>,
 ) -> Result<(Vec<Value>, Value), AppError> {
-    let cte = "WITH events AS (
+    use crate::online_client_market::INTERNAL_EVENT_KINDS;
+    let cte = format!("WITH events AS (
         SELECT 'r:'||id AS id,kind AS action,NULL AS actor_email,
           strftime('%Y-%m-%dT%H:%M:%fZ',recorded_at,'unixepoch') AS at,NULL AS note,occurrences
-        FROM online_client_events WHERE lease_id=?1 AND kind!='probe_skipped'
+        FROM online_client_events WHERE lease_id=?1 AND kind NOT IN ({INTERNAL_EVENT_KINDS})
         UNION ALL SELECT 't:'||id,action,NULL,strftime('%Y-%m-%dT%H:%M:%fZ',created_at),
           CASE WHEN action IN ('provider_waiver','owner_decision','provider_response','buyer_withdrawal','timeout_waiver')
                     AND json_valid(detail_json) THEN json_extract(detail_json,'$.note') END,1
         FROM client_termination_events WHERE termination_id=?2
         UNION ALL SELECT 'order:'||?3,'order_committed',NULL,?4,NULL,1
-    ) ";
+    ) ");
     let mut args = vec![
         record["installationId"]
             .as_str()

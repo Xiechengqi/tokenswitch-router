@@ -233,6 +233,12 @@ impl EntryHealth {
         )
     }
 
+    pub(crate) fn main_site_outage_since(&self) -> Option<i64> {
+        let entries = self.entries.lock().unwrap();
+        let web = &entries[WEB];
+        web.interrupted().then_some(web.since)
+    }
+
     pub(crate) fn add_conditions(&self, conditions: &mut AlertConditions) {
         for entry in self.entries.lock().unwrap().iter() {
             entry.add_condition(conditions, KIND, true);
@@ -490,6 +496,7 @@ mod tests {
         }
         health.record(API, Err(Failure::Connect), 220);
         assert_eq!(health.heartbeat_outage(), (Some(200), 0));
+        assert_eq!(health.main_site_outage_since(), None);
         for at in [240, 260] {
             health.record(API, Ok(()), at);
             assert_eq!(health.heartbeat_outage(), (None, 240));
@@ -498,6 +505,7 @@ mod tests {
             health.record(WEB, Err(Failure::Dns), at);
         }
         assert_eq!(health.heartbeat_outage(), (Some(300), 240));
+        assert_eq!(health.main_site_outage_since(), Some(300));
     }
 
     #[test]

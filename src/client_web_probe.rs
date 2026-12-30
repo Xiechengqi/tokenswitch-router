@@ -32,6 +32,20 @@ const PATH: &str = "/_share-router/health";
 type Observation = (RouteHealthStatus, &'static str);
 const CHANGED: Observation = (RouteHealthStatus::Unknown, "route_changed");
 const BUSY: Observation = (RouteHealthStatus::Unknown, "probe_busy");
+const UNVERIFIED: Observation = (RouteHealthStatus::Unknown, "probe_unverified_response");
+const RECOVERED: Observation = (
+    RouteHealthStatus::Unknown,
+    "public_probe_failed_backend_reachable",
+);
+pub(crate) const ENTRY_FAILURE: &str = "public_probe_not_forwarded_backend_reachable";
+
+fn after_recheck(result: Observation, probe: &crate::share_route_probe::Probe<'_>) -> Observation {
+    if result == RECOVERED && !probe.forwarded() {
+        (RouteHealthStatus::Unknown, ENTRY_FAILURE)
+    } else {
+        result
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Verdict {
@@ -54,7 +68,7 @@ fn classify(status: StatusCode) -> Verdict {
 #[derive(Clone, Copy)]
 pub(crate) enum Target<'a> {
     Public(&'a TunnelGets),
-    Direct(&'a RouteEntry),
+    Direct,
 }
 
 pub(crate) fn request(
@@ -72,7 +86,7 @@ pub(crate) fn request(
         Target::Public(gets) => {
             gets.authorize(request, PATH, installation, secret, ControlTime::now())
         }
-        Target::Direct(_) => crate::ctl_client::authorize_control_request(
+        Target::Direct => crate::ctl_client::authorize_control_request(
             request
                 .header("connection", "close")
                 .timeout(Duration::from_secs(2)),
@@ -85,22 +99,20 @@ pub(crate) fn request(
     }
 }
 
-async fn send(
+async fn send_direct(
     client: &Client,
-    base: &str,
+    route: &RouteEntry,
     installation: &str,
     secret: &str,
-    target: Target<'_>,
 ) -> Verdict {
-    match request(client, base, installation, secret, target)
+    let base = format!("http://{}", route.route_target());
+    match request(client, &base, installation, secret, Target::Direct)
         .send()
         .await
     {
         Ok(response) => {
             let verdict = classify(response.status());
-            if verdict == Verdict::Success
-                && let Target::Direct(route) = target
-            {
+            if verdict == Verdict::Success {
                 route.observe_web_capacity(response.headers());
             }
             verdict
@@ -132,23 +144,54 @@ pub(super) async fn observe(
         _ => return (RouteHealthStatus::Unknown, "active_route_unprobeable"),
     };
     let revision = route.probe_revision();
-    let outcome = send(
+    let Ok(public) = request(
         client,
         &config.tunnel_url(&target.subdomain),
         &target.installation_id,
         &secret,
         Target::Public(&store.tunnel_gets),
     )
-    .await;
-    if !proxy.current_web_target(&route).await {
+    .build() else {
+        return (RouteHealthStatus::Unknown, "probe_unavailable");
+    };
+    let probe = route
+        .pending_probes()
+        .begin(&public.headers()["x-ctl-nonce"]);
+    let outcome = match client.execute(public).await {
+        Ok(response) => classify(response.status()),
+        Err(_) => Verdict::Failed,
+    };
+    after_public(proxy, client, &route, revision, &secret, &probe, outcome).await
+}
+
+async fn after_public(
+    proxy: &ProxyRegistry,
+    client: &Client,
+    route: &RouteEntry,
+    revision: usize,
+    secret: &str,
+    probe: &crate::share_route_probe::Probe<'_>,
+    outcome: Verdict,
+) -> Observation {
+    if !proxy.current_web_target(route).await {
         return CHANGED;
     }
     match outcome {
-        // A 2xx from a front proxy alone is not confirmation that this
-        // installation answered the signed request.
-        Verdict::Success if route.probe_revision() == revision => {
-            (RouteHealthStatus::Unknown, "probe_unverified_response")
+        // A front proxy can answer 2xx itself. Check the backend once for
+        // entry evidence, but never retire a tunnel on this path.
+        Verdict::Success if !probe.forwarded() => {
+            let Some(_recheck) = route.begin_web_recheck() else {
+                return UNVERIFIED;
+            };
+            if direct_attempt(proxy, client, route, revision, secret).await == Ok(Verdict::Success)
+                && !probe.forwarded()
+            {
+                (RouteHealthStatus::Unknown, ENTRY_FAILURE)
+            } else {
+                UNVERIFIED
+            }
         }
+        Verdict::Success if route.probe_revision() == revision => UNVERIFIED,
         Verdict::Success => (RouteHealthStatus::Healthy, "probe_succeeded"),
         Verdict::Inconclusive => BUSY,
         Verdict::Failed => {
@@ -156,14 +199,37 @@ pub(super) async fn observe(
                 generation = route.generation(),
                 "rechecking Client Web transport"
             );
-            tokio::time::timeout(
+            let result = tokio::time::timeout(
                 Duration::from_secs(5),
-                confirm(proxy, client, &route, revision, &secret),
+                confirm(proxy, client, route, revision, secret),
             )
             .await
-            .unwrap_or((RouteHealthStatus::Unknown, "probe_recheck_unavailable"))
+            .unwrap_or((RouteHealthStatus::Unknown, "probe_recheck_unavailable"));
+            after_recheck(result, probe)
         }
     }
+}
+
+async fn direct_attempt(
+    proxy: &ProxyRegistry,
+    client: &Client,
+    route: &RouteEntry,
+    revision: usize,
+    secret: &str,
+) -> Result<Verdict, Observation> {
+    let installation = route.installation_id().ok_or(CHANGED)?;
+    if proxy.has_pending_route(route.subdomain()).await {
+        return Err(CHANGED);
+    }
+    let _probe = route.web_probe_slot(false).await.map_err(|_| BUSY)?;
+    if !proxy.current_web_target(route).await || route.probe_revision() != revision {
+        return Err(CHANGED);
+    }
+    let result = send_direct(client, route, installation, secret).await;
+    if !proxy.current_web_target(route).await {
+        return Err(CHANGED);
+    }
+    Ok(result)
 }
 
 async fn confirm(
@@ -173,38 +239,17 @@ async fn confirm(
     revision: usize,
     secret: &str,
 ) -> Observation {
-    let Some(installation) = route.installation_id() else {
-        return CHANGED;
-    };
     let Some(_recheck) = route.begin_web_recheck() else {
         return BUSY;
     };
     for _ in 0..2 {
         let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 100;
         tokio::time::sleep(Duration::from_millis(200 + jitter)).await;
-        if proxy.has_pending_route(route.subdomain()).await {
-            return CHANGED;
-        }
-        let Ok(_probe) = route.web_probe_slot(false).await else {
-            return BUSY;
-        };
-        if !proxy.current_web_target(route).await || route.probe_revision() != revision {
-            return CHANGED;
-        }
-        let direct = format!("http://{}", route.route_target());
-        let result = send(client, &direct, installation, secret, Target::Direct(route)).await;
-        if !proxy.current_web_target(route).await {
-            return CHANGED;
-        }
-        match result {
-            Verdict::Success => {
-                return (
-                    RouteHealthStatus::Unknown,
-                    "public_probe_failed_backend_reachable",
-                );
-            }
-            Verdict::Inconclusive => return BUSY,
-            Verdict::Failed => {}
+        match direct_attempt(proxy, client, route, revision, secret).await {
+            Ok(Verdict::Success) => return RECOVERED,
+            Ok(Verdict::Inconclusive) => return BUSY,
+            Ok(Verdict::Failed) => {}
+            Err(reason) => return reason,
         }
     }
     if proxy.has_pending_route(route.subdomain()).await {
@@ -220,6 +265,53 @@ async fn confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_recovery_only_implicates_entry_for_an_unforwarded_public_probe() {
+        use crate::share_route_probe::Pending;
+        use reqwest::header::HeaderValue;
+
+        let pending = Pending::default();
+        let request = request(
+            http().unwrap(),
+            "https://node.example.org",
+            "install",
+            "secret",
+            Target::Public(&TunnelGets::default()),
+        )
+        .build()
+        .unwrap();
+        let headers = request.headers();
+        let other = Pending::default();
+        let probe = pending.begin(&headers["x-ctl-nonce"]);
+        let mut wrong = headers.clone();
+        wrong.insert("x-ctl-nonce", HeaderValue::from_static("other"));
+        assert!(!pending.forward(&wrong));
+        assert!(!other.forward(headers));
+        let recovered = (
+            RouteHealthStatus::Unknown,
+            "public_probe_failed_backend_reachable",
+        );
+        assert_eq!(
+            after_recheck(recovered, &probe),
+            (RouteHealthStatus::Unknown, ENTRY_FAILURE)
+        );
+        for inconclusive in [
+            BUSY,
+            CHANGED,
+            (RouteHealthStatus::Unhealthy, "probe_failure_confirmed"),
+        ] {
+            assert_eq!(after_recheck(inconclusive, &probe), inconclusive);
+        }
+        // Even a timeout or disconnect after forwarding takes the same
+        // failed-public, successful-direct path as a 500.
+        assert_eq!(classify(StatusCode::INTERNAL_SERVER_ERROR), Verdict::Failed);
+        assert!(pending.forward(headers));
+        assert!(!pending.forward(headers));
+        assert_eq!(after_recheck(recovered, &probe), recovered);
+        drop(probe);
+        assert!(!pending.forward(headers));
+    }
+
     #[test]
     fn pending_and_deliberate_refusals_are_not_disconnects() {
         for code in [204, 400, 409, 413, 422, 429] {
@@ -237,7 +329,17 @@ mod tests {
         assert_eq!(classify(StatusCode::OK), Verdict::Success);
     }
 
-    async fn recheck_with(statuses: &[u16]) -> (Observation, usize, bool) {
+    enum PublicPath {
+        NotForwarded,
+        Forwarded,
+        Answered,
+    }
+
+    async fn probe_with(
+        public: u16,
+        path: PublicPath,
+        statuses: &[u16],
+    ) -> (Observation, usize, bool) {
         use axum::{Router, http::HeaderMap, routing::get};
         use std::sync::{Arc, Mutex};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -292,10 +394,69 @@ mod tests {
             BUSY
         );
         drop(slot);
-        let result = confirm(&proxy, client, &route, 0, "test-secret").await;
+        let revision = route.probe_revision();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ctl-nonce", "public".parse().unwrap());
+        let pending = route.pending_probes();
+        let probe = pending.begin(&headers["x-ctl-nonce"]);
+        if !matches!(path, PublicPath::NotForwarded) {
+            assert!(pending.forward(&headers));
+        }
+        if matches!(path, PublicPath::Answered) {
+            route.record_probe_success();
+        }
+        let result = after_public(
+            &proxy,
+            client,
+            &route,
+            revision,
+            "test-secret",
+            &probe,
+            classify(StatusCode::from_u16(public).unwrap()),
+        )
+        .await;
         server.abort();
         let count = seen.lock().unwrap().len();
         (result, count, proxy.current_web_target(&route).await)
+    }
+
+    #[tokio::test]
+    async fn unforwarded_2xx_checks_once_and_never_retires_the_route() {
+        use PublicPath::NotForwarded;
+        let unverified = (RouteHealthStatus::Unknown, "probe_unverified_response");
+        assert_eq!(
+            probe_with(200, NotForwarded, &[200]).await,
+            ((RouteHealthStatus::Unknown, ENTRY_FAILURE), 1, true)
+        );
+        assert_eq!(
+            probe_with(200, NotForwarded, &[503, 503]).await,
+            (unverified, 1, true)
+        );
+        assert_eq!(
+            probe_with(202, NotForwarded, &[429]).await,
+            (unverified, 1, true)
+        );
+        assert_eq!(probe_with(204, NotForwarded, &[]).await, (BUSY, 0, true));
+    }
+
+    #[tokio::test]
+    async fn forwarded_2xx_still_requires_a_new_probe_revision_without_direct_recheck() {
+        assert_eq!(
+            probe_with(200, PublicPath::Forwarded, &[]).await,
+            (
+                (RouteHealthStatus::Unknown, "probe_unverified_response"),
+                0,
+                true
+            )
+        );
+        assert_eq!(
+            probe_with(200, PublicPath::Answered, &[]).await,
+            ((RouteHealthStatus::Healthy, "probe_succeeded"), 0, true)
+        );
+    }
+
+    async fn recheck_with(statuses: &[u16]) -> (Observation, usize, bool) {
+        probe_with(503, PublicPath::Forwarded, statuses).await
     }
 
     #[tokio::test]

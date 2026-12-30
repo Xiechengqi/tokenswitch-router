@@ -438,6 +438,23 @@ fn audit_aggregates_money_exactly_once_and_reads_frozen_period_terms() {
 }
 
 #[test]
+fn internal_probe_events_are_absent_from_the_audit_trail() {
+    let conn = crate::test_support::database().unwrap();
+    let audit = rental(&conn, 1, "released");
+    let page = || detail::detail_tx(&conn, &audit, &Default::default()).unwrap();
+    let before = page();
+    conn.execute(
+        "INSERT INTO online_client_events(event_key,lease_id,kind,recorded_at)
+                  VALUES('probe_skipped:1','client-0001','probe_skipped',300),
+                        ('entry_down:2','client-0001','entry_down',600)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(page()["events"], before["events"]);
+    assert_eq!(page()["eventsNextCursor"], before["eventsNextCursor"]);
+}
+
+#[test]
 fn audit_event_history_pages_without_raw_logs_or_duplicate_mirrors() {
     let conn = crate::test_support::database().unwrap();
     let audit = rental(&conn, 1, "released");

@@ -58,13 +58,13 @@ pub(crate) struct Pending {
     previous_failure: AtomicBool,
 }
 
-struct Probe<'a> {
+pub(crate) struct Probe<'a> {
     pending: &'a Pending,
     nonce: HeaderValue,
 }
 
 impl Pending {
-    fn begin(&self, nonce: &HeaderValue) -> Probe<'_> {
+    pub(crate) fn begin(&self, nonce: &HeaderValue) -> Probe<'_> {
         self.probes.lock().unwrap().insert(nonce.clone(), false);
         Probe {
             pending: self,
@@ -104,7 +104,7 @@ impl Pending {
 }
 
 impl Probe<'_> {
-    fn forwarded(&self) -> bool {
+    pub(crate) fn forwarded(&self) -> bool {
         self.pending.probes.lock().unwrap()[&self.nonce]
     }
 }
@@ -196,7 +196,7 @@ pub(super) async fn observe(
     if !proxy.current_transport(&target.subdomain, &route).await {
         return None;
     }
-    Some(route.share_probes().confirm(result))
+    Some(route.pending_probes().confirm(result))
 }
 
 async fn check(
@@ -224,7 +224,9 @@ async fn check(
     .build() else {
         return (RouteHealthStatus::Unknown, "probe_router_error");
     };
-    let probe = route.share_probes().begin(&public.headers()["x-ctl-nonce"]);
+    let probe = route
+        .pending_probes()
+        .begin(&public.headers()["x-ctl-nonce"]);
     let public = Verdict::from_result(client.execute(public).await);
     let failure = match public {
         Verdict::Success if route.probe_revision() != revision => {
@@ -249,15 +251,9 @@ async fn check(
     }
     let direct_url = format!("http://{}", route.route_target());
     let direct = Verdict::from_result(
-        request(
-            client,
-            &direct_url,
-            installation,
-            &secret,
-            Target::Direct(route),
-        )
-        .send()
-        .await,
+        request(client, &direct_url, installation, &secret, Target::Direct)
+            .send()
+            .await,
     );
     if route.probe_revision() != revision {
         // A late successful response contradicts any negative tunnel verdict.
