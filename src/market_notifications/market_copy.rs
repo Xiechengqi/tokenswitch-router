@@ -495,15 +495,82 @@ fn balance(n: &mut Notice, event: &str, p: &Value) {
     );
 }
 
-fn key_limit(n: &mut Notice, event: &str, p: &Value) {
+fn overflow_share(p: &Value) -> Option<String> {
+    display(p, "share").filter(|s| !s.contains("sds_") && !s.contains('@'))
+}
+
+pub(super) fn overflow_limit(event: &str, p: &Value) -> LocalizedCopy {
+    let share = overflow_share(p);
+    let zh_name = share.as_deref().unwrap_or("Share");
+    let en_name = share.as_deref().unwrap_or("your Share");
+    let limit = units(p, "limitUnits");
+    let limit = limit.as_deref().map(|s| s.trim_end_matches(".00"));
     if event == "token_key_limit_low" {
-        n.body("这个 API Key 已用到额度的 80% 或以上。用完后新请求会被拒绝，可以提前提高额度。",
-            "This API key has used at least 80% of its limit. Raise it before it runs out to keep requests running.");
-    } else {
-        n.body("这个 API Key 的额度已用完，新请求正在被拒绝。提高额度可马上恢复。会定期重置的 Key 也可以等额度重置。",
-            "This API key has reached its limit. New requests are being refused. Raise the limit to resume now or wait for the next reset if the key has one.");
+        let (zh, en) = limit
+            .zip(units(p, "spentUnits"))
+            .map(|(limit, spent)| {
+                (
+                    format!("今天最多 {limit}，已用 {spent}。"),
+                    format!("You have used {spent} of today's {limit} limit. "),
+                )
+            })
+            .unwrap_or_default();
+        return LocalizedCopy {
+            title_zh: format!("{zh_name} 的按量继续快到今日上限"),
+            title_en: format!("Pay-as-you-go for {en_name} is near today's limit"),
+            zh: format!(
+                "{zh}到上限后，每日额度用完或 Share 停服时，新请求会失败。可以提前提高上限。"
+            ),
+            en: format!(
+                "{en}Once you reach it, new requests fail while your daily quota is used up or the Share is down. You can raise the limit now."
+            ),
+        };
     }
-    n.row("密钥名称 / API key", display(p, "label"));
+    let (zh, en) = limit
+        .map(|limit| {
+            (
+                format!("今天最多 {limit}，已用完。"),
+                format!("You have reached today's {limit} limit. "),
+            )
+        })
+        .unwrap_or_default();
+    let (wait_zh, wait_en) = p["resetsAtMs"]
+        .as_i64()
+        .and_then(DateTime::from_timestamp_millis)
+        .map(|at| {
+            let at = at.format("%Y-%m-%d %H:%M UTC");
+            (
+                format!("，也可以等 {at} 重置"),
+                format!(", or wait for the reset at {at}"),
+            )
+        })
+        .unwrap_or_default();
+    LocalizedCopy {
+        title_zh: format!("{zh_name} 的按量继续已到今日上限"),
+        title_en: format!("Pay-as-you-go for {en_name} hit today's limit"),
+        zh: format!("{zh}每日额度用完或 Share 停服时，新请求会失败。提高上限马上恢复{wait_zh}。"),
+        en: format!(
+            "{en}New requests fail while your daily quota is used up or the Share is down. Raise the limit to resume now{wait_en}."
+        ),
+    }
+}
+
+fn key_limit(n: &mut Notice, event: &str, p: &Value) -> &'static str {
+    let (reset_label, action) = if let Some(copy) = super::localized_copy(event, p) {
+        n.localized(copy);
+        n.row("名称 / Share", overflow_share(p));
+        ("上限重置 / Limit resets", "调整上限 / Change limit")
+    } else {
+        if event == "token_key_limit_low" {
+            n.body("这个 API Key 已用到额度的 80% 或以上。用完后新请求会被拒绝，可以提前提高额度。",
+                "This API key has used at least 80% of its limit. Raise it before it runs out to keep requests running.");
+        } else {
+            n.body("这个 API Key 的额度已用完，新请求正在被拒绝。提高额度可马上恢复。会定期重置的 Key 也可以等额度重置。",
+                "This API key has reached its limit. New requests are being refused. Raise the limit to resume now or wait for the next reset if the key has one.");
+        }
+        n.row("密钥名称 / API key", display(p, "label"));
+        ("恢复请求 / Requests resume", "查看密钥 / Review key")
+    };
     n.row("额度 / Limit", units(p, "limitUnits"));
     n.row("已用 / Used", units(p, "spentUnits"));
     let period = match email::field(p, "limitPeriod") {
@@ -514,7 +581,8 @@ fn key_limit(n: &mut Notice, event: &str, p: &Value) {
         _ => None,
     };
     n.row("额度周期 / Limit period", period.map(str::to_owned));
-    n.row("恢复请求 / Requests resume", reset(p));
+    n.row(reset_label, reset(p));
+    action
 }
 
 pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
@@ -599,10 +667,7 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             balance(&mut n, event, p);
             "去充值 / Top up"
         }
-        "token_key_limit_low" | "token_key_limit_used" => {
-            key_limit(&mut n, event, p);
-            "查看密钥 / Review key"
-        }
+        "token_key_limit_low" | "token_key_limit_used" => key_limit(&mut n, event, p),
         "share_daily_quota_low" | "share_daily_quota_used" => {
             quota(&mut n, item);
             "查看额度 / Review quota"

@@ -196,6 +196,23 @@ test("price notices open the price cap or the matching subscription", () => {
   }
 });
 
+test("only subscription limit notices use the Router copy and open pay-as-you-go", () => {
+  for (const eventKind of ["token_key_limit_low", "token_key_limit_used"]) {
+    const entry = { ...item, category: "service" as const, eventKind, objectKind: "token_key", objectId: "k/1",
+      payload: { label: "Share night-pro", limitUnits: "43200000" } };
+    assert.equal(notificationHref(entry), "/token-market/?view=keys&edit=k%2F1");
+    assert.equal(localizedNotice(entry, "zh-CN"), null);
+    assert.equal(localizedNotice(entry, "en"), null);
+
+    const payload = { ...entry.payload, subscriptionId: "sub/1", titleZh: "按量继续", title: "Pay-as-you-go",
+      summaryZh: "今天最多 $5。", summaryEn: "Today's limit is $5." };
+    const subscription = { ...entry, payload };
+    assert.equal(notificationHref(subscription), "/share-market/?view=mine&daily=sub%2F1&adjust=overflow");
+    assert.deepEqual(localizedNotice(subscription, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(subscription, "en"), { title: payload.title, summary: payload.summaryEn });
+  }
+});
+
 test("daily groups use the same localized copy as delivery and open the whole list", () => {
   const payload = { items: [{ share: "one" }, { share: "two" }], role: "buyer",
     titleZh: "两项通知", title: "Two updates", summaryZh: "甲、乙", summaryEn: "one, two" };

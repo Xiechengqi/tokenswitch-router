@@ -321,6 +321,28 @@ fn key_notice_tx(c: &Connection, id: &str, key: &KeyLimit, now: i64) -> Result<(
         KeyLevel::Low => "token_key_limit_low",
         KeyLevel::Used => "token_key_limit_used",
     };
+    let mut payload = json!({
+        "keyId": id,
+        "label": key.label,
+        "limitUnits": key.limit.to_string(),
+        "limitPeriod": key.period.name(),
+        "spentUnits": key.spent.to_string(),
+        "periodStart": key.period_start.to_string(),
+        "resetsAtMs": key.resets,
+    });
+    if let Some(sub) = overflow::subscription(c, id)? {
+        // Older labels can contain the subscription ID. Snapshot the current subdomain.
+        let share: Option<String> = c.query_row(
+            "SELECT trim(h.subdomain) FROM share_daily_subscriptions s JOIN shares h ON h.share_id=s.share_id
+             WHERE s.id=?1 AND trim(h.subdomain)<>'' AND instr(h.subdomain,'sds_')=0",
+            params![sub],
+            |r| r.get(0),
+        ).optional()?;
+        payload["subscriptionId"] = json!(sub);
+        if let Some(share) = share {
+            payload["share"] = json!(share);
+        }
+    }
     crate::market_notifications::enqueue_user_notification_tx(
         c,
         "buyer",
@@ -329,15 +351,7 @@ fn key_notice_tx(c: &Connection, id: &str, key: &KeyLimit, now: i64) -> Result<(
         "token_key",
         id,
         &format!("{kind}:{id}:{}:{}", key.period_start, key.limit),
-        json!({
-            "keyId": id,
-            "label": key.label,
-            "limitUnits": key.limit.to_string(),
-            "limitPeriod": key.period.name(),
-            "spentUnits": key.spent.to_string(),
-            "periodStart": key.period_start.to_string(),
-            "resetsAtMs": key.resets,
-        }),
+        payload,
         &time(now)?,
     )
 }

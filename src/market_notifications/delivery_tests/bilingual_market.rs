@@ -220,6 +220,115 @@ fn market_events_share_bilingual_content_including_old_snapshots() {
 }
 
 #[test]
+fn overflow_limits_match_the_bell_in_both_languages_and_open_the_subscription() {
+    for event in ["token_key_limit_low", "token_key_limit_used"] {
+        let low = event == "token_key_limit_low";
+        let mut p = json!({
+            "subscriptionId":"sub/1","share":"night-pro","label":"Share sds_old","keyId":"k",
+            "limitPeriod":"day","limitUnits":"43200000","spentUnits":if low { "35424000" } else { "43200000" },
+            "resetsAtMs":1798588800000_i64,
+        });
+        let bell = localized_copy(event, &p).unwrap();
+        if low {
+            assert_eq!(bell.title_zh, "night-pro 的按量继续快到今日上限");
+            assert_eq!(
+                bell.title_en,
+                "Pay-as-you-go for night-pro is near today's limit"
+            );
+            assert!(bell.zh.starts_with("今天最多 $5，已用 $4.10。到上限后，"));
+            assert!(
+                bell.en
+                    .starts_with("You have used $4.10 of today's $5 limit. Once you reach it,")
+            );
+        } else {
+            assert_eq!(bell.title_zh, "night-pro 的按量继续已到今日上限");
+            assert_eq!(
+                bell.title_en,
+                "Pay-as-you-go for night-pro hit today's limit"
+            );
+            assert!(
+                bell.zh.contains("今天最多 $5，已用完。")
+                    && bell.zh.contains("等 2026-12-30 00:00 UTC 重置")
+            );
+            assert!(
+                bell.en.contains("today's $5 limit")
+                    && bell.en.contains("reset at 2026-12-30 00:00 UTC")
+            );
+        }
+        assert!(
+            bell.zh
+                .contains("每日额度用完或 Share 停服时，新请求会失败。")
+        );
+        assert!(
+            bell.en
+                .contains("while your daily quota is used up or the Share is down")
+        );
+        let i = item(event, p.clone());
+        assert_eq!(purpose(&i), Some("token_key_notice"));
+        assert!(!kind(event).unwrap().mandatory);
+        let text = check(event, p.clone());
+        assert!(text.starts_with(&format!("{} / {}", bell.title_zh, bell.title_en)));
+        assert!(text.contains(&format!("{}\n\n{}", bell.zh, bell.en)));
+        assert!(
+            text.contains("名称 / Share: night-pro") && text.contains("上限重置 / Limit resets")
+        );
+        assert!(text.contains("调整上限 / Change limit\nhttps://router.example/share-market/?view=mine&daily=sub%2F1&adjust=overflow"));
+        let (subject, html, mail) = render_email(&i, ROOT);
+        for output in [subject, html, mail, text] {
+            for bad in [
+                "API Key",
+                "API key",
+                "密钥",
+                "sds_",
+                "恢复请求",
+                "正在被拒绝",
+                "being refused",
+            ] {
+                assert!(!output.contains(bad));
+            }
+        }
+        p.as_object_mut().unwrap().remove("share");
+        p.as_object_mut().unwrap().remove("resetsAtMs");
+        let fallback = check(event, p);
+        assert!(
+            fallback.starts_with("Share 的按量继续")
+                && fallback.contains("Pay-as-you-go for your Share")
+        );
+        assert!(
+            !fallback.contains("sds_") && !fallback.contains("重置") && !fallback.contains("reset")
+        );
+    }
+}
+
+#[test]
+fn personal_and_legacy_limits_keep_the_key_copy_and_destination() {
+    let p = json!({"keyId":"k/1","label":"Share night-pro","limitPeriod":"day","resetsAtMs":1798588800000_i64});
+    for (event, title, body) in [
+        (
+            "token_key_limit_low",
+            "API Key 额度快用完 / API key limit is almost reached",
+            "This API key has used at least 80% of its limit.",
+        ),
+        (
+            "token_key_limit_used",
+            "API Key 额度已用完 / API key limit is reached",
+            "This API key has reached its limit.",
+        ),
+    ] {
+        assert!(localized_copy(event, &p).is_none());
+        let text = check(event, p.clone());
+        assert!(text.starts_with(title) && text.contains(body));
+        assert!(
+            text.contains("密钥名称 / API key: Share night-pro")
+                && text.contains("恢复请求 / Requests resume")
+        );
+        assert!(text.contains(
+            "查看密钥 / Review key\nhttps://router.example/token-market/?view=keys&edit=k%2F1"
+        ));
+    }
+}
+
+#[test]
 fn access_and_stock_notices_show_only_the_intended_facts_and_open_the_market() {
     for (kind, path) in [
         ("share", "/share-market/"),

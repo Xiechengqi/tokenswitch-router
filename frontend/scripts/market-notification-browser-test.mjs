@@ -358,10 +358,15 @@ try {
     summaryZh: "请在 2027-01-01 12:00 UTC 前减免补偿或申请站长裁决。逾期未回复，剩余补偿自动免除。",
     summaryEn: "By 2027-01-01 12:00 UTC, reduce or waive the exit fee, or ask the site owner to decide. Otherwise the remaining fee is waived.",
   }), objectKind: "client_termination", objectId: "term-2", readAt: at };
+  const overflowLimit = { ...notice("market:overflow", "service", "token_key_limit_used", {
+    subscriptionId: "sub/1", share: offer.shareName, label: "Share sds_old", limitUnits: "43200000",
+    title: `Pay-as-you-go for ${offer.shareName} hit today's limit`,
+    summaryEn: "You have reached today's $5 limit. New requests fail while your daily quota is used up or the Share is down. Raise the limit to resume now, or wait for the reset at 2026-12-30 00:00 UTC.",
+  }), objectKind: "token_key", objectId: "k", readAt: at };
   let gone = false, details, above;
   await inbox.route("**/v1/**", async route => {
     const path = new URL(route.request().url()).pathname;
-    if (path === "/v1/notifications") return json(route, { items: [sale, clientSettlement, clientClaim], unread: 0 });
+    if (path === "/v1/notifications") return json(route, { items: [sale, clientSettlement, clientClaim, overflowLimit], unread: 0 });
     if (path === "/v1/market-maintenance/clients") return json(route, { items: [] });
     if (path.startsWith("/v1/share-market/me/")) return json(route, { listings: [], subscriptions: [] });
     if (!path.startsWith("/v1/share-daily/")) return route.fallback();
@@ -403,6 +408,12 @@ try {
     await claimEntry.getByText("By 2027-01-01 12:00 UTC", { exact: false }).waitFor();
     assert.doesNotMatch(await claimEntry.innerText(), /\$0\.00|PRIVATE/);
     assert.ok(await claimEntry.evaluate(el => el.scrollWidth <= el.clientWidth));
+    const limitEntry = center.locator("li").filter({ hasText: overflowLimit.payload.title });
+    await limitEntry.getByText(overflowLimit.payload.title, { exact: true }).waitFor();
+    await limitEntry.getByText(overflowLimit.payload.summaryEn, { exact: true }).waitFor();
+    assert.equal(await limitEntry.getByRole("link").getAttribute("href"), "/share-market/?view=mine&daily=sub%2F1&adjust=overflow");
+    assert.doesNotMatch(await limitEntry.innerText(), /sds_|API key|\$5\.00/i);
+    assert.ok(await limitEntry.evaluate(el => el.scrollWidth <= el.clientWidth));
     await noOverflow();
     await entry.getByRole("link").click();
     await inbox.waitForURL(listing + "&buyer=sub-9");

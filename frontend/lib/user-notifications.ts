@@ -164,8 +164,10 @@ export function localizedNotice(item: UserNotification, locale: string) {
   }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (eventKind === "topup_reversed" && !payload.titleZh) return null;
+  const overflowLimit = (eventKind === "token_key_limit_low" || eventKind === "token_key_limit_used")
+    && typeof payload.subscriptionId === "string" && payload.subscriptionId;
   // A renewal asked for before the custom source check ran out names its deadline.
-  if (category !== "system" && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
+  if (category !== "system" && !overflowLimit && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
     && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
     "client_lease_expiring", "client_termination_settled", "client_termination_claim", "renewal_upcoming_shortfall",
@@ -342,14 +344,14 @@ export function notificationHref(item: UserNotification): string {
     return item.payload.shareKey === true ? "/account/security/#api-token-title" : "/account/security/#secret-protection";
   }
   if (item.eventKind === "token_offer_changed" || item.eventKind === "token_source_expiring") return "/token-market/?view=selling";
-  if (item.objectKind === "token_price") {
-    if (item.payload.official) return "/token-market/";
+  if (item.objectKind === "token_price" || item.objectKind === "token_key") {
+    const price = item.objectKind === "token_price";
+    if (price && item.payload.official) return "/token-market/";
     const sub = item.payload.subscriptionId;
     return typeof sub === "string" && sub
       ? `${shareDailyHref("mine", sub)}&adjust=overflow`
-      : `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}&focus=price`;
+      : `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}${price ? "&focus=price" : ""}`;
   }
-  if (item.objectKind === "token_key") return `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}`;
   if (item.objectKind === "token_listing") return `/token-market/?view=selling&share=${encodeURIComponent(item.objectId)}`;
   if (item.objectKind === "token_source_request") {
     const share = typeof item.payload.shareId === "string" ? item.payload.shareId : "";

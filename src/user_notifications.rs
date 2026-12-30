@@ -307,6 +307,8 @@ fn feed_tx(
                     | "share_daily_claim"
                     | "token_price_blocked"
                     | "token_price_up"
+                    | "token_key_limit_low"
+                    | "token_key_limit_used"
                     | "token_offer_changed"
                     | "token_source_expiring"
                     | "secret_exposed"

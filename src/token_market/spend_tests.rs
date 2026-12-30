@@ -307,6 +307,87 @@ fn key_crossing_low_in_one_step_sends_only_used() {
     assert_eq!(count(&c, "token_key_limit_used"), 1);
 }
 
+fn key_payload(c: &Connection, event: &str) -> Value {
+    let raw: String = c.query_row(
+        "SELECT payload_json FROM market_notification_outbox WHERE event_kind=?1 ORDER BY rowid DESC LIMIT 1",
+        params![event], |r| r.get(0),
+    ).unwrap();
+    decode(&raw).unwrap()
+}
+
+#[test]
+fn overflow_limit_notices_use_the_subdomain_and_dedupe_per_daily_limit() {
+    let c = memory(1_000);
+    key(&c, "k", units(5), "day");
+    c.execute_batch(
+        "UPDATE token_market_keys SET label='Share sds_old' WHERE id='k';
+         INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,subdomain,app_type,
+           token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at)
+         VALUES('sh','pool','client','Private','night-pro','codex',-1,0,0,'active','2026-01-01','2028-01-01','2026-01-01');
+         INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+           app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+         VALUES('o','sh','client','seller','seller@example.test','codex','codex_oauth',10,10,50,'active',1,1);
+         INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+           buyer_email,provider_user_id,entitlement_id,status,created_ms,updated_ms,overflow_key_id)
+         VALUES('sub','paid','o','sh','client','b','buyer@example.org','seller','e','active',1,1,'k');",
+    ).unwrap();
+    audit(
+        &c,
+        "b",
+        "share_daily_overflow",
+        "k",
+        json!({"subscriptionId":"sub"}),
+        T,
+    )
+    .unwrap();
+    let scan = || scan_tx(&c, 0, vec![("b".into(), "k".into())], T).unwrap();
+    for (event, added) in [("token_key_limit_low", 4), ("token_key_limit_used", 1)] {
+        daily(&c, "key", "k", T / DAY, units(added));
+        scan();
+        scan();
+        assert_eq!(count(&c, event), 1);
+        let p = key_payload(&c, event);
+        assert_eq!(p["subscriptionId"], "sub");
+        assert_eq!(p["share"], "night-pro");
+        assert_eq!(p["limitUnits"], units(5).to_string());
+    }
+    c.execute("UPDATE shares SET subdomain='' WHERE share_id='sh'", [])
+        .unwrap();
+    c.execute(
+        "UPDATE token_market_keys SET limit_units=?1 WHERE id='k'",
+        params![units(6)],
+    )
+    .unwrap();
+    daily(&c, "key", "k", T / DAY, units(1));
+    scan();
+    scan();
+    assert_eq!(count(&c, "token_key_limit_used"), 2);
+    let p = key_payload(&c, "token_key_limit_used");
+    assert_eq!(p["limitUnits"], units(6).to_string());
+    assert_eq!(p["subscriptionId"], "sub");
+    assert!(p.get("share").is_none());
+}
+
+#[test]
+fn personal_key_limit_notices_keep_the_original_payload() {
+    let c = memory(1_000);
+    key(&c, "k", units(5), "day");
+    for (event, added, spent) in [
+        ("token_key_limit_low", 4, 4),
+        ("token_key_limit_used", 1, 5),
+    ] {
+        daily(&c, "key", "k", T / DAY, units(added));
+        scan_tx(&c, 0, vec![("b".into(), "k".into())], T).unwrap();
+        assert!(
+            key_payload(&c, event)
+                == json!({
+                    "keyId":"k","label":"Main","limitUnits":units(5).to_string(),"limitPeriod":"day",
+                    "spentUnits":units(spent).to_string(),"periodStart":(T/DAY).to_string(),"resetsAtMs":(T/DAY+1)*DAY,
+                })
+        );
+    }
+}
+
 #[test]
 fn hold_release_alone_does_not_reopen_balance_notices() {
     let c = memory(15);
