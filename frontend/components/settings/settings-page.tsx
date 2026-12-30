@@ -49,6 +49,7 @@ import { MarketPaymentChannelsPanel } from "@/components/settings/market-payment
 import { PerpayOwnerPanel } from "@/components/settings/perpay-owner-panel";
 import { BinancePayOwnerPanel } from "@/components/settings/binance-pay-owner-panel";
 import { usePersistentState } from "@/lib/use-persistent-state";
+import { supplierPriceShortcut } from "@/lib/supplier-model-prices";
 import {
   settingsCategoryDescription,
   settingsCategoryLabel,
@@ -268,7 +269,8 @@ function SettingsWorkspace() {
     if (!navigationReady || !snapshot || navigationResolved) return;
     const url = new URL(window.location.href);
     const panel = url.searchParams.get("panel");
-    const section = url.searchParams.get("section");
+    const section = url.searchParams.get("section")
+      ?? (!panel && supplierPriceShortcut(url.searchParams) ? "model_prices" : null);
     const legacy = section === LEGACY_WALLET_SECTION || (!section && panel === "market_finance");
     const { orderId } = financeDeskLocation(url.searchParams);
     // The old settings page consumed its panel selector but left the order ID in the address bar.

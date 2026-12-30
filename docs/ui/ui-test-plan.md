@@ -670,6 +670,12 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | X-24 | 承 X-23 | 点重新入队 | **无二次确认**,直接执行并刷新 |
 | X-37 | 承 X-23 | 观察状态 chip | sent=成功色,dead_letter=危险色,retry/blocked_config=警告色 |
 | X-38 | 承 X-23 | 观察收件人 | 邮箱已脱敏展示 |
+| X-48 | 管理员，中英文 | 首次进入市场与计费 → 模型价格，切到全部模型再刷新，随后打开 `/settings/?section=model_prices&supplier=codebuddy_oauth%40intl&status=unpriced` | 默认按供应商，全部模型保留全局价和资源价。刷新记住选择，直达链接优先选国际站及待定价，地址栏移除已用参数 |
+| X-49 | 两站有同名模型，含大量自动价和少量待定价 | 查看顺序、切换供应商与状态、搜索实际名和显示名、翻页 | 标签显示待定价数，有待定价的供应商在前。待定价行在前，各组按近 7 天请求数降序、同量按模型名。每页最多 25 行，换条件回第一页 |
+| X-50 | 待定价模型有建议 | 核对建议和输入、输出单价，点采用。再点编辑，搜索两个词，选另一个 LiteLLM 条目并保存 | 采用只发一次 PUT，初始版本为 null，仅修改对应站点。候选列出价格，选中预览五项，保存后展示锚定条目。锚定失效时提示沿用最后价格 |
+| X-51 | 已有定价，另一管理员同时修改 | 手动填价，试负数、七位小数、长时低于短时、全零和留空一小时价格。模拟 409，核对后再保存，再恢复自动 | 无效值不能保存，允许免费，空白可选项省略。409 后重读该供应商下的同名行，保留草稿且不自动重试。再提交带新版本，确认恢复后 DELETE 带当前版本。自动匹配可悬停查看条目 |
+| X-52 | 模拟未上报、列表过期、无记录、同名价格冲突、断网 | 分别选中对应供应商，观察提示并刷新 | 未上报提示升级 Client，过期显示上次获取时间。空结果独立显示，冲突说明每日额度按较高价算。加载、失败和重试状态可辨 |
+| X-53 | 手机 375px 和桌面，超长模型名 | 核对行布局、建议、编辑框及焦点 | 手机每行一张单列卡片，页宽不超过视口，仅标签区可横滚。桌面列对齐，名称相同时只显示一次。关闭按钮可见，字段焦点环完整 |
 
 ---
 
@@ -816,6 +822,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | `dashboard/client-subdomain-change-dialog.tsx` | D-09k~D-09o |
 | `share/share-page.tsx` | S-40~S-46 |
 | `settings/settings-page.tsx` | X-01~X-08, X-05a, X-07a~X-07f, X-25~X-28 |
+| `settings/model-prices-panel.tsx`、`settings/supplier-model-prices.tsx`、`settings/supplier-price-*.tsx`、`lib/supplier-model-prices.ts` | X-48~X-53 |
 | `settings/version-panel.tsx` | X-09~X-13, X-29, X-30, X-44, X-45 |
 | `settings/database-backup.tsx`、`settings/use-database-backup.ts`、`settings/rollback-status.tsx` | X-44, X-45 |
 | `settings/logs-panel.tsx` | X-14~X-18, X-31, X-32 |
@@ -847,6 +854,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | 域 | 代表 API 函数 | 覆盖用例 |
 |---|---|---|
 | 业务库备份 | `getDatabaseBackup`、`startDatabaseBackup`、异地备份设置与公钥 | X-44, X-45, X-46, X-47 |
+| 供应商模型价格 | `getSupplierModelPrices`、`searchPriceEntries`、`changeSupplierModelPrice` | X-48~X-53 |
 | Admin(设置/版本/日志/公告/地图/通知) | `getSettings*`、`saveSettings`、`getAlertingChannels`、`test*NotificationChannel` | X-02~X-08, X-10~X-13, X-17, X-19~X-24, X-39, X-43 |
 | 在线 Client 挂售与报价（`/v1/client-market/online/`） | `listings`、`installations/:id/preflight`、`installations/:id/verify-provider`、`installations/:id/listing`、`installations/:id/quote`、`quotes/:id/commit` | H-01~H-04、H-20~H-22、H-26、Q-01~Q-04 |
 | Client 租用生命周期 | `online/leases`、`online/leases/:id/upgrade`、`online/leases/:id/end`、`online/seller-inventory`、`me/rentals` | H-02、H-03、H-31、H-32、H-40、R-01、R-12、R-20、R-21、R-32 |
