@@ -999,16 +999,18 @@ impl Remote {
         Ok(files)
     }
 
-    async fn probe(&mut self, id: Uuid, size: u64, limit: u64) -> Result<(usize, u64)> {
+    async fn probe(
+        &mut self,
+        id: Uuid,
+        size: u64,
+        settings: &Settings,
+        now: i64,
+    ) -> Result<(usize, u64)> {
         let mut files = self.owned(id, true).await?;
         let sample = b"router";
-        let totals = totals(&files);
-        // Even the test file needs space. Never prune finished backups during setup.
-        let plan = if totals.1.saturating_add(sample.len() as u64) > limit {
-            Err(Reason::LimitTooSmall)
-        } else {
-            Ok(leftovers(&files, id))
-        };
+        // Check the upload quota, but only reclaim our temps during setup.
+        // The sample needs disk space without counting against the backup quota.
+        let plan = deletions(&files, Some(size), settings, id, now).map(|_| leftovers(&files, id));
         self.reserve(&mut files, id, size.max(sample.len() as u64), plan)
             .await?;
         let tmp = format!("{}{}.zst", prefix(id), Uuid::new_v4());
@@ -1016,7 +1018,7 @@ impl Remote {
         self.small(&tmp, sample).await?;
         self.rename(&tmp, &renamed).await?;
         self.remove(&renamed).await?;
-        Ok(totals)
+        Ok(totals(&files))
     }
 }
 
@@ -1332,7 +1334,7 @@ impl Backups {
             .into_iter()
             .find(|e| e.at <= now)
             .map_or(0, |e| e.bytes);
-        let (count, bytes) = remote.probe(saved.id, size, s.limit_gb * GB).await?;
+        let (count, bytes) = remote.probe(saved.id, size, &s, now).await?;
         if !saved.enabled
             || !saved
                 .settings

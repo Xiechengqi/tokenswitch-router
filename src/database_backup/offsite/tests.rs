@@ -908,6 +908,44 @@ async fn space_credits_only_owned_temps_and_quota_deletions_before_upload() {
 }
 
 #[tokio::test]
+async fn lowering_the_limit_keeps_all_backups_until_the_next_upload() {
+    let (_dir, c) = fixture();
+    let b = Backups::new(&c, 0);
+    let (m, mut s) = Machine::start().await;
+    s.limit_gb = 2;
+    enable(&b, &s).await;
+    let root = m.path(&s.directory);
+    for i in 1..=5 {
+        fs::write(root.join(daily(i)), b"old").unwrap();
+    }
+    // The latest backup and the incoming four bytes exactly fill the new quota.
+    m.sizes.lock().unwrap().insert(daily(5), GB - 4);
+    publish(&b, 6, b"next");
+    s.limit_gb = 1;
+
+    // The six-byte probe still needs disk space without reclaiming finished files.
+    m.free.store(GB + 5, Ordering::SeqCst);
+    assert_eq!(configure(&b, &s, None).await.unwrap_err(), Reason::NoSpace);
+    m.free.store(GB + 6, Ordering::SeqCst);
+    assert!(matches!(configure(&b, &s, None).await, Ok(Reply::Ok)));
+    let saved = b.offsite_view();
+    assert_eq!(saved.settings.unwrap().limit_gb, 1);
+    assert_eq!((saved.progress.count, saved.progress.bytes), (5, GB + 8));
+    for i in 1..=5 {
+        assert_eq!(fs::read(root.join(daily(i))).unwrap(), b"old");
+    }
+
+    assert!(b.upload_once(|| 101, LIMITS).await);
+    let progress = b.offsite_view().progress;
+    assert_eq!((progress.count, progress.bytes), (2, GB));
+    for i in 1..=4 {
+        assert!(!root.join(daily(i)).exists());
+    }
+    assert_eq!(fs::read(root.join(daily(5))).unwrap(), b"old");
+    assert_eq!(fs::read(root.join(daily(6))).unwrap(), b"next");
+}
+
+#[tokio::test]
 async fn saving_a_higher_limit_clears_failure_and_wakes_an_immediate_retry() {
     let (_dir, c) = fixture();
     let b = Backups::new(&c, 0);
@@ -918,8 +956,9 @@ async fn saving_a_higher_limit_clears_failure_and_wakes_an_immediate_retry() {
         .unwrap();
     publish(&b, 1, b"first");
     assert!(b.upload_once(|| 101, LIMITS).await);
-    m.sizes.lock().unwrap().insert(daily(1), GB);
-    publish(&b, 2, b"second");
+    // The sample would fit, but the actual next backup is one byte too large.
+    m.sizes.lock().unwrap().insert(daily(1), GB - 6);
+    publish(&b, 2, b"another");
     assert!(!b.upload_once(|| 102, LIMITS).await);
     assert_eq!(
         configure(&b, &s, None).await.unwrap_err(),
@@ -944,7 +983,7 @@ async fn saving_a_higher_limit_clears_failure_and_wakes_an_immediate_retry() {
     assert!(b.upload_once(|| 104, LIMITS).await);
     assert_eq!(
         fs::read(m.path(&s.directory).join(daily(2))).unwrap(),
-        b"second"
+        b"another"
     );
 }
 

@@ -88,8 +88,8 @@ export default function OffsiteDialog({ data, onClose }: { data: OffsiteBackup; 
       <Modal.Container placement="center">
         <Modal.Dialog className="light w-[min(560px,calc(100vw-2rem))] min-w-0 max-w-none bg-white text-slate-900">
           <Modal.CloseTrigger isDisabled={busy} />
-          <Modal.Header><Modal.Heading>{t("version.offsite.title")}</Modal.Heading></Modal.Header>
           <form className="flex min-h-0 min-w-0 flex-col" onSubmit={event => { event.preventDefault(); void submit(false); }}>
+            <Modal.Header><Modal.Heading>{t("version.offsite.title")}</Modal.Heading></Modal.Header>
             <Modal.Body className="grid max-h-[62dvh] min-w-0 grid-cols-1 gap-4 overflow-y-auto text-sm">
               <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
                 {fields.map(([field, max]) => {
