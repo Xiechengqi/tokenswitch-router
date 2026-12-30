@@ -124,6 +124,249 @@ fn client_termination_claim_notices_are_actionable_private_and_have_a_delivery_p
 }
 
 #[test]
+fn client_termination_seller_copy_covers_every_reason_and_only_positive_money() {
+    let reasons = [
+        (
+            "voluntary",
+            "租客主动退租。",
+            "The renter ended the rental.",
+        ),
+        (
+            "provider_issue",
+            "租客因服务问题退租。",
+            "The renter left over a service issue.",
+        ),
+        (
+            "platform_issue",
+            "租客因服务问题退租。",
+            "The renter left over a service issue.",
+        ),
+        (
+            "provider_reclaim",
+            "你收回了机器。",
+            "You reclaimed the machine.",
+        ),
+        ("trial_completed", "试用已结束。", "The trial ended."),
+        (
+            "workspace_expired",
+            "租约到期，没有续租。",
+            "The rental expired without renewal.",
+        ),
+        (
+            "insufficient_funds",
+            "租客余额不足，扣款失败。",
+            "The renter's balance was too low for the charge.",
+        ),
+        (
+            "client_price_unconfirmed",
+            "租客没有同意新价格，租约到期结束。",
+            "The renter did not accept the new price, so the rental ended.",
+        ),
+        (
+            "client_price_increase",
+            "你提出涨价后，租客退租，免补偿。",
+            "The renter left after your price increase. No exit fee applies.",
+        ),
+        (
+            "client_unreachable",
+            "机器一直连不上，租约已结束。",
+            "The rental ended because the machine stayed offline.",
+        ),
+        (
+            "client_outage",
+            "机器中断，租客免补偿退租。",
+            "The renter left after an outage. No exit fee applies.",
+        ),
+        (
+            "client_country_changed",
+            "出口国家变了，租客免补偿退租。",
+            "The renter left after the country changed. No exit fee applies.",
+        ),
+        (
+            "client_ai_blocked",
+            "机器连续 48 小时连不上模型服务，租客免补偿退租。",
+            "The renter left after 48 hours without access to an AI service. No exit fee applies.",
+        ),
+        ("unknown", "租约已结束。", "The rental ended."),
+    ];
+    for (reason, zh, en) in reasons {
+        let p = json!({"role":"provider","reason":reason,"clientReference":"machine-1",
+            "amountUnits":"0","walletReturnUnits":"0","compensationUnits":"0","heldUnits":"0"});
+        let copy = localized_copy("client_termination_settled", &p).unwrap();
+        assert_eq!(copy.title_zh, "machine-1 的租约已结束");
+        assert_eq!(copy.title_en, "Rental of machine-1 has ended");
+        assert_eq!((copy.zh.as_str(), copy.en.as_str()), (zh, en), "{reason}");
+        assert!(!copy.zh.contains("$0.00") && !copy.en.contains("$0.00"));
+    }
+    let p = json!({"role":"provider","clientReference":"machine-1","walletReturnUnits":"0","compensationUnits":"0"});
+    let copy = localized_copy("client_termination_settled", &p).unwrap();
+    assert_eq!(
+        (copy.zh.as_str(), copy.en.as_str()),
+        ("租约已结束。", "The rental ended.")
+    );
+
+    for reason in ["provider_issue", "platform_issue"] {
+        let p = json!({"role":"provider","reason":reason,"clientReference":"machine-1",
+            "walletReturnUnits":"0","compensationUnits":"7776000","heldUnits":"0"});
+        let copy = localized_copy("client_termination_settled", &p).unwrap();
+        assert!(copy.zh.starts_with("租客因服务问题退租。申诉已处理。"));
+        assert!(
+            copy.en
+                .starts_with("The renter left over a service issue. The claim is closed.")
+        );
+    }
+
+    // A claim that was decided or timed out must say when no fee is left.
+    for (compensation, zh, en) in [
+        (
+            "0",
+            "租客主动退租。申诉已处理。这次退租没有补偿。已退给租客 $8.10。",
+            "The renter ended the rental. The claim is closed. You do not receive an exit fee. The renter received a refund of $8.10.",
+        ),
+        (
+            "7776000",
+            "租客主动退租。申诉已处理。退租补偿 $0.90，结算 7 天后自动转入钱包，不收服务费。已退给租客 $8.10。",
+            "The renter ended the rental. The claim is closed. You receive an exit fee of $0.90. It goes to your wallet automatically 7 days after settlement, with no service fee. The renter received a refund of $8.10.",
+        ),
+    ] {
+        let p = json!({"role":"provider","reason":"voluntary","clientReference":"machine-1","disputeUsed":true,
+            "walletReturnUnits":"69984000","compensationUnits":compensation,"heldUnits":"0"});
+        let copy = localized_copy("client_termination_settled", &p).unwrap();
+        assert_eq!(copy.title_zh, "machine-1 的退租申诉已处理");
+        assert_eq!(copy.title_en, "Exit fee claim for machine-1 is closed");
+        assert_eq!((copy.zh.as_str(), copy.en.as_str()), (zh, en));
+    }
+
+    for (wallet, compensation, held, zh, en) in [
+        (
+            "0",
+            "7776000",
+            "0",
+            "租客主动退租。退租补偿 $0.90，结算 7 天后自动转入钱包，不收服务费。",
+            "The renter ended the rental. You receive an exit fee of $0.90. It goes to your wallet automatically 7 days after settlement, with no service fee.",
+        ),
+        (
+            "69984000",
+            "0",
+            "0",
+            "租客主动退租。已退给租客 $8.10。",
+            "The renter ended the rental. The renter received a refund of $8.10.",
+        ),
+        (
+            "0",
+            "0",
+            "0",
+            "租客主动退租。",
+            "The renter ended the rental.",
+        ),
+        (
+            "69984000",
+            "7776000",
+            "10800000",
+            "租客主动退租。退租补偿 $0.90，结算 7 天后自动转入钱包，不收服务费。已退给租客 $8.10。有争议的 $1.25 暂时冻结。",
+            "The renter ended the rental. You receive an exit fee of $0.90. It goes to your wallet automatically 7 days after settlement, with no service fee. The renter received a refund of $8.10. The disputed $1.25 is on hold.",
+        ),
+    ] {
+        let p = json!({"role":"provider","reason":"voluntary","clientReference":"machine-1",
+            "amountUnits":"0","walletReturnUnits":wallet,"compensationUnits":compensation,"heldUnits":held});
+        let copy = localized_copy("client_termination_settled", &p).unwrap();
+        assert_eq!((copy.zh.as_str(), copy.en.as_str()), (zh, en));
+        let i = item("client_termination_settled", p);
+        for output in [
+            render_email(&i, "https://router.example").2,
+            render(&i, "https://router.example").1,
+        ] {
+            assert!(!output.contains("$0.00"), "{output}");
+        }
+    }
+}
+
+#[test]
+fn client_termination_seller_email_mentions_delay_or_freeze_only_with_matching_money() {
+    let base = json!({"role":"provider","reason":"voluntary","terminationId":"t","clientReference":"machine-1",
+        "amountUnits":"0","walletReturnUnits":"0","compensationUnits":"0","heldUnits":"0"});
+    let text = render_email(
+        &item("client_termination_settled", base.clone()),
+        "https://router.example",
+    )
+    .2;
+    for bad in ["7 天", "7 days", "冻结", "on hold", "$0.00"] {
+        assert!(!text.contains(bad), "{bad}: {text}");
+    }
+
+    let mut refund = base.clone();
+    refund["walletReturnUnits"] = json!("69984000");
+    let text = render_email(
+        &item("client_termination_settled", refund),
+        "https://router.example",
+    )
+    .2;
+    assert!(text.contains("$8.10") && !text.contains("7 天") && !text.contains("7 days"));
+
+    let mut compensation = base;
+    compensation["compensationUnits"] = json!("7776000");
+    let text = render_email(
+        &item("client_termination_settled", compensation),
+        "https://router.example",
+    )
+    .2;
+    assert!(text.contains("$0.90") && text.contains("7 天") && text.contains("7 days"));
+    assert!(!text.contains("$0.00"));
+}
+
+#[test]
+fn client_termination_claim_copy_names_the_machine_deadline_and_omits_private_text() {
+    for role in ["provider", "buyer"] {
+        for action in ["opened", "responded"] {
+            let p = json!({"role":role,"action":action,"clientReference":"machine-1",
+                "responseDeadline":"2027-01-01T12:00:00Z","claim":"PRIVATE_CLAIM","note":"PRIVATE_NOTE"});
+            let copy = localized_copy("client_termination_claim", &p).unwrap();
+            assert!(
+                copy.title_zh.contains("machine-1"),
+                "{} {role} {action}",
+                copy.title_zh
+            );
+            assert!(
+                copy.title_en.contains("machine-1"),
+                "{} {role} {action}",
+                copy.title_en
+            );
+            let all = format!("{}{}{}{}", copy.title_zh, copy.title_en, copy.zh, copy.en);
+            assert!(!all.contains("PRIVATE_CLAIM") && !all.contains("PRIVATE_NOTE"));
+            if role == "provider" && action == "opened" {
+                assert!(
+                    copy.zh
+                        .contains("请在 2027-01-01 12:00 UTC 前减免补偿或申请站长裁决。")
+                );
+                assert!(copy.zh.contains("逾期未回复，剩余补偿自动免除。"));
+                assert!(copy.en.contains("By 2027-01-01 12:00 UTC, reduce or waive the exit fee, or ask the site owner to decide."));
+            }
+        }
+    }
+}
+
+#[test]
+fn client_termination_legacy_buyer_and_unsafe_labels_use_safe_copy() {
+    let p = json!({"role":"buyer","reason":"voluntary","clientReference":"old-machine",
+        "amountUnits":"0","walletReturnUnits":"0","compensationUnits":"0"});
+    let copy = localized_copy("client_termination_settled", &p).unwrap();
+    assert!(copy.zh.starts_with("old-machine · 你已退租。"));
+    assert!(copy.en.starts_with("old-machine · You ended the rental."));
+    for bad in ["数据", "workspace data", "deletion", "$0.00"] {
+        assert!(!copy.zh.contains(bad) && !copy.en.contains(bad), "{bad}");
+    }
+
+    let long = "x".repeat(321);
+    for bad in ["bad\nname", "bad\ttail", "   ", long.as_str()] {
+        let p = json!({"role":"provider","reason":"voluntary","clientReference":bad,
+            "walletReturnUnits":"0","compensationUnits":"0"});
+        let copy = localized_copy("client_termination_settled", &p).unwrap();
+        assert_eq!(copy.title_zh, "Client 租约已结束");
+        assert_eq!(copy.title_en, "Client rental has ended");
+    }
+}
+
+#[test]
 fn client_termination_emails_link_to_the_exact_case_without_private_text_or_untrusted_urls() {
     for role in ["buyer", "provider", "handler"] {
         for kind in ["client_termination_claim", "client_termination_settled"] {

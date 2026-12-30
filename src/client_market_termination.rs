@@ -1091,7 +1091,8 @@ fn notify_tx(conn: &Connection, t: &Termination, stage: &str, at: &str) -> Resul
         let mut payload = json!({"terminationId":t.id,"role":role,"status":t.status,"reason":t.reason,
             "amountUnits":if role=="buyer" {t.returned_units} else {t.compensation_units}.to_string(),
             "heldUnits":t.held_units.to_string(),"recordedAt":at,"clientReference":t.client_subdomain.as_deref().unwrap_or(&t.installation_id),
-            "walletReturnUnits":t.returned_units.to_string(),"compensationUnits":t.compensation_units.to_string()});
+            "walletReturnUnits":t.returned_units.to_string(),"compensationUnits":t.compensation_units.to_string(),
+            "disputeUsed":t.dispute_used});
         if role == "buyer" {
             payload["leaseId"] = json!(t.installation_id);
             payload["deleted"] = json!(deleted);

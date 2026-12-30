@@ -324,6 +324,22 @@ fn unanswered_claims_waive_exact_remaining_compensation_at_72_hours_once() {
             1
         );
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM market_notification_outbox WHERE event_kind='client_termination_settled'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        // The seller learns that the unanswered claim left no fee.
+        let raw: String = conn
+            .query_row(
+                "SELECT payload_json FROM market_notification_outbox
+                 WHERE event_kind='client_termination_settled' AND audience='provider'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let copy = crate::market_notifications::localized_copy(
+            "client_termination_settled",
+            &serde_json::from_str(&raw).unwrap(),
+        )
+        .unwrap();
+        assert!(copy.title_zh.ends_with("的退租申诉已处理"));
+        assert!(copy.zh.contains("申诉已处理。这次退租没有补偿。"));
         assert!(
             withdraw_tx(
                 &conn,
