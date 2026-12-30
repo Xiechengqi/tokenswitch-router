@@ -1,6 +1,6 @@
 "use client";
 import * as React from "react";
-import { priceBadge } from "./pricing";
+import { outputCost, priceBadge, rate } from "./pricing";
 import { ApiError } from "@/lib/api";
 import { roundWalletUnits } from "@/lib/market-wallet-money";
 import { Alert, Button } from "@heroui/react";
@@ -701,7 +701,11 @@ export function Details({
         ]
       : []),
     ...(o.ceilingPpm ? [[w("本单最高价格", "Order price cap"), priceBadge(o.ceilingPpm, w)]] : []),
-    ...(o.lowestPpm && o.lowestPpm < o.price.coefficientPpm
+    ...(o.lowestCost != null
+      ? BigInt(o.lowestCost) < outputCost(o.price)
+        ? [[w("输出单价（每百万 Token）", "Output per 1M tokens"), rate(o.lowestCost, 1) + " → " + rate(outputCost(o.price).toString(), 1)]]
+        : []
+      : o.lowestPpm && o.lowestPpm < o.price.coefficientPpm
       ? [
           [
             w("低价池暂不可用", "Lower price unavailable"),

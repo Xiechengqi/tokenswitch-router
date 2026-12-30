@@ -231,21 +231,8 @@ impl History {
                     .is_none())
         {
             for (k, q) in &self.live {
-                if let Some(v) = q
-                    .apis
-                    .iter()
-                    .filter(|&&api| covers_api(k, api))
-                    .find_map(|&api| {
-                        let key = api
-                            .provider(s)
-                            .and_then(|p| crate::supplier_prices::provider_key(p, api.source(s)))
-                            .filter(|id| id.split_once('@').is_some_and(|(base, _)| base == k.0));
-                        official_prices::for_source(
-                            &self.official,
-                            &k.1,
-                            key.as_deref().unwrap_or(&k.0),
-                        )
-                    })
+                if covers(k, q)
+                    && let Some(v) = official_prices::for_source(&self.official, &k.1, &k.0)
                     && v.at_ms > applied
                     && (!net || v.lower)
                 {

@@ -28,7 +28,7 @@ pub(super) struct Index {
     leaves: HashMap<String, Option<String>>,
 }
 fn channel(supplier: &str) -> Option<&'static str> {
-    Some(match supplier.split('@').next()? {
+    Some(match supplier {
         "openrouter" => "openrouter",
         "aws_bedrock_aksk" | "aws_bedrock_api_key" | "bedrock" => "bedrock",
         "opencode_zen" => "opencode",
@@ -362,7 +362,7 @@ mod tests {
         let mut doc = embedded_document().unwrap();
         let name = "vendor-preview-sg";
         let target = "tencent/hy4";
-        let s = "codebuddy_oauth@intl";
+        let s = "codebuddy_oauth";
         let save = |rev, action, time: i64| edit(&c, s, name, rev, action, "owner", time * 1000);
         doc.models
             .retain(|m| m.price_key == target || m.price_key == "tencent/hy3");
@@ -376,11 +376,7 @@ mod tests {
         let key = &first.choice(s, name, 2).unwrap().key;
         assert!(reserved(key));
         assert!(first.lookup(key, 2).is_none());
-        assert!(
-            first
-                .supplier_price("codebuddy_oauth@cn", name, 2)
-                .is_none()
-        );
+        assert!(first.supplier_price("workbuddy_oauth", name, 2).is_none());
         assert!(
             !first
                 .execution_snapshot(2)

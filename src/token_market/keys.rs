@@ -389,7 +389,10 @@ pub(super) fn recent_models(c: &Connection, id: &str, now: i64) -> Result<Vec<St
 
 /// A cheaper busy or cooling offer still fits. An empty scope or a model
 /// with no available offer is not evidence that raising the cap would help.
-pub(super) fn scoped_prices(prices: &supply::PriceBook, rules: &Rules) -> BTreeMap<String, i64> {
+pub(super) fn scoped_prices<'a>(
+    prices: &'a supply::PriceBook,
+    rules: &Rules,
+) -> BTreeMap<String, &'a supply::Price> {
     let mut result = BTreeMap::new();
     for (model, offers) in prices {
         let low = offers
@@ -398,8 +401,8 @@ pub(super) fn scoped_prices(prices: &supply::PriceBook, rules: &Rules) -> BTreeM
                 rules.scope.as_ref().is_none_or(|s| s.allows(id, model))
                     && (price.ready || rules.cap().is_some_and(|cap| price.ppm <= cap))
             })
-            .map(|(_, price)| price.ppm)
-            .min();
+            .min_by_key(|(_, price)| (rules.cap().is_some_and(|cap| price.ppm > cap), price.cost))
+            .map(|(_, price)| price);
         if let Some(low) = low {
             result.insert(model.clone(), low);
         }
@@ -419,32 +422,37 @@ fn price_status(
         return Ok(());
     };
     let rates = scoped_prices(prices, rules);
-    if let Some(&low) = rates.values().min().filter(|&&low| low > cap) {
+    if let Some(low) = rates
+        .values()
+        .min_by_key(|p| (p.ppm > cap, p.cost))
+        .filter(|p| p.ppm > cap)
+    {
         row["state"] = json!("price_blocked");
-        row["lowestCoefficientPpm"] = json!(low);
-    } else if rates.values().any(|&low| low > cap) {
+        row["lowestCoefficientPpm"] = json!(low.ppm);
+    } else if rates.values().any(|p| p.ppm > cap) {
         let used = recent_models(c, id, now)?;
-        let count = used.len();
-        let mut blocked: Vec<_> = used
-            .into_iter()
+        let blocked: Vec<_> = used
+            .iter()
             .filter_map(|model| {
-                let low = rates.get(&model)?;
-                (*low > cap).then(|| json!({"model":model,"lowestCoefficientPpm":low}))
+                let price = rates.get(model)?;
+                (price.ppm > cap).then_some((model, price))
             })
             .collect();
-        // Everything this key is used for is over the cap: to its owner it is
-        // dead, whatever untried model would still fit.
-        if count > 0 && blocked.len() == count {
+        // All recently used models are blocked, even if an untried one fits.
+        if blocked.len() == used.len()
+            && let Some((_, low)) = blocked.iter().min_by_key(|(_, p)| p.cost)
+        {
             row["state"] = json!("price_blocked");
-            row["lowestCoefficientPpm"] = blocked
-                .iter()
-                .map(|b| b["lowestCoefficientPpm"].clone())
-                .min_by_key(|n| n.as_i64())
-                .into();
+            row["lowestCoefficientPpm"] = json!(low.ppm);
         }
         row["moreBlockedModels"] = json!(blocked.len().saturating_sub(2));
-        blocked.truncate(2);
-        row["blockedModels"] = json!(blocked);
+        row["blockedModels"] = json!(
+            blocked
+                .iter()
+                .take(2)
+                .map(|(model, price)| json!({"model":model,"lowestCoefficientPpm":price.ppm}))
+                .collect::<Vec<_>>()
+        );
     }
     Ok(())
 }

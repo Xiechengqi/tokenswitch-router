@@ -1,5 +1,5 @@
 import type { Model, Words } from "./common";
-import { estimate100M } from "./pricing";
+import { estimate100M, outputCost } from "./pricing";
 
 export const requestText = (w: Words, n: number) =>
   n.toLocaleString() + w(" 次请求", n === 1 ? " request" : " requests");
@@ -33,7 +33,7 @@ export function modelGroups(rows: Model[], open: boolean, sort: ModelSort = "def
   const cards = [...groups].map(([model, offers]) => {
     offers.sort(
       (a, b) => rank(a) - rank(b) || Number(!a.price) - Number(!b.price) ||
-        (sort === "first" && latency(a) - latency(b)) || a.coefficientPpm - b.coefficientPpm || latency(a) - latency(b),
+        (sort === "first" && latency(a) - latency(b)) || Number(outputCost(a) - outputCost(b)) || latency(a) - latency(b),
     );
     return { model, offers: offers as ModelGroup["offers"], status: offerStatus(offers[0], open) };
   });

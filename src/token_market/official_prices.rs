@@ -60,7 +60,7 @@ const HISTORY: &str = "SELECT seq,created_ms,details_json FROM token_market_audi
 fn sources(p: &Product) -> impl Iterator<Item = &str> {
     p.sources
         .keys()
-        .flat_map(|id| p.price_sources(id))
+        .map(String::as_str)
         .chain(p.sources.is_empty().then_some(""))
 }
 fn subject(model: &str, supplier: &str) -> String {
@@ -71,15 +71,12 @@ pub(super) fn for_source<'a>(
     model: &str,
     supplier: &str,
 ) -> Option<&'a Change> {
-    let matching = |key: &str| {
-        changes
-            .values()
-            .find(|v| v.model == model && v.supplier == key)
-    };
-    matching(supplier).or_else(|| matching(supplier.split_once('@')?.0))
+    changes
+        .values()
+        .find(|v| v.model == model && v.supplier == supplier)
 }
 fn label(p: &Product, supplier: &str) -> String {
-    if p.sources.len() <= 1 && !supplier.contains('@') {
+    if p.sources.len() <= 1 {
         p.model.clone()
     } else {
         format!("{} ({supplier})", p.model)

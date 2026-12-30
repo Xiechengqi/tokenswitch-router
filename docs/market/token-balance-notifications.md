@@ -19,7 +19,7 @@
 
 ## 模型价格与站长待办
 
-[官方价变更](../architecture/token-market.md#价格变化与限价提醒)按供应商和模型分别判断，买家涨价提醒只计该来源的实付订单。站长待办 `owner_supplier_prices` 按近 7 个 UTC 日（含今天）有请求且还缺价的供应商与模型组合计数。目标为 `/settings/?section=model_prices&status=unpriced`。补价或超过窗口后自动移除，仅站长可见，不发送外部消息。
+[官方价变更](../architecture/token-market.md#价格变化与限价提醒)按供应商和模型分别判断，买家涨价提醒只计该来源的实付订单。站长待办 `owner_supplier_prices` 按近 7 个 UTC 日（含今天）有请求且还缺价的供应商与模型组合计数。显示「有 N 个模型待定价」，提示买家无法购买缺价模型，点开进入 `/settings/?section=model_prices&status=unpriced`。补价或超过窗口后自动移除，仅站长可见，不发送外部消息。
 
 ## 通知与去重
 

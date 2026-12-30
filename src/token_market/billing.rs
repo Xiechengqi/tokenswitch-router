@@ -192,21 +192,43 @@ pub(super) fn begin_with_ceiling_tx(
 /// Rank and reserve against exactly the same order-specific quote.
 pub(super) struct Rates {
     current: Option<String>,
-    frozen: i64,
+    frozen: Terms,
+    raw: String,
+    buyer: String,
+    key: String,
+    held: i64,
     pub cap: Option<i64>,
 }
 impl Rates {
     pub fn read(c: &Connection, order: &str) -> Result<Self> {
-        Ok(c.query_row("SELECT o.supplier,json_extract(o.terms_json,'$.coefficientPpm'),o.max_coefficient_ppm,k.max_coefficient_ppm
-          FROM token_market_orders o LEFT JOIN token_market_keys k ON k.id=o.key_id WHERE o.id=?1",
-          params![order],|r|Ok(Self{current:r.get(0)?,frozen:r.get(1)?,cap:r.get::<_,Option<i64>>(2)?.into_iter().chain(r.get::<_,Option<i64>>(3)?).min()}))?)
+        let (current, raw, buyer, key, held, cap) = c.query_row(
+            "SELECT o.supplier,o.terms_json,o.buyer,o.key_id,o.reserve_units,o.max_coefficient_ppm,k.max_coefficient_ppm
+             FROM token_market_orders o LEFT JOIN token_market_keys k ON k.id=o.key_id WHERE o.id=?1",
+            params![order],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get(2)?,r.get(3)?,r.get(4)?,
+                r.get::<_,Option<i64>>(5)?.into_iter().chain(r.get::<_,Option<i64>>(6)?).min())))?;
+        Ok(Self {
+            current,
+            frozen: decode(&raw)?,
+            raw,
+            buyer,
+            key,
+            held,
+            cap,
+        })
     }
-    pub fn effective(&self, supplier: &str, live: i64) -> i64 {
-        if self.current.as_deref() == Some(supplier) {
-            self.frozen
+    pub fn effective(&self, offer: &scheduler::Offer) -> (i128, i64) {
+        let (price, ppm) = if self.current.as_deref() == Some(offer.binding.supplier()) {
+            (&self.frozen.price, self.frozen.coefficient_ppm)
         } else {
-            live
-        }
+            (
+                offer
+                    .quote
+                    .as_ref()
+                    .map_or(&self.frozen.price, |q| &q.price),
+                offer.coefficient_ppm,
+            )
+        };
+        (pricing::output_cost(price, ppm), ppm)
     }
     pub fn check(&self, rate: i64) -> Result<()> {
         require_price(self.cap, rate)
@@ -236,23 +258,14 @@ pub(super) fn quote_tx(
     now: i64,
     selected: Option<&Terms>,
 ) -> Result<(String, i64)> {
-    prices.check(prices.effective(supplier, coefficient_ppm))?;
-    let (current, raw, buyer, key, held): (Option<String>, String, String, String, i64) = c.query_row(
-        "SELECT supplier,terms_json,buyer,key_id,reserve_units FROM token_market_orders WHERE id=?1",
-        params![id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    // A retry at the same site keeps its original tariff even across edits.
-    // Orders predating site-aware pricing retain the old supplier-only rule.
-    let mut terms: Terms = decode(&raw)?;
-    let same_site = terms
-        .price_supplier
-        .as_ref()
-        .zip(selected.and_then(|s| s.price_supplier.as_ref()))
-        .is_none_or(|(old, new)| old == new);
-    let quote = if current.as_deref() == Some(supplier) && same_site {
-        (raw, held)
+    // A retry with the same supplier keeps the original tariff across edits.
+    let key = &prices.key;
+    let quote = if prices.current.as_deref() == Some(supplier) {
+        prices.check(prices.frozen.coefficient_ppm)?;
+        (prices.raw.clone(), prices.held)
     } else {
+        prices.check(coefficient_ppm)?;
+        let mut terms = prices.frozen.clone();
         if let Some(selected) = selected {
             let resources = std::mem::take(&mut terms.price.resources);
             if key == "web" && terms.price != selected.price {
@@ -264,7 +277,6 @@ pub(super) fn quote_tx(
             }
             terms.price.clone_from(&selected.price);
             terms.price.resources = resources;
-            terms.price_supplier.clone_from(&selected.price_supplier);
             terms.price_key.clone_from(&selected.price_key);
             terms.price_revision.clone_from(&selected.price_revision);
         }
@@ -273,8 +285,8 @@ pub(super) fn quote_tx(
         (encode(&terms)?, reserved)
     };
     if key != "web" {
-        let rules = keys::usable_tx(c, &key, now)?;
-        keys::admit_tx(c, &buyer, &key, &rules, quote.1, now, Some(id))?;
+        let rules = keys::usable_tx(c, key, now)?;
+        keys::admit_tx(c, &prices.buyer, key, &rules, quote.1, now, Some(id))?;
     }
     Ok(quote)
 }

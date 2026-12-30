@@ -69,11 +69,11 @@ pub(super) fn resource_settings(
         None => Ok((0, ResourcePriceSettings::default())),
     }
 }
-fn overlay(
+pub(super) fn overlay(
     snapshot: &mut PricingSnapshot,
     settings: &ResourcePriceSettings,
     resources: bool,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     if settings.models.len() > 10_000 || settings.exact_aliases.len() > 40_000 {
         return Err(AppError::BadRequest(
             "too many model prices or mappings".into(),
@@ -195,27 +195,18 @@ fn overlay(
     }
     snapshot
         .canonical_json()
-        .map(|_| ())
         .map_err(|e| AppError::BadRequest(e.to_string()))
 }
-pub(super) fn overlay_text_mappings(
-    snapshot: &mut PricingSnapshot,
-    settings: &ResourcePriceSettings,
-) -> Result<(), AppError> {
-    overlay(snapshot, settings, false)
-}
 
-pub(super) fn publish(conn: &Connection, now: i64) -> Result<(), AppError> {
-    let Some((_, _, base_effective, json)) = read_settings_raw(conn)? else {
-        return Ok(());
-    };
-    let mut snapshot: PricingSnapshot = serde_json::from_str(&json).map_err(db_error)?;
-    let (_, settings) = resource_settings(conn)?;
-    overlay(&mut snapshot, &settings, true)?;
-    let json = snapshot.canonical_json().map_err(db_error)?;
-    let revision = PricingSnapshot::revision_of_canonical_json(&json);
+pub(super) fn publish(
+    conn: &Connection,
+    now: i64,
+    json: &str,
+    revision: &str,
+) -> Result<(), AppError> {
+    let base_effective = read_settings_meta(conn)?.effective_from_ms.unwrap_or(now);
     let current = read_resource_settings_meta(conn)?;
-    if current.revision.as_deref() == Some(&revision) {
+    if current.revision.as_deref() == Some(revision) {
         return Ok(());
     }
     let effective = base_effective.max(if current.revision.is_some() {
@@ -326,78 +317,7 @@ impl AppStore {
                 "resource price document is too large".into(),
             ));
         }
-        // Derive from the authoritative catalog, never from a previous
-        // overlay. Removing or retargeting an alias must be atomic in v1/v2.
-        let catalog = self.pricing_catalog();
-        if catalog.is_empty() {
-            return Err(AppError::Conflict("publish text model prices first".into()));
-        }
-        let catalog_revision = catalog.revision().to_string();
-        let now = Utc::now().timestamp_millis();
-        use crate::supplier_prices::quota;
-        let inputs = quota::Inputs::read(&*self.conn.lock().await)?;
-        let bindings = inputs.version();
-        let mappings = input.settings.exact_aliases.clone();
-        let (mut text, overlays) = tokio::task::spawn_blocking(move || {
-            let mut text = catalog.execution_snapshot(now / 1000).map_err(db_error)?;
-            let plan = inputs.derive(&catalog, now / 1000, &mappings);
-            let overlays = plan.serialize()?;
-            quota::apply(&mut text, plan.global);
-            Ok::<_, AppError>((text, overlays))
-        })
-        .await
-        .map_err(db_error)??;
-        overlay_text_mappings(&mut text, &input.settings)?;
-        let text_json = text.canonical_json().map_err(db_error)?;
-        let text_revision = PricingSnapshot::revision_of_canonical_json(&text_json);
-        let mut resources = text;
-        overlay(&mut resources, &input.settings, true)?;
-        {
-            let conn = self.conn.lock().await;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(db_error)?;
-            if self.pricing_catalog().revision() != catalog_revision
-                || quota::version(&tx)? != bindings
-            {
-                return Err(AppError::Conflict(
-                    "model prices changed; reload before saving".into(),
-                ));
-            }
-            let (revision, _) = resource_settings(&tx)?;
-            if revision != input.expected_revision {
-                return Err(AppError::Conflict(
-                    "resource prices changed; reload before saving".into(),
-                ));
-            }
-            let next = revision
-                .checked_add(1)
-                .ok_or_else(|| db_error("price revision exhausted"))?;
-            let current = read_settings_meta(&tx)?;
-            if current.revision.as_deref() != Some(text_revision.as_str()) {
-                let effective = if current.revision.is_some() {
-                    now + PUBLISH_MIN_LEAD_MS
-                } else {
-                    now
-                };
-                tx.execute("INSERT INTO share_value_pricing_snapshots VALUES(?1,?2,?3,'resource-mappings',?4) ON CONFLICT(revision) DO UPDATE SET payload_json=excluded.payload_json WHERE share_value_pricing_snapshots.payload_json='{}'",params![text_revision,text_json,effective,now]).map_err(db_error)?;
-                tx.execute("INSERT INTO share_value_pricing_config VALUES(1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,version=excluded.version",params![text_revision,current.version.checked_add(1).ok_or_else(|| db_error("text price version exhausted"))?]).map_err(db_error)?;
-            }
-            tx.execute("INSERT INTO resource_price_catalog VALUES(1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,payload_json=excluded.payload_json,updated_at_ms=excluded.updated_at_ms",params![next,json,now]).map_err(db_error)?;
-            tx.execute(
-                "INSERT INTO resource_price_history VALUES(?1,?2,?3,?4)",
-                params![next, json, actor, now],
-            )
-            .map_err(db_error)?;
-            quota::publish(&tx, bindings, overlays)?;
-            publish(&tx, now)?;
-            // Owner-price overlays are re-derived by the sync below, off the lock.
-            // Alias changes also affect text-only installations; force their
-            // normal publication worker to derive v1 again.
-            tx.execute("UPDATE share_value_pricing_publication SET published_catalog_revision=NULL WHERE singleton=1",[]).map_err(db_error)?;
-            tx.commit().map_err(db_error)?;
-        }
-        self.sync_value_tariff_from_catalog().await?;
+        self.sync_value_tariff(Some((input, json, actor))).await?;
         self.resource_price_settings().await
     }
 }
@@ -429,7 +349,7 @@ mod tests {
             .insert(name.into(), base.models["text-model"].clone());
         let mut settings: ResourcePriceSettings =
             serde_json::from_value(serde_json::json!({"models":{},"exactAliases":{}})).unwrap();
-        overlay_text_mappings(&mut base, &settings).unwrap();
+        overlay(&mut base, &settings, false).unwrap();
         assert!(base.models[name].resources.is_empty());
         let publish = |settings: &ResourcePriceSettings| {
             let mut next = base.clone();
@@ -472,7 +392,7 @@ mod tests {
         }
         let mut settings = ResourcePriceSettings::default();
         let text_revision = base.revision().unwrap();
-        overlay_text_mappings(&mut base, &settings).unwrap();
+        overlay(&mut base, &settings, false).unwrap();
         assert_eq!(base.revision().unwrap(), text_revision);
         let mut snapshot = base.clone();
         overlay(&mut snapshot, &settings, true).unwrap();
@@ -612,7 +532,18 @@ mod tests {
             params![serde_json::to_string(&settings).unwrap()],
         )
         .unwrap();
-        publish(&conn, 1).unwrap();
+        let publish_fixture = |now| {
+            let mut text = text_fixture();
+            let json = overlay(&mut text, &resource_settings(&conn).unwrap().1, true).unwrap();
+            publish(
+                &conn,
+                now,
+                &json,
+                &PricingSnapshot::revision_of_canonical_json(&json),
+            )
+            .unwrap();
+        };
+        publish_fixture(1);
         let fetch = |resources: bool, at| {
             let operation = ValueOperation::Fetch(FetchPayload {
                 daily_web_search_shares: None,
@@ -708,7 +639,7 @@ mod tests {
             params![serde_json::to_string(&replacement).unwrap()],
         )
         .unwrap();
-        publish(&conn, 2).unwrap();
+        publish_fixture(2);
         assert_eq!(fetch(true, 120).schema_version, 2);
         let archived = resource.revision().unwrap();
         conn.execute(

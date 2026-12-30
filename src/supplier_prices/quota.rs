@@ -5,12 +5,12 @@ use crate::{
     model_price_catalog::{PricingCatalog, execution_price},
     share_value_pricing::{ExecutionModelPrice, PricingSnapshot},
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 type Rates = BTreeMap<String, ExecutionModelPrice>;
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub(crate) struct Inputs {
-    version: i64,
     pub installations: BTreeMap<String, BTreeSet<String>>,
     pub models: BTreeMap<String, BTreeSet<String>>,
 }
@@ -22,10 +22,7 @@ pub(crate) struct Plan {
 }
 impl Inputs {
     pub(crate) fn read(c: &Connection) -> Result<Self> {
-        let mut input = Self {
-            version: version(c)?,
-            ..Default::default()
-        };
+        let mut input = Self::default();
         for (id, _, bindings) in Bindings::all(c)? {
             for (supplier, p) in bindings.apps.into_values() {
                 input
@@ -69,8 +66,18 @@ impl Inputs {
         }
         Ok(input)
     }
-    pub(crate) fn version(&self) -> i64 {
-        self.version
+    // Sorted sets describe precisely the inputs to derive. Neither heartbeat
+    // metadata nor changes to counts within a bucket affect this digest.
+    pub(crate) fn fingerprint(&self) -> String {
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(self).expect("string sets"),
+        ))
+    }
+    pub(crate) fn pending(c: &Connection) -> Result<bool> {
+        let published = c.query_row("SELECT published FROM supplier_price_state", [], |r| {
+            r.get::<_, Option<String>>(0)
+        })?;
+        Ok(published.as_deref() != Some(&Self::read(c)?.fingerprint()))
     }
     pub(crate) fn derive(
         mut self,
@@ -82,14 +89,14 @@ impl Inputs {
         for (s, m) in catalog.choices() {
             self.models.entry(m.into()).or_default().insert(s.into());
         }
-        let mut sites = BTreeMap::<&str, Vec<&str>>::new();
+        let mut clients = BTreeMap::<&str, Vec<&str>>::new();
         for (id, keys) in &self.installations {
             for supplier in keys {
-                sites.entry(supplier).or_default().push(id);
+                clients.entry(supplier).or_default().push(id);
             }
         }
         // A pass-through channel can use its named rows even before its first log.
-        for supplier in sites.keys() {
+        for supplier in clients.keys() {
             for name in catalog.channel_names(supplier) {
                 if let Some(name) = model_key(name) {
                     self.models
@@ -134,7 +141,7 @@ impl Inputs {
             }
             let mut per_install = BTreeMap::<&str, Vec<_>>::new();
             for (supplier, price) in &prices {
-                for id in sites.get(supplier.as_str()).into_iter().flatten() {
+                for id in clients.get(supplier.as_str()).into_iter().flatten() {
                     per_install.entry(id).or_default().push((*supplier, price));
                 }
             }
@@ -166,13 +173,6 @@ impl Inputs {
         plan
     }
 }
-pub(crate) fn version(c: &Connection) -> Result<i64> {
-    Ok(
-        c.query_row("SELECT bindings FROM supplier_price_state", [], |r| {
-            r.get(0)
-        })?,
-    )
-}
 impl Plan {
     pub(crate) fn serialize(&self) -> Result<BTreeMap<String, String>> {
         self.local
@@ -188,7 +188,7 @@ impl Plan {
 }
 pub(crate) fn publish(
     c: &Connection,
-    version: i64,
+    fingerprint: &str,
     mut rows: BTreeMap<String, String>,
 ) -> Result<()> {
     let mut q = c.prepare("SELECT installation_id,prices_json FROM supplier_price_overlays")?;
@@ -211,7 +211,7 @@ pub(crate) fn publish(
     }
     c.execute(
         "UPDATE supplier_price_state SET published=?1",
-        params![version],
+        params![fingerprint],
     )?;
     Ok(())
 }

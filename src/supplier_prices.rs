@@ -62,10 +62,7 @@ fn family_key(id: &str) -> Option<&str> {
 }
 
 pub(crate) fn valid_supplier(key: &str) -> bool {
-    let (name, site) = key
-        .split_once('@')
-        .map_or((key, None), |(a, b)| (a, Some(b)));
-    short(name).is_some() && name != "router_verified" && matches!(site, None | Some("cn" | "intl"))
+    short(key).is_some() && key != "router_verified"
 }
 pub(crate) fn model_key(raw: &str) -> Option<String> {
     let key = raw.trim().to_ascii_lowercase();
@@ -74,13 +71,6 @@ pub(crate) fn model_key(raw: &str) -> Option<String> {
         && !key.chars().any(char::is_whitespace))
     .then_some(key)
 }
-fn with_site(key: &str, site: Option<&str>) -> String {
-    match site {
-        Some(site @ ("cn" | "intl")) if key != "custom_http" => format!("{key}@{site}"),
-        _ => key.to_string(),
-    }
-}
-
 pub(crate) fn provider_key(p: &ShareAppProvider, source: Option<&MarketSource>) -> Option<String> {
     let source = source.filter(|s| s.provider == p.id);
     let key = source
@@ -101,29 +91,7 @@ pub(crate) fn provider_key(p: &ShareAppProvider, source: Option<&MarketSource>) 
                 })
         })
         .or_else(|| p.provider_type.as_deref().and_then(short).map(market_key))?;
-    // Only explicit site evidence. Never infer the site from a model or account name.
-    let site = if matches!(key, "qoder_cosy" | "codebuddy_oauth" | "workbuddy_oauth") {
-        let url = p
-            .api_url
-            .as_deref()
-            .and_then(|v| reqwest::Url::parse(v).ok());
-        let host = url.as_ref().and_then(|u| u.host_str()).unwrap_or_default();
-        let domain = |d: &str| host == d || host.strip_suffix(d).is_some_and(|v| v.ends_with('.'));
-        if domain("qoder.com") || domain("codebuddy.ai") || domain("codebuddy.com") {
-            Some("intl")
-        } else if domain("qoder.cn")
-            || domain("codebuddy.cn")
-            || domain("codebuddy.tencent.com")
-            || domain("workbuddy.cn")
-        {
-            Some("cn")
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Some(with_site(key, site))
+    Some(key.into())
 }
 
 #[derive(Default)]
@@ -185,32 +153,6 @@ impl Bindings {
         .optional()?
         .unwrap_or_default())
     }
-    // Token Market permissions stay on the registered short id. Only the
-    // pricing lookup can refine it with an observed site.
-    pub(crate) fn market_sites(
-        c: &Connection,
-    ) -> Result<std::sync::Arc<BTreeMap<String, std::collections::BTreeSet<String>>>> {
-        let mut sites = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-        if c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM supplier_model_prices WHERE instr(supplier,'@')>0)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            let mut q = c.prepare(&format!(
-                "{} WHERE market_source_json IS NOT NULL AND share_status='active'",
-                Self::SELECT
-            ))?;
-            for row in q.query_map([], Self::parse)? {
-                for (key, _) in row?.apps.into_values() {
-                    let id = key.split('@').next().unwrap_or_default();
-                    if matches!(id, "codebuddy_oauth" | "workbuddy_oauth" | "qoder_cosy") {
-                        sites.entry(id.into()).or_default().insert(key);
-                    }
-                }
-            }
-        }
-        Ok(std::sync::Arc::new(sites))
-    }
     pub(crate) fn all(c: &Connection) -> Result<Vec<(String, String, Self)>> {
         Ok(c.prepare(Self::SELECT)?
             .query_map([], |r| Ok((r.get(5)?, r.get(6)?, Self::parse(r)?)))?
@@ -248,7 +190,8 @@ mod tests {
             );
         }
         let p=ShareAppProvider{provider_identity:Some(serde_json::from_value(json!({"schemaVersion":1,"familyId":"family.qoder_cosy","category":"oauth","displayName":"Qoder","catalogVersion":"1","revision":1})).unwrap()),api_url:Some("https://api.qoder.com/".into()),..provider};
-        assert_eq!(provider_key(&p, None).as_deref(), Some("qoder_cosy@intl"));
+        assert_eq!(provider_key(&p, None).as_deref(), Some("qoder_cosy"));
+        assert!(!valid_supplier("qoder_cosy@intl"));
         assert_eq!(family_key("family.openai_oauth"), Some("codex_oauth"));
         assert_eq!(market_key("router_verified"), "custom_http");
     }

@@ -12,35 +12,35 @@ function model(model: string, requests7d: number, status: SupplierModelPrice["st
     settingRevision: null, anchorMissing: false, quotaConflict: false, suggestion: null,
   };
 }
-const domestic: PriceSupplier = {
-  supplier: "qoder_cosy@cn", site: "cn", providerType: "qoder_cosy", familyId: "family.qoder_cosy",
+const qoder: PriceSupplier = {
+  supplier: "qoder_cosy", providerType: "qoder_cosy", familyId: "family.qoder_cosy",
   listFetchedAtMs: null, listStale: false,
   models: [model("mmodel", 100, "manual"), model("z", 15, "auto"), model("B", 15, "anchored")],
 };
-const international: PriceSupplier = {
-  ...domestic, supplier: "qoder_cosy@intl", site: "intl",
+const codebuddy: PriceSupplier = {
+  ...qoder, supplier: "codebuddy_oauth", providerType: "codebuddy_oauth", familyId: "family.codebuddy_oauth",
   models: [model("cold", 0, "unpriced"), { ...model("mmodel", 2, "unpriced"), displayName: "MiniMax M3" }],
 };
-const groups = [domestic, international];
+const groups = [qoder, codebuddy];
 
 test("pending suppliers first, unpriced models first, then traffic and name across suppliers", () => {
-  assert.deepEqual(supplierTabs(groups).map(({ group, count }) => [group.site, count]), [["intl", 2], ["cn", 0]]);
+  assert.deepEqual(supplierTabs(groups).map(({ group, count }) => [group.supplier, count]), [["codebuddy_oauth", 2], ["qoder_cosy", 0]]);
   const rows = supplierPriceRows(groups);
   assert.deepEqual(rows.map(({ item }) => item.model), ["mmodel", "cold", "mmodel", "B", "z"]);
   assert.deepEqual(filterSupplierPrices(rows, "", "unpriced", "  mODEL "), [rows[0]]);
-  assert.deepEqual(filterSupplierPrices(rows, international.supplier, "all", "max m3"), [rows[0]]);
-  assert.deepEqual(filterSupplierPrices(rows, domestic.supplier, "manual", "mmodel"), [rows[2]]);
-  assert.deepEqual(filterSupplierPrices(rows, domestic.supplier, "anchored", ""), [rows[3]]);
-  assert.deepEqual(filterSupplierPrices(rows, domestic.supplier, "auto", ""), [rows[4]]);
-  assert.deepEqual(filterSupplierPrices(rows, domestic.supplier, "unpriced", ""), []);
+  assert.deepEqual(filterSupplierPrices(rows, codebuddy.supplier, "all", "max m3"), [rows[0]]);
+  assert.deepEqual(filterSupplierPrices(rows, qoder.supplier, "manual", "mmodel"), [rows[2]]);
+  assert.deepEqual(filterSupplierPrices(rows, qoder.supplier, "anchored", ""), [rows[3]]);
+  assert.deepEqual(filterSupplierPrices(rows, qoder.supplier, "auto", ""), [rows[4]]);
+  assert.deepEqual(filterSupplierPrices(rows, qoder.supplier, "unpriced", ""), []);
   assert.deepEqual(supplierPriceRows([]), []);
 });
 
 test("supplier and pending shortcuts work separately and together", () => {
   const read = (query: string) => supplierPriceShortcut(new URLSearchParams(query));
-  assert.deepEqual(read("supplier=qoder_cosy%40intl&status=unpriced"), { supplier: international.supplier, status: "unpriced" });
+  assert.deepEqual(read("supplier=codebuddy_oauth&status=unpriced"), { supplier: codebuddy.supplier, status: "unpriced" });
   assert.deepEqual(read("status=unpriced"), { supplier: "", status: "unpriced" });
-  assert.deepEqual(read("supplier=qoder_cosy@cn"), { supplier: domestic.supplier, status: "all" });
+  assert.deepEqual(read("supplier=qoder_cosy"), { supplier: qoder.supplier, status: "all" });
   assert.equal(read("section=model_prices&status=other"), null);
 });
 

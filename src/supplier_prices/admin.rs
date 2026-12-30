@@ -135,6 +135,23 @@ fn gather(c: &Connection, catalog: &PricingCatalog, at: i64) -> Result<(Groups, 
     Ok((groups, inputs))
 }
 
+#[cfg(test)]
+pub(crate) fn ingest_for_test(
+    c: &Connection,
+    installation: &str,
+    body: Value,
+    at: i64,
+) -> BTreeMap<String, Vec<String>> {
+    let rows = client::parse(body.to_string().as_bytes()).unwrap();
+    client::replace(c, installation, &serde_json::to_string(&rows).unwrap()).unwrap();
+    gather(c, &PricingCatalog::default(), at)
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|(id, group)| (id, group.models.into_keys().collect()))
+        .collect()
+}
+
 fn suggestion<'a>(catalog: &'a PricingCatalog, name: &str) -> Option<&'a ModelPrice> {
     // Only a hint. A suffix must never silently start costing money.
     let stem = name
@@ -195,13 +212,10 @@ async fn view(state: &ServerState, one: Option<(String, String)>) -> Answer {
         let suppliers: Vec<_> = groups
             .into_iter()
             .map(|(s, group)| {
-                let (key, site) = s
-                    .split_once('@')
-                    .map_or((s.as_str(), None), |(k, v)| (k, Some(v)));
                 let family = group
                     .family
                     .as_deref()
-                    .or_else(|| families().get(key).map(|f| f.family_id.as_str()));
+                    .or_else(|| families().get(&s).map(|f| f.family_id.as_str()));
                 let models: Vec<_> = group
                     .models
                     .into_iter()
@@ -216,7 +230,7 @@ async fn view(state: &ServerState, one: Option<(String, String)>) -> Answer {
                         )
                     })
                     .collect();
-                json!({"supplier":s,"providerType":group.provider,"familyId":family,"site":site,
+                json!({"supplier":s,"providerType":group.provider,"familyId":family,
                 "listFetchedAtMs":group.fetched,"listStale":group.stale,"models":models})
             })
             .collect();

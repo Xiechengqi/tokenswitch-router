@@ -9,7 +9,7 @@ const offer = (supplier: string, model: string, ppm: number, rest: Partial<Model
     model,
     coefficientPpm: ppm,
     quote: "q",
-    price: { rates: {}, longContextThreshold: null, longContextInclusive: false },
+    price: { rates: { "standard/base": { input: "1", output: "1", cacheRead: "0", cacheWrite5m: null, cacheWrite1h: null } }, longContextThreshold: null, longContextInclusive: false },
     available: 1,
     busy: 0,
     sampleMinutes: 0,
@@ -83,9 +83,19 @@ test("lowest price compares 100M estimates across models, including sub-cent dif
     longContextThreshold: null, longContextInclusive: false,
   });
   const rows = [
-    offer("a", "unpriced", 1),
+    offer("a", "unpriced", 1, { price: null }),
     offer("a", "higher", 100_000, { price: price("1001") }),
     offer("b", "lower", 200_000, { price: price("500") }),
   ];
   assert.deepEqual(modelGroups(rows, true, "price").map((g) => g.model), ["lower", "higher", "unpriced"]);
+});
+
+test("the card and drawer rank suppliers by discounted output price", () => {
+  const dear = offer("dear", "same", 100_000);
+  const cheap = offer("cheap", "same", 200_000);
+  dear.price!.rates["standard/base"].output = "3000000";
+  cheap.price!.rates["standard/base"].output = "1000000";
+  for (const sort of ["default", "price"] as const) {
+    assert.deepEqual(modelGroups([dear, cheap], true, sort)[0].offers, [cheap, dear]);
+  }
 });

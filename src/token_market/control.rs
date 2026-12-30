@@ -183,16 +183,8 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             ts,
             supply::View::Catalog,
         )?;
-        let terms = view
-            .catalog_quote
-            .as_deref()
-            .cloned()
-            .or_else(|| supply::terms(&c, &state.store, &p, ts).ok());
-        let priced_as = terms
-            .as_ref()
-            .and_then(|t| t.price_supplier.as_deref())
-            .unwrap_or(supplier);
-        let change = official_prices::for_source(&official, &p.model, priced_as);
+        let terms = supply::terms(&c, &state.store, &p, ts).ok();
+        let change = official_prices::for_source(&official, &p.model, supplier);
         let (n,ok):(i64,i64)=c.query_row("SELECT count(*),coalesce(sum(status='success'),0) FROM token_market_orders
             WHERE model=?1 AND started_ms>=?2 AND supplier=?3 AND api=?4 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier,p.api.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let windows = hours(&c, &p.model, supplier, p.api, ts)?;
@@ -220,16 +212,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         let mix = terms
             .as_ref()
             .and_then(|terms| estimates.get(&p.model, terms, ts));
-        let search = view
-            .offers
-            .iter()
-            .filter(|o| {
-                o.quote
-                    .as_ref()
-                    .zip(terms.as_ref())
-                    .is_some_and(|(q, t)| q.price == t.price)
-            })
-            .find_map(|o| o.search);
+        let search = view.offers.iter().find_map(|o| o.search);
         rows.push(json!({"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
             "speed":speeds.public(&p.model,supplier,p.api,ts),
@@ -308,7 +291,7 @@ pub(super) fn scheduling_summary(c: &Connection, ts: i64) -> Result<Value> {
           'firstSuccess',count(*) FILTER(WHERE position=1 AND status='success' AND attempt_id=id),
           'rescued',count(*) FILTER(WHERE position>1 AND status='success' AND attempt_id=id),
           'higher',count(*) FILTER(WHERE status='success' AND attempt_id=id AND
-            (decision_json->>'coefficientPpm')>(decision_json->>'lowestPpm')),
+            coalesce(decision_json->>'aboveLowest',(decision_json->>'coefficientPpm')>(decision_json->>'lowestPpm'))),
           'sticky',count(*) FILTER(WHERE decision_json->>'sticky'=1),
           'different',count(*) FILTER(WHERE decision_json->>'shadowDiffers'=1),
           'qualityDifferent',count(*) FILTER(WHERE decision_json->>'qualityDiffers'=1),
@@ -437,10 +420,16 @@ fn seller_rows(
 // Only selected models contribute a price. A busy pool is still on sale, and an
 // account that is offline or out of quota is `unavailable`: nobody paused it.
 fn sale_summary(rows: &[&Value], open: bool) -> Value {
+    let price = |r: &&Value| {
+        Some((
+            r["outputCost"].as_str()?.parse::<i128>().ok()?,
+            r["coefficientPpm"].as_i64()?,
+        ))
+    };
     let live = rows
         .iter()
         .filter(|r| r["matched"] == true && matches!(r["reason"].as_str(), Some("ready" | "busy")))
-        .filter_map(|r| r["coefficientPpm"].as_i64())
+        .filter_map(price)
         .min();
     let listed = rows
         .iter()
@@ -469,7 +458,7 @@ fn sale_summary(rows: &[&Value], open: bool) -> Value {
     };
     json!({
         "status": status,
-        "coefficientPpm": live.or_else(|| rows.iter().filter(|r| r["selected"] == true).filter_map(|r| r["coefficientPpm"].as_i64()).min()),
+        "coefficientPpm": live.or_else(|| rows.iter().filter(|r| r["selected"] == true).filter_map(price).min()).map(|(_, ppm)|ppm),
         "canList": can_list, "blockedReason": reason,
     })
 }
@@ -1130,6 +1119,7 @@ fn ledger_tx(
         ""
     } else {
         ",'cancelMs',o.cancel_ms,'stop',(SELECT json(stop_json) FROM token_market_contracts WHERE order_id=o.id),'ceilingPpm',coalesce((SELECT json_extract(decision_json,'$.ceilingPpm') FROM token_market_attempts WHERE id=o.attempt_id),o.max_coefficient_ppm),
+           'lowestCost',(SELECT decision_json->>'lowestCost' FROM token_market_attempts WHERE id=o.attempt_id),
            'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
     };
     let query=format!("{REVIEW_QUEUE}, people(id) AS (
@@ -1502,17 +1492,14 @@ fn price_stamp(
     ts: i64,
 ) -> Result<String> {
     let mut entries = BTreeMap::new();
-    let sites = crate::supplier_prices::Bindings::market_sites(c)?;
     for p in &cfg.products {
         let mut p = p.clone();
-        p.sites = sites.clone();
         p.configure(&cfg.api_rules);
         p.rates = cfg.suppliers.clone();
         let quotes = supply::quotes(c, store, &p, ts)?;
         let value = p
             .sources
             .keys()
-            .flat_map(|id| p.price_sources(id))
             .map(|s| {
                 (
                     s.to_string(),
@@ -1595,9 +1582,7 @@ async fn preview(
     validate_suppliers(&cfg, &supply::suppliers(&c)?, &live)?;
     let data = crate::store::matching_shares(&c, None, None)?;
     let stamp = price_stamp(&c, &s.store, &cfg, ts)?;
-    let sites = crate::supplier_prices::Bindings::market_sites(&c)?;
     for p in &mut cfg.products {
-        p.sites = sites.clone();
         p.configure(&cfg.api_rules);
         p.rates = cfg.suppliers.clone();
     }
@@ -1734,9 +1719,7 @@ async fn update(
             ));
         }
         validate_suppliers(&config, &rates, &current)?;
-        let sites = crate::supplier_prices::Bindings::market_sites(c)?;
         for p in &mut config.products {
-            p.sites = sites.clone();
             p.configure(&config.api_rules);
         }
         let accepts_orders =
@@ -1991,7 +1974,7 @@ mod tests {
 
     #[test]
     fn client_sale_uses_only_live_selected_prices_and_respects_pauses() {
-        let ready = json!({"authorized":true,"selected":true,"matched":true,"reason":"busy","coefficientPpm":100000});
+        let ready = json!({"authorized":true,"selected":true,"matched":true,"reason":"busy","coefficientPpm":100000,"outputCost":"100000"});
         let other =
             json!({"authorized":true,"selected":false,"reason":"eligible","coefficientPpm":10000});
         let rows = [&ready, &other];
@@ -1999,7 +1982,7 @@ mod tests {
         assert_eq!(sale["status"], "active");
         assert_eq!(sale["coefficientPpm"], 100000);
         assert_eq!(sale_summary(&rows, false)["status"], "paused");
-        let offline = json!({"authorized":true,"selected":true,"matched":false,"reason":"offline","coefficientPpm":100000});
+        let offline = json!({"authorized":true,"selected":true,"matched":false,"reason":"offline","coefficientPpm":100000,"outputCost":"100000"});
         let sale = sale_summary(&[&offline, &other], true);
         assert_eq!(sale["status"], "unavailable");
         assert_eq!(sale["blockedReason"], "offline");

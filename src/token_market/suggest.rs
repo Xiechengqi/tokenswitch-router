@@ -26,7 +26,6 @@ pub(super) async fn list(State(s): State<crate::ServerState>, h: HeaderMap) -> R
 
 #[derive(Default)]
 struct Model<'a> {
-    prices: BTreeSet<String>,
     shares: BTreeSet<&'a str>,
     apis: BTreeSet<Api>,
 }
@@ -104,10 +103,6 @@ fn collect(
                 g.apis.insert(api);
                 let m = g.models.entry(model.to_owned()).or_default();
                 m.shares.insert(&s.share_id);
-                m.prices.insert(
-                    crate::supplier_prices::provider_key(v, api.source(s))
-                        .unwrap_or_else(|| cap.supplier.clone()),
-                );
                 m.apis.insert(api);
             };
             match &v.model_policy {
@@ -138,7 +133,7 @@ fn collect(
     let catalog = store.pricing_catalog();
     let suppliers: Vec<_> = groups.into_iter().map(|(supplier, g)| {
         let mut rows: Vec<_> = g.models.into_iter().map(|(id, m)| {
-            let price = m.prices.iter().filter_map(|s|catalog.supplier_price(s,&id,ts/1000).and_then(|p|pricing::tariff_model(p,ServiceTier::Standard).ok())).min_by_key(pricing::output);
+            let price = catalog.supplier_price(supplier,&id,ts/1000).and_then(|p|pricing::tariff_model(p,ServiceTier::Standard).ok());
             (id, m, price)
         }).collect();
         // Keep the map's model ID order within a tie.

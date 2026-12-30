@@ -281,6 +281,7 @@ export type Order = {
   usage?: Record<string, number> | null;
   ceilingPpm?: number | null;
   lowestPpm?: number | null;
+  lowestCost?: string | null;
   trace?: {
     id: string;
     scheduleRevision?: number | null;

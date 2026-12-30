@@ -12,7 +12,7 @@ pub(super) struct Book {
 #[derive(Default)]
 struct Market {
     requests: u64,
-    counts: HashMap<(speed::Share, String, Option<i64>), [u64; 7]>,
+    counts: HashMap<(speed::Share, String, Option<(i64, i128)>), [u64; 7]>,
 }
 
 impl Book {
@@ -20,7 +20,7 @@ impl Book {
         &mut self,
         key: &speed::Endpoint,
         share: &speed::Share,
-        rate: Option<i64>,
+        rate: Option<(i64, i128)>,
         age: i64,
     ) {
         let (model, supplier, api) = key;
@@ -58,7 +58,7 @@ impl Book {
                 selected.entry(id).or_default().push((
                     m,
                     row["supplier"].as_str(),
-                    row["coefficientPpm"].as_i64(),
+                    row["outputCost"].as_str().and_then(|v| v.parse().ok()),
                 ));
             }
         }
@@ -76,7 +76,7 @@ impl Book {
 }
 
 /// Each market comes with the source and the price of this listing.
-type Selling<'a> = (&'a Market, Option<&'a str>, Option<i64>);
+type Selling<'a> = (&'a Market, Option<&'a str>, Option<i128>);
 
 fn summary(markets: Vec<Selling<'_>>, seller: &str, id: &str, days: usize) -> Value {
     let (mut requests, mut mine, mut lower, mut same) = (0, 0, 0, 0);
@@ -93,15 +93,15 @@ fn summary(markets: Vec<Selling<'_>>, seller: &str, id: &str, days: usize) -> Va
             } else if source == Some(supplier) {
                 // The price of a source may change, but never between its Shares.
                 same += n;
-            } else if let (Some(rate), Some(price)) = (*paid, current) {
-                if rate < price {
+            } else if let (Some((rate, cost)), Some(price)) = (*paid, current) {
+                if cost < price {
                     lower += n;
                     *cheaper
                         .entry(supplier)
                         .or_default()
                         .entry(rate)
                         .or_default() += n;
-                } else if rate == price {
+                } else if cost == price {
                     same += n;
                 }
             }
@@ -199,7 +199,7 @@ mod tests {
             book.observe(
                 &(model.into(), source.into(), "chat".into()),
                 &share,
-                Some(rate),
+                Some((rate, rate.into())),
                 age,
             );
         }

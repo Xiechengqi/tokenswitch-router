@@ -225,20 +225,26 @@ function representative(pattern, entries) {
 export function deriveAliases(models) {
   const keys = new Set(models.map((m) => m.priceKey));
   const byName = new Map();
-  for (const { priceKey, rates } of models) {
+  for (const { priceKey, rates, longContextThreshold, longContextInclusive, supportsCacheBreakdown } of models) {
     const parts = priceKey.split("/");
     const pattern = parts.pop();
-    if (!pattern || keys.has(pattern) || parts.slice(1).some((part) => REGION.test(part))) continue;
+    if (!pattern || keys.has(pattern)) continue;
+    const regional = parts.slice(1).some((part) => REGION.test(part));
     const { input, output, cacheRead } = rates.find((r) => r.serviceTier === "standard" && r.contextTier === "base");
     if (!byName.has(pattern)) byName.set(pattern, []);
     byName.get(pattern).push({
+      regional: regional && JSON.stringify([parts[0], rates, longContextThreshold, longContextInclusive, supportsCacheBreakdown]),
       priceKey, provider: parts[0], group: [input, output, cacheRead].join("/"),
       cached: BigInt(cacheRead) > 0n, paid: [input, output, cacheRead].some((n) => BigInt(n) > 0n),
     });
   }
-  return [...byName].sort(([a], [b]) => compare(a, b)).map(([pattern, entries]) => ({
-    pattern, matchKind: "exact", priceKey: representative(pattern, entries), priority: 50,
-  }));
+  return [...byName].sort(([a], [b]) => compare(a, b)).flatMap(([pattern, entries]) => {
+    const primary = entries.filter((e) => !e.regional);
+    // Some Bedrock names exist only under regions. Require multiple regions
+    // of one provider to agree on the complete tariff before using it globally.
+    if (!primary.length && (entries.length < 2 || entries.some((e) => e.regional !== entries[0].regional))) return [];
+    return [{ pattern, matchKind: "exact", priceKey: representative(pattern, primary.length ? primary : entries), priority: 50 }];
+  });
 }
 
 function writeCatalog(out, { schemaVersion, derivedAt, source, models }) {

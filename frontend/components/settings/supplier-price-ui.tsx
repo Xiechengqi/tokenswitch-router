@@ -36,12 +36,10 @@ export function PriceSearch({ value, onChange, label, className }: {
 }
 
 export function SupplierName({ group }: { group: PriceSupplier }) {
-  const { t } = useLocaleText();
-  const id = group.supplier.split("@")[0];
+  const id = group.supplier;
   return (
     <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
       <Provider id={id === "custom_http" ? "router_verified" : group.providerType || id} />
-      {group.site && <span className="shrink-0">{t(`settings.modelPrices.site.${group.site}`)}</span>}
     </span>
   );
 }

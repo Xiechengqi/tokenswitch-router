@@ -719,54 +719,75 @@ impl AppStore {
     /// first. Superseded payloads older than 30 days are compacted to `{}`;
     /// their rows stay because ACKs and Share bindings reference them.
     pub(crate) async fn sync_value_tariff_from_catalog(&self) -> Result<Option<String>, AppError> {
-        let published = self.publish_value_tariff_from_catalog().await;
+        self.sync_value_tariff(None).await
+    }
+    async fn sync_value_tariff(
+        &self,
+        edit: Option<(resource_tariff::ResourcePriceEdit, String, &str)>,
+    ) -> Result<Option<String>, AppError> {
+        // Discard stale work and immediately sample again. Persistent churn
+        // stays pending for the next delivery tick.
+        let published = match self.publish_value_tariff_from_catalog(edit.as_ref()).await {
+            Err(AppError::Conflict(_)) if edit.is_none() => {
+                self.publish_value_tariff_from_catalog(None).await?
+            }
+            result => result?,
+        };
         // Owner-price overlays follow in their own short transaction, derived
         // off the lock; until then each keeps its previous (valid) revision.
         // Every sync, including the one at startup, re-checks them.
         if let Err(error) = self.rederive_owner_tariffs().await {
             tracing::warn!(%error, "owner-price USD quota tariffs keep their previous revisions");
         }
-        published
+        Ok(published)
     }
-    async fn publish_value_tariff_from_catalog(&self) -> Result<Option<String>, AppError> {
-        let catalog = self.pricing_catalog();
-        if catalog.is_empty() {
-            return Ok(None);
-        }
-        let derived_from = catalog.revision().to_string();
-        let now = Utc::now();
-        {
-            let conn = self.conn.lock().await;
-            if self.pricing_catalog().revision() != derived_from {
-                return Ok(None);
-            }
-            delivery::mark_target(&conn, &derived_from, now.timestamp_millis())?;
-        }
+    async fn publish_value_tariff_from_catalog(
+        &self,
+        edit: Option<&(resource_tariff::ResourcePriceEdit, String, &str)>,
+    ) -> Result<Option<String>, AppError> {
         use crate::supplier_prices::quota;
-        let ((resource_revision, resource_settings), inputs) = {
+        let (catalog, now, resource_revision, resource_settings, inputs) = {
             let conn = self.conn.lock().await;
+            let catalog = self.pricing_catalog();
+            if catalog.is_empty() {
+                return if edit.is_some() {
+                    Err(AppError::Conflict("publish text model prices first".into()))
+                } else {
+                    Ok(None)
+                };
+            }
+            let now = Utc::now();
+            let (revision, settings) = match edit {
+                Some((input, ..)) => (input.expected_revision, input.settings.clone()),
+                None => resource_tariff::resource_settings(&conn)?,
+            };
+            delivery::mark_target(&conn, catalog.revision(), now.timestamp_millis())?;
             (
-                resource_tariff::resource_settings(&conn)?,
+                catalog,
+                now,
+                revision,
+                settings,
                 quota::Inputs::read(&conn)?,
             )
         };
-        let bindings = inputs.version();
+        let derived_from = catalog.revision().to_string();
         let at_unix = now.timestamp();
         // Deriving and hashing a few MiB is CPU work; keep it off the runtime.
-        let (json, revision, overlays) = tokio::task::spawn_blocking(move || {
-            let mut snapshot = catalog.execution_snapshot(at_unix).map_err(db_error)?;
-            let plan = inputs.derive(&catalog, at_unix, &resource_settings.exact_aliases);
-            let overlays = plan.serialize()?;
-            quota::apply(&mut snapshot, plan.global);
-            resource_tariff::overlay_text_mappings(&mut snapshot, &resource_settings)?;
-            let json = snapshot
-                .canonical_json()
-                .map_err(|e| AppError::Internal(format!("derive USD quota tariff failed: {e}")))?;
-            let revision = PricingSnapshot::revision_of_canonical_json(&json);
-            Ok::<_, AppError>((json, revision, overlays))
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("derive USD quota tariff failed: {e}")))??;
+        let (json, revision, resources, resource_hash, overlays, fingerprint) =
+            tokio::task::spawn_blocking(move || {
+                let fingerprint = inputs.fingerprint();
+                let mut snapshot = catalog.execution_snapshot(at_unix).map_err(db_error)?;
+                let plan = inputs.derive(&catalog, at_unix, &resource_settings.exact_aliases);
+                let overlays = plan.serialize()?;
+                quota::apply(&mut snapshot, plan.global);
+                let json = resource_tariff::overlay(&mut snapshot, &resource_settings, false)?;
+                let revision = PricingSnapshot::revision_of_canonical_json(&json);
+                let resources = resource_tariff::overlay(&mut snapshot, &resource_settings, true)?;
+                let hash = PricingSnapshot::revision_of_canonical_json(&resources);
+                Ok::<_, AppError>((json, revision, resources, hash, overlays, fingerprint))
+            })
+            .await
+            .map_err(db_error)??;
         let now_ms = now.timestamp_millis();
         let conn = self.conn.lock().await;
         let tx = conn
@@ -775,10 +796,16 @@ impl AppStore {
         // A concurrent price edit swapped the catalog meanwhile; its own sync
         // publishes the newer prices, and this older derivation must not win.
         if self.pricing_catalog().revision() != derived_from
-            || quota::version(&tx)? != bindings
-            || resource_tariff::resource_settings(&tx)?.0 != resource_revision
+            || quota::Inputs::read(&tx)?.fingerprint() != fingerprint
         {
-            return Ok(None);
+            return Err(AppError::Conflict(
+                "model prices changed; reload before saving".into(),
+            ));
+        }
+        if resource_tariff::resource_settings(&tx)?.0 != resource_revision {
+            return Err(AppError::Conflict(
+                "resource prices changed; reload before saving".into(),
+            ));
         }
         // Two derivations of the same catalog may straddle a future price
         // generation. A slower, earlier derivation must not overwrite one
@@ -788,7 +815,19 @@ impl AppStore {
             params![derived_from],|r|r.get(0),
         ).optional().map_err(db_error)?;
         if last_publication.is_some_and(|published_at| published_at > now_ms) {
-            return Ok(None);
+            return Err(AppError::Conflict(
+                "a newer tariff is already published".into(),
+            ));
+        }
+        if let Some((_, payload, actor)) = edit {
+            let next = resource_revision
+                .checked_add(1)
+                .ok_or_else(|| db_error("price revision exhausted"))?;
+            tx.execute("INSERT INTO resource_price_catalog VALUES(1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,payload_json=excluded.payload_json,updated_at_ms=excluded.updated_at_ms", params![next, payload, now_ms])?;
+            tx.execute(
+                "INSERT INTO resource_price_history VALUES(?1,?2,?3,?4)",
+                params![next, payload, actor, now_ms],
+            )?;
         }
         let current = read_settings_meta(&tx)?;
         let changed = current.revision.as_deref() != Some(revision.as_str());
@@ -810,8 +849,8 @@ impl AppStore {
                 ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,version=excluded.version",
                 params![revision,current.version.checked_add(1).ok_or_else(|| db_error("configuration version overflow"))?]).map_err(db_error)?;
         }
-        quota::publish(&tx, bindings, overlays)?;
-        resource_tariff::publish(&tx, now_ms)?;
+        quota::publish(&tx, &fingerprint, overlays)?;
+        resource_tariff::publish(&tx, now_ms, &resources, &resource_hash)?;
         tx.execute(
             "UPDATE share_value_pricing_snapshots SET payload_json='{}'
              WHERE revision<>?1 AND revision NOT IN (SELECT revision FROM share_value_resource_pricing_config)

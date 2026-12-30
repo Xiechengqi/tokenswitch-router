@@ -28,7 +28,6 @@ export type PriceSupplier = {
   supplier: string;
   providerType: string | null;
   familyId: string | null;
-  site: "intl" | "cn" | null;
   listFetchedAtMs: number | null;
   listStale: boolean;
   models: SupplierModelPrice[];

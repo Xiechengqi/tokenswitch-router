@@ -477,9 +477,14 @@ fn settlements_at_or_before_the_cursor_are_not_checked() {
 fn prices(entries: &[(&str, &str, i64, bool)]) -> supply::PriceBook {
     let mut book = supply::PriceBook::new();
     for &(model, supplier, ppm, ready) in entries {
-        book.entry(model.into())
-            .or_default()
-            .insert(supplier.into(), supply::Price { ppm, ready });
+        book.entry(model.into()).or_default().insert(
+            supplier.into(),
+            supply::Price {
+                ppm,
+                ready,
+                cost: ppm.into(),
+            },
+        );
     }
     book
 }
@@ -494,6 +499,12 @@ fn key_prices_respect_scope_transient_supply_and_higher_priority_states() {
     )
     .unwrap();
     let row = |book: &supply::PriceBook| keys::rows(&c, "b", T + 20, book).unwrap().remove(0);
+    // A higher coefficient can buy the lowest output price, provided it fits.
+    let mut offers = prices(&[("m", "a", 500000, true), ("m", "b", 200000, true)]);
+    offers.get_mut("m").unwrap().get_mut("b").unwrap().cost = 600000;
+    assert_eq!(row(&offers)["lowestCoefficientPpm"], 500000);
+    offers.get_mut("m").unwrap().get_mut("b").unwrap().ppm = 100000;
+    assert_eq!(row(&offers)["state"], "active");
     let book = prices(&[("m", "fast", 500000, true), ("m", "cheap", 100000, false)]);
     assert_eq!(row(&book)["state"], "active");
     c.execute(

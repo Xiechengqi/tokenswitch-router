@@ -32,6 +32,16 @@ test("positive origin beats a majority, but free and regional variants do not", 
   assert.equal(pick(quote("openai/other"), quote("a/other")), "a/other");
 });
 
+test("regional-only Bedrock aliases require matching tariffs and never displace a global price", () => {
+  const model = "anthropic.claude-3-haiku-20240307-v1:0";
+  const east = quote("bedrock/us-gov-east-1/" + model);
+  const west = quote("bedrock/us-gov-west-1/" + model);
+  assert.equal(pick(west, east), east.priceKey);
+  assert.equal(pick(west, east, quote("other/" + model)), "other/" + model);
+  west.rates[0].cacheWrite5m = "5";
+  assert.equal(pick(west, east), undefined);
+});
+
 test("group by exact standard input, output and cache read, retaining the representative's other tiers", () => {
   const best = quote("together_ai/org/m");
   best.rates.unshift({ ...best.rates[0], contextTier: "long", input: "99" });

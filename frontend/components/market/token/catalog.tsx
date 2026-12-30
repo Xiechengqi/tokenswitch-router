@@ -35,7 +35,7 @@ import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
 import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import { modelGroups, offerStatus, readyPercent, type ModelGroup, type ModelSort } from "./model-groups";
-import { priceBadge } from "./pricing";
+import { outputCost } from "./pricing";
 import { firstToken, outputRate } from "./speed";
 import { Recovery } from "./trial";
 
@@ -339,7 +339,7 @@ function ModelCard({ group, searchable, others, choose, remind }: { group: Model
   const [lead] = group.offers;
   const total = estimates(lead);
   const base = lead.price?.rates["standard/base"];
-  const from = Math.min(...others.filter((m) => m.price).map((m) => m.coefficientPpm));
+  const from = others.filter(m => m.price).reduce<Model | undefined>((best, m) => !best || outputCost(m) < outputCost(best) ? m : best, undefined);
   return (
     <article className="@container relative isolate flex min-w-0 flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm transition-[border-color,box-shadow] duration-200 hover:border-slate-300 hover:shadow-md">
       <header className="min-w-0">
@@ -426,9 +426,7 @@ function ModelCard({ group, searchable, others, choose, remind }: { group: Model
             <>
               <span className="truncate">
                 {w(`另有 ${others.length} 家`, `${others.length} more`)}
-                {Number.isFinite(from)
-                  ? w("，", from < 1_000_000 ? ", up to " : ", from ") + priceBadge(from, w) + w("起", "")
-                  : ""}
+                {from && w("，输出 ", ", output from ") + rate(from.price?.rates["standard/base"]?.output, from.coefficientPpm) + w(" 起", "")}
               </span>
               <span aria-hidden className="ml-auto flex shrink-0 items-center gap-1.5">
                 {others.slice(0, 4).map((m) => (

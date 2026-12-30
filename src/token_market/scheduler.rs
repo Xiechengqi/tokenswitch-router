@@ -338,6 +338,12 @@ pub(super) fn survey(
             distance: 2,
             tier: 0,
             rate: offer.coefficient_ppm,
+            cost: offer
+                .quote
+                .as_ref()
+                .map_or(i128::from(offer.coefficient_ppm), |q| {
+                    pricing::output_cost(&q.price, offer.coefficient_ppm)
+                }),
             load,
         })
         .collect::<Vec<_>>();
@@ -382,6 +388,7 @@ struct Choice<'a> {
     tier: usize,
     load: Load,
     rate: i64,
+    cost: i128,
 }
 
 fn sort_choices(choices: &mut [Choice<'_>], now: i64, pressure: bool, quality: bool, oldest: i64) {
@@ -401,12 +408,12 @@ impl Choice<'_> {
         pressure: bool,
         quality: bool,
         oldest: i64,
-    ) -> (u8, i64, usize, bool, i64, bool, bool, i64, i64, &str) {
+    ) -> (u8, i128, usize, bool, i64, bool, bool, i64, i64, &str) {
         let l = &self.load;
         (
             // A running conversation does not follow the price.
             self.distance,
-            self.rate,
+            self.cost,
             self.tier,
             pressure && l.pressure,
             l.in_flight,
@@ -465,22 +472,24 @@ pub(super) fn select_tx(
         options.closed,
         now,
     )?;
-    let mut full_member: Option<i64> = None;
+    let mut full_member: Option<i128> = None;
     let mut choices = Vec::new();
     let mut rejected = std::collections::BTreeMap::<&str, usize>::new();
     let mut retry = None;
     let mut retry_limited = false;
-    let mut busy_rate = None;
+    let mut busy_cost = None;
     let mut probing = false;
     let mut over = None;
     let mut affordable_wait = false;
     // A failed first supplier can disappear before the replacement.
     // Keep the earlier comparison price in the audit and buyer receipt.
-    let mut lowest = if used.is_empty() {
-        i64::MAX
-    } else {
-        c.query_row("SELECT min(json_extract(decision_json,'$.lowestPpm')) FROM token_market_attempts WHERE order_id=?1",params![order],|r|r.get::<_,Option<i64>>(0))?.unwrap_or(i64::MAX)
-    };
+    let mut lowest = (i128::MAX, i64::MAX);
+    if !used.is_empty() && let Some((cost, ppm)) = c.query_row(
+        "SELECT decision_json->>'lowestCost',decision_json->>'lowestPpm' FROM token_market_attempts
+         WHERE order_id=?1 AND decision_json->>'lowestCost' IS NOT NULL ORDER BY position DESC LIMIT 1",
+        params![order],|r|Ok((r.get::<_,String>(0)?, r.get(1)?))).optional()? {
+        lowest = (cost.parse().map_err(|_| pricing::invalid())?, ppm);
+    }
     let mut available = HashSet::new();
     let note = |o: &Offer, load: &Load, rate: i64, state: &'static str| {
         if let Some(trace) = options.trace {
@@ -498,7 +507,7 @@ pub(super) fn select_tx(
         }
     };
     for (o, load) in offers.iter().zip(loads) {
-        let rate = rates.effective(o.binding.supplier(), o.coefficient_ppm);
+        let (cost, rate) = rates.effective(o);
         let at_home = home.as_ref().is_some_and(|h| h.share == o.share);
         if at_home {
             absence = if used.contains(&o.pool) {
@@ -514,7 +523,9 @@ pub(super) fn select_tx(
             *rejected.entry("blocked").or_default() += 1;
             continue;
         }
-        lowest = lowest.min(rate);
+        if rates.cap.is_none_or(|cap| rate <= cap) {
+            lowest = lowest.min((cost, rate));
+        }
         if used.contains(&o.pool) {
             note(o, &load, rate, "tried");
             *rejected.entry("tried").or_default() += 1;
@@ -528,7 +539,7 @@ pub(super) fn select_tx(
         let tier = group.tier(&o.pool);
         if rates.cap.is_some_and(|cap| rate > cap) {
             if load.until == 0 && !load.busy {
-                over = Some(over.map_or(rate, |min: i64| min.min(rate)))
+                over = Some(over.map_or((cost, rate), |min: (i128, i64)| min.min((cost, rate))))
             }
             note(o, &load, rate, "price");
             *rejected.entry("price").or_default() += 1;
@@ -552,9 +563,9 @@ pub(super) fn select_tx(
             } else {
                 full_home |= at_home;
                 if tier == 0 {
-                    full_member = Some(full_member.map_or(rate, |x: i64| x.min(rate)));
+                    full_member = Some(full_member.map_or(cost, |x: i128| x.min(cost)));
                 }
-                busy_rate = Some(busy_rate.map_or(rate, |x: i64| x.min(rate)));
+                busy_cost = Some(busy_cost.map_or(cost, |x: i128| x.min(cost)));
             }
             note(o, &load, rate, "busy");
             *rejected.entry("busy").or_default() += 1;
@@ -569,6 +580,7 @@ pub(super) fn select_tx(
         available.insert(&o.pool);
         note(o, &load, rate, "ready");
         choices.push(Choice {
+            cost,
             rate,
             offer: o,
             load,
@@ -617,7 +629,7 @@ pub(super) fn select_tx(
     let settled = chosen.as_ref().is_some_and(|x| x.distance == 0);
     // Only an initial dispatch with no alternative may enter the longer
     // queue. Price, home, group and replacement waits stay on the short path.
-    let busy = probing || busy_rate.is_some();
+    let busy = probing || busy_cost.is_some();
     if chosen.is_none() && used.is_empty() && busy {
         return Err(unavailable(&model, true));
     }
@@ -627,8 +639,8 @@ pub(super) fn select_tx(
             // Borrowing widens the circle, so its own accounts get a moment.
             || chosen
                 .as_ref()
-                .is_some_and(|x| x.tier > 0 && full_member.is_some_and(|rate| x.rate >= rate))
-            || busy_rate.is_some_and(|rate| chosen.as_ref().is_none_or(|x| x.rate > rate)))
+                .is_some_and(|x| x.tier > 0 && full_member.is_some_and(|price| x.cost >= price))
+            || busy_cost.is_some_and(|price| chosen.as_ref().is_none_or(|x| x.cost > price)))
     {
         return Err(AppError::Coded {
             status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -643,11 +655,12 @@ pub(super) fn select_tx(
         distance,
         tier,
         binding,
+        cost,
         rate,
     }) = chosen
     else {
         // An affordable supplier in cooldown still offers a way to retry.
-        if !affordable_wait && let Some(rate) = over {
+        if !affordable_wait && let Some((_, rate)) = over {
             rates.check(rate)?;
         }
         return Err(if busy {
@@ -664,11 +677,11 @@ pub(super) fn select_tx(
     mark(&offer.share, "chosen", sticky);
     let decision = json!({
         "class":options.class,"ceilingPpm":rates.cap,"offered":offers.len(),"eligiblePools":available.len(),"rejected":rejected,
-        "sticky":sticky,"borrowed":tier>0,"coefficientPpm":rate,"lowestPpm":lowest,"waitedMs":options.waited_ms,
+        "sticky":sticky,"borrowed":tier>0,"coefficientPpm":rate,"lowestPpm":lowest.1,"lowestCost":lowest.0.to_string(),"aboveLowest":cost>lowest.0,"waitedMs":options.waited_ms,
         "pressure":load.pressure,"degraded":load.quality,"modelActive":load.in_flight,"poolActive":load.total,"capacity":load.capacity,
         "policy":if quality{"quality"}else if pressure{"balanced"}else{"shadow"},
         "shadowDiffers":original!=balanced,"qualityDiffers":adjusted!=balanced,
-        "reason":if sticky{"session"}else if rate>lowest {"fallback"}else if original.as_ref()!=Some(&offer.share){"balance"}else{"rotation"}
+        "reason":if sticky{"session"}else if cost>lowest.0 {"fallback"}else if original.as_ref()!=Some(&offer.share){"balance"}else{"rotation"}
     });
     let (terms, reserve) = billing::quote_tx(
         c,

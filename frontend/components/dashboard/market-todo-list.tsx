@@ -25,7 +25,7 @@ export function MarketTodoList({ page: { total, items } }: { page: MarketTodos }
       <ul className="divide-y divide-slate-200">
         {items.slice(0, expanded ? items.length : PREVIEW).map(item => {
           const { kind, deadlineMs, amountUnits } = item;
-          const label = kind === "token_claim" ? modelName(item.label) : item.label;
+          const label = kind === "owner_supplier_prices" ? "" : kind === "token_claim" ? modelName(item.label) : item.label;
           const market = item.market === "client" ? "Client" : item.market === "token" ? "Token" : "Share";
           const effect = t(`notificationCenter.todo.effect.${consequence[kind]}`);
           const left = deadlineMs == null ? null : deadlineMs - now;
@@ -38,7 +38,7 @@ export function MarketTodoList({ page: { total, items } }: { page: MarketTodos }
             <li key={`${kind}:${market}:${item.objectId}`}>
               <a href={todoHref(item)} className="block rounded-lg px-3 py-2 text-slate-900 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                 <div className="flex min-w-0 items-baseline gap-x-1 text-sm font-medium">
-                  <span className={kind === "owner_sources" || kind === "owner_prices" ? "min-w-0 [overflow-wrap:anywhere]" : "shrink-0"}>{t(`notificationCenter.todo.action.${kind}`, { market, count: item.count ?? 1 })}</span>
+                  <span className={!label ? "min-w-0 [overflow-wrap:anywhere]" : "shrink-0"}>{t(`notificationCenter.todo.action.${kind}`, { market, count: item.count ?? 1 })}</span>
                   {label && <span className="min-w-0 truncate" title={label}>· {label}</span>}
                 </div>
                 <div className={cn("mt-0.5 break-words text-xs leading-5 tabular-nums", left != null && left <= DAY ? "text-amber-800" : "text-slate-600")}>

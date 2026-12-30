@@ -1673,7 +1673,7 @@ Share 直连隧道另有独立白名单:`/v1`、`/v1/`、`/v1beta`、`/v1beta/`�
 
 ### 13.1 不可变执行价目（由模型价格自动派生）
 
-Router 从随版本发布的 `pricing/model-prices.json` 读取 LiteLLM 派生价。已知 Share 和 app 时，按实际绑定的 provider 识别供应商。编程套餐按 profile 或 family 区分，不能只看共用的 `claude` 类型。站点能确定时追加 `@cn` 或 `@intl`，自定义来源统一用 `custom_http`。Token 市场的准入键仍用原短名，自定义来源对应 `router_verified`。
+Router 从随版本发布的 `pricing/model-prices.json` 读取 LiteLLM 派生价。已知 Share 和 app 时，按实际绑定的 provider 识别供应商。编程套餐按 profile 或 family 区分，不能只看共用的 `claude` 类型。供应商键只用短名，例如 `codebuddy_oauth`。同一供应商的国内站和国际站共用同名模型的价格，自定义来源统一用 `custom_http`。Token 市场的准入键仍用原短名，自定义来源对应 `router_verified`。
 
 查价先用站长为该供应商和模型设置的手填价或锚定价。按量渠道如 OpenRouter、Bedrock、OpenCode Zen 接着查本渠道的 LiteLLM 条目。仍无结果时按模型名匹配。订阅类跳过渠道价，无法识别供应商的请求直接按模型名匹配。每个精确候选先取查询时刻生效的同名价格，再查派生别名。站长给别名本身定价时，按名查价和执行快照都用站长价。覆盖到期或取消后恢复别名。Share 主人的价格只补缺价。历史展示沿用窗口末价格，恢复自动会保留旧设置的有效区间。
 
@@ -1683,7 +1683,7 @@ Router 从随版本发布的 `pricing/model-prices.json` 读取 LiteLLM 派生�
 
 | 方法与路径 | 约定 |
 | --- | --- |
-| `GET /v1/admin/supplier-model-prices` | 返回目录 `revision` 和 `suppliers`。每个供应商列出列表时间、陈旧状态和模型。每行有 `status`（`manual`、`anchored`、`auto`、`unpriced`）、`priceKey`、`ratesMicrosPer1m`、`settingRevision`、`anchorMissing`、`quotaConflict`、`requests7d` 和缺价建议 `suggestion`。 |
+| `GET /v1/admin/supplier-model-prices` | 返回目录 `revision` 和 `suppliers`。按供应商短名分组，列出列表时间、陈旧状态和模型，不返回 `site`。每行有 `status`（`manual`、`anchored`、`auto`、`unpriced`）、`priceKey`、`ratesMicrosPer1m`、`settingRevision`、`anchorMissing`、`quotaConflict`、`requests7d` 和缺价建议 `suggestion`。 |
 | `GET /v1/admin/price-entries?q=deepseek%20flash&limit=20` | 仅搜索 LiteLLM 条目，空格分词全部命中，优先精确名和首选原厂条目。返回 `entries`。 |
 | `PUT /v1/admin/supplier-model-prices` | 请求带 `supplier`、`model`、`expectedRevision`（初次为 `null`）。`kind=anchor` 带 `priceKey`，按原价跟随全部档位。`kind=manual` 带 `rates`，使用管理员价格的美元小数字符串，允许全零。 |
 | `DELETE /v1/admin/supplier-model-prices` | 请求带 `supplier`、`model` 及当前 `expectedRevision`，恢复自动匹配。两种写操作都返回更新后的模型行，版本冲突返回 409。 |
@@ -1692,15 +1692,17 @@ Router 从随版本发布的 `pricing/model-prices.json` 读取 LiteLLM 派生�
 
 **Client 候选列表**
 
-Router 通过安装隧道以与 `/_share-router/health` 相同的安装级签名请求 `GET /_share-router/supplier-models`。响应含 `schemaVersion=1`、`revision` 和 `suppliers`。各组带 `familyId`（缺 family 时用 profileId）、`providerType`、`site`、`fetchedAtMs`、`stale`、`truncated`、`models`。模型只取 `id` 和可选的 `displayName`。Qoder 国际站使用 `intl`。自定义来源不参与上报。
+Router 通过安装隧道以与 `/_share-router/health` 相同的安装级签名请求 `GET /_share-router/supplier-models`。响应含 `schemaVersion=1`、`revision` 和 `suppliers`。各组带 `familyId`（缺 family 时用 profileId）、`providerType`、`site`、`fetchedAtMs`、`stale`、`truncated`、`models`。模型只取 `id` 和可选的 `displayName`。可选的 `site` 只校验 `cn` 或 `intl`，随后丢弃。同一 Client 的同名供应商按模型 ID 取并集。自定义来源不参与上报。
 
 独立任务并发 2，在线约每 6 小时错开拉取，重连后尽快刷新。以 `ETag` 和 `If-None-Match` 协商，304 保留原列表。403 或 404（包括签名失败）静默退避 6 小时。响应限 1 MiB、64 组，每组最多 1,000 个模型，逐项校验。有效响应按安装整体替换，删除安装时清理。已出租或锁定的 Client 返回空数组，只清该安装的候选。候选和倍率不参与定价、额度派生或市场准入。
 
 **额度兼容**
 
-每日额度和美元额度沿用只含模型名的 v1/v2 快照。若已知使用该名称的供应商费率完全一致，且全局按名查不到价格，Router 把价格副本写入全局 `models`。其他差异只覆盖绑定对应供应商的安装，移除同名别名，保留资源价。一个安装内同名不同价时按标准档输出价较高者执行，输出价相同优先较低输入价，并标记 `quotaConflict`。被覆盖的 Share 主人价保留为 `shadowed`。价格或绑定变化后重新派生，内容相同的快照共用修订，没有价差的安装沿用全局版本。
+每日额度和美元额度沿用只含模型名的 v1/v2 快照。若已知使用该名称的供应商费率完全一致，且全局按名查不到价格，Router 把价格副本写入全局 `models`。其他差异只覆盖绑定对应供应商的安装，移除同名别名，保留资源价。一个安装内同名不同价时按标准档输出价较高者执行，输出价相同优先较低输入价，并标记 `quotaConflict`。被覆盖的 Share 主人价保留为 `shadowed`。内容相同的快照共用修订，没有价差的安装沿用全局版本。
 
-`scripts/pricing/derive-model-prices.mjs` 保留所有渠道条目。没有同名模型键时，才为路径末段生成精确别名。地区路径不参与选价。优先选有正价的原厂条目，否则按标准基础档的输入、输出、缓存读取三项相同分组，取条目最多的组。有正价时排除三项全零的条目。并列时依次优先有缓存读取价、含大渠道的组。组内优先大渠道，最后按计价键升序决定。大渠道为 `azure_ai`、`dashscope`、`tencent`、`together_ai` 和 `bedrock`。长上下文等其他档位沿用入选条目。可用 `node scripts/pricing/derive-model-prices.mjs --from-catalog pricing/model-prices.json` 离线重算别名和修订。
+价格、选择和资源映射变化时发布。后台每 15 秒检查安装绑定的供应商集合、绑定声明的模型、近期使用和启用商品提供的模型与供应商组合。额度、健康信息和请求次数变化不会触发推导。写入前复核这些输入，变化时保留上一版并立即重试一次，后续由后台继续重试。
+
+`scripts/pricing/derive-model-prices.mjs` 保留所有渠道条目。没有同名模型键时，才为路径末段生成精确别名。优先使用非地区路径。仅有地区条目时，至少两个地区属于同一渠道且完整费率和阶梯一致才生成别名。优先选有正价的原厂条目，否则按标准基础档的输入、输出、缓存读取三项相同分组，取条目最多的组。有正价时排除三项全零的条目。并列时依次优先有缓存读取价、含大渠道的组。组内优先大渠道，最后按计价键升序决定。大渠道为 `azure_ai`、`dashscope`、`tencent`、`together_ai` 和 `bedrock`。长上下文等其他档位沿用入选条目。可用 `node scripts/pricing/derive-model-prices.mjs --from-catalog pricing/model-prices.json` 离线重算别名和修订。
 
 别名变化会改变快照修订。Client 激活新修订后，新请求采用新价。已计费的请求保留原金额。Share 用量汇总和健康记录保留请求中的模型名，公开用量占比按读取时解析出的键合并。
 

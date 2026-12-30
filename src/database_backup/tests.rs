@@ -98,10 +98,7 @@ fn online_copy_includes_committed_wal_pages_and_generated_columns_during_a_write
 
 fn rewind_supplier_prices(db: &crate::db::Connection) {
     db.execute_batch(
-        "DROP TRIGGER supplier_binding_added; DROP TRIGGER supplier_binding_removed;
-         DROP TRIGGER supplier_binding_changed; DROP TRIGGER supplier_product_added;
-         DROP TRIGGER supplier_product_removed; DROP TRIGGER supplier_product_changed;
-         DROP TABLE supplier_price_state;
+        "DROP TABLE supplier_price_state;
          DROP TABLE supplier_price_overlays; DROP TABLE supplier_model_usage;
          DROP TABLE supplier_models; DROP TABLE supplier_price_history;
          DROP TABLE supplier_model_prices; ALTER TABLE share_request_logs DROP COLUMN price_supplier;

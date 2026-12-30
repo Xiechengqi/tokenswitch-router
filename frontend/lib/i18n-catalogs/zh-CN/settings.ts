@@ -1001,8 +1001,6 @@ export default {
  "settings.modelPrices.saveFailed": "未能确认改价结果，请刷新核对后重试。",
  "settings.modelPrices.searchEntries": "搜索 LiteLLM 模型",
  "settings.modelPrices.searchName": "搜索模型名或显示名",
- "settings.modelPrices.site.cn": "国内站",
- "settings.modelPrices.site.intl": "国际站",
  "settings.modelPrices.source": "来源",
  "settings.modelPrices.stale": "完整模型列表可能已过期，上次获取时间为 {time}。",
  "settings.modelPrices.status.all": "全部",

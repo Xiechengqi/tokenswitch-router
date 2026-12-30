@@ -27,7 +27,7 @@ fn text(value: &Value, max: usize) -> Option<&str> {
         .as_str()
         .filter(|v| !v.is_empty() && v.len() <= max && !v.chars().any(char::is_control))
 }
-fn parse(bytes: &[u8]) -> Option<Vec<Value>> {
+pub(super) fn parse(bytes: &[u8]) -> Option<Vec<Value>> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -80,10 +80,9 @@ fn parse(bytes: &[u8]) -> Option<Vec<Value>> {
         if models.len() > 1000 {
             continue;
         }
-        let supplier = with_site(key, site);
         let mut push = |id: &str, name: Option<&str>| {
             result.push(serde_json::json!([
-                supplier,
+                key,
                 id,
                 name,
                 family,
@@ -109,7 +108,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<Value>> {
     }
     Some(result)
 }
-fn replace(c: &Connection, installation: &str, rows: &str) -> Result<()> {
+pub(super) fn replace(c: &Connection, installation: &str, rows: &str) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "DELETE FROM supplier_models WHERE installation_id=?1",
@@ -257,25 +256,7 @@ pub(crate) async fn run(store: AppStore, proxy: Arc<ProxyRegistry>) -> anyhow::R
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     };
-    let bindings = async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let dirty = store
-                .conn
-                .lock()
-                .await
-                .query_row(
-                    "SELECT bindings<>published FROM supplier_price_state",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false);
-            if dirty {
-                store.publish_price_edit().await;
-            }
-        }
-    };
-    tokio::join!(poll(&store, &proxy), maintenance, bindings);
+    tokio::join!(poll(&store, &proxy), maintenance);
     Ok(())
 }
 
@@ -290,8 +271,12 @@ mod tests {
             insert_installation(&store, id).await;
         }
         let c = store.conn.lock().await;
-        let rows = r#"[["qoder_cosy@intl","m",null,"codex.qoder_cosy",null,123,false]]"#;
-        c.execute("INSERT INTO supplier_model_prices VALUES('qoder_cosy@intl','m','anchor','k',1,123,'admin')",[]).unwrap();
+        let rows = r#"[["qoder_cosy","m",null,"codex.qoder_cosy",null,123,false]]"#;
+        c.execute(
+            "INSERT INTO supplier_model_prices VALUES('qoder_cosy','m','anchor','k',1,123,'admin')",
+            [],
+        )
+        .unwrap();
         for id in ["i1", "i2"] {
             replace(&c, id, rows).unwrap();
         }
@@ -334,7 +319,7 @@ mod tests {
         assert_eq!(
             decode(vec![group.clone()]).unwrap(),
             vec![json!([
-                "qoder_cosy@intl",
+                "qoder_cosy",
                 "abc",
                 null,
                 "codex.qoder_cosy",

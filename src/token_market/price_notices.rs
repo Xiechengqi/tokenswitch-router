@@ -76,7 +76,7 @@ pub(super) fn official_tx(
     let mut recipients = BTreeMap::new();
     let mut paid = c.prepare(
         "SELECT DISTINCT buyer FROM token_market_orders INDEXED BY token_market_orders_product
-        WHERE model=?1 AND coalesce(json_extract(terms_json,'$.priceSupplier'),supplier)=?5 AND started_ms>=?2 AND settled_ms BETWEEN ?3 AND ?4 AND key_id!='web'
+        WHERE model=?1 AND supplier=?5 AND started_ms>=?2 AND settled_ms BETWEEN ?3 AND ?4 AND key_id!='web'
         AND status='success' AND paid_units>0 AND payout IS NOT 'refunded'",
     )?;
     for (model, change) in changes.iter().filter(|(_, v)| v.raised) {
@@ -259,12 +259,19 @@ impl Batch {
             let prices = book(&models)?;
             for (buyer, key, rules, used, cap) in blocked {
                 let rates = keys::scoped_prices(&prices, &rules);
-                if used.iter().all(|m| rates.get(m).is_some_and(|&r| r > cap)) {
+                if used
+                    .iter()
+                    .all(|m| rates.get(m).is_some_and(|r| r.ppm > cap))
+                {
                     for m in used {
-                        notices
-                            .entry(buyer.clone())
-                            .or_default()
-                            .push(Item::new(c, &key, &rules, &m, rates[&m], None)?);
+                        notices.entry(buyer.clone()).or_default().push(Item::new(
+                            c,
+                            &key,
+                            &rules,
+                            &m,
+                            rates[&m].ppm,
+                            None,
+                        )?);
                     }
                 }
             }
@@ -514,7 +521,11 @@ fn blocked_current_tx(
         let Some(rules) = live_rules(c, buyer, &item.key_id, item.cap, ts)? else {
             return Ok(false);
         };
-        if keys::scoped_prices(prices, &rules).get(&item.model) != Some(&item.price) {
+        if keys::scoped_prices(prices, &rules)
+            .get(&item.model)
+            .map(|p| p.ppm)
+            != Some(item.price)
+        {
             return Ok(false);
         }
     }
@@ -564,7 +575,15 @@ mod tests {
         let current = |ppm| {
             let prices = [(
                 "m".into(),
-                [("codex".into(), supply::Price { ppm, ready: true })].into(),
+                [(
+                    "codex".into(),
+                    supply::Price {
+                        ppm,
+                        ready: true,
+                        cost: ppm.into(),
+                    },
+                )]
+                .into(),
             )]
             .into();
             blocked_current_tx(&c, "b", &items, ts, &prices).unwrap()

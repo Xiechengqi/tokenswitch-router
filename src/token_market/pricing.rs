@@ -13,8 +13,6 @@ const DENOMINATOR: i128 = 3_125_000_000_000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Terms {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub price_supplier: Option<String>,
     pub price_key: String,
     pub price_revision: String,
     pub coefficient_ppm: i64,
@@ -25,12 +23,14 @@ pub(super) struct Terms {
     pub price: ExecutionModelPrice,
 }
 
-pub(super) fn output(price: &ExecutionModelPrice) -> i64 {
-    price
+// Compare the standard output rate without rounding the ppm product.
+pub(super) fn output_cost(price: &ExecutionModelPrice, ppm: i64) -> i128 {
+    let output = price
         .rates
         .get("standard/base")
         .and_then(|r| r.output.as_deref()?.parse().ok())
-        .unwrap_or(i64::MAX)
+        .unwrap_or(i64::MAX);
+    i128::from(output) * i128::from(ppm)
 }
 pub(super) fn invalid() -> AppError {
     AppError::coded_bad_request(
@@ -70,7 +70,6 @@ pub(super) fn freeze_model(
     let price = tariff_model(model, tier)?;
     let key = &model.price_key;
     Ok(Terms {
-        price_supplier: None,
         price_key: key.into(),
         price_revision: catalog.revision().into(),
         coefficient_ppm,

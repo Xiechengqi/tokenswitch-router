@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { consequence, latestNotificationTime, notificationBadge, notificationSeenAt, todoHref } from "./market-todos";
+import { consequence, latestNotificationTime, notificationBadge, notificationSeenAt, parseMarketTodos, todoHref, type MarketTodos } from "./market-todos";
 import { financeDeskHref, financeDeskLocation } from "./finance-navigation";
 import { notificationHref, type UserNotification } from "./user-notifications";
 
@@ -123,4 +123,19 @@ test("the missing price task opens model settings and explains the stop in both 
   assert.equal(interpolate(messages.en[action], task), "Sales paused for published models without a list price · 2");
   assert.match(messages["zh-CN"][effect], /模型与售价/);
   assert.match(messages.en[effect], /Models and prices/);
+});
+
+test("pending supplier prices show the count and survive an unknown task", async () => {
+  const { messages, interpolate } = await import("./i18n-all");
+  const task = { kind: "owner_supplier_prices", market: "token", objectId: "pending", label: "3 个模型待定价", count: 3 } as const;
+  const page = { total: 2, items: [{ kind: "future_task" }, task] } as MarketTodos;
+  assert.deepEqual(parseMarketTodos(page), { total: 1, items: [task] });
+  assert.equal(todoHref(task), "/settings/?section=model_prices&status=unpriced");
+  const action = `notificationCenter.todo.action.${task.kind}` as const;
+  const effect = `notificationCenter.todo.effect.${consequence[task.kind]}` as const;
+  assert.equal(interpolate(messages["zh-CN"][action], task), "有 3 个模型待定价");
+  assert.equal(interpolate(messages.en[action], task), "Models awaiting pricing · 3");
+  assert.match(messages["zh-CN"][effect], /买家.*无法.*购买/);
+  assert.match(messages.en[effect], /Buyers.*purchase/);
+  assert.throws(() => parseMarketTodos({ total: 1, items: [{ ...task, amountUnits: "x" }] }));
 });

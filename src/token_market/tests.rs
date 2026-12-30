@@ -577,7 +577,6 @@ fn same_binding_exact_model_and_passthrough_filters() {
     let p = supply::Product {
         model: MODEL.into(),
         price_key: "alias".into(),
-        sites: Default::default(),
         enabled: true,
         revision: 1,
         sources: [("codex_oauth".into(), None)].into(),
@@ -1840,7 +1839,7 @@ fn the_cheapest_supplier_goes_first_and_the_serving_one_sets_the_price() {
     let after = row(&a.order);
     assert_eq!((after.0.as_str(), after.1), ("codex", 300_000));
     assert!(after.2 >= before.2);
-    // Nothing but the coefficient may move, and only together with the supplier.
+    // The tariff may move only with the supplier. Commission and model stay frozen.
     for change in [
         "terms_json=json_set(terms_json,'$.coefficientPpm',1)",
         "supplier='x',terms_json=json_set(terms_json,'$.commissionBps',1)",
@@ -5461,6 +5460,146 @@ fn maintenance_prefers_other_clients_but_keeps_the_only_source() {
 
 mod search_orders;
 
+#[tokio::test]
+async fn codebuddy_without_a_share_site_uses_the_client_price_for_usage_quota_and_market() {
+    use crate::model_price_catalog::supplier::{Edit, edit};
+    use crate::share_value_pricing::PricingSnapshot;
+    use crate::store::{
+        AppStore,
+        share_value_quotas::owner_prices::{OwnerRates, installation_tariff_revision},
+        tests::{insert_installation, insert_share, test_share_request_log_entry},
+        upsert_share_request_log_tx,
+    };
+    use crate::supplier_prices::{admin, quota::Inputs, usage};
+    const SUPPLIER: &str = "codebuddy_oauth";
+    const NAME: &str = "deepseek-v4.1-flash-sg";
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    insert_installation(&store, "client").await;
+    insert_share(&store, "client", "s", "codebuddy-sg", "active").await;
+    let now = Utc::now();
+    let at = now.timestamp();
+    let email = "buyer@example.com";
+    {
+        let c = store.conn.lock().await;
+        let provider = json!({"id":"provider-test","app":"codex","name":"CodeBuddy","providerType":SUPPLIER,
+            "models":[{"slot":"default","actualModel":NAME}],"quotaPercent":95});
+        c.execute(
+            "UPDATE shares SET app_providers_json=?1 WHERE share_id='s'",
+            params![json!({"codex":[provider]}).to_string()],
+        )
+        .unwrap();
+        let group = |site, models: Vec<&str>| {
+            json!({"site":site,"familyId":"family.codebuddy_oauth",
+            "providerType":SUPPLIER,"stale":false,"truncated":false,"fetchedAtMs":at*1000,
+            "models":models.into_iter().map(|id|json!({"id":id})).collect::<Vec<_>>()})
+        };
+        let groups = admin::ingest_for_test(
+            &c,
+            "client",
+            json!({"schemaVersion":1,"revision":"r","suppliers":[
+                group("intl",vec![NAME,"intl-only"]),group("cn",vec![NAME,"cn-only"]),group("invalid",vec!["ignored"])
+            ]}),
+            at,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[SUPPLIER], ["cn-only", NAME, "intl-only"]);
+        let catalog = edit(
+            &c,
+            SUPPLIER,
+            NAME,
+            None,
+            Edit::Manual(OwnerRates {
+                input: 1_000_000,
+                output: 3_000_000,
+                cache_read: 0,
+                cache_write_5m: 0,
+                cache_write_1h: None,
+            }),
+            "owner",
+            at * 1000,
+        )
+        .unwrap();
+        store.install_catalog(&catalog);
+        let mut log = test_share_request_log_entry("r90b", "s", at);
+        log.provider_id = "provider-test".into();
+        log.user_email = Some(email.into());
+        log.actual_model = NAME.into();
+        log.input_tokens = 1;
+        log.output_tokens = 2;
+        upsert_share_request_log_tx(&c, "client", log).unwrap();
+        assert_eq!(
+            usage::recent(&c, at).unwrap(),
+            [(SUPPLIER.into(), NAME.into(), 1)]
+        );
+        assert!(Inputs::pending(&c).unwrap());
+    }
+    store.sync_value_tariff_from_catalog().await.unwrap();
+    let usage = store
+        .share_user_usage_breakdown_in_window(
+            "s",
+            Some(email),
+            Some((
+                now - chrono::Duration::seconds(1),
+                now + chrono::Duration::seconds(1),
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage.rows[0].equivalent_usd_micros.as_deref(), Some("7"));
+    let c = store.conn.lock().await;
+    for resources in [false, true] {
+        let revision = installation_tariff_revision(&c, "client", resources)
+            .unwrap()
+            .unwrap();
+        let raw: String = c
+            .query_row(
+                "SELECT payload_json FROM share_value_pricing_snapshots WHERE revision=?1",
+                params![revision],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let snapshot: PricingSnapshot = decode(&raw).unwrap();
+        assert_eq!(
+            snapshot.model(NAME).unwrap().rates["standard/base"]
+                .output
+                .as_deref(),
+            Some("3000000")
+        );
+    }
+    let product: supply::Product = serde_json::from_value(
+        json!({"model":NAME,"priceKey":NAME,"sources":{(SUPPLIER):500000},"enabled":true}),
+    )
+    .unwrap();
+    let quote = supply::terms(&c, &store, &product, at * 1000).unwrap();
+    assert_eq!(
+        quote.price.rates["standard/base"].output.as_deref(),
+        Some("3000000")
+    );
+    assert_eq!(quote.coefficient_ppm, 500_000);
+
+    assert!(!Inputs::pending(&c).unwrap());
+    c.execute("UPDATE shares SET app_providers_json=json_set(app_providers_json,'$.codex[0].quotaPercent',12,'$.codex[0].available',json('false'))",[]).unwrap();
+    c.execute("UPDATE supplier_model_usage SET requests=requests+1", [])
+        .unwrap();
+    assert!(!Inputs::pending(&c).unwrap());
+    c.execute("UPDATE shares SET app_providers_json=json_set(app_providers_json,'$.codex[0].models[0].actualModel','new')",[]).unwrap();
+    assert!(Inputs::pending(&c).unwrap());
+    c.execute("UPDATE shares SET app_providers_json=json_set(app_providers_json,'$.codex[0].models[0].actualModel',?1)",params![NAME]).unwrap();
+    assert!(!Inputs::pending(&c).unwrap());
+    c.execute(
+        r#"INSERT INTO token_market_products VALUES('new','new',1,'{"codebuddy_oauth":null}',1)"#,
+        [],
+    )
+    .unwrap();
+    assert!(Inputs::pending(&c).unwrap());
+    c.execute("UPDATE token_market_products SET enabled=0", [])
+        .unwrap();
+    assert!(!Inputs::pending(&c).unwrap());
+    c.execute("UPDATE shares SET bindings_json='{}'", [])
+        .unwrap();
+    assert!(Inputs::pending(&c).unwrap());
+}
+
 #[test]
 fn supplier_prices_freeze_the_selected_tariff_not_just_its_discount() {
     use crate::model_price_catalog::supplier::{Edit, edit};
@@ -5485,18 +5624,36 @@ fn supplier_prices_freeze_the_selected_tariff_not_just_its_discount() {
         )
         .unwrap()
     };
+    catalog(&c);
+    let mut rule = rules(None, "total");
+    rule.scope = None;
+    let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", rule, T).unwrap();
     save("codex_oauth", 1000000);
     let catalog = save("kiro_oauth", 3000000);
     store.install_catalog(&catalog);
-    let product:supply::Product=serde_json::from_value(json!({"model":MODEL,"priceKey":MODEL,"sources":{"codex_oauth":100000,"kiro_oauth":200000},"enabled":true})).unwrap();
+    let product:supply::Product=serde_json::from_value(json!({"model":MODEL,"priceKey":MODEL,"sources":{"codex_oauth":200000,"kiro_oauth":100000},"enabled":true})).unwrap();
     let initial = supply::terms(&c, &store, &product, T).unwrap();
+    assert_eq!(initial.coefficient_ppm, 200_000);
+    let quotes = supply::quotes(&c, &store, &product, T).unwrap();
+    assert_eq!(
+        supply::best_quote(quotes.clone(), Some(100_000))
+            .unwrap()
+            .coefficient_ppm,
+        100_000
+    );
+    assert_eq!(
+        supply::best_quote(quotes, Some(99_999)).unwrap_err().code(),
+        Some("token_market_price_limit")
+    );
+    let mut offers = Vec::new();
     for (id, p) in product.by_supplier() {
         let mut selected = offer(id, id);
         selected.binding.provider_type = id.into();
         selected.coefficient_ppm = p.coefficient(id).unwrap();
         let quote = supply::terms(&c, &store, &p, T).unwrap();
         selected.quote = Some(std::sync::Arc::new(quote.clone()));
-        let attempt = start(&c, &initial, &[selected], T).unwrap();
+        offers.push(selected.clone());
+        let attempt = start_as(&c, &key, &initial, &[selected], T).unwrap();
         let raw: String = c
             .query_row(
                 "SELECT terms_json FROM token_market_orders WHERE id=?1",
@@ -5522,4 +5679,43 @@ fn supplier_prices_freeze_the_selected_tariff_not_just_its_discount() {
             })
         );
     }
+    let first = start_as(&c, &key, &initial, &offers, T).unwrap();
+    assert_eq!(first.offer.binding.supplier(), "codex_oauth");
+    finish_tx(
+        &c,
+        &first.id,
+        Effect::Neutral,
+        "capacity",
+        Some(429),
+        0,
+        T + 1,
+    )
+    .unwrap();
+    let mut retry = offers[0].clone();
+    retry.pool = "another".into();
+    retry.share = "another".into();
+    retry.quote = offers[1].quote.clone();
+    retry.coefficient_ppm = 900_000;
+    let next = atomic(&c, |c| {
+        allocate_tx(
+            c,
+            &first.order,
+            &[offers[1].clone(), retry],
+            None,
+            T + 2,
+            &any,
+        )
+    })
+    .unwrap();
+    assert_eq!(next.offer.binding.supplier(), "codex_oauth");
+    let raw: String = c
+        .query_row(
+            "SELECT terms_json FROM token_market_orders WHERE id=?1",
+            params![first.order],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let frozen: pricing::Terms = decode(&raw).unwrap();
+    assert_eq!(frozen.price, initial.price);
+    assert_eq!(frozen.coefficient_ppm, 200_000);
 }

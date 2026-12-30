@@ -86,6 +86,10 @@ export function usd(amount: bigint, decimals: number) {
   return "$" + digits.slice(0, -decimals) + "." + fraction.padEnd(2, "0");
 }
 
+export function outputCost(m: Pick<Model, "price" | "coefficientPpm">) {
+  return BigInt(m.price?.rates["standard/base"]?.output ?? 1) * BigInt(m.coefficientPpm);
+}
+
 export function rate(s: string | null | undefined, ppm: number, netBps = 10000) {
   if (s == null) return "—";
   return usd(BigInt(s) * BigInt(ppm) * BigInt(netBps), 16);

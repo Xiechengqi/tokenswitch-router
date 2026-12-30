@@ -14,12 +14,12 @@ const unpriced = {
 };
 const auto = { ...unpriced, status: "auto", suggestion: null, priceKey: "test/auto", ratesMicrosPer1m: rates };
 let current = unpriced;
-const supplier = "codebuddy_oauth@intl";
+const supplier = "codebuddy_oauth";
 const group = {
-  supplier, providerType: "codebuddy_oauth", familyId: "family.codebuddy_oauth", site: "intl",
+  supplier, providerType: "codebuddy_oauth", familyId: "family.codebuddy_oauth",
   listFetchedAtMs: 1798000000000, listStale: true,
 };
-const empty = { ...group, supplier: "codebuddy_oauth@cn", site: "cn", listStale: false, listFetchedAtMs: null, models: [] };
+const empty = { ...group, supplier: "workbuddy_oauth", providerType: "workbuddy_oauth", familyId: "family.workbuddy_oauth", listStale: false, listFetchedAtMs: null, models: [] };
 const others = Array.from({ length: 30 }, (_, n) => ({
   ...auto, model: `regular-${n}`, displayName: null, requests7d: 300 + n,
 }));
@@ -92,10 +92,10 @@ try {
   await search.fill("FLASH sg");
   await row.waitFor();
   assert.equal(await rows.count(), 1);
-  await panel.getByRole("button", { name: /国内站/ }).click();
+  await panel.getByRole("button", { name: /WorkBuddy/ }).click();
   await panel.getByText(/还没收到完整模型列表/).waitFor();
   await panel.getByText("没有符合条件的模型。").waitFor();
-  await panel.getByRole("button", { name: /国际站/ }).click();
+  await panel.getByRole("button", { name: /CodeBuddy/ }).click();
   await panel.getByText(/上次获取时间/).waitFor();
   await button(row, "采用").click();
   await row.getByText("锚定 → deepseek/flash").waitFor();
@@ -143,10 +143,10 @@ try {
   await page.reload();
   await button(page, "新增模型").waitFor();
   current = unpriced;
-  await page.goto(settings + "&supplier=codebuddy_oauth%40intl&status=unpriced");
+  await page.goto(settings + "&supplier=codebuddy_oauth&status=unpriced");
   await row.waitFor();
   assert.equal(await rows.count(), 1);
-  assert.equal(await panel.getByRole("button", { name: /国际站/ }).getAttribute("aria-pressed"), "true");
+  assert.equal(await panel.getByRole("button", { name: /CodeBuddy/ }).getAttribute("aria-pressed"), "true");
   assert.equal(new URL(page.url()).search, "");
   assert.deepEqual(errors, []);
 } finally {

@@ -142,7 +142,8 @@ async fn collect(conn: &crate::database_lock::DatabaseLock, at: i64) -> Result<S
                     a.finished_ms-a.output_ms,
                     coalesce(t.decision_json->>'$.usage.output',
                         CASE WHEN json_valid(o.usage_json) THEN CAST(json_extract(o.usage_json,'$.output') AS INTEGER) END),
-                    o.status IS 'success', CASE WHEN o.status='success' THEN a.decision_json->>'coefficientPpm' END
+                    o.status IS 'success', a.decision_json->>'coefficientPpm',
+                    CASE WHEN o.status='success' THEN CAST(json_extract(o.terms_json,'$.price.rates.\"standard/base\".output') AS INTEGER) END
              FROM token_market_attempts a LEFT JOIN token_market_orders o
                ON o.id=a.order_id AND o.attempt_id=a.id AND (o.status='success' OR a.effect='success')
              LEFT JOIN token_market_contracts t ON t.order_id=o.id AND t.version=2 AND o.status='success'
@@ -158,7 +159,9 @@ async fn collect(conn: &crate::database_lock::DatabaseLock, at: i64) -> Result<S
                     r.get(8)?,
                     r.get(9)?,
                     r.get::<_, bool>(10)?,
-                    r.get(11)?,
+                    r.get::<_, Option<i64>>(11)?
+                        .zip(r.get::<_, Option<i64>>(12)?)
+                        .map(|(ppm, output)| (ppm, i128::from(output) * i128::from(ppm))),
                 )),
                 None => None,
             };
@@ -278,6 +281,7 @@ mod tests {
             SELECT i,i,i,'m','me',iif(i<=5,'quiet','busy'),1000,1000+i,2000+i,'success' FROM n;
             INSERT INTO token_market_orders(id,attempt_id,supplier,api,usage_json,status)
             SELECT id,id,'one','chat',json_object('output',85),'success' FROM token_market_attempts;
+            UPDATE token_market_orders SET terms_json=json_object('price',json_object('rates',json_object('standard/base',json_object('output','1'))));
             UPDATE token_market_orders SET supplier='two' WHERE rowid BETWEEN 6 AND 12;
             UPDATE token_market_orders SET api='responses' WHERE rowid BETWEEN 13 AND 16;
             UPDATE token_market_attempts SET output_ms=NULL WHERE seq=6;
@@ -309,7 +313,7 @@ mod tests {
 
         let supply = |ts| {
             let mut rows = [
-                json!({"shareId":"quiet","model":"m","api":"chat","selected":true,"coefficientPpm":100000}),
+                json!({"shareId":"quiet","model":"m","api":"chat","selected":true,"coefficientPpm":100000,"outputCost":"100000"}),
                 json!({"shareId":"quiet","model":"m","api":"responses","selected":false}),
                 json!({"shareId":"quiet","model":"other","api":"chat","selected":true}),
             ];

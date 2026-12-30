@@ -198,7 +198,6 @@ async fn refresh(store: &AppStore, ts: i64) -> Result<()> {
         let distinct = product
             .sources
             .keys()
-            .flat_map(|id| product.price_sources(id))
             .filter_map(|id| {
                 pricing::product_price(&prices, id, &product.model, &product.price_key, ts)
                     .map(|p| (&p.price_key, p))

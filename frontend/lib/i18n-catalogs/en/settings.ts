@@ -1001,8 +1001,6 @@ export default {
  "settings.modelPrices.saveFailed": "Couldn’t confirm the price change. Reload and check before trying again.",
  "settings.modelPrices.searchEntries": "Search LiteLLM models",
  "settings.modelPrices.searchName": "Search model or display name",
- "settings.modelPrices.site.cn": "China site",
- "settings.modelPrices.site.intl": "International site",
  "settings.modelPrices.source": "Source",
  "settings.modelPrices.stale": "The full model list may be out of date. Last received on {time}.",
  "settings.modelPrices.status.all": "All",
