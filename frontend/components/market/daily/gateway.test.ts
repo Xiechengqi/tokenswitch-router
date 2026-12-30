@@ -55,8 +55,10 @@ test("an exact rule or a tool wildcard is not a default wildcard; never write to
   assert.ok(plan.input && !("agentLayers" in plan.input));
 });
 
-test("enforce the six-target, default-layer and total limits without partial writes", () => {
-  const p = profile([route("a", ["b", "c", "d", "e", "f"])], [..."abcdefg"]);
+test("enforce the 20-target, default-layer and total limits without partial writes", () => {
+  const ids = [..."abcdef", ...Array.from({ length: 14 }, (_, i) => `extra-${i}`)];
+  const p = profile([route("a", ids.slice(1))], [...ids, "g"]);
+  assert.deepEqual(modelRouteTargets(appendToGateway(profile([], ids), "codex", ids).route), ids);
   assert.equal(appendToGateway(p, "codex", ["g"]).error, "shareMarket.gateway.full");
   assert.equal(appendToGateway(p, "codex", ["e"]).error, undefined);
   const rules = Array.from({ length: MAX_USER_MODEL_ROUTES }, (_, i) => route("a", [], String(i)));

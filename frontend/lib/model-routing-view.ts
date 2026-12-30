@@ -7,7 +7,7 @@ import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quot
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
-  agentLayerFor, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, sharesForProtocol,
+  agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, sharesForProtocol,
   type DraftAgentLayer, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
 import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
@@ -20,6 +20,24 @@ export type RoutingDraft = { routes: DraftModelRoute[]; agentLayers: DraftAgentL
 type RoutingProfile = Pick<UserModelRoutingResponse, "eligibleShares" | "routes" | "agentLayers" | "routeCooldowns">;
 
 export { shareDisplayName } from "@/lib/share-display-name";
+
+export const DEFAULT_GATEWAY_TOOLS: AgentKey[] = ["claude-code", "codex", "grok", "agy"];
+
+/** The default layer stays outside both lists. An empty selection is intentional. */
+export function gatewayToolList(saved: unknown, supported: readonly ModelRoutingLayer[], own: readonly AgentKey[]) {
+  const keys = supported.filter(isAgentKey);
+  const selected = Array.isArray(saved) && saved.every(key => typeof key === "string") ? saved : DEFAULT_GATEWAY_TOOLS;
+  const order = [...new Set(selected.filter(isAgentKey).filter(key => keys.includes(key)))];
+  for (const key of keys) if (own.includes(key) && !order.includes(key)) order.push(key);
+  const options = keys.map(key => ({ key, checked: order.includes(key), locked: own.includes(key) }));
+  return { order, options };
+}
+
+export function toggleGatewayTool({ order, options }: ReturnType<typeof gatewayToolList>, key: AgentKey) {
+  const item = options.find(option => option.key === key);
+  if (!item || item.locked) return order;
+  return item.checked ? order.filter(id => id !== key) : [...order, key];
+}
 
 export function shareCapability(share: UserModelRoutingShare | undefined, app: ModelRoutingApp): UserModelRoutingShareCapability | undefined {
   return share?.apps.includes(app) ? share.appCapabilities?.find(item => item.app === app) : undefined;

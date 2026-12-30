@@ -40,27 +40,31 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
   const balanced = modelRouteStrategy(route) === "balanced";
   const editable = !readOnly && !disabled;
   const modelProblem = problem && problem !== "target" ? t(`gateway.save.problem.${problem}`, { model }) : "";
-  const hint = targets.length >= MAX_MODEL_ROUTE_TARGETS ? t("gateway.queue.hintFull", { max: MAX_MODEL_ROUTE_TARGETS })
-    : targets.length < 2 ? targets.length ? t("gateway.queue.hintSingle") : ""
-      : t(balanced ? "gateway.queue.hintBalanced" : "gateway.queue.hintPriority");
+  const shortened = targets.length > 4;
+  const summary = shortened ? targets.slice(0, 3) : targets;
+  const hint = targets.length < 2 ? targets.length ? t("gateway.queue.hintSingle") : ""
+    : t(balanced ? "gateway.queue.hintBalanced" : "gateway.queue.hintPriority");
   return (
     <section ref={section} id={modelRouteEditorId(route.clientId)} tabIndex={-1} aria-label={`${appLabel} · ${name}`}
-      className={cn("min-w-0 scroll-mt-28 rounded-xl border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+      className={cn("min-w-0 scroll-mt-28 rounded-xl border", focusRing,
         readOnly ? "border-slate-200 bg-slate-50" : problem ? "border-amber-300 bg-white" : "border-slate-300 bg-white")}>
       <div className="flex min-h-[3.25rem] items-center gap-1 pr-2">
         <h3 className="min-w-0 flex-1">
           <button type="button" aria-expanded={open} onClick={onToggle}
-            className={cn("flex min-h-[3.25rem] w-full min-w-0 items-center gap-2.5 rounded-xl pl-3.5 pr-2 text-left", focusRing)}>
-            <ChevronDown aria-hidden className={cn("size-4 shrink-0 text-slate-400 transition-transform duration-200", open && "rotate-180")} />
+            className={cn("flex min-h-[3.25rem] w-full min-w-0 items-center gap-2.5 rounded-xl pl-3.5 pr-2 text-left", focusRing,
+              !open && shortened && "max-sm:flex-wrap max-sm:gap-y-1 max-sm:py-2")}>
+            <ChevronDown aria-hidden className={cn("size-4 shrink-0 text-slate-400 transition-transform duration-200 motion-reduce:transition-none", open && "rotate-180")} />
             {/* An open rule shows its model in the field below, so the heading does not repeat it. */}
-            <span className={cn("min-w-0 truncate text-[13px] font-semibold text-slate-900", !fallback && model && (!open || readOnly) && "font-mono font-medium")}>
+            <span className={cn("min-w-0 truncate text-[13px] font-semibold text-slate-900 max-sm:flex-1", !fallback && model && (!open || readOnly) && "font-mono font-medium")}>
               {!fallback && open && !readOnly ? t("gateway.rule.exact") : name}
             </span>
-            {open ? null : <span className="ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden text-xs text-slate-500 max-sm:hidden">
-              {targets.length ? targets.map((target, index) => <React.Fragment key={target.shareId}>
+            {open ? null : <span className={cn("ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden text-xs text-slate-500",
+              shortened ? "max-sm:basis-full max-sm:pl-6" : "max-sm:hidden")}>
+              {summary.length ? summary.map((target, index) => <React.Fragment key={target.shareId}>
                 {index ? balanced ? <Plus className="size-3 shrink-0" aria-hidden /> : <ChevronRight className="size-3 shrink-0" aria-hidden /> : null}
                 <span className={cn("truncate font-mono", target.state === "exhausted" || isAnswerDeferred(target.cooldown) ? "text-amber-700" : target.state !== "ready" && "text-slate-400 line-through")}>{shareDisplayName(target.share, target.shareId)}</span>
               </React.Fragment>) : t("gateway.rule.noTargets")}
+              {shortened ? <span className="shrink-0">{t("gateway.rule.totalShares", { count: targets.length })}</span> : null}
             </span>}
           </button>
         </h3>
@@ -106,13 +110,16 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
             {(["priority", "balanced"] as const).map(value => {
               const on = balanced === (value === "balanced");
               return <button key={value} type="button" aria-pressed={on} disabled={disabled} onClick={() => { if (!on) onStrategy(value); }}
-                className={cn("h-[1.875rem] rounded-md px-3 text-xs transition-colors duration-200 disabled:cursor-not-allowed pointer-coarse:h-10", focusRing,
-                  on ? "bg-white font-semibold text-slate-900 shadow-sm" : "font-medium text-slate-600 hover:text-slate-900")}>
+                className={cn("h-9 rounded-md px-3 text-xs transition-colors duration-200 disabled:cursor-not-allowed pointer-coarse:h-11", focusRing,
+                  on ? "bg-sky-100 font-semibold text-sky-800" : "font-medium text-slate-600 hover:text-slate-900")}>
                 {t(value === "balanced" ? "modelHub.strategy.balanced" : "modelHub.strategy.priority")}
               </button>;
             })}
           </div> : null}
-          {hint ? <p className="min-w-0 flex-1 basis-56 text-xs leading-5 text-slate-500">{hint}</p> : null}
+          {hint ? <p className="min-w-0 flex-1 basis-56 text-xs leading-5 text-slate-500">
+            {hint}
+            {targets.length >= MAX_MODEL_ROUTE_TARGETS ? <span className="block">{t("gateway.queue.hintFull", { max: MAX_MODEL_ROUTE_TARGETS })}</span> : null}
+          </p> : null}
         </div>}
       </div> : null}
     </section>

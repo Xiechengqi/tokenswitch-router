@@ -11,7 +11,7 @@ import { AuthError, readAuthState } from "@/lib/auth";
 import { useCachedResource } from "@/lib/cached-resource";
 import { DASHBOARD_GATEWAY_PATH } from "@/lib/dashboard-nav";
 import type { MessageKey } from "@/lib/i18n";
-import { AGENT_DISPLAY_NAMES, isWildcardModel } from "@/lib/model-routing";
+import { AGENT_DISPLAY_NAMES, MAX_MODEL_ROUTE_TARGETS, isWildcardModel } from "@/lib/model-routing";
 import { loginContextKey } from "@/lib/password-auth";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
 import type { ModelRoutingApp, ReplaceUserModelRoutingRequest } from "@/lib/types";
@@ -91,7 +91,7 @@ export function GatewayQueue({ routing, app, selected, close }: {
     {plan.route?.strategy === "balanced" && <p className={sub}>{t("shareMarket.gateway.balanced")}</p>}
     {exact > 0 && <p className={sub}>{t("shareMarket.gateway.exact", { count: exact })}</p>}
     {!!agents?.length && <p className={sub}>{t("shareMarket.gateway.agents", { agents: agents.join(", ") })}</p>}
-    {!connected && (error || task.error) && <Alert status="warning">{error ? t(error) : task.error}</Alert>}
+    {!connected && (error || task.error) && <Alert status="warning">{error ? t(error, { max: MAX_MODEL_ROUTE_TARGETS }) : task.error}</Alert>}
     <div className="flex flex-wrap items-center gap-3">
       {!batch && action}
       <a href={DASHBOARD_GATEWAY_PATH} className="inline-flex min-h-9 items-center rounded text-xs font-medium text-accent hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">

@@ -531,7 +531,7 @@ export default {
  "shareMarket.gateway.dismiss": "不用",
  "shareMarket.gateway.exact": "另有 {count} 条指定模型的规则，优先于这里。",
  "shareMarket.gateway.exhausted": "今日额度用完",
- "shareMarket.gateway.full": "每个队列最多 6 份 Share，剩余位置不够。",
+ "shareMarket.gateway.full": "每个队列最多 {max} 份 Share，剩余位置不够。",
  "shareMarket.gateway.hint": "一个地址，用你的全部 Share。这份用完或断线时，自动换下一份。",
  "shareMarket.gateway.limit": "规则数量已达上限，无法新建默认规则。",
  "shareMarket.gateway.loadFailed": "暂时无法读取网关规则。",
