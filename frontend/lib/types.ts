@@ -2730,6 +2730,13 @@ export type RouterEntry = {
   httpStatus?: number | null;
 };
 
+export type RouterPeer = Omit<RouterEntry, "id" | "reason"> & {
+  reason?: Exclude<RouterEntry["reason"], "router_busy">;
+  since: number | null;
+  unknown: boolean;
+  skipped: boolean;
+};
+
 export type MetricsSnapshot = {
   status: MetricsHealth;
   sampledAt: number;
@@ -2753,6 +2760,7 @@ export type MetricsSnapshot = {
   host: HostMetricsStatus | null;
   router: RouterMetricsStatus;
   entries?: RouterEntry[];
+  peers?: RouterPeer[];
   database?: { lastWaitMs: number; hourMaxMs: number } | { since: number };
   databaseLock?: {
     since: number;

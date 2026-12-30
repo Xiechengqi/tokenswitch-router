@@ -39,7 +39,8 @@ impl AlertStore {
             let err = |e| AppError::Internal(format!("read undelivered alerts: {e}"));
             let mut query = conn.prepare(&format!(
                 "SELECT {INCIDENT_COLUMNS} FROM alert_incidents i
-                 WHERE status='firing' AND resolved_at IS NULL AND started_at<=?1
+                 WHERE status='firing' AND resolved_at IS NULL
+                   AND started_at<=CASE WHEN kind=?3 THEN ?4 ELSE ?1 END
                    AND kind!='platform_email_failing'
                    AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))
                    AND NOT EXISTS (
@@ -48,7 +49,9 @@ impl AlertStore {
                    )
                  ORDER BY started_at, id"
             )).map_err(err)?;
-            let rows = query.query_map(params![now - 600, only_ids], map_incident_row).map_err(err)?;
+            // Peer outages already had three minutes of confirmation. Include
+            // them in the next fallback pass if neither IM channel delivered.
+            let rows = query.query_map(params![now - 600, only_ids, PEER_KIND, now], map_incident_row).map_err(err)?;
             let mut alerts = Vec::new();
             for row in rows {
                 let i = row.map_err(err)?;

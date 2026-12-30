@@ -156,6 +156,7 @@ tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 | `TOKENSWITCH_ROUTER_METRICS_*` | 启用,保留 7 天,5s 采样 | 独立本地 metrics 库,不同步 Turso |
 | `TOKENSWITCH_ROUTER_CLOCK_*` | 启用,60s 探测 | HTTPS Date 仲裁时钟观测,只告警不改时 |
 | `TOKENSWITCH_ROUTER_ALERT_*` | Telegram / Bark 默认关 | 告警渠道、级别、重复间隔、历史保留 |
+| `TOKENSWITCH_ROUTER_ALERT_WATCH_ROUTERS` | 空 | 站长指定最多 10 个 HTTPS 地址，环境变量用逗号分隔。另一台 Router 连续打不开满 3 分钟时告警 |
 | `TOKENSWITCH_ROUTER_OWNER_EMAIL` | `router@{TUNNEL_DOMAIN}` | 官方 Host Provider 邮箱 |
 | `TOKENSWITCH_ROUTER_LEASE_TTL_SECS` / `LEASE_RETENTION_SECS` | `60` / `86400` | lease 有效期与过期保留 |
 | `TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS` | `30` | Share 请求记录保留(1-365),不影响累计用量 |

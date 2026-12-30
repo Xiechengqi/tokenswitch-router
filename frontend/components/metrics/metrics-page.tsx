@@ -70,7 +70,7 @@ import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
 import { RefusalsTable } from "./refusals-table";
 import { UnservedTable } from "./unserved-table";
 import { StoppedTasks } from "./stopped-tasks";
-import { DatabaseHealth, DatabaseLockDetails, PublicEntries } from "./entry-health";
+import { DatabaseHealth, DatabaseLockDetails, OtherRouters, PublicEntries } from "./entry-health";
 import { AlertStatus, NeedsAttention } from "./incident-summary";
 import { replaceCurrentSearch } from "@/lib/url-search";
 
@@ -783,6 +783,7 @@ function RouterTab({
     <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-5">
       <StoppedTasks stoppedTasks={snapshot?.stoppedTasks} locale={locale} t={t} />
       <PublicEntries entries={snapshot?.entries} locale={locale} t={t} />
+      <OtherRouters peers={snapshot?.peers} locale={locale} t={t} />
       <DatabaseHealth database={snapshot?.database} locale={locale} t={t} />
       <DatabaseLockDetails databaseLock={snapshot?.databaseLock} locale={locale} t={t} />
       <KpiGrid>

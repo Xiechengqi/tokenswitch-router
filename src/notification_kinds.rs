@@ -715,6 +715,21 @@ pub const KINDS: &[NoticeKind] = &[
         None,
     ),
     action(
+        crate::entry_health::PEER_KIND,
+        NO_FLAP,
+        ROUTER,
+        "Another Router is unreachable",
+        "另一台 Router 打不开",
+        "{address} has been unreachable since {since}. {reason}. It may no longer be able to send alerts.",
+        "从 {since} 起，{address} 打不开：{reason}。它自己可能已经发不出告警。",
+        Some(
+            "Sign in to that server and check whether the machine and the Router process are running. Start Router if it stopped. If you cannot reach the server, check your hosting provider’s console.",
+        ),
+        Some(
+            "先登录那台服务器，看机器还在不在、Router 进程还在不在。进程没了就启动它。机器连不上，去服务商后台看。",
+        ),
+    ),
+    action(
         "platform_email_failing",
         NO_FLAP,
         NOTIFICATIONS,
@@ -1490,6 +1505,7 @@ mod tests {
             "router_unexpected_exit",
             "router_task_stopped",
             "router_entry_unreachable",
+            "router_peer_down",
             "router_database_stuck",
             "database_backup_stale",
             "fd_pressure",

@@ -245,6 +245,13 @@ impl ClockHealthService {
         self.config.enabled
     }
 
+    pub(crate) async fn last_success_at(&self) -> Option<i64> {
+        if !self.enabled() {
+            return None;
+        }
+        self.latest.read().await.last_success_at
+    }
+
     pub async fn snapshot(&self) -> ClockHealthStatus {
         let mut status = self.latest.read().await.clone();
         status.probe_age_secs = self

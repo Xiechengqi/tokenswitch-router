@@ -50,6 +50,15 @@ test("only personal destinations ask guests to sign in, without consuming the li
   }
 });
 
+test("Router health alerts open the local Router tab for both transitions", () => {
+  for (const kind of ["router_entry_unreachable", "router_peer_down", "router_database_stuck"]) {
+    for (const eventKind of ["operator_alert_firing", "operator_alert_resolved"]) {
+      assert.equal(notificationHref({ ...item, category: "system", objectKind: "incident",
+        eventKind, payload: { kind, actionPath: "https://other.example" } }), "/metrics/?tab=router");
+    }
+  }
+});
+
 test("only successful reads can rule out a link, including ended subscriptions and older orders", () => {
   const empty = { data: { items: [] }, loading: false };
   const ended = { id: "one", status: "ended" };

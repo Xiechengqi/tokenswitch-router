@@ -547,9 +547,57 @@ impl ClockHealthConfig {
     }
 }
 
+pub(crate) const WATCH_ROUTERS: &str = "TOKENSWITCH_ROUTER_ALERT_WATCH_ROUTERS";
+
+/// Unlike federation, a watch can target a private address or a nonstandard port.
+pub(crate) fn watch_origin(input: &str) -> Option<String> {
+    let raw = input.trim().trim_end_matches('/');
+    let (scheme, authority) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https")
+        || authority.contains(['/', '\\', '@', '?', '#'])
+        || authority.ends_with(':')
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    (host.len() <= 253 && !host.contains(',')).then(|| url.origin().ascii_serialization())
+}
+
+pub(crate) fn watch_routers(raw: &str) -> Result<Vec<String>, &'static str> {
+    let mut addresses = Vec::new();
+    for input in raw
+        .split([',', '\r', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let address = watch_origin(input)
+            .ok_or("Use an HTTPS address without credentials, a path, query or fragment.")?;
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+        if addresses.len() > 10 {
+            return Err("Watch at most 10 Routers.");
+        }
+    }
+    Ok(addresses)
+}
+
+pub(crate) fn local_watch_origins(domain: &str) -> Option<[String; 2]> {
+    let domain = domain.trim();
+    let web = watch_origin(&format!("https://{domain}"))?;
+    let api = watch_origin(&format!("https://api.{domain}")).unwrap_or_default();
+    Some([web, api])
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AlertingSettings {
     pub enabled: bool,
+    /// An invalid manually edited list must not retire existing incidents.
+    pub watch_routers: Option<Vec<String>>,
     pub repeat_interval_secs: i64,
     pub history_retention_days: u32,
     pub telegram_enabled: bool,
@@ -567,6 +615,7 @@ impl Default for AlertingSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            watch_routers: Some(Vec::new()),
             repeat_interval_secs: 6 * 60 * 60,
             history_retention_days: 90,
             telegram_enabled: false,
@@ -587,6 +636,7 @@ impl fmt::Debug for AlertingSettings {
         formatter
             .debug_struct("AlertingSettings")
             .field("enabled", &self.enabled)
+            .field("watch_routers", &self.watch_routers)
             .field("repeat_interval_secs", &self.repeat_interval_secs)
             .field("history_retention_days", &self.history_retention_days)
             .field("telegram_enabled", &self.telegram_enabled)
@@ -1263,6 +1313,7 @@ impl Config {
                     .unwrap_or(5),
                 alerting: AlertingSettings {
                     enabled: env_bool("TOKENSWITCH_ROUTER_ALERTING_ENABLED", true),
+                    watch_routers: watch_routers(&env_var(WATCH_ROUTERS).unwrap_or_default()).ok(),
                     repeat_interval_secs: env_i64(
                         "TOKENSWITCH_ROUTER_ALERT_REPEAT_INTERVAL_SECS",
                         6 * 60 * 60,
@@ -1739,6 +1790,7 @@ TOKENSWITCH_ROUTER_CLOCK_PROBE_INTERVAL_SECS=60
 TOKENSWITCH_ROUTER_CLOCK_PROBE_TIMEOUT_SECS=4
 TOKENSWITCH_ROUTER_CLOCK_SOURCES=https://www.cloudflare.com/cdn-cgi/trace,https://www.apple.com/library/test/success.html,https://checkip.amazonaws.com/
 TOKENSWITCH_ROUTER_ALERTING_ENABLED=true
+TOKENSWITCH_ROUTER_ALERT_WATCH_ROUTERS=
 TOKENSWITCH_ROUTER_ALERT_REPEAT_INTERVAL_SECS=21600
 TOKENSWITCH_ROUTER_ALERT_HISTORY_RETENTION_DAYS=90
 TOKENSWITCH_ROUTER_ALERT_TELEGRAM_ENABLED=false

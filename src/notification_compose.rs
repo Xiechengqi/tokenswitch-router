@@ -6,6 +6,7 @@
 //! (region · domain · deep link) are built once here so every channel shows
 //! the same, branded, minimal frame.
 
+use crate::entry_health::PEER_KIND;
 use crate::notification_kinds::{self, NoticeLevel};
 
 pub const BRAND: &str = "TokenSwitch Router";
@@ -144,19 +145,21 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
             return;
         }
         "router_task_stopped" => return,
-        crate::entry_health::KIND | crate::database_watch::KIND => {
+        crate::entry_health::KIND | PEER_KIND | crate::database_watch::KIND => {
             let database = kind == crate::database_watch::KIND;
             if database {
                 copy.summary_zh = "主数据库已恢复响应。".into();
                 copy.summary_en = "The main database is responding again.".into();
             } else {
-                let (zh, en) = entry_address(trigger);
+                let (zh, en) = entry_address(kind, trigger);
                 copy.summary_zh = format!("{zh} 已恢复。");
                 copy.summary_en = format!("{en} is reachable again.");
             }
             if let Some(secs) = facts["outageSecs"].as_u64().or(duration) {
                 let (zh, en) = alert_duration(secs);
-                let verb = if !database {
+                let verb = if kind == PEER_KIND {
+                    "停了 "
+                } else if !database {
                     "中断了"
                 } else if secs < 60 {
                     "卡了"
@@ -325,6 +328,7 @@ pub(crate) fn task_names(name: &str) -> (&str, &str) {
         "request moderation" => ("请求审核", "Request moderation"),
         "route health probe" => ("路由健康检查", "Route health checks"),
         "public entry probe" => ("公网访问检查", "Public address checks"),
+        crate::entry_health::peers::TASK => ("其他 Router 检查", "Other Router checks"),
         "Share runtime refresh" => ("Share 状态更新", name),
         "Share catalog refresh" => ("Share 目录更新", name),
         "Share model health" => ("Share 模型健康检查", name),
@@ -394,7 +398,14 @@ fn exit_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
     }
 }
 
-fn entry_address(facts: &serde_json::Value) -> (String, String) {
+fn entry_address(kind: &str, facts: &serde_json::Value) -> (String, String) {
+    if kind == PEER_KIND {
+        return facts["address"]
+            .as_str()
+            .and_then(crate::config::watch_origin)
+            .map(|address| (address.clone(), address))
+            .unwrap_or_else(|| ("另一台 Router".into(), "The other Router".into()));
+    }
     let (zh, en) = match facts["entry"].as_str() {
         Some("web") => ("主站", "Main site"),
         Some("api") => ("API", "API"),
@@ -498,7 +509,10 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
     let actions = (copy.action_zh.take(), copy.action_en.take());
     if matches!(
         kind,
-        "platform_email_failing" | crate::entry_health::KIND | crate::database_watch::KIND
+        "platform_email_failing"
+            | crate::entry_health::KIND
+            | PEER_KIND
+            | crate::database_watch::KIND
     ) && let (Some(zh), Some(en)) = actions
     {
         copy.summary_zh.push_str(&zh);
@@ -972,9 +986,9 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
             copy.summary_zh = notification_kinds::fill(entry.copy.summary_zh, &data);
             copy.summary_en = notification_kinds::fill(entry.copy.summary_en, &data);
         }
-    } else if kind == crate::entry_health::KIND {
+    } else if matches!(kind, crate::entry_health::KIND | PEER_KIND) {
         if let (Some(entry), Some(since)) = (entry, alert_since(facts)) {
-            let (address_zh, address_en) = entry_address(facts);
+            let (address_zh, address_en) = entry_address(kind, facts);
             let reason = facts["reason"].as_str().unwrap_or_default();
             let (zh, en, _, _) = notification_kinds::entry_reason(reason);
             let status = facts["httpStatus"]
@@ -1094,6 +1108,12 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         && let Some(secs) = facts["durationSecs"].as_u64()
     {
         reminder_summary(&mut copy, secs, facts["openCount"].as_u64());
+    } else if resolved && kind == PEER_KIND && facts["reason"] == "watch_removed" {
+        let (zh, en) = entry_address(kind, facts);
+        copy.title_zh = "已停止检查另一台 Router".into();
+        copy.title_en = "Router watch removed".into();
+        copy.summary_zh = format!("已不再看着 {zh}。");
+        copy.summary_en = format!("No longer watching {en}.");
     } else if !is_market_alert(kind) && facts["reason"] == "rule_replaced" {
         copy.summary_zh.push_str("原规则已停用。");
         copy.summary_en
@@ -1223,7 +1243,11 @@ impl ComposedNotice {
         Self {
             level,
             kind: kind.to_string(),
-            state: state.to_string(),
+            state: if kind == PEER_KIND && facts["reason"] == "watch_removed" {
+                String::new()
+            } else {
+                state.to_string()
+            },
             title_zh,
             title_en,
             summary_zh,
@@ -1237,6 +1261,7 @@ impl ComposedNotice {
                         | "token_model_unavailable"
                         | "platform_email_failing"
                         | crate::entry_health::KIND
+                        | PEER_KIND
                         | crate::database_watch::KIND
                         | crate::database_backup::KIND
                         | "router_unexpected_exit"
@@ -2117,6 +2142,49 @@ mod tests {
         assert_eq!(done.summary_zh, "主数据库已恢复响应。卡了 17 分钟。");
         assert!(done.summary_en.contains("The outage lasted 17 minutes."));
         assert!(done.action_zh.is_none() && done.action_en.is_none());
+    }
+
+    #[test]
+    fn peer_alerts_include_safe_bilingual_facts_and_only_give_advice_while_open() {
+        let address = "https://b.example:8443";
+        let facts = json!({"address":address,"since":1767225600,"reason":"wrong_server",
+            "error":"raw_network_failure","body":"private_reply"});
+        let notice = run_notice(PEER_KIND, "firing", facts.clone());
+        assert_eq!(notice.title_zh, "另一台 Router 打不开");
+        assert_eq!(notice.level, NoticeLevel::Action);
+        assert!(notice.facts.is_empty());
+        let copy = alert_copy(PEER_KIND, "", "firing", &facts);
+        assert!(copy.summary_zh.contains("先登录那台服务器"));
+        assert!(copy.summary_en.contains("Sign in to that server"));
+        for text in [copy.summary_zh, copy.summary_en] {
+            assert!(text.contains(address) && text.contains("2026-01-01 00:00 UTC"));
+            for private in [
+                PEER_KIND,
+                "wrong_server",
+                "raw_network_failure",
+                "private_reply",
+            ] {
+                assert!(!text.contains(private));
+            }
+        }
+        let done = run_notice(
+            PEER_KIND,
+            "resolved",
+            json!({"trigger":facts, "outageSecs":1020, "durationSecs":840}),
+        );
+        assert_eq!(done.summary_zh, format!("{address} 已恢复。停了 17 分钟。"));
+        assert_eq!(
+            done.summary_en,
+            format!("{address} is reachable again. The outage lasted 17 minutes.")
+        );
+        assert!(done.action_zh.is_none() && done.action_en.is_none());
+        let removed = run_notice(
+            PEER_KIND,
+            "resolved",
+            json!({"address":address, "reason":"watch_removed"}),
+        );
+        assert!(!removed.telegram_plain().contains("已恢复"));
+        assert!(!removed.bark_title().contains("已恢复"));
     }
 
     #[test]

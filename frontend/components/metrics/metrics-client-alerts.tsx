@@ -25,7 +25,7 @@ import {
   retryAlertDelivery,
   silenceAlertIncident,
 } from "@/lib/api";
-import { alertChannelLabel, type OwnerAlertEmail } from "@/lib/alerting";
+import { alertChannelLabel, retiredAlertLabel, type OwnerAlertEmail } from "@/lib/alerting";
 import type { MessageKey } from "@/lib/i18n";
 import type {
   AlertChannelState,
@@ -420,7 +420,7 @@ function IncidentRow({
   const { t, locale } = useLocaleText();
   const zh = locale.startsWith("zh");
   const trigger = zh ? incident.triggerCopy?.summaryZh : incident.triggerCopy?.summaryEn;
-  const retired = incident.details.reason === "rule_replaced";
+  const retired = retiredAlertLabel(incident.kind, incident.details.reason);
   const { closedBy, evaluation, recoveryMinutes } = incident.details;
   let stateNote = null;
   if (incident.resolvedAt) {
@@ -447,7 +447,7 @@ function IncidentRow({
             {t(`metrics.alerts.severity.${incident.severity}` as MessageKey)}
           </Chip>
           <Chip color={incident.status === "firing" ? "danger" : incident.status === "silenced" ? "warning" : "accent"} size="sm" variant="soft">
-            {retired ? t("metrics.llm.ruleReplaced") : t(`metrics.alerts.status.${incident.status}` as MessageKey)}
+            {retired ? t(retired) : t(`metrics.alerts.status.${incident.status}` as MessageKey)}
           </Chip>
           <span className="font-medium">{(zh ? incident.copy?.titleZh : incident.copy?.titleEn) || incident.title}</span>
         </div>

@@ -22,6 +22,8 @@ pub struct MetricsSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entries: Option<[crate::entry_health::Entry; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<crate::entry_health::peers::PeerStatus>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<crate::database_watch::Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database_lock: Option<crate::database_lock::Snapshot>,

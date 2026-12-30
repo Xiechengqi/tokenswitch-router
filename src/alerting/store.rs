@@ -5,12 +5,12 @@ mod settled_tests;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
+use crate::entry_health::PEER_KIND;
 use crate::error::AppError;
 
 use super::models::{
@@ -39,7 +39,7 @@ pub struct AlertChannelActivity {
 #[derive(Debug, Clone)]
 pub struct AlertStore {
     path: PathBuf,
-    initialized: Arc<AtomicBool>,
+    initialized: Arc<std::sync::Mutex<bool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +138,7 @@ impl AlertStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            initialized: Arc::new(AtomicBool::new(false)),
+            initialized: Arc::new(std::sync::Mutex::new(false)),
         }
     }
 
@@ -163,9 +163,13 @@ impl AlertStore {
                     "enable alert database foreign keys failed: {error}"
                 ))
             })?;
-        if !self.initialized.load(Ordering::Acquire) {
+        let mut initialized = self
+            .initialized
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*initialized {
             init_alert_db(&conn)?;
-            self.initialized.store(true, Ordering::Release);
+            *initialized = true;
         }
         Ok(conn)
     }
@@ -308,6 +312,21 @@ impl AlertStore {
                 }
                 if scope == "metrics" {
                     llm::retire_old_rules(&tx, &mut active, now)?;
+                    if let Some(watched) = &conditions.continuing_peers {
+                        for (_, old) in active.extract_if(|_, incident| {
+                            incident.kind == PEER_KIND && incident.entity_id.as_ref()
+                                .is_some_and(|address| !watched.contains(address))
+                        }) {
+                            // Mirror the closure in place without sending a recovery.
+                            resolve_incident_tx(
+                                &tx, &old, None, "Router watch removed",
+                                serde_json::json!({"reason":"watch_removed", "address":old.entity_id}),
+                                now, &AlertDeliveryPolicy::default(),
+                            )?;
+                        }
+                    } else {
+                        conditions.unavailable_kinds.insert(PEER_KIND.into());
+                    }
                 }
             }
 
@@ -1919,7 +1938,10 @@ fn recovery_secs(kind: &str) -> i64 {
     // The producer already confirmed recovery.
     if matches!(
         kind,
-        "platform_email_failing" | crate::entry_health::KIND | crate::database_watch::KIND
+        "platform_email_failing"
+            | crate::entry_health::KIND
+            | PEER_KIND
+            | crate::database_watch::KIND
     ) {
         return 0;
     }
@@ -2154,7 +2176,10 @@ fn observe_condition_tx(
             .as_ref()
             .unwrap_or(&incident.details)
             .clone();
-    } else if condition.kind == crate::entry_health::KIND {
+    } else if matches!(
+        condition.kind.as_str(),
+        crate::entry_health::KIND | PEER_KIND
+    ) {
         condition.details["since"] = incident.details["since"].clone();
     }
     if condition_severity == "warning"
@@ -2618,7 +2643,7 @@ fn alert_path(
 ) -> String {
     if matches!(
         kind,
-        crate::entry_health::KIND | crate::database_watch::KIND
+        crate::entry_health::KIND | PEER_KIND | crate::database_watch::KIND
     ) {
         return "/metrics/?tab=router".into();
     }
@@ -2930,6 +2955,24 @@ mod tests {
             "tokenswitch-router-alert-{label}-{}.db",
             Uuid::new_v4()
         )))
+    }
+
+    #[test]
+    fn concurrent_first_opens_of_cloned_stores_all_succeed() {
+        const THREADS: usize = 8;
+        let dir = crate::test_support::TestDirectory::new().unwrap();
+        let store = AlertStore::new(dir.path().join("metrics.db"));
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let store = store.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    store.open().expect("open shared alert database");
+                });
+            }
+        });
     }
 
     #[test]
