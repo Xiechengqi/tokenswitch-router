@@ -72,7 +72,8 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.equal(html.split(t("gateway.queue.current")).length - 1, 1, "one Share in use: the first one ready");
     assert.ok(html.includes(t("gateway.reason.offline")) && html.includes(t("gateway.reason.unavailable")));
     const fixed = t("gateway.queue.fixedModel", { model: "fixed-model" });
-    assert.ok(html.replace(/<[^>]+>/g, "").includes(`p***t@example.test · OpenAI · Plus · ${fixed}`));
+    const text = html.replace(/<[^>]+>/g, "").replaceAll("\u00a0", " ");
+    assert.ok(text.includes(`p***t@example.test · OpenAI · Plus · ${fixed}`));
     assert.ok(html.includes(t("gateway.queue.left", { percent: 10 })));
     assert.ok(html.includes(`aria-label="${t("gateway.queue.remove", { name: "gone" })}"`), "a missing target stays removable");
     assert.match(html, /title="[^"]*p\*\*\*t@example\.test/, "the tooltip keeps the full masked value");
@@ -80,13 +81,14 @@ for (const locale of ["en", "zh-CN"] as const) {
     for (const button of html.matchAll(/<button\b[\s\S]*?<\/button>/g)) assert.doesNotMatch(button[0].slice(7), /<button\b/);
   });
 
-  test(`${locale}: a long account truncates separately from the fixed-model warning`, () => {
+  test(`${locale}: the account gets the full line before the fixed-model warning wraps`, () => {
     const account = `${"long".repeat(32)}@example.test`;
     const item = share("a", { appCapabilities: [{ ...shares[0].appCapabilities![0], accountLabel: account }] });
     const html = editor({ ...rule, requestedModel: "other" }, { targets: [{ shareId: "a", share: item, state: "ready" }] });
     assert.ok(html.match(/title="[^"]*"/g)?.some(title => title.includes(account)));
-    assert.ok(html.includes(`truncate text-slate-700">${account}</span>`));
-    assert.ok(html.includes(`text-amber-700"> · ${t("gateway.queue.fixedModel", { model: "fixed-model" })}</span>`));
+    assert.ok(html.includes(`inline-block max-w-full truncate align-bottom text-slate-700">${account}</span> · </span>`));
+    assert.ok(html.includes("OpenAI\u00a0· Plus"));
+    assert.ok(html.includes(`text-amber-700">\u00a0· ${t("gateway.queue.fixedModel", { model: "fixed-model" })}</span>`));
     assert.doesNotMatch(html, /p\*\*\*t@example\.test/);
   });
 

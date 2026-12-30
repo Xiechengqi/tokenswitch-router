@@ -3,7 +3,7 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
 import type { UserModelRoutingShare } from "@/lib/types";
-import { RoutingShareSummary } from "./model-hub-share-summary";
+import { RoutingShareLine, RoutingShareSummary } from "./model-hub-share-summary";
 
 // Static markup only: no browser, screenshots, layout engine or UI automation.
 function translator(locale: AppLocale) {
@@ -18,6 +18,14 @@ const share: UserModelRoutingShare = {
     { app: "claude", kind: "claude_oauth", accountEmail: "o***l@example.test" },
   ],
 };
+
+test("without a fixed model, long details can use a full line and truncate independently", () => {
+  const details = "Provider".repeat(32);
+  const html = renderToStaticMarkup(<RoutingShareLine account="StudioUser" details={details} />);
+  assert.doesNotMatch(html, /flex|max-w-2\/3/);
+  assert.ok(html.includes(`inline-block max-w-full truncate align-bottom">${details}</span>`));
+  assert.equal(html.replace(/<[^>]+>/g, ""), `StudioUser · ${details}`);
+});
 
 for (const locale of ["en", "zh-CN"] as const) {
   const t = translator(locale);
