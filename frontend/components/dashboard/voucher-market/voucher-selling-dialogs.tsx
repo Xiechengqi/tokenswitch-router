@@ -436,47 +436,52 @@ export function IssueDialog({
   );
 }
 
-/** QR image as a data URL: PNG or JPEG up to 64 KiB, the backend's limit. */
+/** Keep the saved data URL verbatim until a replacement passes both reads. */
 function useQrReader(initial: string | null) {
   const t = useVText();
-  const [qr, setQr] = React.useState(initial);
+  const [image, setImage] = React.useState({ qr: initial, caption: "" });
   const [error, setError] = React.useState("");
   const [reading, setReading] = React.useState(false);
-  const input = React.useRef<HTMLInputElement>(null);
+  const selection = React.useRef(0);
+  React.useLayoutEffect(() => () => { selection.current++; }, []);
   const clear = () => {
-    if (input.current) input.current.value = "";
     setError("");
-    setQr(null);
+    setImage({ qr: null, caption: "" });
   };
-  const pick = (file?: File) => {
-    // A cancelled picker keeps the current image; only "Remove" removes it.
+  const pick = async (input: HTMLInputElement) => {
+    const file = input.files?.[0];
+    input.value = "";
     if (!file) return;
-    if (file.size > 65536 || !["image/png", "image/jpeg"].includes(file.type)) {
-      if (input.current) input.current.value = "";
-      setError(
-        t(
-          "Choose a PNG or JPEG up to 64 KiB.",
-          "请选择不超过 64 KiB 的 PNG 或 JPEG。",
-        ),
-      );
-      return;
-    }
+    const current = ++selection.current;
     setReading(true);
     setError("");
-    const reader = new FileReader();
-    reader.onload = () => {
-      setQr(String(reader.result));
-      setReading(false);
-    };
-    reader.onerror = () => {
-      setError(t("Unable to read image", "图片读取失败"));
-      setReading(false);
-    };
-    reader.readAsDataURL(file);
+    const result = await import("@/lib/receive-qr")
+      .then(({ readReceiveQr }) => readReceiveQr(file))
+      .catch(() => "unreadable" as const);
+    if (current !== selection.current) return;
+    setReading(false);
+    if (typeof result === "string") {
+      setError({
+        tooLarge: t("Choose an image up to 10 MB.", "图片超过 10 MB。请换一张小一点的。"),
+        format: t("Choose a PNG, JPEG or WebP image.", "请选择 PNG、JPEG 或 WebP 图片。"),
+        unreadable: t("Can't open this image. Choose another one.", "图片打不开。请换一张。"),
+        noQr: t("No QR code found. Choose a clear screenshot of the full payment QR code.",
+          "图里没有找到二维码。请换一张清楚、完整的收款码截图。"),
+        payCode: t("This looks like a code that charges you when scanned. Choose a code for receiving money.",
+          "这像是付款码，别人扫了会扣你的钱。请换成收款码。"),
+      }[result]);
+      return;
+    }
+    setImage({
+      qr: result.qr,
+      caption: result.kind === "alipay" ? t("Alipay QR code", "支付宝收款码")
+        : result.kind === "wechat" ? t("WeChat Pay QR code", "微信收款码")
+        : t("Other content: ", "其他内容：") + result.preview,
+    });
   };
   /** Hides a refusal and keeps the current image (if any). */
   const dismiss = () => setError("");
-  return { qr, error, reading, input, pick, clear, dismiss };
+  return { ...image, error, reading, pick, clear, dismiss };
 }
 
 export function PaymentDialog({
@@ -604,29 +609,30 @@ export function PaymentDialog({
           )}
         </span>
       </label>
-      <div className="grid gap-1.5">
-        <label className={label}>
+      <div className="grid min-w-0 grid-cols-1 gap-1.5">
+        <label className={cn(label, "min-w-0")}>
           {t("Payment QR (optional)", "收款码（可选）")}
           <input
-            ref={qr.input}
             type="file"
-            disabled={work.busy || qr.reading}
-            accept="image/png,image/jpeg"
+            disabled={work.busy}
+            accept="image/png,image/jpeg,image/webp"
             className={cn(
               field,
-              "py-1.5 font-normal focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
+              "h-9 font-normal focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
             )}
-            onChange={(e) => qr.pick(e.target.files?.[0])}
+            onChange={(e) => void qr.pick(e.currentTarget)}
           />
-          <span className={hint}>PNG / JPEG ≤ 64 KiB</span>
+          <span className={hint}>
+            {t("Choose a screenshot of your QR code from your phone. No cropping needed.",
+              "直接选手机里的收款码截图，不用裁剪。")}
+          </span>
         </label>
+        {qr.reading && <span role="status" className={hint}>{t("Reading QR code…", "正在识别收款码…")}</span>}
         {qr.qr ? (
-          <div className="flex flex-wrap items-end gap-3">
-            <img
-              alt={t("Payment QR", "收款码")}
-              src={qr.qr}
-              className="max-h-32 max-w-[8rem] rounded-md border border-slate-300 object-contain"
-            />
+          <div className="flex min-w-0 flex-wrap items-end gap-3">
+            <div className="max-w-full rounded-md border border-slate-300 bg-white p-2">
+              <img alt={t("Payment QR", "收款码")} src={qr.qr} className="size-40 max-w-full object-contain" />
+            </div>
             <Button
               size="sm"
               variant="outline"
@@ -638,6 +644,7 @@ export function PaymentDialog({
             </Button>
           </div>
         ) : null}
+        {qr.caption && <p role="status" className="text-sm wrap-anywhere text-slate-700">{qr.caption}</p>}
         {qr.error ? (
           <div
             role="alert"
