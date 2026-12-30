@@ -297,7 +297,7 @@ export function NotificationsBell() {
                     {typeof item.payload.reason === "string" ? ` · ${item.payload.reason}` : alertCopy ? "" : ` · ${alertWords("现在可以挂售了", "You can list it now")}`}
                   </p>
                 ) : null}
-                {item.objectKind === "token_key" && typeof item.payload.label === "string" ? (
+                {item.objectKind === "token_key" && !alertCopy && typeof item.payload.label === "string" ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
                     {item.payload.label}
                     {typeof item.payload.limitUnits === "string" ? ` · ${formatWalletUnits(item.payload.limitUnits as string)}` : ""}

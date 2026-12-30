@@ -1913,6 +1913,9 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "token_price_blocked" | "token_price_up" => {
             crate::token_market::price_notices::copy(event, p)
         }
+        "token_key_limit_low" | "token_key_limit_used" if email::field(p, "subscriptionId").is_some() => {
+            Some(market_copy::overflow_limit(event, p))
+        }
         "market_maintenance" => crate::share_daily::maintenance::copy(p),
         "share_daily_down" | "client_lease_down"
             if p["overdue"] == true

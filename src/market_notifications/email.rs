@@ -303,15 +303,15 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.set_path("/token-market/");
         return Some(url.to_string());
     }
-    if price && let Some(sub) = field(&item.payload, "subscriptionId") {
-        url.set_path("/share-market/");
-        url.query_pairs_mut()
-            .append_pair("view", "mine")
-            .append_pair("daily", sub)
-            .append_pair("adjust", "overflow");
-        return Some(url.to_string());
-    }
     if price || item.event_kind.starts_with("token_key_limit_") {
+        if let Some(sub) = field(&item.payload, "subscriptionId") {
+            url.set_path("/share-market/");
+            url.query_pairs_mut()
+                .append_pair("view", "mine")
+                .append_pair("daily", sub)
+                .append_pair("adjust", "overflow");
+            return Some(url.to_string());
+        }
         url.set_path("/token-market/");
         url.query_pairs_mut().append_pair("view", "keys");
         if let Some(id) = field(&item.payload, "keyId") {
