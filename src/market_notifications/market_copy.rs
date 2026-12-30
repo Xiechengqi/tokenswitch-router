@@ -400,16 +400,7 @@ fn termination(n: &mut Notice, item: &Claimed) -> &'static str {
     let p = &item.payload;
     let seller = p["role"] == "provider";
     if item.event_kind == "client_termination_claim" {
-        if p["action"] == "responded" {
-            n.body("卖家已正式回复。仍有争议的补偿会冻结到站长裁决或买家撤回申诉。聊天消息不影响结算。",
-                "The seller has responded. Disputed compensation stays on hold for an Owner decision unless the buyer withdraws the claim. Chat messages do not settle the claim.");
-        } else if seller {
-            n.body("买家申请减免退租补偿。请在 72 小时内减免补偿或申请站长裁决。逾期未回复，剩余补偿自动免除。",
-                "The buyer asked to reduce or waive the fee for ending the rental early. Reduce or waive it, or ask the site owner to decide, within 72 hours. Otherwise the remaining fee is waived.");
-        } else {
-            n.body("已收到你的申诉。仅冻结有争议的补偿，其他未用租金在清理确认后退回。卖家 72 小时内未回复，剩余补偿自动免除。你可以在退租记录中撤回申诉。",
-                "Your claim is open. Only disputed compensation is on hold. Other unused rent is returned after cleanup. If the seller does not respond within 72 hours, the remaining fee is waived. You can withdraw your claim in the rental record.");
-        }
+        n.localized(client::claim_copy(p, None));
         n.row(
             "卖家回复截止时间 / Seller response deadline",
             email::field(p, "responseDeadline")
@@ -419,31 +410,17 @@ fn termination(n: &mut Notice, item: &Claimed) -> &'static str {
                         .to_rfc3339_opts(SecondsFormat::Secs, true)
                 }),
         );
-    } else if p["role"] == "buyer"
-        && let Some(action) = client::action(item)
-        && let Some(copy) = client::copy(&item.event_kind, p)
-    {
+    } else if let Some(copy) = client::copy(&item.event_kind, p) {
         n.localized(copy);
-        return action;
-    } else if seller {
-        n.body("Client 租约已结束。退租补偿不收服务费，结算 7 天后自动转入钱包。有争议的金额暂时冻结，请查看退租记录。",
-            "The Client rental has ended. Compensation goes to your wallet after 7 days with no service fee. Disputed amounts stay on hold. Open the termination record for details.");
-    } else if p["reason"] == "trial_completed" {
-        n.body(
-            "Client 试用已结束，未扣款。试用工作区已删除。",
-            "Your Client trial ended without a charge. The trial workspace was removed.",
-        );
-    } else if p["reason"] == "provider_reclaim" {
-        n.body("卖家已收回 Client。未用租金已全部退回钱包，免退租补偿。", "The seller reclaimed this Client. All unused rent went back to your wallet with no early termination fee.");
+        if !seller && let Some(action) = client::action(item) {
+            return action;
+        }
     } else {
         n.body("Client 租约已结束。请在退租记录中核对退回钱包的未用租金。",
             "The Client rental has ended. Open the termination record to check the unused rent returned to your wallet.");
     }
-    n.row("设备 / Client", display(p, "clientReference"));
-    let returned = units(p, "walletReturnUnits");
-    let compensation = units(p, "compensationUnits");
-    if returned.is_none() && compensation.is_none() {
-        n.amount = dollars(p);
+    if !seller && p["role"] != "buyer" {
+        n.row("设备 / Client", display(p, "clientReference"));
     }
     n.row(
         if seller {
@@ -451,9 +428,12 @@ fn termination(n: &mut Notice, item: &Claimed) -> &'static str {
         } else {
             "退回钱包 / Total wallet return"
         },
-        returned,
+        client::positive_units(p, "walletReturnUnits"),
     );
-    n.row("卖家补偿 / Total seller compensation", compensation);
+    n.row(
+        "卖家补偿 / Total seller compensation",
+        client::positive_units(p, "compensationUnits"),
+    );
     "查看退租记录 / View termination"
 }
 
