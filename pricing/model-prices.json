@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": "5c35f3cc4409",
+  "revision": "4707f0024dbd",
   "derivedAt": "2026-12-30",
   "source": {
     "name": "LiteLLM model_prices_and_context_window.json",
@@ -120652,21 +120652,15 @@
       "priority": 50
     },
     {
-      "pattern": "anthropic.claude-3-haiku-20240307-v1:0",
-      "matchKind": "exact",
-      "priceKey": "bedrock/us-gov-east-1/anthropic.claude-3-haiku-20240307-v1:0",
-      "priority": 50
-    },
-    {
       "pattern": "anthropic.claude-haiku-4-5",
       "matchKind": "exact",
-      "priceKey": "bedrock_mantle/anthropic.claude-haiku-4-5",
+      "priceKey": "bedrock/mantle/anthropic.claude-haiku-4-5",
       "priority": 50
     },
     {
       "pattern": "anthropic.claude-mythos-5",
       "matchKind": "exact",
-      "priceKey": "bedrock_mantle/anthropic.claude-mythos-5",
+      "priceKey": "bedrock/mantle/anthropic.claude-mythos-5",
       "priority": 50
     },
     {
@@ -120792,7 +120786,7 @@
     {
       "pattern": "claude-3-7-sonnet",
       "matchKind": "exact",
-      "priceKey": "vercel_ai_gateway/anthropic/claude-3-7-sonnet",
+      "priceKey": "snowflake/claude-3-7-sonnet",
       "priority": 50
     },
     {
@@ -120834,31 +120828,31 @@
     {
       "pattern": "claude-3.5-haiku",
       "matchKind": "exact",
-      "priceKey": "replicate/anthropic/claude-3.5-haiku",
+      "priceKey": "vercel_ai_gateway/anthropic/claude-3.5-haiku",
       "priority": 50
     },
     {
       "pattern": "claude-3.5-sonnet",
       "matchKind": "exact",
-      "priceKey": "replicate/anthropic/claude-3.5-sonnet",
+      "priceKey": "vercel_ai_gateway/anthropic/claude-3.5-sonnet",
       "priority": 50
     },
     {
       "pattern": "claude-3.7-sonnet",
       "matchKind": "exact",
-      "priceKey": "replicate/anthropic/claude-3.7-sonnet",
+      "priceKey": "vercel_ai_gateway/anthropic/claude-3.7-sonnet",
       "priority": 50
     },
     {
       "pattern": "claude-4-opus",
       "matchKind": "exact",
-      "priceKey": "deepinfra/anthropic/claude-4-opus",
+      "priceKey": "snowflake/claude-4-opus",
       "priority": 50
     },
     {
       "pattern": "claude-4-sonnet",
       "matchKind": "exact",
-      "priceKey": "deepinfra/anthropic/claude-4-sonnet",
+      "priceKey": "snowflake/claude-4-sonnet",
       "priority": 50
     },
     {
@@ -120948,7 +120942,7 @@
     {
       "pattern": "claude-opus-4",
       "matchKind": "exact",
-      "priceKey": "gmi/anthropic/claude-opus-4",
+      "priceKey": "vercel_ai_gateway/anthropic/claude-opus-4",
       "priority": 50
     },
     {
@@ -120990,7 +120984,7 @@
     {
       "pattern": "claude-opus-4.5",
       "matchKind": "exact",
-      "priceKey": "gmi/anthropic/claude-opus-4.5",
+      "priceKey": "vercel_ai_gateway/anthropic/claude-opus-4.5",
       "priority": 50
     },
     {
@@ -121056,7 +121050,7 @@
     {
       "pattern": "claude-sonnet-4",
       "matchKind": "exact",
-      "priceKey": "gmi/anthropic/claude-sonnet-4",
+      "priceKey": "vercel_ai_gateway/anthropic/claude-sonnet-4",
       "priority": 50
     },
     {
@@ -121074,7 +121068,7 @@
     {
       "pattern": "claude-sonnet-4.5",
       "matchKind": "exact",
-      "priceKey": "gmi/anthropic/claude-sonnet-4.5",
+      "priceKey": "vercel_ai_gateway/anthropic/claude-sonnet-4.5",
       "priority": 50
     },
     {
@@ -121284,7 +121278,7 @@
     {
       "pattern": "codestral-2@001",
       "matchKind": "exact",
-      "priceKey": "vertex_ai/mistralai/codestral-2@001",
+      "priceKey": "vertex_ai/codestral-2@001",
       "priority": 50
     },
     {
@@ -121296,7 +121290,7 @@
     {
       "pattern": "codestral-latest",
       "matchKind": "exact",
-      "priceKey": "codestral/codestral-latest",
+      "priceKey": "mistral/codestral-latest",
       "priority": 50
     },
     {
@@ -121320,7 +121314,7 @@
     {
       "pattern": "codex-mini",
       "matchKind": "exact",
-      "priceKey": "azure/codex-mini",
+      "priceKey": "azure_ai/codex-mini",
       "priority": 50
     },
     {
@@ -121482,7 +121476,7 @@
     {
       "pattern": "community",
       "matchKind": "exact",
-      "priceKey": "novita/deepseek/deepseek-v3/community",
+      "priceKey": "novita/deepseek/deepseek-r1/community",
       "priority": 50
     },
     {
@@ -122016,7 +122010,7 @@
     {
       "pattern": "deep-research-preview-04-2026",
       "matchKind": "exact",
-      "priceKey": "gemini/deep-research-preview-04-2026",
+      "priceKey": "vertex_ai/deep-research-preview-04-2026",
       "priority": 50
     },
     {
@@ -122076,7 +122070,7 @@
     {
       "pattern": "deepseek-coder-v2-lite-instruct",
       "matchKind": "exact",
-      "priceKey": "ollama/deepseek-coder-v2-lite-instruct",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/deepseek-coder-v2-lite-instruct",
       "priority": 50
     },
     {
@@ -122112,19 +122106,19 @@
     {
       "pattern": "deepseek-prover-v2-671b",
       "matchKind": "exact",
-      "priceKey": "novita/deepseek/deepseek-prover-v2-671b",
+      "priceKey": "gmi/deepseek-ai/deepseek-prover-v2-671b",
       "priority": 50
     },
     {
       "pattern": "deepseek-r1",
       "matchKind": "exact",
-      "priceKey": "deepinfra/deepseek-ai/deepseek-r1",
+      "priceKey": "deepseek/deepseek-r1",
       "priority": 50
     },
     {
       "pattern": "deepseek-r1-0528",
       "matchKind": "exact",
-      "priceKey": "deepinfra/deepseek-ai/deepseek-r1-0528",
+      "priceKey": "together_ai/deepseek-ai/deepseek-r1-0528",
       "priority": 50
     },
     {
@@ -122178,13 +122172,13 @@
     {
       "pattern": "deepseek-r1-distill-llama-70b",
       "matchKind": "exact",
-      "priceKey": "deepinfra/deepseek-ai/deepseek-r1-distill-llama-70b",
+      "priceKey": "gmi/deepseek-ai/deepseek-r1-distill-llama-70b",
       "priority": 50
     },
     {
       "pattern": "deepseek-r1-distill-llama-8b",
       "matchKind": "exact",
-      "priceKey": "nscale/deepseek-ai/deepseek-r1-distill-llama-8b",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/deepseek-r1-distill-llama-8b",
       "priority": 50
     },
     {
@@ -122196,7 +122190,7 @@
     {
       "pattern": "deepseek-r1-distill-qwen-14b",
       "matchKind": "exact",
-      "priceKey": "nscale/deepseek-ai/deepseek-r1-distill-qwen-14b",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/deepseek-r1-distill-qwen-14b",
       "priority": 50
     },
     {
@@ -122214,7 +122208,7 @@
     {
       "pattern": "deepseek-r1-distill-qwen-7b",
       "matchKind": "exact",
-      "priceKey": "nscale/deepseek-ai/deepseek-r1-distill-qwen-7b",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/deepseek-r1-distill-qwen-7b",
       "priority": 50
     },
     {
@@ -122238,7 +122232,7 @@
     {
       "pattern": "deepseek-v3",
       "matchKind": "exact",
-      "priceKey": "deepinfra/deepseek-ai/deepseek-v3",
+      "priceKey": "deepseek/deepseek-v3",
       "priority": 50
     },
     {
@@ -122256,7 +122250,7 @@
     {
       "pattern": "deepseek-v3.1",
       "matchKind": "exact",
-      "priceKey": "deepinfra/deepseek-ai/deepseek-v3.1",
+      "priceKey": "coreweave/deepseek-ai/deepseek-v3.1",
       "priority": 50
     },
     {
@@ -122280,13 +122274,13 @@
     {
       "pattern": "deepseek-v3.2",
       "matchKind": "exact",
-      "priceKey": "azure_ai/deepseek-v3.2",
+      "priceKey": "deepseek/deepseek-v3.2",
       "priority": 50
     },
     {
       "pattern": "deepseek-v3.2-exp",
       "matchKind": "exact",
-      "priceKey": "novita/deepseek/deepseek-v3.2-exp",
+      "priceKey": "gmi/deepseek-ai/deepseek-v3.2-exp",
       "priority": 50
     },
     {
@@ -122322,7 +122316,7 @@
     {
       "pattern": "deepseek-v4-1-flash-1017",
       "matchKind": "exact",
-      "priceKey": "mistral/deepseek-v4-1-flash-1017",
+      "priceKey": "empiriolabs/deepseek-v4-1-flash-1017",
       "priority": 50
     },
     {
@@ -122334,7 +122328,7 @@
     {
       "pattern": "deepseek-v4-flash-0731",
       "matchKind": "exact",
-      "priceKey": "azure_ai/deepseek-v4-flash-0731",
+      "priceKey": "coreweave/deepseek-ai/deepseek-v4-flash-0731",
       "priority": 50
     },
     {
@@ -122358,7 +122352,7 @@
     {
       "pattern": "deepseek-v4-pro-0813",
       "matchKind": "exact",
-      "priceKey": "cysuo/deepseek-v4-pro-0813",
+      "priceKey": "tencent/deepseek-v4-pro-0813",
       "priority": 50
     },
     {
@@ -122400,19 +122394,19 @@
     {
       "pattern": "deepseek-v4.1-flash",
       "matchKind": "exact",
-      "priceKey": "coralbricks/deepseek-v4.1-flash",
+      "priceKey": "azure_ai/deepseek-v4.1-flash",
       "priority": 50
     },
     {
       "pattern": "deepseek-v4.1-flash-1017",
       "matchKind": "exact",
-      "priceKey": "cysuo/deepseek-v4.1-flash-1017",
+      "priceKey": "azure_ai/deepseek-v4.1-flash-1017",
       "priority": 50
     },
     {
       "pattern": "deepseek-v4.1-flash-1017-fast",
       "matchKind": "exact",
-      "priceKey": "baseten/deepseek-ai/deepseek-v4.1-flash-1017-fast",
+      "priceKey": "together_ai/deepseek-ai/deepseek-v4.1-flash-1017-fast",
       "priority": 50
     },
     {
@@ -122430,13 +122424,13 @@
     {
       "pattern": "deepseek-v4.1-flash-1214",
       "matchKind": "exact",
-      "priceKey": "sail/deepseek-ai/deepseek-v4.1-flash-1214",
+      "priceKey": "coreweave/deepseek-ai/deepseek-v4.1-flash-1214",
       "priority": 50
     },
     {
       "pattern": "deepseek-v4.1-flash-1214-fast",
       "matchKind": "exact",
-      "priceKey": "baseten/deepseek-ai/deepseek-v4.1-flash-1214-fast",
+      "priceKey": "together_ai/deepseek-ai/deepseek-v4.1-flash-1214-fast",
       "priority": 50
     },
     {
@@ -122466,7 +122460,7 @@
     {
       "pattern": "deepseek-v4.1-flash-fast",
       "matchKind": "exact",
-      "priceKey": "coralbricks/deepseek-v4.1-flash-fast",
+      "priceKey": "baseten/deepseek-ai/deepseek-v4.1-flash-fast",
       "priority": 50
     },
     {
@@ -123114,7 +123108,7 @@
     {
       "pattern": "gemini-4-argon",
       "matchKind": "exact",
-      "priceKey": "perplexity/google/gemini-4-argon",
+      "priceKey": "gemini/gemini-4-argon",
       "priority": 50
     },
     {
@@ -123126,7 +123120,7 @@
     {
       "pattern": "gemini-4-carbon",
       "matchKind": "exact",
-      "priceKey": "perplexity/google/gemini-4-carbon",
+      "priceKey": "gemini/gemini-4-carbon",
       "priority": 50
     },
     {
@@ -123138,13 +123132,13 @@
     {
       "pattern": "gemini-4-hydrogen",
       "matchKind": "exact",
-      "priceKey": "perplexity/google/gemini-4-hydrogen",
+      "priceKey": "gemini/gemini-4-hydrogen",
       "priority": 50
     },
     {
       "pattern": "gemini-4-neon",
       "matchKind": "exact",
-      "priceKey": "perplexity/google/gemini-4-neon",
+      "priceKey": "gemini/gemini-4-neon",
       "priority": 50
     },
     {
@@ -123174,7 +123168,7 @@
     {
       "pattern": "gemini-helium",
       "matchKind": "exact",
-      "priceKey": "perplexity/google/gemini-helium",
+      "priceKey": "gemini/gemini-helium",
       "priority": 50
     },
     {
@@ -123198,7 +123192,7 @@
     {
       "pattern": "gemini-omni-1.2-flash",
       "matchKind": "exact",
-      "priceKey": "vertex_ai/gemini-omni-1.2-flash",
+      "priceKey": "gemini/gemini-omni-1.2-flash",
       "priority": 50
     },
     {
@@ -123228,13 +123222,13 @@
     {
       "pattern": "gemma-3-12b-it",
       "matchKind": "exact",
-      "priceKey": "deepinfra/google/gemma-3-12b-it",
+      "priceKey": "crusoe/google/gemma-3-12b-it",
       "priority": 50
     },
     {
       "pattern": "gemma-3-27b-it",
       "matchKind": "exact",
-      "priceKey": "deepinfra/google/gemma-3-27b-it",
+      "priceKey": "nebius/google/gemma-3-27b-it",
       "priority": 50
     },
     {
@@ -123270,7 +123264,7 @@
     {
       "pattern": "gemma-4-26b-a4b-it",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/google/gemma-4-26b-a4b-it",
+      "priceKey": "coreweave/google/gemma-4-26b-a4b-it",
       "priority": 50
     },
     {
@@ -123282,13 +123276,13 @@
     {
       "pattern": "gemma-4-31b",
       "matchKind": "exact",
-      "priceKey": "cerebras/gemma-4-31b",
+      "priceKey": "kyma/gemma-4-31b",
       "priority": 50
     },
     {
       "pattern": "gemma-4-31b-it",
       "matchKind": "exact",
-      "priceKey": "sail/google/gemma-4-31b-it",
+      "priceKey": "coreweave/google/gemma-4-31b-it",
       "priority": 50
     },
     {
@@ -123420,13 +123414,13 @@
     {
       "pattern": "glm-4.5",
       "matchKind": "exact",
-      "priceKey": "deepinfra/zai-org/glm-4.5",
+      "priceKey": "zai/glm-4.5",
       "priority": 50
     },
     {
       "pattern": "glm-4.5-air",
       "matchKind": "exact",
-      "priceKey": "vercel_ai_gateway/zai/glm-4.5-air",
+      "priceKey": "zai/glm-4.5-air",
       "priority": 50
     },
     {
@@ -123468,7 +123462,7 @@
     {
       "pattern": "glm-4.6",
       "matchKind": "exact",
-      "priceKey": "baseten/zai-org/glm-4.6",
+      "priceKey": "zai/glm-4.6",
       "priority": 50
     },
     {
@@ -123480,13 +123474,13 @@
     {
       "pattern": "glm-4.7",
       "matchKind": "exact",
-      "priceKey": "baseten/zai-org/glm-4.7",
+      "priceKey": "zai/glm-4.7",
       "priority": 50
     },
     {
       "pattern": "glm-4.7-flash",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/zai-org/glm-4.7-flash",
+      "priceKey": "deepinfra/zai-org/glm-4.7-flash",
       "priority": 50
     },
     {
@@ -123540,7 +123534,7 @@
     {
       "pattern": "glm-5",
       "matchKind": "exact",
-      "priceKey": "baseten/zai-org/glm-5",
+      "priceKey": "zai/glm-5",
       "priority": 50
     },
     {
@@ -123552,7 +123546,7 @@
     {
       "pattern": "glm-5-2",
       "matchKind": "exact",
-      "priceKey": "mistral/glm-5-2",
+      "priceKey": "empiriolabs/glm-5-2",
       "priority": 50
     },
     {
@@ -123618,7 +123612,7 @@
     {
       "pattern": "glm-5.1",
       "matchKind": "exact",
-      "priceKey": "cysuo/glm-5.1",
+      "priceKey": "zai/glm-5.1",
       "priority": 50
     },
     {
@@ -123636,7 +123630,7 @@
     {
       "pattern": "glm-5.2",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/zai-org/glm-5.2",
+      "priceKey": "zai/glm-5.2",
       "priority": 50
     },
     {
@@ -123666,7 +123660,7 @@
     {
       "pattern": "glm-5.3",
       "matchKind": "exact",
-      "priceKey": "coralbricks/glm-5.3",
+      "priceKey": "zai/glm-5.3",
       "priority": 50
     },
     {
@@ -123678,13 +123672,13 @@
     {
       "pattern": "glm-5.3-fast",
       "matchKind": "exact",
-      "priceKey": "coralbricks/glm-5.3-fast",
+      "priceKey": "opencode/glm-5.3-fast",
       "priority": 50
     },
     {
       "pattern": "glm-5.3-flash",
       "matchKind": "exact",
-      "priceKey": "cysuo/glm-5.3-flash",
+      "priceKey": "zai/glm-5.3-flash",
       "priority": 50
     },
     {
@@ -123726,7 +123720,7 @@
     {
       "pattern": "glm-5.4",
       "matchKind": "exact",
-      "priceKey": "friendliai/zai-org/glm-5.4",
+      "priceKey": "zai/glm-5.4",
       "priority": 50
     },
     {
@@ -123744,7 +123738,7 @@
     {
       "pattern": "glm-5p1-fast",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/glm-5p1-fast",
+      "priceKey": "fireworks_ai/accounts/fireworks/routers/glm-5p1-fast",
       "priority": 50
     },
     {
@@ -123756,13 +123750,13 @@
     {
       "pattern": "glm-5p2-fast",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/glm-5p2-fast",
+      "priceKey": "fireworks_ai/accounts/fireworks/routers/glm-5p2-fast",
       "priority": 50
     },
     {
       "pattern": "glm-5p2-fast-us",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/glm-5p2-fast-us",
+      "priceKey": "fireworks_ai/accounts/fireworks/routers/glm-5p2-fast-us",
       "priority": 50
     },
     {
@@ -123834,7 +123828,7 @@
     {
       "pattern": "glm-5p3-spot",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/accounts/fireworks/routers/glm-5p3-spot",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/glm-5p3-spot",
       "priority": 50
     },
     {
@@ -124122,7 +124116,7 @@
     {
       "pattern": "gpt-oss-20b",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/openai/gpt-oss-20b",
+      "priceKey": "gmi/openai/gpt-oss-20b",
       "priority": 50
     },
     {
@@ -124248,7 +124242,7 @@
     {
       "pattern": "granite-4.1-8b",
       "matchKind": "exact",
-      "priceKey": "wandb/ibm-granite/granite-4.1-8b",
+      "priceKey": "replicate/ibm-granite/granite-4.1-8b",
       "priority": 50
     },
     {
@@ -124326,7 +124320,7 @@
     {
       "pattern": "grok-3",
       "matchKind": "exact",
-      "priceKey": "vercel_ai_gateway/xai/grok-3",
+      "priceKey": "azure_ai/grok-3",
       "priority": 50
     },
     {
@@ -124338,7 +124332,7 @@
     {
       "pattern": "grok-3-mini",
       "matchKind": "exact",
-      "priceKey": "vercel_ai_gateway/xai/grok-3-mini",
+      "priceKey": "azure_ai/grok-3-mini",
       "priority": 50
     },
     {
@@ -124560,7 +124554,7 @@
     {
       "pattern": "grok-4.20-non-reasoning",
       "matchKind": "exact",
-      "priceKey": "vertex_ai/xai/grok-4.20-non-reasoning",
+      "priceKey": "xai/grok-4.20-non-reasoning",
       "priority": 50
     },
     {
@@ -124578,7 +124572,7 @@
     {
       "pattern": "grok-4.20-reasoning",
       "matchKind": "exact",
-      "priceKey": "vertex_ai/xai/grok-4.20-reasoning",
+      "priceKey": "xai/grok-4.20-reasoning",
       "priority": 50
     },
     {
@@ -124596,7 +124590,7 @@
     {
       "pattern": "grok-4.3",
       "matchKind": "exact",
-      "priceKey": "azure_ai/grok-4.3",
+      "priceKey": "xai/grok-4.3",
       "priority": 50
     },
     {
@@ -124620,7 +124614,7 @@
     {
       "pattern": "grok-4.6",
       "matchKind": "exact",
-      "priceKey": "azure_ai/grok-4.6",
+      "priceKey": "xai/grok-4.6",
       "priority": 50
     },
     {
@@ -124668,7 +124662,7 @@
     {
       "pattern": "grok-code-fast-1",
       "matchKind": "exact",
-      "priceKey": "azure_ai/grok-code-fast-1",
+      "priceKey": "xai/grok-code-fast-1",
       "priority": 50
     },
     {
@@ -124758,7 +124752,7 @@
     {
       "pattern": "hy3",
       "matchKind": "exact",
-      "priceKey": "tencent/hy3",
+      "priceKey": "deepinfra/tencent/hy3",
       "priority": 50
     },
     {
@@ -124770,7 +124764,7 @@
     {
       "pattern": "hy4",
       "matchKind": "exact",
-      "priceKey": "tencent/hy4",
+      "priceKey": "together_ai/tencent/hy4",
       "priority": 50
     },
     {
@@ -124794,7 +124788,7 @@
     {
       "pattern": "hy4-preview",
       "matchKind": "exact",
-      "priceKey": "hyperbolic/hy4-preview",
+      "priceKey": "deepinfra/tencent/hy4-preview",
       "priority": 50
     },
     {
@@ -124848,7 +124842,7 @@
     {
       "pattern": "inkling-small",
       "matchKind": "exact",
-      "priceKey": "deepinfra/thinkingmachines/inkling-small",
+      "priceKey": "baseten/thinkingmachines/inkling-small",
       "priority": 50
     },
     {
@@ -124962,19 +124956,19 @@
     {
       "pattern": "kimi-k2-instruct",
       "matchKind": "exact",
-      "priceKey": "deepinfra/moonshotai/kimi-k2-instruct",
+      "priceKey": "together_ai/moonshotai/kimi-k2-instruct",
       "priority": 50
     },
     {
       "pattern": "kimi-k2-instruct-0905",
       "matchKind": "exact",
-      "priceKey": "deepinfra/moonshotai/kimi-k2-instruct-0905",
+      "priceKey": "baseten/moonshotai/kimi-k2-instruct-0905",
       "priority": 50
     },
     {
       "pattern": "kimi-k2-thinking",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/accounts/fireworks/models/kimi-k2-thinking",
+      "priceKey": "azure_ai/kimi-k2-thinking",
       "priority": 50
     },
     {
@@ -124986,7 +124980,7 @@
     {
       "pattern": "kimi-k2.5",
       "matchKind": "exact",
-      "priceKey": "azure_ai/kimi-k2.5",
+      "priceKey": "moonshot/kimi-k2.5",
       "priority": 50
     },
     {
@@ -124998,13 +124992,13 @@
     {
       "pattern": "kimi-k2.6",
       "matchKind": "exact",
-      "priceKey": "azure_ai/kimi-k2.6",
+      "priceKey": "moonshot/kimi-k2.6",
       "priority": 50
     },
     {
       "pattern": "kimi-k2.7-code",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/moonshotai/kimi-k2.7-code",
+      "priceKey": "moonshot/kimi-k2.7-code",
       "priority": 50
     },
     {
@@ -125034,7 +125028,7 @@
     {
       "pattern": "kimi-k2p6-fast",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/kimi-k2p6-fast",
+      "priceKey": "fireworks_ai/accounts/fireworks/routers/kimi-k2p6-fast",
       "priority": 50
     },
     {
@@ -125046,13 +125040,13 @@
     {
       "pattern": "kimi-k2p7-code-fast",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/kimi-k2p7-code-fast",
+      "priceKey": "fireworks_ai/accounts/fireworks/routers/kimi-k2p7-code-fast",
       "priority": 50
     },
     {
       "pattern": "kimi-k3",
       "matchKind": "exact",
-      "priceKey": "dashscope/kimi-k3",
+      "priceKey": "moonshot/kimi-k3",
       "priority": 50
     },
     {
@@ -125064,7 +125058,7 @@
     {
       "pattern": "kimi-k3-fast",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/kimi-k3-fast",
+      "priceKey": "fireworks_ai/accounts/fireworks/routers/kimi-k3-fast",
       "priority": 50
     },
     {
@@ -125076,7 +125070,7 @@
     {
       "pattern": "kimi-k3-us",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/kimi-k3-us",
+      "priceKey": "fireworks_ai/accounts/fireworks/routers/kimi-k3-us",
       "priority": 50
     },
     {
@@ -125088,13 +125082,13 @@
     {
       "pattern": "kimi-k3.1-pro",
       "matchKind": "exact",
-      "priceKey": "dashscope/kimi-k3.1-pro",
+      "priceKey": "moonshot/kimi-k3.1-pro",
       "priority": 50
     },
     {
       "pattern": "kimi-k3.1-pro-fast",
       "matchKind": "exact",
-      "priceKey": "opencode_go/kimi-k3.1-pro-fast",
+      "priceKey": "opencode/kimi-k3.1-pro-fast",
       "priority": 50
     },
     {
@@ -125238,7 +125232,7 @@
     {
       "pattern": "ling-3.0-flash",
       "matchKind": "exact",
-      "priceKey": "novita/inclusionai/ling-3.0-flash",
+      "priceKey": "deepinfra/inclusionai/ling-3.0-flash",
       "priority": 50
     },
     {
@@ -125358,7 +125352,7 @@
     {
       "pattern": "llama-3-70b-instruct",
       "matchKind": "exact",
-      "priceKey": "replicate/meta/llama-3-70b-instruct",
+      "priceKey": "novita/meta-llama/llama-3-70b-instruct",
       "priority": 50
     },
     {
@@ -125370,7 +125364,7 @@
     {
       "pattern": "llama-3-8b-instruct",
       "matchKind": "exact",
-      "priceKey": "replicate/meta/llama-3-8b-instruct",
+      "priceKey": "novita/meta-llama/llama-3-8b-instruct",
       "priority": 50
     },
     {
@@ -125472,19 +125466,19 @@
     {
       "pattern": "llama-3.2-1b-instruct",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/meta/llama-3.2-1b-instruct",
+      "priceKey": "together_ai/meta-llama/llama-3.2-1b-instruct",
       "priority": 50
     },
     {
       "pattern": "llama-3.2-3b",
       "matchKind": "exact",
-      "priceKey": "vercel_ai_gateway/meta/llama-3.2-3b",
+      "priceKey": "llamagate/llama-3.2-3b",
       "priority": 50
     },
     {
       "pattern": "llama-3.2-3b-instruct",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/meta/llama-3.2-3b-instruct",
+      "priceKey": "together_ai/meta-llama/llama-3.2-3b-instruct",
       "priority": 50
     },
     {
@@ -125514,7 +125508,7 @@
     {
       "pattern": "llama-3.3-70b-instruct",
       "matchKind": "exact",
-      "priceKey": "azure_ai/llama-3.3-70b-instruct",
+      "priceKey": "coreweave/meta-llama/llama-3.3-70b-instruct",
       "priority": 50
     },
     {
@@ -125532,7 +125526,7 @@
     {
       "pattern": "llama-3.3-70b-instruct-turbo",
       "matchKind": "exact",
-      "priceKey": "deepinfra/meta-llama/llama-3.3-70b-instruct-turbo",
+      "priceKey": "together_ai/meta-llama/llama-3.3-70b-instruct-turbo",
       "priority": 50
     },
     {
@@ -125562,7 +125556,7 @@
     {
       "pattern": "llama-4-maverick",
       "matchKind": "exact",
-      "priceKey": "vercel_ai_gateway/meta/llama-4-maverick",
+      "priceKey": "kyma/llama-4-maverick",
       "priority": 50
     },
     {
@@ -125616,7 +125610,7 @@
     {
       "pattern": "llama-4-scout-17b-16e-instruct",
       "matchKind": "exact",
-      "priceKey": "azure_ai/llama-4-scout-17b-16e-instruct",
+      "priceKey": "together_ai/meta-llama/llama-4-scout-17b-16e-instruct",
       "priority": 50
     },
     {
@@ -126102,7 +126096,7 @@
     {
       "pattern": "mai-code-1.1-flash",
       "matchKind": "exact",
-      "priceKey": "github_copilot/mai-code-1.1-flash",
+      "priceKey": "azure_ai/mai-code-1.1-flash",
       "priority": 50
     },
     {
@@ -126204,7 +126198,7 @@
     {
       "pattern": "meta-llama-3.1-70b-instruct-turbo",
       "matchKind": "exact",
-      "priceKey": "deepinfra/meta-llama/meta-llama-3.1-70b-instruct-turbo",
+      "priceKey": "together_ai/meta-llama/meta-llama-3.1-70b-instruct-turbo",
       "priority": 50
     },
     {
@@ -126216,7 +126210,7 @@
     {
       "pattern": "meta-llama-3.1-8b-instruct-turbo",
       "matchKind": "exact",
-      "priceKey": "deepinfra/meta-llama/meta-llama-3.1-8b-instruct-turbo",
+      "priceKey": "together_ai/meta-llama/meta-llama-3.1-8b-instruct-turbo",
       "priority": 50
     },
     {
@@ -126348,19 +126342,19 @@
     {
       "pattern": "mimo-v2.5",
       "matchKind": "exact",
-      "priceKey": "novita/xiaomimimo/mimo-v2.5",
+      "priceKey": "deepinfra/xiaomimimo/mimo-v2.5",
       "priority": 50
     },
     {
       "pattern": "mimo-v2.5-pro",
       "matchKind": "exact",
-      "priceKey": "novita/xiaomimimo/mimo-v2.5-pro",
+      "priceKey": "deepinfra/xiaomimimo/mimo-v2.5-pro",
       "priority": 50
     },
     {
       "pattern": "mimo-v2.6-flash",
       "matchKind": "exact",
-      "priceKey": "hyperbolic/mimo-v2.6-flash",
+      "priceKey": "xiaomi_mimo/mimo-v2.6-flash",
       "priority": 50
     },
     {
@@ -126372,7 +126366,7 @@
     {
       "pattern": "mimo-v2.6-pro",
       "matchKind": "exact",
-      "priceKey": "streamlake/mimo-v2.6-pro",
+      "priceKey": "xiaomi_mimo/mimo-v2.6-pro",
       "priority": 50
     },
     {
@@ -126408,7 +126402,7 @@
     {
       "pattern": "minimax-m2.1",
       "matchKind": "exact",
-      "priceKey": "gmi/minimaxai/minimax-m2.1",
+      "priceKey": "minimax/minimax-m2.1",
       "priority": 50
     },
     {
@@ -126420,7 +126414,7 @@
     {
       "pattern": "minimax-m2.5",
       "matchKind": "exact",
-      "priceKey": "baseten/minimaxai/minimax-m2.5",
+      "priceKey": "minimax/minimax-m2.5",
       "priority": 50
     },
     {
@@ -126438,7 +126432,7 @@
     {
       "pattern": "minimax-m2.7",
       "matchKind": "exact",
-      "priceKey": "sambanova/minimax-m2.7",
+      "priceKey": "together_ai/minimaxai/minimax-m2.7",
       "priority": 50
     },
     {
@@ -126462,7 +126456,7 @@
     {
       "pattern": "minimax-m3",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/accounts/fireworks/models/minimax-m3",
+      "priceKey": "minimax/minimax-m3",
       "priority": 50
     },
     {
@@ -126474,7 +126468,7 @@
     {
       "pattern": "minimax-m3.1-flash",
       "matchKind": "exact",
-      "priceKey": "inferenceapis/minimaxai/minimax-m3.1-flash",
+      "priceKey": "minimax/minimax-m3.1-flash",
       "priority": 50
     },
     {
@@ -126528,7 +126522,7 @@
     {
       "pattern": "ministral-3-14b-instruct-2512",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/accounts/fireworks/models/ministral-3-14b-instruct-2512",
+      "priceKey": "together_ai/mistralai/ministral-3-14b-instruct-2512",
       "priority": 50
     },
     {
@@ -126618,7 +126612,7 @@
     {
       "pattern": "mistral-7b",
       "matchKind": "exact",
-      "priceKey": "snowflake/mistral-7b",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/mistral-7b",
       "priority": 50
     },
     {
@@ -126642,7 +126636,7 @@
     {
       "pattern": "mistral-7b-instruct-v0.2",
       "matchKind": "exact",
-      "priceKey": "ollama/mistral-7b-instruct-v0.2",
+      "priceKey": "replicate/mistralai/mistral-7b-instruct-v0.2",
       "priority": 50
     },
     {
@@ -126654,7 +126648,7 @@
     {
       "pattern": "mistral-7b-instruct-v0.3",
       "matchKind": "exact",
-      "priceKey": "ovhcloud/mistral-7b-instruct-v0.3",
+      "priceKey": "together_ai/mistralai/mistral-7b-instruct-v0.3",
       "priority": 50
     },
     {
@@ -126738,7 +126732,7 @@
     {
       "pattern": "mistral-large-3",
       "matchKind": "exact",
-      "priceKey": "azure_ai/mistral-large-3",
+      "priceKey": "mistral/mistral-large-3",
       "priority": 50
     },
     {
@@ -126774,7 +126768,7 @@
     {
       "pattern": "mistral-large-latest",
       "matchKind": "exact",
-      "priceKey": "azure/mistral-large-latest",
+      "priceKey": "mistral/mistral-large-latest",
       "priority": 50
     },
     {
@@ -126900,7 +126894,7 @@
     {
       "pattern": "mistral-small-24b-instruct-2501",
       "matchKind": "exact",
-      "priceKey": "deepinfra/mistralai/mistral-small-24b-instruct-2501",
+      "priceKey": "together_ai/mistralai/mistral-small-24b-instruct-2501",
       "priority": 50
     },
     {
@@ -126984,7 +126978,7 @@
     {
       "pattern": "mixtral-8x22b-instruct",
       "matchKind": "exact",
-      "priceKey": "vercel_ai_gateway/mistral/mixtral-8x22b-instruct",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/mixtral-8x22b-instruct",
       "priority": 50
     },
     {
@@ -127008,7 +127002,7 @@
     {
       "pattern": "mixtral-8x7b-instruct",
       "matchKind": "exact",
-      "priceKey": "perplexity/mixtral-8x7b-instruct",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/mixtral-8x7b-instruct",
       "priority": 50
     },
     {
@@ -127020,7 +127014,7 @@
     {
       "pattern": "mixtral-8x7b-instruct-v0.1",
       "matchKind": "exact",
-      "priceKey": "anyscale/mistralai/mixtral-8x7b-instruct-v0.1",
+      "priceKey": "together_ai/mistralai/mixtral-8x7b-instruct-v0.1",
       "priority": 50
     },
     {
@@ -127080,7 +127074,7 @@
     {
       "pattern": "moonshotai.kimi-k2-thinking",
       "matchKind": "exact",
-      "priceKey": "bedrock/ap-northeast-1/moonshotai.kimi-k2-thinking",
+      "priceKey": "bedrock/moonshotai.kimi-k2-thinking",
       "priority": 50
     },
     {
@@ -127176,7 +127170,7 @@
     {
       "pattern": "muse-ember-1.1",
       "matchKind": "exact",
-      "priceKey": "vertex_ai/meta/muse-ember-1.1",
+      "priceKey": "meta/muse-ember-1.1",
       "priority": 50
     },
     {
@@ -127248,7 +127242,7 @@
     {
       "pattern": "muse-spark-open",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/accounts/fireworks/models/muse-spark-open",
+      "priceKey": "aiand/meta/muse-spark-open",
       "priority": 50
     },
     {
@@ -127302,7 +127296,7 @@
     {
       "pattern": "nemotron-3-nano-30b-a3b",
       "matchKind": "exact",
-      "priceKey": "novita/nvidia/nemotron-3-nano-30b-a3b",
+      "priceKey": "deepinfra/nvidia/nemotron-3-nano-30b-a3b",
       "priority": 50
     },
     {
@@ -127332,13 +127326,13 @@
     {
       "pattern": "nemotron-3-ultra-550b-a55b",
       "matchKind": "exact",
-      "priceKey": "hyperbolic/nemotron-3-ultra-550b-a55b",
+      "priceKey": "together_ai/nvidia/nemotron-3-ultra-550b-a55b",
       "priority": 50
     },
     {
       "pattern": "nemotron-3-ultra-nvfp4",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/nemotron-3-ultra-nvfp4",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/nemotron-3-ultra-nvfp4",
       "priority": 50
     },
     {
@@ -127392,7 +127386,7 @@
     {
       "pattern": "nemotron-lightning-3p5-30b-a3b",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/nemotron-lightning-3p5-30b-a3b",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
       "priority": 50
     },
     {
@@ -127548,7 +127542,7 @@
     {
       "pattern": "nvidia-nemotron-3.5-super-vl",
       "matchKind": "exact",
-      "priceKey": "crusoe/nvidia/nvidia-nemotron-3.5-super-vl",
+      "priceKey": "together_ai/nvidia/nvidia-nemotron-3.5-super-vl",
       "priority": 50
     },
     {
@@ -127572,7 +127566,7 @@
     {
       "pattern": "nvidia-nemotron-nano-9b-v2",
       "matchKind": "exact",
-      "priceKey": "deepinfra/nvidia/nvidia-nemotron-nano-9b-v2",
+      "priceKey": "together_ai/nvidia/nvidia-nemotron-nano-9b-v2",
       "priority": 50
     },
     {
@@ -127584,7 +127578,7 @@
     {
       "pattern": "o1-mini-2024-09-12",
       "matchKind": "exact",
-      "priceKey": "azure/eu/o1-mini-2024-09-12",
+      "priceKey": "azure/o1-mini-2024-09-12",
       "priority": 50
     },
     {
@@ -127818,13 +127812,13 @@
     {
       "pattern": "openai.gpt-oss-120b",
       "matchKind": "exact",
-      "priceKey": "oci/openai.gpt-oss-120b",
+      "priceKey": "bedrock_mantle/openai.gpt-oss-120b",
       "priority": 50
     },
     {
       "pattern": "openai.gpt-oss-20b",
       "matchKind": "exact",
-      "priceKey": "oci/openai.gpt-oss-20b",
+      "priceKey": "bedrock_mantle/openai.gpt-oss-20b",
       "priority": 50
     },
     {
@@ -127974,7 +127968,7 @@
     {
       "pattern": "pixtral-12b-2409",
       "matchKind": "exact",
-      "priceKey": "watsonx/mistralai/pixtral-12b-2409",
+      "priceKey": "scaleway/mistralai/pixtral-12b-2409",
       "priority": 50
     },
     {
@@ -128262,13 +128256,13 @@
     {
       "pattern": "qwen2-vl-72b-instruct",
       "matchKind": "exact",
-      "priceKey": "nebius/qwen/qwen2-vl-72b-instruct",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen2-vl-72b-instruct",
       "priority": 50
     },
     {
       "pattern": "qwen2-vl-7b-instruct",
       "matchKind": "exact",
-      "priceKey": "nebius/qwen/qwen2-vl-7b-instruct",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen2-vl-7b-instruct",
       "priority": 50
     },
     {
@@ -128286,7 +128280,7 @@
     {
       "pattern": "qwen2.5-72b-instruct",
       "matchKind": "exact",
-      "priceKey": "deepinfra/qwen/qwen2.5-72b-instruct",
+      "priceKey": "together_ai/qwen/qwen2.5-72b-instruct",
       "priority": 50
     },
     {
@@ -128322,7 +128316,7 @@
     {
       "pattern": "qwen2.5-coder-7b",
       "matchKind": "exact",
-      "priceKey": "nebius/qwen/qwen2.5-coder-7b",
+      "priceKey": "llamagate/qwen2.5-coder-7b",
       "priority": 50
     },
     {
@@ -128340,7 +128334,7 @@
     {
       "pattern": "qwen2.5-vl-72b-instruct",
       "matchKind": "exact",
-      "priceKey": "nebius/qwen/qwen2.5-vl-72b-instruct",
+      "priceKey": "together_ai/qwen/qwen2.5-vl-72b-instruct",
       "priority": 50
     },
     {
@@ -128568,13 +128562,13 @@
     {
       "pattern": "qwen3-235b-a22b-fp8",
       "matchKind": "exact",
-      "priceKey": "novita/qwen/qwen3-235b-a22b-fp8",
+      "priceKey": "gmi/qwen/qwen3-235b-a22b-fp8",
       "priority": 50
     },
     {
       "pattern": "qwen3-235b-a22b-instruct-2507",
       "matchKind": "exact",
-      "priceKey": "deepinfra/qwen/qwen3-235b-a22b-instruct-2507",
+      "priceKey": "nebius/qwen/qwen3-235b-a22b-instruct-2507",
       "priority": 50
     },
     {
@@ -128610,7 +128604,7 @@
     {
       "pattern": "qwen3-30b-a3b-fp8",
       "matchKind": "exact",
-      "priceKey": "cloudflare/@cf/qwen/qwen3-30b-a3b-fp8",
+      "priceKey": "zerogpu/qwen3-30b-a3b-fp8",
       "priority": 50
     },
     {
@@ -128634,13 +128628,13 @@
     {
       "pattern": "qwen3-32b-fp8",
       "matchKind": "exact",
-      "priceKey": "lambda_ai/qwen3-32b-fp8",
+      "priceKey": "gmi/qwen/qwen3-32b-fp8",
       "priority": 50
     },
     {
       "pattern": "qwen3-4b",
       "matchKind": "exact",
-      "priceKey": "nebius/qwen/qwen3-4b",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen3-4b",
       "priority": 50
     },
     {
@@ -128868,7 +128862,7 @@
     {
       "pattern": "qwen3-coder-30b-a3b-instruct",
       "matchKind": "exact",
-      "priceKey": "resetdata/qwen/qwen3-coder-30b-a3b-instruct",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen3-coder-30b-a3b-instruct",
       "priority": 50
     },
     {
@@ -128886,7 +128880,7 @@
     {
       "pattern": "qwen3-coder-480b-a35b-instruct-fp8",
       "matchKind": "exact",
-      "priceKey": "tensormesh/qwen/qwen3-coder-480b-a35b-instruct-fp8",
+      "priceKey": "gmi/qwen/qwen3-coder-480b-a35b-instruct-fp8",
       "priority": 50
     },
     {
@@ -128910,7 +128904,7 @@
     {
       "pattern": "qwen3-coder-next",
       "matchKind": "exact",
-      "priceKey": "novita/qwen/qwen3-coder-next",
+      "priceKey": "aihubmix/qwen3-coder-next",
       "priority": 50
     },
     {
@@ -128928,7 +128922,7 @@
     {
       "pattern": "qwen3-max",
       "matchKind": "exact",
-      "priceKey": "novita/qwen/qwen3-max",
+      "priceKey": "deepinfra/qwen/qwen3-max",
       "priority": 50
     },
     {
@@ -129006,7 +129000,7 @@
     {
       "pattern": "qwen3-vl-30b-a3b-instruct",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen3-vl-30b-a3b-instruct",
+      "priceKey": "deepinfra/qwen/qwen3-vl-30b-a3b-instruct",
       "priority": 50
     },
     {
@@ -129036,13 +129030,13 @@
     {
       "pattern": "qwen3-vl-8b-instruct",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen3-vl-8b-instruct",
+      "priceKey": "together_ai/qwen/qwen3-vl-8b-instruct",
       "priority": 50
     },
     {
       "pattern": "qwen3.5-122b-a10b",
       "matchKind": "exact",
-      "priceKey": "libertai/qwen3.5-122b-a10b",
+      "priceKey": "gmi/qwen/qwen3.5-122b-a10b",
       "priority": 50
     },
     {
@@ -129054,19 +129048,19 @@
     {
       "pattern": "qwen3.5-27b",
       "matchKind": "exact",
-      "priceKey": "novita/qwen/qwen3.5-27b",
+      "priceKey": "gmi/qwen/qwen3.5-27b",
       "priority": 50
     },
     {
       "pattern": "qwen3.5-35b-a3b",
       "matchKind": "exact",
-      "priceKey": "novita/qwen/qwen3.5-35b-a3b",
+      "priceKey": "gmi/qwen/qwen3.5-35b-a3b",
       "priority": 50
     },
     {
       "pattern": "qwen3.5-397b-a17b",
       "matchKind": "exact",
-      "priceKey": "nebius/qwen/qwen3.5-397b-a17b",
+      "priceKey": "gmi/qwen/qwen3.5-397b-a17b",
       "priority": 50
     },
     {
@@ -129102,7 +129096,7 @@
     {
       "pattern": "qwen3.6-27b",
       "matchKind": "exact",
-      "priceKey": "libertai/qwen3.6-27b",
+      "priceKey": "novita/qwen/qwen3.6-27b",
       "priority": 50
     },
     {
@@ -129120,7 +129114,7 @@
     {
       "pattern": "qwen3.6-35b-a3b",
       "matchKind": "exact",
-      "priceKey": "sail/qwen/qwen3.6-35b-a3b",
+      "priceKey": "coreweave/qwen/qwen3.6-35b-a3b",
       "priority": 50
     },
     {
@@ -129174,7 +129168,7 @@
     {
       "pattern": "qwen3.7-plus",
       "matchKind": "exact",
-      "priceKey": "together_ai/qwen/qwen3.7-plus",
+      "priceKey": "aihubmix/qwen3.7-plus",
       "priority": 50
     },
     {
@@ -129228,13 +129222,13 @@
     {
       "pattern": "qwen3p7-plus",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/qwen3p7-plus",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen3p7-plus",
       "priority": 50
     },
     {
       "pattern": "qwen3p8-max",
       "matchKind": "exact",
-      "priceKey": "fireworks_ai/qwen3p8-max",
+      "priceKey": "fireworks_ai/accounts/fireworks/models/qwen3p8-max",
       "priority": 50
     },
     {
@@ -129276,7 +129270,7 @@
     {
       "pattern": "ripple-65b-preview",
       "matchKind": "exact",
-      "priceKey": "gmi/gmicloud/ripple-65b-preview",
+      "priceKey": "together_ai/ricursive-ai/ripple-65b-preview",
       "priority": 50
     },
     {
@@ -129504,19 +129498,19 @@
     {
       "pattern": "step-3.7-flash",
       "matchKind": "exact",
-      "priceKey": "novita/stepfun/step-3.7-flash",
+      "priceKey": "deepinfra/stepfun-ai/step-3.7-flash",
       "priority": 50
     },
     {
       "pattern": "step-5",
       "matchKind": "exact",
-      "priceKey": "empiriolabs/step-5",
+      "priceKey": "together_ai/stepfun-ai/step-5",
       "priority": 50
     },
     {
       "pattern": "step-5-preview",
       "matchKind": "exact",
-      "priceKey": "hyperbolic/step-5-preview",
+      "priceKey": "gmi/stepfun-ai/step-5-preview",
       "priority": 50
     },
     {
@@ -129846,7 +129840,7 @@
     {
       "pattern": "xai.grok-4.7",
       "matchKind": "exact",
-      "priceKey": "bedrock_mantle/us-gov-east-1/xai.grok-4.7",
+      "priceKey": "bedrock_mantle/xai.grok-4.7",
       "priority": 50
     },
     {

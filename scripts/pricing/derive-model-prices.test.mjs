@@ -5,7 +5,48 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildRateRow } from "./derive-model-prices.mjs";
+import { buildRateRow, deriveAliases } from "./derive-model-prices.mjs";
+
+function quote(priceKey, input = "10", output = "20", cacheRead = "1") {
+  return { priceKey, rates: [{ serviceTier: "standard", contextTier: "base", input, output, cacheRead }] };
+}
+
+function pick(...entries) {
+  const aliases = deriveAliases(entries);
+  assert.deepEqual(deriveAliases([...entries].reverse()), aliases);
+  return aliases[0]?.priceKey;
+}
+
+test("positive origin beats a majority, but free and regional variants do not", () => {
+  const majority = [quote("a/glm-5.3-flash"), quote("b/glm-5.3-flash")];
+  const origin = "zai/glm-5.3-flash";
+  assert.equal(pick(...majority, quote(origin, "15")), origin);
+  assert.equal(pick(...majority, quote(origin, "0", "0", "0")), "a/glm-5.3-flash");
+  assert.equal(pick(quote("tencent/ap-guangzhou/hunyuan"), quote("other/hunyuan")), "other/hunyuan");
+  assert.equal(pick(quote("bedrock/us-gov-east-1/m")), undefined);
+  assert.equal(pick(quote("m"), quote("provider/m")), undefined);
+  assert.equal(pick(quote("openai/o3-mini"), quote("a/o3-mini")), "openai/o3-mini");
+  assert.equal(pick(quote("openai/other"), quote("a/other")), "a/other");
+});
+
+test("group by exact standard input, output and cache read, retaining the representative's other tiers", () => {
+  const best = quote("together_ai/org/m");
+  best.rates.unshift({ ...best.rates[0], contextTier: "long", input: "99" });
+  assert.equal(pick(
+    quote("azure_ai/m", "10", "20", "2"), quote("bedrock/m", "11"),
+    quote("dashscope/m", "10", "21"), quote("a/m"), best,
+  ), best.priceKey);
+  assert.equal(pick(quote("z/m", "1", "2", "0"), quote("y/m", "1", "2", "0"), best), "y/m");
+});
+
+test("ties prefer cached then major then alphabetical, and zero prices rank last", () => {
+  assert.equal(pick(quote("azure_ai/m", "1", "2", "0"), quote("z/m")), "z/m");
+  assert.equal(pick(quote("a/m"), quote("tencent/m", "9"), quote("azure_ai/m", "8")), "azure_ai/m");
+  assert.equal(pick(quote("b/m"), quote("a/m", "11")), "a/m");
+  const zero = ["azure_ai/m", "a/m"].map((key) => quote(key, "0", "0", "0"));
+  assert.equal(pick(...zero, quote("z/m")), "z/m");
+  assert.equal(pick(...zero), "azure_ai/m");
+});
 
 const standard = {
   input_cost_per_token: 0.000001,
@@ -49,6 +90,10 @@ test("normalized LiteLLM keys share one entry when their derived prices agree", 
   assert.deepEqual(catalog.models.map((model) => model.priceKey), ["provider/model"]);
   assert.match(catalog.models[0].sourceNote, /entry `provider\/model`/);
   assert.deepEqual(catalog.aliases.map((alias) => alias.priceKey), ["provider/model"]);
+  const offline = join(directory, "offline.json");
+  const rebuilt = spawnSync(process.execPath, [script, "--from-catalog", output, "--out", offline], { encoding: "utf8" });
+  assert.equal(rebuilt.status, 0, rebuilt.stderr);
+  assert.equal(readFileSync(offline, "utf8"), readFileSync(output, "utf8"));
 
   const conflicting = derive({ ...standard, output_cost_per_token: 0.000003 });
   assert.equal(conflicting.status, 1);

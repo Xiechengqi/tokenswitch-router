@@ -272,44 +272,19 @@ impl PricingCatalog {
     /// catalog key or exact alias. `gpt-5-mini` therefore cannot collapse
     /// onto `gpt-5`.
     pub fn resolve_price_key(&self, model_text: &str) -> Option<&str> {
-        let candidates = identity_candidates(model_text);
-        if candidates.is_empty() {
-            return None;
-        }
-        for candidate in &candidates {
-            if let Some(resolved) = self.resolve_exact(candidate) {
-                return Some(resolved);
-            }
-        }
-        for candidate in &candidates {
-            if let Some(resolved) = self.resolve_prefix(candidate) {
-                return Some(resolved);
-            }
-        }
-        None
+        self.lookup(model_text, chrono::Utc::now().timestamp())
+            .map(|(key, _)| key)
     }
 
-    fn resolve_exact(&self, needle: &str) -> Option<&str> {
-        if let Some(key) = self.exact_aliases.get(needle) {
-            return self.models.get_key_value(key).map(|(key, _)| key.as_str());
-        }
-        self.models
-            .get_key_value(needle)
-            .map(|(key, _)| key.as_str())
-    }
-
-    fn resolve_prefix(&self, needle: &str) -> Option<&str> {
-        self.prefix_aliases
-            .iter()
-            .find(|(pattern, key)| {
-                needle.starts_with(pattern.as_str()) && self.models.contains_key(key)
-            })
-            .and_then(|(_, key)| self.models.get_key_value(key).map(|(key, _)| key.as_str()))
-    }
-
-    /// The price generation in force at `at_unix` (§8.3: prices are read at the
-    /// window end, so history keeps the price that was actually effective).
+    /// Exact keys (including Token products) never unwrap a wire name. Match
+    /// the snapshot: a live row wins, but a closed or future override must
+    /// not hide the derived alias at the requested time.
     pub fn price_at(&self, price_key: &str, at_unix: i64) -> Option<&ModelPrice> {
+        self.direct_price_at(price_key, at_unix)
+            .or_else(|| self.direct_price_at(self.exact_aliases.get(price_key)?, at_unix))
+    }
+
+    fn direct_price_at(&self, price_key: &str, at_unix: i64) -> Option<&ModelPrice> {
         self.models
             .get(price_key)?
             .iter()
@@ -325,10 +300,9 @@ impl PricingCatalog {
     pub(crate) fn price_boundaries(&self, key: &str, at: i64) -> (Option<i64>, Option<i64>) {
         let mut last = None;
         let mut next = None;
-        for t in self
-            .models
-            .get(key)
-            .into_iter()
+        for t in std::iter::once(key)
+            .chain(self.exact_aliases.get(key).map(String::as_str))
+            .filter_map(|key| self.models.get(key))
             .flatten()
             .flat_map(|g| [Some(g.effective_from), g.effective_to])
             .flatten()
@@ -342,11 +316,22 @@ impl PricingCatalog {
         (last, next)
     }
 
-    /// Convenience for the two-step "resolve identity, then price" path.
+    /// Resolve identity and generation at the same instant, including for
+    /// historical windows. All exact candidates precede any prefix match.
     pub fn lookup(&self, model_text: &str, at_unix: i64) -> Option<(&str, &ModelPrice)> {
-        let key = self.resolve_price_key(model_text)?;
-        let price = self.price_at(key, at_unix)?;
-        Some((key, price))
+        let candidates = identity_candidates(model_text);
+        let price = candidates
+            .iter()
+            .find_map(|name| self.price_at(name, at_unix))
+            .or_else(|| {
+                candidates.iter().find_map(|name| {
+                    self.prefix_aliases
+                        .iter()
+                        .filter(|(pattern, _)| name.starts_with(pattern))
+                        .find_map(|(_, key)| self.direct_price_at(key, at_unix))
+                })
+            })?;
+        Some((&price.price_key, price))
     }
 
     /// Every model effective at `at_unix`, for the public price card (§9.2).
@@ -354,7 +339,7 @@ impl PricingCatalog {
         self.models
             .keys()
             .filter_map(|key| {
-                self.price_at(key, at_unix)
+                self.direct_price_at(key, at_unix)
                     .map(|price| (key.as_str(), price))
             })
             .collect()
@@ -473,8 +458,7 @@ pub(crate) fn execution_price(
 /// plausible-looking numbers that are wrong.
 pub fn load(conn: &Connection, now_unix: i64) -> Result<Arc<PricingCatalog>, AppError> {
     let document = embedded_document()?;
-    write_derived_rows(conn, &document, now_unix)?;
-    let catalog = Arc::new(read_snapshot(conn)?);
+    let catalog = Arc::new(write_derived_rows(conn, &document, now_unix)?);
     tracing::info!(
         revision = %catalog.revision,
         models = catalog.models.len(),
@@ -493,10 +477,22 @@ fn write_derived_rows(
     conn: &Connection,
     document: &CatalogDocument,
     now_unix: i64,
-) -> Result<(), AppError> {
+) -> Result<PricingCatalog, AppError> {
+    use crate::token_market::official_prices;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| AppError::Internal(format!("begin price catalog load failed: {error}")))?;
+    let changes = official_prices::alias_changes(
+        &tx,
+        document
+            .aliases
+            .iter()
+            .filter(|a| a.match_kind == "exact")
+            .map(|a| (a.pattern.as_str(), a.price_key.as_str())),
+    )?;
+    let previous = (!changes.is_empty())
+        .then(|| read_snapshot(&tx))
+        .transpose()?;
 
     // Wholesale replace of the derived generation. Idempotent, and the
     // `source` predicate is what keeps admin overrides alive across upgrades.
@@ -619,8 +615,20 @@ fn write_derived_rows(
         })?;
     }
 
-    tx.commit()
-        .map_err(|error| AppError::Internal(format!("commit price catalog load failed: {error}")))
+    let catalog = read_snapshot(&tx)?;
+    if let Some(previous) = previous {
+        official_prices::follow_aliases(
+            &tx,
+            changes,
+            &previous,
+            &catalog,
+            now_unix.saturating_mul(1000),
+        )?;
+    }
+    tx.commit().map_err(|error| {
+        AppError::Internal(format!("commit price catalog load failed: {error}"))
+    })?;
+    Ok(catalog)
 }
 
 pub fn upsert_admin_price(
@@ -783,34 +791,19 @@ pub fn list_admin_prices(
                 AppError::Internal(format!("read discovered model failed: {error}"))
             })?;
             if !key.is_empty() {
-                discovered.entry(key).or_default().insert(source.into());
+                let resolved = catalog
+                    .lookup(&key, now_unix)
+                    .map_or(key.as_str(), |(key, _)| key);
+                discovered
+                    .entry(resolved.into())
+                    .or_default()
+                    .insert(source.into());
             }
         }
     }
 
     let mut models = Vec::with_capacity(discovered.len());
-    for (observed_key, sources) in discovered {
-        let resolved_key = catalog
-            .resolve_price_key(&observed_key)
-            .unwrap_or(&observed_key)
-            .to_string();
-        if models
-            .iter()
-            .any(|item: &AdminModelPriceListItem| item.model_key == resolved_key)
-        {
-            if let Some(item) = models
-                .iter_mut()
-                .find(|item| item.model_key == resolved_key)
-            {
-                for source in sources {
-                    if !item.discovered_from.contains(&source) {
-                        item.discovered_from.push(source);
-                    }
-                }
-                item.discovered_from.sort();
-            }
-            continue;
-        }
+    for (resolved_key, sources) in discovered {
         let current = query_generation(conn, &resolved_key, now_unix)?;
         let mut discovered_from: Vec<_> = sources.into_iter().collect();
         if current.as_ref().is_some_and(|item| item.source == "admin") {
@@ -823,7 +816,7 @@ pub fn list_admin_prices(
             display_name: current
                 .as_ref()
                 .map(|item| item.display_name.clone())
-                .unwrap_or_else(|| observed_key.clone()),
+                .unwrap_or_else(|| resolved_key.clone()),
             priced: current.is_some(),
             source: current.as_ref().map(|item| item.source.clone()),
             discovered_from,
@@ -1892,6 +1885,81 @@ mod tests {
             "source":{"name":"n","url":"u","sha256":"s","license":"MIT"},
             "models":[],"aliases":[]}"#;
         assert!(parse_document(raw).is_err());
+    }
+
+    #[test]
+    fn changing_only_an_alias_publishes_a_new_revision_without_mutating_the_old_snapshot() {
+        let conn = fixture_conn();
+        let current = load(&conn, 100).unwrap();
+        let name = "deepseek-v4.1-flash";
+        let previous = "coralbricks/deepseek-v4.1-flash";
+        conn.execute(
+            "UPDATE model_price_aliases SET price_key=?1 WHERE pattern=?2",
+            params![previous, name],
+        )
+        .unwrap();
+        let old = read_snapshot(&conn).unwrap();
+        let frozen = old.execution_snapshot(100).unwrap();
+        let published = current.execution_snapshot(101).unwrap();
+        assert_ne!(old.revision(), current.revision());
+        assert_ne!(frozen.revision().unwrap(), published.revision().unwrap());
+        assert_eq!(frozen.exact_aliases[name], previous);
+        assert_eq!(
+            published.exact_aliases[name],
+            "azure_ai/deepseek-v4.1-flash"
+        );
+        assert_eq!(frozen.models, published.models);
+    }
+
+    #[test]
+    fn admin_price_overrides_an_exact_alias_only_during_its_generation() {
+        let conn = fixture_conn();
+        load(&conn, 100).unwrap();
+        let alias = "test-served-alias";
+        let target = "gpt-5-mini";
+        conn.execute(
+            "INSERT INTO model_price_aliases (pattern, match_kind, price_key, priority, source, updated_at)
+             VALUES (?1, 'exact', ?2, 50, 'derived', 100)",
+            params![alias, target],
+        ).unwrap();
+        let input = AdminModelPriceInput {
+            price_key: alias.into(),
+            display_name: "Test override".into(),
+            input: 123_456,
+            output: 654_321,
+            cache_read: 0,
+            cache_write_5m: 0,
+            cache_write_1h: None,
+            expected_effective_from: None,
+            expect_unpriced: true,
+        };
+        upsert_admin_price(&conn, &input, 200).unwrap();
+        let active = read_snapshot(&conn).unwrap();
+        assert_eq!(active.lookup(alias, 200).unwrap().0, alias);
+        let list = list_admin_prices(&conn, &active, 200).unwrap();
+        let item = list.models.iter().find(|m| m.model_key == alias).unwrap();
+        assert_eq!(item.source.as_deref(), Some("admin"));
+        close_admin_override(&conn, alias, item.effective_from.unwrap(), 300).unwrap();
+
+        let catalog = read_snapshot(&conn).unwrap();
+        assert_eq!(catalog.price_boundaries(alias, 199), (Some(0), Some(200)));
+        assert_eq!(catalog.price_boundaries(alias, 200), (Some(200), Some(300)));
+        for (at, expected) in [(199, target), (200, alias), (299, alias), (300, target)] {
+            let (key, price) = catalog.lookup(alias, at).unwrap();
+            assert_eq!(key, expected);
+            assert_eq!(catalog.price_at(alias, at).unwrap().price_key, expected);
+            let snapshot = catalog.execution_snapshot(at).unwrap();
+            assert_eq!(
+                snapshot.model(alias).unwrap(),
+                &execution_price(price).unwrap()
+            );
+            assert_eq!(
+                snapshot.exact_aliases.contains_key(alias),
+                expected == target
+            );
+        }
+        let list = list_admin_prices(&conn, &catalog, 300).unwrap();
+        assert!(!list.models.iter().any(|m| m.model_key == alias));
     }
 
     #[test]

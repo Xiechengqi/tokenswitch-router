@@ -2510,21 +2510,26 @@ impl AppStore {
         price_key: &str,
         expected_effective_from: i64,
     ) -> Result<crate::model_price_catalog::AdminModelPriceListItem, AppError> {
-        {
+        let effective_to = {
             let conn = self.conn.lock().await;
             crate::model_price_catalog::close_admin_override(
                 &conn,
                 price_key,
                 expected_effective_from,
                 Utc::now().timestamp(),
-            )?;
-        }
+            )?
+        };
         let catalog = self.reload_pricing_catalog().await?;
         let conn = self.conn.lock().await;
-        crate::model_price_catalog::list_admin_prices(&conn, &catalog, Utc::now().timestamp())?
+        // Once the override closes the row may be merged into its alias target.
+        let at = Utc::now().timestamp().max(effective_to);
+        let restored = catalog
+            .lookup(price_key, at)
+            .map_or(price_key, |(key, _)| key);
+        crate::model_price_catalog::list_admin_prices(&conn, &catalog, at)?
             .models
             .into_iter()
-            .find(|item| item.model_key == price_key)
+            .find(|item| item.model_key == restored)
             .ok_or_else(|| AppError::NotFound("model price was not found".into()))
     }
 
@@ -10898,17 +10903,7 @@ impl AppStore {
         let owner_prices =
             share_value_quotas::owner_prices::owner_price_generations(&conn, &installation_id)?;
         let effective_lookup = |model_text: &str, at_unix: i64| {
-            let (key, owner) = effective.resolve(model_text)?;
-            let price = if owner {
-                share_value_quotas::owner_prices::owner_price_at(
-                    &owner_prices,
-                    &key,
-                    at_unix.saturating_mul(1000),
-                )
-            } else {
-                catalog.price_at(&key, at_unix)
-            }?;
-            Some((key, price, owner))
+            effective.price_at(model_text, at_unix, &catalog, &owner_prices)
         };
 
         let wanted = email_filter.and_then(normalize_usage_email);
@@ -10971,7 +10966,7 @@ impl AppStore {
             .map_or(now_unix, |end| end.min(now_unix));
         let mut thresholds: Vec<(String, i64, bool)> = Vec::new();
         for model_key in &model_keys {
-            if let Some((_, price, _)) = effective_lookup(model_key, pricing_at)
+            if let Some((price, _)) = effective_lookup(model_key, pricing_at)
                 && let Some(threshold) = price.long_context_threshold
             {
                 thresholds.push((
@@ -11054,12 +11049,12 @@ impl AppStore {
                 } else {
                     resolved
                         .as_ref()
-                        .and_then(|(_, price, _)| price_usage_in_tier(price, tier, ctx, &split))
+                        .and_then(|(price, _)| price_usage_in_tier(price, tier, ctx, &split))
                 };
 
                 let (price_key, display_name) = match &resolved {
-                    Some((key, price, _)) => (
-                        Some(key.to_string()),
+                    Some((price, _)) => (
+                        Some(price.price_key.clone()),
                         if price.display_name.is_empty() {
                             group.model_key.clone()
                         } else {
@@ -11126,7 +11121,7 @@ impl AppStore {
                     price_source: priced
                         .as_ref()
                         .and(resolved.as_ref())
-                        .map(|(_, _, owner)| if *owner { "owner" } else { "catalog" }),
+                        .map(|(_, owner)| if *owner { "owner" } else { "catalog" }),
                     unpriced,
                     equivalent_usd_micros: amount,
                     lines,
@@ -25219,26 +25214,32 @@ fn read_share_listing_usage_mix(
     }
     let fraction = |part: u128| (part as f64) / (total as f64);
 
-    let mut model_share: Vec<crate::models::ShareListingModelShare> = rows
-        .iter()
-        .filter_map(|row| {
-            let model_total = row.1 + row.2 + row.3 + row.4;
-            if model_total == 0 {
-                return None;
+    // Buckets retain wire names. Merge after resolution so an alias and
+    // its target share a single row, including across a catalog reload.
+    let mut by_model = BTreeMap::new();
+    for row in &rows {
+        let tokens = row.1 + row.2 + row.3 + row.4;
+        if tokens == 0 {
+            continue;
+        }
+        let (key, name) = match catalog.lookup(&row.0, now_unix) {
+            Some((key, price)) if !price.display_name.is_empty() => {
+                (key, price.display_name.as_str())
             }
-            let (model_key, display_name) = match catalog.lookup(&row.0, now_unix) {
-                Some((price_key, price)) if !price.display_name.is_empty() => {
-                    (price_key.to_string(), price.display_name.clone())
-                }
-                Some((price_key, _)) => (price_key.to_string(), price_key.to_string()),
-                None => (row.0.clone(), row.0.clone()),
-            };
-            Some(crate::models::ShareListingModelShare {
-                model_key,
-                display_name,
-                share: fraction(model_total),
-            })
-        })
+            Some((key, _)) => (key, key),
+            None => (row.0.as_str(), row.0.as_str()),
+        };
+        by_model.entry(key).or_insert((name, 0u128)).1 += tokens;
+    }
+    let mut model_share: Vec<_> = by_model
+        .into_iter()
+        .map(
+            |(key, (name, tokens))| crate::models::ShareListingModelShare {
+                model_key: key.to_owned(),
+                display_name: name.to_owned(),
+                share: fraction(tokens),
+            },
+        )
         .collect();
     model_share.sort_by(|left, right| {
         right

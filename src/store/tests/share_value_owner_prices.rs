@@ -552,6 +552,69 @@ async fn share_value_owner_prices_only_fill_models_the_catalog_cannot_price() {
 }
 
 #[tokio::test]
+async fn share_value_alias_history_and_listing_survive_an_override_and_restore() {
+    let (store, config) = priced_store("alias-history").await;
+    let alias = "glm-5.3-flash";
+    let target = "zai/glm-5.3-flash";
+    let original = global_revision(&store).await;
+    let now = Utc::now().timestamp();
+    insert_public_listing(&store, "listing-a", "share-a", "inst-a", "active").await;
+    for name in [alias, target] {
+        insert_health_success(&store, "share-a", name, name).await;
+        store.conn.lock().await.execute(
+            "INSERT INTO share_listing_usage_rollup
+             (share_id,bucket_start,model_key,service_tier,context_tier,input_tokens,distinct_users,computed_at)
+             VALUES ('share-a',?1,?2,'standard','base',100,3,?3)",
+            params![rollup_bucket_start(now), name, now],
+        ).unwrap();
+    }
+    let start = now - 20;
+    crate::model_price_catalog::upsert_admin_price(
+        &*store.conn.lock().await,
+        &crate::model_price_catalog::AdminModelPriceInput {
+            price_key: alias.into(),
+            display_name: "Custom GLM".into(),
+            input: 1_000_000,
+            output: 2_000_000,
+            cache_read: 100_000,
+            cache_write_5m: 0,
+            cache_write_1h: None,
+            expected_effective_from: None,
+            expect_unpriced: true,
+        },
+        start,
+    )
+    .unwrap();
+    store.reload_pricing_catalog().await.unwrap();
+    assert_ne!(global_revision(&store).await, original);
+    let active = store.price_book("inst-a").await.unwrap();
+    assert_eq!(active.at(alias, start - 1).unwrap().price_key, target);
+    assert_eq!(active.at(alias, start).unwrap().price_key, alias);
+
+    let restored = store
+        .close_admin_model_price_override(alias, start)
+        .await
+        .unwrap();
+    assert_eq!(restored.model_key, target);
+    assert_eq!(restored.source.as_deref(), Some("derived"));
+    for source in ["share", "usage"] {
+        assert!(restored.discovered_from.iter().any(|s| s == source));
+    }
+    assert_eq!(global_revision(&store).await, original);
+    let book = store.price_book("inst-a").await.unwrap();
+    assert_eq!(book.at(alias, start).unwrap().price_key, alias);
+    assert_eq!(book.at(target, start).unwrap().price_key, target);
+    assert_eq!(book.at(alias, now + 60).unwrap().price_key, target);
+    let listing = store.share_listing_pricing("listing-a").await.unwrap();
+    assert_eq!(listing.models.len(), 1);
+    let mix = listing.usage_mix.unwrap();
+    assert_eq!(mix.model_share.len(), 1);
+    assert_eq!(mix.model_share[0].model_key, target);
+    assert_eq!(mix.model_share[0].share, 1.0);
+    let _ = std::fs::remove_file(&config.database.path);
+}
+
+#[tokio::test]
 async fn share_value_breakdown_resolves_models_like_the_served_overlay() {
     let (store, config) = priced_store("owner-price-resolution").await;
     store

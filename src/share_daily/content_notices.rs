@@ -8,7 +8,7 @@ use content::{Change, Sold, State};
 
 const NOTICE: &str = "share_daily_changed";
 
-// The daily price book uses exact aliases, with the same ordered candidates.
+// A derived channel is a price source, not the fixed model being sold.
 // Keep unpriced names distinct, except for case and release dates.
 fn undated(name: &str) -> &str {
     for (size, format) in [(9, "-%Y%m%d"), (11, "-%Y-%m-%d")] {
@@ -27,7 +27,8 @@ fn model_key(c: &Connection, raw: &str) -> Result<String> {
     for candidate in crate::model_price_catalog::identity_candidates(&raw) {
         if let Some(key) = c
             .query_row(
-                "SELECT price_key FROM model_price_aliases WHERE match_kind='exact' AND pattern=?1
+                "SELECT CASE source WHEN 'derived' THEN pattern ELSE price_key END
+                 FROM model_price_aliases WHERE match_kind='exact' AND pattern=?1
              UNION ALL SELECT price_key FROM model_price_catalog WHERE price_key=?1 LIMIT 1",
                 params![candidate],
                 |r| r.get::<_, String>(0),
@@ -80,6 +81,7 @@ pub(super) fn snapshot_json(c: &Connection, share: &str) -> Result<Option<String
 
 struct Live {
     sold: Sold,
+    fixed_model: Option<String>,
     filter: Option<RequestModelFilter>,
 }
 
@@ -111,6 +113,11 @@ fn live(c: &Connection, id: &str, ts: i64) -> Result<Option<Live>> {
     }
     Ok(Some(Live {
         sold,
+        fixed_model: share
+            .capability
+            .as_ref()
+            .and_then(views::fixed_model)
+            .map(|s| undated(s.trim()).to_ascii_lowercase()),
         filter: share.capability.and_then(|v| v.request_filter),
     }))
 }
@@ -158,7 +165,16 @@ fn observe(c: &Connection, s: &Sub, state: &mut State, live: Option<&Live>, ts: 
         .filter(|name| filter.is_some_and(|f| !f.allows(name)))
         .cloned()
         .collect();
-    state.observe(&decode(sold)?, live.map(|v| &v.sold), &removed, s.whole, ts);
+    let mut sold: Sold = decode(sold)?;
+    // Older subscriptions stored the chosen channel/model. Compare that
+    // legacy value to the same derived alias without rewriting the sale.
+    if let Some(live) = live
+        && let Some((_, name)) = sold.model.as_deref().and_then(|key| key.rsplit_once('/'))
+        && live.fixed_model.as_deref() == Some(name)
+    {
+        sold.model.clone_from(&live.sold.model);
+    }
+    state.observe(&sold, live.map(|v| &v.sold), &removed, s.whole, ts);
     Ok(())
 }
 

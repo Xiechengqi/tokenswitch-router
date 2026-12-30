@@ -39,6 +39,31 @@ fn payload(c: &Connection, user: &str, kind: &str) -> Value {
 }
 
 #[test]
+fn changing_the_derived_price_channel_does_not_change_the_subscription() {
+    let (c, offer) = market();
+    fixed(&c, "glm-5.3-flash");
+    c.execute(
+        "INSERT OR REPLACE INTO model_price_aliases VALUES
+        ('glm-5.3-flash','exact','cysuo/glm-5.3-flash',50,'derived',1)",
+        [],
+    )
+    .unwrap();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    subscribed(&c, &buyer("bob"), &offer, 30, T);
+    c.execute("UPDATE share_daily_subscriptions SET sold_json=json_set(sold_json,'$.model','cysuo/glm-5.3-flash')
+        WHERE id=?1", params![id]).unwrap();
+    c.execute("UPDATE model_price_aliases SET price_key='zai/glm-5.3-flash' WHERE pattern='glm-5.3-flash'", []).unwrap();
+    check(&c, T);
+    check(&c, T + WAIT);
+    assert_eq!(note_count(&c, "seller", NOTICE), 0);
+    assert!(!exit(&c, &id, T + WAIT).allowed());
+    fixed(&c, NEW);
+    check(&c, T + WAIT + 1);
+    check(&c, T + 2 * WAIT + 1);
+    assert_eq!(exit(&c, &id, T + 2 * WAIT + 1).breach, Some("model"));
+}
+
+#[test]
 fn quotes_compare_aliases_and_keep_the_order_even_if_activation_is_later() {
     let (c, offer) = market();
     fixed(&c, OLD);

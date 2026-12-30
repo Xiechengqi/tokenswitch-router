@@ -11,6 +11,7 @@
 //
 // Usage:
 //   node scripts/pricing/derive-model-prices.mjs --source <litellm.json> [--out pricing/model-prices.json]
+//   node scripts/pricing/derive-model-prices.mjs --from-catalog pricing/model-prices.json [--out <path>]
 
 import fs from "node:fs";
 import path from "node:path";
@@ -58,11 +59,12 @@ function parseArgs(argv) {
   for (let i = 2; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === "--source") args.source = argv[++i];
+    else if (flag === "--from-catalog") args.catalog = argv[++i];
     else if (flag === "--out") args.out = path.resolve(argv[++i]);
     else if (flag === "--source-url") args.sourceUrl = argv[++i];
     else throw new Error(`unknown flag: ${flag}`);
   }
-  if (!args.source) throw new Error("--source <litellm model_prices_and_context_window.json> is required");
+  if (Boolean(args.source) === Boolean(args.catalog)) throw new Error("specify either --source or --from-catalog");
   return args;
 }
 
@@ -189,15 +191,75 @@ export function buildRateRow(entry, tierSuffix, threshold) {
   return { row, tierExplicit, contextExplicit };
 }
 
+const ORIGIN = {
+  deepseek: "deepseek", glm: "zai", kimi: "moonshot", moonshot: "moonshot",
+  minimax: "minimax", qwen: "dashscope", grok: "xai", gemini: "gemini",
+  mistral: "mistral", claude: "anthropic", gpt: "openai",
+  doubao: "volcengine", step: "stepfun", mimo: "xiaomi_mimo", hunyuan: "tencent",
+};
+const MAJOR = new Set(["azure_ai", "dashscope", "tencent", "together_ai", "bedrock"]);
+// Provider/model namespaces (e.g. together_ai/deepseek-ai/…) are not regions.
+const REGION = /^(?:apac|global(?:-standard)?|(?:ap|us|eu|sa|ca|me|il|af|mx|cn)(?:-[a-z0-9-]+)?)$/;
+const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function representative(pattern, entries) {
+  const family = Object.keys(ORIGIN).find((prefix) => pattern.startsWith(prefix));
+  const origin = /^o\d/.test(pattern) ? "openai" : ORIGIN[family];
+  const paid = entries.filter((e) => e.paid);
+  const candidates = paid.length ? paid : entries;
+  const counts = new Map();
+  for (const { group } of candidates) counts.set(group, (counts.get(group) ?? 0) + 1);
+  // Ranking every entry also picks the representative within the winning
+  // group. Its other tiers are kept intact, never mixed across providers.
+  const native = (e) => e.paid && e.provider === origin;
+  return candidates.sort((a, b) =>
+    native(b) - native(a) || counts.get(b.group) - counts.get(a.group) ||
+    b.cached - a.cached || MAJOR.has(b.provider) - MAJOR.has(a.provider) ||
+    compare(a.priceKey, b.priceKey)
+  )[0].priceKey;
+}
+
+export function deriveAliases(models) {
+  const keys = new Set(models.map((m) => m.priceKey));
+  const byName = new Map();
+  for (const { priceKey, rates } of models) {
+    const parts = priceKey.split("/");
+    const pattern = parts.pop();
+    if (!pattern || keys.has(pattern) || parts.slice(1).some((part) => REGION.test(part))) continue;
+    const { input, output, cacheRead } = rates.find((r) => r.serviceTier === "standard" && r.contextTier === "base");
+    if (!byName.has(pattern)) byName.set(pattern, []);
+    byName.get(pattern).push({
+      priceKey, provider: parts[0], group: [input, output, cacheRead].join("/"),
+      cached: BigInt(cacheRead) > 0n, paid: [input, output, cacheRead].some((n) => BigInt(n) > 0n),
+    });
+  }
+  return [...byName].sort(([a], [b]) => compare(a, b)).map(([pattern, entries]) => ({
+    pattern, matchKind: "exact", priceKey: representative(pattern, entries), priority: 50,
+  }));
+}
+
+function writeCatalog(out, { schemaVersion, derivedAt, source, models }) {
+  if (schemaVersion !== 1 || !models.length) throw new Error("expected a non-empty v1 model catalog");
+  const aliases = deriveAliases(models);
+  const body = { schemaVersion, models, aliases };
+  const revision = crypto.createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 12);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  const output = { schemaVersion, revision, derivedAt, source, models, aliases };
+  fs.writeFileSync(out, `${JSON.stringify(output, null, 2)}\n`, "utf8");
+  process.stderr.write(
+    `derived ${models.length} models, ${aliases.length} aliases -> ${path.relative(root, out)}\n  revision ${revision}\n`,
+  );
+}
+
 function main() {
   const args = parseArgs(process.argv);
+  if (args.catalog) return writeCatalog(args.out, JSON.parse(fs.readFileSync(args.catalog, "utf8")));
   const raw = fs.readFileSync(args.source);
   const sourceSha256 = crypto.createHash("sha256").update(raw).digest("hex");
   const upstream = JSON.parse(raw.toString("utf8"));
   const derivedAt = new Date().toISOString().slice(0, 10);
 
   const modelsByKey = new Map();
-  const aliases = [];
   const report = { skippedNoPrice: [], skippedMultiplierOnlyLongContext: [], multiThreshold: [] };
 
   for (const [rawKey, entry] of Object.entries(upstream)) {
@@ -273,11 +335,6 @@ function main() {
       continue;
     }
     modelsByKey.set(priceKey, { rawKey, model });
-
-    const bare = priceKey.includes("/") ? priceKey.slice(priceKey.lastIndexOf("/") + 1) : null;
-    if (bare && bare !== priceKey) {
-      aliases.push({ pattern: bare, matchKind: "exact", priceKey, priority: 50 });
-    }
   }
 
   const models = [...modelsByKey.values()].map(({ rawKey, model: { rates, ...model } }) => ({
@@ -285,8 +342,6 @@ function main() {
     sourceNote: `derived from LiteLLM model_prices_and_context_window.json entry \`${rawKey}\` (sha256 ${sourceSha256.slice(0, 12)}) on ${derivedAt}`,
     rates,
   }));
-  models.sort((a, b) => (a.priceKey < b.priceKey ? -1 : a.priceKey > b.priceKey ? 1 : 0));
-
   // Preserve stable served priceKeys when LiteLLM retains the exact dated model
   // only on an official provider rail. Copying the reviewed equivalent rate
   // keeps persisted/admin aliases valid; using an alias here would change the
@@ -307,29 +362,10 @@ function main() {
     });
     modelKeys.add(equivalent.pattern);
   }
-  models.sort((a, b) => (a.priceKey < b.priceKey ? -1 : a.priceKey > b.priceKey ? 1 : 0));
+  models.sort((a, b) => compare(a.priceKey, b.priceKey));
 
-  // An alias must not shadow a real model key, and must be unique.
-  const seenAlias = new Set();
-  const cleanAliases = aliases
-    .filter((alias) => !modelKeys.has(alias.pattern))
-    .filter((alias) => {
-      if (seenAlias.has(alias.pattern)) return false;
-      seenAlias.add(alias.pattern);
-      return true;
-    })
-    .sort((a, b) => (a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0));
-
-  const body = { schemaVersion: 1, models, aliases: cleanAliases };
-  const revision = crypto
-    .createHash("sha256")
-    .update(JSON.stringify(body))
-    .digest("hex")
-    .slice(0, 12);
-
-  const output = {
+  writeCatalog(args.out, {
     schemaVersion: 1,
-    revision,
     derivedAt,
     source: {
       name: "LiteLLM model_prices_and_context_window.json",
@@ -338,16 +374,10 @@ function main() {
       license: "MIT",
     },
     models,
-    aliases: cleanAliases,
-  };
-
-  fs.mkdirSync(path.dirname(args.out), { recursive: true });
-  fs.writeFileSync(args.out, `${JSON.stringify(output, null, 2)}\n`, "utf8");
+  });
 
   process.stderr.write(
-    `derived ${models.length} models, ${cleanAliases.length} aliases -> ${path.relative(root, args.out)}\n` +
-      `  revision ${revision}\n` +
-      `  skipped (no usable price): ${report.skippedNoPrice.length}\n` +
+    `  skipped (no usable price): ${report.skippedNoPrice.length}\n` +
       `  long context dropped (multiplier-only upstream): ${report.skippedMultiplierOnlyLongContext.length}` +
       `${report.skippedMultiplierOnlyLongContext.length ? ` [${report.skippedMultiplierOnlyLongContext.join(", ")}]` : ""}\n`,
   );

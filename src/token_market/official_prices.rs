@@ -41,6 +41,9 @@ pub(crate) fn missing(c: &Connection, catalog: &PricingCatalog, ts: i64) -> Resu
 struct Record {
     price_key: String,
     price: Option<Price>,
+    /// Only a verified move of the same derived alias can cross a key boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_price_key: Option<String>,
 }
 
 const HISTORY: &str = "SELECT seq,created_ms,details_json FROM token_market_audit
@@ -51,6 +54,123 @@ fn subject(model: &str) -> String {
     format!("official-price:{model}")
 }
 
+pub(crate) struct AliasChange {
+    model: String,
+    from: String,
+    to: String,
+}
+
+/// Called before replacing the derived rows, in the catalog load transaction.
+/// Never infer a mapping from the last path segment of a manually chosen key.
+pub(crate) fn alias_changes<'a>(
+    c: &Connection,
+    aliases: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<Vec<AliasChange>> {
+    let next: BTreeMap<_, _> = aliases.collect();
+    let mut q = c.prepare(
+        "SELECT p.model, p.price_key, a.pattern FROM token_market_products p
+         JOIN model_price_aliases a ON a.pattern=lower(p.model) AND a.price_key=p.price_key
+         WHERE a.source='derived' AND a.match_kind='exact' ORDER BY p.model",
+    )?;
+    let mut changes = Vec::new();
+    for row in q.query_map([], |r| {
+        Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })? {
+        let (model, from, pattern) = row?;
+        if let Some(&to) = next.get(pattern.as_str())
+            && from != to
+        {
+            changes.push(AliasChange {
+                model,
+                from,
+                to: to.into(),
+            });
+        }
+    }
+    Ok(changes)
+}
+
+pub(crate) fn follow_aliases(
+    c: &Connection,
+    changes: Vec<AliasChange>,
+    before: &PricingCatalog,
+    after: &PricingCatalog,
+    ts: i64,
+) -> Result<()> {
+    c.execute(
+        "UPDATE token_market_settings SET revision=revision+1 WHERE id=1",
+        [],
+    )?;
+    let revision: i64 = c.query_row(
+        "SELECT revision FROM token_market_settings WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
+    for AliasChange { model, from, to } in changes {
+        // Observe both real tariffs even if the worker has not scanned this
+        // product yet. Leave its notification cursor and frozen orders alone.
+        observe(c, &model, &from, before, ts, None)?;
+        c.execute("UPDATE token_market_products SET price_key=?1,revision=?2 WHERE model=?3 AND price_key=?4",
+            params![to, revision, model, from])?;
+        audit(
+            c,
+            "router",
+            "price_alias_changed",
+            &model,
+            json!({"from":from, "to":to, "revision":revision}),
+            ts,
+        )?;
+        observe(c, &model, &to, after, ts, Some(from))?;
+    }
+    Ok(())
+}
+
+fn observe(
+    c: &Connection,
+    model: &str,
+    key: &str,
+    catalog: &PricingCatalog,
+    ts: i64,
+    previous_price_key: Option<String>,
+) -> Result<Option<i64>> {
+    let (start, end) = catalog.price_boundaries(key, ts / 1000);
+    let id = subject(model);
+    let sql = format!("{HISTORY} ORDER BY seq DESC LIMIT 1");
+    let last = c
+        .query_row(&sql, params![id], |r| {
+            Ok((r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })
+        .optional()?;
+    let old = last
+        .as_ref()
+        .and_then(|(_, raw)| serde_json::from_str::<Record>(raw).ok());
+    let price = tariff(catalog, key, ts);
+    if old.is_some_and(|v| v.price_key == key && v.price == price) {
+        return Ok(end);
+    }
+    // A derived change starts on observation, even when the new target
+    // already had an active admin price before this product followed it.
+    let at = start
+        .map(|s| s.saturating_mul(1000))
+        .filter(|&s| {
+            previous_price_key.is_none() && last.as_ref().is_some_and(|(prev, _)| s > *prev)
+        })
+        .unwrap_or(ts);
+    audit(
+        c,
+        "router",
+        "official_price",
+        &id,
+        json!(Record {
+            price_key: key.into(),
+            price,
+            previous_price_key
+        }),
+        at,
+    )?;
+    Ok(end)
+}
+
 pub(super) fn record(
     c: &Connection,
     products: &[Product],
@@ -59,45 +179,10 @@ pub(super) fn record(
     ts: i64,
 ) -> Result<Watch> {
     let mut wake = i64::MAX;
-    let sql = format!("{HISTORY} ORDER BY seq DESC LIMIT 1");
     for p in products {
-        let (start, end) = catalog.price_boundaries(&p.price_key, ts / 1000);
-        if let Some(end) = end {
+        if let Some(end) = observe(c, &p.model, &p.price_key, catalog, ts, None)? {
             wake = wake.min(end.saturating_mul(1000));
         }
-        let id = subject(&p.model);
-        let last = c
-            .query_row(&sql, params![id], |r| {
-                Ok((r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-            })
-            .optional()?;
-        let old = last
-            .as_ref()
-            .and_then(|(_, raw)| serde_json::from_str::<Record>(raw).ok());
-        let price = tariff(catalog, &p.price_key, ts);
-        if old
-            .as_ref()
-            .is_some_and(|v| v.price_key == p.price_key && v.price == price)
-        {
-            continue;
-        }
-        // Derived rows are replaced in place, so their first observation is
-        // the only reliable timestamp. Use a known admin boundary when present.
-        let at = start
-            .map(|s| s.saturating_mul(1000))
-            .filter(|&s| last.as_ref().is_some_and(|(prev, _)| s > *prev))
-            .unwrap_or(ts);
-        audit(
-            c,
-            "router",
-            "official_price",
-            &id,
-            json!(Record {
-                price_key: p.price_key.clone(),
-                price
-            }),
-            at,
-        )?;
     }
     Ok(Watch {
         catalog: catalog.revision().into(),
@@ -185,7 +270,7 @@ impl Change {
 
 // For display take the previous price. For notifications walk back to the
 // cursor. A price that was missing for a while is compared with the last one
-// before the gap. An unreadable record or another key ends the walk.
+// before the gap. An unreadable record or a manual rekey ends the walk.
 pub(super) fn read(
     c: &Connection,
     products: &[Product],
@@ -219,11 +304,16 @@ pub(super) fn read(
         if cursor.is_some_and(|n| seq <= n) || (cursor.is_none() && at <= ts - WEEK) {
             continue;
         }
-        let parse = |raw: &str| {
-            serde_json::from_str::<Record>(raw)
-                .ok()
-                .filter(|r| r.price_key == p.price_key)
-                .map(|r| r.price)
+        let mut expected = p.price_key.clone();
+        let mut parse = |raw: &str| {
+            let record = serde_json::from_str::<Record>(raw).ok()?;
+            if record.price_key != expected {
+                return None;
+            }
+            if let Some(previous) = record.previous_price_key {
+                expected = previous;
+            }
+            Some(record.price)
         };
         let Some(Some(new)) = parse(&raw) else {
             continue;

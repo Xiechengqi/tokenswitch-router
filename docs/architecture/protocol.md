@@ -1673,6 +1673,12 @@ Share 直连隧道另有独立白名单:`/v1`、`/v1/`、`/v1beta`、`/v1beta/`�
 
 ### 13.1 不可变执行价目（由模型价格自动派生）
 
+Router 从随版本发布的 `pricing/model-prices.json` 读取 LiteLLM 派生价。查价按模型名进行。每个精确候选先取查询时刻生效的同名价格，再查派生别名。站长为别名本身定价时，Router 和执行快照都用站长价。覆盖到期或取消后恢复别名。历史窗口按当时有效的站长价查询，Share 主人的价格只补目录缺价。
+
+`scripts/pricing/derive-model-prices.mjs` 保留所有渠道条目。没有同名模型键时，才为路径末段生成精确别名。地区路径不参与选价。优先选有正价的原厂条目，否则按标准基础档的输入、输出、缓存读取三项相同分组，取条目最多的组。有正价时排除三项全零的条目。并列时依次优先有缓存读取价、含大渠道的组。组内优先大渠道，最后按计价键升序决定。大渠道为 `azure_ai`、`dashscope`、`tencent`、`together_ai` 和 `bedrock`。长上下文等其他档位沿用入选条目。可用 `node scripts/pricing/derive-model-prices.mjs --from-catalog pricing/model-prices.json` 离线重算别名和修订。
+
+别名变化会改变快照修订。Client 激活新修订后，新请求采用新价。已计费的请求保留原金额。Share 用量汇总和健康记录保留请求中的模型名，公开用量占比按读取时解析出的键合并。
+
 对于支持 30 分钟和 12 小时缓存写入的 OpenAI 型号，Router 按精确价格键识别。在派生价格缺少长时价且短时价等于输入价的 1.25 倍时，用输入价的 2.5 倍补全长时价。显式自定义价格原样保留。执行快照继续用 `cacheWrite5m` 和 `cacheWrite1h` 承载短时和长时价。应先让新 Router 发布该快照并等待生效，再升级 Server。跨协议传输不增加新的 Token 桶。
 
 文本执行价目由模型价格派生；v2 资源价与精确映射由 §13.4 的管理接口维护。文本来源为「设置 → 市场与计费 → 模型价格」页的价目（LiteLLM 派生行 + 管理员在该表为未定价模型或覆盖填写的价格），在某一时刻冻结成快照。Router 在启动及每次价格变更（`reload_pricing_catalog`）后派生快照；内容修订变化时写入并发布——首个价目立即生效，替换已有价目时生效时间为 now+60s，便于已连接的 Server 先安装和 ACK。同一内容修订的首次生效时间不可变。派生规则与价格显示一致：每个模型按显示所用回退链（同 tier 的 base → standard 同上下文 → standard/base）物化全部 `standard|priority|flex` × `base`（及有阈值时的 `long`）行；额外支持独立的 `ultrafast/base|long`，仅在同模型存在显式 ultrafast 价格时输出，可回退到同 ultrafast 的 base，禁止回退到 standard、priority 或 owner 通用文本价格；未提供此档位价格的旧模型仍正常派生；`contextInputBasis=rawInput`（与显示一样计入缓存输入判定长上下文）；缺 1h 缓存写价时 1h 与 5m 同价、`cacheWritePolicy=both`；单个非法模型行跳过并记日志，不影响其他模型。被替换超过 30 天的修订其 `payload_json` 压缩为 `{}`，行保留以满足 ACK 和 Share 绑定引用。

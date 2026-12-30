@@ -682,6 +682,62 @@ fn paid_mode_merges_keys_and_models_and_only_a_new_high_after_24_hours_reopens_i
 }
 
 #[test]
+fn derived_alias_rekey_preserves_manual_products_and_notifies_paid_buyers_once() {
+    use super::tests::set_price;
+    use crate::model_price_catalog::load;
+    let c = memory(10000);
+    let model = "deepseek-v4.1-flash";
+    let old = "coralbricks/deepseek-v4.1-flash";
+    let current = load(&c, T / 1000).unwrap();
+    let target = current.lookup(model, T / 1000).unwrap().0;
+    assert_ne!(target, old);
+    set_price(&c, old, 4, 20, T);
+    set_price(&c, target, 5, 30, T);
+    c.execute(
+        "UPDATE model_price_aliases SET price_key=?1 WHERE pattern=?2",
+        params![old, model],
+    )
+    .unwrap();
+    c.execute("UPDATE model_price_aliases SET price_key='cysuo/glm-5.3-flash' WHERE pattern='glm-5.3-flash'", []).unwrap();
+    c.execute(
+        "INSERT INTO token_market_products VALUES
+        (?1,?2,1,json_object('codex_oauth',null),1),
+        ('glm-5.3-flash','chosen-by-admin',0,json_object('codex_oauth',null),1)",
+        params![model, old],
+    )
+    .unwrap();
+    key(&c, "paid-key", units(5), "total");
+    payment(&c, "paid-key", model, 1, "codex_oauth", 100000, CENT);
+    let at = T + 60000;
+    let catalog = load(&c, at / 1000).unwrap();
+    let products = supply::products(&c).unwrap();
+    assert_eq!(products[0].price_key, target);
+    assert_eq!(products[0].revision, 2);
+    assert_eq!(products[1].price_key, "chosen-by-admin");
+    assert_eq!(products[1].revision, 1);
+    let scan = |ts| {
+        atomic(&c, |c| {
+            offer_changes::scan_tx(c, "token@router.test", T, ts, &catalog, None, || Ok(vec![]))
+        })
+        .unwrap();
+    };
+    scan(at);
+    scan(at + 599999);
+    assert_eq!(count(&c, "token_price_up"), 0);
+    scan(at + 600000);
+    load(&c, at / 1000 + 601).unwrap();
+    scan(at + 700000);
+    assert_eq!(count(&c, "token_price_up"), 1);
+    let payload = price_payload(&c);
+    assert_eq!(payload["official"][model]["from"]["base"], "$4 / $20");
+    assert_eq!(payload["official"][model]["to"]["base"], "$5 / $30");
+    assert!(price_notices::current_tx(&c, "b", &payload, at + 700000).unwrap());
+    assert_eq!(c.query_row("SELECT count(*) FROM token_market_audit WHERE action='price_alias_changed'
+        AND subject=?1 AND json_extract(details_json,'$.from')=?2 AND json_extract(details_json,'$.to')=?3",
+        params![model, old, target], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
 fn list_price_rise_needs_paid_usage_and_a_live_key_but_no_new_order() {
     use super::tests::set_price;
     const SOL: &str = "gpt-5.6-sol";

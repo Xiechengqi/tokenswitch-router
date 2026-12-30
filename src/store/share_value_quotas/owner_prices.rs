@@ -1159,6 +1159,29 @@ impl EffectivePrices {
             }
         })
     }
+
+    /// A served alias may have been a direct admin price in a closed window.
+    /// Keep the served target for explicit mappings and older Client snapshots.
+    pub(crate) fn price_at<'a>(
+        &self,
+        model: &str,
+        at: i64,
+        catalog: &'a crate::model_price_catalog::PricingCatalog,
+        owner_prices: &'a HashMap<String, Vec<OwnerPriceGeneration>>,
+    ) -> Option<(&'a ModelPrice, bool)> {
+        let (key, owner) = self.resolve(model)?;
+        let price = if owner {
+            owner_price_at(owner_prices, &key, at.saturating_mul(1000))
+        } else if key != model
+            && let Some((name, price)) = catalog.lookup(model, at)
+            && self.base.exact_aliases.get(name) == Some(&key)
+        {
+            Some(price)
+        } else {
+            catalog.price_at(&key, at)
+        }?;
+        Some((price, owner))
+    }
 }
 
 /// What one installation pays per token, at any moment.
@@ -1169,12 +1192,9 @@ pub(crate) struct PriceBook {
 }
 impl PriceBook {
     pub(crate) fn at(&self, model: &str, at_unix: i64) -> Option<&ModelPrice> {
-        let (key, owner) = self.effective.resolve(model)?;
-        if owner {
-            owner_price_at(&self.owner, &key, at_unix.saturating_mul(1000))
-        } else {
-            self.catalog.price_at(&key, at_unix)
-        }
+        self.effective
+            .price_at(model, at_unix, &self.catalog, &self.owner)
+            .map(|(price, _)| price)
     }
 }
 
