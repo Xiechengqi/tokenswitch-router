@@ -254,3 +254,108 @@ async fn the_longest_wait_counts_every_caller_and_expires() {
     advance(Duration::from_secs(3600)).await;
     assert_eq!(db.longest_wait(), Duration::ZERO);
 }
+
+#[tokio::test]
+async fn at_risk_write_reads_normal_inside_and_full_after_success() {
+    let db = database();
+    let guard = db.lock().await;
+    assert_eq!(guard.synchronous().unwrap(), 2);
+    guard
+        .write_at_risk_on_power_loss(|conn| {
+            assert_eq!(conn.synchronous().unwrap(), 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(guard.synchronous().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn at_risk_write_restores_full_after_an_error() {
+    let db = database();
+    let guard = db.lock().await;
+    let error = guard
+        .write_at_risk_on_power_loss(|_| {
+            Err(AppError::BadRequest("fixture failure".into())) as Result<(), AppError>
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("fixture failure"));
+    assert_eq!(guard.synchronous().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn at_risk_write_restores_full_while_unwinding_a_panic() {
+    let db = database();
+    let guard = db.lock().await;
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = guard.write_at_risk_on_power_loss(|_| -> Result<(), AppError> {
+            panic!("fixture panic");
+        });
+    }));
+    assert!(panic.is_err());
+    assert_eq!(guard.synchronous().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn at_risk_write_rolls_back_an_unfinished_transaction_before_restoring() {
+    let db = database();
+    let guard = db.lock().await;
+    guard
+        .execute_batch("CREATE TABLE rollback_probe(value INTEGER)")
+        .unwrap();
+    guard
+        .write_at_risk_on_power_loss(|conn| {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            conn.execute("INSERT INTO rollback_probe(value) VALUES (1)", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(guard.is_autocommit());
+    assert_eq!(guard.synchronous().unwrap(), 2);
+    let rows: i64 = guard
+        .query_row("SELECT COUNT(*) FROM rollback_probe", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn at_risk_write_refuses_to_start_inside_a_transaction() {
+    let db = database();
+    let guard = db.lock().await;
+    guard
+        .execute_batch("CREATE TABLE transaction_fence(value INTEGER)")
+        .unwrap();
+    let tx = guard.transaction().unwrap();
+    tx.execute("INSERT INTO transaction_fence(value) VALUES (1)", [])
+        .unwrap();
+    let mut called = false;
+    let error = guard
+        .write_at_risk_on_power_loss(|_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("in a transaction"));
+    assert!(!called);
+    tx.commit().unwrap();
+    let rows: i64 = guard
+        .query_row("SELECT COUNT(*) FROM transaction_fence", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(guard.synchronous().unwrap(), 2);
+}
+
+#[test]
+fn unsafe_connection_termination_is_replaceable_in_tests() {
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_called = called.clone();
+    let previous = replace_termination_hook_for_test(Some(Box::new(move || {
+        hook_called.store(true, std::sync::atomic::Ordering::SeqCst);
+    })));
+    let panic = std::panic::catch_unwind(terminate_unsafe_connection);
+    drop(replace_termination_hook_for_test(previous));
+    assert!(panic.is_err());
+    assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+}

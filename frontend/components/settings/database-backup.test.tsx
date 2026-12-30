@@ -36,11 +36,12 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.ok(visible.includes(formatDateTime(file.at * 1000, locale)));
     assert.ok(!visible.includes(directory) && details.includes(file.path));
     assert.match(details, /wrap-anywhere/);
-    assert.match(details, zh ? /升级前/ : /Before upgrade/);
+    assert.match(details, zh ? /升级前/ : /Pre-upgrade/);
     for (const key of data.keyFiles) assert.ok(details.includes(key));
     for (const reason of ["no_space", "write_failed", "check_failed", "other"] as const) {
       const content = render({ ...data, failure: { kind: "before-migration", at: file.at, reason } });
       assert.ok(content.includes(t(`version.backup.${reason}`)));
+      assert.match(content, zh ? /的升级前备份失败/ : /Pre-upgrade backup failed at/);
       assert.doesNotMatch(content, /before-migration|迁移|WAL|快照/);
     }
     const manual = render({ ...data, files: [{ ...file, kind: "manual" }], failure: { kind: "manual", at: file.at, reason: "no_space" } });
