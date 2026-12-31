@@ -149,6 +149,7 @@ test("unavailable rows keep the reason and the applicable action, with the same 
   assert.match(row({ blockedReason: "not_for_you", access: { status: "apply" } }), /approves buyers first[\s\S]*Ask to buy/);
   assert.match(row({ blockedReason: "not_for_you", access: { status: "requested", id: "req", revision: 1 } }), /Request sent[\s\S]*Withdraw request/);
   assert.match(row({ blockedReason: "share_offline", subscriptionId: "mine" }), />Subscribed<\/button>/);
+  assert.match(row({ blockedReason: "share_offline", own: true }), /<span class="[^"]*lg:justify-self-end[^"]*">Yours<\/span>/);
 });
 
 test("compact desktop speed prefers the first token and falls back to success, including zero", () => {

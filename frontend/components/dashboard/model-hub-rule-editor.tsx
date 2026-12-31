@@ -46,7 +46,7 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
     : t(balanced ? "gateway.queue.hintBalanced" : "gateway.queue.hintPriority");
   return (
     <section ref={section} id={modelRouteEditorId(route.clientId)} tabIndex={-1} aria-label={`${appLabel} · ${name}`}
-      className={cn("min-w-0 scroll-mt-28 rounded-xl border", focusRing,
+      className={cn("min-w-0 rounded-xl border", focusRing,
         readOnly ? "border-slate-200 bg-slate-50" : problem ? "border-amber-300 bg-white" : "border-slate-300 bg-white")}>
       <div className="flex min-h-[3.25rem] items-center gap-1 pr-2">
         <h3 className="min-w-0 flex-1">

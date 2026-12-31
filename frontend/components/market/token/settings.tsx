@@ -27,6 +27,7 @@ import Link from "next/link";
 import { Alert, Button } from "@heroui/react";
 import { ArrowRight, Globe, ListTree, Percent, Plus, Power } from "lucide-react";
 import { DetailDisclosure, DetailRow, DetailRows } from "@/components/common/detail-rows";
+import { useBarHeight } from "@/components/layout/app-bars";
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import {
   api,
@@ -63,6 +64,7 @@ export function TokenMarketSettings({
   setDraft: (draft?: SettingsDraft) => void;
 }) {
   const w = useWords();
+  const saveBar = useBarHeight("--page-header-h");
   const [version, refresh] = React.useReducer((n) => n + 1, 0);
   const { data: stored, error } = useData<Config>("admin/settings", version);
   const trials = useAction();
@@ -171,7 +173,7 @@ export function TokenMarketSettings({
       {data && stored ? (
         <>
           {draft ? (
-            <div className="sticky top-32 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 md:top-20">
+            <div ref={saveBar} className="sticky top-[var(--app-header-h,0px)] z-10 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5">
               <span className="min-w-0 flex-1 text-sm font-medium text-amber-900">
                 {changes.length + (draft.verifications?.length ?? 0)} {w("项修改未保存", "unsaved changes")}
               </span>
@@ -277,7 +279,7 @@ export function TokenMarketSettings({
           </section>
           <section aria-labelledby="tm-products" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 id="tm-products" className={heading + " scroll-mt-20"}>
+              <h3 id="tm-products" className={heading}>
                 {w("模型与售价", "Models and prices")}
                 {modelCount ? (
                   <span className="ml-1.5 tabular-nums text-slate-400">{modelCount}</span>

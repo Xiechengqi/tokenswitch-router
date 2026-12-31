@@ -3,6 +3,7 @@
 import { Badge } from "@heroui/react";
 import { Loader2, MessageCircle } from "lucide-react";
 import * as React from "react";
+import { createPortal } from "react-dom";
 import {
   CLOSED_POLL_MS,
   CHAT_REMINDERS_MUTED_KEY,
@@ -14,7 +15,6 @@ import {
   upsertAnonymousVisit,
 } from "@/components/chat/client-chat-helpers";
 import { useAuth } from "@/components/auth/auth-provider";
-import { CONSOLE_DOCK_RESERVED_HEIGHT, useClientConsole } from "@/components/dashboard/client-console/client-console-manager";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { lazyModule } from "@/components/common/lazy-module";
 import type { ClientChatDock as ClientChatDockComponent } from "@/components/chat/client-chat-dock";
@@ -38,6 +38,11 @@ type ClientChatContextValue = {
   openChat: (installationId: string) => Promise<void>;
   openClientChat: (installationId: string) => Promise<void>;
   unreadByInstallation: Map<string, number>;
+  open: boolean;
+  opening: boolean;
+  unread: number;
+  openChats: () => void;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
 };
 
 const ClientChatContext = React.createContext<ClientChatContextValue | null>(null);
@@ -217,7 +222,19 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
     window.history.replaceState(window.history.state, "", url);
   }, []);
 
-  const handleFabClick = React.useCallback(() => {
+  const [slot, setSlot] = React.useState<HTMLElement | null>(null);
+  React.useLayoutEffect(() => { setSlot(document.getElementById("client-chat-slot")); }, []);
+
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+  const restoreFocus = React.useRef(false);
+  React.useEffect(() => {
+    if (open || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    triggerRef.current?.focus();
+  }, [open]);
+
+  const openChats = React.useCallback(() => {
+    restoreFocus.current = true;
     if (selectedRoom) {
       setOpen(true);
       return;
@@ -283,26 +300,29 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
       openChat: openClientChat,
       openClientChat,
       unreadByInstallation,
+      open,
+      opening,
+      unread: showUnreadReminders ? totalUnread : 0,
+      openChats,
+      triggerRef,
     }),
-    [openClientChat, unreadByInstallation],
+    [openClientChat, unreadByInstallation, open, opening, showUnreadReminders, totalUnread, openChats],
   );
 
   return (
     <ClientChatContext.Provider value={context}>
       {children}
+      {slot && createPortal(<ClientChatTrigger />, slot)}
       {open ? (
         <LazyClientChatDock
-          open={open}
           opening={opening}
           rooms={rooms}
           totalUnread={totalUnread}
-          showUnreadReminders={showUnreadReminders}
           remindersMuted={remindersMuted}
           selectedRoom={selectedRoom}
           listLoading={listLoading}
           markingAllRead={markingAllRead}
           error={error}
-          onFabClick={handleFabClick}
           onSelectRoom={(room) => void openClientChat(room.installationId)}
           onOpenInstallation={(installationId) => void openClientChat(installationId)}
           onRoomChange={setSelectedRoom}
@@ -314,48 +334,33 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
           onClose={close}
           onRemoveRecent={(room) => void removeFromRecent(room)}
         />
-      ) : (
-        <ChatClosedButton
-          opening={opening}
-          totalUnread={totalUnread}
-          showUnreadReminders={showUnreadReminders}
-          onClick={handleFabClick}
-        />
-      )}
+      ) : null}
     </ClientChatContext.Provider>
   );
 }
 
-function ChatClosedButton({ opening, totalUnread, showUnreadReminders, onClick }: {
-  opening: boolean;
-  totalUnread: number;
-  showUnreadReminders: boolean;
-  onClick: () => void;
-}) {
+export function ClientChatTrigger() {
+  const chat = React.useContext(ClientChatContext);
   const { t } = useLocaleText();
-  const { dockVisible } = useClientConsole();
-  const dockBottom = dockVisible ? CONSOLE_DOCK_RESERVED_HEIGHT + 12 : 80;
-  const button = (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={t("chat.open")}
-      className="flex h-11 w-11 items-center justify-center rounded-full border border-white/60 bg-white/85 text-slate-600 shadow-lg backdrop-blur-md transition hover:border-primary/30 hover:text-primary"
-    >
-      {opening ? <Loader2 className="h-[18px] w-[18px] animate-spin" /> : <MessageCircle className="h-[18px] w-[18px]" />}
-    </button>
-  );
+  if (!chat || chat.open) return null;
+  const { opening, unread, openChats, triggerRef } = chat;
   return (
-    <div className="fixed right-5 z-40" style={{ bottom: `calc(${dockBottom}px + var(--page-bottom-bar-h, 0px))` }} data-client-chat-dock>
-      {showUnreadReminders && totalUnread > 0 ? (
-        <Badge color="danger" aria-label={t("chat.unread", { count: totalUnread })}>
-          <Badge.Anchor>{button}</Badge.Anchor>
-          <Badge.Label>{totalUnread > 99 ? "99+" : totalUnread}</Badge.Label>
+    <button
+      ref={triggerRef}
+      type="button"
+      onClick={openChats}
+      aria-label={t("chat.open")}
+      aria-haspopup="dialog"
+      aria-describedby={unread > 0 ? "header-chat-unread" : undefined}
+      className="relative inline-flex size-11 shrink-0 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+    >
+      {opening ? <Loader2 className="size-[18px] animate-spin" /> : <MessageCircle className="size-[18px]" />}
+      {unread > 0 && (
+        <Badge id="header-chat-unread" color="danger" size="sm" aria-label={t("chat.unread", { count: unread })} className="pointer-events-none top-1 right-1">
+          {unread > 99 ? "99+" : unread}
         </Badge>
-      ) : (
-        button
       )}
-    </div>
+    </button>
   );
 }
 
