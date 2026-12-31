@@ -1,14 +1,15 @@
-import { firstToken } from "../token/speed";
+import { firstToken, seconds } from "../token/speed";
 import { forcedRefundCount, percent, type Item, type Words } from "./model";
 
 /** Only count warnings that have something to say in the shop. */
 export function shopReminder(
   { steady, privateDays, sellerRecord }: Pick<Item, "steady" | "privateDays" | "sellerRecord">,
   w: Words,
-  notes: { burn?: string | null; limit?: string; maintenance?: string | null },
+  notes: { incompatibleTool?: string; burn?: string | null; limit?: string; maintenance?: string | null },
 ) {
   const refunds = sellerRecord && forcedRefundCount(sellerRecord.claims);
   const lines = [
+    notes.incompatibleTool && w(`用不了 ${notes.incompatibleTool}`, `Not for ${notes.incompatibleTool}`),
     steady === false && w("常中断", "Often down"),
     notes.burn,
     notes.limit,
@@ -19,8 +20,15 @@ export function shopReminder(
   return lines.length ? { text: lines[0], more: lines.length - 1 } : null;
 }
 
+export function compactSpeed(speed: Item["speed"], w: Words, t: Parameters<typeof firstToken>[0]) {
+  if (speed?.firstMsP50 != null) return firstToken(t, speed.firstMsP50);
+  const success = speed?.successMilli;
+  return success != null ? w(`成功 ${success / 10}%`, `${success / 10}% success`) : null;
+}
+
 export function mobileStats(item: Item, w: Words, t: Parameters<typeof firstToken>[0]) {
   const first = item.speed?.firstMsP50;
+  const time = first != null && seconds(t, first);
   const left = item.availableDailyUsd;
   const amount = item.capacity?.dailyUsd.toLocaleString("en-US");
   return [
@@ -28,6 +36,6 @@ export function mobileStats(item: Item, w: Words, t: Parameters<typeof firstToke
       ? amount && w(`约 $${amount}/天`, `~$${amount}/day`)
       : w(`剩 $${left}/天`, `$${left}/day left`),
     item.uptimeMilli != null && percent(item.uptimeMilli),
-    first != null && firstToken(t, first).trim(),
+    time && w(`首字 ${time}`, `${time} first token`),
   ].filter(Boolean).join(" · ");
 }

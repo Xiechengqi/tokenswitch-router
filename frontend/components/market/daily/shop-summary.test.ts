@@ -11,6 +11,16 @@ const sellerRecord: SellerRecord = {
 };
 const offer = { steady: true, privateDays: 0, sellerRecord };
 
+test("an incompatible tool comes before all six other warnings on a shared offer", () => {
+  const all = { ...offer, steady: false, privateDays: 3 };
+  const notes = { incompatibleTool: "Claude Code", burn: "用量偏高", limit: "官方限额", maintenance: "维护" };
+  assert.deepEqual(shopReminder(all, zh, notes), { text: "用不了 Claude Code", more: 6 });
+  assert.deepEqual(shopReminder(all, en, notes), { text: "Not for Claude Code", more: 6 });
+  assert.deepEqual(shopReminder({ ...offer, sellerRecord: undefined }, en, { incompatibleTool: "Codex" }), {
+    text: "Not for Codex", more: 0,
+  });
+});
+
 test("the first shop warning wins and counts only the remaining visible warnings", () => {
   const all = { ...offer, privateDays: 3 };
   const notes = { burn: "用量偏高", limit: "官方限额", maintenance: "维护" };
