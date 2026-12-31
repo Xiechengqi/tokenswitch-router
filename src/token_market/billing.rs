@@ -9,6 +9,10 @@ use crate::{
 use pricing::Terms;
 
 pub(super) const MINIMUM: i64 = 10 * crate::market_common::MONEY_UNITS_PER_MINOR;
+pub(super) const BALANCE_BUSY: &str = "token_market_balance_busy";
+const DOLLAR: i64 = 10 * MINIMUM;
+// At 1:1, spending each small top-up restores enough credit to keep running up shortfalls.
+const SHORTFALL_CREDIT_MULTIPLIER: i128 = 10;
 pub(crate) const MATURITY_MS: i64 = 7 * 86_400_000;
 /// Per-buyer cap on unresolved claims.
 pub(super) const OPEN_CLAIMS: i64 = 5;
@@ -73,6 +77,68 @@ fn estimate_units(t: &Terms, tokens: &ValueTokens) -> i64 {
     t.units(tokens, 0).map(|x| x.0).unwrap_or_default()
 }
 
+fn maximum(t: &Terms, input: u64, output: u64) -> i64 {
+    estimate_units(
+        t,
+        &ValueTokens {
+            fresh_input: input,
+            output,
+            ..Default::default()
+        },
+    )
+    .max(MINIMUM)
+}
+
+#[derive(Default)]
+pub(super) struct Running {
+    pub count: i64,
+    pub maximum: i128,
+    pub held: i64,
+}
+
+pub(super) const RUNNING_SQL: &str =
+    "SELECT terms_json,input_estimate,output_cap FROM token_market_orders INDEXED BY token_market_orders_active
+     WHERE buyer=?1 AND settlement_seq IS NULL AND trial_value_units IS NULL";
+
+pub(super) fn running_tx(c: &Connection, buyer: &str) -> Result<Running> {
+    let mut running = Running::default();
+    for row in c.prepare(RUNNING_SQL)?.query_map(params![buyer], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+    })? {
+        let (raw, input, output) = row?;
+        // A missing tariff must not prevent the buyer's next request.
+        let cost = decode(&raw).map_or(MINIMUM, |t| maximum(&t, input, output));
+        running.count = running.count.saturating_add(1);
+        running.maximum = running.maximum.saturating_add(i128::from(cost));
+        // Each paid order holds exactly MINIMUM until settlement, regardless of its Key reserve.
+        running.held = running.held.saturating_add(MINIMUM);
+    }
+    Ok(running)
+}
+
+pub(super) const CREDIT_SQL: &str = "SELECT gross,shortfall_units FROM token_market_daily
+     WHERE audience='buyer' AND subject=?1 AND settlement_day BETWEEN ?2 AND ?3";
+
+pub(super) fn credit_tx(c: &Connection, buyer: &str, now: i64) -> Result<i64> {
+    let day = now.div_euclid(demand::DAY_MS);
+    // Sum in Rust: SQLite's integer sum can overflow before subtracting shortfalls.
+    let (mut gross, mut short) = (0i128, 0i128);
+    for row in c
+        .prepare(CREDIT_SQL)?
+        .query_map(params![buyer, day - 29, day], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?
+    {
+        let (paid, missing) = row?;
+        gross = gross.saturating_add(i128::from(paid));
+        short = short.saturating_add(i128::from(missing));
+    }
+    Ok(gross
+        .max(i128::from(DOLLAR))
+        .saturating_sub(short.saturating_mul(SHORTFALL_CREDIT_MULTIPLIER))
+        .clamp(0, i128::from(i64::MAX)) as i64)
+}
+
 /// The least this request is likely to cost. Its output is not known yet, so
 /// the final charge can be higher.
 pub(super) fn reserve(t: &Terms, bounds: &Bounds) -> Result<i64> {
@@ -124,6 +190,43 @@ pub(super) struct Purchase<'a> {
     pub terms: &'a Terms,
     pub deadline: i64,
     pub bounds: Bounds,
+}
+
+pub(super) fn balance_busy(available: i64, count: i64) -> AppError {
+    AppError::Coded {
+        status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+        code: BALANCE_BUSY,
+        message: spend::busy_message(available, count, false, None),
+        details: json!({"availableUnits":available,"runningOrders":count,"retryAfterSeconds":5}),
+    }
+}
+
+// Only before creating an order. A replacement can change its price but must
+// never be refused on account of a change in the buyer's balance or credit.
+fn require_coverage_tx(c: &Connection, p: &Purchase<'_>, available: i64, now: i64) -> Result<()> {
+    let running = running_tx(c, p.buyer)?;
+    // Even with no credit, a dollar always covers a single admission.
+    if running.count == 0 && available >= DOLLAR {
+        return Ok(());
+    }
+    let cost = maximum(p.terms, p.bounds.input_estimate, p.bounds.output_cap);
+    if running.count == 0 {
+        let needed = cost.min(DOLLAR);
+        if available < needed && credit_tx(c, p.buyer, now)? == 0 {
+            let mut error = trial::low(available, None, false);
+            if let AppError::Coded { details, .. } = &mut error {
+                details["neededUnits"] = json!(needed);
+            }
+            return Err(error);
+        }
+    } else {
+        let total = running.maximum.saturating_add(i128::from(cost));
+        let funds = i128::from(available) + i128::from(running.held);
+        if total > funds && total - funds > i128::from(credit_tx(c, p.buyer, now)?) {
+            return Err(balance_busy(available, running.count));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn replay_tx(
@@ -208,14 +311,13 @@ pub(super) fn begin_with_ceiling_tx(
     if !trial {
         require_buyer_tx(c, p.buyer)?;
     }
-    if matches!(funding, trial::Funding::Busy) {
-        return Err(AppError::RateLimited {
-            message: "Balance reserved for in-flight orders".into(),
-            retry_after_secs: 1,
-        });
-    }
-    if let trial::Funding::Out(available) = funding {
-        return Err(trial::low(*available, None, false));
+    match funding {
+        trial::Funding::Wallet(available) => require_coverage_tx(c, p, *available, now)?,
+        trial::Funding::Busy(available) => {
+            return Err(balance_busy(*available, running_tx(c, p.buyer)?.count));
+        }
+        trial::Funding::Out(available) => return Err(trial::low(*available, None, false)),
+        trial::Funding::Trial { .. } => {}
     }
     let id = format!("tm_{}", Uuid::new_v4().simple());
     let hold = if trial {
@@ -613,9 +715,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         return Err(AppError::Conflict("order changed during settlement".into()));
     }
     conversations::settle(c, id);
-    if trial {
-        queue::QUEUE.trial_released(&buyer);
-    }
+    queue::QUEUE.buyer_released(&buyer);
     if recovered {
         // The settlement trigger has cleared the verification blocker.
         review::clear_resolved_alert(c, id, now)?;

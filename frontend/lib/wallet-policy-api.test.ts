@@ -4,6 +4,7 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { WalletTransferPanel } from "@/components/dashboard/wallet-transfer-panel";
+import { TokenReserveNote, tokenReserveText } from "@/components/wallet/token-reserve-note";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ApiError } from "./api";
 import { AuthError } from "./auth";
@@ -27,6 +28,30 @@ const unavailable = {
   name: "Error",
   message: "Wallet transfer capacity unavailable; reload to retry.",
 };
+
+test("transfer and issue notes use exact units, pluralize and disappear when funds are released", () => {
+  const tokenReserve = { runningOrders: 1, setAsideUnits: String(56n * 86_400n - 1n) };
+  const parsed = parseTransferCapacity({ ...capacity, tokenReserve });
+  assert.deepEqual(parsed.tokenReserve, tokenReserve);
+  for (const locale of ["zh-CN", "en"] as const) {
+    const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+    assert.equal(tokenReserveText(t, parsed.tokenReserve), locale === "zh-CN"
+      ? "有 1 个请求正在运行，先留出 $0.55，结束后自动恢复。"
+      : "1 request is running, so $0.55 is set aside until it finishes.");
+    assert.equal(tokenReserveText(t, { ...tokenReserve, runningOrders: 3 }), locale === "zh-CN"
+      ? "有 3 个请求正在运行，先留出 $0.55，结束后自动恢复。"
+      : "3 requests are running, so $0.55 is set aside until they finish.");
+    assert.equal(tokenReserveText(t, parseTransferCapacity(capacity).tokenReserve), "");
+  }
+  const render = (reserve?: typeof tokenReserve) => renderToStaticMarkup(createElement(LocaleProvider, {
+    children: createElement(TokenReserveNote, { reserve }),
+  }));
+  assert.match(render(tokenReserve), /1 request is running/);
+  assert.equal(render(), "");
+  for (const bad of [{ runningOrders: -1 }, { setAsideUnits: "1.00" }]) {
+    assert.throws(() => parseTransferCapacity({ ...capacity, tokenReserve: { ...tokenReserve, ...bad } }), unavailable);
+  }
+});
 
 test("transfer capacity accepts exact units, including zero and values above Number's safe range", () => {
   assert.deepEqual(parseTransferCapacity(capacity), capacity);

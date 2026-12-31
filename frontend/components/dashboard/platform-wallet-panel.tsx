@@ -8,6 +8,7 @@
  * nothing here asks people to manage them. */
 
 import { FinanceHoldNotice } from "@/components/market/market-wallet-balance-provider";
+import { TokenReserveNote } from "@/components/wallet/token-reserve-note";
 import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -68,7 +69,7 @@ function WalletSellPanel({ version }: { version: number }) {
       <Button variant="outline" size="sm" className="h-9" onPress={retry}>{t("common.retry")}</Button>
     </div>
   );
-  const { budget, belowMinimum, canSell } = issueCapacity(data);
+  const { budget, belowMinimum, canSell, tokenReserve } = issueCapacity(data);
   return (
     <div className="grid min-w-0 gap-3 text-sm leading-6 text-slate-600">
       <BuyersWaiting market="voucher" version={version} />
@@ -77,6 +78,7 @@ function WalletSellPanel({ version }: { version: number }) {
         {t("walletPage.sell.balance")}
         <strong className="break-all text-xl font-semibold tabular-nums text-slate-900">{money(budget)}</strong>
       </p>
+      <TokenReserveNote reserve={tokenReserve} />
       {data.outflowsOpen
         ? <p>{t("walletPage.sell.quote", voucherSellQuote(data.pricing, locale))}</p>
         : <p role="status">{t("walletPage.sell.closed")}</p>}

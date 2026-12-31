@@ -410,6 +410,7 @@ export default {
  "metrics.refusals.reason.stream_error": "传输异常",
  "metrics.refusals.reason.supply_unreachable": "Client 暂时无法连接",
  "metrics.refusals.reason.suspended_seller": "已暂停接单",
+ "metrics.refusals.reason.token_market_balance_busy": "运行中的请求可能用完余额",
  "metrics.refusals.reason.token_market_balance_low": "余额不足",
  "metrics.refusals.reason.token_market_key_limit": "额度用完",
  "metrics.refusals.reason.token_market_price_limit": "超过限价",

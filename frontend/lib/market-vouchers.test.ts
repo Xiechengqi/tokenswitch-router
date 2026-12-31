@@ -82,6 +82,14 @@ test("a $1 sale follows the market's rounding and limits in both currencies", ()
   assert.deepEqual(voucherSellQuote(premium, "zh-CN"), { price: "溢价 50%", amount: "$1.50", range: "溢价 50%" });
 });
 
+test("the issue page explains a reduced wallet amount only when it limits issuance", () => {
+  const tokenReserve = { runningOrders: 2, setAsideUnits: "8640000" };
+  const access = { mintableUnits: "8640000", remainingIssueMinor: 500, outflowsOpen: true };
+  assert.equal(issueCapacity(access).tokenReserve, undefined);
+  assert.equal(issueCapacity({ ...access, tokenReserve }).tokenReserve, tokenReserve);
+  assert.equal(issueCapacity({ ...access, tokenReserve, remainingIssueMinor: 99 }).tokenReserve, undefined);
+});
+
 test("selling needs an open market and $1 after both the balance and issue limit", () => {
   const access = { mintableUnits: "8640000", remainingIssueMinor: 500, outflowsOpen: true };
   assert.equal(issueCapacity(access).canSell, true);

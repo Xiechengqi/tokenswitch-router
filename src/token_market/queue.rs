@@ -1,7 +1,10 @@
 //! First dispatch only. A wake-up invites a fresh admission, never reserves a slot.
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
@@ -12,14 +15,15 @@ pub(super) static QUEUE: LazyLock<Queue> = LazyLock::new(Queue::default);
 #[derive(Default)]
 pub(super) struct Queue {
     lines: Mutex<HashMap<Capacity, Line>>,
+    has_waiters: AtomicBool,
 }
 
-// A buyer can finish a trial on a different model. Keep buyer waits out of
+// A buyer can finish an order on a different model. Keep buyer waits out of
 // the seller's FIFO while sharing the queue limits and the ticket deadline.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Capacity {
     Model(String),
-    Trial(String),
+    Buyer(String),
 }
 
 impl From<&str> for Capacity {
@@ -91,6 +95,7 @@ impl Queue {
             .or_default()
             .waiting
             .push_back((buyer.to_owned(), wake.clone()));
+        self.has_waiters.store(true, Ordering::Relaxed);
         Some(Ticket {
             queue: self,
             stop: stop.clone(),
@@ -104,8 +109,11 @@ impl Queue {
         self.release(Capacity::Model(model.to_owned()));
     }
 
-    pub(super) fn trial_released(&self, buyer: &str) {
-        self.release(Capacity::Trial(buyer.to_owned()));
+    pub(super) fn buyer_released(&self, buyer: &str) {
+        // Avoid locking and allocating a buyer ID on the normal settlement path.
+        if self.has_waiters.load(Ordering::Relaxed) {
+            self.release(Capacity::Buyer(buyer.to_owned()));
+        }
     }
 
     fn release(&self, capacity: Capacity) {
@@ -118,7 +126,7 @@ impl Queue {
 }
 
 impl Ticket<'_> {
-    pub(super) fn limit_probe_wait(&mut self) {
+    pub(super) fn limit_wait(&mut self) {
         self.until = self.until.min(Instant::now() + Duration::from_secs(20));
     }
 
@@ -193,6 +201,9 @@ impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         let mut lines = self.queue.lines.lock().unwrap_or_else(|e| e.into_inner());
         self.remove(&mut lines);
+        if lines.is_empty() {
+            self.queue.has_waiters.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -207,16 +218,16 @@ mod tests {
         let drain = crate::shutdown::Drain::default();
         let start = Instant::now();
         let mut slot = q
-            .join(&drain.stop, "a", Capacity::Trial("a".into()), 30_500)
+            .join(&drain.stop, "a", Capacity::Buyer("a".into()), 30_500)
             .unwrap();
         tokio::time::advance(Duration::from_millis(100)).await;
-        q.trial_released("b");
+        q.buyer_released("b");
         q.released("a");
         assert_eq!(slot.wait().now_or_never(), None);
-        q.trial_released("a");
+        q.buyer_released("a");
         assert_eq!(slot.wait().now_or_never(), Some(true));
         slot.still_busy("model".into());
-        q.trial_released("a");
+        q.buyer_released("a");
         assert!(!slot.wait().await);
         assert_eq!(start.elapsed(), Duration::from_millis(500));
         drop(slot);

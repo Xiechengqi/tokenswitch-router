@@ -294,7 +294,7 @@ pub(super) fn deliver(
         };
     c.execute("UPDATE token_market_contracts SET delivered_ms=?2,due_ms=?3,session_json=?4 WHERE order_id=?1",params![a.order,ts,deadline,scheduler::pending_session(a)?])?;
     if let Some(buyer) = trial_buyer {
-        queue::QUEUE.trial_released(&buyer);
+        queue::QUEUE.buyer_released(&buyer);
     }
     // Release capacity, retaining the generation fence on any half-open probe.
     scheduler::release_tx(

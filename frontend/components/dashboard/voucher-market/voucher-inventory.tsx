@@ -1,5 +1,6 @@
 "use client";
 import { MoneyError } from "@/components/wallet/money-error";
+import { TokenReserveNote } from "@/components/wallet/token-reserve-note";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Plus, Wallet } from "lucide-react";
@@ -167,6 +168,7 @@ export function VoucherInventory({
         )}
       </div>
 
+      <TokenReserveNote reserve={capacity.tokenReserve} />
       {payment.data?.sellerRecord ? (
         <p className="text-xs leading-5 tabular-nums text-slate-600">
           {voucherSellerText(payment.data.sellerRecord, translate).inventory}
