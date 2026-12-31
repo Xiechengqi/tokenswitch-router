@@ -7,6 +7,9 @@ import postcss from "postcss";
 import tailwind from "@tailwindcss/postcss";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const headerCases = [135, 175].flatMap((width) =>
+  ["abcdefghij-klmnopqrst", "w".repeat(40)].flatMap((subdomain) =>
+    [false, true].map((pending) => ({ width, subdomain, pending }))));
 const source = `
 import React from "react";
 import { createRoot } from "react-dom/client";
@@ -69,6 +72,14 @@ function Client() {
   const rental = useRentalConnect(mine,"test@example.org",onIntent);
   return <>{rental.notice}
     <ShareCard share={{...share,shareId:"forbidden",canConnect:false,availability24h:undefined}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
+    {location.search.includes("headerCases") && ${JSON.stringify(headerCases)}.map(({width,subdomain,pending},i) =>
+      <div key={i} style={{width}}>
+        <ShareCard share={{...share,shareId:"header-"+i,subdomain,canManage:true,canConnect:true,
+          marketVerification:{models:["fixture"],expiresMs:Date.now()+60000},
+          providerIdentity:{schemaVersion:1,displayName:"OpenAI",icon:"openai"},
+          activeEdit:pending ? {status:"pending",patch:{}} : undefined}}
+          onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
+      </div>)}
     {location.search.includes("availabilityCases") && [
       ["new",3,3],["thin",10,10],["gaps",24,48],["partial",40,48],["full",48,48]
     ].map(([id,count,expected])=><ShareCard key={id} share={{...share,shareId:id,availability24h:{
@@ -319,6 +330,39 @@ try {
     assert.equal(keyCreations, before + 1);
     assert.equal(await page.getByRole("alertdialog").count(), 0);
   };
+  async function checkCardHeaders(pendingLabel) {
+    await page.goto("https://router.test/?headerCases");
+    await button(pendingLabel).first().waitFor();
+    for (const [i, { width, subdomain, pending }] of headerCases.entries()) {
+      const card = page.locator(`[data-share-id="header-${i}"]`);
+      const context = `${width}px ${subdomain} pending=${pending}`;
+      if (pending) assert(await card.getByRole("button", { name: pendingLabel }).isDisabled(), context);
+      const { bounds, text, fits, overflow, parts } = await card.getByTitle(subdomain, { exact: true }).evaluate((name) => {
+        const header = name.parentElement.parentElement;
+        const rect = (el) => el.getBoundingClientRect().toJSON();
+        return {
+          bounds: rect(name.closest("[data-share-id]")),
+          text: name.textContent,
+          fits: name.scrollWidth <= name.clientWidth,
+          overflow: getComputedStyle(name).textOverflow,
+          parts: [name, ...header.querySelectorAll("button, [role=img], img")].map(rect),
+        };
+      });
+      assert.equal(bounds.width, width, context);
+      assert.equal(text, subdomain, context);
+      assert(fits, context);
+      assert.notEqual(overflow, "ellipsis", context);
+      assert.equal(parts.length, 8, context); // name, status dot, verification button, logo and four actions
+      for (const [j, a] of parts.entries()) {
+        assert(a.width > 0 && a.height > 0 && a.left >= bounds.left && a.right <= bounds.right &&
+          a.top >= bounds.top && a.bottom <= bounds.bottom, `${context} part ${j} outside card`);
+        for (const [k, b] of parts.slice(0, j).entries()) {
+          assert(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top,
+            `${context} parts ${j} and ${k} overlap`);
+        }
+      }
+    }
+  }
   async function checkCardLink(card) {
     const before = page.url();
     await card.getByRole("button", { name: "Share card link" }).click();
@@ -385,6 +429,7 @@ try {
     if (pricing === "paid") await page.getByRole("button", { name: /Confirm .* rental/ }).click();
     else await button(pricing === "trial" ? "Start free trial" : "Rent for free").click();
   };
+  await checkCardHeaders("Pending apply");
   await page.goto("https://router.test/?availabilityCases");
   for (const [id, text] of [
     ["forbidden", "— Insufficient data"], ["new", "Monitoring · 3/3"],
@@ -448,6 +493,7 @@ try {
   }
   assert.equal(imageTests.length, 0);
   await page.evaluate(() => localStorage.setItem("tokenswitch_router_locale_v1", "zh-CN"));
+  await checkCardHeaders("等待应用");
   await page.goto("https://router.test/?imageGuide=key");
   await page.locator('[data-share-id="s1"] [data-connect-share]').click();
   const keyGuide = page.getByRole("region", { name: "OpenAI 图片 API" });
