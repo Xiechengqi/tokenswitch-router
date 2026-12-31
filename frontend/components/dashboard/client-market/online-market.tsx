@@ -16,7 +16,6 @@ import { Button, toast } from "@heroui/react";
 import { CatalogRefreshButton, MarketRefreshButton } from "../market-refresh-button";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import type { ClientTerminationDialog as ClientTerminationDialogComponent } from "@/components/market/client-termination-dialog";
 import { useClientTerminationWorkspace } from "@/components/market/use-client-termination-workspace";
 import { MarketHeader } from "@/components/market/market-header";
 import type { AccountNotice as AccountNoticeComponent } from "@/components/market/account-notice";
@@ -37,22 +36,19 @@ import {
 import { lazyModule } from "@/components/common/lazy-module";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { useCatalogMinePreference, useMarketTabPreference } from "@/lib/use-market-tab-preference";
-import { useClientCheckout } from "./client-checkout";
+import type { CheckoutStatus } from "./client-checkout";
+import { clientOrderKey, readPending } from "@/lib/client-checkout";
+import { ClientCheckout, ClientTerminationDialog, LazySellerWorkspace } from "./lazy-dialogs";
 import { useOpenMarkets } from "./rental-account";
-import { clientMarketWorkspaceFromQuery, type ClientMarketWorkspace } from "./host-utils";
+import { clientMarketWorkspaceFromQuery, requestRentalLogin, type ClientMarketWorkspace } from "./host-utils";
 import type { ClientRentalAuditPanel as ClientRentalAuditPanelComponent } from "./rental-audit-panel";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
-import type { SellerWorkspace as SellerWorkspaceComponent } from "./seller-workspace";
 import { ShopCatalog } from "./shop-catalog";
 
-type TerminationProps = React.ComponentProps<typeof ClientTerminationDialogComponent>;
 type AccountNoticeProps = React.ComponentProps<typeof AccountNoticeComponent>;
 type AuditProps = React.ComponentProps<typeof ClientRentalAuditPanelComponent>;
-type SellerProps = React.ComponentProps<typeof SellerWorkspaceComponent>;
-const [LazyTerminationDialog] = lazyModule<TerminationProps>(async () => (await import("@/components/market/client-termination-dialog")).ClientTerminationDialog);
 const [LazyAccountNotice] = lazyModule<AccountNoticeProps>(async () => (await import("@/components/market/account-notice")).AccountNotice, { quiet: true });
 const [LazyRentalAuditPanel] = lazyModule<AuditProps>(async () => (await import("./rental-audit-panel")).ClientRentalAuditPanel);
-const [LazySellerWorkspace] = lazyModule<SellerProps>(async () => (await import("./seller-workspace")).SellerWorkspace, { regions: ["clients"] });
 
 const noClients = new Map<string, DashboardClient>();
 const LISTING_POLL_MS = 15_000;
@@ -319,17 +315,31 @@ function OnlineMarketView({
     reload();
   };
   const markets = useOpenMarkets(view === "catalog");
-  const checkout = useClientCheckout({
+  const [request, setRequest] = React.useState<{ listing?: OnlineListing }>();
+  const [checkout, setCheckout] = React.useState<CheckoutStatus>({ busy: false, requestedAccess: new Set() });
+  const loginRequest = React.useRef<AbortController | null>(null);
+  React.useEffect(() => {
+    if (readPending(clientOrderKey(actor))) setRequest(current => current ?? {});
+    return () => loginRequest.current?.abort();
+  }, [actor]);
+  function rent(listing: OnlineListing) {
+    if (authenticated) setRequest({ listing });
+    else {
+      loginRequest.current?.abort();
+      loginRequest.current = requestRentalLogin(listing.installationId, updateSearch);
+    }
+  }
+  const checkoutOptions = {
     listings: available,
     authenticated,
-    catalog: { markets, updateSearch, onAddAccount: id => { addAccountFor.current = id; } },
-    onReceipt: (id, state) => {
+    catalog: { markets, updateSearch, onAddAccount: (id: string) => { addAccountFor.current = id; } },
+    onReceipt: (id: string, state?: string) => {
       toast.success(t(state === "starting" ? "clientMarket.mine.orderOpening" : "clientMarket.mine.ordered"));
       setRecent(id);
       showMine();
     },
     onOfferChanged: reload,
-  });
+  };
   const shopListings = available
     .filter(listing => !providerId || listing.providerId === providerId)
     .map(listing => checkout.requestedAccess.has(listing.installationId)
@@ -341,7 +351,7 @@ function OnlineMarketView({
     <section className="grid min-w-0 gap-5" aria-label={t("online.supply")}>
       <ClientMarketHeader authed={authenticated} hideSignIn={!!signInFor} canManage={canAudit} view={view} show={selectWorkspace} />
       {signInFor && <LazyAccountNotice signIn={signInFor} />}
-      {view !== "manage" ? checkout.pendingBanner : null}
+      {request && <ClientCheckout {...checkoutOptions} request={request} onStatus={setCheckout} showBanner={view !== "manage"} />}
       {viewError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
           {viewError}
@@ -394,7 +404,7 @@ function OnlineMarketView({
             loaded={mine || (catalog !== null && (!authenticated || !rentals.loading))}
             authenticated={authenticated}
             busy={checkout.busy}
-            onRent={checkout.open}
+            onRent={rent}
             terminations={terminations}
             onTerminationOpen={openTermination}
             focusId={focusId}
@@ -417,12 +427,11 @@ function OnlineMarketView({
           <Button size="sm" variant="ghost" className="h-9" onPress={() => void terminationWork.refresh(true)}>{t("common.retry")}</Button>
         </div>
       ) : null}
-      {terminationId ? <LazyTerminationDialog terminationId={terminationId} onClose={closeTermination} onChanged={() => {
+      {terminationId ? <ClientTerminationDialog terminationId={terminationId} onClose={closeTermination} onChanged={() => {
         reload();
         setAuditRevision((version) => version + 1);
         if (view !== "manage") void terminationWork.refresh(true);
       }} /> : null}
-      {checkout.dialog}
     </section>
   );
 }

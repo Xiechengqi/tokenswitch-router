@@ -1,4 +1,6 @@
 "use client";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { preloadClientDetails, preloadClientCheckout } from "./lazy-dialogs";
 import { MaintenanceLine } from "@/components/market/maintenance";
 
 import * as React from "react";
@@ -472,7 +474,7 @@ export function ClientOfferCard({
             title={name}
             aria-haspopup="dialog"
             className={cn("min-w-0 truncate rounded text-left text-sm font-semibold text-foreground hover:text-accent", focusRing)}
-            onClick={onOpen}
+            {...preloadOnIntent(preloadClientDetails)} onClick={onOpen}
           >
             {name}
           </button>
@@ -529,6 +531,7 @@ export function ClientOfferAction({ listing, authenticated, busy, onRent, descri
     : action === "request_access" ? "clientMarket.shop.requestRent" : "clientMarket.shop.rent";
   const button = (
     <Button size="sm" variant={action === "request_access" ? "outline" : "primary"} className="h-9 shrink-0"
+      {...preloadOnIntent(authenticated ? preloadClientCheckout : undefined)}
       isDisabled={busy} aria-describedby={describedBy} onPress={onRent}>
       {t(label)}
     </Button>
