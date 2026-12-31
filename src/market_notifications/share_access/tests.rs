@@ -478,6 +478,7 @@ fn token_notices_require_current_synced_buckets_and_positive_active_limits() {
     put(&c, "alpha", &g, NOW);
     tick(&mut Monitor::default(), &c, NOW);
     assert_eq!(count(&c, FULL), 1);
+    let mut g = tokens(800_000);
     g["policy"]["tokenPeriod"] = json!("day");
     g["usage"]["day"] = json!({"startedAtMs":NOW-DAY,"tokensUsed":1_000_000});
     put(&c, "alpha", &g, NOW);
@@ -487,6 +488,103 @@ fn token_notices_require_current_synced_buckets_and_positive_active_limits() {
     put(&c, "alpha", &g, NOW);
     tick(&mut Monitor::default(), &c, NOW);
     assert_eq!(count(&c, FULL), 2);
+}
+
+fn rebased_tokens(observed: u64, target: u64) -> Value {
+    let mut g = tokens(observed);
+    g["usageRebase"] = json!({"period":"lifetime","observedTokensAtRebase":observed,
+        "targetTokens":target,"appliedAtMs":NOW});
+    g
+}
+
+#[test]
+fn manual_token_notices_follow_the_owners_corrections() {
+    let c = fixture();
+    let mut m = Monitor::default();
+    put(&c, "alpha", &rebased_tokens(1_000_000, 0), NOW);
+    tick(&mut m, &c, NOW);
+    assert_eq!((count(&c, LOW), count(&c, FULL)), (0, 0));
+
+    put(&c, "alpha", &rebased_tokens(100_000, 850_000), NOW);
+    tick(&mut m, &c, NOW);
+    let low = claim(&c, NOW);
+    assert_eq!(low.event_kind, LOW);
+    assert_eq!(low.payload["shares"][0]["used"], "850000");
+    let notice = market_copy::notice(&low, HOST).unwrap();
+    assert!(notice.intro.contains("已用 850K tokens / 1M tokens"));
+
+    put(&c, "alpha", &rebased_tokens(100_000, 1_000_000), NOW);
+    tick(&mut m, &c, NOW);
+    assert_eq!((count(&c, LOW), count(&c, FULL)), (1, 1));
+    assert_eq!(claim(&c, NOW).event_kind, FULL);
+}
+
+#[test]
+fn clearing_usage_in_the_quota_projection_supersedes_queued_exhaustion() {
+    let c = fixture();
+    let mut g = tokens(1_000_000);
+    put(&c, "alpha", &g, NOW);
+    tick(&mut Monitor::default(), &c, NOW);
+    let full = claim(&c, NOW);
+    assert_eq!(full.event_kind, FULL);
+    assert!(notice_current_tx(&c, &full, &at(NOW).to_rfc3339()).unwrap());
+
+    g["usageQuota"] = json!({"period":"lifetime","rebaseApplies":true,
+        "observedTokensUsed":1_000_000,"effectiveTokensUsed":0});
+    put(&c, "alpha", &g, NOW + 1);
+    supersede(&c, &full, NOW + 1);
+    assert_eq!(count(&c, FULL), 0);
+}
+
+#[test]
+fn rental_token_consumption_ignores_manual_corrections() {
+    let c = fixture();
+    let mut g = rebased_tokens(100_000, 850_000);
+    g["usageQuota"] = json!({"period":"lifetime","rebaseApplies":true,
+        "observedTokensUsed":100_000,"effectiveTokensUsed":850_000});
+    g["manager"] = json!("routerShareMarket");
+    g["entitlementId"] = json!("rental");
+    let grant: ShareUserGrant = serde_json::from_value(g).unwrap();
+    let usage = crate::store::share_value_quotas::grant_consumption(
+        &c,
+        "desk",
+        "alpha",
+        GUEST,
+        &grant,
+        &at(NOW).to_rfc3339(),
+        at(NOW),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(usage.used, 100_000);
+}
+
+#[test]
+fn future_fixed_anchor_skips_only_that_grant_in_the_same_tick() {
+    let c = fixture();
+    let anchor = NOW + DAY;
+    let mut future = tokens(1_000_000);
+    future["policy"]["tokenPeriod"] = json!("sevenDays");
+    future["policy"]["tokenPeriodAnchorAtMs"] = json!(anchor);
+    // Counting backwards from the first anchor would invent a full window.
+    future["usage"]["anchored"] = json!({"period":"sevenDays","anchorAtMs":anchor,
+        "startedAtMs":anchor - 7 * DAY,"tokensUsed":1_000_000});
+    let mut peer = tokens(800_000);
+    peer["email"] = json!("peer@example.test");
+    c.execute(
+        "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
+         VALUES('peer','peer@example.test','a','a','a')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE shares SET user_grants_json=?1 WHERE share_id='alpha'",
+        params![json!({(GUEST):future,"peer@example.test":peer}).to_string()],
+    )
+    .unwrap();
+    tick(&mut Monitor::default(), &c, NOW);
+    assert_eq!((count(&c, LOW), count(&c, FULL)), (1, 0));
+    assert_eq!(claim(&c, NOW).recipient_user_id, "peer");
 }
 
 #[test]

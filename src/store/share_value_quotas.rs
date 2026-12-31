@@ -401,7 +401,7 @@ pub(crate) fn grant_consumption(
             }
         };
         (
-            i128::from(grant_usage_tokens(
+            i128::from(crate::store::authoritative_share_user_tokens(
                 grant,
                 start.and_then(DateTime::from_timestamp_millis).as_ref(),
             )),
