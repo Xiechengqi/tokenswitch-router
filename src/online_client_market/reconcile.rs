@@ -450,7 +450,8 @@ fn apply_status(
     if let Some(hardware) = &st.hardware {
         hardware.validate()?;
         c.execute("UPDATE online_client_listings SET check_json=json_set(?2, '$.aiReach',
-            json_extract(CASE WHEN json_valid(check_json) THEN check_json END, '$.aiReach')),
+            json_extract(CASE WHEN json_valid(check_json) THEN check_json END, '$.aiReach'),
+            '$.consoleUnreachableSince',json_extract(CASE WHEN json_valid(check_json) THEN check_json END, '$.consoleUnreachableSince')),
             hardware_at=?3 WHERE installation_id=?1",
             params![id,json!({"exclusiveManagement":st.exclusive_management,"ownerRental":st.owner_rental,"physicalHostLease":st.physical_host_lease,"hardware":hardware,"version":st.version.chars().take(80).collect::<String>()}).to_string(),now]).market()?;
     } else {
@@ -641,6 +642,44 @@ fn sample(c: &Connection, id: &str, healthy: bool, now: i64) -> Result<Option<St
     }
     Ok(None)
 }
+
+// Apply the console verdict only after reconciling the control receipt. It
+// affects supply and service samples, never the delivery of an operation.
+fn record_probe(
+    c: &Connection,
+    id: &str,
+    seq: i64,
+    previous: Option<&str>,
+    reason: Option<&str>,
+    available: bool,
+    now: i64,
+) -> Result<Option<String>, AppError> {
+    let mut down = available && reason.is_none() && console::unreachable(c, id, previous, now);
+    let platform = down
+        && current(c, id)?.is_some_and(|l| l.state == "active" && l.until > now)
+        && console::widespread(c, now).unwrap_or_else(|error| {
+            tracing::warn!(installation_id=id, %error, "could not verify shared Client console outage");
+            down = false;
+            false
+        });
+    save_probe_error(
+        c,
+        id,
+        seq,
+        previous,
+        if down { Some(console::ERROR) } else { reason },
+        now,
+    )?;
+    let lease = sample(c, id, available && (!down || platform), now)?;
+    if platform {
+        if let Some(lease) = lease {
+            entry::record_tx(c, &lease, now)?;
+        }
+        return Ok(None);
+    }
+    Ok(lease)
+}
+
 async fn probe(s: &ServerState, id: String) -> Result<bool, AppError> {
     if s.proxy
         .active_client_route_for_installation(&id)
@@ -754,14 +793,20 @@ async fn probe(s: &ServerState, id: String) -> Result<bool, AppError> {
         Err(_) => (false, Some("control_unavailable")),
     };
     tx.execute_batch("RELEASE online_probe_result").market()?;
-    save_probe_error(&tx, &id, seq, previous_error.as_deref(), reason, now)?;
     tx.execute("UPDATE online_client_operations SET last_error=?2 WHERE installation_id=?1 AND sequence=?3",params![id,reason,seq]).market()?;
     let available = applied
         && st.as_ref().is_ok_and(|status| {
             status.grant.is_some() || !status.upgrade_busy && status.awaiting_return.is_none()
         });
-    if let Some(lease) = sample(&tx, &id, available, now)?
-        && !entry::mark_tx(&tx, &s.store, &s.proxy, &id, &lease, now)?
+    if let Some(lease) = record_probe(
+        &tx,
+        &id,
+        seq,
+        previous_error.as_deref(),
+        reason,
+        available,
+        now,
+    )? && !entry::mark_tx(&tx, &s.store, &s.proxy, &id, &lease, now)?
     {
         seller::lease_event_tx(
             &tx,
@@ -794,12 +839,14 @@ fn save_probe_error(
     let retry = previous == Some("tunnel_offline") && reason == Some("control_unavailable");
     c.execute(
         "UPDATE online_client_listings SET probe_error=?2,
+             check_json=CASE WHEN ?2='console_unreachable' AND probe_error IS NOT ?2 AND json_valid(check_json)
+                 THEN json_set(check_json,'$.consoleUnreachableSince',?6) ELSE check_json END,
              next_probe=CASE WHEN ?4 AND state='listed' AND paused_at IS NULL
                  AND NOT EXISTS (SELECT 1 FROM online_client_leases r
                      WHERE r.installation_id=online_client_listings.installation_id AND r.released_at IS NULL)
                  THEN ?5 ELSE next_probe END
          WHERE installation_id=?1 AND sequence=?3",
-        params![id, reason, seq, retry, now + RECHECK_SECS],
+        params![id, reason, seq, retry, now + RECHECK_SECS, now],
     )
     .market()?;
     Ok(())
@@ -1266,6 +1313,383 @@ mod tests {
 
     const MONTH_START: &str = "2026-01-01T00:00:00+00:00";
     const MONTH_END: &str = "2026-02-01T00:00:00+00:00";
+
+    fn confirmed_probe(c: &Connection, host: &str, now: i64) {
+        let (seq, previous): (i64, Option<String>) = c
+            .query_row(
+                "SELECT sequence,probe_error FROM online_client_listings WHERE installation_id=?1",
+                params![host],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        record_probe(c, host, seq, previous.as_deref(), None, true, now).unwrap();
+    }
+
+    #[test]
+    fn good_control_cannot_clear_a_failed_console_until_public_success() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        let now = stamp();
+        let supply = || {
+            c.query_row(
+                "SELECT availability,probe_error FROM online_client_supply",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .unwrap()
+        };
+        assert!(apply_status(&c, "physical", 1, &status(1, None), now).unwrap());
+        console::failures(&c, "physical", now);
+        confirmed_probe(&c, "physical", now);
+        assert_single_probe(&c, "", now, false);
+        assert_eq!(
+            supply(),
+            ("unavailable".into(), Some("console_unreachable".into()))
+        );
+        c.execute("DELETE FROM installation_health_checks", [])
+            .unwrap();
+        confirmed_probe(&c, "physical", now);
+        assert_eq!(supply().0, "unavailable");
+        c.execute(
+            "INSERT INTO installation_health_checks(installation_id,checked_at,is_healthy,reason)
+                   VALUES('physical',?1,1,'probe_succeeded')",
+            params![now],
+        )
+        .unwrap();
+        confirmed_probe(&c, "physical", now);
+        assert_eq!(supply(), ("available".into(), None));
+        assert_single_probe(&c, "", now, true);
+        console::failures(&c, "physical", now);
+        c.execute(
+            "DELETE FROM installation_health_checks WHERE is_healthy=1",
+            [],
+        )
+        .unwrap();
+        record_probe(&c, "physical", 1, None, Some("upgrading"), false, now).unwrap();
+        assert_eq!(supply().0, "upgrading");
+    }
+
+    #[test]
+    fn failed_console_uses_existing_hourly_refund_notices_exit_and_recovery() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        paid_listing(&tx, 0);
+        let buyer = actor("alpha");
+        commit_quote(&tx, &offer(&tx, &buyer), &buyer, false).unwrap();
+        let l = current(&tx, "physical").unwrap().unwrap();
+        let start = (stamp() / 3600 + 1) * 3600;
+        assert!(apply_status(&tx, "physical", 2, &status(2, Some(&l)), start).unwrap());
+        console::failures(&tx, "physical", start);
+        confirmed_probe(&tx, "physical", start);
+        assert_single_probe(&tx, &l.id, start, false);
+        for n in 1..12 {
+            confirmed_probe(&tx, "physical", start + n * 300);
+        }
+        let contract = wallet::contract_for_product_tx(&tx, "client_host", &l.id)
+            .unwrap()
+            .unwrap();
+        wallet::settle_client_termination_tail_tx(&tx, &contract, &iso(start + 3600).unwrap())
+            .unwrap();
+        let (units, seconds, _) = outage::refunded_tx(&tx, &l.id, start, start + 3600).unwrap();
+        assert!(units > 0);
+        assert_eq!(seconds, 3600);
+        let at = start + outage::EXIT;
+        tx.execute("WITH RECURSIVE slots(t) AS (VALUES(?1) UNION ALL SELECT t+300 FROM slots WHERE t+300<?2)
+            INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id)
+            SELECT 'physical',?3,t/300,t,0,'owner' FROM slots",params![start+3600,at,l.id]).unwrap();
+        confirmed_probe(&tx, "physical", at);
+        assert!(
+            outage::status_tx(&tx, &l.id, at)
+                .unwrap()
+                .unwrap()
+                .exit_free
+        );
+        tx.execute(
+            "INSERT INTO installation_health_checks(installation_id,checked_at,is_healthy,reason)
+                   VALUES('physical',?1,1,'probe_succeeded')",
+            params![at + 300],
+        )
+        .unwrap();
+        for n in 1..=4 {
+            confirmed_probe(&tx, "physical", at + n * 300);
+        }
+        let recovered = outage::status_tx(&tx, &l.id, at + 1200).unwrap().unwrap();
+        assert_eq!(
+            (recovered.started_at, recovered.week_seconds),
+            (None, outage::EXIT + 300)
+        );
+        for event in [
+            "client_lease_down",
+            "client_lease_exit_free",
+            "client_lease_back",
+        ] {
+            assert_eq!(
+                tx.query_row(
+                    "SELECT count(*) FROM market_notification_outbox
+                WHERE recipient_user_id='alpha' AND event_kind=?1 AND object_id=?2",
+                    params![event, l.id],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn simultaneous_console_failures_cover_active_rent_only_and_never_sell_idle_hosts() {
+        for (online, failed, platform) in [(2, 2, true), (5, 1, false)] {
+            let c = crate::test_support::database().unwrap();
+            let tx = c.transaction().unwrap();
+            crate::market_commission::freeze_quote_tx(&tx, "quote-1", "provider", MONTH_START)
+                .unwrap();
+            let contract = wallet::tests::client_monthly_fixture(&tx, MONTH_START, 0);
+            let start = chrono::DateTime::parse_from_rfc3339(MONTH_START)
+                .unwrap()
+                .timestamp();
+            for n in 1..=online {
+                let id = format!("host-{n}");
+                if n > 1 {
+                    crate::test_support::online_listing(
+                        &tx,
+                        &id,
+                        "provider",
+                        "provider@example.test",
+                    );
+                }
+                tx.execute(
+                    "INSERT INTO installation_notification_state
+                    (installation_id,monitoring_enabled,presence_state,created_at,updated_at)
+                    VALUES(?1,1,'online','now','now')",
+                    params![id],
+                )
+                .unwrap();
+                if n <= failed {
+                    console::failures(&tx, &id, start);
+                }
+            }
+            if platform {
+                confirmed_probe(&tx, "host-2", start);
+                assert_single_probe(&tx, "", start, false);
+            }
+            for n in 0..12 {
+                confirmed_probe(&tx, "host-1", start + n * 300);
+            }
+            confirmed_probe(&tx, "host-1", start + 3301);
+            let (healthy, marks): (i64, i64) = tx
+                .query_row(
+                    "SELECT sum(healthy),
+                (SELECT count(*) FROM online_client_events WHERE kind='entry_down')
+                FROM online_client_probes WHERE lease_id='installation-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((healthy, marks), if platform { (12, 12) } else { (0, 0) });
+            wallet::settle_client_termination_tail_tx(&tx, &contract, &iso(start + 3600).unwrap())
+                .unwrap();
+            let posted = |id| {
+                crate::market_wallet::wallet_snapshot_tx(&tx, id)
+                    .unwrap()
+                    .posted_units
+            };
+            assert!(posted("buyer") > 0);
+            assert_eq!(posted("provider") > 0, platform);
+            assert_eq!(
+                outage::status_tx(&tx, "installation-1", start + 3600)
+                    .unwrap()
+                    .unwrap()
+                    .week_seconds,
+                if platform { 0 } else { 3600 }
+            );
+        }
+    }
+
+    #[test]
+    fn console_failing_after_quote_rejects_checkout_before_touching_the_wallet() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        paid_listing(&tx, 0);
+        let buyer = actor("alpha");
+        let q = offer(&tx, &buyer);
+        let wallet = || json!(crate::market_wallet::wallet_snapshot_tx(&tx, "alpha").unwrap());
+        let before = wallet();
+        let now = stamp();
+        console::failures(&tx, "physical", now);
+        let quote = || {
+            create_quote(
+                &tx,
+                "physical",
+                &buyer,
+                &Quote {
+                    revision: 1,
+                    auto_renew: false,
+                },
+            )
+        };
+        let rejected = |result: Result<Value, AppError>| {
+            assert_eq!(
+                result.unwrap_err().code(),
+                Some("CLIENT_CONSOLE_UNREACHABLE")
+            );
+            assert_eq!(wallet(), before);
+            assert!(current(&tx, "physical").unwrap().is_none());
+        };
+        rejected(quote());
+        rejected(commit_quote(&tx, &q, &buyer, false));
+        confirmed_probe(&tx, "physical", now);
+        tx.execute("DELETE FROM installation_health_checks", [])
+            .unwrap();
+        rejected(commit_quote(&tx, &q, &buyer, false));
+        tx.execute(
+            "INSERT INTO installation_health_checks(installation_id,checked_at,is_healthy,reason)
+                    VALUES('physical',?1,1,'probe_succeeded')",
+            params![now],
+        )
+        .unwrap();
+        assert!(quote().is_err()); // The supply view must also have recovered.
+        confirmed_probe(&tx, "physical", now);
+        assert!(quote().is_ok());
+    }
+
+    #[test]
+    fn missing_public_checks_do_not_block_otherwise_valid_orders() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        listed(&tx);
+        tx.execute("CREATE TEMP TABLE installation_health_checks(broken)", [])
+            .unwrap();
+        let buyer = actor("alpha");
+        commit_quote(&tx, &offer(&tx, &buyer), &buyer, false).unwrap();
+    }
+
+    #[test]
+    fn console_failure_does_not_block_an_existing_monthly_renewal() {
+        let (c, id, end) = grant_fixture(0, 72 * 3600);
+        wallet::settle_monthly_segment_tx(
+            &c,
+            &id,
+            "served",
+            MONTH_START,
+            MONTH_END,
+            true,
+            MONTH_END,
+        )
+        .unwrap();
+        crate::market_wallet::credit_verified_topup_tx(
+            &c, "buyer", "renewal", 1000, "paid", MONTH_END,
+        )
+        .unwrap();
+        console::failures(&c, "host-1", end);
+        confirmed_probe(&c, "host-1", end);
+        assert!(wallet::renew_monthly_contract_tx(&c, &id, MONTH_END).unwrap());
+        lease_cycle_tx(&c, end + 3600).unwrap();
+        assert!(extension(&c).1 > end + 72 * 3600);
+    }
+
+    #[test]
+    fn listing_checks_block_a_failed_console_even_before_the_first_listing() {
+        let c = crate::test_support::database().unwrap();
+        console::failures(&c, "new", stamp());
+        assert!(matches!(
+            console_blocker(&c, "new").unwrap(),
+            Some(ListingBlocker::ConsoleUnreachable)
+        ));
+        assert!(console_blocker(&c, "other").unwrap().is_none());
+    }
+
+    #[test]
+    fn tenant_sees_the_console_problem_only_during_the_active_rental() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        let (lease, now) = active_for_cleanup(&tx, None);
+        let config = crate::store::tests::test_config("console-down");
+        let rows = || {
+            buyer_leases(
+                &tx,
+                &config,
+                "alpha",
+                &LeaseListQuery {
+                    current: true,
+                    focus: None,
+                    lease_id: None,
+                },
+            )
+            .unwrap()
+        };
+        console::failures(&tx, "physical", now);
+        confirmed_probe(&tx, "physical", now);
+        assert_eq!(rows()[0]["consoleUnreachable"], true);
+        fence(&tx, "physical", &lease, now + 1).unwrap();
+        assert_ne!(rows()[0]["consoleUnreachable"], true);
+    }
+
+    #[tokio::test]
+    async fn public_catalog_only_gets_a_console_flag_and_owner_gets_first_confirmation() {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let s = proxy_test_state(&proxy_test_config("console-catalog"), Default::default());
+        let first = stamp() - 300;
+        {
+            let c = s.store.conn.lock().await;
+            inventory_tests::paid_client_fixture(&c, "machine", "seller");
+            console::failures(&c, "machine", first);
+            confirmed_probe(&c, "machine", first);
+            let mut st = status(1, None);
+            st.owner_email = "seller@example.test".into();
+            st.listed_owner = Some(st.owner_email.clone());
+            st.hardware = Some(Hardware {
+                arch: "x86_64".into(),
+                cpu: Some(2.0),
+                memory_bytes: None,
+                disk_bytes: None,
+            });
+            assert!(apply_status(&c, "machine", 1, &st, first + 300).unwrap());
+            confirmed_probe(&c, "machine", first + 300);
+        }
+        let public = public_listings_value(&s).await.unwrap();
+        let card = &public["listings"][0];
+        assert_eq!(card["availability"], "unavailable");
+        assert_eq!(card["consoleUnreachable"], true);
+        assert!(card["lastError"].is_null() && card.get("consoleUnreachableSince").is_none());
+        let owner = listings_value_for_viewer(
+            &s,
+            ListingViewer {
+                user_id: "seller".into(),
+                email: "seller@example.test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let card = &owner["listings"][0];
+        assert_eq!(card["lastError"], "console_unreachable");
+        assert_eq!(card["consoleUnreachableSince"], first);
+    }
+
+    #[test]
+    fn console_failure_does_not_block_cleanup_handback_or_unlisting() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        let (lease, now) = active_for_cleanup(&tx, None);
+        console::failures(&tx, "physical", now);
+        confirmed_probe(&tx, "physical", now);
+        let command = || {
+            take_work(&tx, "physical").unwrap().1.unwrap().command["action"]["operation"].clone()
+        };
+        lifecycle::request_unlist(&tx, "physical", now).unwrap();
+        fence(&tx, "physical", &lease, now + 1).unwrap();
+        assert_eq!(command(), "fence");
+        let mut st = status(3, current(&tx, "physical").unwrap().as_ref());
+        st.fenced = true;
+        assert!(apply_status(&tx, "physical", 3, &st, now + 2).unwrap());
+        assert_eq!(command(), "clean");
+        let mut clean = status(4, None);
+        clean.awaiting_return = Some(lease);
+        assert!(!apply_status(&tx, "physical", 4, &clean, now + 3).unwrap());
+        assert_eq!(command(), "return");
+        clean.sequence = 5;
+        assert!(apply_status(&tx, "physical", 5, &clean, now + 4).unwrap());
+        assert_eq!(command(), "unlist");
+    }
 
     #[tokio::test]
     async fn entry_marks_follow_healthy_active_samples_and_never_rewrite_seller_health() {

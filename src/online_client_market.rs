@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 pub(crate) mod ai_reach;
 pub(crate) mod changes;
+mod console;
 mod entry;
 pub(crate) mod expiry;
 pub(crate) mod idle;
@@ -463,6 +464,7 @@ enum ListingBlocker {
     ShareInUse,
     WorkspaceBusy,
     ControlUnavailable,
+    ConsoleUnreachable,
     EgressUnverified,
     HardwareUnavailable,
     ProviderVerification,
@@ -505,6 +507,7 @@ impl ListingBlocker {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Client did not confirm the check",
             ),
+            ConsoleUnreachable => (StatusCode::CONFLICT, "The Client console can't be opened"),
             EgressUnverified => (StatusCode::CONFLICT, "Client egress could not be verified"),
             HardwareUnavailable => (
                 StatusCode::CONFLICT,
@@ -575,6 +578,20 @@ impl ClientStatus {
             None
         }
     }
+}
+
+fn console_blocker(c: &Connection, id: &str) -> Result<Option<ListingBlocker>, AppError> {
+    let previous: Option<String> = c
+        .query_row(
+            "SELECT probe_error FROM online_client_listings WHERE installation_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()
+        .market()?
+        .flatten();
+    Ok(console::unreachable(c, id, previous.as_deref(), stamp())
+        .then_some(ListingBlocker::ConsoleUnreachable))
 }
 
 async fn probe_listing(
@@ -790,6 +807,7 @@ async fn preflight(
             result["workspace"] = json!(workspace_blocker.is_none());
             result["hardware"] = json!(hardware);
             let blocker = workspace_blocker
+                .or(console_blocker(&c, &id)?)
                 .or((!hardware).then_some(ListingBlocker::HardwareUnavailable))
                 .or((!egress).then_some(ListingBlocker::EgressUnverified))
                 .or(if input.paid { paid_blocker } else { None });
@@ -869,7 +887,10 @@ async fn list(
             }
             err => err,
         })?;
-        if let Some(reason) = st.workspace_blocker(&a.email) {
+        if let Some(reason) = st
+            .workspace_blocker(&a.email)
+            .or(console_blocker(&tx, &id)?)
+        {
             return Err(reason.error());
         }
         let hardware = st
@@ -1053,17 +1074,32 @@ fn buyable(
     a: &AuthSession,
     revision: i64,
 ) -> Result<Terms, AppError> {
-    let (seller, listing_price, days, trial, owner_capable, idle_release): (String, i64, Option<u32>, i64, bool, bool) =
+    let changed = || conflict("Client availability or offer changed");
+    let (seller, listing_price, days, trial, owner_capable, idle_release, available, previous): (String, i64, Option<u32>, i64, bool, bool, bool, Option<String>) =
         tx.query_row(
-            "SELECT seller_id,cycle_price_minor,free_days,trial_hours*3600,owner_rental,idle_release
+            "SELECT seller_id,cycle_price_minor,free_days,trial_hours*3600,owner_rental,idle_release,
+                    availability='available',probe_error
                FROM online_client_supply
-              WHERE installation_id=?1 AND revision=?2 AND availability='available'",
+              WHERE installation_id=?1 AND revision=?2 AND (availability='available'
+                 OR (availability='unavailable' AND probe_error='console_unreachable'))",
             params![id, revision],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()
         .market()?
-        .ok_or_else(|| conflict("Client availability or offer changed"))?;
+        .ok_or_else(changed)?;
+    // Both quote and commit come through here, before any funds are held.
+    // Even a platform outage blocks new rentals. Recovery still needs a fresh offer.
+    if console::unreachable(tx, id, previous.as_deref(), stamp()) {
+        return Err(AppError::coded_conflict(
+            "CLIENT_CONSOLE_UNREACHABLE",
+            "This Client's console can't be opened. You weren't charged. Pick another one or try again later.",
+            json!({}),
+        ));
+    }
+    if !available {
+        return Err(changed());
+    }
     let self_rental = seller == a.user_id;
     let mut t = Terms {
         seller,
@@ -1779,6 +1815,7 @@ async fn listings_value(
             free_days: r.get(4)?,
             owner_rental: r.get(21)?,
         };
+        let error = r.get::<_, Option<String>>(16)?;
         let mut item = json!({
             "installationId": offer.id, "revision": r.get::<_, i64>(1)?, "state": r.get::<_, String>(2)?,
             "idleRelease": r.get::<_,bool>(25)?, "cyclePriceMinor": offer.price, "freeDays": offer.free_days,
@@ -1790,7 +1827,7 @@ async fn listings_value(
             "clientUrl": owned.then(|| s.config.tunnel_url(&label)),
             "physicalHost": physical_host, "hostUrl": physical_host.then(|| s.config.tunnel_url(&label)),
             "providerId": r.get::<_, Option<String>>(15)?,
-            "lastError": if owned { r.get::<_, Option<String>>(16)? } else { None },
+            "lastError": if owned { error.as_deref() } else { None },
             "attempts": if owned { r.get::<_, Option<i64>>(17)? } else { None },
             "registeredAt": r.get::<_, String>(18)?, "availability": offer.availability,
             "exclusiveManagement": r.get::<_, bool>(20)?, "ownerRental": offer.owner_rental,
@@ -1799,6 +1836,12 @@ async fn listings_value(
             "onlineRate30d": rate_30d, "observedMinutes30d": observed_30d, "observedDays30d": observed_days_30d,
             "title": r.get::<_, Option<String>>(22)?, "sellerEmail": r.get::<_, String>(23)?,
         });
+        if error.as_deref() == Some(console::ERROR) {
+            item["consoleUnreachable"] = json!(true);
+            if owned {
+                item["consoleUnreachableSince"] = check["consoleUnreachableSince"].clone();
+            }
+        }
         if let Some(hours) = &legacy_hours {
             item["availableHours24"] = json!(hours.get(&offer.id).copied().unwrap_or_default());
         }
@@ -2403,7 +2446,8 @@ fn buyer_leases(
         CASE WHEN r.buyer_id!=r.seller_id AND (
           (r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL)
           OR coalesce(r.cutoff_at,r.released_at)>=?5) THEN r.seller_id END,
-        (SELECT t.reason FROM client_market_terminations t WHERE t.installation_id=r.id AND t.reason IN ('idle','unused')),r.idle_days
+        (SELECT t.reason FROM client_market_terminations t WHERE t.installation_id=r.id AND t.reason IN ('idle','unused')),r.idle_days,
+        r.state='active' AND r.cutoff_at IS NULL AND r.released_at IS NULL AND l.probe_error IS 'console_unreachable'
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         LEFT JOIN client_rental_onboarding called ON called.lease_id=r.id AND called.event='called'
@@ -2450,6 +2494,9 @@ fn buyer_leases(
                 "endingAt": r.get::<_,Option<i64>>(38)?,
                 "activationDeadline": r.get::<_, i64>(13)? + 600,
             });
+            if r.get::<_,bool>(47)? {
+                lease["consoleUnreachable"] = json!(true);
+            }
             if let Some(reason)=r.get::<_,Option<String>>(45)? {
                 lease["endReason"]=json!(reason);
                 lease["idleDays"]=json!(r.get::<_,Option<i64>>(46)?);

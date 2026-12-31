@@ -78,9 +78,10 @@ export function BurnNote({ item, dailyUsd = 0, token, sorting }: {
   );
 }
 
-export function UsageTrend({ value, showModel, pooled }: {
+export function UsageTrend({ value, showModel, pooled, wrap }: {
   value?: UsageComparison | null;
   showModel?: boolean;
+  wrap?: boolean;
   /** Several sellers stand behind this row; the figures are of one of them. */
   pooled?: boolean;
 }) {
@@ -96,7 +97,8 @@ export function UsageTrend({ value, showModel, pooled }: {
   const cheap = high && value.burn != null && value.burn < 1.05;
   const detail = showModel ? modelName(value.model) + " · " + text : text;
   return (
-    <span title={detail} className={"col-span-full mt-1 block min-w-0 max-w-full truncate text-xs tabular-nums " +
+    <span title={detail} className={"col-span-full mt-1 block min-w-0 max-w-full text-xs tabular-nums " +
+      (wrap ? "whitespace-normal [overflow-wrap:anywhere] " : "truncate ") +
       (high ? "rounded-md bg-slate-100 px-2 py-1 font-medium " + (cheap ? "text-slate-600" : "text-amber-800") : "text-slate-600")}>
       {text}{showModel && <span> · {modelName(value.model)}</span>}
       {cheap ? <span className="block font-normal">{t("market.usage.cheap")}</span> : null}

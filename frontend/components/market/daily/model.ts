@@ -333,6 +333,9 @@ export type Offer = Offered &
     buyers: number;
     capacity: Capacity | null;
     uptimeMilli: number | null;
+    steady?: boolean;
+    rentedUntilMs?: number | null;
+    subscriptionIds?: string[];
     failures?: { code: "429" | "5xx"; count: number }[];
     ownLimits?: number;
     outage: boolean;

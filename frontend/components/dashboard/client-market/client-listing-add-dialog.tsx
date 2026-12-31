@@ -54,6 +54,7 @@ const remedies: Record<Issue, Remedy> = {
   share_in_use: "shares",
   workspace_busy: "wait",
   control_unavailable: "recheck",
+  console_unreachable: "recheck",
   egress_unverified: "recheck",
   hardware_unavailable: "client",
   provider_verification: "verifyProvider",
