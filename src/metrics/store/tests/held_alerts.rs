@@ -288,6 +288,65 @@ async fn replies_bunched_inside_five_minutes_do_not_confirm_recovery() {
 }
 
 #[tokio::test]
+async fn continuous_replies_every_four_seconds_recover_once_in_ten_minutes() {
+    let s = Site::new().await;
+    s.replies("other", "m", 100, 1, "NNN");
+    s.replies("one", "m", 434, 4, &"H".repeat(150)); // Through 1030.
+    s.replies("one", "m", 1034, 4, &"N".repeat(166));
+    assert!(s.tick(1000).await.is_empty());
+    let opened = s.tick(1030).await;
+    assert_eq!(opened.len(), 1);
+    for now in (1064..1634).step_by(30) {
+        assert!(s.tick(now).await.is_empty());
+    }
+    let closed = s.tick(1634).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].incident_id, opened[0].incident_id);
+    assert_eq!(closed[0].transition, "resolved");
+    let event = s.metrics.events(1, true).await.unwrap().pop().unwrap();
+    assert_eq!(
+        event.copy.unwrap().summary_zh,
+        "Share one 的长回复又能边写边出现了。"
+    );
+    for now in [1664, 1694] {
+        assert!(s.tick(now).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn dense_recovery_counts_exactly_twenty_percent_but_not_twenty_one() {
+    let s = Site::new().await;
+    s.open().await;
+    // Each five-minute span contains 100 replies. The next one displaces a held reply.
+    s.replies("one", "m", 1100, 3, &"H".repeat(21));
+    s.replies("one", "m", 1166, 3, &"N".repeat(80));
+    assert!(s.tick(1400).await.is_empty());
+    assert_eq!(s.active().await.details["evaluation"], "awaiting_traffic");
+    assert!(s.tick(1403).await.is_empty());
+    assert_eq!(s.active().await.details["evaluation"], "verifying_recovery");
+}
+
+#[tokio::test]
+async fn replies_two_minutes_apart_still_need_ten_to_start_recovery() {
+    let s = Site::new().await;
+    s.open().await;
+    s.replies("one", "m", 1150, 120, "NNNNNNNNNN");
+    assert!(s.tick(2110).await.is_empty());
+    assert_eq!(s.active().await.details["evaluation"], "awaiting_traffic");
+    assert!(s.tick(2230).await.is_empty());
+    assert_eq!(s.active().await.details["evaluation"], "verifying_recovery");
+}
+
+#[tokio::test]
+async fn replies_before_opening_cannot_complete_the_five_minute_span() {
+    let s = Site::new().await;
+    s.open().await;
+    s.replies("one", "m", 1040, 4, &"N".repeat(75)); // Only 296 seconds.
+    assert!(s.tick(1360).await.is_empty());
+    assert_eq!(s.active().await.details["evaluation"], "awaiting_traffic");
+}
+
+#[tokio::test]
 async fn six_shares_fill_five_slots_by_count_then_promote_the_waiting_share() {
     let s = Site::new().await;
     s.replies("other", "m", 100, 1, "NNN");

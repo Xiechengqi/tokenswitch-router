@@ -13,7 +13,8 @@ pub(crate) const KIND: &str = "llm_replies_held";
 const DAY: i64 = 86400;
 
 // Names and firing use [start,end). Only open incidents can extend the
-// descending cursor past start, and only until they have ten completions.
+// descending cursor past start, until each has at least ten completions
+// spanning five minutes or the cursor reaches its opening time.
 pub(super) const REPLIES: &str = concat!(
     include_str!("llm_share_names.sql"),
     "SELECT service_time, ",
@@ -41,17 +42,18 @@ pub(crate) struct Held {
     open: BTreeMap<String, Open>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Open {
     started: i64,
-    latest: Vec<(i64, bool)>,
+    latest: Option<i64>,
+    long: usize,
+    held: usize,
+    enough: bool,
 }
 
 impl Open {
     fn streaming(&self) -> bool {
-        self.latest.len() == 10
-            && self.latest[0].0 - self.latest[9].0 >= 300
-            && self.latest.iter().filter(|r| r.1).count() <= 2
+        self.enough && self.held * 5 <= self.long
     }
 }
 
@@ -64,7 +66,7 @@ pub(crate) enum Recovery {
 impl Held {
     pub(crate) fn recovery(&self, share: &str, started: i64, now: i64) -> Option<Recovery> {
         let open = self.open.get(share).filter(|o| o.started == started)?;
-        let last = open.latest.first().map_or(started, |r| r.0);
+        let last = open.latest.unwrap_or(started);
         Some(if now - last >= DAY {
             Recovery::Inactive
         } else if open.streaming() {
@@ -102,7 +104,7 @@ pub(super) fn load(c: &Connection, end: i64, deadline: Instant) -> rusqlite::Res
                 r.get(0)?,
                 Open {
                     started: r.get(1)?,
-                    latest: Vec::new(),
+                    ..Default::default()
                 },
             ))
         })?
@@ -122,12 +124,7 @@ pub(super) fn load(c: &Connection, end: i64, deadline: Instant) -> rusqlite::Res
     let mut rows = stmt.query([start, end, since])?;
     while let Some(row) = rows.next()? {
         let at = row.get(0)?;
-        if at < start
-            && result
-                .open
-                .values()
-                .all(|o| o.latest.len() == 10 || at <= o.started)
-        {
+        if at < start && result.open.values().all(|o| o.enough || at <= o.started) {
             break;
         }
         let share = row.get_ref(1)?.as_str()?;
@@ -137,9 +134,12 @@ pub(super) fn load(c: &Connection, end: i64, deadline: Instant) -> rusqlite::Res
         let recorded = row.get_ref(4)?.as_str_or_null()?.unwrap_or(share);
         if let Some(open) = result.open.get_mut(recorded)
             && at > open.started
-            && open.latest.len() < 10
+            && !open.enough
         {
-            open.latest.push((at, held));
+            let latest = *open.latest.get_or_insert(at);
+            open.long += 1;
+            open.held += usize::from(held);
+            open.enough = open.long >= 10 && latest - at >= 300;
         }
         if at < start || label(share).is_none() {
             continue;
@@ -153,7 +153,7 @@ pub(super) fn load(c: &Connection, end: i64, deadline: Instant) -> rusqlite::Res
     drop(rows);
     let mut baseline = BTreeMap::new();
     for (share, mut counts) in groups {
-        // An earlier burst can dominate the window even after ten good replies.
+        // An earlier burst can dominate the window even after streaming resumes.
         if !counts.qualifies() || result.open.get(&share).is_some_and(Open::streaming) {
             continue;
         }
