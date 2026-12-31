@@ -1025,6 +1025,40 @@ pub(super) fn client_sale(c: &Connection, candidate: &Candidate, policy: &Policy
     )
 }
 
+// Keep the seller and offer projections on the same ledger rows. A paid
+// subscription can have a buyer before its first settlement. Covers can
+// still be due after the entire day's service fee has been refunded.
+const SELLING_INCOME: &str = "WITH income AS (
+    SELECT s.provider_user_id,s.offer_id,s.share_id,s.buyer_user_id,s.status,d.day,d.fee_units,x.cover_units,
+        CASE WHEN d.payout='refunded' THEN d.fee_units ELSE d.refund_units END AS refunded,
+        CASE WHEN d.payout='credited' THEN d.commission_units ELSE 0 END AS commission,
+        CASE WHEN d.payout='credited' THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END
+            + CASE WHEN x.status='credited' THEN x.cover_units ELSE 0 END AS credited,
+        CASE WHEN d.payout IN ('pending','disputed') THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END
+            + CASE WHEN x.status='pending' THEN x.cover_units ELSE 0 END AS waiting
+    FROM share_daily_subscriptions s
+    LEFT JOIN share_daily_settlements d ON d.subscription_id=s.id
+    LEFT JOIN share_daily_covers x ON x.lot_id=d.lot_id AND x.day=d.day AND x.status!='void'
+    WHERE s.kind='paid'
+)";
+
+pub(super) fn selling_summary_sql() -> String {
+    format!("{SELLING_INCOME}
+        SELECT SUM(credited+waiting) FILTER (WHERE day BETWEEN unixepoch(?2*86400,'unixepoch','start of month')/86400 AND ?2),
+               SUM(waiting),COUNT(DISTINCT buyer_user_id) FILTER (WHERE status!='ended'),
+               SUM(refunded) FILTER (WHERE day BETWEEN ?2-29 AND ?2)
+        FROM income WHERE provider_user_id=?1")
+}
+
+fn selling_summary(c: &Connection, seller: &str, ts: i64) -> crate::db::Result<Value> {
+    c.query_row(&selling_summary_sql(), params![seller, day_of(ts)], |r| {
+        Ok(
+            json!({"monthNetUnits": number(r.get(0)?), "pendingUnits": number(r.get(1)?),
+                  "buyers": r.get::<_, i64>(2)?, "refunded30dUnits": number(r.get(3)?)}),
+        )
+    })
+}
+
 pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
     let offers = rows(
         c,
@@ -1040,12 +1074,34 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
     let speeds = speed::selling(c, &offers, &policy, ts)?;
     let items = offers
         .iter()
-        .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?, &loads, &policy, &speeds))
+        .map(|o| {
+            let mut item = offer_view(c, o, ts, market.review(c, o, ts)?, &loads, &policy, &speeds)?;
+            item["steady"] = json!(item["uptimeMilli"].as_i64().is_none_or(|n| n >= STEADY));
+            // As in buyers(), count the Share's live buyers, but link a
+            // subscription only to its own offer when the Share was relisted.
+            let mut live = rows(c,
+                "SELECT offer_id,id,CASE WHEN whole AND status='active' THEN period_first_day+period_days END
+                 FROM share_daily_subscriptions WHERE share_id=?1 AND kind='paid' AND status!='ended'",
+                params![o.share],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?)),
+            )?;
+            item["buyers"] = json!(live.len());
+            live.retain(|(id, _, _)| id == &o.id);
+            if o.whole {
+                item["rentedUntilMs"] = json!(live.iter().find_map(|v| v.2).map(|day| day * DAY_MS));
+            }
+            item["subscriptionIds"] = live.into_iter().map(|(_,id,_)| Value::String(id)).collect();
+            Ok(item)
+        })
         .collect::<Result<Vec<_>>>()?;
-    Ok(
-        json!({"policy": policy, "items": items, "sellerRecord": record::one(c, seller, ts)?,
-              "approvalRequired": market_access::listed_share_needs_approval_tx(c, seller)?}),
-    )
+    let mut view = json!({"policy": policy, "items": items, "sellerRecord": record::one(c, seller, ts)?,
+        "approvalRequired": market_access::listed_share_needs_approval_tx(c, seller)?});
+    // Totals cover even retired offers beyond the page. Failure must not
+    // prevent the seller from managing the listings we already have.
+    if let Ok(summary) = selling_summary(c, seller, ts) {
+        view["summary"] = summary;
+    }
+    Ok(view)
 }
 
 /// Start with this seller's subscriptions on this Share. The event index
@@ -1095,15 +1151,10 @@ fn offer_view(
         Option<i64>,
         Option<i64>,
     ) = c.query_row(
-        "SELECT SUM(d.fee_units),SUM(d.refund_units+CASE WHEN d.payout='refunded' THEN d.fee_units-d.refund_units ELSE 0 END),
-            SUM(CASE WHEN d.payout='credited' THEN d.commission_units ELSE 0 END),
-            SUM(CASE WHEN d.payout='credited' THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END
-                + CASE WHEN x.status='credited' THEN x.cover_units ELSE 0 END),
-            SUM(CASE WHEN d.payout IN ('pending','disputed') THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END
-                + CASE WHEN x.status='pending' THEN x.cover_units ELSE 0 END), SUM(x.cover_units)
-         FROM share_daily_settlements d JOIN share_daily_subscriptions s ON s.id=d.subscription_id
-         LEFT JOIN share_daily_covers x ON x.lot_id=d.lot_id AND x.day=d.day AND x.status!='void' WHERE s.offer_id=?1",
-        params![o.id],
+        &format!("{SELLING_INCOME}
+            SELECT SUM(fee_units),SUM(refunded),SUM(commission),SUM(credited),SUM(waiting),SUM(cover_units)
+            FROM income WHERE share_id=?1 AND offer_id=?2"),
+        params![o.share, o.id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;
     let since = o.created;
@@ -1149,7 +1200,6 @@ fn offer_view(
         "pressure": if o.whole {Value::Null} else {concurrency::pressure(c, &o.share, shown.parallel_limit, &parts, ts)?},
         "soldParts": parts,
         "availableDailyUsd": (o.total - sold).max(0),
-        "buyers": buyers(c, &o.share)?,
         "capacity": capacity,
         "load": load,
         "uptimeMilli": outage::uptime(c, &o.share, since, ts)?,
@@ -1216,6 +1266,7 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
         &policy,
         &speed::selling(c, std::slice::from_ref(o), &policy, ts)?,
     )?;
+    view["buyers"] = json!(buyers(c, &o.share)?);
     view["commissionBps"] = json!(crate::market_commission::terms_at_tx(c, &time(ts)?)?.rate_bps);
     let empty = load::Week::default();
     view["subscriptions"] = subs

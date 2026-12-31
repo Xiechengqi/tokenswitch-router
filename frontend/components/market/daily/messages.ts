@@ -196,8 +196,12 @@ export function renewalLossText(count: number, loss: bigint | string, t: Transla
   return t(count === 1 ? "shareMarket.idle.lossOne" : "shareMarket.idle.loss", { count, loss: money(loss) });
 }
 
+function hasOutage(o: Offer): o is Offer & { outageReason: string; outageSinceMs: number } {
+  return o.outage && !!o.outageReason && o.outageSinceMs != null;
+}
+
 export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) => string) {
-  if (!o.outage || !o.outageReason || o.outageSinceMs == null) return;
+  if (!hasOutage(o)) return;
   const { label, fix } = sellerCause(o.outageReason, o.outageResetMs, w, at);
   const elapsed = duration(now - o.outageSinceMs, w);
   const count = o.affectedBuyers ?? o.buyers;
@@ -257,8 +261,13 @@ export function closeListingDescription({ buyers, whole, orderWaiting }: Pick<Of
   return lines.join(w("", " "));
 }
 
-export function orderFailureNotice({ orderFailure }: Pick<Offer, "orderFailure">, now: number, w: Words, day: (ms: number) => string) {
-  if (!orderFailure || orderFailure.atMs < now - 7 * DAY) return;
+function recentFailure({ orderFailure }: Pick<Offer, "orderFailure">, now: number) {
+  return orderFailure && orderFailure.atMs >= now - 7 * DAY ? orderFailure : undefined;
+}
+
+export function orderFailureNotice(offer: Pick<Offer, "orderFailure">, now: number, w: Words, day: (ms: number) => string) {
+  const orderFailure = recentFailure(offer, now);
+  if (!orderFailure) return;
   const date = day(orderFailure.atMs);
   const amount = money(orderFailure.amountUnits);
   const reason = orderFailure.reason === "client_refused"
@@ -286,6 +295,27 @@ export function endingNotice({ ending }: Pick<Offer, "ending">, now: number, w: 
       `This Share ends on ${date}, and ${covered}. Extend it first to keep selling.`)
     : w(`账号套餐 ${date} 到期，${buyers} 位付费买家用到 ${last}。没开自动续费的话，请在那之前续上。`,
       `The account plan ends on ${date}, and ${covered}. If it doesn’t renew automatically, renew it before then.`) };
+}
+
+/** Priority on the seller's collapsed row, highest first. */
+export function sellingAttention(o: Offer, now: number, w: Words) {
+  const issues = [
+    hasOutage(o) && sellerCause(o.outageReason, null, w, String).label,
+    !!o.orderWaiting?.count && w("有订单等 Client 接上", "Orders awaiting Client"),
+    recentFailure(o, now) && w("订单没开通，已退款", "Failed order refunded"),
+    o.contentImpact && w("内容变了，影响买家", "Changes affect buyers"),
+    endingNotice(o, now, w, String)?.tone === "warn" && (o.ending?.kind === "share"
+      ? w("Share 快到期了，请延期", "Extend the Share soon")
+      : w("请确认账号已续费", "Check plan renewal")),
+    o.load?.advice?.kind === "full" && (o.capacity && o.load.account.soldDailyUsd > o.capacity.dailyUsd
+      ? w("已售超过估算，先别多卖", "Sold above capacity estimate")
+      : w("快到上限，先别多卖", "Near capacity")),
+    o.steady === false && o.uptimeMilli != null && w(`近 7 天可用 ${percent(o.uptimeMilli)}`, `7-day uptime ${percent(o.uptimeMilli)}`),
+  ];
+  const rank = issues.findIndex(Boolean);
+  if (rank < 0) return;
+  const count = issues.filter(Boolean).length;
+  return { rank, danger: rank === 0, text: issues[rank] + (count > 1 ? w(`等 ${count} 件`, ` +${count - 1}`) : "") };
 }
 
 /** Under the Share picker, when it ends within the 30 days a buyer may pay for. */
