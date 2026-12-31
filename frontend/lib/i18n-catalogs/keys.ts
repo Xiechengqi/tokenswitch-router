@@ -9192,4 +9192,8 @@ export type MessageKey =
   | "workspace.tool"
   | "workspace.trialStart"
   | "workspace.waitCall"
-  | "workspace.waiting";
+  | "workspace.waiting"
+  | "marketNotifications.kind.share_account_low"
+  | "marketNotifications.kind.share_account_used_up"
+  | "notificationCenter.kind.share_account_low"
+  | "notificationCenter.kind.share_account_used_up";

@@ -551,5 +551,7 @@ export default {
  "notificationCenter.todo.unavailable": "待处理清单加载失败，请刷新。",
  "notificationCenter.unavailable": "暂时无法获取通知，请重新加载。",
  "notificationCenter.view": "查看详情",
- "notificationCenter.viewListings": "查看挂售"
+ "notificationCenter.viewListings": "查看挂售",
+ "notificationCenter.kind.share_account_low": "上游账号额度可能撑不到重置",
+ "notificationCenter.kind.share_account_used_up": "上游账号额度已用完"
 } as const;

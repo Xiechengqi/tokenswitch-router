@@ -5310,6 +5310,8 @@ pub struct ShareView {
     /// For the Share's owner and Router admins only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subscription_usage: Vec<crate::subscription_usage::SubscriptionUsage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub account_forecasts: Vec<crate::subscription_usage::AccountForecast>,
     /// Active and renewing paid daily subscriptions, visible to the owner and admins.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub affected_buyers: Option<i64>,

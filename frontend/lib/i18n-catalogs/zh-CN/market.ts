@@ -663,5 +663,7 @@ export default {
  "walletQuick.available": "可用余额",
  "walletQuick.open": "平台余额：{amount}。打开余额操作",
  "walletQuick.title": "平台余额",
- "walletQuick.unavailable": "暂时无法读取余额。"
+ "walletQuick.unavailable": "暂时无法读取余额。",
+ "marketNotifications.kind.share_account_low": "上游账号额度可能撑不到重置",
+ "marketNotifications.kind.share_account_used_up": "上游账号额度已用完"
 } as const;

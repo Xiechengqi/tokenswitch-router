@@ -41,6 +41,11 @@ async fn share_account_identity_market_uses_current_owner_and_separates_etags() 
             .as_deref(),
         Some(account)
     );
+    assert!(
+        serde_json::json!(owner_catalog.listings[0])
+            .get("accountForecasts")
+            .is_none()
+    );
     let owner_response = private_etag_json(&HeaderMap::new(), &owner_catalog).unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(

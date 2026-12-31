@@ -115,6 +115,7 @@ const optional = [
   "renewal_upcoming_shortfall", "token_offer_changed", "token_listing_stopped", "token_listing_resumed",
   "token_source_expiring", "token_source_verified", "token_source_declined", "token_balance_low",
   "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_price_blocked", "token_price_up",
+  "share_account_low", "share_account_used_up",
 ].map((kind) => preference(kind));
 const mandatory = [
   "token_claim", "token_restricted", "token_released", "token_dismissed",
@@ -179,10 +180,10 @@ test("account failure has one external switch and recovery is bell-only in the o
   }
 });
 
-test("the nine groups contain all 52 switches once and keep locked rows separate", () => {
+test("the nine groups contain all 54 switches once and keep locked rows separate", () => {
   const { groups, always } = groupPreferences(all);
   assert.deepEqual(groups.map(({ id, items }) => [id, items.length]), [
-    ["outage", 9], ["sales", 6], ["usage", 4], ["balance", 6], ["subscriptions", 11],
+    ["outage", 9], ["sales", 6], ["usage", 6], ["balance", 6], ["subscriptions", 11],
     ["client", 3], ["token_price", 2], ["listing", 7], ["requests", 4],
   ]);
   const kinds = (items: Preference[]) => items.map((item) => item.eventKind).sort();
@@ -201,7 +202,7 @@ test("the account and Share expiry reminder is a bilingual sales switch", () => 
   assert.ok(renderPanel("en", [reminder]).includes("Account or Share ending within 3 days while buyers are still covered"));
 });
 
-test("waiting orders have a bilingual seller switch among the 52 optional notices", () => {
+test("waiting orders have a bilingual seller switch among the 54 optional notices", () => {
   const reminder = preference("share_daily_order_waiting");
   const { groups } = groupPreferences([reminder]);
   assert.equal(groups[0].id, "sales");
@@ -209,15 +210,15 @@ test("waiting orders have a bilingual seller switch among the 52 optional notice
   assert.deepEqual(groups[0].items, [reminder]);
   for (const locale of ["zh-CN", "en"] as const) {
     const html = renderPanel(locale, optional);
-    assert.equal(html.match(/role="switch"/g)?.length, 9 + 52);
+    assert.equal(html.match(/role="switch"/g)?.length, 9 + 54);
     assert.ok(html.includes(locale === "zh-CN" ? "有订单在等你恢复" : "Orders are waiting for your Share"));
   }
 });
 
-test("failed orders are one of 52 optional switches and belong to seller notices in both languages", () => {
+test("failed orders are one of 54 optional switches and belong to seller notices in both languages", () => {
   const reminder = preference("share_daily_order_failed");
   const { groups } = groupPreferences(optional);
-  assert.equal(groups.flatMap((g) => g.items).length, 52);
+  assert.equal(groups.flatMap((g) => g.items).length, 54);
   const sales = groups.find((g) => g.id === "sales")!;
   assert.equal(sales.bell, false);
   assert.ok(sales.items.some((item) => item.eventKind === reminder.eventKind));
@@ -289,7 +290,7 @@ test("both locales explain the two bell behaviors and show every preference unde
     const zh = locale === "zh-CN";
     const html = renderPanel(locale, all);
     assert.equal(html.match(/aria-expanded="false"/g)?.length, 10);
-    assert.equal(html.match(/role="switch"/g)?.length, 9 + 52);
+    assert.equal(html.match(/role="switch"/g)?.length, 9 + 54);
     for (const button of html.match(/<button[^>]*>.*?<\/button>/g) ?? []) {
       assert.doesNotMatch(button, /<input/);
       const id = button.match(/aria-controls="([^"]+)"/)?.[1];
@@ -345,7 +346,7 @@ test("group controls reflect mixed, all-on, all-off and saving states in both la
     assert.ok(extra.includes('id="market-notification-pref-future_notice"'));
     const saving = renderPanel(locale, optional, "token_price_up");
     const switches = saving.match(/<input\b[^>]*>/g) ?? [];
-    assert.equal(switches.length, 9 + 52);
+    assert.equal(switches.length, 9 + 54);
     for (const control of switches) assert.match(control, /aria-disabled="true"/);
     // A natively disabled control would lose keyboard focus in the middle of a save.
     assert.doesNotMatch(saving, / disabled=""/);

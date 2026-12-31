@@ -551,5 +551,7 @@ export default {
  "notificationCenter.todo.unavailable": "Couldn’t load your to-do list. Refresh to retry.",
  "notificationCenter.unavailable": "Notifications are temporarily unavailable. Try reloading.",
  "notificationCenter.view": "View details",
- "notificationCenter.viewListings": "View listings"
+ "notificationCenter.viewListings": "View listings",
+ "notificationCenter.kind.share_account_low": "Upstream account quota may run out before reset",
+ "notificationCenter.kind.share_account_used_up": "Upstream account quota used up"
 } as const;

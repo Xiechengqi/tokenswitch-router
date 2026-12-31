@@ -1114,3 +1114,25 @@ test("broken manual access payloads never leak contact data or throw in the bell
     }
   }
 });
+
+test("upstream quotas identify the affected Shares and link to the first one in both languages", () => {
+  for (const eventKind of ["share_account_low", "share_account_used_up"] as const) {
+    const low = eventKind === "share_account_low";
+    const notice = { ...item, eventKind, objectKind: "account_quota", payload: {
+      shares: [{ name: "Demo A", id: "demo-a" }, { name: "Demo B", id: "demo-b" }],
+      window: "seven_day", plan: "ChatGPT Pro 20x", usedPercent: low ? 65 : 100,
+      runsOutMs: low ? Date.now() + 86400000 : null, resetsAtMs: Date.now() + 4 * 86400000,
+    }};
+    assert.ok(MARKET_NOTIFICATION_KINDS.includes(eventKind));
+    assert.equal(notificationHref(notice), "/?focusKind=share&focusId=demo-a");
+    for (const locale of ["en", "zh-CN"] as const) {
+      const copy = localizedNotice(notice, locale);
+      assert.equal(copy?.title, messages[locale][`notificationCenter.kind.${eventKind}`]);
+      assert.match(copy?.summary || "", /ChatGPT Pro 20x · Demo A, Demo B/);
+      assert.match(copy?.summary || "", low ? /65%/ : /100%/);
+      assert.match(copy?.summary || "", locale === "en" ? /elsewhere/ : /别处/);
+      if (low) assert.match(copy?.summary || "", locale === "en" ? /earlier or later/ : /更早或更晚/);
+    }
+    assert.equal(localizedNotice({ ...notice, payload: {} }, "en"), null);
+  }
+});

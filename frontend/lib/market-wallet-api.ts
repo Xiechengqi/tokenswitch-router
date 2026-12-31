@@ -1064,6 +1064,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "client_lease_down", "client_lease_back", "client_lease_exit_free",
   "client_lease_changed", "client_lease_expiring", "client_price_increase", "client_price_changed",
   "client_ai_unreachable",
+  "share_account_low", "share_account_used_up",
 ] as const;
 
 export type MarketNotificationKind = (typeof MARKET_NOTIFICATION_KINDS)[number];

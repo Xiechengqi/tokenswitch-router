@@ -281,7 +281,7 @@ const ShareScroller = React.memo(function ShareScroller({
   shares: ShareView[];
   totalCount?: number;
   onOpenShare: (share: ShareView) => void;
-  onEditShare: (share: ShareView) => void;
+  onEditShare: (share: ShareView, focusLimits?: boolean) => void;
   onConnectShare: (share: ShareView) => void;
 }) {
   const { t } = useLocaleText();
@@ -356,7 +356,7 @@ function ClientCard({
   summaryShares?: ShareView[];
   onOpenClient: (client: DashboardClient) => void;
   onOpenShare: (share: ShareView) => void;
-  onEditShare: (share: ShareView) => void;
+  onEditShare: (share: ShareView, focusLimits?: boolean) => void;
   onConnectShare: (share: ShareView) => void;
   expanded: boolean;
   onToggleExpanded?: () => void;
@@ -625,7 +625,7 @@ export function ClientBoard({
   const { trackOperation } = useOperationVerification();
   const [selectedClientId, setSelectedClientId] = React.useState("");
   const [selectedShareId, setSelectedShareId] = React.useState("");
-  const [editingShare, setEditingShare] = React.useState<ShareView | null>(null);
+  const [editingShare, setEditingShare] = React.useState<{ share: ShareView; focusLimits?: boolean } | null>(null);
   const [connectShare, setConnectShare] = React.useState<{ shareId: string; image?: import("@/lib/share-onboarding").ImageTestIntent; test?: boolean } | null>(null);
   const [subdomainChangeTargetId, setSubdomainChangeTargetId] = React.useState("");
   const [logClientId, setLogClientId] = React.useState("");
@@ -1037,7 +1037,7 @@ export function ClientBoard({
       focus.clearFocus();
     }
   }, [focus, selectedShareId]);
-  const openEditShare = React.useCallback((share: ShareView) => setEditingShare(share), []);
+  const openEditShare = React.useCallback((share: ShareView, focusLimits?: boolean) => setEditingShare({ share, focusLimits }), []);
   const closeEditShare = React.useCallback(() => setEditingShare(null), []);
   const closeConnectDialog = React.useCallback((open: boolean) => { if (!open) setConnectShare(null); }, []);
   const handleSaved = React.useCallback(async ({ appliedSynchronously }: { appliedSynchronously: boolean }) => {
@@ -1095,8 +1095,7 @@ export function ClientBoard({
     [offlineOwnClients, subdomainChangeTarget],
   );
   const selectedShare = selectedShareId ? shareById.get(selectedShareId) || null : null;
-  const editingShareId = editingShare?.shareId || "";
-  const currentEditingShare = editingShareId ? shareById.get(editingShareId) || editingShare : null;
+  const currentEditingShare = editingShare && (shareById.get(editingShare.share.shareId) || editingShare.share);
   const policyClient = currentEditingShare?.installationId
     ? clientById.get(currentEditingShare.installationId)
     : undefined;
@@ -1685,6 +1684,7 @@ export function ClientBoard({
 
       {currentEditingShare && <ShareEditDialog
         share={currentEditingShare}
+        focusLimits={editingShare?.focusLimits}
         policyClient={policyEditorClient}
         onClose={closeEditShare}
         onSaved={handleSaved}

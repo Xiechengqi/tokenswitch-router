@@ -113,6 +113,8 @@ export const notificationCenterMessagesEn = {
   "notificationCenter.kind.client_shutdown_by_router_owner": "Client shut down by the Router owner",
   "notificationCenter.resolvedBadge": "Recovered",
   "clientMarket.currentRental.title": "Current rental",
+  "notificationCenter.kind.share_account_low": "Upstream account quota may run out before reset",
+  "notificationCenter.kind.share_account_used_up": "Upstream account quota used up",
 } as const;
 
 export const notificationCenterMessagesZh: Record<keyof typeof notificationCenterMessagesEn, string> = {
@@ -230,4 +232,6 @@ export const notificationCenterMessagesZh: Record<keyof typeof notificationCente
   "notificationCenter.kind.client_shutdown_by_router_owner": "Client 已被 Router 所有者关闭",
   "notificationCenter.resolvedBadge": "已恢复",
   "clientMarket.currentRental.title": "当前租用",
+  "notificationCenter.kind.share_account_low": "上游账号额度可能撑不到重置",
+  "notificationCenter.kind.share_account_used_up": "上游账号额度已用完",
 };
