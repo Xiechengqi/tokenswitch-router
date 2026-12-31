@@ -1,6 +1,47 @@
 import type { ClientMarketAllocationQuote, WalletLifecycle } from "./types";
 import type { MessageKey } from "./i18n";
+import { AI_SERVICES, aiResult, blockedAiServices, type ClientAiReach } from "./client-ai-reach";
 import { validPaidWalletQuoteFunding, validWalletQuoteFunding } from "./market-wallet-quote";
+
+export const RENTAL_ACCOUNTS = ["claude", "openai", "other", "none"] as const;
+export type RentalAccount = typeof RENTAL_ACCOUNTS[number];
+const accountKey = "tokenswitch.client-market.account";
+
+export function readRentalAccount() {
+  try {
+    const saved = window.localStorage.getItem(accountKey);
+    return RENTAL_ACCOUNTS.find(value => value === saved) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberRentalAccount(account: RentalAccount) {
+  try {
+    window.localStorage.setItem(accountKey, account);
+  } catch {
+    // Checkout still uses the choice in memory.
+  }
+}
+
+export function rentalAccountState({ account, selfRental, ack, reach, inCatalog }: {
+  account: RentalAccount | null;
+  selfRental: boolean;
+  ack: boolean;
+  reach?: ClientAiReach;
+  inCatalog: boolean;
+}) {
+  const ask = inCatalog && !selfRental;
+  const blocked = !ask ? undefined : AI_SERVICES.find(({ key }) =>
+    key === account && aiResult(reach, key).state === "blocked");
+  return {
+    ask,
+    blocked,
+    blockedServices: blockedAiServices(reach).filter(name => name !== blocked?.name),
+    canConfirm: selfRental || (ack && (!ask || account !== null)),
+    addAccount: ask && account !== null && account !== "none",
+  };
+}
 
 export type ClientDraft = {
   subdomain: string;

@@ -3,10 +3,75 @@ import test from "node:test";
 import { messages } from "@/lib/i18n-all";
 import { interpolate, type AppLocale, type MessageKey, type MessageValues } from "@/lib/i18n";
 import type { ClientLeaseChange } from "@/lib/client-lease-change";
+import { rentalAccountState } from "@/lib/client-checkout";
+import { clearRentalQuery, filterReachableClients, requestRentalLogin, ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
 import {clientMarketWorkspaceFromQuery,clientMarketTenantFromQuery,onlineShopSpecLine,
   onlineListingAvailability,onlineListingBuyerAction,onlineListingDirectlyRentable,onlineListingApprovable,onlineListingApprovalPending,onlineListingCatalogVisible,onlineListingInStock,onlineListingRentable,onlineStatusKey,preferredListingClient,
   aggregateOnlineShopCountries,shopContinentForCountry,SHOP_CONTINENTS,shopReliability,sellerStatusKey,
   sortShopListings,matchesShopQuery,endReasonKey,endReasonText,leaseChangeText} from "./host-utils";
+
+test("only confirmed blocks target the selected plan's service filter", () => {
+  const blocked = { state: "blocked", checkedAt: 10 } as const;
+  const unknown = { state: "unknown", checkedAt: null } as const;
+  const order = { inCatalog: true, ack: true, selfRental: false };
+  for (const account of ["claude", "openai"] as const) {
+    const other = account === "claude" ? "openai" : "claude";
+    const state = rentalAccountState({ ...order, account, reach: { [account]: blocked } });
+    assert.equal(state.blocked?.key, account);
+    assert.deepEqual(state.blockedServices, []);
+    assert.equal(state.canConfirm, true);
+    const query = new URLSearchParams("rent=1&focus=host&country=JP");
+    filterReachableClients(query, state.blocked!.key);
+    assert.equal(query.get(account), "1");
+    assert.equal(query.get("country"), "JP");
+    assert.equal(query.get("scope"), "all");
+    for (const key of [other, "focus", "rent"]) assert.equal(query.has(key), false);
+    for (const reach of [undefined, {}, { [account]: unknown, [other]: blocked }, { [account]: { state: "blocked" } }]) {
+      assert.equal(rentalAccountState({ ...order, account, reach }).blocked, undefined);
+    }
+  }
+  for (const account of [null, "none", "other"] as const) {
+    const state = rentalAccountState({ ...order, account, reach: { claude: blocked, openai: blocked } });
+    assert.equal(state.blocked, undefined);
+    assert.deepEqual(state.blockedServices, ["Claude", "OpenAI"]);
+  }
+});
+
+test("the guest rental link is written on this login only, consumed once, and never left after cancel", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const events = new EventTarget();
+  const params = new URLSearchParams("country=JP");
+  let opens = 0;
+  events.addEventListener(ROUTER_OPEN_LOGIN_EVENT, () => { opens++; });
+  const dialog = (open: boolean) => events.dispatchEvent(new CustomEvent("router-login-dialog-changed", { detail: { open } }));
+  const login = () => events.dispatchEvent(new CustomEvent("router-auth-changed", { detail: { accessToken: "signed-in" } }));
+  try {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: events });
+    requestRentalLogin("cancelled", change => change(params));
+    dialog(true);
+    dialog(false);
+    login();
+    assert.equal(params.toString(), "country=JP");
+
+    const id = "host/2&scope=mine";
+    requestRentalLogin(id, change => change(params));
+    dialog(true);
+    events.dispatchEvent(new CustomEvent("router-auth-changed", { detail: {} }));
+    assert.equal(params.has("rent"), false);
+    login();
+    dialog(false);
+    assert.equal(opens, 2);
+    assert.equal(new URLSearchParams(params.toString()).get("focus"), id);
+    assert.equal(params.get("rent"), "1");
+    assert.equal(params.get("scope"), "all");
+    clearRentalQuery(params);
+    login();
+    assert.equal(params.toString(), "country=JP&scope=all");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 test("seller and rental links select their workspace", () => {
   assert.equal(clientMarketWorkspaceFromQuery("selling", null), "selling");

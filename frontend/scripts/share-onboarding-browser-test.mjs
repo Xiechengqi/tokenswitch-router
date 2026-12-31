@@ -61,7 +61,7 @@ function Catalog() {
 }
 function Market() {
   const checkout = useShareSeatCheckout({onChanged:()=>{}});
-  return <><button onClick={()=>checkout.open({listing:{id:"l",shareId:"s1"},seat:{id:"seat"}})}>Start</button>{checkout.error}{checkout.dialog}</>;
+  return <><button onClick={()=>checkout.open({listing:{id:"l",shareId:"s1",appCapabilities:[]},seat:{id:"seat"}})}>Start</button>{checkout.error}{checkout.dialog}</>;
 }
 function Client() {
   const [selected,open] = React.useState(null);
@@ -246,7 +246,7 @@ try {
           ...(pricing === "free"
             ? { pricingModel: "free" }
             : { pricingModel: "prepaid_calendar_month", cyclePriceMinor: 100, currency: "USD" }),
-          service: { apps: [] },
+          service: { apps: [{ app: "codex", providerFamily: "official", modelMode: "passthrough", models: [] }] },
         },
       });
     if (path.endsWith("/rent")) {

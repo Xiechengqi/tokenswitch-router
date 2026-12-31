@@ -3,7 +3,7 @@
 import { PublicItemList } from "@/components/market/public-item-list";
 import * as React from "react";
 import Link from "next/link";
-import { Button, Drawer } from "@heroui/react";
+import { Button, Drawer, toast } from "@heroui/react";
 import { UserRound } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -19,8 +19,10 @@ import { clientDisplayName, type OnlineListing } from "@/lib/online-client-marke
 import { usePersistentState } from "@/lib/use-persistent-state";
 import { AI_SERVICES, hasAiReach, matchesAiReach } from "@/lib/client-ai-reach";
 import { ClientAiReachStatus } from "./client-ai-reach";
+import { RentalMarketLinks, type OpenMarkets } from "./rental-account";
 import {
   aggregateOnlineShopCountries,
+  clearRentalQuery,
   matchesShopQuery,
   onlineListingCatalogVisible,
   onlineListingInStock,
@@ -35,6 +37,7 @@ import {
   sortShopCountries,
   sortShopListings,
   type ShopSort,
+  type UpdateCatalogSearch,
 } from "./host-utils";
 import {
   ClientEgressLine,
@@ -65,6 +68,7 @@ function parseContinent(value: string | null | undefined): ShopContinent | undef
 export function ShopCatalog({
   refreshButton,
   reload,
+  markets,
   mine,
   listings,
   loaded,
@@ -81,7 +85,8 @@ export function ShopCatalog({
   refreshButton: React.ReactNode;
   /** Reloads the catalog from the server; the in-stock answer uses it. */
   reload: () => void;
-  mine?: { selected: boolean; count: number; interrupted?: boolean; select: () => void; leave: () => void; content: React.ReactNode };
+  markets: OpenMarkets;
+  mine?: { selected: boolean; count: number; empty: boolean; interrupted?: boolean; select: () => void; leave: () => void; content: React.ReactNode };
   listings: OnlineListing[];
   loaded: boolean;
   authenticated: boolean;
@@ -92,7 +97,7 @@ export function ShopCatalog({
   providerNotice?: React.ReactNode;
   focusId: string | null;
   searchParams: URLSearchParams;
-  updateSearch: (update: (params: URLSearchParams) => void) => void;
+  updateSearch: UpdateCatalogSearch;
 }) {
   const { t } = useLocaleText();
   const alerts = useMarketAlerts("client", { onAvailable: reload });
@@ -163,18 +168,19 @@ export function ShopCatalog({
   ) : null;
   React.useEffect(() => setPage(1), [continent, country, query, rentableOnly, serviceFilter, sort]);
   React.useEffect(() => setSelectedId(focusId), [focusId]);
-  // `rent=1` comes from an order that waited for balance: reopen that rental once.
-  const reopen = searchParams.get("rent") === "1" && authenticated && selected?.installationId === focusId ? selected : null;
+  // Sign-in and top-up both return to the same listing, without opening the drawer.
+  const reopen = searchParams.get("rent") === "1" && authenticated ? focusId : null;
+  const consumed = React.useRef<string | null>(null);
   React.useEffect(() => {
-    if (!reopen) return;
-    // The rental dialog alone: with `focus` left in, the details drawer opens over it.
-    updateSearch((params) => {
-      params.delete("rent");
-      params.delete("focus");
-    });
+    if (!reopen) { consumed.current = null; return; }
+    if (!loaded || consumed.current === reopen) return;
+    consumed.current = reopen;
+    const listing = listings.find(item => item.installationId === reopen && item.state === "listed");
+    updateSearch(clearRentalQuery);
     setSelectedId(null);
-    onRent(reopen);
-  }, [reopen]);
+    if (listing && onlineListingInStock(listing)) onRent(listing);
+    else toast.warning(t("clientRentals.rentUnavailable"));
+  }, [reopen, loaded, listings, updateSearch, onRent, t]);
 
   const selectCountry = (code: string) => {
     const next = parseCountry(code);
@@ -222,6 +228,12 @@ export function ShopCatalog({
     <div className="grid min-w-0 gap-4">
       {!authenticated && !mine?.selected && <PublicItemList names={shown.map(row => row.title?.trim() || row.label)} />}
       {!mine?.selected && providerNotice}
+      {(!mine || mine.empty) && (markets.token || markets.share) && (
+        <p className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm leading-5 text-slate-700">
+          <span>{t("clientMarket.shop.noAccount")}</span>
+          <RentalMarketLinks markets={markets} />
+        </p>
+      )}
       <ClientShopFilters
         refreshButton={
           <span className="flex items-center gap-2">
@@ -250,7 +262,7 @@ export function ShopCatalog({
         onSort={(next) => setBrowse((value) => ({ ...value, sort: next }))}
       />
       {mine?.selected ? mine.content : <>
-      {focusId && !selected ? <p role="status" className="text-sm text-muted-foreground">{t("clientMarket.shop.focusUnavailable")}</p> : null}
+      {focusId && !reopen && !selected ? <p role="status" className="text-sm text-muted-foreground">{t("clientMarket.shop.focusUnavailable")}</p> : null}
       {shown.length === 0 ? (
         <div className="grid justify-items-center gap-2 rounded-xl border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground">
           <p>
@@ -321,6 +333,7 @@ export function ShopCatalog({
       )}
       <ClientDetailDrawer
         listing={reopen ? null : selected}
+        shareOpen={markets.share}
         authenticated={authenticated}
         busy={busy}
         onClose={closeDetails}
@@ -336,12 +349,14 @@ export function ShopCatalog({
 
 function ClientDetailDrawer({
   listing,
+  shareOpen,
   authenticated,
   busy,
   onClose,
   onRent,
 }: {
   listing: OnlineListing | null;
+  shareOpen: boolean;
   authenticated: boolean;
   busy: boolean;
   onClose: () => void;
@@ -374,7 +389,8 @@ function ClientDetailDrawer({
             {listing ? (
               <div className="grid gap-6">
                 <p className="text-sm leading-6 text-muted-foreground">
-                  {t("workspace.setup")}<a className="block text-accent hover:underline" href="/share-market/">{t("workspace.direct")}</a>
+                  {t("workspace.setup")}
+                  {shareOpen && <a className="block text-accent hover:underline focus-visible:outline-offset-[-2px]" href="/share-market/">{t("workspace.direct")}</a>}
                 </p>
                 <section className={section}>
                   <div className="flex min-w-0 items-center gap-1">

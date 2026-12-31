@@ -2,6 +2,8 @@
 import { MaintenancePanel } from "@/components/market/maintenance";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { useRentedWorkspaces } from "./use-rented-workspaces";
+import { useClientConsole } from "../client-console";
+import { workspaceStep, workspaceWindow } from "@/lib/client-workspace";
 import type { ClientRentalSummary } from "@/lib/client-rentals";
 import { ClientRentalHistory } from "./rental-records";
 import { RentedWorkspaces, useWorkspaceConnect } from "./my-rentals";
@@ -36,6 +38,7 @@ import { lazyModule } from "@/components/common/lazy-module";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { useCatalogMinePreference, useMarketTabPreference } from "@/lib/use-market-tab-preference";
 import { useClientCheckout } from "./client-checkout";
+import { useOpenMarkets } from "./rental-account";
 import { clientMarketWorkspaceFromQuery, type ClientMarketWorkspace } from "./host-utils";
 import type { ClientRentalAuditPanel as ClientRentalAuditPanelComponent } from "./rental-audit-panel";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
@@ -66,9 +69,8 @@ function ClientMarketHeader({ authed, hideSignIn, canManage, view, show }: {
   const { t } = useLocaleText();
   const w = useWords();
   const page = publicPages["/client-market/"];
-  const about = w(page.zhDescription, page.description);
   const intro = {
-    catalog: authed ? w("按地区和配置挑一台在线 Client，接入自己的 AI 订阅。", "Pick an online Client by region and hardware, then connect your own AI subscriptions.") : about,
+    catalog: w(page.zhDescription, page.description),
     selling: w("把闲置的在线 Client 租给别人，价格自己定。", "Rent your idle online Clients to others at your own price."),
     manage: w("每一笔租用的状态、资金和争议。", "The status, money and disputes of every rental."),
   };
@@ -275,8 +277,18 @@ function OnlineMarketView({
     ? params.get("scope") === "mine"
     : !explicitBrowse && rememberedMine);
   const [recent, setRecent] = React.useState("");
+  const addAccountFor = React.useRef("");
+  const { openConsole } = useClientConsole();
   const rentals = useRentedWorkspaces(authenticated && view === "catalog", mine, noClients, reloadVersion);
-  const recentState = rentals.rows.find(row => row.leaseId === recent)?.state;
+  const recentLease = rentals.rows.find(row => row.leaseId === recent);
+  const recentState = recentLease?.state;
+  React.useEffect(() => {
+    if (!mine || !recent) addAccountFor.current = "";
+    if (!recentLease || addAccountFor.current !== recentLease.leaseId ||
+        workspaceStep(recentLease, !!recentLease.consoleUnreachable) !== "add") return;
+    addAccountFor.current = "";
+    openConsole(workspaceWindow(recentLease, true));
+  }, [mine, recent, recentLease, openConsole]);
   React.useEffect(() => {
     if (!recent || recentState === "starting") return;
     const timer = setTimeout(() => setRecent(""), 8000);
@@ -306,9 +318,11 @@ function OnlineMarketView({
     });
     reload();
   };
+  const markets = useOpenMarkets(view === "catalog");
   const checkout = useClientCheckout({
     listings: available,
     authenticated,
+    catalog: { markets, updateSearch, onAddAccount: id => { addAccountFor.current = id; } },
     onReceipt: (id, state) => {
       toast.success(t(state === "starting" ? "clientMarket.mine.orderOpening" : "clientMarket.mine.ordered"));
       setRecent(id);
@@ -365,8 +379,10 @@ function OnlineMarketView({
           <ShopCatalog
             refreshButton={<CatalogRefreshButton busy={loadingView === view} onRefresh={reload} />}
             reload={reload}
+            markets={markets}
             mine={authenticated ? {
               selected: mine, count: currentRows.length + missing.length, select: showMine,
+              empty: !recent && !rentals.loading && !rentals.failed && !currentRows.length && !missing.length && (!mine || !!index),
               interrupted: currentRows.some(row => row.outage?.startedAt != null),
               leave: () => selectCatalogScope(false),
               content: <>

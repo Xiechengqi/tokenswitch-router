@@ -118,6 +118,14 @@ function DashboardNav({ active, authed }: { active: DashboardShellActive; authed
 
 const MENU_HEADER = "px-2 pb-1 pt-2 text-xs font-semibold uppercase tracking-wide text-slate-500";
 
+function AvatarInitial({ email }: { email: string }) {
+  return (
+    <span className="grid size-8 place-items-center rounded-full bg-slate-100 text-sm font-semibold text-slate-600 ring-1 ring-inset ring-slate-200" aria-hidden>
+      {email.trim()[0]?.toUpperCase()}
+    </span>
+  );
+}
+
 /**
  * Avatar menu: the account sections, then preferences, administration and
  * sign-out. It replaces the account tab, so the top bar keeps only what is
@@ -145,7 +153,6 @@ function AccountMenu({
   const accounts = controls.list.accounts;
   const current = accounts.find(account => account.active && account.id === session?.user?.id);
   const others = accounts.filter(account => account !== current);
-  const initial = (email.trim()[0] || "?").toUpperCase();
   const pendingLabel = pendingAccessRequests > 0 ? t("nav.userMenuPending", { count: pendingAccessRequests }) : "";
   const openAdmin = (path: string) => window.open(path, "_blank", "noopener,noreferrer");
   const currencyTitle = fxRateFresh ? t("common.currencyRate", { rate: fxRateLabel }) : t("common.currencyUnavailable");
@@ -157,9 +164,7 @@ function AccountMenu({
         isDisabled={disabled || controls.busy}
         className="relative inline-flex size-11 shrink-0 items-center justify-center rounded-full outline-none transition-colors hover:bg-slate-100 active:bg-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
-        <span className="grid size-8 place-items-center rounded-full bg-slate-100 text-sm font-semibold text-slate-600 ring-1 ring-inset ring-slate-200" aria-hidden>
-          {initial}
-        </span>
+        <AvatarInitial email={email || "?"} />
         {pendingAccessRequests > 0 ? (
           <span className="absolute right-1.5 top-1.5 size-2.5 rounded-full bg-rose-500 ring-2 ring-background" aria-hidden />
         ) : null}
@@ -323,7 +328,7 @@ function AccountMenu({
 
 function Topbar({ active }: { active: DashboardShellActive }) {
   const headerRef = useBarHeight("--app-header-h");
-  const { session, loading, passwordSettingsOpen } = useAuth();
+  const { session, loading, pendingEmail, passwordSettingsOpen } = useAuth();
   const { t } = useLocaleText();
   const controls = useBrowserAccounts(!loading);
   const [accountsOpen, setAccountsOpen] = React.useState<"choose" | "all" | null>(null);
@@ -444,6 +449,10 @@ function Topbar({ active }: { active: DashboardShellActive }) {
             <NavbarWalletBalance />
             {authed ? (
               <AccountMenu controls={controls} signIn={signIn} manage={manage} email={displayEmail} disabled={loading} pendingAccessRequests={pendingAccessRequests} />
+            ) : pendingEmail !== null ? (
+              pendingEmail && <span className="grid size-11 shrink-0 place-items-center" role="status" aria-label={t("common.loading")}>
+                <AvatarInitial email={pendingEmail} />
+              </span>
             ) : (
               <>
                 <LanguageToggle />

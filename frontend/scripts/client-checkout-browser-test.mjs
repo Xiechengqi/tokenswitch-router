@@ -132,6 +132,10 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       }
       let body = {};
       if (path === "/v1/ui/context") body = { mode: "router" };
+      else if (path === "/v1/market-guide") body = {
+        token: { open: true, models: 0, lowestPpm: null }, share: { open: true, offers: 0, from30: null },
+        client: null, families: [],
+      };
       else if (path.endsWith("/seller-summary")) body = {canSell, ownedClients: Number(canSell), listed: 0, rented: 0, history: 0};
       else if (path === "/v1/share-market/listings") body = {listings: []};
       else if (path.endsWith("/client-rental-contexts")) body = {items: [], nextCursor: null};
@@ -147,6 +151,10 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
         const { installationId } = req.postDataJSON();
         assert.ok(leases.some(l => l.leaseId === installationId && l.state === "active"));
         body = { origin: "https://rent-" + installationId + ".example.test", ticket: "a".repeat(48) };
+      }
+      else if (path === "/v1/auth/password/login") {
+        authenticated = true;
+        body = { user: { id: "buyer", email: "buyer@example.com" }, accessToken: "test", expiresAt: "2099-01-01T00:00:00Z" };
       }
       else if (path === "/v1/auth/session/me")
         body = {
@@ -245,6 +253,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
             installationId: listing.installationId,
             alias: "rent-" + id,
             state: id === "lease-0" ? "starting" : "active",
+            setup: id === "lease-1" ? { account: false, pending: false, connected: false, called: false } : undefined,
             expiresAt: Math.floor(Date.now() / 1000) + 86400,
             clientUrl: "https://rent-" + id + ".example.test",
             activatedAt: Math.floor(Date.now() / 1000),
@@ -304,6 +313,18 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     }
     await supply.getByRole("button", { name: "Rent", exact: true }).click();
     const checkout = page.getByRole("dialog");
+    const consent = checkout.getByRole("checkbox", { name: /seller can read/ });
+    await consent.check();
+    const startTrial = checkout.getByRole("button", { name: "Start trial" });
+    assert.equal(await startTrial.isDisabled(), true);
+    await checkout.getByText("Choose one first.").waitFor();
+    await checkout.getByRole("radio", { name: "None yet" }).check();
+    await checkout.getByRole("link", { name: /Token Market/ }).waitFor();
+    await checkout.getByRole("link", { name: /Share Market/ }).waitFor();
+    assert.equal(await startTrial.isEnabled(), true);
+    const plan = checkout.getByRole("radio", { name: "Claude plan" });
+    await plan.check();
+    await consent.uncheck();
     // A trial defaults to trial only: no balance, no renewal switch.
     await checkout.getByText(/8 min 18 sec/).first().waitFor();
     assert.equal(await checkout.getByRole("checkbox", { name: /renew/i }).count(), 0);
@@ -325,6 +346,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.equal(commits.length, 0);
     await checkout.getByRole("button", { name: "Cover shortfall" }).click();
     await checkout.getByText(/Add .* to continue/).waitFor();
+    assert.equal(await plan.count(), 0);
     available = "86400000";
     await page.evaluate(() =>
       window.dispatchEvent(new CustomEvent("router-market-balance-changed", { detail: "buyer" })),
@@ -332,15 +354,18 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     const confirm = checkout.getByRole("button", { name: "Confirm rental" });
     const ack = checkout.getByRole("checkbox", { name: /seller can read/ });
     await ack.check();
+    assert.equal(await plan.isChecked(), true);
     rejectNextQuote = true;
     await confirm.click();
     await checkout.getByText(/quote has been updated/i).waitFor();
+    assert.equal(await plan.isChecked(), true);
     assert.equal(await ack.isChecked(), false);
     assert.equal(leases.length, 0);
     await ack.check();
     loseNextReply = true;
     await confirm.click();
     await checkout.getByText(/order receipt has not arrived/i).waitFor();
+    assert.equal(await plan.count(), 0);
     await page.clock.setFixedTime(new Date(Date.now() + 180000));
     await page.reload();
     await page
@@ -360,6 +385,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       throw cause;
     }
     assert.equal(leases.length, 1);
+    assert.equal(await page.getByText("Don’t have an account?", { exact: true }).count(), 0);
     assert.equal(commits.at(-1).path, commits.at(-2).path);
     assert.notEqual(commits.at(-1).path, commits[0].path);
     assert.equal(commits.at(-1).input.afterTrial, "continue");
@@ -449,10 +475,12 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.equal(await checkout.getByRole("button", { name: "确认免费租用" }).count(), 0);
     await refreshQuote.click();
     await checkout.getByRole("button", { name: "确认免费租用" }).waitFor();
+    assert.equal(await checkout.getByRole("radio", { name: "Claude 订阅" }).isChecked(), true);
     await checkout.getByRole("checkbox", { name: /读取这台机器上的数据/ }).check();
     await checkout.getByRole("button", { name: "确认免费租用" }).click();
     await checkout.waitFor({ state: "hidden" });
     await page.locator('#my-client-lease-1').waitFor();
+    await page.locator('[data-workspace-login="ready"] iframe[src*="add=1"]').waitFor();
     leases[1].releasedAt = 1;
     listing.cyclePriceMinor = 4200;
     listing.freeDays = null;
@@ -468,6 +496,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     await page.setViewportSize({ width: 375, height: 720 });
     await supply.getByRole("button", { name: "租用", exact: true }).click();
     await checkout.getByText(/由你的工作区独占/).waitFor();
+    assert.equal(await checkout.getByRole("radio").count(), 0);
     assert.equal(await checkout.getByRole("checkbox").count(), 0);
     assert.equal(await checkout.getByText(/42\.00|钱包/).count(), 0);
     if (captureScreenshots) await checkout.screenshot({ path: artifacts + "/self-checkout-mobile.png" });
@@ -592,6 +621,52 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       assert.equal(await page.getByRole("tab", { name: "Shop", exact: true }).count(), 1);
     }
     console.log("PASS market tabs, filter-row refresh and guest layouts");
+    hideWorkspaces = true;
+    listing.aiReach = { claude: { state: "blocked", checkedAt: Math.floor(Date.now() / 1000) } };
+    const browse = baseUrl + "/client-market/?testLocale=en&scope=all";
+    const guestRent = { name: "Sign in to rent", exact: true };
+    const login = page.getByRole("dialog", { name: "Sign in", exact: true });
+    for (const drawer of [false, true]) {
+      authenticated = false;
+      await page.setViewportSize({ width: drawer ? 1360 : 360, height: 800 });
+      await page.goto(browse);
+      await page.getByText(/in your chosen region.*your own Claude/).waitFor();
+      await page.getByRole("link", { name: "Pay as you go on Token Market" }).waitFor();
+      if (!drawer) {
+        await supply.getByRole("button", guestRent).click();
+        await login.waitFor();
+        await page.keyboard.press("Escape");
+        await login.waitFor({ state: "hidden" });
+        await page.reload();
+        await supply.waitFor();
+        assert.equal(await checkout.count(), 0);
+      } else {
+        await supply.getByRole("button", { name: listing.label }).click();
+      }
+      await (drawer ? checkout : supply).getByRole("button", guestRent).click();
+      await login.getByRole("button", { name: "Password", exact: true }).click();
+      await login.locator('input[type="email"]').fill("buyer@example.com");
+      await login.locator('input[autocomplete="current-password"]').fill("test-password");
+      await login.locator('button[type="submit"]').click();
+      await login.waitFor({ state: "hidden" });
+      await checkout.getByText("Which account will you add?").waitFor();
+      await checkout.getByRole("heading", { name: listing.label }).waitFor();
+      for (const name of ["rent", "focus"]) assert.equal(new URL(page.url()).searchParams.has(name), false);
+      await plan.check();
+      await checkout.getByRole("button", { name: "Show machines that can connect" }).click();
+      await checkout.waitFor({ state: "hidden" });
+      assert.equal(new URL(page.url()).searchParams.get("claude"), "1");
+    }
+    listing.buyerAction = "request_access";
+    await page.evaluate(() => localStorage.removeItem("tokenswitch.client-market.account"));
+    await page.goto(browse);
+    await supply.getByRole("button", { name: "Request rental" }).click();
+    await checkout.getByText(/Once approved, you can try it free for 72 hr/).waitFor();
+    assert.equal(await checkout.locator('input[type="radio"]:checked').count(), 0);
+    const request = page.waitForRequest(req => req.url().endsWith("/v1/market-access/requests") && req.method() === "POST");
+    await checkout.getByRole("button", { name: "Request access" }).click();
+    assert.deepEqual((await request).postDataJSON(), { targetKind: "client_host", targetId: listing.installationId });
+    await checkout.waitFor({ state: "hidden" });
     assert.equal(retiredMoneyRequests, 0);
     console.log(
       "PASS checkout in both languages, renewal terms, in-place funding, expiry, retry and receipt focus",
