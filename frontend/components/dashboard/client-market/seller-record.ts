@@ -49,7 +49,7 @@ export function reclaimComingText(
   locale: string,
   t: Translate,
 ) {
-  if (!lease.reclaimCompensation || !lease.reclaimEffectiveAt || !paidThrough || lease.reclaimEffectiveAt >= paidThrough) return "";
+  if (lease.reclaimReason === "idle" || !lease.reclaimCompensation || !lease.reclaimEffectiveAt || !paidThrough || lease.reclaimEffectiveAt >= paidThrough) return "";
   if (lease.reclaimReason === "tenant_violation") return t("clientMarket.mine.reclaimViolation");
   const { payableUnits } = lease.reclaimCompensation;
   return payableUnits === "0" ? "" : t("clientMarket.mine.reclaimPay", { amount: formatWalletUnits(payableUnits, "$", locale) });

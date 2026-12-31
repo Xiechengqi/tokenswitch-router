@@ -25,6 +25,7 @@ pub(crate) mod ai_reach;
 pub(crate) mod changes;
 mod entry;
 pub(crate) mod expiry;
+pub(crate) mod idle;
 pub(crate) mod lifecycle;
 pub(crate) mod moves;
 pub(crate) mod outage;
@@ -113,6 +114,7 @@ pub fn router() -> Router<ServerState> {
             "/v1/client-market/online/seller-inventory",
             get(seller_inventory),
         )
+        .route("/v1/client-market/online/leases/:id/keep", post(idle::keep))
         .route(
             "/v1/client-market/online/leases/:id/onboarding",
             post(onboarding),
@@ -185,6 +187,9 @@ struct Grant {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClientStatus {
+    move_accounts: Option<usize>,
+    move_providers: Option<usize>,
+    move_shares: Option<usize>,
     #[serde(default)]
     exclusive_management: bool,
     #[serde(default)]
@@ -430,6 +435,7 @@ struct Offer {
     trial_hours: u32,
     #[serde(default)]
     title: Option<String>,
+    idle_release: Option<bool>,
     acknowledged: bool,
 }
 
@@ -838,12 +844,12 @@ async fn list(
     {
         let c = s.store.conn.lock().await;
         let tx = listing_provider_transaction(&c, &id, &a, v.cycle_price_minor > 0)?;
-        let changed=tx.execute("INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,cycle_price_minor,free_days,trial_hours,title,updated_at,challenge,challenge_until)
-            VALUES(?1,?2,lower(?3),'locking',1,1,?4,?5,?6,?8,unixepoch(),?7,unixepoch()+30)
+        let changed=tx.execute("INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,cycle_price_minor,free_days,trial_hours,title,updated_at,challenge,challenge_until,idle_release)
+            VALUES(?1,?2,lower(?3),'locking',1,1,?4,?5,?6,?8,unixepoch(),?7,unixepoch()+30,?9)
             ON CONFLICT(installation_id) DO UPDATE SET state='locking',revision=revision+1,sequence=sequence+1,seller_id=excluded.seller_id,owner_email=excluded.owner_email,
-            cycle_price_minor=excluded.cycle_price_minor,free_days=excluded.free_days,trial_hours=excluded.trial_hours,title=excluded.title,paused_at=NULL,challenge=excluded.challenge,challenge_until=excluded.challenge_until,egress_ip=NULL,country_code=NULL,check_json=NULL,healthy=0,egress_checked_at=NULL,unlist_pending=0,unlisted_at=NULL
+            cycle_price_minor=excluded.cycle_price_minor,free_days=excluded.free_days,trial_hours=excluded.trial_hours,title=excluded.title,idle_release=excluded.idle_release,paused_at=NULL,challenge=excluded.challenge,challenge_until=excluded.challenge_until,egress_ip=NULL,country_code=NULL,check_json=NULL,healthy=0,egress_checked_at=NULL,unlist_pending=0,unlisted_at=NULL
             WHERE state='unlisted' OR (state='locking' AND challenge_until<unixepoch() AND check_json IS NULL)",
-            params![id,a.user_id,a.email,v.cycle_price_minor,v.free_days,v.trial_hours,challenge,title]).market()?;
+            params![id,a.user_id,a.email,v.cycle_price_minor,v.free_days,v.trial_hours,challenge,title,v.idle_release.unwrap_or(true)]).market()?;
         if changed != 1 {
             return Err(ListingBlocker::AlreadyListed.error());
         }
@@ -995,6 +1001,7 @@ struct Terms {
     seller: String,
     revision: i64,
     listing_price: i64,
+    idle_release: bool,
     self_rental: bool,
     price: i64,
     days: Option<u32>,
@@ -1046,13 +1053,13 @@ fn buyable(
     a: &AuthSession,
     revision: i64,
 ) -> Result<Terms, AppError> {
-    let (seller, listing_price, days, trial, owner_capable): (String, i64, Option<u32>, i64, bool) =
+    let (seller, listing_price, days, trial, owner_capable, idle_release): (String, i64, Option<u32>, i64, bool, bool) =
         tx.query_row(
-            "SELECT seller_id,cycle_price_minor,free_days,trial_hours*3600,owner_rental
+            "SELECT seller_id,cycle_price_minor,free_days,trial_hours*3600,owner_rental,idle_release
                FROM online_client_supply
               WHERE installation_id=?1 AND revision=?2 AND availability='available'",
             params![id, revision],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()
         .market()?
@@ -1063,6 +1070,7 @@ fn buyable(
         revision,
         listing_price,
         self_rental,
+        idle_release: !self_rental && listing_price == 0 && idle_release,
         price: if self_rental { 0 } else { listing_price },
         days: if self_rental { None } else { days },
         free_seconds_remaining: None,
@@ -1158,7 +1166,7 @@ fn create_quote(
     let projection = json!({
         "managementVersion":2, "revision": terms.revision, "listingPriceMinor": terms.listing_price, "selfRental": terms.self_rental,
         "cyclePriceMinor": terms.price, "trialSeconds": trial_seconds,
-        "freeDays": terms.days, "freeSecondsRemaining": terms.free_seconds_remaining,
+        "idleRelease": terms.idle_release, "freeDays": terms.days, "freeSecondsRemaining": terms.free_seconds_remaining,
         "autoRenew": auto_renew, "currency": "USD",
         "healthPolicy": "utc_hour_10_of_12_v1", "terminationPolicy": termination,
         "hostLabel": terms.host_label,
@@ -1168,8 +1176,8 @@ fn create_quote(
     tx.execute(
         "INSERT INTO online_client_quotes
             (id, installation_id, buyer_id, revision, cycle_price_minor, free_days, trial_epoch,
-             projection_json, expires_at, auto_renew)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+             projection_json, expires_at, auto_renew, idle_release)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![
             quote_id,
             installation,
@@ -1180,7 +1188,8 @@ fn create_quote(
             trial_epoch,
             projection.to_string(),
             expires_at,
-            auto_renew
+            auto_renew,
+            terms.idle_release
         ],
     )
     .market()?;
@@ -1238,17 +1247,17 @@ fn commit_quote(
     if let Some(v) = replay {
         return Ok(v);
     }
-    let (id, rev, auto, trial_epoch, trial, price, days, self_rental, listing_price, host_label, free_seconds_remaining) = tx
+    let (id, rev, auto, trial_epoch, trial, price, days, self_rental, listing_price, host_label, free_seconds_remaining, idle_release) = tx
         .query_row(
             "SELECT installation_id, revision, auto_renew, trial_epoch, json_extract(projection_json,'$.trialSeconds'),
                     cycle_price_minor, free_days, coalesce(json_extract(projection_json,'$.selfRental'),0),
                     coalesce(json_extract(projection_json,'$.listingPriceMinor'),cycle_price_minor),
-                    json_extract(projection_json,'$.hostLabel'), json_extract(projection_json,'$.freeSecondsRemaining')
+                    json_extract(projection_json,'$.hostLabel'), json_extract(projection_json,'$.freeSecondsRemaining'),idle_release
                FROM online_client_quotes WHERE id=?1 AND buyer_id=?2 AND expires_at>unixepoch() AND json_extract(projection_json,'$.managementVersion')=2",
             params![q, a.user_id],
             |r| Ok((r.get::<_,String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_,i64>(4)?,
                 r.get::<_,i64>(5)?, r.get::<_,Option<u32>>(6)?, r.get::<_,bool>(7)?, r.get::<_,i64>(8)?,
-                r.get::<_,Option<String>>(9)?, r.get::<_,Option<i64>>(10)?)),
+                r.get::<_,Option<String>>(9)?, r.get::<_,Option<i64>>(10)?, r.get::<_,bool>(11)?)),
         )
         .optional()
         .market()?
@@ -1262,12 +1271,14 @@ fn commit_quote(
         self_rental,
         listing_price,
         host_label.as_deref(),
+        idle_release,
     ) != (
         t.price,
         t.days,
         t.self_rental,
         t.listing_price,
         t.host_label.as_deref(),
+        t.idle_release,
     ) || free_seconds_remaining.is_some() && free_seconds_remaining != t.free_seconds_remaining
     {
         return Err(conflict("Client offer changed"));
@@ -1377,7 +1388,7 @@ async fn end(
     let tx = c.transaction().market()?;
     let (installation, state, reclaiming, seller): (String, String, bool, String) = tx
         .query_row(
-            "SELECT installation_id,state,reclaim_effective_at IS NOT NULL AND reclaim_cancelled_at IS NULL,seller_id
+            "SELECT installation_id,state,reclaim_effective_at IS NOT NULL AND reclaim_cancelled_at IS NULL AND reclaim_reason IS NOT 'idle',seller_id
                FROM online_client_leases WHERE id=?1 AND buyer_id=?2",
             params![id, a.user_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1734,7 +1745,7 @@ async fn listings_value(
                 l.country_code, l.egress_ip, l.check_json, l.probe_healthy, l.observed_at, l.seller_id IS ?1,
                 l.occupied, t.subdomain, coalesce(i.last_seen_ip!=l.egress_ip,0), mp.id,
                 l.probe_error, o.delivery_attempts, i.created_at, l.availability, l.exclusive_management, l.owner_rental,
-                l.title, l.owner_email, l.seller_id
+                l.title, l.owner_email, l.seller_id,l.idle_release
          FROM online_client_supply l
          JOIN installations i ON i.id=l.installation_id
          JOIN installation_client_tunnels t ON t.installation_id=l.installation_id
@@ -1770,7 +1781,7 @@ async fn listings_value(
         };
         let mut item = json!({
             "installationId": offer.id, "revision": r.get::<_, i64>(1)?, "state": r.get::<_, String>(2)?,
-            "cyclePriceMinor": offer.price, "freeDays": offer.free_days,
+            "idleRelease": r.get::<_,bool>(25)?, "cyclePriceMinor": offer.price, "freeDays": offer.free_days,
             "trialHours": r.get::<_, i64>(5)?, "country": r.get::<_, Option<String>>(6)?,
             "egressIp": crate::store::visible_host_ip(r.get(7)?, owned), "egressDiffers": r.get::<_, bool>(14)?,
             "aiReach": ai_reach::public(&check["aiReach"], now),
@@ -1958,6 +1969,8 @@ impl LeaseTerm {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SellerItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle: Option<idle::View>,
     #[serde(flatten)]
     prices: Option<price_changes::PriceView>,
     id: String,
@@ -2159,6 +2172,7 @@ fn seller_items(
             ],
             |row| {
                 Ok(SellerItem {
+                    idle: None,
                     prices: None,
                     id: row.get(0)?,
                     share_use: None,
@@ -2205,6 +2219,13 @@ fn seller_items(
             item.share_use = client_share_use(conn, &item.id)?;
         }
         if item.state == "active" {
+            if item.cycle_price_minor == 0 && item.reclaimable {
+                item.idle = idle::view_tx(conn, &item.id, stamp());
+                if item.idle.as_ref().is_some_and(|v| v.used_since_notice) {
+                    item.reclaim_effective_at = None;
+                    item.reclaim_mode = None;
+                }
+            }
             item.prices = price_changes::view_tx(conn, &item.id)?;
             if item
                 .prices
@@ -2291,18 +2312,22 @@ fn record_onboarding(c: &Connection, buyer: &str, id: &str, event: &str) -> Resu
     if !matches!(event, "ready" | "provider" | "load_failed" | "connected") {
         return Err(conflict("unknown workspace milestone"));
     }
-    c.execute(
+    let accepted = c.execute(
         &format!(
-            "INSERT OR IGNORE INTO client_rental_onboarding(lease_id,event,occurred_at)
+            "INSERT INTO client_rental_onboarding(lease_id,event,occurred_at)
             SELECT r.id,?3,unixepoch() FROM online_client_leases r
             JOIN online_client_listings l USING(installation_id)
             JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
             WHERE r.id=?1 AND r.buyer_id=?2 AND {WORKSPACE_ACCESS}
-              AND (?3!='connected' OR EXISTS(SELECT 1 FROM online_client_share_bindings WHERE lease_id=r.id))"
+              AND (?3!='connected' OR EXISTS(SELECT 1 FROM online_client_share_bindings WHERE lease_id=r.id))
+            ON CONFLICT(lease_id,event) DO UPDATE SET occurred_at=occurred_at"
         ),
         params![id, buyer, event],
     )
     .market()?;
+    if accepted == 1 && event != "load_failed" {
+        idle::touch_tx(c, id, buyer, stamp())?;
+    }
     Ok(())
 }
 
@@ -2314,7 +2339,9 @@ async fn onboarding(
 ) -> Reply {
     let a = actor(&s, &h).await?;
     let c = s.store.conn.lock().await;
-    record_onboarding(&c, &a.user_id, &id, &input.event)?;
+    let tx = c.transaction().market()?;
+    record_onboarding(&tx, &a.user_id, &id, &input.event)?;
+    tx.commit().market()?;
     Ok(Json(json!({})))
 }
 
@@ -2329,7 +2356,7 @@ async fn mine(
     Ok(Json(json!({ "leases": leases })))
 }
 
-pub(crate) const INTERNAL_EVENT_KINDS: &str = "'probe_skipped','entry_down'";
+pub(crate) const INTERNAL_EVENT_KINDS: &str = "'probe_skipped','entry_down','idle_share_seen'";
 
 fn buyer_leases(
     c: &Connection,
@@ -2375,7 +2402,8 @@ fn buyer_leases(
         EXISTS(SELECT 1 FROM client_rental_onboarding WHERE lease_id=r.id AND event='provider'),
         CASE WHEN r.buyer_id!=r.seller_id AND (
           (r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL)
-          OR coalesce(r.cutoff_at,r.released_at)>=?5) THEN r.seller_id END
+          OR coalesce(r.cutoff_at,r.released_at)>=?5) THEN r.seller_id END,
+        (SELECT t.reason FROM client_market_terminations t WHERE t.installation_id=r.id AND t.reason IN ('idle','unused')),r.idle_days
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         LEFT JOIN client_rental_onboarding called ON called.lease_id=r.id AND called.event='called'
@@ -2422,6 +2450,10 @@ fn buyer_leases(
                 "endingAt": r.get::<_,Option<i64>>(38)?,
                 "activationDeadline": r.get::<_, i64>(13)? + 600,
             });
+            if let Some(reason)=r.get::<_,Option<String>>(45)? {
+                lease["endReason"]=json!(reason);
+                lease["idleDays"]=json!(r.get::<_,Option<i64>>(46)?);
+            }
             if let Some(called) = r.get::<_,Option<bool>>(39)? {
                 if called && !r.get::<_,bool>(40)? {
                     first_calls.push(r.get::<_,String>(0)?);
@@ -2492,6 +2524,9 @@ fn buyer_leases(
             )?);
             row["outage"] = json!(status);
             price_changes::attach_tx(c, &lease, row)?;
+            if row["cyclePriceMinor"] == 0 {
+                idle::attach_tx(c, &lease, now, row);
+            }
         }
     }
     Ok(rows)

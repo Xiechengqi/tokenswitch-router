@@ -365,3 +365,4 @@ separate and is not versioned here.
 | 0233 | `0233_usage_burn.sql` | Reported cost, supported cost and their ratio for each usage comparison, without backfill. / 用量对比新增按官方价折算的上报金额、合理金额和两者的倍数；仅加列，不补历史。 |
 | 0234 | `0234_client_reclaim_compensation.sql` | What a seller owes for taking a Client back inside a paid period, for quotes made from now on. / 记录卖家在付费周期内提前收回 Client 时应付的补偿，只对之后的新报价生效。 |
 | 0235 | `0235_token_market_trials.sql` | Record seller consent, the site switch and trial prices. Verify zero wallet movement and exclude trials from financial totals. / 保存卖家试用许可、站长总开关和试用原价。核对试用单没有资金变动，财务汇总排除试用。 |
+| 0236 | `0236_client_idle_release.sql` | Freeze idle release in new free Client quotes and track workspace use. / 免费 Client 挂售默认开启闲置收回。新报价记录开关，租约记录最近使用时间和闲置天数。旧报价不受影响。 |

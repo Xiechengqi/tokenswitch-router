@@ -63,6 +63,7 @@ function sameRentalTerms(left: OnlineQuote, right: OnlineQuote) {
     quote.terms.cyclePriceMinor,
     quote.terms.selfRental ?? false,
     quote.terms.freeDays,
+    quote.terms.idleRelease ?? false,
     quote.terms.freeSecondsRemaining ?? null,
     quote.terms.trialSeconds,
     quote.terms.autoRenew,
@@ -414,6 +415,9 @@ export function useClientCheckout({
                   </p>
                 </section>
 
+                {!paid && !selfRental && quote.terms.idleRelease && (
+                  <p className="text-xs leading-5 text-slate-700">{t("clientMarket.idle.checkout")}</p>
+                )}
                 {trialChoice ? (
                   <fieldset className="grid gap-2" disabled={locked}>
                     <legend className="mb-2 text-xs font-medium text-muted-foreground">{t("clientMarket.checkout.mode")}</legend>

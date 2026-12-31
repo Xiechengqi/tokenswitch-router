@@ -51,7 +51,8 @@ fn due(c: &Connection, now: i64, lease: Option<&str>) -> Result<Vec<Reminder>, A
             coalesce(unixepoch(p.period_start),r.created_at),pc.version
          FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
          {LEASE_TERM_JOINS} {price_join}
-         WHERE r.state='active' AND (?1 IS NULL OR r.id=?1) AND ends>?2 AND ends<=?3
+         WHERE r.state='active' AND (r.reclaim_mode IS NOT 'idle' OR r.reclaim_cancelled_at IS NOT NULL)
+           AND (?1 IS NULL OR r.id=?1) AND ends>?2 AND ends<=?3
            AND (c.id IS NULL OR c.buyer_user_id=r.buyer_id)
            AND NOT EXISTS(SELECT 1 FROM client_market_terminations t WHERE t.installation_id=r.id)"
     )).market()?;
@@ -92,6 +93,7 @@ pub(super) fn scheduled_tx(
     buyer: &str,
     end: i64,
     now: i64,
+    idle_days: Option<i64>,
 ) -> Result<(), AppError> {
     let label: String = c
         .query_row(
@@ -100,6 +102,14 @@ pub(super) fn scheduled_tx(
             |r| r.get(0),
         )
         .market()?;
+    let mut payload = json!({"leaseId":lease,"term":"reclaim","endsAt":end,"clientLabel":label,"scheduledAt":now});
+    let key = if let Some(days) = idle_days {
+        payload["term"] = json!("idle");
+        payload["idleDays"] = json!(days);
+        "idle"
+    } else {
+        "scheduled"
+    };
     crate::market_notifications::enqueue_user_notification_tx(
         c,
         "buyer",
@@ -107,8 +117,8 @@ pub(super) fn scheduled_tx(
         "client_lease_expiring",
         "client_lease",
         lease,
-        &format!("client_lease_expiring:{lease}:scheduled:{now}"),
-        json!({"leaseId":lease,"term":"reclaim","endsAt":end,"clientLabel":label,"scheduledAt":now}),
+        &format!("client_lease_expiring:{lease}:{key}:{now}"),
+        payload,
         &reconcile::iso(now)?,
     )
 }
@@ -165,6 +175,9 @@ pub(crate) fn current_tx(
     let Some(lease) = p["notificationObjectId"].as_str() else {
         return Ok(false);
     };
+    if p["term"] == "idle" {
+        return idle::notice_current_tx(c, lease, buyer, p["scheduledAt"].as_i64(), now);
+    }
     if let Some(requested) = p["scheduledAt"].as_i64() {
         return c.query_row("SELECT EXISTS(SELECT 1 FROM online_client_leases WHERE id=?1 AND buyer_id=?2
             AND state='active' AND cutoff_at IS NULL AND released_at IS NULL AND reclaim_cancelled_at IS NULL

@@ -18,6 +18,8 @@ import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { MarketWalletRenewalCard } from "@/components/dashboard/market-wallet-renewal-card";
 import { MarketServiceDisputeControl } from "@/components/dashboard/market-service-dispute-control";
 import { ApiError } from "@/lib/api";
+import { IdleRelease } from "./idle-release";
+import { knownReclaimReason } from "@/lib/online-client-market";
 import { reclaimComingText } from "./seller-record";
 import { ClientReclaimResult } from "@/components/market/client-reclaim-result";
 import { clientReclaimBannerKey, getOnlineLease, type OnlineLease } from "@/lib/online-client-market";
@@ -104,6 +106,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   const change = leaseChangeText(rental?.change, locale, t, "buyer", outage?.exitFree);
   const [afterTrial, setAfterTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const billedTime = useBilledTime();
+  const reason = knownReclaimReason(rental?.reclaimReason);
   const coming = rental ? reclaimComingText(rental, row?.periodEnd ? Date.parse(row.periodEnd) / 1000 : null, locale, t) : "";
   const money = (value: string) => formatWalletUnits(value, "$", locale);
   const date = (value: string | null) => value ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
@@ -161,16 +164,17 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
           )}
           {row.status === "activation_failed" && <p role="status">{t("lease.activationFailed")}</p>}
           {moved && <p className="break-all text-sm font-medium">{t("workspace.move.old", { new: moved.new })}</p>}
-          {!paused && !moved && !moving && (change || outage?.exitFree || rental?.reclaimEffectiveAt) && <MoveHint />}
+          {!paused && !moved && !moving && (change || outage?.exitFree || (rental?.reclaimMode !== "idle" && rental?.reclaimEffectiveAt)) && <MoveHint />}
           {rental && <LeaseExpiry key={rental.priceChange?.version} drawer
             lease={{ ...rental, paidThrough: row.periodEnd ? Date.parse(row.periodEnd) / 1000 : null }} moved={!!moved || moving} hint={!change && !outage?.exitFree && !rental.reclaimEffectiveAt} onChanged={changed}
             continueTrial={rental.afterTrial === "end" ? changeTrial : undefined} />}
-          {rental?.reclaimEffectiveAt ? (
+          {rental && <IdleRelease lease={rental} onChanged={changed} />}
+          {rental?.reclaimEffectiveAt && rental.reclaimMode !== "idle" ? (
             <div role="status" className="flex gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950">
               <TriangleAlert aria-hidden className="mt-1 size-4 shrink-0 text-amber-600" />
               <p className="min-w-0">
                 {t(clientReclaimBannerKey(rental.reclaimEffectiveAt, row.periodEnd ? Date.parse(row.periodEnd) / 1000 : null), { date: date(new Date(rental.reclaimEffectiveAt * 1000).toISOString()) })}
-                {rental.reclaimReason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${rental.reclaimReason}`) })}` : ""}
+                {reason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${reason}`) })}` : ""}
                 {coming ? ` ${coming}` : ""}
                 {rental.reclaimNote ? <span className="mt-1 block whitespace-pre-wrap break-words text-amber-900">{t("clientMarket.mine.reclaimNote", { note: rental.reclaimNote })}</span> : null}
               </p>
@@ -230,7 +234,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               <h5 className="text-sm font-medium">{t("clientRentals.settlement")}</h5>
               <RecordDetailList
                 items={[
-                  { label: t("clientRentals.reason"), value: endReasonText(detail.settlement.reason, detail.settlement.changeWaiver, locale, t) },
+                  { label: t("clientRentals.reason"), value: row.idleDays ? t("clientMarket.idle.ended", { days: row.idleDays }) : endReasonText(detail.settlement.reason, detail.settlement.changeWaiver, locale, t) },
                   {
                     label: t("clientRentals.responsibility"),
                     value: t(

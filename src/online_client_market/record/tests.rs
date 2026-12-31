@@ -719,3 +719,18 @@ async fn buyers_visitors_and_the_seller_read_the_same_numbers() {
         assert_eq!(own["rentalRecord"], records["host-1"]);
     }
 }
+
+#[test]
+fn unused_free_rentals_never_count_as_early_or_as_violations() {
+    let c = crate::test_support::database().unwrap();
+    let now = stamp();
+    rent(&c, "unused", "seller", Kind::Open, now - DAY);
+    c.execute("UPDATE online_client_quotes SET idle_release=1", [])
+        .unwrap();
+    let v = serde_json::from_value(json!({"reason":"idle","mode":"immediate"})).unwrap();
+    let _ = seller::schedule_tx(&c, "unused", "seller", &v, now).unwrap();
+    assert!(!reclaimed_early_tx(&c, "unused").unwrap());
+    assert_eq!(ended_as(&c, "unused"), "unused");
+    let r = record(&c, "seller", now);
+    assert_eq!((r.rentals, r.reclaimed, r.violation_claimed), (1, 0, 0));
+}

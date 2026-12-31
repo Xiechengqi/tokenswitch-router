@@ -1,4 +1,4 @@
-//! Evidence for billing only. A healthy tunnel remains a healthy seller sample.
+//! Entry outages affect billing and idle time. A healthy tunnel remains a healthy seller sample.
 use super::*;
 use crate::{proxy::ProxyRegistry, store::AppStore};
 
@@ -81,7 +81,7 @@ pub(super) fn mark_tx(
     host: &str,
     lease: &str,
     now: i64,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let evidence = store.entry_heartbeats_tx(c).and_then(|counts| {
         evidence_tx(c, host, lease, now, proxy.last_client_request(host), counts)
     });
@@ -89,7 +89,7 @@ pub(super) fn mark_tx(
         Ok(e) => e,
         Err(error) => {
             tracing::warn!(installation_id=host, %error, "could not verify Client entry outage");
-            return Ok(());
+            return Ok(false);
         }
     };
     if should_mark(evidence) {
@@ -100,7 +100,7 @@ pub(super) fn mark_tx(
             params![lease, now/300, now],
         ).market()?;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

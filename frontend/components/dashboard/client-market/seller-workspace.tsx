@@ -322,12 +322,13 @@ export function SellerWorkspace({
     const rented = sellerItemRented(item);
     const change = leaseChangeText(item.change, locale, t, "seller");
     const pendingPrice = item.priceChange;
-    const pendingReclaim = item.reclaimEffectiveAt != null && ["starting", "active"].includes(item.state);
+    const auto = item.reclaimMode === "idle" && item.reclaimEffectiveAt != null;
+    const pendingReclaim = !auto && item.reclaimEffectiveAt != null && ["starting", "active"].includes(item.state);
     const cancellable = pendingReclaim && (item.reclaimEffectiveAt ?? 0) * 1000 > Date.now();
     const retrying = !rented && (item.syncRetryAvailable ?? (item.state === "locking" || item.state === "unlocking"));
     const term = rented ? clientLeaseTermText(clientLeaseTerm(item), t, date, (seconds) => trialDuration(seconds, locale)) : "";
     const shareUse = item.state === "share_in_use" ? item.shareUse : undefined;
-    const status = pendingReclaim
+    const status = auto ? t("clientMarket.idle.scheduled", { date: date(item.reclaimEffectiveAt) }) : pendingReclaim
       ? t("clientMarket.reclaim.scheduledShort", { date: date(item.reclaimEffectiveAt) })
       : t(sellerStatusKey(item.state, rented ? undefined : item));
     const unlist = item.listingId && item.state !== "unlisted" && listing?.state !== "unlisted" && !item.hostSyncPending ? (
@@ -341,7 +342,7 @@ export function SellerWorkspace({
         name={nameOf(item)}
         price={price(item.cyclePriceMinor)}
         status={status}
-        tone={item.suspensionEndsAt || change || item.interrupted || attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
+        tone={auto || item.suspensionEndsAt || change || item.interrupted || attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
         detail={rented ? (
           <>
             <span>{item.tenantEmail ? t("clientMarket.shop.tenantLine", { email: item.tenantEmail }) : t("clientMarket.shop.rentedOut")}</span>
@@ -363,6 +364,12 @@ export function SellerWorkspace({
                   toast.success(t("clientMarket.price.withdrawn"));
                 })}>{t("clientMarket.price.withdraw")}</Button>
             </div>}
+            {item.idle && !auto && <span>{item.idle.neverUsed || item.idle.elapsedDays > 0
+              ? t(item.idle.neverUsed ? "clientMarket.idle.never" : "clientMarket.idle.used", {
+                  duration: item.idle.elapsedDays === 0 ? t("clientMarket.record.underDay")
+                    : new Intl.NumberFormat(locale, { style: "unit", unit: "day", unitDisplay: "long" }).format(item.idle.elapsedDays),
+                })
+              : t("clientMarket.idle.today")}</span>}
             {billed(item)}
             {item.incomeUnits != null ? (
               <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })} {item === firstEarned && <SellBalanceLink />}{reclaimPaid(item) ? <span className="block">{reclaimPaid(item)}</span> : null}</span>
@@ -416,7 +423,7 @@ export function SellerWorkspace({
             ) : null}
             {item.reclaimable && item.reclaimMode !== "immediate" ? (
               <Button size="sm" variant={cancellable ? "ghost" : "outline"} className="h-9" isDisabled={busy}
-                onPress={() => setReclaiming({ leaseId: item.id, name: nameOf(item), escalate: pendingReclaim, starting: item.state === "starting", paidThrough: item.followingMonthAt ? item.paidThrough : null, withdrawsPrice: !!pendingPrice,
+                onPress={() => setReclaiming({ leaseId: item.id, name: nameOf(item), escalate: pendingReclaim, canReclaimUnused: item.idle?.canReclaimUnused, starting: item.state === "starting", paidThrough: item.followingMonthAt ? item.paidThrough : null, withdrawsPrice: !!pendingPrice,
                   ownEnd: rentalOwnEnd(item, Math.floor(Date.now() / 1000)), reclaimed: record?.reclaimed, compensation: item.reclaimCompensation })}>
                 <ClockAlert className="size-3.5" aria-hidden />
                 {t(pendingReclaim ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}

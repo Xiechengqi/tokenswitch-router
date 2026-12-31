@@ -12,7 +12,7 @@ import { getMarketWallet, type MarketWallet, updateMarketWalletRenewal } from "@
 import { MoveHint } from "./workspace-move";
 import { downloadWorkspaceBackup, leaseExpiryTime, onlineMarketError, type OnlineLease } from "@/lib/online-client-market";
 
-type Lease = Pick<OnlineLease, "leaseId" | "contractId" | "contractStatus" | "suspensionEndsAt" | "endingAt" | "reclaimEffectiveAt">
+type Lease = Pick<OnlineLease, "leaseId" | "contractId" | "contractStatus" | "suspensionEndsAt" | "endingAt" | "reclaimEffectiveAt" | "reclaimMode">
   & Partial<Pick<OnlineLease, "cyclePriceMinor" | "autoRenew" | "priceChange" | "paidThrough" | "nextPriceMinor">>;
 
 export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hint = true }: {
@@ -52,7 +52,7 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hi
     if (action === "renew") renew.current?.focus();
     if (action === "backup") backup.current?.focus();
   }, [drawer, leaseId]);
-  if (!when && !change && !suspensionEndsAt) return null;
+  if (lease.reclaimMode === "idle" || (!when && !change && !suspensionEndsAt)) return null;
   const gap = wallet && change ? walletGap(wallet.availableUnits, wallet.committedUnits ?? "0",
     change.priceMinor + (deferred ? current : 0)) : 0n;
 

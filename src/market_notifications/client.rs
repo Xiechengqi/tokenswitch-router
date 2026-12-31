@@ -353,6 +353,59 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         p.get("leaseId")?.as_str()?;
     }
     let label = label(p);
+    if event == "client_lease_expiring" && p["term"] == "idle" {
+        let at = DateTime::from_timestamp(p["endsAt"].as_i64()?, 0)?.format("%Y-%m-%d %H:%M UTC");
+        return Some(LocalizedCopy {
+            title_zh: format!("{label} 即将自动收回"),
+            title_en: format!("{label} will be released soon"),
+            zh: format!(
+                "你有一阵没用这台 Client 了。将于 {at} 自动收回，机器上的数据会删除。打开工作区或点「继续保留」就能留住。"
+            ),
+            en: format!(
+                "This Client is idle. It will be released at {at} and its data deleted. Open the workspace or select Keep to keep it."
+            ),
+        });
+    }
+    if event == "client_termination_settled"
+        && matches!(p["reason"].as_str(), Some("idle" | "unused"))
+    {
+        let seller = p["role"] == "provider";
+        let (zh, en) = if p["reason"] == "unused" {
+            (
+                "租客没用过，已收回。".to_owned(),
+                "The unused Client was reclaimed.".to_owned(),
+            )
+        } else {
+            let days = p["idleDays"].as_i64()?;
+            if seller {
+                (
+                    format!("租客 {days} 天没用，已自动空出来。"),
+                    format!("The Client was released after {days} days of inactivity."),
+                )
+            } else {
+                (
+                    format!("连续 {days} 天没用，已自动收回。"),
+                    format!("Released after {days} days of inactivity."),
+                )
+            }
+        };
+        let (tail, more) = if seller {
+            ("可以再租。", " You can rent it out again.")
+        } else if p["deleted"] == true {
+            (
+                "机器上的数据已删除。",
+                " The data on this Client has been deleted.",
+            )
+        } else {
+            ("数据还在清理中。", " Cleanup is pending.")
+        };
+        return Some(LocalizedCopy {
+            title_zh: format!("{label} 租用已结束"),
+            title_en: format!("Rental ended for {label}"),
+            zh: zh + tail,
+            en: en + more,
+        });
+    }
     if event == "client_termination_settled" && p["action"] == "reclaim_paid" {
         return reclaim_paid(p, label.trim());
     }
@@ -682,6 +735,7 @@ pub(super) fn action(item: &Claimed) -> Option<&'static str> {
         "client_price_increase" => Some("查看新价 / View new price"),
         "client_price_changed" => Some("管理租约 / Manage rental"),
         "client_lease_expiring" => Some(match item.payload["term"].as_str()? {
+            "idle" => "我租的 Client / My rentals",
             "price" => "查看新价 / View new price",
             "monthly" => "开启自动续租 / Enable auto-renewal",
             "trial" => "试用后继续租用 / Continue after trial",
@@ -720,4 +774,29 @@ fn catalog(link: &str) -> Option<String> {
         "{}?view=catalog&scope=all",
         link.split_once('?')?.0
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn idle_notice_and_receipts_do_not_blame_either_party() {
+    let n = copy(
+        "client_lease_expiring",
+        &json!({"leaseId":"l","term":"idle","idleDays":7,"endsAt":1800000000}),
+    )
+    .unwrap();
+    assert!(n.zh.contains("继续保留") && n.en.contains("Keep") && !n.zh.contains("卖家"));
+    for role in ["buyer", "provider"] {
+        let n = copy(
+            "client_termination_settled",
+            &json!({"role":role,"reason":"idle","idleDays":3,"deleted":true}),
+        )
+        .unwrap();
+        assert!(n.zh.contains("3 天") && n.en.contains("3 days"));
+        assert!(n.zh.contains(if role == "buyer" {
+            "已删除"
+        } else {
+            "可以再租"
+        }));
+        assert!(!n.en.contains("seller reclaimed"));
+    }
 }

@@ -24,6 +24,8 @@ import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "@/component
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { outageDuration, trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
+import { IdleRelease } from "./idle-release";
+import { knownReclaimReason } from "@/lib/online-client-market";
 import { reclaimComingText } from "./seller-record";
 import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, clientReclaimBannerKey, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
@@ -193,7 +195,9 @@ function RentalCard({
   const starting = lease.state === "starting";
   // Anything else (ending, cleaning) is on its way out.
   const leaving = !active && !starting;
-  const reclaimAt = leaving ? null : lease.reclaimEffectiveAt ?? null;
+  const idleNotice = lease.reclaimMode === "idle";
+  const reclaimAt = leaving || idleNotice ? null : lease.reclaimEffectiveAt ?? null;
+  const reason = knownReclaimReason(lease?.reclaimReason);
   const coming = reclaimComingText(lease, lease.paidThrough, locale, t);
   const trial = inTrial(lease);
   const trialOnly = trial && lease.afterTrial === "end";
@@ -222,7 +226,7 @@ function RentalCard({
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
   const change = leaseChangeText(lease.change, locale, t, "buyer", lease.outage?.exitFree);
-  const tone = change || outage || reclaimAt || leaving || (active && ((!ready && !move.blocked) || disconnected)) ? "attention" : starting ? "pending" : "good";
+  const tone = change || outage || idleNotice || reclaimAt || leaving || (active && ((!ready && !move.blocked) || disconnected)) ? "attention" : starting ? "pending" : "good";
   // The status line already shows the trial time left and that a rental is ending.
   const leaseTerm = clientLeaseTerm(lease);
   const term = leaseTerm?.labelKey === "clientMarket.term.trial" || leaseTerm?.labelKey === "clientMarket.term.ending"
@@ -292,12 +296,17 @@ function RentalCard({
       <LeaseExpiry key={lease.priceChange?.version} lease={lease} moved={move.blocked} hint={!change && !outage?.exitFree && !reclaimAt} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
       <ClientAiReachStatus reach={lease.aiReach} />
 
-      {reclaimAt || lease.reclaimed ? (
+      {active && <IdleRelease lease={lease} onChanged={onChanged} />}
+      {lease.endReason === "idle" && lease.idleDays ? (
+        <p className="text-xs text-slate-700">{t("clientMarket.idle.ended", { days: lease.idleDays })}</p>
+      ) : lease.endReason === "unused" ? (
+        <p className="text-xs text-slate-700">{t("clientMarket.endReason.unused")}</p>
+      ) : reclaimAt || lease.reclaimed ? (
         <div role="status" className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] leading-5 text-amber-950">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-amber-600" aria-hidden />
           <p className="min-w-0">
             {reclaimAt ? t(clientReclaimBannerKey(reclaimAt, lease.paidThrough), { date: date(reclaimAt) }) : t("clientMarket.mine.reclaimedBanner")}
-            {lease.reclaimReason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${lease.reclaimReason}`) })}` : ""}
+            {reason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${reason}`) })}` : ""}
             {reclaimAt && coming ? ` ${coming}` : ""}
             {lease.reclaimNote ? (
               <span className="mt-1 block whitespace-pre-wrap break-words text-amber-900">{t("clientMarket.mine.reclaimNote", { note: lease.reclaimNote })}</span>

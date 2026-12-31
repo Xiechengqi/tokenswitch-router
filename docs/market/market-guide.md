@@ -38,7 +38,7 @@
 | Client 全部离线 | 启动 Client 或检查网络，无需重新安装 |
 | Client 在线，还没有 Share | Token 和 Share 卖家可以打开自有 Client，登录账号并建 Share。最多列出三台，更多机器点「查看全部」 |
 | 已有 Share | 回到市场查看挂售条件、不可售原因或定价表单 |
-| 出租 Client | 安装上线后直接选择 Client 定价，无需建 Share |
+| 出租 Client | 安装上线后直接选择 Client 定价，无需建 Share。免费挂售默认开启[闲置收回](../client-market/client-market-online-client-leasing-plan.md#免费-client-闲置收回)，提前 24 小时通知租客。租客可在「我租的 Client」点「继续保留」 |
 
 引导只展开当前步骤，有人等待时在下方显示「买家在等」。服务费取自当前市场报价或 `GET /v1/market-wallet/commission-policy`。已有挂售或收益记录的卖家继续使用原工作区。Token 新卖家看不到空收益卡，仍可展开「额度与收益怎么算」。
 

@@ -331,6 +331,8 @@ async fn begin(
         if let Some(data) = &body {
             check_source(&old, &source(data)?)?
         }
+        idle::touch_tx(&tx, &old, &buyer.user_id, stamp())?;
+        idle::touch_tx(&tx, &new, &buyer.user_id, stamp())?;
         tx.execute("INSERT INTO online_client_moves(id,buyer_id,old_lease_id,new_lease_id,from_backup,state,created_at,next_attempt)
             VALUES(?1,?2,?3,?4,?5,?6,unixepoch(),unixepoch()+90)",
             params![id,buyer.user_id,old,new,backup,if backup {"importing"}else{"holding"}])?;

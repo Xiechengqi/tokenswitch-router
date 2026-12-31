@@ -90,6 +90,7 @@ export function ClientRentalHistory({ revision, onChanged, onTerminationOpen, on
     t(row.status === "free" ? "shareMarket.free" : `rentalAudit.status.${row.status}`);
   const columns: RecordTableColumn<ClientRentalRecord>[] = [
     { id: "client", header: t("online.clientColumn"), cell: row => <div className="grid min-w-0 gap-0.5"><span className="truncate font-medium" title={clientRentalLabel(row)}>{clientRentalLabel(row)}</span>
+      {row.idleDays ? <span className="text-xs leading-5 text-slate-600">{t("clientMarket.idle.ended", { days: row.idleDays })}</span> : null}
       <span className="flex min-w-0 items-center gap-1.5 md:hidden"><span className="truncate text-xs text-muted-foreground">{row.providerEmail || "—"}</span><ViolationBadge count={row.violations30d} /></span></div> },
     { id: "provider", header: t("account.market.col.provider"), minWidth: "md", cell: row => <span className="flex min-w-0 items-center gap-1.5"><span className="truncate text-muted-foreground" title={row.providerEmail || undefined}>{row.providerEmail || "—"}</span><ViolationBadge count={row.violations30d} /></span> },
     { id: "status", header: t("account.market.col.status"), className: "w-20 sm:w-40", cell: row => <div className="grid gap-0.5"><span className="truncate">{statusLabel(row)}</span>{row.attention !== "none" ? <span className="truncate text-xs text-amber-800" title={t(`rentalAudit.attention.${row.attention}`)}>{t(`rentalAudit.attention.${row.attention}`)}</span> : null}</div> },

@@ -99,7 +99,7 @@ fn list_tx(conn: &Connection, buyer: &str, q: &PersonalQuery) -> Result<Value, A
     let access = workspace_access();
     let mut statement = conn
         .prepare(&format!(
-            "{facts}SELECT {COLUMNS},provider_user_id,{access} FROM records WHERE {predicate}
+            "{facts}SELECT {COLUMNS},provider_user_id,{access},{IDLE_DAYS} FROM records WHERE {predicate}
         ORDER BY {priority} DESC,created_at DESC,id DESC LIMIT ?3 OFFSET ?4"
         ))
         .map_err(db_error("prepare personal rentals"))?;
@@ -156,6 +156,10 @@ fn list_tx(conn: &Connection, buyer: &str, q: &PersonalQuery) -> Result<Value, A
     Ok(result)
 }
 
+const IDLE_DAYS: &str =
+    "(SELECT r.idle_days FROM online_client_leases r JOIN client_market_terminations t
+    ON t.installation_id=r.id WHERE r.id=records.installation_id AND t.reason='idle')";
+
 fn workspace_access() -> String {
     use crate::store::client_web_sessions::WORKSPACE_ACCESS;
     format!(
@@ -171,6 +175,7 @@ fn workspace_access() -> String {
 fn record_with_provider(r: &crate::db::Row<'_>) -> crate::db::Result<(Value, Option<String>)> {
     let mut record = record_row(r)?;
     record["canOpen"] = json!(r.get::<_, bool>(33)?);
+    record["idleDays"] = json!(r.get::<_, Option<i64>>(34)?);
     Ok((record, r.get::<_, Option<String>>(32)?))
 }
 
@@ -200,6 +205,7 @@ fn buyer_record(value: &Value) -> Result<Value, AppError> {
         &[
             "id",
             "canOpen",
+            "idleDays",
             "installationId",
             "providerEmail",
             "clientSubdomain",
@@ -301,7 +307,7 @@ pub(super) fn detail_tx(
     let access = workspace_access();
     let (record, provider) = conn
         .query_row(
-            &format!("{facts}SELECT {COLUMNS},provider_user_id,{access} FROM records WHERE id=?2"),
+            &format!("{facts}SELECT {COLUMNS},provider_user_id,{access},{IDLE_DAYS} FROM records WHERE id=?2"),
             params![actor.user_id, id],
             record_with_provider,
         )
@@ -403,6 +409,14 @@ pub(super) fn detail_tx(
             }
             if let Some(id) = rental["leaseId"].as_str().map(str::to_owned) {
                 price_changes::attach_tx(conn, &id, &mut rental)?;
+                if rental["cyclePriceMinor"] == 0 {
+                    crate::online_client_market::idle::attach_tx(
+                        conn,
+                        &id,
+                        Utc::now().timestamp(),
+                        &mut rental,
+                    );
+                }
             }
             if rental["reclaimEffectiveAt"].is_i64()
                 && let Some(contract) = rental["contractId"].as_str().map(str::to_owned)

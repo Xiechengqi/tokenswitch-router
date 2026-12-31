@@ -214,3 +214,9 @@ test("Client exit copy distinguishes rechecks, services, simultaneous changes an
     assert.equal(endReasonText("client_country_changed", undefined, locale, t), t("clientMarket.endReason.client_country_changed"));
   }
 });
+
+test("idle and unused releases have distinct labels", () => {
+  assert.equal(endReasonKey("idle"), "clientMarket.endReason.idle");
+  assert.equal(endReasonKey("unused"), "clientMarket.endReason.unused");
+  assert.equal(endReasonKey("provider_reclaim"), "clientMarket.endReason.provider_reclaim");
+});

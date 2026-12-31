@@ -343,6 +343,9 @@ export function endReasonKey(reason: string | null | undefined): MessageKey {
     case "client_country_changed":
     case "client_ai_blocked":
       return `clientMarket.endReason.${reason}`;
+    case "idle":
+    case "unused":
+      return `clientMarket.endReason.${reason}`;
     case "provider_reclaim":
       return "clientMarket.endReason.provider_reclaim";
     case "trial_completed":

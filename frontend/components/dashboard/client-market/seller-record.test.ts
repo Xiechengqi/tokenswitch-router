@@ -124,3 +124,12 @@ test("renting shows both sides the same rate, and only where the Router froze it
   assert.match(checkout, /\{bothSidesPay && <EarlyEndTerms rateBps=\{quote\.terms\.terminationPolicy\.rateBps\} \/>\}/);
   assert.match(checkout, /\{!bothSidesPay && <p>\{t\("clientTermination\.quote"/);
 });
+
+test("idle release never promises compensation or a violation", () => {
+  assert.equal(reclaimComingText({ reclaimEffectiveAt: 100, reclaimReason: "idle",
+    reclaimCompensation: { rateBps: 1000, capUnits: "1000", payableUnits: "10" } }, 200, "zh-CN", zh), "");
+  for (const t of [zh, en]) {
+    assert.match(t("clientMarket.idle.checkout"), /3.*7.*24/);
+    assert.match(t("clientMarket.idle.warning", { days: 2, date: "tomorrow" }), /2.*tomorrow/);
+  }
+});

@@ -710,6 +710,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0234_client_reclaim_compensation.sql"),
     ),
     (235, include_str!("../schema/0235_token_market_trials.sql")),
+    (236, include_str!("../schema/0236_client_idle_release.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1310,6 +1311,40 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_236_keeps_old_quotes_and_seller_reclaims() {
+        let c = memory_connection();
+        install_schema_through(&c, 235);
+        crate::test_support::online_listing(&c, "host", "seller", "seller@example.org");
+        crate::test_support::online_lease(
+            &c,
+            "lease",
+            "host",
+            "seller",
+            "buyer",
+            "2026-01-01T00:00:00Z",
+        );
+        c.execute("UPDATE online_client_leases SET reclaim_mode='notice',reclaim_reason='other',reclaim_requested_at=1,reclaim_effective_at=86401",[]).unwrap();
+        upgrade_schema_through(&c, 236);
+        assert!(c.query_row("SELECT l.idle_release=1 AND q.idle_release=0 AND r.last_used_at IS NULL
+            AND r.reclaim_mode='notice' AND r.reclaim_reason='other' FROM online_client_leases r
+            JOIN online_client_quotes q ON q.id=r.quote_id JOIN online_client_listings l ON l.installation_id=r.installation_id",[],|r| r.get::<_,bool>(0)).unwrap());
+        assert!(
+            c.execute(
+                "UPDATE online_client_leases SET reclaim_mode='immediate'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            c.execute(
+                "UPDATE online_client_leases SET reclaim_mode='idle',reclaim_reason='idle'",
+                []
+            )
+            .is_err()
+        );
     }
 
     #[test]

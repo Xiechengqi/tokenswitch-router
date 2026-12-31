@@ -535,10 +535,26 @@ async fn exchange_ticket(
     if windows.tickets.remove(&key).is_none() {
         return Err(AppError::Unauthorized("ticket already used".into()));
     }
+    drop(windows);
+    if let Some(lease) = grant.binding_epoch.strip_prefix("lease:") {
+        let c = state.store.conn.lock().await;
+        crate::online_client_market::idle::touch_tx(
+            &c,
+            lease,
+            &actor.user_id,
+            Utc::now().timestamp(),
+        )?;
+    }
     grant.expires_at = std::cmp::min(actor.access_expires_at, Utc::now() + Duration::minutes(10));
     let token = generate_secret(48);
     let expires_at = grant.expires_at;
-    windows.sessions.insert(hash_token(&token), grant);
+    state
+        .store
+        .client_web_sessions
+        .lock()
+        .await
+        .sessions
+        .insert(hash_token(&token), grant);
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({"token":token,"expiresAt":expires_at})),

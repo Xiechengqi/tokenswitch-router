@@ -148,7 +148,7 @@ fn basis_tx(conn: &Connection, installation: &str) -> Result<Basis, AppError> {
         COALESCE(t.policy_version,0),COALESCE(t.rate_bps,0),COALESCE(p.amount_units,0),
         COALESCE(p.amount_units-p.fulfilled_units-p.refunded_units-p.termination_compensation_units,0),
         COALESCE(c.paid_started_at IS NOT NULL AND p.status='open',0),
-        s.reclaim_effective_at IS NOT NULL AND s.reclaim_cancelled_at IS NULL
+        s.reclaim_effective_at IS NOT NULL AND s.reclaim_cancelled_at IS NULL AND s.reclaim_reason IS NOT 'idle'
         FROM online_client_leases s LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=s.id
         LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
         LEFT JOIN client_termination_period_terms t ON t.period_id=p.id WHERE s.id=?1",
@@ -987,6 +987,9 @@ fn settle_tx(
         ));
     }
     if t.cleanup_confirmed_at.is_some() && t.status != "finance_pending" {
+        if verified && matches!(t.reason.as_str(), "idle" | "unused") {
+            return notify_tx(conn, &t, "settled", at);
+        }
         return Ok(());
     }
     ensure_settlement_safe_tx(conn, &t)?;
@@ -1108,6 +1111,21 @@ fn notify_tx(conn: &Connection, t: &Termination, stage: &str, at: &str) -> Resul
             AND action='settled_without_cleanup') OR EXISTS(SELECT 1 FROM client_cleanup_receipts WHERE installation_id=?2)",
         params![t.id,t.installation_id], |r|r.get(0),
     ).map_err(db_error("check Client cleanup for receipt"))?;
+    if !deleted && matches!(t.reason.as_str(), "idle" | "unused") {
+        return Ok(());
+    }
+    let idle_days = if t.reason == "idle" {
+        Some(
+            conn.query_row(
+                "SELECT idle_days FROM online_client_leases WHERE id=?1",
+                params![t.installation_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(db_error("read idle release term"))?,
+        )
+    } else {
+        None
+    };
     for (role, user) in [
         ("buyer", &t.buyer_user_id),
         ("provider", &t.provider_user_id),
@@ -1123,6 +1141,9 @@ fn notify_tx(conn: &Connection, t: &Termination, stage: &str, at: &str) -> Resul
         if role == "buyer" {
             payload["leaseId"] = json!(t.installation_id);
             payload["deleted"] = json!(deleted);
+        }
+        if let Some(days) = idle_days {
+            payload["idleDays"] = json!(days);
         }
         reclaim::notice_tx(conn, &t.id, &mut payload)?;
         crate::market_notifications::enqueue_user_notification_tx(

@@ -24,7 +24,7 @@ pub(super) struct RentalRecord {
     frequent_reclaims: bool,
 }
 
-// A reclaim counts by what it did, not by the reason given. It has to have run
+// Apart from idle releases, a reclaim counts by what it did. It has to have run
 // (a tenant leaving during the notice closes the rental as the reclaim), and it
 // has to have been set for a time before the rental would have ended anyway: the
 // paid month, the trial time left, or a fixed free term. An open-ended free
@@ -36,6 +36,7 @@ pub(super) struct RentalRecord {
 // full notice. The compensation for an early reclaim uses the same test.
 const RECLAIMED_EARLY: &str = "
     coalesce(r.reclaim_effective_at IS NOT NULL AND r.reclaim_cancelled_at IS NULL
+        AND r.reclaim_reason IS NOT 'idle'
         AND coalesce(t.reason='provider_reclaim', r.reclaim_effective_at<=r.cutoff_at)
         AND CASE WHEN c.paid_started_at IS NOT NULL THEN r.reclaim_effective_at<unixepoch(p.period_end)
                  WHEN c.id IS NOT NULL THEN c.trial_seconds_remaining>0

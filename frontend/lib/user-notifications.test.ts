@@ -946,3 +946,8 @@ test("Alipay review outcomes use the local order and the bilingual receipt", () 
     assert.equal(notificationHref(entry), "/wallet-checkout/?topup=order%2F1");
   }
 });
+
+test("an idle release warning opens the exact rental without a backup action", () => {
+  const actions = clientLeaseActions({ ...item, eventKind: "client_lease_expiring", payload: { leaseId: "a/b", term: "idle" } });
+  assert.deepEqual(actions, [{ label: "clientMarket.idle.keep", href: "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb" }]);
+});
