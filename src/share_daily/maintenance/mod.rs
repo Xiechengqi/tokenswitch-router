@@ -195,14 +195,11 @@ pub(super) fn advance(c: &Connection, ts: i64) -> Result<()> {
 /// A notice has its own clock. Always use the real incident for identity,
 /// refunds and exit. An early finish shortens the mute interval as well.
 pub(crate) fn overlap(c: &Connection, client: &str, since: i64, until: i64) -> Result<Option<i64>> {
-    Ok(c.query_row(
-        "SELECT end_ms FROM market_maintenance WHERE installation_id=?1
-        AND status IN ('open','finished') AND end_ms>?2 AND start_ms<=?3 AND end_ms>start_ms
-        ORDER BY end_ms DESC LIMIT 1",
-        params![client, since, until],
-        |r| r.get(0),
-    )
-    .optional()?)
+    Ok(c.batch_row(crate::db::By::Client,
+        "SELECT max(end_ms),installation_id FROM market_maintenance
+         WHERE installation_id IN (SELECT value FROM json_each(?1)) AND status IN ('open','finished')
+           AND start_ms<=?2 AND end_ms>start_ms GROUP BY installation_id",
+        params![client,until], |r| r.get(0)).optional()?.filter(|end|*end>since))
 }
 
 pub(crate) fn lease_overlap(
@@ -241,8 +238,8 @@ pub(crate) fn view(
     buyer: Option<&str>,
     down: Option<i64>,
 ) -> Result<Option<Value>> {
-    let mut plan = c.query_row("SELECT start_ms,end_ms,reason FROM market_maintenance
-        WHERE installation_id=?1 AND status='open' AND end_ms>?2 AND (?3 OR start_ms<=?4)",
+    let mut plan = c.batch_row(crate::db::By::Client,"SELECT start_ms,end_ms,reason,installation_id FROM market_maintenance
+        WHERE installation_id IN (SELECT value FROM json_each(?1)) AND status='open' AND end_ms>?2 AND (?3 OR start_ms<=?4)",
         params![client,ts,buyer.is_some(),ts+3*DAY_MS],|r| Ok(json!({
             "startMs":r.get::<_,i64>(0)?,"endMs":r.get::<_,i64>(1)?,"reason":r.get::<_,String>(2)?
         }))).optional()?;

@@ -782,20 +782,19 @@ fn view(
 ) -> Result<Value> {
     let plan = plan(&p.plan)?;
     // Whoever is in or was carried over; those who left are nobody's business.
-    let all = rows(
-        c,
+    let all = c.batch_rows(By::Pool,
         &format!(
-            "SELECT {MEMBER} FROM share_daily_pool_members WHERE pool_id=?1 AND status!='released' ORDER BY created_ms,id"
+            "SELECT {MEMBER},pool_id FROM share_daily_pool_members WHERE pool_id IN (SELECT value FROM json_each(?1)) AND status!='released' ORDER BY created_ms,id"
         ),
         params![p.id],
         member_row,
     )?;
     let mine = match viewer {
         Some(viewer) => c
-            .query_row(
+            .batch_row(By::Pool,
                 &format!(
-                    "SELECT {MEMBER} FROM share_daily_pool_members WHERE pool_id=?1 AND buyer_user_id=?2
-                     ORDER BY created_ms DESC,rowid DESC LIMIT 1"
+                    "SELECT {MEMBER},pool_id FROM share_daily_pool_members WHERE pool_id IN (SELECT value FROM json_each(?1)) AND buyer_user_id=?2
+                     ORDER BY created_ms DESC,rowid DESC"
                 ),
                 params![p.id, viewer.id],
                 member_row,
@@ -804,9 +803,9 @@ fn view(
         None => None,
     };
     let own = viewer.is_some_and(|viewer| viewer.id == p.seller);
-    let (delivered, missed): (Option<i64>, Option<i64>) = c.query_row(
-        "SELECT SUM(status='bound'),SUM(end_reason IN ('not_delivered','gave_up')) FROM share_daily_pools
-         WHERE provider_user_id=?1",
+    let (delivered, missed): (Option<i64>, Option<i64>) = c.batch_row(By::Seller,
+        "SELECT SUM(status='bound'),SUM(end_reason IN ('not_delivered','gave_up')),provider_user_id FROM share_daily_pools
+         WHERE provider_user_id IN (SELECT value FROM json_each(?1)) GROUP BY provider_user_id",
         params![p.seller],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -878,7 +877,9 @@ pub(super) fn list(c: &Connection, viewer: Option<&Buyer>, ts: i64) -> Result<Va
         pool_row,
     )?;
     let records = record::of(c, found.iter().map(|p| p.seller.as_str()), ts)?;
-    let mut permissions = views::BuyerAccess::default();
+    c.page_keys(By::Pool, found.iter().map(|p| p.id.as_str()));
+    let mut permissions =
+        views::BuyerAccess::prepare(c, found.iter().map(|p| p.seller.as_str()), viewer)?;
     let mut items = found
         .iter()
         .map(|p| {

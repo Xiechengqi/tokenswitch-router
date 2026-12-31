@@ -255,7 +255,7 @@ pub(crate) fn wallet_snapshot_tx(
     user_id: &str,
 ) -> Result<WalletSnapshot, AppError> {
     let row = conn
-        .query_row(
+        .cached_row(
             "SELECT posted_units, held_units, version FROM market_wallet_accounts
              WHERE user_id = ?1 AND asset_code = 'USD'",
             params![user_id],

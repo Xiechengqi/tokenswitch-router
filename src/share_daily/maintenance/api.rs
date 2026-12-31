@@ -149,20 +149,16 @@ async fn preview(
     let who = routes::seller(&routes::session(&state, &headers).await?);
     let ts = now();
     let client = q.client_id;
-    let (reader, mut out) = {
-        let c = state.store.conn.lock().await;
-        owner(&c, &who, &client)?;
-        (
-            c.open_reader()?,
-            json!({"plan":plan(&c,&client,ts)?,"impact":notices::impact(&c,&client,ts)?}),
-        )
-    };
-    // A week of a busy Client's requests must not hold up the shared connection.
-    out["suggestions"] =
-        tokio::task::spawn_blocking(move || quiet(&reader, &client, q.offset_minutes, ts))
-            .await
-            .map_err(|e| AppError::Internal(format!("quiet hours failed: {e}")))??;
-    Ok(Json(out))
+    state
+        .store
+        .read(move |c| {
+            owner(c, &who, &client)?;
+            let mut out =
+                json!({"plan":plan(c,&client,ts)?,"impact":notices::impact(c,&client,ts)?});
+            out["suggestions"] = quiet(c, &client, q.offset_minutes, ts)?;
+            Ok(Json(out))
+        })
+        .await
 }
 
 async fn write(

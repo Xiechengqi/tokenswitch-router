@@ -344,28 +344,40 @@ pub(super) fn read(
 ) -> Result<(i64, Changes)> {
     let mut through = cursor.unwrap_or(0);
     let mut changes = Changes::new();
-    // The database adapter materializes the result before iteration.
-    let sql = format!(
-        "{HISTORY} AND (?2 IS NULL OR seq>=coalesce((
-        SELECT max(seq) FROM token_market_audit WHERE subject=?1 AND action='official_price'
-        AND actor='router' AND seq<=?2 AND json_extract(details_json,'$.price') IS NOT NULL),0))
-        ORDER BY seq DESC LIMIT ?3"
-    );
-    let mut q = c.prepare(&sql)?;
     // Two gaps are never adjacent, so three records hold the previous price.
     let limit = if cursor.is_some() { -1 } else { 3 };
+    let subjects: Vec<_> = products
+        .iter()
+        .flat_map(|p| sources(p).map(|s| subject(&p.model, s)))
+        .collect();
+    c.page_keys(crate::db::By::Price, subjects.iter().map(String::as_str));
     for (p, supplier) in products
         .iter()
         .flat_map(|p| sources(p).map(move |s| (p, s)))
     {
-        let mut rows = q.query_map(params![subject(&p.model, supplier), cursor, limit], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let Some((seq, at, raw)) = rows.next().transpose()? else {
+        let mut rows = c
+            .batch_rows(
+                crate::db::By::Price,
+                "SELECT a.seq,a.created_ms,a.details_json,k.value FROM json_each(?1) k
+             JOIN token_market_audit a ON a.seq IN (
+               SELECT seq FROM token_market_audit INDEXED BY token_market_audit_subject
+               WHERE subject=k.value AND actor='router' AND action='official_price'
+                 AND (?2 IS NULL OR seq>=coalesce((SELECT max(seq) FROM token_market_audit
+                   WHERE subject=k.value AND action='official_price' AND actor='router' AND seq<=?2
+                   AND json_extract(details_json,'$.price') IS NOT NULL),0))
+               ORDER BY seq DESC LIMIT ?3)
+             ORDER BY a.seq DESC",
+                params![subject(&p.model, supplier), cursor, limit],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .into_iter();
+        let Some((seq, at, raw)) = rows.next() else {
             continue;
         };
         through = through.max(seq);
@@ -387,8 +399,7 @@ pub(super) fn read(
             continue;
         };
         let mut old = None;
-        for row in rows {
-            let (seq, _, raw) = row?;
+        for (seq, _, raw) in rows {
             let Some(record) = parse(&raw) else { break };
             let Some(price) = record else { continue };
             old = Some(price);

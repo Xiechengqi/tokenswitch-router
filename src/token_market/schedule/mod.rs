@@ -151,17 +151,18 @@ pub(super) fn read(
     );
     // Cross-check the marker and latest version independently. A missing
     // head must not silently resurrect an older, more permissive revision.
-    let owner = s.owner_email.as_deref().unwrap_or("");
-    let row=c.query_row("WITH latest AS (SELECT * FROM token_market_schedule_versions
-      WHERE share_id=?1 AND retired_ms IS NULL ORDER BY revision DESC LIMIT 1)
-      SELECT coalesce(v.revision,h.revision),h.digest,v.plan_json,v.seller,
-        v.installation=?2 AND v.pool=?3 AND v.owner=?4 AND v.market=?5 AND EXISTS(
-          SELECT 1 FROM users WHERE id=v.seller AND email_normalized=?4 AND email_verified_at IS NOT NULL AND status='active'),
+    let row=c.batch_row(crate::db::By::Listing,
+      "SELECT coalesce(v.revision,h.revision),h.digest,v.plan_json,v.seller,
+        v.installation=k.value->>1 AND v.pool=k.value->>3 AND v.owner=coalesce(k.value->>2,'') AND v.market=?2 AND EXISTS(
+          SELECT 1 FROM users WHERE id=v.seller AND email_normalized=coalesce(k.value->>2,'') AND email_verified_at IS NOT NULL AND status='active'),
         v.applied_ms IS NOT NULL, v.revision=h.revision AND v.rule_version=1 AND v.superseded_ms IS NULL,
-        EXISTS(SELECT 1 FROM share_edit_requests WHERE id=v.operation AND status='pending' AND retired_at IS NULL)
-      FROM (SELECT 1) LEFT JOIN latest v ON true LEFT JOIN token_market_schedules h ON h.share_id=?1
+        EXISTS(SELECT 1 FROM share_edit_requests WHERE id=v.operation AND status='pending' AND retired_at IS NULL),k.value
+      FROM json_each(?1) k LEFT JOIN token_market_schedule_versions v ON v.share_id=k.value->>0
+        AND v.revision=(SELECT revision FROM token_market_schedule_versions WHERE share_id=k.value->>0
+          AND retired_ms IS NULL ORDER BY revision DESC LIMIT 1)
+      LEFT JOIN token_market_schedules h ON h.share_id=k.value->>0
       WHERE v.revision IS NOT NULL OR h.revision IS NOT NULL",
-      params![s.share_id,install,s.capacity_pool_id,owner,market],
+      params![supply::listing_key(install,s),market],
       |r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,
         r.get::<_,Option<bool>>(4)?,r.get::<_,bool>(5)?,r.get::<_,Option<bool>>(6)?,r.get::<_,bool>(7)?))).optional()?;
     let mut view = StateView {
@@ -249,15 +250,14 @@ pub(super) fn previous_plan(
     market: &str,
 ) -> Result<Option<Plan>> {
     let raw = c
-        .query_row(
-            "SELECT plan_json FROM token_market_schedule_versions
-          WHERE share_id=?1 AND installation=?2 AND pool=?3 AND owner=?4 AND seller=?5 AND market=?6
-            AND rule_version=1 AND retired_ms IS NULL AND applied_ms IS NOT NULL
-          ORDER BY revision DESC LIMIT 1",
+        .batch_row(
+            crate::db::By::Listing,
+            "SELECT v.plan_json,k.value FROM json_each(?1) k JOIN token_market_schedule_versions v
+             ON v.share_id=k.value->>0 AND v.installation=k.value->>1 AND v.pool=k.value->>3
+             WHERE v.owner=?2 AND v.seller=?3 AND v.market=?4 AND v.rule_version=1
+               AND v.retired_ms IS NULL AND v.applied_ms IS NOT NULL ORDER BY v.revision DESC",
             params![
-                share.share_id,
-                installation,
-                share.capacity_pool_id,
+                supply::listing_key(installation, share),
                 seller.email,
                 seller.user_id,
                 market

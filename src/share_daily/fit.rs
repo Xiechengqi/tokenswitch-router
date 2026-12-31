@@ -21,17 +21,16 @@ pub(super) fn review(
     let start = today - PERIOD_DAYS;
     // Only paid days count. Sum the lots as in settle::quota_on, including
     // expansions and earlier periods, even on days with no usage report.
-    let history = rows(
-        c,
-        "WITH RECURSIVE covered(day,until,quota,applied) AS (
-           SELECT max(first_day,?2),min(first_day+days,?3),daily_usd,applied_ms
-           FROM share_daily_lots WHERE subscription_id=?1 AND status IN ('active','closed')
+    let history = c.batch_rows(By::Subscription,
+        "WITH RECURSIVE covered(day,until,quota,applied,sub) AS (
+           SELECT max(first_day,?2),min(first_day+days,?3),daily_usd,applied_ms,subscription_id
+           FROM share_daily_lots WHERE subscription_id IN (SELECT value FROM json_each(?1)) AND status IN ('active','closed')
              AND first_day<?3 AND first_day+days>?2
-           UNION ALL SELECT day+1,until,quota,applied FROM covered WHERE day+1<until
+           UNION ALL SELECT day+1,until,quota,applied,sub FROM covered WHERE day+1<until
          )
-         SELECT d.day,SUM(d.quota),MIN(d.applied),COALESCE(u.used_picos,'0'),COALESCE(u.unpriced_requests,0)
-         FROM covered d LEFT JOIN share_daily_usage u ON u.subscription_id=?1 AND u.day=d.day
-         GROUP BY d.day",
+         SELECT d.day,SUM(d.quota),MIN(d.applied),COALESCE(u.used_picos,'0'),COALESCE(u.unpriced_requests,0),d.sub
+         FROM covered d LEFT JOIN share_daily_usage u ON u.subscription_id=d.sub AND u.day=d.day
+         GROUP BY d.sub,d.day",
         params![s.id, start, today],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?, r.get::<_, i64>(4)?)),

@@ -219,8 +219,8 @@ pub(crate) fn continuation_tx(
 /// The figure for one day, and whether it is final.
 pub(super) fn on(c: &Connection, sub: &str, day: i64) -> Result<Option<(i128, bool)>> {
     let row: Option<(String, bool)> = c
-        .query_row(
-            "SELECT used_picos,final FROM share_daily_usage WHERE subscription_id=?1 AND day=?2",
+        .batch_row(crate::db::By::Subscription,
+            "SELECT used_picos,final,subscription_id FROM share_daily_usage WHERE subscription_id IN (SELECT value FROM json_each(?1)) AND day=?2",
             params![sub, day],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -230,10 +230,13 @@ pub(super) fn on(c: &Connection, sub: &str, day: i64) -> Result<Option<(i128, bo
 
 fn latest(c: &Connection, s: &Sub) -> Result<Option<crate::share_value_pricing::ValueQuotaStatus>> {
     let raw: Option<String> = c
-        .query_row(
-            "SELECT payload_json FROM share_value_quota_projections WHERE installation_id=?1 AND share_id=?2 AND email=?3
-             ORDER BY synced_at_ms DESC LIMIT 1",
-            params![s.installation, s.share, s.email],
+        .batch_row(
+            By::Subscription,
+            "SELECT p.payload_json,s.id FROM share_daily_subscriptions s
+         JOIN share_value_quota_projections p ON p.installation_id=s.installation_id
+           AND p.share_id=s.share_id AND p.email=s.buyer_email
+         WHERE s.id IN (SELECT value FROM json_each(?1)) ORDER BY p.synced_at_ms DESC",
+            params![s.id],
             |r| r.get(0),
         )
         .optional()?;
@@ -244,11 +247,11 @@ pub(super) fn ever_used(c: &Connection, s: &Sub) -> Result<bool> {
     if s.trial {
         return Ok(latest(c, s)?.is_some_and(|p| p.used_picos.parse::<i128>().is_ok_and(|n| n > 0)));
     }
-    Ok(c.query_row(
+    Ok(c.batch_scalar(
+        crate::db::By::Subscription,
         "SELECT EXISTS(SELECT 1 FROM share_daily_usage WHERE subscription_id=?1
          AND (CAST(used_picos AS INTEGER)>0 OR unpriced_requests>0))",
         params![s.id],
-        |r| r.get(0),
     )?)
 }
 
@@ -570,9 +573,9 @@ pub(crate) fn capacity_tx(c: &Connection, installation: &str, item: &Capacity) -
 /// Whole dollars a day, or nothing without a recent figure.
 pub(super) fn capacity(c: &Connection, share: &str, ts: i64) -> Result<Value> {
     let row: Option<(i64, i64, String, i64)> = c
-        .query_row(
-            "SELECT window_days,used_milli,metered_picos,observed_ms FROM share_daily_capacity
-             WHERE share_id=?1 AND observed_ms>?2",
+        .batch_row(crate::db::By::Share,
+            "SELECT window_days,used_milli,metered_picos,observed_ms,share_id FROM share_daily_capacity
+             WHERE share_id IN (SELECT value FROM json_each(?1)) AND observed_ms>?2",
             params![share, ts - 3 * DAY_MS],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )

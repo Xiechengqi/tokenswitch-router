@@ -13,6 +13,9 @@ pub use libsql::TransactionBehavior;
 use libsql::params::Params as LibsqlParams;
 use thiserror::Error;
 
+mod page;
+pub(crate) use page::By;
+
 pub mod types {
     pub use libsql::Value;
 
@@ -337,6 +340,8 @@ fn is_remote_unavailable(error: &libsql::Error) -> bool {
 
 #[derive(Clone)]
 pub struct Connection {
+    pub(crate) file_backed: bool,
+    page: Option<Arc<Mutex<page::Page>>>,
     inner: libsql::Connection,
     database: Arc<libsql::Database>,
     mode: ConnectionMode,
@@ -363,8 +368,9 @@ impl Connection {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         database_runtime().run(ConnectionMode::Local, async move {
-            let database = libsql::Builder::new_local(path).build().await?;
-            Self::from_database(database, ConnectionMode::Local, 0)
+            let database = libsql::Builder::new_local(&path).build().await?;
+            let file_backed = path != Path::new(":memory:") && !path.as_os_str().is_empty();
+            Self::from_database(database, ConnectionMode::Local, 0, file_backed)
         })
     }
 
@@ -372,7 +378,7 @@ impl Connection {
     pub fn open_in_memory() -> Result<Self> {
         database_runtime().run(ConnectionMode::Local, async move {
             let database = libsql::Builder::new_local(":memory:").build().await?;
-            Self::from_database(database, ConnectionMode::Local, 0)
+            Self::from_database(database, ConnectionMode::Local, 0, false)
         })
     }
 
@@ -393,6 +399,7 @@ impl Connection {
                     database,
                     ConnectionMode::TursoReplica,
                     replicated.frames_synced(),
+                    false,
                 )
             })
             .map_err(|error| classify_error(ConnectionMode::TursoReplica, error))
@@ -402,10 +409,13 @@ impl Connection {
         database: libsql::Database,
         mode: ConnectionMode,
         frames_synced: usize,
+        file_backed: bool,
     ) -> Result<Self> {
         let database = Arc::new(database);
         let inner = database.connect()?;
         let connection = Self {
+            file_backed,
+            page: None,
             inner,
             database,
             mode,
@@ -581,6 +591,8 @@ impl Connection {
         });
         let transaction = self.track_remote_operation(transaction)?;
         let transaction_connection = Connection {
+            file_backed: self.file_backed,
+            page: None,
             inner: transaction.deref().clone(),
             database: self.database.clone(),
             mode: self.mode,

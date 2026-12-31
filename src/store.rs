@@ -1062,8 +1062,12 @@ fn build_dashboard_country_aggregation(
     (country_map_points, country_boards, country_counts)
 }
 
+type DailyCatalogEntry = Arc<tokio::sync::OnceCell<(StdInstant, serde_json::Value)>>;
+type DailyCatalog = HashMap<(i64, Option<String>), DailyCatalogEntry>;
+
 #[derive(Clone)]
 pub struct AppStore {
+    pub(crate) share_daily_catalog: Arc<Mutex<DailyCatalog>>,
     pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
     pub(crate) client_clock: Arc<crate::client_clock::ClientClock>,
@@ -1888,6 +1892,46 @@ impl CleanupResult {
 }
 
 impl AppStore {
+    /// One snapshot per page. Queue before spawning so dropping a waiting request
+    /// removes it from the queue. The worker owns its permit until it exits.
+    pub(crate) async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let db = self.conn.clone();
+        #[cfg(test)]
+        db.reader_wait.notify_one();
+        let permit = db
+            .readers
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("read queue stays open");
+        let (send, receive) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let reader = db.open_reader();
+            let main = reader.is_none().then(|| db.blocking_lock());
+            if send.is_closed() {
+                return;
+            }
+            let c = reader.as_ref().or(main.as_deref()).unwrap();
+            let _ = send.send((|| {
+                // Remote replicas keep the existing primary connection semantics.
+                if !c.is_local() {
+                    return read(&c.page());
+                }
+                let tx = c.transaction_with_behavior(TransactionBehavior::ReadOnly)?;
+                let value = read(&tx.page())?;
+                tx.commit()?;
+                Ok(value)
+            })());
+        });
+        receive
+            .await
+            .map_err(|_| AppError::Internal("database read failed".into()))?
+    }
+
     pub fn new(config: &Config) -> Result<Self, AppError> {
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|e| AppError::Internal(format!("create data dir failed: {e}")))?;
@@ -1969,6 +2013,7 @@ impl AppStore {
             catalogs: Default::default(),
             client_clock: Default::default(),
             tunnel_gets: Default::default(),
+            share_daily_catalog: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             share_daily_hourly: Default::default(),
@@ -2262,6 +2307,7 @@ impl AppStore {
             catalogs: Default::default(),
             client_clock: Default::default(),
             tunnel_gets: Default::default(),
+            share_daily_catalog: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             share_daily_hourly: Default::default(),
@@ -19524,14 +19570,13 @@ pub(crate) fn share_free_access_intent_active_tx(
     conn: &Connection,
     share_id: &str,
 ) -> Result<bool, AppError> {
-    conn.query_row(
+    conn.batch_scalar(crate::db::By::Share,
         "SELECT EXISTS(
              SELECT 1 FROM share_free_access_intents intent
              JOIN shares s ON s.share_id = intent.share_id AND s.installation_id = intent.installation_id
              WHERE intent.share_id = ?1 AND intent.expires_at > ?2
          )",
-        params![share_id, share_fence_time(Utc::now())],
-        |row| row.get(0),
+        params![share_id, share_fence_time(conn.page_time())],
     )
     .map_err(|e| AppError::Internal(format!("read free access intent failed: {e}")))
 }
@@ -26557,12 +26602,11 @@ pub(crate) fn get_active_share_edit(
     conn: &Connection,
     share_id: &str,
 ) -> Result<Option<ShareEditView>, AppError> {
-    conn.query_row(
-        "SELECT id, share_id, installation_id, revision, status, patch_json, created_by_email, created_at, updated_at, applied_at, error_message
+    conn.batch_row(crate::db::By::Share,
+        "SELECT id, share_id, installation_id, revision, status, patch_json, created_by_email, created_at, updated_at, applied_at, error_message,share_id
          FROM share_edit_requests
-         WHERE share_id = ?1 AND status = 'pending' AND retired_at IS NULL
-         ORDER BY revision DESC
-         LIMIT 1",
+         WHERE share_id IN (SELECT value FROM json_each(?1)) AND status = 'pending' AND retired_at IS NULL
+         ORDER BY revision DESC",
         params![share_id],
         share_edit_from_row,
     )

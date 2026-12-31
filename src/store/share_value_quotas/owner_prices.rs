@@ -161,17 +161,16 @@ pub(super) fn read_owner_prices(
     conn: &Connection,
     installation: &str,
 ) -> Result<Vec<OwnerPriceRow>, AppError> {
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT {PRICE_COLUMNS} FROM share_value_owner_model_prices WHERE installation_id=?1 ORDER BY model_key"
-        ))
-        .map_err(db_error)?;
-    let rows = statement
-        .query_map(params![installation], price_row)
-        .map_err(db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error);
-    rows
+    conn.batch_rows(
+        crate::db::By::Client,
+        &format!(
+            "SELECT {PRICE_COLUMNS},installation_id FROM share_value_owner_model_prices
+                  WHERE installation_id IN (SELECT value FROM json_each(?1)) ORDER BY model_key"
+        ),
+        params![installation],
+        price_row,
+    )
+    .map_err(db_error)
 }
 fn owner_digest(prices: &[OwnerPriceRow]) -> Result<String, AppError> {
     if prices.is_empty() {
@@ -350,11 +349,11 @@ pub(super) fn installation_tariff_meta(
     resources: bool,
 ) -> Result<SettingsMeta, AppError> {
     let own: Option<(i64, String, i64)> = conn
-        .query_row(
-            "SELECT t.version,t.revision,max(t.effective_from_ms,s.effective_from_ms)
+        .batch_row(crate::db::By::Client,
+            "SELECT t.version,t.revision,max(t.effective_from_ms,s.effective_from_ms),t.installation_id
              FROM share_value_pricing_installation_tariffs t
              JOIN share_value_pricing_snapshots s ON s.revision=t.revision
-             WHERE t.installation_id=?1 AND t.tariff_kind=?2",
+             WHERE t.installation_id IN (SELECT value FROM json_each(?1)) AND t.tariff_kind=?2",
             params![installation, if resources { RESOURCE } else { TEXT }],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -441,8 +440,8 @@ pub(crate) fn active_resources(
     installation: &str,
 ) -> Result<Option<Arc<PricingSnapshot>>, AppError> {
     let revision: Option<String> = conn
-        .query_row(
-            "SELECT revision FROM share_value_pricing_activations WHERE installation_id=?1",
+        .batch_row(crate::db::By::Client,
+            "SELECT revision,installation_id FROM share_value_pricing_activations WHERE installation_id IN (SELECT value FROM json_each(?1))",
             params![installation],
             |r| r.get(0),
         )
@@ -454,7 +453,7 @@ pub(crate) fn active_resources(
     if let Some(snapshot) = cached_tariff(&revision) {
         return Ok(Some(snapshot));
     }
-    let json: Option<String> = conn.query_row(
+    let json: Option<String> = conn.cached_row(
         "SELECT payload_json FROM share_value_pricing_snapshots WHERE revision=?1 AND payload_json!='{}'",
         params![revision], |r| r.get(0)).optional().map_err(db_error)?;
     let Some(json) = json else {
@@ -472,7 +471,7 @@ pub(crate) fn active_resources(
 
 /// The published global tariff of one kind.
 fn global_meta(conn: &Connection, kind: &str) -> Result<Option<(String, i64)>, AppError> {
-    conn.query_row(
+    conn.cached_row(
         if kind == RESOURCE {
             "SELECT s.revision,s.effective_from_ms FROM share_value_resource_pricing_config c
              JOIN share_value_pricing_snapshots s ON s.revision=c.revision WHERE c.singleton=1"
@@ -506,7 +505,7 @@ impl GlobalBase {
         let source = match cached_tariff(&revision) {
             Some(parsed) => TariffSource::Parsed(parsed),
             None => TariffSource::Json(
-                conn.query_row(
+                conn.cached_row(
                     "SELECT payload_json FROM share_value_pricing_snapshots WHERE revision=?1",
                     params![revision],
                     |r| r.get(0),
@@ -1181,6 +1180,50 @@ pub(crate) struct EffectivePrices {
     owner_filled: HashSet<String>,
 }
 impl EffectivePrices {
+    /// Called on a blocking reader, with the same tariff and overrides as the editor.
+    pub(crate) fn read(
+        c: &Connection,
+        installation: &str,
+        catalog: &crate::model_price_catalog::PricingCatalog,
+    ) -> Result<Self, AppError> {
+        Self::build(
+            read_owner_prices(c, installation)?,
+            GlobalBase::read_served(c, installation)?,
+            catalog,
+        )
+    }
+
+    fn build(
+        prices: Vec<OwnerPriceRow>,
+        base: Option<GlobalBase>,
+        catalog: &crate::model_price_catalog::PricingCatalog,
+    ) -> Result<Self, AppError> {
+        let base = match base {
+            Some(base) => quota::layered(&base.snapshot()?, base.supplier.as_deref())?,
+            None => {
+                let key = format!("catalog:{}", catalog.revision());
+                match cached_tariff(&key) {
+                    Some(base) => base,
+                    None => {
+                        let base = Arc::new(
+                            catalog
+                                .execution_snapshot(Utc::now().timestamp())
+                                .map_err(db_error)?,
+                        );
+                        remember_tariff(&key, &base);
+                        base
+                    }
+                }
+            }
+        };
+        let owner_filled = prices
+            .into_iter()
+            .map(|p| p.model_key)
+            .filter(|key| !shadowed_by(&base, key))
+            .collect();
+        Ok(Self { base, owner_filled })
+    }
+
     pub(crate) fn platform_mapping(&self, model: &str) -> bool {
         self.base
             .exact_aliases
@@ -1324,33 +1367,10 @@ impl AppStore {
                 GlobalBase::read_served(&conn, installation)?,
             )
         };
-        let base = match base {
-            Some(base) => base.snapshot_off_runtime().await?,
-            None => {
-                let catalog = self.pricing_catalog();
-                let key = format!("catalog:{}", catalog.revision());
-                match cached_tariff(&key) {
-                    Some(base) => base,
-                    None => tokio::task::spawn_blocking(move || {
-                        let base = Arc::new(
-                            catalog
-                                .execution_snapshot(Utc::now().timestamp())
-                                .map_err(db_error)?,
-                        );
-                        remember_tariff(&key, &base);
-                        Ok::<_, AppError>(base)
-                    })
-                    .await
-                    .map_err(join_error)??,
-                }
-            }
-        };
-        let owner_filled = prices
-            .into_iter()
-            .map(|price| price.model_key)
-            .filter(|key| !shadowed_by(&base, key))
-            .collect();
-        Ok(EffectivePrices { base, owner_filled })
+        let catalog = self.pricing_catalog();
+        tokio::task::spawn_blocking(move || EffectivePrices::build(prices, base, &catalog))
+            .await
+            .map_err(join_error)?
     }
     /// Reads the installation's prices as they will be after `edit`, then
     /// derives its overlays on a blocking thread, outside the DB lock.

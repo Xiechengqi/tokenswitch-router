@@ -29,7 +29,7 @@ fn official(c: &Connection, share: &str) {
     report(c, share, openai, Some("codex.codex_oauth"));
 }
 
-fn relay(c: &Connection, share: &str) {
+pub(super) fn relay(c: &Connection, share: &str) {
     let typed = identity("family.custom_http", "custom", "Newbie");
     report(c, share, typed, Some("codex.custom_http"));
 }
@@ -45,7 +45,7 @@ fn verify(c: &Connection, share: &str, market: &str, until: i64) {
     .unwrap();
 }
 
-fn shop(c: &Connection, who: Option<&Buyer>, ts: i64) -> Value {
+pub(super) fn shop(c: &Connection, who: Option<&Buyer>, ts: i64) -> Value {
     let mut view = views::catalog(c, who, 30, None, ts).unwrap();
     source::attach(c, MARKET, &mut view, ts).unwrap();
     view

@@ -323,6 +323,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（逐条说明见[迁移历史](migration-history.md)）。
 
+使用本地文件库时，每日额度 Share、Token 市场和在线 Client 列表的页面读取使用独立只读连接，在一个事务内生成整页数据。每个业务库同时最多执行 4 个这样的读取，其余排队。登录校验仍走主连接，下单时在主锁内重新核对权限和余量。
+
 **数据库模式**:
 
 - `local` 使用独立的本地 libSQL 文件和 WAL。启动 10 分钟后开始按文件时间检查，相隔 24 小时保存一份每日备份。已有库需要升级时，`schema::apply_with_hook` 在校验通过、第一条待执行迁移之前同步备份一次。新库和无待执行项的启动跳过钩子。失败会记录原因并继续升级。

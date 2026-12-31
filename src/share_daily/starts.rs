@@ -94,17 +94,38 @@ pub(super) fn summary(
     day: i64,
     offer: Option<&str>,
 ) -> Result<Value> {
-    Ok(c.query_row(
-        "SELECT COUNT(*),SUM(l.amount_units),MIN(l.first_day)
+    let starts = c.batch_rows(
+        By::Share,
+        "SELECT s.offer_id,l.amount_units,l.first_day,s.share_id
          FROM share_daily_subscriptions s CROSS JOIN share_daily_lots l ON l.subscription_id=s.id
-         WHERE s.share_id=?1 AND s.provider_user_id=?2 AND s.kind='paid' AND s.status='pending'
+         WHERE s.share_id IN (SELECT value FROM json_each(?1)) AND s.provider_user_id=?2
+           AND s.kind='paid' AND s.status='pending'
            AND l.status IN ('scheduled','pending') AND l.status='scheduled' AND l.kind='base'
-           AND l.period_seq=1 AND l.first_day<=?3 AND ((?4 IS NULL AND l.first_day=?3) OR s.offer_id=?4)",
-        params![share, seller, day, offer], |r| {
-            let count = r.get::<_,i64>(0)?;
-            if count == 0 { return Ok(Value::Null) }
-            Ok(json!({"count":count,"amountUnits":units(r.get(1)?),"deadlineMs":(r.get::<_,i64>(2)?+1)*DAY_MS}))
-        })?)
+           AND l.period_seq=1 AND l.first_day<=?3",
+        params![share, seller, day],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
+    let mut count = 0;
+    let mut amount = 0;
+    let mut first = day;
+    for (id, fee, start) in starts {
+        if offer.map_or(start == day, |o| o == id) {
+            count += 1;
+            amount += fee;
+            first = first.min(start);
+        }
+    }
+    Ok(if count == 0 {
+        Value::Null
+    } else {
+        json!({"count":count,"amountUnits":units(amount),"deadlineMs":(first+1)*DAY_MS})
+    })
 }
 
 pub(super) fn seller_notice(

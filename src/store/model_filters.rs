@@ -353,10 +353,10 @@ fn protect_contracts(
 
 pub(crate) fn ensure_orders_open(conn: &Connection, id: &str) -> Result<(), AppError> {
     let pending: bool = conn
-        .query_row(
+        .batch_scalar(
+            crate::db::By::Share,
             "SELECT EXISTS(SELECT 1 FROM share_model_filter_intents WHERE share_id=?1)",
             params![id],
-            |r| r.get(0),
         )
         .map_err(err)?;
     if pending {
