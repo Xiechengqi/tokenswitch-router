@@ -419,8 +419,11 @@ fn requests(
             .query_map(params![market], |r| row(r))?
             .collect::<crate::db::Result<Vec<_>>>()?;
     for r in rows {
-        if let Some((install, share)) =
-            crate::store::select_shares(c, None, None, Some(&r.share_id))?.pop()
+        let item = match crate::store::observed_shares(c, None, Some(&r.share_id)) {
+            Err(e) if e.code() == Some("share_unavailable") => continue,
+            result => result?.pop(),
+        };
+        if let Some((install, share)) = item
             && admission::identity(&install, &share, market).as_ref() == Some(&r.identity)
         {
             visit(r, share)?;
@@ -514,4 +517,36 @@ pub(super) async fn decline(
         decline_tx(c, &actor, &id, input, ts)
     })?;
     Ok(Json(json!({"ok":true})))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn queue_defers_corrupt_rows_but_retires_a_changed_identity() {
+    use crate::store::{
+        AppStore,
+        tests::{insert_installation, insert_share},
+    };
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    insert_installation(&store, "sample").await;
+    for id in ["sample-auth", "sample-provider", "sample-changed"] {
+        insert_share(&store, "sample", id, id, "active").await;
+    }
+    let c = store.conn.lock().await;
+    c.execute(
+        "UPDATE shares SET user_grants_json='{' WHERE share_id='sample-auth'",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE shares SET app_providers_json='{' WHERE share_id='sample-provider'",
+        [],
+    )
+    .unwrap();
+    for id in ["sample-auth", "sample-provider", "sample-changed"] {
+        c.execute("INSERT INTO token_source_requests(id,share_id,seller,market,identity,models,note,created_ms)
+            VALUES(?1,?1,'sample','market@example.com','old','[]','sample',1)",params![id]).unwrap();
+    }
+    queue(&c, "market@example.com", 1000).unwrap();
+    let open:String=c.query_row("SELECT group_concat(share_id) FROM (SELECT share_id FROM token_source_requests WHERE closed_ms IS NULL ORDER BY share_id)",[],|r|r.get(0)).unwrap();
+    assert_eq!(open, "sample-auth,sample-provider");
 }

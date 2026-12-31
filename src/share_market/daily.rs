@@ -445,10 +445,15 @@ pub(crate) fn sample_model_tx(
     use crate::models::ShareProviderModelPolicy;
     let raw: Option<String> = conn
         .query_row(
-            "SELECT app_runtimes_json FROM shares WHERE share_id=?1 AND app_type=?2
-         AND trim(json_extract(bindings_json, '$.' || ?2)) != ''",
+            "SELECT app_runtimes_json, bindings_json FROM shares WHERE share_id=?1 AND app_type=?2",
             params![share, app],
-            |r| r.get(0),
+            |r| {
+                if share_read::bindings(share, r.get(1)?).is_some_and(|map| map.contains_key(app)) {
+                    r.get(0)
+                } else {
+                    Ok(None)
+                }
+            },
         )
         .optional()?
         .flatten();
@@ -479,6 +484,7 @@ pub(crate) struct DailyShare {
     pub account_end_ms: Option<i64>,
     pub expires_ms: Option<i64>,
     pub app: String,
+    pub bound_provider: Option<String>,
     pub parallel_limit: Option<i64>,
     /// The Share enforces per-operation permissions, so a grant must name them.
     pub adopted: bool,
@@ -557,19 +563,20 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
     let row = conn
         .query_row(
             "SELECT installation_id, owner_email, app_type, parallel_limit,
-                    capability_policy_json IS NOT NULL OR COALESCE(share_access_policy_version, 0) >= ?2,
+                    capability_policy_json IS NOT NULL,
                     COALESCE(user_grants_json, '{}'), COALESCE(bindings_json, '{}'),
                     app_runtimes_json, app_providers_json, token_limit>=0 AND tokens_used>=token_limit,
-                    subdomain, expires_at, market_source_json
+                    subdomain, expires_at, market_source_json, share_access_policy_version
              FROM shares WHERE share_id = ?1",
-            params![share_id, crate::models::GRANT_CAPABILITY_CONTRACT_VERSION],
+            params![share_id],
             |row| {
+                let version = share_read::version(row, 13, share_id)?;
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, bool>(4)?,
+                    row.get::<_, bool>(4)? || version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
@@ -601,7 +608,11 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
     else {
         return Ok(None);
     };
-    let metadata = AppMetadata::parse(&bindings, runtimes.as_deref(), providers.as_deref());
+    let metadata = AppMetadata::with_bindings(
+        share_read::bindings(share_id, Some(bindings)).unwrap_or_default(),
+        runtimes.as_deref(),
+        providers.as_deref(),
+    );
     let (quota, quota_blocked, authentication_failed, account_end_ms) =
         account_quota(&metadata, &app);
     let capability = app_capabilities(&metadata, &app, false)
@@ -619,6 +630,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         expires_ms: parse_provider_expiry(Some(&expires_at))
             .filter(|at| chrono::Datelike::year(at) < 2090)
             .map(|at| at.timestamp_millis()),
+        bound_provider: metadata.bindings.get(&app).cloned(),
         app,
         parallel_limit: parallel_limit.filter(|limit| *limit > 0),
         adopted,

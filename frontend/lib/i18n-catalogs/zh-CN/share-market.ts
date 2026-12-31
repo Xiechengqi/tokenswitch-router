@@ -857,6 +857,7 @@ export default {
  "shareMarket.shareStatus.active": "已启用",
  "shareMarket.shareStatus.expired": "已过期",
  "shareMarket.shareStatus.paused": "已暂停",
+ "shareMarket.shareStatus.unavailable": "暂时不可用",
  "shareMarket.shareUrl": "Share 地址",
  "shareMarket.sortAsc": "升序",
  "shareMarket.sortBy": "按 {column} 排序",

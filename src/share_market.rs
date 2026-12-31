@@ -25,6 +25,7 @@ use crate::models::{
     ShareTokenPeriod, ShareUpstreamQuotaTierHint, ShareUserGrant, ShareUserPolicy,
 };
 use crate::share_value_pricing::ValueQuota;
+use crate::store::share_read::{self, ReconciliationScope};
 use crate::store::{AppStore, ShareRouteTarget, fetch_share_runtime_snapshot_from_route};
 
 mod client_entries;
@@ -1906,7 +1907,7 @@ fn load_share_availability_record_tx(
             Ok(ShareAvailabilityRecord {
                 share_status: row.get(0)?,
                 expires_at: row.get(1)?,
-                contract_version: row.get(2)?,
+                contract_version: i64::from(share_read::version(row, 2, share_id)?),
                 app_type: row.get(3)?,
                 parallel_limit: row.get(4)?,
                 runtime_refreshed_at: row.get(5)?,
@@ -2811,6 +2812,12 @@ pub(crate) fn reconcile_share_contract_integrity_tx(
                 .collect::<Result<Vec<_>, _>>()
         })
         .map_err(map_db("read Share contracts for integrity check"))?;
+    if !subscription_ids.is_empty()
+        && share_read::reconciliation(conn, share_id)?
+            .is_some_and(|s| s.scope != ReconciliationScope::Full)
+    {
+        return Ok(());
+    }
     for subscription_id in subscription_ids {
         let Some(record) = subscription_record(conn, &subscription_id)? else {
             continue;
@@ -3448,8 +3455,20 @@ struct AppMetadata {
 
 impl AppMetadata {
     fn parse(bindings: &str, runtimes: Option<&str>, providers: Option<&str>) -> Self {
+        Self::with_bindings(
+            serde_json::from_str(bindings).unwrap_or_default(),
+            runtimes,
+            providers,
+        )
+    }
+
+    fn with_bindings(
+        bindings: BTreeMap<String, String>,
+        runtimes: Option<&str>,
+        providers: Option<&str>,
+    ) -> Self {
         Self {
-            bindings: serde_json::from_str(bindings).unwrap_or_default(),
+            bindings,
             runtimes: runtimes
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default(),
@@ -4961,7 +4980,7 @@ fn listing_reopen_capability_tx(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)? != 0,
-                    row.get::<_, i64>(5)?,
+                    i64::from(share_read::version(row, 5, &row.get::<_, String>(0)?)?),
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
                     row.get::<_, Option<String>>(8)?,
@@ -5745,7 +5764,7 @@ impl AppStore {
                             WHERE intent.share_id = s.share_id
                               AND intent.installation_id = s.installation_id
                               AND intent.expires_at > ?3
-                        )
+                        ), s.user_grants_json, s.capability_policy_json
                  FROM shares s
                  WHERE lower(s.owner_email) = lower(?1)
                  ORDER BY s.share_name, s.share_id",
@@ -5754,17 +5773,24 @@ impl AppStore {
         let now = crate::store::share_fence_time(Utc::now());
         let rows = statement
             .query_map(params![session.email, session.user_id, now], |row| {
+                let share_id: String = row.get(0)?;
+                let access = share_read::bound_access(row, &share_id, [18, 5, 24, 25])?;
+                let unavailable = access.is_none();
                 let app_type: String = row.get(2)?;
-                let bindings_json: String = row.get(5)?;
-                let share_status: String = row.get(6)?;
+                let share_status: String = if unavailable {
+                    "unavailable".into()
+                } else {
+                    row.get(6)?
+                };
                 let parallel_limit: i64 = row.get(7)?;
                 let token_limit: i64 = row.get(8)?;
                 let periods_json: String = row.get(11)?;
-                let free_access = row.get::<_, i64>(10)? != 0;
+                let free_access = !unavailable && row.get::<_, i64>(10)? != 0;
                 let active_listing_id: Option<String> = row.get(15)?;
                 let reopen_listing_id: Option<String> = row.get(16)?;
                 let has_active_rentals = row.get::<_, i64>(17)? != 0;
-                let contract_version: i64 = row.get(18)?;
+                let access = access.unwrap_or_default();
+                let contract_version = i64::from(access.version);
                 let pending_free_access = row.get::<_, bool>(23)?
                     || row
                         .get::<_, Option<String>>(19)?
@@ -5781,16 +5807,15 @@ impl AppStore {
                     gemini: row.get::<_, i64>(14)? != 0,
                 };
                 // This query is scoped to the authenticated current Share owner.
-                let app_capabilities = app_capabilities_for_viewer(
-                    &bindings_json,
+                let metadata = AppMetadata::with_bindings(
+                    access.bindings,
                     app_runtimes_json.as_deref(),
                     app_providers_json.as_deref(),
-                    &app_type,
-                    true,
-                )
-                .into_iter()
-                .filter(|capability| share_supports_app(&support, &capability.app))
-                .collect();
+                );
+                let app_capabilities: Vec<_> = app_capabilities(&metadata, &app_type, true)
+                    .into_iter()
+                    .filter(|capability| share_supports_app(&support, &capability.app))
+                    .collect();
                 let create_blocked_reason = if active_listing_id.is_some() {
                     Some("active_listing")
                 } else if reopen_listing_id.is_some() {
@@ -5822,16 +5847,16 @@ impl AppStore {
                     "available"
                 };
                 Ok(OwnedShareView {
-                    provider_identity: crate::provider_presentation::identity_from_json(
-                        &bindings_json,
-                        app_providers_json.as_deref(),
+                    provider_identity: crate::provider_presentation::aggregate(
+                        &metadata.bindings,
+                        &metadata.providers,
                     ),
-                    share_id: row.get(0)?,
+                    share_id,
                     share_name: row.get(1)?,
                     app_type: app_type.clone(),
                     subdomain: row.get(3)?,
                     owner_email: row.get(4)?,
-                    supported_apps: enabled_share_apps(&bindings_json, &app_type, &support),
+                    supported_apps: app_capabilities.iter().map(|cap| cap.app.clone()).collect(),
                     app_capabilities,
                     share_status,
                     expires_at: (!expires_at.trim().is_empty()).then_some(expires_at),
@@ -12666,21 +12691,17 @@ impl AppStore {
             let Some(record) = subscription_record(&tx, &subscription_id)? else {
                 continue;
             };
-            let share: Option<(String, String, Option<String>)> = tx
-                .query_row(
-                    "SELECT share_status, COALESCE(owner_email, ''), user_grants_json
-                     FROM shares WHERE share_id = ?1",
-                    params![record.share_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(map_db("read Share during market reconciliation"))?;
-            let share_valid = share.as_ref().is_some_and(|(status, owner_email, _)| {
-                status == "active" && owner_email.eq_ignore_ascii_case(&record.owner_email)
+            let share = share_read::reconciliation(&tx, &record.share_id)?;
+            let check_integrity = match share.as_ref().map(|s| s.scope) {
+                Some(ReconciliationScope::Unavailable) => continue,
+                Some(ReconciliationScope::AccessOnly) => false,
+                Some(ReconciliationScope::Full) | None => true,
+            };
+            let share_valid = share.as_ref().is_some_and(|s| {
+                s.status == "active" && s.owner_email.eq_ignore_ascii_case(&record.owner_email)
             });
-            let entitlement_grant = share.as_ref().and_then(|(_, _, grants)| {
-                active_entitlement_grant(grants.as_deref(), &record.entitlement_id)
-            });
+            let grants = share.as_ref().and_then(|s| s.grants.as_deref());
+            let entitlement_grant = active_entitlement_grant(grants, &record.entitlement_id);
             let has_entitlement = entitlement_grant.is_some();
             if has_entitlement && let Err(error) = rentals::notify(&tx, &record, now_dt) {
                 tracing::warn!(subscription_id=%record.id, ?error, "Share quota notice deferred");
@@ -12693,13 +12714,7 @@ impl AppStore {
             {
                 let expires_at_dt = parse_time(expires_at)?;
                 if expires_at_dt <= now_dt {
-                    expire_service_term_tx(
-                        &tx,
-                        &record,
-                        share.as_ref().and_then(|(_, _, grants)| grants.as_deref()),
-                        expires_at,
-                        &now,
-                    )?;
+                    expire_service_term_tx(&tx, &record, grants, expires_at, &now)?;
                     continue;
                 }
                 if expires_at_dt <= now_dt + Duration::hours(24) {
@@ -12733,9 +12748,17 @@ impl AppStore {
             if !matches!(
                 record.status.as_str(),
                 SUB_REVOKE_PENDING | SUB_REVOKE_FAILED | SUB_RELEASED | SUB_GRANT_FAILED
-            ) && reconcile_subscription_integrity_tx(&tx, &record, now_dt)?
-            {
-                continue;
+            ) {
+                // Without an intact snapshot, continue ordinary billing only for
+                // compatible contracts. Neither resume nor time out a pending repair.
+                let defer = if check_integrity {
+                    reconcile_subscription_integrity_tx(&tx, &record, now_dt)?
+                } else {
+                    record.integrity_state != "compatible"
+                };
+                if defer {
+                    continue;
+                }
             }
 
             if matches!(

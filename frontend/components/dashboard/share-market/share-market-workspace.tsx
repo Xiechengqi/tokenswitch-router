@@ -13,7 +13,8 @@ import { ClientShareMarketProvider } from "../client-share-market";
 import { ShareMarketBuyerCatalog } from "@/components/dashboard/share-market/buyer-catalog";
 import { shareMarketMutationError } from "@/components/dashboard/share-market/market-utils";
 import { ShareMarketOwnerWorkspace } from "@/components/dashboard/share-market/owner-workspace";
-import { ShareRentalAuditPanel } from "@/components/dashboard/share-market/rental-audit-panel";
+import { lazyModule } from "@/components/common/lazy-module";
+import type { ShareRentalAuditPanel as AuditPanel } from "./rental-audit-panel";
 import { ShareTerminationDialog } from "@/components/market/share-termination-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, getShareMarketCatalog, getShareMarketOwnedListings, getShareMarketSellerSummary, getShareRentalOrderStatus } from "@/lib/api";
@@ -26,6 +27,9 @@ import { useMarketTabPreference } from "@/lib/use-market-tab-preference";
 
 type Workspace = "catalog" | "selling" | "audit";
 const SHARE_MARKET_POLL_MS = 15_000;
+const [ShareRentalAuditPanel] = lazyModule<React.ComponentProps<typeof AuditPanel>>(
+  async () => (await import("./rental-audit-panel")).ShareRentalAuditPanel,
+);
 
 export function ShareMarketWorkspace() {
   const { session, loading } = useAuth();

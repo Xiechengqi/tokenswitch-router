@@ -71,6 +71,7 @@ export function MarketShareApps({
 const OWNED_SHARE_STATUS_KEYS: Record<string, MessageKey> = {
   active: "shareMarket.shareStatus.active",
   paused: "shareMarket.shareStatus.paused",
+  unavailable: "shareMarket.shareStatus.unavailable",
   expired: "shareMarket.shareStatus.expired",
 };
 

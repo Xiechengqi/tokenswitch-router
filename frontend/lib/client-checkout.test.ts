@@ -3,6 +3,10 @@ import test from "node:test";
 import {
   clientCheckoutState,
   preserveClientDrafts,
+  readRentalAccount,
+  rememberRentalAccount,
+  rentalAccountState,
+  RENTAL_ACCOUNTS,
   trialHours,
   outageDuration,
   trialDuration,
@@ -10,6 +14,49 @@ import {
   walletReleaseScheduled,
 } from "./client-checkout";
 import type { ClientMarketAllocationQuote } from "./types";
+
+test("new catalog orders need both an account answer and consent, except self-rentals", () => {
+  const request = { selfRental: false, inCatalog: true, ack: true };
+  assert.equal(rentalAccountState({ ...request, account: null }).canConfirm, false);
+  for (const account of RENTAL_ACCOUNTS) {
+    const choice = rentalAccountState({ ...request, account });
+    assert.equal(choice.canConfirm, true);
+    assert.equal(choice.addAccount, account !== "none");
+    assert.equal(rentalAccountState({ ...request, account, ack: false }).canConfirm, false);
+  }
+  const self = rentalAccountState({ ...request, selfRental: true, account: "claude", ack: false });
+  assert.equal(self.ask, false);
+  assert.equal(self.canConfirm, true);
+  assert.equal(self.addAccount, false);
+  const board = rentalAccountState({ ...request, inCatalog: false, account: null });
+  assert.equal(board.ask, false);
+  assert.equal(board.canConfirm, true);
+});
+
+test("only a recognized browser choice is preselected and unavailable storage is harmless", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const stored = new Map<string, string>();
+  const localStorage = { getItem: (key: string) => stored.get(key), setItem: (key: string, value: string) => stored.set(key, value) };
+  try {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { localStorage } });
+    assert.equal(readRentalAccount(), null);
+    for (const account of RENTAL_ACCOUNTS) {
+      rememberRentalAccount(account);
+      assert.equal(readRentalAccount(), account);
+    }
+    localStorage.getItem = () => "invalid";
+    assert.equal(readRentalAccount(), null);
+    localStorage.getItem = localStorage.setItem = () => { throw new Error("private mode"); };
+    assert.equal(readRentalAccount(), null);
+    assert.doesNotThrow(() => rememberRentalAccount("other"));
+    Object.defineProperty(window, "localStorage", { get() { throw new Error("denied"); } });
+    assert.equal(readRentalAccount(), null);
+    assert.doesNotThrow(() => rememberRentalAccount("none"));
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 const quote: ClientMarketAllocationQuote = {
   id: "quote",

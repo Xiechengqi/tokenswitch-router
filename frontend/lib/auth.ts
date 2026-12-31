@@ -12,8 +12,10 @@ const AUTH_REFRESH_LOCK_NAME = "tokenswitch-router-auth-refresh-v2";
 const AUTH_DEVICE_IDENTITY_LOCK_NAME = "tokenswitch-router-auth-device-identity-v1";
 const FALLBACK_REFRESH_RECHECK_MS = 200;
 const DASHBOARD_URL = "/v1/dashboard";
+const SESSION_URL = "/v1/auth/session/me";
+const SESSION_TIMEOUT_MS = 10_000;
 
-let accessTokenRefresh: Promise<boolean> | null = null;
+let accessTokenRefresh: { token: string; promise: Promise<boolean | null> } | undefined;
 let authDeviceIdentityInitialization: Promise<AuthDeviceIdentity> | null = null;
 let loginRequests: { key: string; controller: AbortController } | undefined;
 
@@ -294,13 +296,14 @@ function accessTokenIsExpired(state: AuthState) {
   return Number.isFinite(expiresAt) && expiresAt <= Date.now();
 }
 
-function bearerTokenForRequest(state: AuthState) {
+export function bearerTokenForRequest(state: AuthState) {
   if (!state.accessToken || accessTokenIsExpired(state)) return null;
   return state.accessToken;
 }
 
 function changedSessionResult(expected: AuthState, current = readAuthState()): boolean | null {
   const changed =
+    !sameLoginContext(expected, current) ||
     current.accessToken !== expected.accessToken ||
     current.refreshToken !== expected.refreshToken;
   if (!changed) return null;
@@ -325,32 +328,39 @@ async function handleUnauthorizedRefresh(state: AuthState, crossTabLockHeld: boo
 async function refreshSessionWithState(state: AuthState, crossTabLockHeld: boolean) {
   if (!state.refreshToken) return false;
 
-  let response: Response;
+  const timeout = AbortSignal.timeout(SESSION_TIMEOUT_MS);
+  // A background request can be the first to discover an outage. Hand the
+  // retry to AuthProvider even if no session check was running.
+  const unavailable = () => {
+    const changed = changedSessionResult(state);
+    if (changed !== null) return changed;
+    window.dispatchEvent(new CustomEvent("router-auth-refresh-failed", { detail: timeout.aborted }));
+    return null;
+  };
+  let data;
   try {
-    response = await fetch("/v1/auth/session/refresh", {
+    const response = await fetch("/v1/auth/session/refresh", {
       method: "POST",
+      signal: timeout,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ refreshToken: state.refreshToken }),
     });
-  } catch {
-    return changedSessionResult(state) ?? false;
-  }
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
     if (response.status === 401) return handleUnauthorizedRefresh(state, crossTabLockHeld);
-    return changedSessionResult(state) ?? false;
+    if (!response.ok) return unavailable();
+    data = await response.json();
+  } catch {
+    return unavailable();
   }
 
   const changedResult = changedSessionResult(state);
   if (changedResult !== null) return changedResult;
   if (
-    typeof data.accessToken !== "string" ||
-    typeof data.refreshToken !== "string" ||
+    !data || !data.accessToken || !data.refreshToken ||
+    typeof data.accessToken !== "string" || typeof data.refreshToken !== "string" ||
     typeof data.expiresAt !== "string" ||
     typeof data.refreshExpiresAt !== "string"
   ) {
-    return false;
+    return unavailable();
   }
   mergeAuthState({
     accessToken: data.accessToken,
@@ -383,14 +393,17 @@ async function performAccessTokenRefresh() {
   }
 }
 
+/** null means the server couldn't confirm renewal. Keep the credentials for retry. */
 export async function refreshAccessToken() {
-  if (accessTokenRefresh) return accessTokenRefresh;
+  const token = readAuthState().refreshToken;
+  if (!token) return false;
+  if (accessTokenRefresh?.token === token) return accessTokenRefresh.promise;
   const pending = performAccessTokenRefresh();
-  accessTokenRefresh = pending;
+  accessTokenRefresh = { token, promise: pending };
   try {
     return await pending;
   } finally {
-    if (accessTokenRefresh === pending) accessTokenRefresh = null;
+    if (accessTokenRefresh?.promise === pending) accessTokenRefresh = undefined;
   }
 }
 
@@ -503,7 +516,7 @@ export function authFetch(input: RequestInfo | URL, init: RequestInit = {}, expe
 
 async function fetchForLogin(
   input: RequestInfo | URL, init: RequestInit, expectedContext: AuthState | undefined,
-  refresh: () => Promise<boolean>,
+  refresh: () => Promise<boolean | null>,
   dashboard?: ReturnType<typeof consumeCatalogPreload>,
 ) {
   let state = readAuthState();
@@ -522,7 +535,12 @@ async function fetchForLogin(
     return active && caller ? AbortSignal.any([active, caller]) : active || caller;
   };
   const send = async (token: string | null) => {
-    const signal = requestSignal();
+    let signal = requestSignal();
+    // Start the /me deadline after any renewal, including on a 401 retry.
+    if (input === SESSION_URL) {
+      const timeout = AbortSignal.timeout(SESSION_TIMEOUT_MS);
+      signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    }
     const result = await requestWithAccessToken(input, signal ? { ...init, signal } : init, token);
     const current = readAuthState();
     // Discard late responses before any private data reaches the new account.
@@ -552,9 +570,10 @@ async function fetchForLogin(
     }
   }
   if (accessTokenExpiresSoon(state)) {
-    await refresh();
+    const renewed = await refresh();
     state = readAuthState();
     checkLoginContext(context, state);
+    if (renewed === null && !bearerTokenForRequest(state)) return new Response(null, { status: 503 });
   }
 
   const attemptedAccessToken = bearerTokenForRequest(state);
@@ -573,6 +592,7 @@ async function fetchForLogin(
 
   const refreshed = await refresh();
   checkLoginContext(context);
+  if (refreshed === null) return new Response(null, { status: 503 });
   if (refreshed) {
     currentAccessToken = bearerTokenForRequest(readAuthState());
     if (currentAccessToken) return send(currentAccessToken);
@@ -588,12 +608,27 @@ async function fetchForLogin(
 
 export async function sessionStatus(): Promise<SessionStatus> {
   const started = readAuthState();
-  const response = await authFetch("/v1/auth/session/me", { cache: "no-store" }, started);
-  if (!response.ok) return { authenticated: false, isAdmin: false };
-  const session = await response.json();
+  const read = async () => {
+    const response = await authFetch(SESSION_URL, { cache: "no-store" }, started);
+    const session: SessionStatus | null = response.ok ? await response.json() : null;
+    const current = readAuthState();
+    checkLoginContext(started, current);
+    if (typeof session?.authenticated !== "boolean" &&
+        (current.refreshToken || (current.accessToken && response.status !== 401))) {
+      throw new AuthError("Session unavailable");
+    }
+    if (session?.authenticated && started.accessToken && !current.accessToken) throw callerAbortError();
+    return session ?? { authenticated: false, isAdmin: false };
+  };
+  let session = await read();
+  // /me can also report a rejected Bearer as a successful anonymous read.
+  // Only a rejected renewal can end a renewable login.
+  if (session.authenticated === false && started.refreshToken && started.accessToken === readAuthState().accessToken) {
+    if (await refreshAccessToken()) session = await read();
+  }
   const current = readAuthState();
   checkLoginContext(started, current);
-  // AuthProvider waits for this check before the dashboard can use its preload.
+  if (!session.authenticated && current.refreshToken) throw new AuthError("Session unavailable");
   if (session.authenticated && !current.accessToken) discardCatalogPreload(DASHBOARD_URL);
   return session;
 }

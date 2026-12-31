@@ -238,7 +238,8 @@ async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
     }
     let network = supply::Snapshot::new(state).await;
     let ts = now();
-    let (shares, products) = {
+    let mut skip_notices = std::collections::HashSet::new();
+    let (mut shares, products) = {
         let c = state.store.conn.lock().await;
         if !network.open(&c, &state.store)? {
             drop(c);
@@ -250,7 +251,7 @@ async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
         }
         listing_notices::ended_tx(&c, &state.store.market_email, ts, ends)?;
         (
-            crate::store::matching_shares(&c, None, Some(&state.store.market_email))?,
+            crate::store::sampled_shares(&c, &state.store.market_email, None, &mut skip_notices)?,
             supply::products(&c)?,
         )
     };
@@ -295,6 +296,7 @@ async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
         .store
         .token_market_readiness
         .replace(ts, samples.take_ready());
+    shares.retain(|(_, s)| !skip_notices.contains(&s.share_id));
     samples
         .observe(state, network, &shares, &products, ts)
         .await
@@ -403,7 +405,7 @@ pub(crate) fn start(state: ServerState) {
                         now(),
                         &metrics.store.pricing_catalog(),
                         price_watch.as_ref(),
-                        || crate::store::matching_shares(c, None, Some(market)),
+                        || crate::store::observed_shares(c, Some(market), None),
                     )
                 }) {
                     Ok(watch) => price_watch = Some(watch),
@@ -455,4 +457,62 @@ pub(super) fn mature_one_batch(c: &Connection, ts: i64) -> Result<usize> {
         atomic(c, |c| process(c, Task::Credit, id, ts))?;
     }
     Ok(ids.len())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unreadable_inventory_is_not_a_stop_or_an_end_of_sale() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    use crate::store::tests::{insert_installation, insert_share};
+    let mut state = proxy_test_state(&proxy_test_config("sample-watch"), Default::default());
+    state.store.market_email = std::sync::Arc::new("market@example.com".into());
+    let store = &state.store;
+    insert_installation(store, "sample").await;
+    insert_share(store, "sample", "sample-watch", "sample-watch", "active").await;
+    let market = store.market_email.as_str();
+    {
+        let c = store.conn.lock().await;
+        c.execute_batch("UPDATE token_market_settings SET enabled=1; UPDATE market_finance_control SET new_orders_paused=0;").unwrap();
+        let grants =
+            json!({(market):{"email":market,"role":"token_market","effectiveOperations":[]}});
+        c.execute("UPDATE shares SET user_grants_json=?1,share_access_policy_version=16,app_providers_json='{' WHERE share_id='sample-watch'",params![grants.to_string()]).unwrap();
+        c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
+            VALUES('sample','sample-watch','sample','owner@example.com','sample',?1,'sample-watch','[]',?2,?2)",params![market,now()]).unwrap();
+        assert!(
+            crate::store::observed_shares(&c, Some(market), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    maintain(&state, &mut None).await.unwrap();
+    {
+        let c = store.conn.lock().await;
+        let mut r = crate::account_credits::sample(now());
+        r.provider_type = Some("claude".into());
+        c.execute("UPDATE shares SET app_providers_json='{}',app_runtimes_json=?1 WHERE share_id='sample-watch'",
+            params![json!({"codex":r}).to_string()]).unwrap();
+        assert_eq!(
+            crate::store::matching_shares(&c, None, Some(market))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    maintain(&state, &mut None).await.unwrap();
+    let c = store.conn.lock().await;
+    assert!(
+        c.query_row(
+            "SELECT retired_ms IS NULL FROM token_market_listings WHERE operation='sample'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    for sql in [
+        "SELECT count(*) FROM token_market_audit WHERE action='listing_state'",
+        "SELECT count(*) FROM token_market_stops",
+        "SELECT count(*) FROM market_notification_outbox",
+    ] {
+        assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
 }
