@@ -1,6 +1,8 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, chmodSync, constants, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Each key is a libtest substring filter. Its array contains the --skip substrings.
@@ -76,24 +78,48 @@ function prepare(directory, commit) {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + "\n");
 }
 
-function runShard(directory, commit, shard) {
+// Connections in one process share SQLite's allocator locks. Four test threads
+// spend most of their time waiting for each other, so every worker is a process.
+// libtest still runs each case on its own thread with the default 2 MiB stack.
+export function dealTests(tests, workers) {
+  const hands = Array.from({ length: Math.min(workers, tests.length) }, () => []);
+  tests.forEach((test, index) => hands[index % hands.length].push(test));
+  return hands;
+}
+
+function runWorker(command, args, label) {
+  return new Promise((done, fail) => {
+    const child = spawn(command, args, {
+      stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, RUST_TEST_THREADS: "1" },
+    });
+    for (const [stream, sink] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      createInterface({ input: stream, crlfDelay: Infinity }).on("line", line => sink.write(`[${label}] ${line}\n`));
+    }
+    child.on("error", fail);
+    child.on("close", (status, signal) => done({ status, signal }));
+  });
+}
+
+async function runShard(directory, commit, shard) {
   const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
   if (manifest.commit !== commit) throw new Error("Rust test artifact belongs to another commit");
   const selection = manifest.shards[shard];
   if (!selection || !Object.keys(selection).length) throw new Error(`Missing Rust test shard: ${shard}`);
   const guard = fileURLToPath(new URL("./require-tests.sh", import.meta.url));
+  const workers = Number(process.env.RUST_TEST_WORKERS || availableParallelism());
+  if (!Number.isInteger(workers) || workers < 1) throw new Error("RUST_TEST_WORKERS must be a positive integer");
   for (const [name, tests] of Object.entries(selection)) {
     const binary = join(directory, name);
     chmodSync(binary, 0o755); // upload-artifact normalizes file permissions.
-    const result = spawnSync("bash", [
-      guard, "--expect", String(tests.length), binary, "--exact", "--format=pretty", "--color=never", ...tests,
-    ], { stdio: "inherit" });
-    if (result.error) throw result.error;
-    if (result.signal) throw new Error(`${name} interrupted by ${result.signal}`);
-    if (result.status !== 0) {
-      process.exitCode = result.status;
-      return;
+    // Every worker finishes, so one run reports all failures of the shard.
+    const results = await Promise.all(dealTests(tests, workers).map((hand, index) => runWorker("bash", [
+      guard, "--expect", String(hand.length), binary, "--exact", "--format=pretty", "--color=never", ...hand,
+    ], String(index + 1))));
+    for (const { status, signal } of results) {
+      if (signal) throw new Error(`${name} interrupted by ${signal}`);
+      if (status !== 0) process.exitCode ||= status;
     }
+    if (process.exitCode) return;
   }
 }
 
@@ -101,6 +127,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [, , command, directory, shard] = process.argv;
   const commit = process.env.GITHUB_SHA || output("git", ["rev-parse", "HEAD"]).trim();
   if (command === "prepare" && directory) prepare(resolve(directory), commit);
-  else if (command === "run" && directory && shard) runShard(resolve(directory), commit, shard);
+  else if (command === "run" && directory && shard) await runShard(resolve(directory), commit, shard);
   else throw new Error("Usage: rust-test-shards.mjs prepare DIR | run DIR SHARD");
 }

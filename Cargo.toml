@@ -7,6 +7,11 @@ build = "build.rs"
 [profile.release]
 strip = "symbols"
 
+# Tests spend their time in bundled SQLite (every migration, every fixture) and
+# in password hashing. Unoptimized C and crypto more than doubled that.
+[profile.dev.package."*"]
+opt-level = 2
+
 [dependencies]
 anyhow = "1"
 aho-corasick = "1"

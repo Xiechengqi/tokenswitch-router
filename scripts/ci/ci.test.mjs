@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { verifyBuildInfo, verifyEmbeddedAssets, verifyEmbeddedCatalog } from "./verify-release.mjs";
-import { partitionTests } from "./rust-test-shards.mjs";
+import { dealTests, partitionTests } from "./rust-test-shards.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const sha = "1234567890abcdef1234567890abcdef12345678";
@@ -29,12 +29,13 @@ test("parallel CI retains every existing financial gate and separates profile ca
     return next === -1 ? rest : rest.slice(0, next + 1);
   };
   assert.doesNotMatch(job("frontend"), /^    needs:/m);
+  assert.doesNotMatch(job("frontend-checks"), /^    needs:/m);
   assert.doesNotMatch(job("rust-test-build"), /^    needs:/m);
-  assert.match(job("rust-tests"), /needs: \[frontend, rust-test-build\]/);
+  assert.match(job("rust-tests"), /needs: rust-test-build\n/);
   assert.match(job("build"), /needs: frontend/);
-  assert.match(job("release"), /needs: \[frontend, rust-tests, build\]/);
+  assert.match(job("release"), /needs: \[frontend, frontend-checks, rust-tests, build\]/);
   assert.match(job("release"), /if: github.ref == 'refs\/heads\/master'/);
-  for (const name of ["frontend", "rust-test-build", "rust-tests", "build"]) {
+  for (const name of ["frontend", "frontend-checks", "rust-test-build", "rust-tests", "build"]) {
     assert.match(job(name), /cancel-in-progress: true/);
     assert.doesNotMatch(job(name), /contents: write/);
   }
@@ -42,7 +43,7 @@ test("parallel CI retains every existing financial gate and separates profile ca
   assert.match(job("release"), /id-token: write/);
   assert.match(job("release"), /uses: actions\/attest@[a-f0-9]{40}/);
   assert.match(job("release"), /verify-release-attestation "\$asset"[\s\S]+scripts\/ci\/publish-release\.sh/);
-  assert.match(job("frontend"), /npm run test:router-upgrade\n/);
+  assert.match(job("frontend-checks"), /npm run test:router-upgrade\n/);
   const compile = job("rust-test-build");
   const runner = job("rust-tests");
   assert.match(compile, /shared-key: router-tests/);
@@ -55,6 +56,7 @@ test("parallel CI retains every existing financial gate and separates profile ca
   const rules = JSON.parse(readFileSync(join(root, "scripts/ci/rust-test-shards.json"), "utf8"));
   const matrix = /shard: \[([^\]]+)\]/.exec(runner);
   assert.deepEqual(matrix?.[1].split(",").map(name => name.trim()).sort(), Object.keys(rules).sort());
+  assert.match(readFileSync(join(root, "Cargo.toml"), "utf8"), /\[profile\.dev\.package\."\*"\]\nopt-level = 2\n/, "unoptimized SQLite doubles the migration tests");
   assert.match(job("build"), /shared-key: router-release-x86_64-unknown-linux-gnu/);
   const [beforeBuild, buildStep] = job("build").split("      - name: Build release binary\n");
   assert.doesNotMatch(beforeBuild, /TOKENSWITCH_ROUTER_BUILD_COMMIT/);
@@ -62,14 +64,15 @@ test("parallel CI retains every existing financial gate and separates profile ca
   assert.match(buildStep, /run: [^\n]*cargo build --locked --release/);
   assert.match(buildStep, /verify-release\.mjs release-files\/tokenswitch-router-linux-amd64/);
   assert.match(job("frontend"), /path: frontend\/\.next\/cache/);
-  assert.match(job("frontend"), /-css-\$\{\{ hashFiles\('frontend\/app\/\*\*\/\*\.css', 'frontend\/tokens\.css'\) \}\}-/, "the Next cache must not cross a stylesheet change");
+  assert.match(job("frontend"), /-css-\$\{\{ hashFiles\('frontend\/app\/\*\*\/\*\.css', 'frontend\/tokens\.css'\) \}\}\n/, "the Next cache must not cross a stylesheet change or be saved per commit");
+  assert.doesNotMatch(job("frontend"), /restore-keys/);
   assert.match(job("frontend"), /npm run build\n\n      - name: Check exported CSS matches the source\n        run: node scripts\/audit\/audit-export-css\.mjs/);
-  assert.match(job("frontend"), /node --test [^\n]*scripts\/audit\/share-contract-versions\.test\.mjs/);
+  assert.match(job("frontend-checks"), /node --test [^\n]*scripts\/audit\/share-contract-versions\.test\.mjs/);
   assert.doesNotMatch(source, /path: frontend\/\.next\s*$/m);
   assert.match(job("frontend"), /name: frontend-\$\{\{ github.sha \}\}/);
   assert.match(job("build"), /name: frontend-\$\{\{ github.sha \}\}/);
   for (const command of ["test:flags", "test:token-units", "test:usd-micros", "test:market-wallet", "test:market-notifications", "test:share-model-probe", "test:share-model-health-heatmap", "audit:settings-i18n", "audit:market-billing-contract", "audit:web-token-units", "audit:share-model-health-contract", "audit:model-prices", "audit:ui-contrast", "test:auth-password", "test:share-market", "test:client-market", "test:providers", "test:share-value-quota", "test:model-routing"]) {
-    assert.ok(job("frontend").includes(`npm run ${command}`), `lost frontend gate: ${command}`);
+    assert.ok(job("frontend-checks").includes(`npm run ${command}`), `lost frontend gate: ${command}`);
   }
   assert.doesNotMatch(source, /npm run test:[a-z0-9-]*browser|playwright|chromium|google-chrome/i, "GitHub Actions must not run UI automation");
   const filters = Object.assign({}, ...Object.values(rules));
@@ -122,12 +125,37 @@ test("a downloaded shard checks the commit, restores execute permission and forw
   const log = join(directory, "arguments");
   const run = (commit, status) => spawnSync(process.execPath, [
     join(root, "scripts/ci/rust-test-shards.mjs"), "run", directory, "routes",
-  ], { encoding: "utf8", env: { ...process.env, GITHUB_SHA: commit, ARGUMENT_LOG: log, HARNESS_STATUS: status, GITHUB_STEP_SUMMARY: "" } });
+  ], { encoding: "utf8", env: { ...process.env, GITHUB_SHA: commit, RUST_TEST_WORKERS: "1", ARGUMENT_LOG: log, HARNESS_STATUS: status, GITHUB_STEP_SUMMARY: "" } });
   assert.match(run("different-commit", "0").stderr, /another commit/);
   const success = run(sha, "0");
   assert.equal(success.status, 0, success.stderr);
+  assert.match(success.stdout, /^\[1\] Rust filter executed 2 passing tests/m);
   assert.deepEqual(readFileSync(log, "utf8").trimEnd().split("\n"), ["--exact", "--format=pretty", "--color=never", ...names]);
   assert.equal(run(sha, "23").status, 23);
+});
+
+test("parallel workers cover every selected case once and one failure fails the shard", t => {
+  assert.deepEqual(dealTests(["a", "b", "c", "d", "e"], 2), [["a", "c", "e"], ["b", "d"]]);
+  assert.deepEqual(dealTests(["a"], 4), [["a"]]);
+  const directory = temporary(t);
+  const names = ["case::a", "case::b", "case::c", "case::d", "case::e"];
+  writeFileSync(join(directory, "manifest.json"), JSON.stringify({ commit: sha, shards: { cases: { harness: names } } }));
+  writeFileSync(join(directory, "harness"), [
+    "#!/usr/bin/env bash",
+    'echo "threads=$RUST_TEST_THREADS"',
+    "shift 3",
+    'printf "test %s ... ok\\n" "$@"',
+    'echo "test result: ok. $# passed; 0 failed;"',
+    '[[ " $* " != *" $FAILING_CASE "* ]]',
+  ].join("\n"), { mode: 0o644 });
+  const run = failing => spawnSync(process.execPath, [
+    join(root, "scripts/ci/rust-test-shards.mjs"), "run", directory, "cases",
+  ], { encoding: "utf8", env: { ...process.env, GITHUB_SHA: sha, RUST_TEST_WORKERS: "2", FAILING_CASE: failing, GITHUB_STEP_SUMMARY: "" } });
+  const success = run("none");
+  assert.equal(success.status, 0, success.stderr);
+  assert.deepEqual([...success.stdout.matchAll(/test (case::\w) \.\.\. ok/g)].map(match => match[1]).sort(), names);
+  assert.equal(success.stdout.match(/threads=1/g).length, 2);
+  assert.notEqual(run("case::d").status, 0);
 });
 
 test("timing wrapper preserves failures, argument boundaries and summary output", t => {

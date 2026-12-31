@@ -5,15 +5,7 @@
     "model_price_catalog::tests": [],
     "share_listing_usage_rollup": []
   },
-  "routing-market": {
-    "stack_budget::": [],
-    "token_market::": [],
-    "market_": ["schema::tests"],
-    "share_market::": [],
-    "fresh_client_market_": [],
-    "online_client_market::": [],
-    "direct_share_edit_": [],
-    "client_termination_chat_": [],
+  "model-routing": {
     "model_rout": [],
     "agent_layers": [],
     "effective_layer_rules": [],
@@ -22,14 +14,24 @@
     "failover_candidates": [],
     "route_breaker": [],
     "route_affinity": [],
-    "metrics::tests": [],
-    "ssh::": [],
-    "notification_kinds::tests": [],
     "proxy_request_body::tests": [],
     "proxy::responses_ws::tests": [],
     "config::tests::request_body_": [],
     "admin::settings::tests::request_body_settings_": [],
-    "proxy::tests::model_routing::request_body": []
+    "proxy::tests::model_routing::request_body": [],
+    "stack_budget::": []
+  },
+  "market": {
+    "token_market::": [],
+    "market_": ["schema::tests"],
+    "share_market::": [],
+    "fresh_client_market_": [],
+    "online_client_market::": [],
+    "direct_share_edit_": [],
+    "client_termination_chat_": [],
+    "metrics::tests": [],
+    "ssh::": [],
+    "notification_kinds::tests": []
   },
   "service-contracts": {
     "admin::upgrade": [],
