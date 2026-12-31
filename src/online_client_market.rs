@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 pub(crate) mod ai_reach;
 pub(crate) mod changes;
-mod console;
+pub(crate) mod console;
 mod entry;
 pub(crate) mod expiry;
 pub(crate) mod idle;

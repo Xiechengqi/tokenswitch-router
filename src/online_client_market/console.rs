@@ -3,16 +3,17 @@
 use super::*;
 
 pub(super) const ERROR: &str = "console_unreachable";
+pub(crate) const FAILURES: &str = "('public_probe_failed_backend_reachable',
+                 'probe_failure_confirmed','route_offline','route_reconnecting')";
 
 // The caller supplies SQL expressions for the host and the previous verdict.
 // Keep the range bounded even when a failure has lasted for days.
-fn verdict_sql(host: &str, was_down: &str) -> String {
+pub(crate) fn verdict_sql(host: &str, was_down: &str) -> String {
     format!(
         "SELECT CASE WHEN {was_down}
             THEN count(*) FILTER (WHERE reason='probe_succeeded' AND checked_at>=?1-180)=0
             ELSE count(*) FILTER (WHERE reason='probe_succeeded')=0
-             AND count(*) FILTER (WHERE reason IN ('public_probe_failed_backend_reachable',
-                 'probe_failure_confirmed','route_offline','route_reconnecting'))>=15 END
+             AND count(*) FILTER (WHERE reason IN {FAILURES})>=15 END
          FROM installation_health_checks
          WHERE installation_id={host} AND checked_at BETWEEN ?1-600 AND ?1"
     )
@@ -32,7 +33,7 @@ pub(super) fn unreachable(c: &Connection, host: &str, previous: Option<&str>, no
 
 // Match entry_heartbeats_tx's population, including Clients outside the
 // market. Count each online installation once, regardless of probe frequency.
-pub(super) fn widespread(c: &Connection, now: i64) -> crate::db::Result<bool> {
+pub(crate) fn widespread(c: &Connection, now: i64) -> crate::db::Result<bool> {
     let verdict = verdict_sql("i.id", "l.probe_error='console_unreachable'");
     c.query_row(
         &format!(

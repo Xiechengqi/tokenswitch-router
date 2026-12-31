@@ -162,6 +162,20 @@ export function localizedNotice(item: UserNotification, locale: string) {
         : null;
     return { title: copy[notificationKindKey(eventKind)], summary };
   }
+  if (eventKind === "client_console_down" || eventKind === "client_console_back") {
+    const { clients } = payload;
+    if (!Array.isArray(clients) || !clients.length) return null;
+    const copy = messages[locale.startsWith("zh") ? "zh-CN" : "en"];
+    const down = eventKind === "client_console_down";
+    if (clients.length > 1) {
+      const title = copy[down ? "notificationCenter.consolesDown" : "notificationCenter.consolesBack"];
+      return { title: interpolate(title, { count: clients.length }), summary: down ? copy["notificationCenter.consolesHelp"] : null };
+    }
+    const client = clients[0]?.clientLabel;
+    if (typeof client !== "string" || !/^[a-zA-Z0-9_-]{1,63}$/.test(client)) return null;
+    const title = copy[down ? "notificationCenter.consoleDown" : "notificationCenter.consoleBack"];
+    return { title: interpolate(title, { client }), summary: down ? copy["notificationCenter.consoleHelp"] : null };
+  }
   if (eventKind === "share_account_failed" || eventKind === "share_account_ok") {
     const { accounts } = payload;
     if (!Array.isArray(accounts) || !accounts.length) return null;
@@ -201,6 +215,21 @@ export function localizedNotice(item: UserNotification, locale: string) {
     : typeof payload.title === "string" ? payload.title : null;
   const summary = zh ? payload.summaryZh : payload.summaryEn;
   return { title, summary: typeof summary === "string" ? summary : null };
+}
+
+function clientDrawerHref(id: string) {
+  const encoded = encodeURIComponent(id);
+  return `/?focusKind=client&focusId=${encoded}&drawerKind=client&drawerId=${encoded}`;
+}
+
+export function clientNotificationActions(item: UserNotification): { label: MessageKey; href: string }[] | null {
+  if (item.eventKind === "client_console_down" || item.eventKind === "client_console_back") {
+    const { clients } = item.payload;
+    return Array.isArray(clients) && clients.length === 1
+      ? [{ label: "notificationCenter.viewClient", href: clientDrawerHref(item.objectId) }]
+      : [{ label: "notificationCenter.viewMyClients", href: "/?tab=mine&view=client" }];
+  }
+  return clientLeaseActions(item);
 }
 
 export function clientLeaseActions({ eventKind, payload }: UserNotification): { label: MessageKey; href: string }[] | null {
@@ -291,8 +320,8 @@ export function notificationHref(item: UserNotification): string {
       return shareDailyHref("mine", product.id);
     }
   }
-  const rental = clientLeaseActions(item);
-  if (rental) return rental[0].href;
+  const actions = clientNotificationActions(item);
+  if (actions) return actions[0].href;
   if (item.eventKind === "seller_income_week") return PROVIDER_INCOME_HREF;
   if (item.eventKind === "market_sold" && item.objectKind === "client_lease") {
     return clientMarketMineHref(typeof item.payload.installationId === "string" ? item.payload.installationId : undefined);
@@ -397,7 +426,7 @@ export function notificationHref(item: UserNotification): string {
     return clientMarketTenantHref(item.objectId);
   }
   if (item.category === "system") return item.objectKind === "incident" && item.objectId ? "/metrics/?tab=alerts&incident=" + encodeURIComponent(item.objectId) : "/metrics/?tab=alerts";
-  if (item.category === "client") return `/?focusKind=client&focusId=${encodeURIComponent(item.objectId)}&drawerKind=client&drawerId=${encodeURIComponent(item.objectId)}`;
+  if (item.category === "client") return clientDrawerHref(item.objectId);
   if (item.eventKind === "voucher_order_updated" && typeof item.payload.orderId === "string") return item.payload.role === "handler" ? financeDeskHref("vouchers",item.payload.orderId) : voucherMarketHref({ view: item.payload.role === "seller" ? "selling" : "mine", order: item.payload.orderId });
   if (item.eventKind === "voucher_seller_changed") return voucherMarketHref({ view: "selling" });
   if (item.eventKind === "voucher_card_redeemed") return voucherMarketHref({ view: "mine" });

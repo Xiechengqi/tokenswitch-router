@@ -411,6 +411,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 通知服务每分钟按 Client 和供应商账号检查近期使用或挂售的 Share，两个不同半小时格出现登录或凭据错误且其后没有成功，再等 10 分钟才通知主人。同一台 Client 的失效账号合并写入 `market_notification_outbox`，投递前再次核对，限流、额度不足和模型不存在都不会触发。
 
+Client 有心跳但控制台打不开时，通知服务复用市场的判断，满 12 分钟后按主人合并写入 `market_notification_outbox`，每个渠道发送前再核对，平台故障、计划维护和主动停机期间不发。每台 Client 每次故障只提醒一次，最近 5 分钟至少 5 次成功且没有确定失败才记恢复，再次故障距上次提醒至少 6 小时才发。
+
 平台钱包的充值、扣款、余额、Provider 供应商收入不进入公开聊天室,只写入私有的 `market_notification_outbox`(站内通知、邮件与 Telegram)。收款资料与付款凭证随旧商家直付一起退役，baseline 中的 `chat_public_payment_assets` 表不再被写入。后端禁止 API Key、OAuth/Session token、Cookie、Authorization、密码、secret、私钥、SSH/lease 凭据和带凭据 query/fragment 的 URL 进入 outbox，前端渲染前再次过滤。系统消息不创建 `chat_email_events`,只有真人访客消息可触发 Owner 聊天提醒邮件。
 
 ---

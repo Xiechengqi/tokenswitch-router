@@ -158,6 +158,23 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind == "client_console_down" {
+        url.domain()?;
+        url.set_path("/");
+        match item.payload["clients"].as_array()?.as_slice() {
+            [] => return None,
+            [one] => {
+                let id = field(one, "installationId")?;
+                url.query_pairs_mut()
+                    .append_pair("focusKind", "client")
+                    .append_pair("focusId", id)
+                    .append_pair("drawerKind", "client")
+                    .append_pair("drawerId", id);
+            }
+            _ => url.set_query(Some("tab=mine&view=client")),
+        }
+        return Some(url.into());
+    }
     if item.event_kind == "share_account_failed" {
         let subdomain = field(&item.payload, "clientSubdomain")
             .filter(|s| super::share_account::valid_subdomain(s));
