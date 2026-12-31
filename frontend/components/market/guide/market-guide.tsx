@@ -109,9 +109,10 @@ function clientStat(guide: MarketGuideResponse | undefined, w: Words) {
   if (client.available <= 0) return w("暂时没货，可设提醒", "Out of stock; you can set an alert");
   if (client.fromCents == null) return "";
   const approval = client.approval ? w(" · 需卖家批准", " · seller approval needed") : "";
+  const free = client.fromCents === 0;
   return w(
-    `${moneyCents(client.fromCents)}/月起 · ${client.available} 台可租${approval}`,
-    `from ${moneyCents(client.fromCents)}/month · ${client.available === 1 ? "1 machine rentable" : `${client.available} machines rentable`}${approval}`,
+    `${free ? "有免费的" : `${moneyCents(client.fromCents)}/月起`} · ${client.available} 台可租${approval}`,
+    `${free ? "Some are free" : `from ${moneyCents(client.fromCents)}/month`} · ${client.available === 1 ? "1 machine rentable" : `${client.available} machines rentable`}${approval}`,
   );
 }
 
