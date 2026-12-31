@@ -14493,11 +14493,9 @@ impl AppStore {
                 .official_provider_email()
                 .is_some_and(|owner| owner.eq_ignore_ascii_case(email.trim()))
         });
-        let route_availability = proxy
-            .route_availability_snapshots(crate::notifications::route_reconnect_grace(
-                &config.client_notifications,
-            ))
-            .await;
+        let reconnect_grace =
+            crate::notifications::route_reconnect_grace(&config.client_notifications);
+        let route_availability = proxy.route_availability_snapshots(reconnect_grace).await;
         let active_subdomains = route_availability
             .iter()
             .filter_map(|(subdomain, snapshot)| {
@@ -14700,8 +14698,12 @@ impl AppStore {
             installations,
             &active_share_subdomains_by_installation,
         );
+        // A route can be offline while the installation still sends heartbeats.
+        let heartbeat_cutoff = now - reconnect_grace;
+        let heartbeat_lost = |last_seen_at: DateTime<Utc>| last_seen_at < heartbeat_cutoff;
         let installation_cleanup_at = installations
             .iter()
+            .filter(|installation| heartbeat_lost(installation.last_seen_at))
             .filter_map(|installation| {
                 automatic_client_cleanup_at(
                     installation.last_seen_at,
@@ -15161,7 +15163,9 @@ impl AppStore {
                         Some(tunnel)
                     });
                 }
-                if view.operational_summary.state == "offline" {
+                if view.operational_summary.state == "offline"
+                    && heartbeat_lost(view.installation.last_seen_at)
+                {
                     let retention = config.client_installation_retention_secs;
                     if view.installation.market_listed {
                         view.market_unlist_at =
@@ -64570,7 +64574,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn dashboard_distinguishes_market_unlisting_from_runtime_removal() {
-        let (store, config) = setup_store("dashboard-market-cleanup-deadline").await;
+        let (store, mut config) = setup_store("dashboard-market-cleanup-deadline").await;
+        config.client_notifications.offline_alert_secs = 600;
         insert_installation(&store, "market-client").await;
         insert_client_tunnel(
             &store,
@@ -64587,8 +64592,6 @@ pub(crate) mod tests {
             "active",
         )
         .await;
-        let last_seen = Utc::now() - Duration::hours(2);
-        mark_installation_last_seen(&store, "market-client", last_seen).await;
         {
             let conn = store.conn.lock().await;
             conn.execute(
@@ -64603,18 +64606,37 @@ pub(crate) mod tests {
             lon: None,
         };
         let proxy = ProxyRegistry::default();
-        let market = store
-            .dashboard_snapshot(&config, &server_geo, &proxy, None)
-            .await
-            .expect("market dashboard snapshot");
-        assert_eq!(market.clients[0].operational_summary.state, "offline");
-        assert!(market.clients[0].installation.market_listed);
+        let snapshot = async |last_seen, listed: bool| {
+            mark_installation_last_seen(&store, "market-client", last_seen).await;
+            let dashboard = store
+                .dashboard_snapshot(&config, &server_geo, &proxy, None)
+                .await
+                .expect("dashboard snapshot");
+            assert_eq!(dashboard.clients[0].operational_summary.state, "offline");
+            assert_eq!(dashboard.clients[0].installation.market_listed, listed);
+            assert_eq!(dashboard.shares[0].route_state, "offline");
+            dashboard
+        };
+        let now = Utc::now();
+        let last_seen = now - Duration::hours(2);
+        let assert_recent_heartbeat = async |listed| {
+            // Five minutes exceeds the default alert threshold but not the configured one.
+            for seen in [now, now - Duration::minutes(5)] {
+                let dashboard = snapshot(seen, listed).await;
+                assert_eq!(dashboard.clients[0].market_unlist_at, None);
+                assert_eq!(dashboard.clients[0].removal_at, None);
+                assert_eq!(dashboard.shares[0].cleanup_at, None);
+            }
+        };
+
+        let market = snapshot(last_seen, true).await;
         assert_eq!(
             market.clients[0].market_unlist_at,
             Some(last_seen + Duration::seconds(config.client_installation_retention_secs))
         );
         assert_eq!(market.clients[0].removal_at, None);
         assert_eq!(market.shares[0].cleanup_at, None);
+        assert_recent_heartbeat(true).await;
 
         {
             let conn = store.conn.lock().await;
@@ -64624,13 +64646,17 @@ pub(crate) mod tests {
             )
             .expect("restore ordinary installation");
         }
-        let ordinary = store
-            .dashboard_snapshot(&config, &server_geo, &proxy, None)
-            .await
-            .expect("ordinary dashboard snapshot");
-        assert!(ordinary.clients[0].removal_at.is_some());
+        let ordinary = snapshot(last_seen, false).await;
+        assert_eq!(
+            ordinary.clients[0].removal_at,
+            Some(last_seen + Duration::seconds(config.client_installation_retention_secs))
+        );
         assert!(ordinary.clients[0].market_unlist_at.is_none());
-        assert!(ordinary.shares[0].cleanup_at.is_some());
+        assert_eq!(
+            ordinary.shares[0].cleanup_at,
+            Some(last_seen + Duration::seconds(config.client_stale_secs))
+        );
+        assert_recent_heartbeat(false).await;
 
         let _ = std::fs::remove_file(&config.database.path);
     }

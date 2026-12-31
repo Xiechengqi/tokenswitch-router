@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
-import { clientOfflineDeadline, summarizeShareAvailability } from "@/components/dashboard/operational-status";
-import type { DashboardClient, ShareView } from "@/lib/types";
+import { clientOfflineDeadline, OperationalDiagnosis, summarizeShareAvailability } from "@/components/dashboard/operational-status";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
+import { messages } from "@/lib/i18n-all";
+import type { DashboardClient, OperationalSummary, ShareView } from "@/lib/types";
 
 test("offline deadlines distinguish stopping orders from removing a Client", () => {
   const at = "2026-12-24T04:30:56Z";
@@ -27,6 +31,30 @@ test("offline deadlines distinguish stopping orders from removing a Client", () 
   client.installation.marketListed = true;
   client.operationalSummary = { state: "online", additionalReasonCount: 0 };
   assert.equal(clientOfflineDeadline(client), undefined);
+});
+
+test("an offline route without a deadline shows neither a countdown nor a relisting hint", () => {
+  const summary: OperationalSummary = {
+    state: "offline",
+    primaryReason: { code: "route_offline", severity: "critical" },
+    additionalReasonCount: 0,
+  };
+  const now = "2026-12-24T04:30:56Z";
+  for (const marketListed of [true, false]) {
+    const deadline = clientOfflineDeadline({
+      installation: {
+        id: "shadow", platform: "linux", appVersion: "1", marketListed,
+        createdAt: "2026-12-16T11:13:40Z", lastSeenAt: now,
+      },
+      operationalSummary: summary,
+    }, Date.parse(now));
+    assert.equal(deadline, undefined);
+    const html = renderToStaticMarkup(createElement(LocaleProvider, {
+      children: createElement(OperationalDiagnosis, { summary, kind: "client", deadline }),
+    }));
+    assert.ok(html.includes(messages.en["dashboard.reason.routeOffline"]));
+    assert.ok(!html.includes(messages.en["dashboard.marketUnlistHint"]));
+  }
 });
 
 function share(overrides: Partial<ShareView> = {}): ShareView {
