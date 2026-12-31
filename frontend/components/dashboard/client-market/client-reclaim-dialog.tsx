@@ -4,9 +4,9 @@ import { Button, Checkbox, Modal, TextArea } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { onlineMarketError, reclaimOnlineLease, type ReclaimReason, type ReclaimRequest } from "@/lib/online-client-market";
+import { onlineMarketError, reclaimOnlineLease, type ClientReclaimEstimate, type ReclaimReason, type ReclaimRequest } from "@/lib/online-client-market";
 import { priceDate, reclaimChoices } from "./price-changes";
-import { reclaimEffectText } from "./seller-record";
+import { reclaimCostText, reclaimEffectText } from "./seller-record";
 import { cn } from "@/lib/utils";
 
 /** `escalate`: a notice is already running; only an immediate reclaim is left. */
@@ -22,6 +22,8 @@ export type ClientReclaimTarget = {
   ownEnd?: number | null;
   /** Early reclaims now on the seller's public record. */
   reclaimed?: number;
+  /** What ending the paid month early pays the tenant. */
+  compensation?: ClientReclaimEstimate | null;
 };
 
 export function ClientReclaimDialog({
@@ -79,6 +81,7 @@ export function ClientReclaimDialog({
       setBusy(false);
     }
   }
+  const cost = (value: ReclaimRequest["mode"]) => (target ? reclaimCostText(target, value, reason, now, locale, t) : "");
   const option = (value: ReclaimRequest["mode"], label: string, hint: string) => (
     <label
       key={value}
@@ -103,6 +106,7 @@ export function ClientReclaimDialog({
       />
       <span className={cn("text-sm font-semibold", mode === value && (value === "immediate" ? "text-rose-700" : "text-accent"))}>{label}</span>
       <span className="text-xs leading-5 text-muted-foreground">{hint}</span>
+      {cost(value) ? <span className="text-xs font-medium leading-5 text-slate-900">{cost(value)}</span> : null}
     </label>
   );
   const check = (selected: boolean, onChange: (value: boolean) => void, label: string) => (

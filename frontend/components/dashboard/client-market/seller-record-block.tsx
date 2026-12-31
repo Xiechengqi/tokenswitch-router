@@ -46,3 +46,22 @@ export function ReclaimNotice({ record }: { record?: SellerRentalRecord }) {
     </Alert>
   );
 }
+
+/** Before a paid rental: what each side pays for ending it early. Same rate for both. */
+export function EarlyEndTerms({ rateBps }: { rateBps: number }) {
+  const { t } = useLocaleText();
+  const rate = rateBps / 100;
+  return (
+    <dl className="grid gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2.5 text-xs leading-5">
+      {([
+        ["clientMarket.record.sellerEnds", "clientMarket.record.sellerPays"],
+        ["clientMarket.record.youEnd", "clientMarket.record.youPay"],
+      ] as const).map(([who, pays]) => (
+        <div key={who} className="grid gap-x-3 sm:grid-cols-[7rem_minmax(0,1fr)]">
+          <dt className="font-medium text-slate-900">{t(who)}</dt>
+          <dd className="text-slate-700">{t(pays, { rate })}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}

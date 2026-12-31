@@ -363,3 +363,4 @@ separate and is not versioned here.
 | 0231 | `0231_supplier_model_prices.sql` | Supplier prices, history, candidates, usage, quota overlays and order repricing on supplier changes. / 记录供应商模型定价、历史、候选、用量和额度价差，允许未结订单切换供应商时重新核价。 |
 | 0232 | `0232_token_market_route_orders.sql` | The order of Shares set by hand per Token Market model, for the whole site or one seller. / 按模型保存 Token 市场手动排列的 Share 顺序，分全站和单个卖家。 |
 | 0233 | `0233_usage_burn.sql` | Reported cost, supported cost and their ratio for each usage comparison, without backfill. / 用量对比新增按官方价折算的上报金额、合理金额和两者的倍数；仅加列，不补历史。 |
+| 0234 | `0234_client_reclaim_compensation.sql` | What a seller owes for taking a Client back inside a paid period, for quotes made from now on. / 记录卖家在付费周期内提前收回 Client 时应付的补偿，只对之后的新报价生效。 |

@@ -237,6 +237,10 @@ export function SellerWorkspace({
   };
   const income = (item: OnlineSellerItem) =>
     item.incomeUnits != null ? formatWalletUnits(item.incomeUnits, "$", locale) : item.cyclePriceMinor ? "—" : formatUsdMoney(0, locale);
+  // The figure above is already net of it.
+  const reclaimPaid = (item: OnlineSellerItem) =>
+    item.reclaimPaidUnits && item.reclaimPaidUnits !== "0"
+      ? t("clientMarket.seller.reclaimPaid", { amount: formatWalletUnits(item.reclaimPaidUnits, "$", locale) }) : "";
   const editButton = (listing: OnlineListing | undefined, rental?: OnlineSellerItem) =>
     listing?.state === "listed" ? (
       <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={() => setEditing({ listing, rental })}>
@@ -306,7 +310,10 @@ export function SellerWorkspace({
       id: "income",
       header: t("clientMarket.seller.income"),
       className: "w-24 sm:w-28",
-      cell: (row) => <span className="block truncate tabular-nums">{income(row)}</span>,
+      cell: (row) => <>
+        <span className="block truncate tabular-nums">{income(row)}</span>
+        {reclaimPaid(row) ? <span className="block text-[11px] leading-4 text-muted-foreground">{reclaimPaid(row)}</span> : null}
+      </>,
     },
   ];
 
@@ -358,7 +365,7 @@ export function SellerWorkspace({
             </div>}
             {billed(item)}
             {item.incomeUnits != null ? (
-              <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })} {item === firstEarned && <SellBalanceLink />}</span>
+              <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })} {item === firstEarned && <SellBalanceLink />}{reclaimPaid(item) ? <span className="block">{reclaimPaid(item)}</span> : null}</span>
             ) : null}
             {item.paused ? <span className="text-amber-700">{t("online.paused")}</span> : null}
           </>
@@ -410,7 +417,7 @@ export function SellerWorkspace({
             {item.reclaimable && item.reclaimMode !== "immediate" ? (
               <Button size="sm" variant={cancellable ? "ghost" : "outline"} className="h-9" isDisabled={busy}
                 onPress={() => setReclaiming({ leaseId: item.id, name: nameOf(item), escalate: pendingReclaim, starting: item.state === "starting", paidThrough: item.followingMonthAt ? item.paidThrough : null, withdrawsPrice: !!pendingPrice,
-                  ownEnd: rentalOwnEnd(item, Math.floor(Date.now() / 1000)), reclaimed: record?.reclaimed })}>
+                  ownEnd: rentalOwnEnd(item, Math.floor(Date.now() / 1000)), reclaimed: record?.reclaimed, compensation: item.reclaimCompensation })}>
                 <ClockAlert className="size-3.5" aria-hidden />
                 {t(pendingReclaim ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
               </Button>

@@ -223,6 +223,10 @@ fn kind_name(kind: Kind, zh: bool) -> &'static str {
         ClientUsage => ("Client usage", "Client 用量"),
         ClientRefund => ("Client refund", "Client 退款"),
         ClientCompensation => ("Client rental compensation", "Client 退租补偿"),
+        ClientReclaimPay => (
+            "Paid by the seller for an early reclaim",
+            "卖家提前收回的补偿",
+        ),
         ServicePayment => ("Service subscription", "服务订阅"),
         ServiceRenewal => ("Service renewal", "服务续订"),
         ServiceUsage => ("Service usage", "服务用量"),

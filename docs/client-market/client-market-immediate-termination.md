@@ -34,7 +34,7 @@ F = R - C
 
 `C` 全额归 Provider，不再抽取平台服务费；`F` 退回用户平台余额。补偿不足时不额外扣用户其他余额、不形成欠款，钱包余额为零也能退租。已交付服务仍按原规则收平台服务费。
 
-核实为 Provider/平台原因，或 Provider 同意全部减免：`C = 0, F = R`。正常到期、续费失败、未扣款试用、免费 Client、激活失败不额外制造提前退租补偿。
+核实为 Provider/平台原因，或 Provider 同意全部减免：`C = 0, F = R`。卖家提前收回同样 `C = 0, F = R`，另按[下一节](#卖家提前收回的补偿)补偿租户。正常到期、续费失败、未扣款试用、免费 Client、激活失败不额外制造提前退租补偿。
 
 所有运算使用整数账本单位，1 美元为 8,640,000 units，1 美分为 86,400 units，按单位四舍五入，不能先取整到美分。例如月租 $0.05、比例 10% 的完整补偿是 $0.005。
 
@@ -44,11 +44,42 @@ F = R - C
 周期租金 = 已交付租金 + 此前退回 + 本次退回 + 补偿 + 待裁定金额
 ```
 
+## 卖家提前收回的补偿
+
+双方用同一个比例。租户提前退租，从没用完的租金里赔卖家。卖家提前收回，没用完的租金 `R` 全部退回，另从卖家这笔租约的收入里赔租户：
+
+```
+上限 = P × r（向下取整到美分）
+实付 = min(上限, 这笔租约还能退的收入)（向下取整到美分）
+```
+
+- 只扣这一笔租约还能退的收入，扣完为止。不动卖家的平台余额，不形成欠款。已经转入余额的收入不追回。平台服务费按原比例一起退回。不足 1 美分不付。
+- 只看[中途收回](client-market-online-client-leasing-plan.md#卖家出租记录)的同一个判断：付费期内的收回，且收回时间早于已付月租的期末。通知期内租户先走，照样赔。
+- 试用、免费、未开通、「本期结束时」收回、新价没有同意、付费期先到期、比例为 0、租户自己退租，都不赔。
+- 收回原因是租户违规时不自动赔。截止后 72 小时内，原租户可以申请补偿一次，由站长裁定，可以是 0，不能超过上限。不申请就不赔。违规收回仍计入公开的中途收回次数。这笔收入已没有可退的部分时，不能申请。
+- 只对升级后新签的租约生效。旧租约及其续期保持原约定。是否适用在报价时冻结在 `client_termination_quote_terms.reclaim_compensation`，比例用当期冻结的 `client_termination_period_terms.rate_bps`，界面只读冻结结果。
+
+资金走已有的服务争议，不新增资金状态。自动补偿是系统在同一事务里开立并结清一笔争议（原因 `seller_reclaim`），租户申请的是普通争议（原因 `seller_reclaim_contested`），由站长在服务争议列表处理，列表显示卖家的说明和上限。卖家和租户不能自己选用这两个原因。
+
+`client_reclaim_compensations` 每次退租最多一行，记录上限、实付、争议和申请期限：
+
+| 状态 | 含义 |
+|---|---|
+| `pending` | 等退还未用租金，或上次付款失败、等另一笔争议结案后付款 |
+| `paid` | 已付。收入没有可退的部分时金额为 0，不开立争议 |
+| `contestable` | 卖家说违规，租户还可以申请。过期后接口显示 `expired` |
+| `contested` | 租户已申请，等站长裁定 |
+| `resolved` | 站长已裁定 |
+
+补偿在未用租金退回之后付，用自己的 savepoint。失败时退款和清理照常完成，同时登记 `client_cleanup_finalization_failed`（对象为该退租记录，不冻结资金），后台每 30 秒重试。清理回执重放、离线满 24 小时的先行退款和财务恢复都只付一次。这笔租约已有别的争议未结案时，不覆盖它，等它结案后再付或交给站长，不会丢失。财务审计核对实付等于对应争议的退款。
+
+补付到账会另发一次 `client_termination_settled` 通知。租户钱包流水显示「卖家提前收回的补偿」。
+
 ## 规则版本
 
 Client 正式租金扣款成功后已恢复下一次租用的试用资格。退租补偿是否收取、部分／全部减免、争议超时、剩余租金返还平台余额均不取消或再次发放该资格。未付费的纯试用退租继续共用原轮次剩余时间，不能仅凭选择 Provider／平台问题重置。资格不影响当前付费、财务结算或 Host 安全清理，详见 [Client 试用规则](../market/market-client-trials.md)。
 
-Owner 在“设置 → 市场与计费 → 试用与退租”中设置比例，默认 10%，范围 0–100%，支持两位小数。
+Owner 在“设置 → 市场与计费 → 试用与退租”中设置比例，租户提前退租和卖家提前收回共用，默认 10%，范围 0–100%，支持两位小数。
 
 - 新报价冻结规则，购买时继承到合约，付费开始时继承到首个周期。
 - 后续周期冻结周期开始时有效的规则；当前周期不会跟随设置变化。
@@ -128,8 +159,11 @@ Provider 收入汇总及分页同时包含服务收入和补偿，但明确标�
 - `POST /v1/client-market/terminations/:id/waive`
 - `POST /v1/client-market/terminations/:id/respond`（Provider 正式答复，expectedVersion、note）
 - `POST /v1/client-market/terminations/:id/withdraw`（用户结束追讨，仅 expectedVersion；金额由服务端计算）
+- `POST /v1/client-market/terminations/:id/contest-reclaim`（仅原租户，截止后 72 小时内；重复提交不改变结果。返回 `reclaimCompensation`）
 - `GET /v1/admin/market/client-terminations?openOnly=true&cursor=...`
 - `POST /v1/admin/market/client-terminations/:id/resolve`（仅 Owner）
+
+退租详情返回 `reclaimCompensation {state, capUnits, paidUnits, contestUntil}`，没有约定补偿时不返回。报价条款返回 `reclaimCompensation` 布尔值。卖家的在租列表和收回通知期内的租户租约返回预计金额 `reclaimCompensation {rateBps, capUnits, payableUnits}`，卖家历史行返回已扣的 `reclaimPaidUnits`。
 
 处理请求使用 expectedVersion；客户端不指定最终扣费或退回金额。Owner/Provider 仅能在冻结的剩余补偿范围内提交 awardUnits 字符串及说明。读取及历史分页受用户身份限制并禁用缓存。
 
@@ -138,6 +172,8 @@ Provider 收入汇总及分页同时包含服务收入和补偿，但明确标�
 数据库使用新增 migration 95，不修改已发布 migration。启动时先备份数据库，按正常升级流程自动建表。上线后检查 Owner 的默认补偿比例，并在新报价中确认条款展示。
 
 行内工作台使用新增 migration 98，仅增加 Host 历史和 Provider 待办查询索引；不改写既有退租、清理凭证或金融记录，不新增资金状态机。
+
+卖家提前收回的补偿使用新增 migration 234。旧报价的 `reclaim_compensation` 为 0，不改写既有退租记录。
 
 在线 Client 清理未完成时，按物理 installation 和原租约核对待发指令及签名回执。清理已完成但资金待处理时，按原退租记录修复财务异常并由后台重试收尾。剩余争议由 Owner 裁定，Provider 减免、用户结束追讨和无人答复的超时减免均走专门的退租账务路径。
 

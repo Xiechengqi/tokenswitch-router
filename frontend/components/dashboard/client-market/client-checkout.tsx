@@ -28,7 +28,7 @@ import { lazyModule } from "@/components/common/lazy-module";
 import { cn } from "@/lib/utils";
 import { onlineListingRentable, ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
 import { ClientEgressLine } from "./online-shop";
-import { ReclaimNotice } from "./seller-record-block";
+import { EarlyEndTerms, ReclaimNotice } from "./seller-record-block";
 import { blockedAiServices } from "@/lib/client-ai-reach";
 
 type InPlaceTopupProps = React.ComponentProps<typeof InPlaceTopupComponent>;
@@ -69,6 +69,7 @@ function sameRentalTerms(left: OnlineQuote, right: OnlineQuote) {
     quote.terms.hostLabel ?? null,
     quote.terms.terminationPolicy.version,
     quote.terms.terminationPolicy.rateBps,
+    quote.terms.reclaimCompensation ?? false,
   ];
   return JSON.stringify(terms(left)) === JSON.stringify(terms(right));
 }
@@ -148,6 +149,7 @@ export function useClientCheckout({
   const selfRental = quote?.terms.selfRental === true;
   const trialChoice = paid && quote.terms.trialSeconds > 0;
   const trialOnly = trialChoice && afterTrial === "end";
+  const bothSidesPay = paid && !trialOnly && quote.terms.reclaimCompensation === true;
   const funding = quote?.walletFunding ?? undefined;
   const fundingValid = !paid || validPaidWalletQuoteFunding(funding, quote.terms.cyclePriceMinor);
   const shortfall = paid && !trialOnly && fundingValid && funding?.shortfallUnits !== "0";
@@ -498,6 +500,7 @@ export function useClientCheckout({
                   <Alert status="warning">{t("clientMarket.ai.checkout", { services: blockedServices.join(" / ") })}</Alert>
                 )}
                 {!selfRental && <ReclaimNotice record={selected.rentalRecord} />}
+                {bothSidesPay && <EarlyEndTerms rateBps={quote.terms.terminationPolicy.rateBps} />}
                 {selfRental ? (
                   <p className="text-muted-foreground">{t("clientMarket.shop.selfNote")}</p>
                 ) : (
@@ -530,7 +533,7 @@ export function useClientCheckout({
                     <div className="grid gap-3 pb-3 pt-1 text-xs leading-5 text-muted-foreground">
                       <p>{t("clientMarket.checkout.billingRule")}</p>
                       <p>{t("clientMarket.change.rule")}</p>
-                      <p>{t("clientTermination.quote", { rate: quote.terms.terminationPolicy.rateBps / 100 })}</p>
+                      {!bothSidesPay && <p>{t("clientTermination.quote", { rate: quote.terms.terminationPolicy.rateBps / 100 })}</p>}
                       {fundingValid && funding ? (
                         <dl className="grid gap-1.5 tabular-nums">
                           <div className="flex justify-between gap-3">

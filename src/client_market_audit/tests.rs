@@ -592,6 +592,58 @@ fn termination_audit_separates_cleanup_returns_compensation_and_matured_credit()
 }
 
 #[test]
+fn a_tenant_reads_the_reclaim_compensation_before_and_after_it_is_paid() {
+    let (conn, contract, audit) = paid(0);
+    let buyer = crate::market_finance_auth::test_session(&conn, "buyer");
+    let read = || personal::detail_tx(&conn, &buyer, &audit, &Default::default()).unwrap();
+    let at = "2026-01-20T00:00:00Z";
+    contracts::settle_monthly_segment_tx(&conn, &contract, "delivered", START, at, true, at)
+        .unwrap();
+    conn.execute(
+        "UPDATE market_platform_contracts SET last_evaluated_at=?2 WHERE id=?1",
+        params![contract, at],
+    )
+    .unwrap();
+    // Nothing to say until the seller asks for the machine back.
+    assert!(read()["rental"].get("reclaimCompensation").is_none());
+    conn.execute(
+        "UPDATE online_client_leases SET reclaim_requested_at=unixepoch(?1)-86400,
+            reclaim_effective_at=unixepoch(?1),reclaim_mode='notice',
+            reclaim_reason='need_machine',reclaim_note='moving out' WHERE id='client-0001'",
+        params![at],
+    )
+    .unwrap();
+    let dollar = units_from_minor(100).unwrap().to_string();
+    assert_eq!(
+        read()["rental"]["reclaimCompensation"],
+        json!({"rateBps":1000,"capUnits":dollar,"payableUnits":dollar})
+    );
+    crate::client_market_termination::accept_tx(
+        &conn,
+        "client-0001",
+        Some("provider"),
+        "provider_reclaim",
+        None,
+        at,
+    )
+    .unwrap();
+    crate::client_market_termination::record_cleanup_confirmed_tx(
+        &conn,
+        "client-0001",
+        "host-0001",
+        at,
+    )
+    .unwrap();
+    let settlement = &read()["settlement"];
+    assert_eq!(settlement["claim"], "moving out");
+    let paid = &settlement["reclaimCompensation"];
+    assert_eq!(paid["state"], "paid");
+    assert_eq!(paid["capUnits"], dollar);
+    assert_eq!(paid["paidUnits"], dollar);
+    assert!(paid["contestUntil"].is_null());
+}
+
+#[test]
 fn a_disputed_hold_is_a_subset_of_remaining_rent_not_an_extra_debit() {
     let (conn, _, audit) = paid(0);
     accept_voluntary_exit(&conn, START, "provider_issue");

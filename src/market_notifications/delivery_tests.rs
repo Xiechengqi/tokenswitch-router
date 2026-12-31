@@ -282,6 +282,137 @@ fn client_termination_seller_copy_covers_every_reason_and_only_positive_money() 
 }
 
 #[test]
+fn an_early_reclaim_tells_each_side_what_was_paid_and_why() {
+    let host = "https://router.example";
+    let until = "2026-10-28T12:00:00+00:00";
+    let notice = |role: &str, state: &str, paid: &str, event: &str| {
+        item(
+            event,
+            json!({"role":role,"reason":"provider_reclaim","leaseId":"l","clientReference":"machine-1",
+                "walletReturnUnits":"43200000","amountUnits":"0","compensationUnits":"0","heldUnits":"0",
+                "reclaimState":state,"reclaimCapUnits":"8640000","reclaimPaidUnits":paid,
+                "contestUntil":if state == "contestable" { json!(until) } else { json!(null) }}),
+        )
+    };
+    let event = "client_termination_settled";
+    for (role, state, paid, zh, en) in [
+        (
+            "buyer",
+            "paid",
+            "8640000",
+            "另补偿你 $1.00，已到账",
+            "You also received $1.00",
+        ),
+        (
+            "provider",
+            "paid",
+            "8640000",
+            "另补偿租客 $1.00，从这笔租金收入里扣",
+            "taken from what this rental earned you",
+        ),
+        (
+            "buyer",
+            "paid",
+            "0",
+            "所以没有另外补偿",
+            "no extra compensation",
+        ),
+        (
+            "provider",
+            "paid",
+            "0",
+            "不用另外补偿",
+            "No extra compensation was due",
+        ),
+        (
+            "buyer",
+            "pending",
+            "0",
+            "补偿还在处理",
+            "still being processed",
+        ),
+        (
+            "buyer",
+            "contestable",
+            "0",
+            "最多 $1.00，由站长裁定",
+            "ask for up to $1.00",
+        ),
+        (
+            "provider",
+            "contestable",
+            "0",
+            "没有自动补偿",
+            "nothing was paid automatically",
+        ),
+        ("buyer", "contested", "0", "等站长裁定", "is deciding"),
+        (
+            "buyer",
+            "resolved",
+            "8640000",
+            "站长裁定提前收回补偿 $1.00",
+            "awarded $1.00",
+        ),
+        (
+            "buyer",
+            "resolved",
+            "0",
+            "不用补偿",
+            "no compensation is due",
+        ),
+    ] {
+        let i = notice(role, state, paid, event);
+        for text in [render_email(&i, host).2, render(&i, host).1] {
+            assert!(text.contains(zh), "{role} {state} {paid}: {text}");
+            assert!(text.contains(en), "{role} {state} {paid}: {text}");
+            assert!(
+                text.contains("$5.00"),
+                "the returned rent stays its own amount"
+            );
+        }
+    }
+    // Unknown states and older notices say nothing about it.
+    for state in ["future", ""] {
+        let copy = localized_copy(event, &notice("buyer", state, "0", event).payload).unwrap();
+        assert!(!copy.zh.contains("补偿"), "{}", copy.zh);
+    }
+    // Compensation that arrives later has a notice of its own.
+    for (role, zh, en) in [
+        ("buyer", "补偿 $1.00 已到你的钱包", "is in your wallet"),
+        ("provider", "已补偿租客 $1.00", "The renter received $1.00"),
+    ] {
+        let mut i = notice(role, "paid", "8640000", event);
+        i.payload["action"] = json!("reclaim_paid");
+        for text in [render_email(&i, host).2, render(&i, host).1] {
+            assert!(text.contains(zh) && text.contains(en), "{role}: {text}");
+        }
+    }
+    // And the notice before it ends says what will follow.
+    for (extra, zh, en) in [
+        (
+            json!({"reclaimPayUnits":"8640000"}),
+            "卖家另补偿你约 $1.00",
+            "also pays you about $1.00",
+        ),
+        (
+            json!({"reclaimViolation":true}),
+            "72 小时内申请补偿",
+            "within 72 hours",
+        ),
+    ] {
+        let mut payload =
+            json!({"leaseId":"l","clientLabel":"my-host","endsAt":1792886400,"term":"reclaim"});
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        let i = item("client_lease_expiring", payload);
+        for text in [render_email(&i, host).2, render(&i, host).1] {
+            assert!(text.contains(zh) && text.contains(en), "{text}");
+        }
+    }
+}
+
+#[test]
 fn client_termination_seller_email_mentions_delay_or_freeze_only_with_matching_money() {
     let base = json!({"role":"provider","reason":"voluntary","terminationId":"t","clientReference":"machine-1",
         "amountUnits":"0","walletReturnUnits":"0","compensationUnits":"0","heldUnits":"0"});

@@ -75,6 +75,30 @@ fn client_cover_is_seller_income_without_a_buyer_link() {
 }
 
 #[test]
+fn a_reclaim_compensation_has_its_own_name_in_the_tenants_bill() {
+    let c = crate::client_market_termination::paid_reclaim();
+    let items = bills(&c, "buyer");
+    let paid: Vec<_> = items
+        .iter()
+        .filter(|r| r.kind == Kind::ClientReclaimPay)
+        .collect();
+    // The seller's part and the platform fee's part, like any dispute refund.
+    assert_eq!(paid.len(), 2);
+    assert_eq!(
+        paid.iter().map(|r| r.delta_units).sum::<i64>(),
+        1000 * 86_400
+    );
+    for item in paid {
+        assert_eq!(item.market, Some(Market::Client));
+        assert!(item.target_id.is_some() && item.title.is_some());
+        assert_eq!(json!(item)["kind"], "client_reclaim_pay");
+    }
+    assert!(items.iter().all(|r| r.kind != Kind::ServiceDispute));
+    // The seller's wallet was never touched.
+    assert!(bills(&c, "provider").is_empty());
+}
+
+#[test]
 fn token_requests_net_both_accounts_and_keep_refunds_and_income_separate() {
     let c = crate::test_support::database().unwrap();
     topup(&c, "buyer", "initial", Z);
@@ -570,6 +594,7 @@ fn every_known_wallet_action_has_a_name() {
             ClientCompensation,
         ),
         ("earning_conversion", "convert", 1, EarningConversion),
+        ("client_reclaim", "refund_pending:id", 1, ClientReclaimPay),
         ("service_dispute", "refund_pending:id", 1, ServiceDispute),
         ("service_dispute", "refund_available:id", 1, ServiceDispute),
         (

@@ -587,6 +587,7 @@ pub(crate) fn hold_contract_earnings_tx(
 pub(crate) fn hold_dispute_earnings_tx(
     conn: &Connection,
     dispute_id: &str,
+    notify: bool,
     time: &str,
 ) -> Result<(), AppError> {
     let lots = "SELECT earning_lot_id FROM market_service_dispute_lots WHERE dispute_id = ?1";
@@ -601,11 +602,14 @@ pub(crate) fn hold_dispute_earnings_tx(
     )
     .map_err(db_error("hold disputed earnings"))?;
     recompute_lot_holds_tx(conn, lots, dispute_id)?;
+    if !notify {
+        return Ok(());
+    }
     notify_providers_for_lots_tx(conn, lots, dispute_id, "dispute", dispute_id, time)
 }
 
-/// Release every active hold with this cause. A lot becomes withdrawable only
-/// when no other hold remains. Returns the number of released holds.
+/// Release every active hold with this cause and tell the Providers. Returns
+/// the number of released holds.
 pub(crate) fn release_earning_holds_tx(
     conn: &Connection,
     reason_kind: &str,
@@ -614,6 +618,27 @@ pub(crate) fn release_earning_holds_tx(
     release_reason: &str,
     time: &str,
 ) -> Result<usize, AppError> {
+    let released = release_holds_tx(conn, reason_kind, reason_ref, actor, release_reason, time)?;
+    notify_released_tx(conn, reason_kind, reason_ref, &released, time)?;
+    Ok(released.holds)
+}
+
+#[derive(Default)]
+pub(crate) struct ReleasedHolds {
+    holds: usize,
+    providers: Vec<String>,
+}
+
+/// Release every active hold with this cause. A lot becomes withdrawable only
+/// when no other hold remains; `providers` have such a lot.
+pub(crate) fn release_holds_tx(
+    conn: &Connection,
+    reason_kind: &str,
+    reason_ref: &str,
+    actor: &str,
+    release_reason: &str,
+    time: &str,
+) -> Result<ReleasedHolds, AppError> {
     let lots = "SELECT lot_id FROM market_provider_earning_holds
                 WHERE reason_kind = ?1 AND reason_ref = ?2 AND released_by = ?3
                   AND released_at = ?4";
@@ -626,7 +651,7 @@ pub(crate) fn release_earning_holds_tx(
         )
         .map_err(db_error("release Provider earning holds"))?;
     if released == 0 {
-        return Ok(0);
+        return Ok(ReleasedHolds::default());
     }
     conn.execute(
         &format!(
@@ -655,11 +680,24 @@ pub(crate) fn release_earning_holds_tx(
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error("read released earning recipients"))?
     };
-    for provider in providers {
+    Ok(ReleasedHolds {
+        holds: released,
+        providers,
+    })
+}
+
+pub(crate) fn notify_released_tx(
+    conn: &Connection,
+    reason_kind: &str,
+    reason_ref: &str,
+    released: &ReleasedHolds,
+    time: &str,
+) -> Result<(), AppError> {
+    for provider in &released.providers {
         crate::market_notifications::enqueue_user_notification_tx(
             conn,
             "provider",
-            &provider,
+            provider,
             "earnings_released",
             "earning_hold",
             reason_ref,
@@ -668,7 +706,7 @@ pub(crate) fn release_earning_holds_tx(
             time,
         )?;
     }
-    Ok(released)
+    Ok(())
 }
 
 /// Hold one lot whose unlock failed, open its case and alert the Owner.

@@ -95,6 +95,7 @@ test("each bill has buyer-facing English and Chinese names, a filter and a desti
     ["service_renewal", "all", null],
     ["service_usage", "all", null],
     ["service_refund", "all", null],
+    ["client_reclaim_pay", "client", client],
     ["service_dispute", "share", seat],
     ["service_dispute", "client", client],
     ["service_dispute", "all", null],

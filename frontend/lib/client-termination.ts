@@ -20,9 +20,15 @@ export type ClientTerminationPreview = {
   nextRentalTrial?: import("./types").ClientTrialState;
   trialSecondsRemaining?: number | null;
 };
+/** What the seller pays for taking the Client back inside a paid month. Absent when nothing was agreed. */
+export type ClientReclaimCompensation = {
+  state: "pending" | "paid" | "contestable" | "expired" | "contested" | "resolved";
+  capUnits: string; paidUnits: string; contestUntil?: string | null; settledAt?: string | null;
+};
 export type ClientTerminationRequest = { previewId: string; reason: "voluntary" | "provider_issue" | "platform_issue"; claim: string };
 export type ClientTerminationResolution = "provider_waiver" | "owner_decision" | "buyer_withdrawal" | "timeout_waiver";
 export type ClientTermination = {
+  reclaimCompensation?: ClientReclaimCompensation | null;
   changeWaiver?: ClientLeaseChange | null;
   id: string; installationId: string; hostId: string; contractId: string | null; periodId: string | null;
   buyerUserId: string; providerUserId: string; policyVersion: number; rateBps: number;
@@ -57,6 +63,11 @@ const unitString = (value: unknown): value is string => typeof value === "string
 const timestamp = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
 const cursor = (value: unknown) => value === null || typeof value === "string" && value.length > 0;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+/** An older Router sends nothing here. */
+export function validReclaimCompensation(value: unknown): boolean {
+  return value == null || object(value) && typeof value.state === "string" && unitString(value.capUnits) && unitString(value.paidUnits)
+    && (value.contestUntil == null || timestamp(value.contestUntil));
+}
 function validWorkRecord(value: unknown): boolean {
   if (!object(value) || !object(value.permissions)) return false;
   return ["id", "installationId", "hostId", "buyerUserId", "providerUserId"].every(key => typeof value[key] === "string" && value[key])
@@ -68,7 +79,7 @@ function validWorkRecord(value: unknown): boolean {
     && ["cleanup_pending", "cleanup_failed", "finance_pending", "disputed", "completed"].includes(value.status as string)
     && ATTENTION.includes(value.attention as string) && typeof value.actionRequired === "boolean"
     && typeof value.disputeUsed === "boolean" && typeof value.chatAvailable === "boolean"
-    && validChangeWaiver(value.changeWaiver)
+    && validChangeWaiver(value.changeWaiver) && validReclaimCompensation(value.reclaimCompensation)
     && typeof value.reason === "string" && typeof value.claim === "string" && typeof value.responsibility === "string"
     && Number.isSafeInteger(value.version) && (value.version as number) >= 0;
 }
@@ -149,6 +160,8 @@ export const decideClientTermination = (termination: ClientTermination, owner: b
 export const disputeClientTermination = (termination: ClientTermination, claim: string) => request<ClientTermination>(`/v1/client-market/terminations/${encodeURIComponent(termination.id)}/dispute`, "POST", { expectedVersion: termination.version, claim });
 export const respondClientTermination = (termination: ClientTermination, note: string) => request<ClientTermination>(`/v1/client-market/terminations/${encodeURIComponent(termination.id)}/respond`, "POST", { expectedVersion: termination.version, note });
 export const withdrawClientTerminationClaim = (termination: ClientTermination) => request<ClientTermination>(`/v1/client-market/terminations/${encodeURIComponent(termination.id)}/withdraw`, "POST", { expectedVersion: termination.version });
+/** The tenant objects to a claimed violation. Repeating it changes nothing. */
+export const contestClientReclaim = (terminationId: string) => request<ClientReclaimCompensation>(`/v1/client-market/terminations/${encodeURIComponent(terminationId)}/contest-reclaim`, "POST");
 
 async function request<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal) {
   return parseJson<T>(await authFetch(path, { method, cache: "no-store", signal, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) }));

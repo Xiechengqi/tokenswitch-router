@@ -88,6 +88,7 @@
 | `platform_termination`、`monthly_segment` | `refund_current_month`、`refund` | Client 或 Share 车位退款 / Refund |
 | `service_dispute` | `refund_pending:*`、`refund_available:*` | 服务争议退款 / Service dispute refund |
 | 同上 | `refund_commission_pending:*`、`refund_commission_revenue:*` | 服务争议退款 / Service dispute refund |
+| 同上，且对应卖家提前收回 Client 的补偿 | 同上 | 卖家提前收回的补偿 / Paid by the seller for an early reclaim |
 | `earning_conversion` | `convert` | 服务收益到账 / Service earnings credited |
 | `topup` | `credit`、`credit_manual` | 余额充值 / Balance top-up |
 | 同上 | `reverse:*` | 充值退款 / Top-up refund |

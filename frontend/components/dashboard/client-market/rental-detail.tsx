@@ -18,6 +18,8 @@ import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { MarketWalletRenewalCard } from "@/components/dashboard/market-wallet-renewal-card";
 import { MarketServiceDisputeControl } from "@/components/dashboard/market-service-dispute-control";
 import { ApiError } from "@/lib/api";
+import { reclaimComingText } from "./seller-record";
+import { ClientReclaimResult } from "@/components/market/client-reclaim-result";
 import { clientReclaimBannerKey, getOnlineLease, type OnlineLease } from "@/lib/online-client-market";
 import { leaseSeller } from "@/lib/seller-contact";
 import { outageDuration } from "@/lib/client-checkout";
@@ -102,6 +104,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   const change = leaseChangeText(rental?.change, locale, t, "buyer", outage?.exitFree);
   const [afterTrial, setAfterTrial] = React.useState<ClientAfterTrialTarget | null>(null);
   const billedTime = useBilledTime();
+  const coming = rental ? reclaimComingText(rental, row?.periodEnd ? Date.parse(row.periodEnd) / 1000 : null, locale, t) : "";
   const money = (value: string) => formatWalletUnits(value, "$", locale);
   const date = (value: string | null) => value ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
   const price = (record: ClientRentalRecord) =>
@@ -168,6 +171,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               <p className="min-w-0">
                 {t(clientReclaimBannerKey(rental.reclaimEffectiveAt, row.periodEnd ? Date.parse(row.periodEnd) / 1000 : null), { date: date(new Date(rental.reclaimEffectiveAt * 1000).toISOString()) })}
                 {rental.reclaimReason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${rental.reclaimReason}`) })}` : ""}
+                {coming ? ` ${coming}` : ""}
                 {rental.reclaimNote ? <span className="mt-1 block whitespace-pre-wrap break-words text-amber-900">{t("clientMarket.mine.reclaimNote", { note: rental.reclaimNote })}</span> : null}
               </p>
             </div>
@@ -237,14 +241,20 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                           : "clientRentals.responsibility.provider",
                     ),
                   },
-                  { label: t("rentalAudit.held"), value: money(detail.settlement.heldUnits) },
-                  { label: t("rentalAudit.returnedUnits"), value: money(detail.settlement.returnedUnits) },
-                  {
-                    label: t("rentalAudit.compensationUnits"),
-                    value: money(detail.settlement.compensationUnits),
-                  },
+                  ...(detail.settlement.reclaimCompensation ? [
+                    { label: t("rentalAudit.returnedUnits"), value: money(detail.settlement.returnedUnits) },
+                    { label: t("clientTermination.reclaim.amount"), value: money(detail.settlement.reclaimCompensation.paidUnits) },
+                  ] : [
+                    { label: t("rentalAudit.held"), value: money(detail.settlement.heldUnits) },
+                    { label: t("rentalAudit.returnedUnits"), value: money(detail.settlement.returnedUnits) },
+                    { label: t("rentalAudit.compensationUnits"), value: money(detail.settlement.compensationUnits) },
+                  ]),
                 ]}
               />
+              {row.terminationId ? (
+                <ClientReclaimResult terminationId={row.terminationId} value={detail.settlement.reclaimCompensation}
+                  note={detail.settlement.claim} buyer onChanged={changed} />
+              ) : null}
               {row.terminationId ? (
                 <Button
                   variant="outline"

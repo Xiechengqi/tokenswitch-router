@@ -278,7 +278,7 @@ async fn get_detail(
     Ok(Json(value))
 }
 
-fn detail_tx(
+pub(super) fn detail_tx(
     conn: &Connection,
     actor: &AuthSession,
     id: &str,
@@ -307,8 +307,26 @@ fn detail_tx(
         .map_err(db_error("read personal rental detail"))?
         .ok_or_else(|| AppError::NotFound("rental record not found".into()))?;
     // Ownership has been proven before reading any money, periods, or events.
-    let detail = detail::record_detail_tx(conn, record, q)?;
+    let mut detail = detail::record_detail_tx(conn, record, q)?;
     let mut record = buyer_record(&detail["record"])?;
+    if let Some(termination) = record["terminationId"].as_str()
+        && let Some(reclaim) = crate::client_market_termination::reclaim_view_tx(
+            conn,
+            termination,
+            &Utc::now().to_rfc3339(),
+        )?
+    {
+        // The tenant was already sent the seller's explanation.
+        detail["settlement"]["claim"] = json!(
+            conn.query_row(
+                "SELECT claim FROM client_market_terminations WHERE id=?1",
+                params![termination],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(db_error("read the seller's reclaim note"))?
+        );
+        detail["settlement"]["reclaimCompensation"] = json!(reclaim);
+    }
     let violations = crate::request_moderation::store::violations_30d_or_empty(
         conn,
         provider.as_deref(),
@@ -383,6 +401,14 @@ fn detail_tx(
             }
             if let Some(id) = rental["leaseId"].as_str().map(str::to_owned) {
                 price_changes::attach_tx(conn, &id, &mut rental)?;
+            }
+            if rental["reclaimEffectiveAt"].is_i64()
+                && let Some(contract) = rental["contractId"].as_str().map(str::to_owned)
+                && let Some(estimate) =
+                    crate::client_market_termination::estimates_tx(conn, &[&contract])?
+                        .remove(&contract)
+            {
+                rental["reclaimCompensation"] = json!(estimate);
             }
             rental["maintenance"] = json!(crate::share_daily::maintenance::view(
                 conn,

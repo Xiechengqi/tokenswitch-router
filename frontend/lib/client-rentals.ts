@@ -1,5 +1,6 @@
 import { authFetch } from "./auth";
 import { parseJson } from "./api";
+import { validReclaimCompensation } from "./client-termination";
 import { validChangeWaiver, validLeaseChange, type ClientLeaseChange } from "./client-lease-change";
 import { validAiReach, type ClientAiReach } from "./client-ai-reach";
 import { AUDIT_ATTENTION, AUDIT_STATUSES, type AuditDetail, type AuditRecord } from "./client-rental-audit";
@@ -49,6 +50,7 @@ export type ClientRentalDetail = {
     reclaimEffectiveAt?: number | null; reclaimMode?: "notice" | "immediate" | null; reclaimReason?: "need_machine" | "tenant_violation" | "other" | null;
     afterTrial?: "continue" | "end" | null; contractStatus?: string | null;
     reclaimNote?: string | null;
+    reclaimCompensation?: import("./online-client-market").ClientReclaimEstimate | null;
     /** Service time of the current period as settlement recorded it (seconds). */
     availableSeconds?: number; unavailableSeconds?: number; settledThrough?: string | null } | null;
   periods: ClientRentalPeriod[]; periodsNextCursor: number | null;
@@ -89,6 +91,7 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && ["availableSeconds", "unavailableSeconds", "outageUnchargedSeconds"].every(k => v[k] === undefined || integer(v[k]))
     && (v.settledThrough == null || time(v.settledThrough))
     && (v.reclaimNote == null || (typeof v.reclaimNote === "string" && Array.from(v.reclaimNote).length <= 2000))
+    && (v.reclaimCompensation == null || (object(v.reclaimCompensation) && units(v.reclaimCompensation.capUnits) && units(v.reclaimCompensation.payableUnits)))
     && typeof v.canDispute === "boolean" && typeof v.openDispute === "boolean");
 }
 function validRecord(v: unknown): v is ClientRentalRecord {
@@ -129,7 +132,7 @@ export function parseClientRentalDetail(v: unknown, id: string): ClientRentalDet
     || !Array.isArray(v.events) || v.events.length > 50 || !v.events.every(e => object(e) && text(e.id) && text(e.action) && (e.occurrences === undefined || integer(e.occurrences) && e.occurrences > 0) && time(e.createdAt) && (e.note === null || typeof e.note === "string" && Array.from(e.note).length <= 2000))
     || !nullableText(v.eventsNextCursor) || v.eventsNextCursor !== null && v.eventsNextCursor !== v.events.at(-1)?.id
     || !(v.settlement === null || object(v.settlement) && ["heldUnits", "returnedUnits", "compensationUnits"].every(k => units((v.settlement as Record<string, unknown>)[k]))
-      && validChangeWaiver(v.settlement.changeWaiver)
+      && validChangeWaiver(v.settlement.changeWaiver) && validReclaimCompensation(v.settlement.reclaimCompensation)
       && text(v.settlement.reason) && text(v.settlement.responsibility) && time(v.settlement.cutoffAt) && nullableTime(v.settlement.cleanupConfirmedAt))) throw new Error("Invalid personal rental detail");
   return v as ClientRentalDetail;
 }
