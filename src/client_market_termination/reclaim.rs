@@ -256,16 +256,19 @@ fn attempt_tx(conn: &Connection, t: &Termination, at: &str) -> Result<bool, AppE
             )
             .map_err(db_error("rollback Client reclaim savepoint"))?;
             tracing::warn!(termination_id=%t.id,%error,"Client reclaim compensation deferred; funds unchanged");
-            crate::market_reconcile::case_tx(conn, FAILED, "client_termination", &t.id, at)?;
-            crate::market_notifications::owner_signal_tx(
-                conn,
-                FAILED,
-                "client_termination",
-                &t.id,
-                json!({"installationId":t.installation_id,"action":"review_financial_finalization"}),
-                at,
-                false,
-            )?;
+            // The retry runs every 30 seconds; the Owner hears of it once.
+            if crate::market_reconcile::case_tx(conn, FAILED, "client_termination", &t.id, at)? > 0
+            {
+                crate::market_notifications::owner_signal_tx(
+                    conn,
+                    FAILED,
+                    "client_termination",
+                    &t.id,
+                    json!({"installationId":t.installation_id,"action":"review_financial_finalization"}),
+                    at,
+                    false,
+                )?;
+            }
             Ok(false)
         }
     }
