@@ -1052,15 +1052,15 @@ fn share_access_notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
                     let (period, english) = match s["period"].as_str()? {
                         "day" => ("每天", "daily"),
                         "week" => ("每周", "weekly"),
-                        "calendarMonth" => ("每自然月", "each calendar month"),
+                        "calendarMonth" => ("每个自然月", "each calendar month"),
                         "sevenDays" => ("每 7 天", "every 7 days"),
                         "thirtyDays" => ("每 30 天", "every 30 days"),
-                        "billingMonth" => ("按月", "monthly"),
-                        "accountReset" => ("随账号周期重置", "resets with the account"),
+                        "billingMonth" => ("每个计费月", "monthly"),
+                        "accountReset" => ("每个账号周期", "resets with the account"),
                         "lifetime" => ("总共", "total"),
                         _ => return None,
                     };
-                    zh.push_str(&format!("额度：{limit}，{period}。"));
+                    zh.push_str(&format!("额度：{period} {limit}。"));
                     en.push_str(&format!(" Allowance: {limit}, {english}."));
                 }
                 if let Some(time) = utc(&s["expiresAtMs"]) {

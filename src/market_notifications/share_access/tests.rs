@@ -490,10 +490,13 @@ fn token_notices_require_current_synced_buckets_and_positive_active_limits() {
     assert_eq!(count(&c, FULL), 2);
 }
 
-fn rebased_tokens(observed: u64, target: u64) -> Value {
-    let mut g = tokens(observed);
-    g["usageRebase"] = json!({"period":"lifetime","observedTokensAtRebase":observed,
+fn rebased_tokens(observed_at_rebase: u64, target: u64, additional: u64) -> Value {
+    let effective = target + additional;
+    let mut g = tokens(effective);
+    g["usageRebase"] = json!({"period":"lifetime","observedTokensAtRebase":observed_at_rebase,
         "targetTokens":target,"appliedAtMs":NOW});
+    g["usageQuota"] = json!({"period":"lifetime","rebaseApplies":true,
+        "observedTokensUsed":observed_at_rebase + additional,"effectiveTokensUsed":effective});
     g
 }
 
@@ -501,62 +504,55 @@ fn rebased_tokens(observed: u64, target: u64) -> Value {
 fn manual_token_notices_follow_the_owners_corrections() {
     let c = fixture();
     let mut m = Monitor::default();
-    put(&c, "alpha", &rebased_tokens(1_000_000, 0), NOW);
+    put(&c, "alpha", &rebased_tokens(1_000_000, 0, 0), NOW);
     tick(&mut m, &c, NOW);
     assert_eq!((count(&c, LOW), count(&c, FULL)), (0, 0));
 
-    put(&c, "alpha", &rebased_tokens(100_000, 850_000), NOW);
+    put(&c, "alpha", &rebased_tokens(0, 850_000, 0), NOW);
     tick(&mut m, &c, NOW);
+    assert_eq!((count(&c, LOW), count(&c, FULL)), (1, 0));
     let low = claim(&c, NOW);
     assert_eq!(low.event_kind, LOW);
     assert_eq!(low.payload["shares"][0]["used"], "850000");
     let notice = market_copy::notice(&low, HOST).unwrap();
     assert!(notice.intro.contains("已用 850K tokens / 1M tokens"));
 
-    put(&c, "alpha", &rebased_tokens(100_000, 1_000_000), NOW);
+    put(&c, "alpha", &rebased_tokens(0, 1_000_000, 0), NOW);
     tick(&mut m, &c, NOW);
     assert_eq!((count(&c, LOW), count(&c, FULL)), (1, 1));
-    assert_eq!(claim(&c, NOW).event_kind, FULL);
+    let full = claim(&c, NOW);
+    assert_eq!(full.event_kind, FULL);
+    assert_eq!(full.payload["shares"][0]["used"], "1000000");
 }
 
 #[test]
-fn clearing_usage_in_the_quota_projection_supersedes_queued_exhaustion() {
+fn new_usage_after_a_correction_crosses_the_threshold_only_at_eighty_percent() {
     let c = fixture();
-    let mut g = tokens(1_000_000);
-    put(&c, "alpha", &g, NOW);
+    let mut m = Monitor::default();
+    put(&c, "alpha", &rebased_tokens(0, 700_000, 50_000), NOW);
+    tick(&mut m, &c, NOW);
+    assert_eq!((count(&c, LOW), count(&c, FULL)), (0, 0));
+
+    put(&c, "alpha", &rebased_tokens(0, 700_000, 100_000), NOW + 1);
+    tick(&mut m, &c, NOW + 1);
+    assert_eq!((count(&c, LOW), count(&c, FULL)), (1, 0));
+    let low = claim(&c, NOW + 1);
+    assert_eq!(low.event_kind, LOW);
+    assert_eq!(low.payload["shares"][0]["used"], "800000");
+}
+
+#[test]
+fn clearing_usage_supersedes_queued_exhaustion() {
+    let c = fixture();
+    put(&c, "alpha", &tokens(1_000_000), NOW);
     tick(&mut Monitor::default(), &c, NOW);
     let full = claim(&c, NOW);
     assert_eq!(full.event_kind, FULL);
     assert!(notice_current_tx(&c, &full, &at(NOW).to_rfc3339()).unwrap());
 
-    g["usageQuota"] = json!({"period":"lifetime","rebaseApplies":true,
-        "observedTokensUsed":1_000_000,"effectiveTokensUsed":0});
-    put(&c, "alpha", &g, NOW + 1);
+    put(&c, "alpha", &rebased_tokens(1_000_000, 0, 0), NOW + 1);
     supersede(&c, &full, NOW + 1);
     assert_eq!(count(&c, FULL), 0);
-}
-
-#[test]
-fn rental_token_consumption_ignores_manual_corrections() {
-    let c = fixture();
-    let mut g = rebased_tokens(100_000, 850_000);
-    g["usageQuota"] = json!({"period":"lifetime","rebaseApplies":true,
-        "observedTokensUsed":100_000,"effectiveTokensUsed":850_000});
-    g["manager"] = json!("routerShareMarket");
-    g["entitlementId"] = json!("rental");
-    let grant: ShareUserGrant = serde_json::from_value(g).unwrap();
-    let usage = crate::store::share_value_quotas::grant_consumption(
-        &c,
-        "desk",
-        "alpha",
-        GUEST,
-        &grant,
-        &at(NOW).to_rfc3339(),
-        at(NOW),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(usage.used, 100_000);
 }
 
 #[test]
@@ -786,7 +782,7 @@ fn bilingual_copy_uses_validated_subdomains_utc_and_the_correct_dashboard_destin
     let (subject, html, text) = render_email(&item, HOST);
     assert!(subject.contains("你可以使用 alpha 了 / You can now use alpha"));
     for s in [&html, &text] {
-        assert!(s.contains("Share 的主人给你开通了使用权限。用你自己的 API Key 就能调用。额度：$700，随账号周期重置。有效期到 2027-01-02 00:00 UTC。"));
+        assert!(s.contains("Share 的主人给你开通了使用权限。用你自己的 API Key 就能调用。额度：每个账号周期 $700。有效期到 2027-01-02 00:00 UTC。"));
         assert!(s.contains("Valid until 2027-01-02 00:00 UTC."));
         assert!(s.contains("查看 Share / Open Share"));
     }
@@ -845,6 +841,24 @@ fn bilingual_copy_uses_validated_subdomains_utc_and_the_correct_dashboard_destin
     let bad = scan_tx(&c, NOW, None).unwrap()[0].change(NOW);
     assert_eq!(bad["name"], "Share");
     assert!(!bad.to_string().contains('@'));
+}
+
+#[test]
+fn granted_token_allowances_put_the_period_first_in_chinese() {
+    let item = example(
+        GRANTED,
+        json!([
+            {"id":"alpha","name":"alpha","unit":"tokens","limit":"1000000","period":"lifetime"},
+            {"id":"beta","name":"beta","unit":"tokens","limit":"500000","period":"day"}
+        ]),
+    );
+    let (_, html, text) = render_email(&item, HOST);
+    for body in [html, text, render(&item, HOST).1] {
+        assert!(body.contains("额度：总共 1M tokens。"));
+        assert!(body.contains("额度：每天 500K tokens。"));
+        assert!(body.contains("Allowance: 1M tokens, total."));
+        assert!(body.contains("Allowance: 500K tokens, daily."));
+    }
 }
 
 #[test]
@@ -930,9 +944,9 @@ async fn mock_mail_and_telegram_only_send_the_verified_remaining_share_once() {
     };
     mail_server.abort();
     chat_server.abort();
-    let link = format!("{HOST}/?focusKind=share&focusId=beta");
+    let link = "http://dashboard.example.test/?focusKind=share&focusId=beta";
     assert_eq!(chat["reply_markup"]["inline_keyboard"][0][0]["url"], link);
-    assert!(mail["text"].as_str().unwrap().contains(&link));
+    assert!(mail["text"].as_str().unwrap().contains(link));
     for v in [
         &mail["subject"],
         &mail["html"],

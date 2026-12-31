@@ -401,7 +401,8 @@ pub(crate) fn grant_consumption(
             }
         };
         (
-            i128::from(crate::store::authoritative_share_user_tokens(
+            // The Client's current bucket includes the owner's correction. Don't reapply usageRebase.
+            i128::from(grant_usage_tokens(
                 grant,
                 start.and_then(DateTime::from_timestamp_millis).as_ref(),
             )),

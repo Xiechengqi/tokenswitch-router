@@ -1048,7 +1048,7 @@ test("manual Share access names the Share once, uses local time and opens My Sha
         : (start ? "You can now use alpha" : "Your access to alpha has ended"));
       assert.ok(copy.summary && !copy.summary.includes(copy.title!));
       if (start) {
-        assert.ok(copy.summary.includes(zh ? "额度：$700，随账号周期重置。有效期到 local-1234。" : "Allowance: $700, resets with the account. Valid until local-1234."));
+        assert.ok(copy.summary.includes(zh ? "额度：每个账号周期 $700。有效期到 local-1234。" : "Allowance: $700, resets with the account. Valid until local-1234."));
         assert.doesNotMatch(localizedNotice(accessBell(eventKind, [other]), locale)!.summary!, /额度|Allowance/);
       } else {
         const expired = localizedNotice(accessBell(eventKind, [other]), locale)!;
@@ -1064,6 +1064,16 @@ test("manual Share access names the Share once, uses local time and opens My Sha
         : (start ? "Open Share" : "Open dashboard"));
     }
   }
+});
+
+test("Chinese Share grants put the period before the localized token limit", () => {
+  const entry = accessBell("share_access_granted", [
+    { id: "alpha", name: "alpha", unit: "tokens", limit: "1000000", period: "lifetime" },
+    { id: "beta", name: "beta", unit: "tokens", limit: "500000", period: "day" },
+  ]);
+  const summary = localizedNotice(entry, "zh-CN")!.summary!;
+  assert.ok(summary.includes("alpha。额度：总共 100万 tokens。"));
+  assert.ok(summary.includes("beta。额度：每天 50万 tokens。"));
 });
 
 test("only manual quota notices use the dashboard, truncating USD and respecting lifetime limits", () => {
