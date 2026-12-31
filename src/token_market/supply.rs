@@ -880,7 +880,9 @@ pub(super) fn evaluate(
             if quota_spent(s) {
                 return Ok("quota");
             }
-            let v = provider.ok_or_else(inactive)?;
+            let Some(v) = provider else {
+                return Ok("binding_missing");
+            };
             if let Some(t) = v.subscription_expires_at.as_deref().and_then(date) {
                 deadline = deadline.min(t)
             }
@@ -992,11 +994,12 @@ pub(super) fn evaluate(
             if let Some(reason) = schedule_reason {
                 return Ok(reason);
             }
-            let window = schedule
-                .as_ref()
-                .and_then(|v| v.window(now))
-                .ok_or_else(inactive)?;
-            let supplier = route.ok_or_else(inactive)?;
+            let Some(window) = schedule.as_ref().and_then(|v| v.window(now)) else {
+                return Ok("schedule_invalid");
+            };
+            let (Some(supplier), Some(provider_type)) = (route, v.provider_type.as_ref()) else {
+                return Ok("source_mismatch");
+            };
             let admission = source.proof(s, supplier, p.api);
             if s.market_source.is_some() && admission.is_none() {
                 return Ok("source_mismatch");
@@ -1017,7 +1020,7 @@ pub(super) fn evaluate(
                 binding: Binding {
                     installation: installation.clone(),
                     provider: v.id.clone(),
-                    provider_type: v.provider_type.clone().ok_or_else(inactive)?,
+                    provider_type: provider_type.clone(),
                     admission,
                     api: p.api,
                     app: app.into(),
@@ -1245,6 +1248,10 @@ pub(super) fn confirm_seller(c: &Connection, o: &Offer, now: i64) -> Result<bool
     }
     seller_finance_ready(c, &o.seller)
 }
+
+#[cfg(test)]
+#[path = "tests/share_reads.rs"]
+mod share_reads;
 
 #[cfg(test)]
 mod tests {

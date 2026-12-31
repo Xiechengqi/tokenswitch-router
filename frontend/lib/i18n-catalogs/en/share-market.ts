@@ -857,6 +857,7 @@ export default {
  "shareMarket.shareStatus.active": "Active",
  "shareMarket.shareStatus.expired": "Expired",
  "shareMarket.shareStatus.paused": "Paused",
+ "shareMarket.shareStatus.unavailable": "Unavailable",
  "shareMarket.shareUrl": "Share URL",
  "shareMarket.sortAsc": "Sorted ascending",
  "shareMarket.sortBy": "Sort by {column}",

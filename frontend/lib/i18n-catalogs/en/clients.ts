@@ -1080,6 +1080,7 @@ export default {
  "dashboard.shareStatus.active": "Enabled",
  "dashboard.shareStatus.expired": "Expired",
  "dashboard.shareStatus.paused": "Paused",
+ "dashboard.shareStatus.unavailable": "Unavailable",
  "dashboard.shareThroughput": "Share throughput (10 min)",
  "dashboard.shareThroughputHint": "All concurrent requests together: output tokens of text requests finished in the last 10 minutes ÷ 600 seconds. Running requests count once they finish.",
  "dashboard.shareViewSettings": "View share settings",

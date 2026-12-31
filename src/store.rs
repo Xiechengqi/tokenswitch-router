@@ -151,6 +151,7 @@ pub(crate) mod share_availability;
 pub(crate) mod share_error_history;
 pub(crate) mod share_keys;
 pub(crate) mod share_protection;
+pub(crate) mod share_read;
 pub(crate) mod share_value_quotas;
 
 const SHARE_REQUEST_LOG_RECOVERY_LIMIT: usize = 10;
@@ -8398,14 +8399,18 @@ impl AppStore {
                     COALESCE(s.user_grants_json, '{}'), COALESCE(s.free_access, 0),
                     s.enabled_claude, s.enabled_codex, s.enabled_gemini, 1,
                     EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=s.share_id
-                            AND b.user_id=?1 AND b.released_ms IS NULL)
+                            AND b.user_id=?1 AND b.released_ms IS NULL),
+                    s.share_access_policy_version,s.bindings_json,s.capability_policy_json
              FROM shares s JOIN installations i ON i.id=s.installation_id
              JOIN share_bindings a INDEXED BY idx_share_bindings_app_share ON a.share_id=s.share_id AND a.app_type=?2
              WHERE i.lifecycle='active' AND i.client_activated_at IS NOT NULL",
         )?;
         let mut count = 0;
         for row in stmt.query_map(params![user_id, app_type], |row| {
-            Ok((row.get::<_, String>(0)?, read_model_route_target(row, 1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                read_model_route_target(row, 1, app_type)?,
+            ))
         })? {
             let (id, target) = row?;
             let access = classify_model_route_target(target, email, app_type);
@@ -9736,7 +9741,7 @@ impl AppStore {
                 share_name: share.share_name.clone(),
                 owner_email: share.owner_email.clone(),
                 role,
-                can_invoke: true,
+                can_invoke: share.share_status != "unavailable",
                 can_manage: owner,
                 description: share.description.clone(),
                 free_access: share.free_access,
@@ -9751,7 +9756,8 @@ impl AppStore {
                 share_status: share.share_status.clone(),
                 created_at: share.created_at.clone(),
                 expires_at: share.expires_at.clone(),
-                is_online: active_subdomains.contains(&share.subdomain),
+                is_online: share.share_status != "unavailable"
+                    && active_subdomains.contains(&share.subdomain),
                 active_requests,
                 active_edit: owner
                     .then(|| active_edits.get(&share.share_id).cloned())
@@ -9772,7 +9778,7 @@ impl AppStore {
         viewer_email: Option<&str>,
     ) -> Result<ShareView, AppError> {
         let conn = self.conn.lock().await;
-        let (_, share) = list_shares(&conn)?
+        let (_, share) = page_shares(&conn, viewer_email)?
             .into_iter()
             .find(|(_, share)| share.share_id == share_id)
             .ok_or_else(|| AppError::NotFound("share not found".into()))?;
@@ -9788,7 +9794,8 @@ impl AppStore {
         let active_edit = get_dashboard_active_share_edit(&conn, share_id)?;
         let can_manage = can_manage_share(&share, viewer_email);
         let user_blocked = share_protection::denied_shares(&conn, viewer_email)?.contains(share_id);
-        let can_connect = !user_blocked
+        let can_connect = share.share_status != "unavailable"
+            && !user_blocked
             && crate::share_account_identity::viewer_has_share_access(
                 share.owner_email.as_deref(),
                 share.free_access,
@@ -14512,7 +14519,7 @@ impl AppStore {
             cleanup_busy,
         ) = {
             let conn = self.conn.lock().await;
-            let shares = list_shares(&conn)?;
+            let shares = page_shares(&conn, viewer_email)?;
             let statuses = shares
                 .iter()
                 .map(|(_, share)| {
@@ -14806,7 +14813,8 @@ impl AppStore {
                 let user_blocked = denied.contains(&share.share_id);
                 let can_view_share = !user_blocked && share_visible_to_email(&share, viewer_email);
                 let can_view_secret = can_view_share;
-                let can_connect = !user_blocked
+                let can_connect = share.share_status != "unavailable"
+                    && !user_blocked
                     && crate::share_account_identity::viewer_has_share_access(
                         share.owner_email.as_deref(),
                         share.free_access,
@@ -16266,7 +16274,8 @@ impl AppStore {
                 "SELECT share_id, installation_id, share_name, subdomain,
                         share_access_policy_version,
                         enabled_claude, enabled_codex, enabled_gemini,
-                        app_runtimes_json, capacity_pool_id, bindings_json
+                        app_runtimes_json, capacity_pool_id, bindings_json,
+                        user_grants_json, capability_policy_json
                  FROM shares
                  WHERE subdomain IS NOT NULL
                    AND subdomain != ''
@@ -16277,24 +16286,32 @@ impl AppStore {
             .map_err(|e| AppError::Internal(format!("prepare route targets failed: {e}")))?;
         let rows = stmt
             .query_map([], |row| {
-                Ok(ShareRouteTarget {
-                    share_id: row.get(0)?,
+                let share_id: String = row.get(0)?;
+                let Ok(access) = share_read::access(row, &share_id, [4, 10, 11, 12])? else {
+                    return Ok(None);
+                };
+                let app_runtimes = share_read::Snapshot::new(&share_id, access.version)
+                    .runtimes(row.get(8)?, false);
+                Ok(Some(ShareRouteTarget {
+                    share_id,
                     installation_id: row.get(1)?,
                     share_name: row.get(2)?,
                     subdomain: row.get(3)?,
                     contract_version: u16::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
                     capacity_pool_id: row.get(9)?,
-                    bindings: parse_share_bindings(row.get(10)?)?,
+                    bindings: access.bindings,
                     support: ShareSupport {
                         claude: row.get::<_, i64>(5)? != 0,
                         codex: row.get::<_, i64>(6)? != 0,
                         gemini: row.get::<_, i64>(7)? != 0,
                     },
-                    app_runtimes: parse_app_runtimes(row.get(8)?)?,
-                })
+                    app_runtimes,
+                }))
             })
             .map_err(|e| AppError::Internal(format!("query route targets failed: {e}")))?;
-        collect_rows(rows)
+        Ok(rows
+            .filter_map(Result::transpose)
+            .collect::<crate::db::Result<_>>()?)
     }
 
     pub async fn sync_share_model_probe_epoch(
@@ -16738,7 +16755,8 @@ impl AppStore {
                         s.upstream_provider_json, s.app_runtimes_json,
                         mds.created_at, s.created_at,
                         s.token_limit, s.tokens_used, s.requests_count, s.expires_at,
-                        s.bindings_json, s.capacity_pool_id
+                        s.bindings_json, s.capacity_pool_id, s.share_access_policy_version,
+                        s.user_grants_json, s.capability_policy_json
                  FROM shares s
                  INNER JOIN installations i ON i.id = s.installation_id
                  LEFT JOIN {disabled_table} mds
@@ -16756,7 +16774,11 @@ impl AppStore {
         let rows = stmt
             .query_map(params![principal], |row| {
                 let share_id: String = row.get(0)?;
-                let bindings = parse_share_bindings(row.get(20)?)?;
+                let Ok(access) = share_read::access(row, &share_id, [22, 20, 23, 24])? else {
+                    return Ok(None);
+                };
+                let bindings = access.bindings;
+                let mut snapshot = share_read::Snapshot::new(&share_id, access.version);
                 let subdomain: String = row.get(6)?;
                 let parallel_limit: i64 = row.get(7)?;
                 let active_requests = *inflight_by_share.get(&share_id).unwrap_or(&0);
@@ -16770,13 +16792,12 @@ impl AppStore {
                 let online_rate_24h =
                     observed_online_rate(healthy_minutes_24h, observed_minutes_24h) / 100.0;
                 let samples = samples_10m.get(&share_id).copied().unwrap_or(0);
-                let upstream_provider: Option<ShareUpstreamProvider> =
-                    parse_upstream_provider(row.get(12)?)?;
+                let upstream_provider = snapshot.upstream(row.get(12)?);
                 let model_health = model_health_by_share
                     .get(&share_id)
                     .cloned()
                     .unwrap_or_default();
-                let raw_app_runtimes = parse_request_runtimes(row.get(13)?)?;
+                let raw_app_runtimes = snapshot.runtimes(row.get(13)?, true);
                 let available_app_runtimes = filter_app_runtimes_by_quota(
                     filter_app_runtimes_by_model_health(
                         raw_app_runtimes.clone(),
@@ -16809,7 +16830,7 @@ impl AppStore {
                     now,
                 );
                 let capacity_failure_penalty = capacity_app_availability_penalty(&app_availability);
-                Ok((
+                Ok(Some((
                     subdomain.clone(),
                     GatewayShareView {
                         router_id: router_id.to_string(),
@@ -16857,14 +16878,15 @@ impl AppStore {
                         },
                     },
                     bindings,
-                ))
+                )))
             })
             .map_err(|e| AppError::Internal(format!("query market shares failed: {e}")))?;
 
         let mut shares = Vec::new();
         for row in rows {
-            let (subdomain, mut share, bindings) =
-                row.map_err(|e| AppError::Internal(format!("read market share row failed: {e}")))?;
+            let Some((subdomain, mut share, bindings)) = row? else {
+                continue;
+            };
             share.capacity_apps = build_gateway_share_apps(&share.support, &bindings);
             let candidate_apps = match signal_app {
                 Some(app) => vec![app],
@@ -18456,29 +18478,60 @@ fn normalize_share_limit_value(value: i64) -> i64 {
 }
 
 fn normalize_share_descriptor_fields(share: &mut ShareDescriptor) -> Result<(), AppError> {
-    if !(MIN_SHARE_CONTRACT_VERSION..=SHARE_CONTRACT_VERSION).contains(&share.contract_version) {
+    validate_share_contract(share.contract_version, share.capability_policy.as_ref())?;
+    share.token_limit = normalize_share_limit_value(share.token_limit);
+    normalize_share_grants(share.contract_version, &mut share.user_grants)?;
+    share.parallel_limit = normalize_share_limit_value(share.parallel_limit);
+    validate_share_quota_projections(
+        share.contract_version,
+        share.upstream_provider.as_ref(),
+        &share.app_runtimes,
+        &share.app_providers,
+    )?;
+    validate_share_model_probes(share)?;
+    normalize_share_expiry(share);
+    Ok(())
+}
+
+fn normalize_share_expiry(share: &mut ShareDescriptor) {
+    if share.expires_at == LEGACY_PERMANENT_SHARE_EXPIRES_AT {
+        share.expires_at = PERMANENT_SHARE_EXPIRES_AT.to_string();
+    }
+}
+
+fn validate_share_contract(
+    version: u16,
+    policy: Option<&crate::share_capabilities::ShareCapabilityPolicy>,
+) -> Result<(), AppError> {
+    if !(MIN_SHARE_CONTRACT_VERSION..=SHARE_CONTRACT_VERSION).contains(&version) {
         return Err(AppError::BadRequest(format!(
             "unsupported Share contractVersion {}; expected {}..={}",
-            share.contract_version, MIN_SHARE_CONTRACT_VERSION, SHARE_CONTRACT_VERSION
+            version, MIN_SHARE_CONTRACT_VERSION, SHARE_CONTRACT_VERSION
         )));
     }
-    if share.contract_version == 13 && share.capability_policy.is_none() {
+    if version == 13 && policy.is_none() {
         return Err(AppError::BadRequest("v13 requires capabilityPolicy".into()));
     }
 
-    if let Some(policy) = &share.capability_policy {
+    if let Some(policy) = policy {
         policy.validate().map_err(AppError::BadRequest)?;
-        if share.contract_version != 13 {
+        if version != 13 {
             return Err(AppError::BadRequest(
                 "Share-level capability policy requires contract v13".into(),
             ));
         }
     }
 
-    share.token_limit = normalize_share_limit_value(share.token_limit);
-    for grant in share.user_grants.values() {
+    Ok(())
+}
+
+fn normalize_share_grants(
+    version: u16,
+    grants: &mut BTreeMap<String, ShareUserGrant>,
+) -> Result<(), AppError> {
+    for grant in grants.values() {
         validate_share_user_policy(&grant.policy, Utc::now().timestamp_millis())?;
-        if share.contract_version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION {
+        if version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION {
             let operations = grant.effective_operations.as_deref().ok_or_else(|| {
                 AppError::BadRequest("v14 grant must project effectiveOperations".into())
             })?;
@@ -18527,7 +18580,7 @@ fn normalize_share_descriptor_fields(share: &mut ShareDescriptor) -> Result<(), 
                 return Err(AppError::BadRequest("invalid scheduled value quota".into()));
             }
         }
-        if share.contract_version < 10
+        if version < 10
             && (grant.policy.value_quota.is_some()
                 || grant.value_metering.is_some()
                 || grant.pending_value_quota.is_some())
@@ -18536,7 +18589,7 @@ fn normalize_share_descriptor_fields(share: &mut ShareDescriptor) -> Result<(), 
                 "USD-equivalent quota fields require Share contract v10".into(),
             ));
         }
-        if share.contract_version < 11
+        if version < 11
             && grant
                 .policy
                 .value_quota
@@ -18573,48 +18626,28 @@ fn normalize_share_descriptor_fields(share: &mut ShareDescriptor) -> Result<(), 
     // Only grants that enforce or schedule a USD policy carry a metering
     // binding. Older Servers also bound Token grants (shadow metering); those
     // bindings are not authoritative and must not gate descriptor sync.
-    if share.contract_version < 12
-        && share
-            .user_grants
-            .values()
-            .any(|g| g.quota_conversion_id.is_some())
-    {
+    if version < 12 && grants.values().any(|g| g.quota_conversion_id.is_some()) {
         return Err(AppError::BadRequest(
             "quota conversion requires Share contract v12".into(),
         ));
     }
-    for grant in share.user_grants.values_mut() {
+    for grant in grants.values_mut() {
         if grant.policy.value_quota.is_none()
             && grant.pending_value_quota.is_none()
-            && (share.contract_version < 12 || grant.quota_conversion_id.is_none())
+            && (version < 12 || grant.quota_conversion_id.is_none())
         {
             grant.value_metering = None;
         }
     }
-    share.parallel_limit = normalize_share_limit_value(share.parallel_limit);
-    validate_share_quota_projections(
-        share.contract_version,
-        share.upstream_provider.as_ref(),
-        &share.app_runtimes,
-        &share.app_providers,
-    )?;
-    validate_share_model_probes(share)?;
-    if share.expires_at == LEGACY_PERMANENT_SHARE_EXPIRES_AT {
-        share.expires_at = PERMANENT_SHARE_EXPIRES_AT.to_string();
-    }
     Ok(())
 }
 
-fn validate_share_quota_projections(
+fn validate_share_quota_projection(
     contract_version: u16,
-    upstream_provider: Option<&ShareUpstreamProvider>,
-    app_runtimes: &ShareAppRuntimes,
-    app_providers: &ShareAppProviders,
+    provider_type: Option<&str>,
+    quota: Option<&crate::models::ShareUpstreamQuota>,
 ) -> Result<(), AppError> {
-    let check = |provider_type: Option<&str>, quota: Option<&crate::models::ShareUpstreamQuota>| {
-        let Some(quota) = quota else {
-            return Ok(());
-        };
+    if let Some(quota) = quota {
         if !quota.claude_limit_resets.is_empty()
             && (contract_version < 7
                 || provider_type != Some("claude_oauth")
@@ -18674,15 +18707,27 @@ fn validate_share_quota_projections(
                 "invalid Buddy quota presentation".into(),
             ));
         }
-        Ok(())
-    };
+    }
+    Ok(())
+}
+
+fn validate_share_quota_projections(
+    contract_version: u16,
+    upstream_provider: Option<&ShareUpstreamProvider>,
+    app_runtimes: &ShareAppRuntimes,
+    app_providers: &ShareAppProviders,
+) -> Result<(), AppError> {
     for runtime in upstream_provider
         .into_iter()
         .chain(app_runtimes.claude.iter())
         .chain(app_runtimes.codex.iter())
         .chain(app_runtimes.gemini.iter())
     {
-        check(runtime.provider_type.as_deref(), runtime.quota.as_ref())?;
+        validate_share_quota_projection(
+            contract_version,
+            runtime.provider_type.as_deref(),
+            runtime.quota.as_ref(),
+        )?;
     }
     for provider in app_providers
         .claude
@@ -18690,7 +18735,11 @@ fn validate_share_quota_projections(
         .chain(&app_providers.codex)
         .chain(&app_providers.gemini)
     {
-        check(provider.provider_type.as_deref(), provider.quota.as_ref())?;
+        validate_share_quota_projection(
+            contract_version,
+            provider.provider_type.as_deref(),
+            provider.quota.as_ref(),
+        )?;
     }
     Ok(())
 }
@@ -19117,6 +19166,27 @@ fn validate_strict_share_descriptor_tx(
     Ok(true)
 }
 
+fn validate_share_bindings(bindings: &BTreeMap<String, String>) -> Result<(), AppError> {
+    if !(1..=3).contains(&bindings.len()) {
+        return Err(AppError::BadRequest(
+            "share must contain between one and three app bindings".into(),
+        ));
+    }
+    for (app, provider_id) in bindings {
+        if !matches!(app.as_str(), "claude" | "codex" | "gemini") {
+            return Err(AppError::BadRequest(
+                "share binding app must be claude, codex, or gemini".into(),
+            ));
+        }
+        if provider_id.trim().is_empty() || provider_id.trim() != provider_id {
+            return Err(AppError::BadRequest(
+                "share binding providerId must be non-empty and trimmed".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_share_descriptor_bindings(share: &ShareDescriptor) -> Result<(), AppError> {
     if !share.market_entitlements.is_empty()
         && share.contract_version < crate::models::SHARE_TRIAL_CONTRACT_VERSION
@@ -19170,23 +19240,7 @@ fn validate_share_descriptor_bindings(share: &ShareDescriptor) -> Result<(), App
             "share capacityPoolId must be a non-empty identifier of at most 128 bytes".into(),
         ));
     }
-    if !(1..=3).contains(&share.bindings.len()) {
-        return Err(AppError::BadRequest(
-            "share must contain between one and three app bindings".into(),
-        ));
-    }
-    for (app, provider_id) in &share.bindings {
-        if !matches!(app.as_str(), "claude" | "codex" | "gemini") {
-            return Err(AppError::BadRequest(
-                "share binding app must be claude, codex, or gemini".into(),
-            ));
-        }
-        if provider_id.trim().is_empty() || provider_id.trim() != provider_id {
-            return Err(AppError::BadRequest(
-                "share binding providerId must be non-empty and trimmed".into(),
-            ));
-        }
-    }
+    validate_share_bindings(&share.bindings)?;
     let selected_support = share.configured_support.as_ref().unwrap_or(&share.support);
     let mut has_selection = false;
     for app in ["claude", "codex", "gemini"] {
@@ -19694,22 +19748,18 @@ fn stored_provider_presentation(
     conn: &Connection,
     share_id: &str,
 ) -> Result<ShareAppProviders, AppError> {
-    let json: Option<Option<String>> = conn
-        .query_row(
-            "SELECT app_providers_json FROM shares WHERE share_id = ?1",
-            params![share_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| AppError::Internal(format!("read provider presentation failed: {e}")))?;
-    json.flatten()
-        .map(|json| {
-            serde_json::from_str(&json).map_err(|e| {
-                AppError::Internal(format!("decode provider presentation failed: {e}"))
-            })
-        })
-        .transpose()
-        .map(Option::unwrap_or_default)
+    let stored = conn.query_row(
+        "SELECT app_providers_json, share_access_policy_version FROM shares WHERE share_id = ?1",
+        params![share_id],
+        |row| {
+            let version = u16::try_from(row.get::<_, i64>(1)?)
+                .ok()
+                .filter(|v| *v >= MIN_SHARE_CONTRACT_VERSION)
+                .unwrap_or(SHARE_CONTRACT_VERSION);
+            Ok(share_read::Snapshot::new(share_id, version).providers(row.get(0)?))
+        },
+    ).optional()?;
+    Ok(stored.unwrap_or_default())
 }
 
 fn upsert_share_tx(
@@ -26006,7 +26056,37 @@ fn authoritative_share_usage_by_app(
 }
 
 fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
-    matching_shares(conn, None, None)
+    page_shares(conn, None)
+}
+
+fn page_shares(
+    conn: &Connection,
+    viewer: Option<&str>,
+) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    read_shares(conn, None, None, None, share_read::Purpose::Page(viewer))
+}
+
+pub(crate) fn observed_shares(
+    conn: &Connection,
+    market: Option<&str>,
+    id: Option<&str>,
+) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    read_shares(conn, None, market, id, share_read::Purpose::Observe)
+}
+
+pub(crate) fn sampled_shares(
+    conn: &Connection,
+    market: &str,
+    id: Option<&str>,
+    skip_notices: &mut HashSet<String>,
+) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    read_shares(
+        conn,
+        None,
+        Some(market),
+        id,
+        share_read::Purpose::Sample(skip_notices),
+    )
 }
 
 pub(crate) fn matching_shares(
@@ -26031,11 +26111,22 @@ pub(crate) fn select_shares(
     market: Option<&str>,
     share: Option<&str>,
 ) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    read_shares(conn, owner, market, share, share_read::Purpose::Supply)
+}
+
+fn read_shares(
+    conn: &Connection,
+    owner: Option<&str>,
+    market: Option<&str>,
+    share: Option<&str>,
+    mut purpose: share_read::Purpose<'_>,
+) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    use share_read::Purpose;
     // A send permit must only deserialize the one selected Share.
     let filter = if share.is_some() {
         "s.share_id=?3"
     } else {
-        "?3 IS NULL"
+        "?3 IS NULL AND matches_market"
     };
     let mut stmt = conn
         .prepare(&format!(
@@ -26056,54 +26147,53 @@ pub(crate) fn select_shares(
                     COALESCE(s.grok_image_edit_enabled, 0),
                     COALESCE(s.grok_video_generation_enabled, 0), s.market_entitlements_json,
                     s.termination_archive_since_ms, s.capability_policy_json, s.share_access_policy_version,
-                    s.configured_support_json, s.personal_only, s.market_source_json
+                    s.configured_support_json, s.personal_only, s.market_source_json,
+                    (?2 IS NULL OR (s.share_access_policy_version>=15 AND instr(s.user_grants_json,?2)>0)) AS matches_market
              FROM shares s
              INNER JOIN installations i ON i.id = s.installation_id
              WHERE i.lifecycle = 'active'
                AND i.client_activated_at IS NOT NULL
                AND (?1 IS NULL OR s.owner_email=?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR (s.share_access_policy_version>=15
-                    AND instr(s.user_grants_json,?2)>0))
                AND {filter}
              ORDER BY s.share_name ASC",
         ))
         .map_err(|e| AppError::Internal(format!("prepare shares failed: {e}")))?;
     let rows = stmt
         .query_map(params![owner, market, share], |row| {
-            Ok((
+            let id: String = row.get(1)?;
+            let access = share_read::access(row, &id, [40, 21, 23, 39])?;
+            let unavailable = access.is_err();
+            if unavailable && !matches!(purpose, Purpose::Page(_)) {
+                return Ok(None);
+            }
+            let access = access.unwrap_or_default();
+            let mut snapshot = share_read::Snapshot::new(&id, access.version);
+            let source = row.get::<_, Option<String>>(43)?;
+            let market_source = source
+                .map(|v| serde_json::from_str(&v))
+                .transpose()
+                .unwrap_or_else(|_| {
+                    share_read::warn(&id, "market_source_json", "source");
+                    snapshot.lost = true;
+                    None
+                });
+            let (installation, mut item) = (
                 row.get(0)?,
                 ShareDescriptor {
-                    market_source: row
-                        .get::<_, Option<String>>(43)?
-                        .and_then(|v| serde_json::from_str(&v).ok()),
+                    market_source,
                     personal_only: row.get(42)?,
                     termination_archive_since_ms: row.get(38)?,
-                    capability_policy: row
-                        .get::<_, Option<String>>(39)?
-                        .map(|json| serde_json::from_str(&json))
-                        .transpose()
-                        .map_err(|e| {
-                            crate::db::Error::FromSqlConversionFailure(
-                                39,
-                                crate::db::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?,
-                    // Stored legacy access-policy markers can be zero. This is
-                    // a reconstructed reader projection, not an incoming descriptor.
-                    contract_version: u16::try_from(row.get::<_, i64>(40)?)
-                        .ok()
-                        .filter(|version| *version >= MIN_SHARE_CONTRACT_VERSION)
-                        .unwrap_or(12),
-                    share_id: row.get(1)?,
+                    capability_policy: access.policy,
+                    contract_version: access.version,
+                    share_id: id.clone(),
                     capacity_pool_id: row.get(25)?,
                     share_name: row.get(2)?,
                     description: row.get(3)?,
-                    free_access: row.get::<_, i64>(33)? != 0,
+                    free_access: !unavailable && row.get::<_, i64>(33)? != 0,
                     subdomain: row.get(4)?,
                     app_type: row.get(5)?,
                     provider_id: row.get(6)?,
-                    bindings: parse_share_bindings(row.get(21)?)?,
+                    bindings: access.bindings,
                     owner_email: row.get(7)?,
                     support: ShareSupport {
                         claude: row.get::<_, i64>(8)? != 0,
@@ -26118,12 +26208,16 @@ pub(crate) fn select_shares(
                     parallel_limit: row.get(12)?,
                     tokens_used: row.get(13)?,
                     requests_count: row.get(14)?,
-                    share_status: row.get(15)?,
+                    share_status: if unavailable {
+                        "unavailable".into()
+                    } else {
+                        row.get(15)?
+                    },
                     created_at: row.get(16)?,
                     expires_at: row.get(17)?,
-                    upstream_provider: parse_upstream_provider(row.get(18)?)?,
-                    app_runtimes: Box::new(parse_app_runtimes(row.get(19)?)?),
-                    app_providers: parse_app_providers(row.get(20)?)?,
+                    upstream_provider: snapshot.upstream(row.get(18)?),
+                    app_runtimes: Box::new(snapshot.runtimes(row.get(19)?, false)),
+                    app_providers: snapshot.providers(row.get(20)?),
                     app_availability: ShareAppAvailability::default(),
                     model_health: ShareModelHealthSummary::default(),
                     auto_start: row.get::<_, i64>(28)? != 0,
@@ -26139,19 +26233,48 @@ pub(crate) fn select_shares(
                     config_revision: row.get::<_, i64>(22)?.max(0) as u64,
                     descriptor_generation: row.get::<_, i64>(26)?.max(0) as u64,
                     descriptor_fingerprint: row.get(27)?,
-                    user_grants: parse_share_user_grants(row.get(23)?)?,
+                    user_grants: access.grants,
                     market_entitlements: serde_json::from_str(&row.get::<_, String>(37)?)
                         .unwrap_or_default(),
                     supported_user_token_periods: parse_supported_user_token_periods(
                         &row.get::<_, String>(24)?,
                     ),
                 },
-            ))
+            );
+            if snapshot.lost {
+                match purpose {
+                    Purpose::Observe | Purpose::Sample(_) => return Ok(None),
+                    Purpose::Page(viewer) if !can_manage_share(&item, viewer) => {
+                        crate::share_account_identity::hide_incomplete_accounts(&mut item)
+                    }
+                    _ => {}
+                }
+            }
+            // Sample the remaining evidence, but never infer a stop or recovery from a gap.
+            if snapshot.cleaned
+                && let Purpose::Sample(skip) = &mut purpose
+            {
+                skip.insert(id.clone());
+            }
+            item.token_limit = normalize_share_limit_value(item.token_limit);
+            item.parallel_limit = normalize_share_limit_value(item.parallel_limit);
+            normalize_share_expiry(&mut item);
+            Ok(Some((row.get::<_, bool>(44)?, installation, item)))
         })
         .map_err(|e| AppError::Internal(format!("query shares failed: {e}")))?;
-    let mut shares = collect_rows(rows)?;
-    for (_, share) in &mut shares {
-        normalize_share_descriptor_fields(share)?;
+    let mut shares = Vec::new();
+    for row in rows {
+        match row? {
+            Some((true, installation, item)) => shares.push((installation, item)),
+            None if share.is_some() => {
+                return Err(AppError::coded_conflict(
+                    "share_unavailable",
+                    "Share unavailable",
+                    serde_json::Value::Null,
+                ));
+            }
+            _ => {}
+        }
     }
     Ok(shares)
 }
@@ -27335,20 +27458,6 @@ fn normalize_usage_email(value: &str) -> Option<String> {
     normalize_email(value).ok()
 }
 
-fn parse_upstream_provider(
-    value: Option<String>,
-) -> Result<Option<ShareUpstreamProvider>, crate::db::Error> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value.trim().is_empty() {
-        return Ok(None);
-    }
-    serde_json::from_str(&value).map(Some).map_err(|err| {
-        crate::db::Error::FromSqlConversionFailure(0, crate::db::types::Type::Text, Box::new(err))
-    })
-}
-
 fn parse_request_runtimes(value: Option<String>) -> Result<ShareAppRuntimes, crate::db::Error> {
     let mut runtimes = parse_app_runtimes(value)?;
     crate::account_credits::for_requests(&mut runtimes);
@@ -27980,12 +28089,10 @@ fn recent_model_health_results(
     collect_rows(rows)
 }
 
-fn parse_recent_results(value: String) -> Result<Vec<String>, crate::db::Error> {
-    if value.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    serde_json::from_str(&value).map_err(|err| {
-        crate::db::Error::FromSqlConversionFailure(0, crate::db::types::Type::Text, Box::new(err))
+fn parse_recent_results(id: &str, value: String) -> Vec<String> {
+    serde_json::from_str(&value).unwrap_or_else(|_| {
+        share_read::warn(id, "recent_results_json", "history");
+        Vec::new()
     })
 }
 
@@ -28300,11 +28407,12 @@ fn list_capacity_app_availability(
         })?;
     let rows = stmt
         .query_map(params![scope.key(), fresh_after], |row| {
-            let recent_results = parse_recent_results(row.get(6)?)?;
+            let id: String = row.get(0)?;
+            let recent_results = parse_recent_results(&id, row.get(6)?);
             let last_status: String = row.get(4)?;
             let status = capacity_app_availability_status(&last_status, &recent_results);
             Ok((
-                row.get::<_, String>(0)?,
+                id,
                 row.get::<_, String>(1)?.to_ascii_lowercase(),
                 CapacityAppAvailabilityEntry {
                     status,
@@ -28340,8 +28448,10 @@ fn list_model_health_summaries(
         .map_err(|e| AppError::Internal(format!("prepare model health summaries failed: {e}")))?;
     let rows = stmt
         .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let recent_results = parse_recent_results(&id, row.get(8)?);
             Ok((
-                row.get::<_, String>(0)?,
+                id,
                 ModelHealthSummary {
                     app_type: row.get(1)?,
                     requested_model: row.get(2)?,
@@ -28350,7 +28460,7 @@ fn list_model_health_summaries(
                     last_success_at: row.get(5)?,
                     last_failed_at: row.get(6)?,
                     last_checked_at: row.get(7)?,
-                    recent_results: parse_recent_results(row.get(8)?)?,
+                    recent_results,
                     error_message: row.get(9)?,
                     status_code: None,
                     latency_ms: 0,
@@ -33619,7 +33729,7 @@ fn load_user_model_routing_response(
     let mut quotas = crate::share_daily::usage::routing_quotas(conn, user_id, now_ms)?;
     let mut eligible_shares = Vec::new();
     let denied = share_protection::denied_shares(conn, Some(email))?;
-    for (_, share) in list_shares(conn)? {
+    for (_, share) in page_shares(conn, Some(email))? {
         if denied.contains(&share.share_id) {
             continue;
         }
@@ -33790,19 +33900,26 @@ struct ModelRouteTargetRow {
 fn read_model_route_target(
     row: &Row<'_>,
     first: usize,
+    app_type: &str,
 ) -> Result<Option<ModelRouteTargetRow>, crate::db::Error> {
     if row.get::<_, i64>(first)? == 0 {
         return Ok(None);
     }
+    let id = row.get::<_, String>(first - 1)?;
+    let access = share_read::access(row, &id, [first + 10, first + 11, first + 3, first + 12])?;
+    let has_binding = row.get::<_, bool>(first + 8)?
+        && access
+            .as_ref()
+            .is_ok_and(|a| a.bindings.is_empty() || a.bindings.contains_key(app_type));
     Ok(Some(ModelRouteTargetRow {
         subdomain: row.get(first + 1)?,
         owner_email: row.get(first + 2)?,
-        user_grants: parse_share_user_grants(row.get(first + 3)?)?,
+        user_grants: access.unwrap_or_default().grants,
         free_access: row.get::<_, i64>(first + 4)? != 0,
         enabled_claude: row.get::<_, i64>(first + 5)? != 0,
         enabled_codex: row.get::<_, i64>(first + 6)? != 0,
         enabled_gemini: row.get::<_, i64>(first + 7)? != 0,
-        has_binding: row.get::<_, i64>(first + 8)? != 0,
+        has_binding,
         blocked: row.get(first + 9)?,
     }))
 }
@@ -33885,20 +34002,29 @@ fn inspect_share_access(
                     ),
                     EXISTS (SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id
                             WHERE b.share_id=shares.share_id AND b.released_ms IS NULL AND u.email_normalized=?3),
-                    error_history_scope
+                    error_history_scope,share_access_policy_version,bindings_json,capability_policy_json
              FROM shares
              WHERE share_id = ?1",
             params![share_id, app_type, email],
             |row| {
+                let access = share_read::access(row, share_id, [10, 11, 2, 12])?.map_err(|field| {
+                    let reason = if field == "user_grants_json" {
+                        "parse canonical Share user grants failed"
+                    } else {
+                        "invalid Share access policy"
+                    };
+                    crate::db::Error::FromSqlConversionFailure(2, crate::db::types::Type::Text, reason.into())
+                })?;
                 let target = ModelRouteTargetRow {
                     subdomain: row.get(0)?,
                     owner_email: row.get(1)?,
-                    user_grants: parse_share_user_grants(row.get(2)?)?,
+                    user_grants: access.grants,
                     free_access: row.get::<_, i64>(3)? != 0,
                     enabled_claude: row.get::<_, i64>(4)? != 0,
                     enabled_codex: row.get::<_, i64>(5)? != 0,
                     enabled_gemini: row.get::<_, i64>(6)? != 0,
-                    has_binding: row.get::<_, i64>(7)? != 0,
+                    has_binding: row.get::<_, bool>(7)?
+                        && (access.bindings.is_empty() || access.bindings.contains_key(app_type)),
                     blocked: row.get(8)?,
                 };
                 Ok((target, row.get::<_, i64>(9)?))
@@ -34011,6 +34137,7 @@ fn select_layered_model_route(
                     ),
                     EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=r.target_share_id
                             AND b.user_id=r.user_id AND b.released_ms IS NULL),
+                    s.share_access_policy_version,s.bindings_json,s.capability_policy_json,
                     r.id,
                     COALESCE((SELECT revision FROM user_model_routing_profiles p WHERE p.user_id = r.user_id), 0),
                     r.agent_key,
@@ -34030,15 +34157,15 @@ fn select_layered_model_route(
             |row| {
                 let matched_model = row.get::<_, String>(0)?;
                 let target_share_id = row.get::<_, String>(1)?;
-                let target = read_model_route_target(row, 2)?;
+                let target = read_model_route_target(row, 2, app_type)?;
                 Ok((
                     matched_model,
                     target_share_id,
                     target,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, u64>(13)?,
-                    row.get::<_, String>(14)?,
-                    read_model_route_strategy(row, 15)?,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, u64>(16)?,
+                    row.get::<_, String>(17)?,
+                    read_model_route_strategy(row, 18)?,
                 ))
             },
         )
@@ -34166,12 +34293,18 @@ fn read_route_target_by_id(
                     WHERE b.share_id = r.target_share_id AND b.app_type = ?2
                 ),
                 EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=r.target_share_id
-                        AND b.user_id=r.user_id AND b.released_ms IS NULL)
+                        AND b.user_id=r.user_id AND b.released_ms IS NULL),
+                s.share_access_policy_version,s.bindings_json,s.capability_policy_json
          FROM user_model_routes r
          LEFT JOIN shares s ON s.share_id = r.target_share_id
          WHERE r.id = ?1",
         params![route_id, app_type],
-        |row| Ok((row.get::<_, String>(0)?, read_model_route_target(row, 1)?)),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                read_model_route_target(row, 1, app_type)?,
+            ))
+        },
     )
     .optional()
     .map_err(|e| AppError::Internal(format!("read model route target failed: {e}")))
@@ -34203,6 +34336,7 @@ fn load_route_candidates(
                     ),
                     EXISTS (SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id
                             WHERE b.share_id=c.target_share_id AND b.released_ms IS NULL AND u.email_normalized=?2),
+                    s.share_access_policy_version,s.bindings_json,s.capability_policy_json,
                     c.priority, {REFUSED_SQL}
              FROM user_model_route_candidates c
              LEFT JOIN shares s ON s.share_id = c.target_share_id
@@ -34213,12 +34347,12 @@ fn load_route_candidates(
     let rows = statement
         .query_map(params![route_id, email, app_type], |row| {
             let target_share_id = row.get::<_, String>(0)?;
-            let target = read_model_route_target(row, 1)?;
+            let target = read_model_route_target(row, 1, app_type)?;
             Ok((
                 target_share_id,
                 target,
-                row.get::<_, usize>(11)?,
-                row.get::<_, bool>(12)?,
+                row.get::<_, usize>(14)?,
+                row.get::<_, bool>(15)?,
             ))
         })
         .map_err(|e| AppError::Internal(format!("query route candidates failed: {e}")))?;
@@ -34480,6 +34614,7 @@ pub(crate) mod tests {
     mod share_account_identity;
     mod share_edit_cycles;
     mod share_market_control;
+    mod share_read;
     mod share_token_periods;
     mod share_value_owner_prices;
     include!("store/share_value_quotas/signed_delivery_tests.rs");
@@ -39301,7 +39436,7 @@ pub(crate) mod tests {
 
         let active_subdomains = HashSet::new();
         let inflight_by_share = HashMap::new();
-        let list_error = store
+        let list = store
             .list_user_shares(
                 &config,
                 "attacker@example.com",
@@ -39309,13 +39444,8 @@ pub(crate) mod tests {
                 &inflight_by_share,
             )
             .await
-            .expect_err("malformed canonical grants must fail Share listing closed");
-        assert!(
-            list_error
-                .to_string()
-                .contains("parse canonical Share user grants failed"),
-            "unexpected list error: {list_error}"
-        );
+            .expect("the malformed Share must not break the listing");
+        assert!(list.shares.is_empty());
 
         let _ = std::fs::remove_file(&config.database.path);
     }

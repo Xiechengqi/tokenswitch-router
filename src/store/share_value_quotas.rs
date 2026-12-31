@@ -658,11 +658,11 @@ impl AppStore {
             .map_err(db_error)?
         {
             let (id, json) = row.map_err(db_error)?;
-            for (email, grant) in parse_share_user_grants(json)
-                .map_err(db_error)?
-                .into_iter()
-                .filter(|(_, g)| g.active)
-            {
+            let Ok(grants) = parse_share_user_grants(json) else {
+                share_read::warn(&id, "user_grants_json", "access");
+                continue;
+            };
+            for (email, grant) in grants.into_iter().filter(|(_, g)| g.active) {
                 if grant.pending_value_quota.is_some() {
                     scheduled += 1;
                 }

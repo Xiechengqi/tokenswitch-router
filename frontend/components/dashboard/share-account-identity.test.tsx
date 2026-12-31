@@ -6,7 +6,10 @@ import { ClientProvidersPanel, ShareProvidersPanel } from "./share-providers-pan
 import { shareAccountPresentation } from "./share-account-presentation";
 import { ShareProviderStatusPanel } from "./share-provider-status-panel";
 import { modelRoutingShareAccountView } from "@/lib/model-routing";
-import type { ShareView, UserModelRoutingShare } from "@/lib/types";
+import { ShareStatusBadge } from "./drawer-panels";
+import { OwnedShareOptionIdentity } from "./share-market/market-share-identity";
+import { messages } from "@/lib/i18n-all";
+import type { ShareMarketOwnedShare, ShareView, UserModelRoutingShare } from "@/lib/types";
 
 test("masked routing identity is identical in account text and native tooltip", () => {
   const share: UserModelRoutingShare = {
@@ -90,4 +93,19 @@ test("Claude reset details wrap on the account line without moving into the iden
   const html = renderToStaticMarkup(<ShareProviderStatusPanel view={{...view, modelsLine: "-", toneClassName: ""}} wrapPrimaryLine />);
   assert.doesNotMatch(html, /line-clamp-2/);
   assert.match(html, /Limit Reset 1 次/);
+});
+
+test("unavailable Shares use the localized status in the dashboard and picker", () => {
+  const share = { shareName: "Sample", shareStatus: "unavailable" };
+  for (const [locale, status] of [["en", "Unavailable"], ["zh-CN", "暂时不可用"]] as const) {
+    const html = renderToStaticMarkup(
+      <ShareStatusBadge share={share as ShareView} t={(key) => messages[locale][key]} />,
+    );
+    assert.ok(html.includes(status));
+    assert.equal(messages[locale]["shareMarket.shareStatus.unavailable"], status);
+  }
+  const picker = renderToStaticMarkup(
+    <LocaleProvider><OwnedShareOptionIdentity share={share as ShareMarketOwnedShare} /></LocaleProvider>,
+  );
+  assert.match(picker, /Unavailable/);
 });

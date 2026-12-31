@@ -1080,6 +1080,7 @@ export default {
  "dashboard.shareStatus.active": "启用",
  "dashboard.shareStatus.expired": "过期",
  "dashboard.shareStatus.paused": "暂停",
+ "dashboard.shareStatus.unavailable": "暂时不可用",
  "dashboard.shareThroughput": "Share 总吞吐（近 10 分钟）",
  "dashboard.shareThroughputHint": "所有并发请求合计：近 10 分钟内完成的文本请求的输出 Token ÷ 600 秒。进行中的请求完成后才计入。",
  "dashboard.shareViewSettings": "查看 share 设置",

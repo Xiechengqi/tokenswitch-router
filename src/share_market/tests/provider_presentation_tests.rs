@@ -81,3 +81,229 @@ async fn identity_backfill_and_display_updates_preserve_live_rental_contracts() 
         assert_eq!(public.category, "minimax");
     }
 }
+
+fn invalid_runtime_quota(now: DateTime<Utc>) -> String {
+    let mut r = crate::account_credits::sample(now.timestamp_millis());
+    r.provider_type = Some("claude".into());
+    r.quota.as_mut().unwrap().subscription_period_end =
+        Some((now - Duration::hours(1)).to_rfc3339());
+    serde_json::json!({"codex":r}).to_string()
+}
+
+#[tokio::test]
+async fn an_unreadable_share_is_not_a_withdrawn_grant_or_a_contract_change() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let owner = session("sample-owner", "owner@example.com");
+    let renter = session("sample-renter", "renter@example.com");
+    let (sub, _, now) =
+        create_active_paid_fixed_subscription(&store, &owner, &renter, "sample-rental").await;
+    let state = async || {
+        store.conn.lock().await.query_row(
+            "SELECT status,integrity_state,(SELECT count(*) FROM share_market_events WHERE subscription_id=?1),
+                (SELECT count(*) FROM market_notification_outbox), (SELECT count(*) FROM share_market_listings WHERE status='active')
+                FROM share_market_subscriptions WHERE id=?1",params![sub],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).unwrap()
+    };
+    let before = state().await;
+    let bad_quota = invalid_runtime_quota(now);
+    for (field, bad) in [
+        ("app_runtimes_json", bad_quota.as_str()),
+        ("app_providers_json", "{"),
+        ("bindings_json", "{"),
+        ("user_grants_json", "{"),
+        ("capability_policy_json", "{"),
+    ] {
+        let original = {
+            let c = store.conn.lock().await;
+            let old = c
+                .query_row(
+                    &format!("SELECT {field} FROM shares WHERE share_id='sample-rental'"),
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .unwrap();
+            c.execute(
+                &format!("UPDATE shares SET {field}=?1 WHERE share_id='sample-rental'"),
+                params![bad],
+            )
+            .unwrap();
+            reconcile_share_contract_integrity_tx(&c, "sample-rental", now).unwrap();
+            old
+        };
+        assert!(
+            store
+                .share_market_reconcile_and_dispatch(now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(before, state().await);
+        if !field.starts_with("app_") {
+            // Even an overdue rental must wait for readable access data.
+            assert!(
+                store
+                    .share_market_reconcile_and_dispatch(now + Duration::days(11))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(before, state().await);
+        }
+        let owned = store.share_market_owned_shares(&owner).await.unwrap();
+        assert_eq!(
+            owned[0].share_status,
+            if field.starts_with("app_") {
+                "active"
+            } else {
+                "unavailable"
+            }
+        );
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                &format!("UPDATE shares SET {field}=?1 WHERE share_id='sample-rental'"),
+                params![original],
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cleaned_snapshots_allow_expiry_notice_revoke_and_seat_release() {
+    let owner = session("sample-owner", "owner@example.com");
+    let renter = session("sample-renter", "renter@example.com");
+    for (field, bad) in [
+        ("app_runtimes_json", invalid_runtime_quota(Utc::now())),
+        ("app_providers_json", "{".into()),
+    ] {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let (sub, seat, _) =
+            create_active_paid_fixed_subscription(&store, &owner, &renter, "sample-term").await;
+        let end = {
+            let c = store.conn.lock().await;
+            c.execute(
+                &format!("UPDATE shares SET {field}=?1 WHERE share_id='sample-term'"),
+                params![bad],
+            )
+            .unwrap();
+            let record = subscription_record(&c, &sub).unwrap().unwrap();
+            parse_time(record.expires_at.as_deref().unwrap()).unwrap()
+        };
+        store
+            .share_market_reconcile_and_dispatch(end - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(subscription_status(&store, &sub).await, SUB_ACTIVE_POSTPAID);
+        assert_eq!(
+            store
+                .share_market_reconcile_and_dispatch(end)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(subscription_status(&store, &sub).await, SUB_REVOKE_PENDING);
+        clear_entitlements(&store, "sample-term").await;
+        store
+            .share_market_reconcile_and_dispatch(end + Duration::seconds(1))
+            .await
+            .unwrap();
+
+        let c = store.conn.lock().await;
+        let record = subscription_record(&c, &sub).unwrap().unwrap();
+        assert_eq!(record.status, SUB_RELEASED);
+        assert_eq!(
+            record.release_reason.as_deref(),
+            Some("service_term_expired")
+        );
+        assert_eq!(record.integrity_state, "compatible");
+        for event in [
+            "service_term_expiring",
+            "service_term_expired",
+            "seat_available",
+        ] {
+            let count: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM share_market_events
+                 WHERE subscription_id=?1 AND seat_id=?2 AND event_type=?3",
+                    params![sub, seat, event],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "{field}: {event}");
+        }
+        let released: bool = c
+            .query_row(
+                "SELECT status='available' AND current_subscription_id IS NULL
+             FROM share_market_seats WHERE id=?1",
+                params![seat],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(released);
+    }
+}
+
+#[tokio::test]
+async fn cleaned_snapshots_allow_billing_changes_but_defer_integrity_repairs() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let owner = session("sample-owner", "owner@example.com");
+    let renter = session("sample-renter", "renter@example.com");
+    let (sub, _, now) =
+        create_active_paid_fixed_subscription(&store, &owner, &renter, "sample-repair").await;
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET app_providers_json='{' WHERE share_id='sample-repair'",
+            [],
+        )
+        .unwrap();
+    let reconcile = async |status: &str, integrity: &str, at: DateTime<Utc>| {
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE share_market_subscriptions SET status=?2, integrity_state=?3,
+             integrity_violated_at=CASE WHEN ?3!='compatible' THEN ?4 END WHERE id=?1",
+                params![sub, status, integrity, now.to_rfc3339()],
+            )
+            .unwrap();
+        assert!(
+            store
+                .share_market_reconcile_and_dispatch(at)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let c = store.conn.lock().await;
+        let record = subscription_record(&c, &sub).unwrap().unwrap();
+        assert_eq!(record.integrity_state, integrity);
+        record.status
+    };
+    clear_entitlements(&store, "sample-repair").await;
+    assert_eq!(
+        reconcile(SUB_BILLING_SUSPEND_PENDING, "compatible", now).await,
+        SUB_BILLING_SUSPENDED
+    );
+    let deadline = now + Duration::hours(CONTRACT_REPAIR_WINDOW_HOURS);
+    for at in [now, deadline] {
+        assert_eq!(
+            reconcile(SUB_BILLING_SUSPENDED, "violated", at).await,
+            SUB_BILLING_SUSPENDED
+        );
+    }
+    set_entitlement_from_stored_policy(&store, &sub, deadline).await;
+    assert_eq!(
+        reconcile(SUB_BILLING_RESUME_PENDING, "remediating", deadline).await,
+        SUB_BILLING_RESUME_PENDING
+    );
+    assert_eq!(
+        reconcile(SUB_BILLING_RESUME_PENDING, "compatible", deadline).await,
+        SUB_ACTIVE_POSTPAID
+    );
+}
