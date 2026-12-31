@@ -636,6 +636,8 @@ export default {
  "marketWallet.submitDispute": "提交复核",
  "marketWallet.subtitle": "Share Market 和 Client Market 共用一份余额。",
  "marketWallet.title": "平台钱包",
+ "marketWallet.tokenReserveMany": "有 {n} 个请求正在运行，先留出 {amount}，结束后自动恢复。",
+ "marketWallet.tokenReserveOne": "有 {n} 个请求正在运行，先留出 {amount}，结束后自动恢复。",
  "marketWallet.topupMethod": "充值方式",
  "marketWallet.topupMethod.alipay": "支付宝",
  "marketWallet.topupMethod.binance_pay": "币安支付",

@@ -5,6 +5,7 @@ import { ApiError, parseJson } from "@/lib/api";
 import { sameLoginContext } from "@/lib/password-auth";
 import type { MessageKey, MessageValues } from "./i18n";
 import { money, type VoucherText } from "./voucher-text";
+import { validTokenReserve, type TokenReserve } from "./market-wallet-money";
 
 export { faceLabel, money, plainAmount, voucherReopenReason } from "./voucher-text";
 
@@ -30,6 +31,7 @@ export type VoucherPricing = {
 export type VoucherAccess = {
   policy: VoucherPolicy;
   mintableUnits: string;
+  tokenReserve?: TokenReserve | null;
   remainingIssueMinor: number;
   outflowsOpen: boolean;
   pricing: VoucherPricing;
@@ -421,6 +423,7 @@ export async function voucherRead<T>(
     (!Number.isSafeInteger(data.remainingIssueMinor) ||
       !data.policy ||
       !Number.isSafeInteger(data.policy.version) ||
+      (data.tokenReserve != null && !validTokenReserve(data.tokenReserve)) ||
       !/^\d+$/.test(data.mintableUnits))
   )
     throw new Error("Invalid voucher settings");
@@ -594,11 +597,12 @@ export async function voucherWrite(actor: string, command: VoucherCommand, admin
   return result;
 }
 /** How much of the wallet one face can turn into cards. */
-export function issueCapacity(access: Pick<VoucherAccess, "mintableUnits" | "remainingIssueMinor" | "outflowsOpen">) {
+export function issueCapacity(access: Pick<VoucherAccess, "mintableUnits" | "remainingIssueMinor" | "outflowsOpen" | "tokenReserve">) {
   const available = Number(BigInt(access.mintableUnits) / 86400n);
   const budget = Math.min(available, access.remainingIssueMinor);
   return {
     available,
+    tokenReserve: available < access.remainingIssueMinor ? access.tokenReserve : undefined,
     /** What can be issued now: the wallet or the outstanding card limit. */
     budget,
     belowMinimum: budget < voucherFaces[0],

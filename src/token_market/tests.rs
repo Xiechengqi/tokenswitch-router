@@ -1,3 +1,5 @@
+mod balance;
+pub(crate) use balance::running_paid_request;
 mod restart;
 mod trials;
 use super::*;
@@ -549,7 +551,7 @@ fn model_hints_throttling_and_capacity_still_rest_immediately() {
 
 #[test]
 fn independent_pool_fairness_and_probe_generations() {
-    let c = memory(300);
+    let c = memory(500); // Cover the group of 11 simultaneous orders below.
     let t = terms(&c);
     let offers = [
         offer("0", "a"),
@@ -1269,7 +1271,7 @@ fn a_refused_seller_is_skipped_and_a_session_stays_on_its_account() {
 
 #[test]
 fn a_conversation_keeps_its_share_until_it_is_gone() {
-    let c = memory(500);
+    let c = memory(1000); // Earlier turns stay open across the 90% supplier quote.
     let t = terms(&c);
     let input = [hash("1")];
     let ask = |home: &str, key: &str, offers: &[Offer], at: i64, may_wait: bool| {
@@ -2276,7 +2278,7 @@ async fn first_verification_keeps_one_order_and_wakes_waiters_when_it_finishes()
     assert_eq!(details, json!({"reason":"busy","retryAfterSeconds":5}));
     let stop = Default::default();
     let mut ticket = queue::QUEUE.join(&stop, "b", model, 100_000).unwrap();
-    ticket.limit_probe_wait();
+    ticket.limit_wait();
     tokio::time::advance(std::time::Duration::from_secs(20)).await;
     assert!(!ticket.wait().await);
     drop(ticket);
@@ -4376,7 +4378,11 @@ fn exact_minimum_and_one_unit_either_side_preserve_other_holds() {
             let a = first.unwrap();
             assert!(matches!(
                 start(&c, &terms(&c), &[offer("p", "s")], T),
-                Err(AppError::RateLimited { .. })
+                Err(AppError::Coded {
+                    status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    code: "token_market_balance_busy",
+                    ..
+                })
             ));
             atomic(&c, |c| settle_tx(c, &a.order, complete(45000), T)).unwrap();
             assert_eq!(billed(&c, &a.order).1, MINIMUM + delta);

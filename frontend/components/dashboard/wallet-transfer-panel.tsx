@@ -11,6 +11,7 @@ import { ArrowRightLeft, Loader2 } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { SpendWarning } from "@/components/wallet/upcoming-charges";
+import { TokenReserveNote } from "@/components/wallet/token-reserve-note";
 import { readAuthState } from "@/lib/auth";
 import { ledgerTime } from "@/lib/wallet-ledger";
 import {
@@ -374,6 +375,7 @@ export function WalletTransferPanel({
                 {t("walletTransfer.allShort")}
               </button>
             </span>
+            <TokenReserveNote reserve={capacity.tokenReserve} />
           </div>
           <Button
             type="submit"

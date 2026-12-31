@@ -636,6 +636,8 @@ export default {
  "marketWallet.submitDispute": "Submit for review",
  "marketWallet.subtitle": "One balance for Share Market and Client Market.",
  "marketWallet.title": "Platform wallet",
+ "marketWallet.tokenReserveMany": "{n} requests are running, so {amount} is set aside until they finish.",
+ "marketWallet.tokenReserveOne": "{n} request is running, so {amount} is set aside until it finishes.",
  "marketWallet.topupMethod": "Top-up method",
  "marketWallet.topupMethod.alipay": "Alipay",
  "marketWallet.topupMethod.binance_pay": "Binance Pay",

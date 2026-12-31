@@ -423,6 +423,32 @@ fn exactly_one_dollar_and_all_fixed_faces_are_fully_funded() {
     }
 }
 #[test]
+fn minting_preserves_only_the_unheld_part_of_running_paid_orders() {
+    let (c, seller, _) = fixture(400);
+    let finish = crate::token_market::running_paid_request(&c, &seller.user_id);
+    let policy = || view(&c, &seller, "policy", "", AT).unwrap();
+    assert_eq!(
+        policy()["mintableUnits"],
+        units_from_minor(200).unwrap().to_string()
+    );
+    assert_eq!(
+        policy()["tokenReserve"],
+        json!({"runningOrders":1,"setAsideUnits":units_from_minor(190).unwrap().to_string()})
+    );
+    let mint = |n| transaction(&c, |tx| cards::issue(tx, vault(), &seller, 100, n, AT));
+    assert!(mint(3).is_err());
+    mint(2).unwrap();
+    assert_eq!(mintable(&c, &seller.user_id, AT).unwrap(), 0);
+    finish();
+    assert_eq!(
+        policy()["mintableUnits"],
+        units_from_minor(200).unwrap().to_string()
+    );
+    assert!(policy()["tokenReserve"].is_null());
+    mint(2).unwrap();
+}
+
+#[test]
 fn issuance_leaves_reserved_and_due_service_funds_in_the_wallet() {
     let (c, seller, _) = fixture(400);
     crate::market_wallet::reserve_wallet_tx(
