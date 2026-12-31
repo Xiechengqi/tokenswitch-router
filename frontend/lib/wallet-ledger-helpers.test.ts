@@ -9,6 +9,24 @@ import {
   type LedgerFilter,
 } from "./wallet-ledger";
 import { walletMessagesEn, walletMessagesZh } from "./wallet-messages";
+import { shareRentMessagesEn, shareRentMessagesZh } from "./share-rent-messages";
+
+test("top-up coverage and partial arrival messages ship in both catalogs with matching placeholders", () => {
+  const en = { ...walletMessagesEn, ...shareRentMessagesEn };
+  const zh = { ...walletMessagesZh, ...shareRentMessagesZh };
+  const fields = (text: string) => text.match(/\{\w+\}/g)?.sort() ?? [];
+  for (const key of [
+    "walletPage.topupCoveredFee", "walletPage.topupCovered", "walletPage.topupShort", "walletPage.topupUse",
+    "walletPage.topupLimit", "walletPage.topupCoinRate", "shareRent.topup.arrivedOnce", "shareRent.topup.arrivedShort",
+  ] as const) {
+    assert.equal(messages.en[key], en[key]);
+    assert.equal(messages["zh-CN"][key], zh[key]);
+    assert.deepEqual(fields(en[key]), fields(zh[key]), key);
+  }
+  assert.equal(zh["walletPage.topupShort"], "到账 {credit}，还差 {missing}。");
+  assert.equal(en["shareRent.topup.arrivedShort"], "Arrived, but still {missing} short.");
+  assert.equal(zh["shareRent.topup.arrivedShort"], "已到账，还差 {missing}。");
+});
 
 test("send-back prefill converts ledger units to a dollar amount", () => {
   assert.equal(unitsToDollarInput("8640000"), "1.00");

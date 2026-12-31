@@ -39,7 +39,8 @@ import { saveBalanceErrand } from "@/lib/balance-errand";
 import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import { issueCapacity, money, voucherSellQuote, type VoucherAccess } from "@/lib/market-vouchers";
 import { getMarketWalletTopup, recheckMarketWalletTopup, type MarketWallet, type MarketWalletTopup } from "@/lib/market-wallet-api";
-import { parseUsdMinor, safeMarketReturnPath } from "@/lib/market-wallet-money";
+import { safeMarketReturnPath } from "@/lib/market-wallet-money";
+import { linkedTopupUnits, walletAmountPath, walletTopupNeeds } from "@/lib/wallet-topup";
 import { pendingTransferQuote } from "@/lib/wallet-policy-api";
 
 export { WalletActionButton } from "@/components/market/wallet-topup-form";
@@ -90,7 +91,11 @@ function WalletSellPanel({ version }: { version: number }) {
 }
 
 /** `rememberKey` keeps the latest balance for the next visit to paint at once. */
-export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWallet: MarketWallet; rememberKey?: string }) {
+export function PlatformWalletPanel({ initialWallet, initialWalletFresh, rememberKey }: {
+  initialWallet: MarketWallet;
+  initialWalletFresh: boolean;
+  rememberKey?: string;
+}) {
   const { session } = useAuth();
   const { t } = useLocaleText();
   const params = useSearchParams();
@@ -124,7 +129,23 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
   const [returnPath, setReturnPath] = React.useState<string | null>(null);
   // A link that names its own errand wins over an older one saved by a checkout.
   const showErrand = !!errandState.errand && (!returnPath || returnPath === errandState.errand.returnPath);
-  const suggestedAmount = params.get("amount");
+  // Read the link once. Next also publishes our own replaceState updates to useSearchParams.
+  const [goal, setGoal] = React.useState(() => ({
+    request: 0, shortfall: linkedTopupUnits(params.get("amount")), target: null as bigint | null,
+  }));
+  const { target, goalNeedMinor, needMinor } = walletTopupNeeds({
+    goal, availableUnits: wallet.availableUnits, fresh: initialWalletFresh || data.ready,
+    errand: showErrand ? errandState.errand : null,
+  });
+  React.useEffect(() => {
+    if (target === null) return;
+    // Pin the first server balance plus the shortfall. Retire the goal once met.
+    if (goal.shortfall !== null || !goalNeedMinor) {
+      setGoal({ request: goal.request, shortfall: null, target: goalNeedMinor ? target : null });
+    }
+    const path = walletAmountPath(new URL(window.location.href), goalNeedMinor);
+    if (path) window.history.replaceState(window.history.state, "", path);
+  }, [goal, target, goalNeedMinor]);
   const { reload } = data;
   // Redeeming a voucher (here or in the navbar dialog) credits the balance.
   React.useEffect(() => {
@@ -181,10 +202,9 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
   }, [returnedTopupId]);
 
   const rememberVoucherErrand = () => {
-    const minor = suggestedAmount ? parseUsdMinor(suggestedAmount) : null;
-    if (!actorId || !returnPath || minor === null || minor <= 0) return;
+    if (!actorId || !returnPath || target === null || !goalNeedMinor) return;
     saveBalanceErrand(actorId, {
-      requiredUnits: (BigInt(wallet.availableUnits) + BigInt(minor) * 86_400n).toString(),
+      requiredUnits: String(target),
       returnPath,
       label: t("balanceErrand.orderLabel"),
     });
@@ -250,7 +270,11 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
       <div className="grid min-w-0 gap-6 lg:grid-cols-[0.9fr_1.1fr] lg:items-start">
         <div className="grid min-w-0 gap-6">
           <WalletBalanceHero wallet={wallet} />
-          <WalletUpcomingCharges onTopup={() => { setTab("topup"); focusActions(); }} />
+          <WalletUpcomingCharges onTopup={(shortfallUnits) => {
+            setGoal((prev) => ({ request: prev.request + 1, shortfall: BigInt(shortfallUnits), target: null }));
+            setTab("topup");
+            focusActions();
+          }} />
           <WalletPendingActions
             topups={data.topups}
             awaitingReturns={data.awaitingReturns}
@@ -274,8 +298,9 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
               topups={data.topups}
               ready={data.ready}
               active={tab === "topup"}
-              returnPath={returnPath}
-              suggestedAmount={suggestedAmount}
+              returnPath={goalNeedMinor && target === null ? null : returnPath}
+              needMinor={needMinor}
+              request={goal.request}
               onBusyChange={setFormBusy}
               onOrderCreated={data.replaceTopup}
               onReload={reload}

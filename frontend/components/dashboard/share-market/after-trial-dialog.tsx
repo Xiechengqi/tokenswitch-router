@@ -19,7 +19,7 @@ import { sameLoginContext } from "@/lib/password-auth";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { updateShareAfterTrial } from "@/lib/market-wallet-api";
 import { validWalletQuoteFunding } from "@/lib/market-wallet-quote";
-import { formatUnitsCentsUp, suggestedTopupAmount } from "@/lib/market-wallet-money";
+import { formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { trialHours } from "@/lib/client-checkout";
 import type { MarketWalletQuoteFunding, ShareMarketSubscription } from "@/lib/types";
 import { shareMarketMutationError } from "./market-utils";
@@ -101,7 +101,6 @@ export function ShareAfterTrialDialog({
                 active
                 purpose={t("shareRent.afterTrial.topupPurpose", { missing: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })}
                 requiredUnits={(BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString()}
-                suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
                 idPrefix="share-after-trial-topup"
                 returnPath="/share-market/?view=mine"
                 onBusyChange={setTopupBusy}

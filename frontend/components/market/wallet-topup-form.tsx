@@ -38,16 +38,18 @@ import {
   type MarketWalletTopup,
 } from "@/lib/market-wallet-api";
 import {
-  DEFAULT_TOPUP_MINOR,
   TOPUP_PRESET_MINOR,
   formatMinorUsd,
   formatCnyFen,
   parseTopupMinor,
   parseUsdMinor,
   shouldResetTopupIdempotency,
+  topupAmountInput,
   topupBounds,
+  topupPayFor,
   walletTopupCheckoutHref,
 } from "@/lib/market-wallet-money";
+import { defaultTopupAmount, topupFormAmount, topupProgress, topupQuoteCoverage, voucherTopup, type TopupDraft } from "@/lib/wallet-topup";
 import { voucherMarketHref, WALLET_SELL_HREF } from "@/lib/dashboard-nav";
 import { canContinueTopup, emptyTopupKey, selectTopupChannel, topupHintKey, topupMethodOptions, type TopupMethod } from "@/lib/topup-methods";
 import { quoteWalletTopup, type TopupQuote } from "@/lib/wallet-policy-api";
@@ -172,21 +174,25 @@ export function WalletUsageNote({ busy, onNavigate }: { busy?: boolean; onNaviga
  * way in, so it takes the form's place instead of a dead-end notice.
  * `onNavigate` closes a dialog that outlives the route change.
  */
-export function VoucherBuyPanel({ amount, onNavigate }: { amount?: string | null; onNavigate?: () => void }) {
+export function VoucherBuyPanel({ needMinor, returnPath, onNavigate }: {
+  needMinor: number | null;
+  returnPath: string | null;
+  onNavigate?: () => void;
+}) {
   const { t } = useLocaleText();
-  const usd = amount ? `$${amount}` : "";
+  const { amount, keepOrder } = voucherTopup(needMinor, returnPath);
   return (
     <div className="grid min-w-0 content-start justify-items-start gap-3 rounded-lg border border-slate-300 bg-slate-50 p-4">
       <p className="flex items-center gap-2 text-sm font-semibold text-slate-900">
         <Ticket className="size-4 shrink-0 text-accent" aria-hidden />
         {t("walletVoucher.ctaTitle")}
       </p>
-      <p className="text-sm leading-6 text-slate-600">{t(amount ? "walletVoucher.ctaShortfall" : "walletVoucher.ctaBody", { amount: usd })}</p>
-      <Link href={voucherMarketHref({ view: "shop" })} onClick={onNavigate} className={`${WALLET_PRIMARY_BUTTON} w-full focus-visible:outline-offset-[-2px] sm:w-auto`}>
-        {t(amount ? "walletVoucher.ctaAmount" : "walletVoucher.cta", { amount: usd })}
+      <p className="min-w-0 break-words text-sm leading-6 text-slate-600">{t(amount ? "walletVoucher.ctaShortfall" : "walletVoucher.ctaBody", { amount })}</p>
+      <Link href={voucherMarketHref({ view: "shop" })} onClick={onNavigate} className={`${WALLET_PRIMARY_BUTTON} w-full min-w-0 max-w-full focus-visible:outline-offset-[-2px] sm:w-auto`}>
+        <span className="min-w-0 whitespace-normal break-words">{t(amount ? "walletVoucher.ctaAmount" : "walletVoucher.cta", { amount })}</span>
         <ArrowRight className="size-4 transition-transform duration-200 group-hover:translate-x-1 motion-reduce:transition-none" aria-hidden />
       </Link>
-      {amount ? <p className="text-xs leading-5 text-slate-500">{t("walletVoucher.ctaKept")}</p> : null}
+      {keepOrder ? <p className="text-xs leading-5 text-slate-500">{t("walletVoucher.ctaKept")}</p> : null}
     </div>
   );
 }
@@ -204,7 +210,8 @@ export function WalletTopupForm({
   topups,
   ready,
   returnPath = null,
-  suggestedAmount = null,
+  needMinor = null,
+  request = 0,
   externalBusy = false,
   active = true,
   idPrefix = "market-wallet-topup",
@@ -212,6 +219,7 @@ export function WalletTopupForm({
   onOrderCreated,
   onReload,
   onNavigate,
+  renderProgress,
   voucherLink = true,
 }: {
   wallet: MarketWallet;
@@ -220,7 +228,10 @@ export function WalletTopupForm({
   /** False until `topups` reflects the server; submitting waits for it. */
   ready: boolean;
   returnPath?: string | null;
-  suggestedAmount?: string | null;
+  /** Additional credit needed, in cents. */
+  needMinor?: number | null;
+  /** An explicit new request takes precedence over a previous edit. */
+  request?: number;
   externalBusy?: boolean;
   /** Keep the draft/idempotency key mounted while another wallet tab is shown. */
   active?: boolean;
@@ -230,6 +241,7 @@ export function WalletTopupForm({
   onReload: () => Promise<void>;
   /** Called before a link leaves for the voucher market, e.g. to close a dialog. */
   onNavigate?: () => void;
+  renderProgress?: (state: ReturnType<typeof topupProgress>["state"], enough: boolean) => React.ReactNode;
   /** Off where a voucher redeem block (with its own buy link) sits next to the form. */
   voucherLink?: boolean;
 }) {
@@ -238,12 +250,15 @@ export function WalletTopupForm({
   const [channels, setChannels] = React.useState<MarketWalletChannel[] | null>(null);
   const [channelId, setChannelId] = React.useState("");
   const [tokenId, setTokenId] = React.useState("");
-  const [amount, setAmount] = React.useState("");
+  const [draft, setDraft] = React.useState<TopupDraft>({ value: "" });
+  const [createdIds, setCreatedIds] = React.useState<string[]>([]);
+  const [balanceBeforeCredit, setBalanceBeforeCredit] = React.useState<MarketWallet | null>(null);
   const [amountTouched, setAmountTouched] = React.useState(false);
   const [quote, setQuote] = React.useState<{ fingerprint: string; value: TopupQuote } | null>(null);
   const [quoteError, setQuoteError] = React.useState("");
   const [quoteRefresh, setQuoteRefresh] = React.useState(0);
-  const [busy, setBusy] = React.useState(false);
+  const [creating, setCreating] = React.useState<string | null>(null);
+  const busy = creating !== null;
   const [retry, setRetry] = React.useState<{ channel: string; amount: number | null; until: number } | null>(null);
   const [topupError, setTopupError] = React.useState("");
   const [notice, setNotice] = React.useState("");
@@ -267,7 +282,8 @@ export function WalletTopupForm({
   onBusyChangeRef.current = onBusyChange;
   const amountId = `${idPrefix}-amount`;
   const amountHelpId = `${idPrefix}-amount-help`;
-  const disabled = busy || externalBusy;
+  const refreshingBalance = !!needMinor && balanceBeforeCredit === wallet;
+  const disabled = busy || externalBusy || refreshingBalance;
   React.useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -284,6 +300,11 @@ export function WalletTopupForm({
   const directChannel = selectedChannel?.orderMode === "direct";
   const channelMethods = React.useMemo(() => directChannel ? selectedChannel?.methods ?? [] : [], [directChannel, selectedChannel]);
   const bounds = topupBounds(selectedChannel);
+  const binanceChannel = selectedChannel?.methodCategory === "binance_pay";
+  const plan = needMinor && selectedChannel
+    ? topupPayFor({ needMinor, feeBps: selectedChannel.maintenanceFeeBps, bounds, whole: binanceChannel }) : null;
+  const { credited, state: progress } = topupProgress(createdIds, topups);
+  const amount = topupFormAmount({ draft, needMinor, plan, request, credited, creating, refreshingBalance });
   const parsedAmount = bounds ? parseTopupMinor(amount, bounds) : null;
   const amountError = !!bounds && amountTouched && amount && parsedAmount == null;
   const methodReady = !directChannel || channelMethods.some((method) => method.tokenId === tokenId);
@@ -291,7 +312,6 @@ export function WalletTopupForm({
   const alipay = selectedChannel?.methodCategory === "alipay";
   const retrySeconds = alipay && retry?.channel === channelId && (retry.amount === null || retry.amount === parsedAmount)
     ? Math.max(0, Math.ceil((retry.until - nowMs) / 1000)) : 0;
-  const binanceChannel = selectedChannel?.methodCategory === "binance_pay";
   const binanceWholeError = binanceChannel && parsedAmount != null && parsedAmount % 100 !== 0;
   const availabilityKey = binanceChannel && parsedAmount != null && !binanceWholeError ? `${channelId}:${parsedAmount}` : "";
   const currentAvailability = availability?.key === availabilityKey ? availability.value : null;
@@ -341,20 +361,35 @@ export function WalletTopupForm({
     return () => window.clearInterval(timer);
   }, [active]);
 
-  React.useEffect(() => {
-    if (suggestedAmount && parseUsdMinor(suggestedAmount) != null) {
-      setAmount((current) => current || suggestedAmount);
-    }
-  }, [suggestedAmount]);
   // Start from the buyer's last amount, else the default, so paying is one tap.
-  // A shortfall link's amount (above) wins over both.
   React.useEffect(() => {
-    if (!bounds || suggestedAmount) return;
-    const saved = remembered(AMOUNT_KEY);
-    const preset = saved && parseTopupMinor(saved, bounds) != null ? saved
-      : ((DEFAULT_TOPUP_MINOR >= bounds.min && DEFAULT_TOPUP_MINOR <= bounds.max ? DEFAULT_TOPUP_MINOR : bounds.min) / 100).toFixed(2);
-    setAmount((current) => current || preset);
-  }, [bounds?.min, bounds?.max, suggestedAmount]);
+    if (!bounds || needMinor) return;
+    const value = defaultTopupAmount(remembered(AMOUNT_KEY), bounds);
+    setDraft((current) => current.value ? current : { value });
+  }, [bounds?.min, bounds?.max, needMinor]);
+
+  function editAmount(value: string | null) {
+    setTopupError("");
+    if (value === null) {
+      setDraft({ value: draft.value });
+    } else {
+      setDraft({ value, request: needMinor ? request : undefined, credited });
+      rememberAmount(value);
+    }
+    idempotencyRef.current = null;
+  }
+
+  function recordOrder(order: MarketWalletTopup, created: boolean) {
+    if (needMinor && (created || createdIds.includes(order.id))) {
+      if (created) setCreatedIds((ids) => ids.includes(order.id) ? ids : [...ids, order.id]);
+      // The cashier updates just the order. Wait for onReload's wallet snapshot
+      // before offering another payment against the remaining shortfall.
+      if (order.status === "credited" && !topups.some((item) => item.id === order.id && item.status === "credited")) {
+        setBalanceBeforeCredit(wallet);
+      }
+    }
+    onOrderCreated(order);
+  }
 
   React.useEffect(() => {
     const attemptedOrderId = idempotencyRef.current?.orderId;
@@ -474,7 +509,7 @@ export function WalletTopupForm({
 
   const setBusyState = (next: boolean) => {
     busyRef.current = next;
-    setBusy(next);
+    setCreating(next ? amount : null);
     onBusyChangeRef.current?.(next);
   };
 
@@ -516,7 +551,7 @@ export function WalletTopupForm({
       if (!mountedRef.current) { closePaymentWindow(paymentWindow); return; }
       if (idempotencyRef.current === attempt) attempt.orderId = order.id;
       if (shouldResetTopupIdempotency(order)) idempotencyRef.current = null;
-      onOrderCreated(order);
+      recordOrder(order, true);
       if (returnPath) {
         const key = `marketWalletReturnTo:${order.id}`;
         try {
@@ -625,7 +660,7 @@ export function WalletTopupForm({
       idempotencyRef.current = null;
       setQuote(null);
       setQuoteRefresh((value) => value + 1);
-      onOrderCreated(created.order);
+      recordOrder(created.order, true);
       if (created.order.status === "credited") void onReload().catch(() => {});
       else showCashier(created);
     } catch (cause) {
@@ -672,7 +707,7 @@ export function WalletTopupForm({
 
   /** Payment-dialog updates: keep the wallet list current and forget settled orders. */
   function cashierOrderChanged(order: MarketWalletTopup) {
-    onOrderCreated(order);
+    recordOrder(order, false);
     // A settled or stopped order has nothing to reopen after a refresh.
     if (order.id === openCashierIdRef.current && (order.status !== "pending" || order.buyerAbandonedAt)) {
       storeOpenCashierId(null);
@@ -707,6 +742,27 @@ export function WalletTopupForm({
   };
 
   const fee = activeQuote?.feeMinor ?? 0;
+  const coverage = topupQuoteCoverage(needMinor, plan, activeQuote);
+  let amountHelp = "";
+  if (refreshingBalance) amountHelp = t("common.loading");
+  else if (!bounds || (needMinor && !plan)) amountHelp = t("marketWallet.amountRangeUnavailable");
+  else if (amountError) amountHelp = t("marketWallet.amountRangeError", { min: formatMinorUsd(bounds.min), max: formatMinorUsd(bounds.max) });
+  else if (binanceWholeError) amountHelp = t("binancePay.form.wholeOnly");
+  else if (activeQuote) {
+    const values = { fee: formatMinorUsd(fee), credit: formatMinorUsd(activeQuote.creditMinor) };
+    if (coverage) {
+      amountHelp = coverage.missing
+        ? t(coverage.atLimit ? "walletPage.topupLimit" : "walletPage.topupShort", {
+          ...values, max: formatMinorUsd(activeQuote.payMinor), missing: formatMinorUsd(coverage.missing),
+        })
+        : t(fee > 0 ? "walletPage.topupCoveredFee" : "walletPage.topupCovered", values);
+      if (!binanceChannel && !alipay) amountHelp += t("walletPage.topupCoinRate");
+    } else {
+      amountHelp = t(binanceChannel || alipay
+        ? fee > 0 ? "binancePay.form.feeDeducted" : "binancePay.form.creditOnly"
+        : fee > 0 ? "walletPage.feeDeducted" : "walletPage.creditOnly", values);
+    }
+  }
   const pendingCurrency = pendingBinance ? binanceCurrencyOf(pendingBinance) : null;
   const pendingBanner = pendingBinance && pendingCurrency ? {
     text: t("binancePay.form.active", { amount: String(pendingBinance.amountMinor / 100), currency: pendingCurrency }),
@@ -727,7 +783,7 @@ export function WalletTopupForm({
       {wallet.mode === "shadow" ? <p className="text-sm text-muted-foreground">{t("marketWallet.shadow")}</p> : null}
       {!wallet.canTopup ? <>
         {wallet.topupChannelsMissing ? <p className="text-sm text-muted-foreground">{t("marketWallet.noChannelHelp")}</p> : null}
-        <VoucherBuyPanel amount={returnPath ? suggestedAmount : null} onNavigate={onNavigate} />
+        <VoucherBuyPanel needMinor={needMinor} returnPath={returnPath} onNavigate={onNavigate} />
       </> : null}
       {wallet.canTopup && (methodOptions.length > 1 || methodOptions.some(({ channel }) => topupHintKey(channel))) ? (
         <fieldset className="grid min-w-0 gap-2 text-sm">
@@ -774,7 +830,7 @@ export function WalletTopupForm({
             return <button
               key={minor} type="button" aria-pressed={pressed}
               disabled={!allowed || disabled}
-              onClick={() => { setTopupError(""); setAmount((minor / 100).toFixed(2)); rememberAmount(String(minor / 100)); setAmountTouched(true); idempotencyRef.current = null; }}
+              onClick={() => { editAmount(topupAmountInput(minor)); setAmountTouched(true); }}
               className={`h-9 rounded-lg border text-sm font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-40 ${pressed
                 ? "border-sky-600 bg-sky-100 text-sky-800"
                 : "border-input bg-white hover:border-slate-400 hover:bg-slate-50"}`}
@@ -789,22 +845,21 @@ export function WalletTopupForm({
           <input
             id={amountId}
             inputMode="decimal" autoComplete="off" value={amount}
-            onChange={(event) => { setTopupError(""); setAmount(event.target.value); rememberAmount(event.target.value); idempotencyRef.current = null; }}
+            onChange={(event) => editAmount(event.target.value)}
             onBlur={() => setAmountTouched(true)}
             aria-invalid={!!amountError} aria-describedby={amountHelpId}
             className="h-9 min-w-0 rounded-lg border border-input bg-background pl-7 pr-3 text-base tabular-nums outline-2 outline-transparent focus-visible:outline-ring aria-invalid:border-destructive disabled:cursor-not-allowed disabled:opacity-50"
             placeholder={t("marketWallet.customAmount")} disabled={!bounds || disabled}
           />
         </label>
-        <span id={amountHelpId} className={`min-h-[1lh] text-xs ${amountError || binanceWholeError ? "text-destructive" : "text-muted-foreground"}`}>
-          {!bounds ? t("marketWallet.amountRangeUnavailable")
-            : amountError ? t("marketWallet.amountRangeError", { min: formatMinorUsd(bounds.min), max: formatMinorUsd(bounds.max) })
-              : binanceWholeError ? t("binancePay.form.wholeOnly")
-              // Alipay displays its locked CNY amount separately from the USD fee.
-              : activeQuote ? t(binanceChannel || alipay
-                ? fee > 0 ? "binancePay.form.feeDeducted" : "binancePay.form.creditOnly"
-                : fee > 0 ? "walletPage.feeDeducted" : "walletPage.creditOnly", { fee: formatMinorUsd(fee), credit: formatMinorUsd(activeQuote.creditMinor) })
-                : ""}
+        <span id={amountHelpId} aria-live="polite" className={`min-h-[1lh] min-w-0 break-words text-xs ${amountError || binanceWholeError ? "text-destructive" : coverage?.missing ? "text-amber-800" : "text-muted-foreground"}`}>
+          {amountHelp}
+          {plan && (binanceWholeError || coverage?.change) ? (
+            <button type="button" disabled={disabled} onClick={() => editAmount(null)}
+              className="inline-flex h-9 items-center rounded-lg px-1.5 font-medium text-accent underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50">
+              {t("walletPage.topupUse", { amount: binanceChannel ? `$${plan.payMinor / 100}` : formatMinorUsd(plan.payMinor) })}
+            </button>
+          ) : null}
         </span>
       </fieldset>
       {alipay ? (
@@ -889,6 +944,7 @@ export function WalletTopupForm({
         </Link>
       ) : null}
     </form>
+    {wallet.canTopup && renderProgress?.(refreshingBalance ? "waiting" : progress, !!plan?.enough)}
     {/* Outside the form: React events bubble through portals, and the
         cashier's own claim form must not submit this one. */}
     <BinancePayCashierDialog cashier={cashier} onClose={closeCashier} onOrderChange={cashierOrderChanged} />

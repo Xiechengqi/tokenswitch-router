@@ -955,6 +955,8 @@ export default {
  "shareRent.termsChanged": "The price or terms just changed. Check them before continuing.",
  "shareRent.timeline": "What happens",
  "shareRent.title": "Rent seat #{position}",
+ "shareRent.topup.arrivedOnce": "Arrived, but still {missing} short. One more top-up covers it.",
+ "shareRent.topup.arrivedShort": "Arrived, but still {missing} short.",
  "shareRent.topup.back": "Back",
  "shareRent.topup.balanceLine": "Available {balance} · still missing {missing}",
  "shareRent.topup.funded": "Your balance arrived. You can rent now.",

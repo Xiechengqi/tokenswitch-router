@@ -45,7 +45,7 @@ export function SpendWarning({ amount }: { amount: bigint }) {
   );
 }
 
-export function WalletUpcomingCharges({ onTopup }: { onTopup: () => void }) {
+export function WalletUpcomingCharges({ onTopup }: { onTopup: (shortfallUnits: string) => void }) {
   const { t, locale } = useLocaleText();
   const plan = useUpcoming();
   const { wallet } = useMarketWalletBalance();
@@ -64,7 +64,7 @@ export function WalletUpcomingCharges({ onTopup }: { onTopup: () => void }) {
         <span className={status.key === "marketWallet.upcoming.covered" ? "text-emerald-800" : "min-w-0 flex-auto text-amber-800"}>
           {t(status.key, firstShortfallMs == null ? undefined : { date: day(locale, firstShortfallMs), amount: money(plan.shortfallUnits) })}
         </span>
-        {status.showTopup && <Button variant="primary" size="sm" className="h-9 shrink-0" onPress={onTopup}>{t("walletPage.topupLabel")}</Button>}
+        {status.showTopup && <Button variant="primary" size="sm" className="h-9 shrink-0" onPress={() => onTopup(plan.shortfallUnits)}>{t("walletPage.topupLabel")}</Button>}
       </div>
       <ol className="min-w-0 divide-y divide-slate-200 border-t border-slate-200">
         {(expanded ? items : items.slice(0, VISIBLE)).map((item, index) => {

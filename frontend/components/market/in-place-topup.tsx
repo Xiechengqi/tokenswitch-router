@@ -20,7 +20,8 @@ import {
   type MarketWallet,
   type MarketWalletTopup,
 } from "@/lib/market-wallet-api";
-import { formatUnitsCentsDown, formatUnitsCentsUp, safeMarketReturnPath } from "@/lib/market-wallet-money";
+import { formatMinorUsd, formatUnitsCentsDown, safeMarketReturnPath } from "@/lib/market-wallet-money";
+import { remainingTopupMinor } from "@/lib/wallet-topup";
 
 type Snapshot = { actor: string; wallet: MarketWallet; topups: MarketWalletTopup[] };
 
@@ -106,7 +107,6 @@ export function InPlaceTopup({
   active,
   purpose,
   requiredUnits,
-  suggestedAmount,
   idPrefix = "in-place-topup",
   returnPath: errandReturnPath,
   errandLabel,
@@ -117,8 +117,6 @@ export function InPlaceTopup({
   /** One line on what the money is for, e.g. "Seat #1 needs $0.91 more". */
   purpose: string;
   requiredUnits: string;
-  /** Dollars with two decimals; already clamped to the top-up range. */
-  suggestedAmount: string | null;
   idPrefix?: string;
   /** Canonical deep link back to this checkout, after transient URL parameters are gone. */
   returnPath?: string | null;
@@ -140,15 +138,14 @@ export function InPlaceTopup({
     if (active) setReturnPath(explicit ?? safeMarketReturnPath(`${window.location.pathname}${window.location.search}`));
   }, [active, errandReturnPath]);
 
+  const needMinor = current ? remainingTopupMinor(BigInt(requiredUnits), current.wallet.availableUnits) : null;
+  const missing = formatMinorUsd(needMinor ?? 0);
   React.useEffect(() => {
-    if (!active || !current || funded.current) return;
-    if (BigInt(current.wallet.availableUnits) >= BigInt(requiredUnits)) {
-      funded.current = true;
-      onFundedRef.current(current.wallet);
-    }
-  }, [active, current, requiredUnits]);
+    if (!active || !current || funded.current || needMinor) return;
+    funded.current = true;
+    onFundedRef.current(current.wallet);
+  }, [active, current, needMinor]);
 
-  const missing = current ? BigInt(requiredUnits) - BigInt(current.wallet.availableUnits) : null;
   const rememberErrand = React.useCallback(() => {
     if (actor && returnPath) saveBalanceErrand(actor, {
       requiredUnits,
@@ -160,12 +157,13 @@ export function InPlaceTopup({
   return (
     <div className="grid min-w-0 gap-4">
       <div className="grid gap-1 rounded-xl border border-accent/20 bg-accent/5 px-4 py-3">
-        <p className="text-sm font-medium text-foreground">{purpose}</p>
+        {/* The checkout purpose may still quote the original shortfall. */}
+        {!ordered && <p className="text-sm font-medium text-foreground">{purpose}</p>}
         <p className="text-xs leading-5 text-muted-foreground">
           {current
             ? t("shareRent.topup.balanceLine", {
               balance: formatUnitsCentsDown(current.wallet.availableUnits, "$", locale),
-              missing: formatUnitsCentsUp(missing && missing > 0n ? missing.toString() : "0", "$", locale),
+              missing,
             })
             : error ? t("walletQuick.unavailable") : t("common.loading")}
         </p>
@@ -180,26 +178,29 @@ export function InPlaceTopup({
         <WalletTopupForm
           wallet={current.wallet}
           topups={current.topups}
-          ready={ready}
+          ready={ready && !!needMinor}
           active={active}
           returnPath={returnPath}
-          suggestedAmount={suggestedAmount}
+          needMinor={needMinor}
           idPrefix={idPrefix}
           onBusyChange={onBusyChange}
           onOrderCreated={(order) => { setOrdered(true); addOrder(order); }}
           onReload={reload}
           onNavigate={rememberErrand}
+          renderProgress={(state, enough) => state === "arrived" ? needMinor && (
+            <p role="status" className="text-xs leading-5 text-amber-800">
+              {t(enough ? "shareRent.topup.arrivedOnce" : "shareRent.topup.arrivedShort", { missing })}
+            </p>
+          ) : (
+            <p role="status" className="flex items-center gap-2 text-xs leading-5 text-muted-foreground">
+              {state === "waiting" ? <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
+              {t(state === "waiting" ? "shareRent.topup.waiting" : "shareRent.topup.note")}
+            </p>
+          )}
         />
       ) : !error ? (
         <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("common.loading")}
-        </p>
-      ) : null}
-      {/* The payment-tab note only fits official top-up; vouchers are bought on their own page. */}
-      {current?.wallet.canTopup ? (
-        <p role="status" aria-live="polite" className="flex items-center gap-2 text-xs leading-5 text-muted-foreground">
-          {ordered ? <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
-          {t(ordered ? "shareRent.topup.waiting" : "shareRent.topup.note")}
         </p>
       ) : null}
     </div>

@@ -1,8 +1,11 @@
 import type { MarketWallet, MarketWalletTopup } from "@/lib/market-wallet-api";
 
+export type TopupStatus = Pick<MarketWalletTopup, "id" | "status">
+  & Partial<Pick<MarketWalletTopup, "buyerView" | "buyerAbandonedAt">>;
+
 /** A top-up that still needs the buyer or is still being confirmed. Stopped
  * top-ups stay out of the way: a late payment still credits on its own. */
-export function isOpenTopup(order: MarketWalletTopup) {
+export function isOpenTopup(order: TopupStatus) {
   const state = order.buyerView?.state;
   if (state) return state === "awaiting_payment" || (state === "confirming" && !order.buyerAbandonedAt);
   return !["credited", "expired", "cancelled"].includes(order.status) && !order.buyerAbandonedAt;

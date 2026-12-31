@@ -12,7 +12,7 @@ import { clearBalanceErrand } from "@/lib/balance-errand";
 import { readAuthState } from "@/lib/auth";
 import { trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
-import { formatUnitsCentsDown, formatUnitsCentsUp, suggestedTopupAmount } from "@/lib/market-wallet-money";
+import { formatUnitsCentsDown, formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { validPaidWalletQuoteFunding } from "@/lib/market-wallet-quote";
 import {
   clientDisplayName,
@@ -384,7 +384,6 @@ export function useClientCheckout({
                 active
                 purpose={t("marketWallet.shortfall", { amount: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })}
                 requiredUnits={(BigInt(funding.requiredUnits) + BigInt(funding.committedUnits)).toString()}
-                suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
                 idPrefix="client-rent-topup"
                 returnPath={returnPath}
                 errandLabel={selected ? clientDisplayName(selected) : undefined}

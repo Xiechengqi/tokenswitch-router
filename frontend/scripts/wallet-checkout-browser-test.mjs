@@ -275,9 +275,10 @@ try {
       authenticated: true, user: { id: "buyer", email: "buyer@example.invalid" }, isAdmin: false,
     }) });
   });
+  let availableUnits = "0";
   await page.context().route("**/v1/market-wallet", async (route) => {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({
-      assetCode: "USD", postedUnits: "0", heldUnits: "0", availableUnits: "0",
+      assetCode: "USD", postedUnits: availableUnits, heldUnits: "0", availableUnits,
       version: 1, mode: "enabled", canTopup: true, hasWalletActivity: false,
     }) });
   });
@@ -578,6 +579,32 @@ try {
   await amountHelp.filter({ hasText: "$0.30 maintenance fee deducted · $4.70" }).waitFor();
   await payButton("Pay $5.00").waitFor();
   await page.getByRole("alert").filter({ hasText: /Review the new total/ }).waitFor();
+  assert.equal(topupCreates, 2);
+
+  // Links name the credit needed. The quote remains authoritative after edits.
+  feeBps = 500; policyVersion += 1;
+  await page.goto(`${baseUrl}/account/wallet/?amount=49.42`);
+  await payButton("Pay $52.02").waitFor();
+  assert.equal(await amountInput.inputValue(), "52.02");
+  await amountHelp.filter({ hasText: "$2.60 fee deducted, $49.42 arrives. That covers it." }).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem("walletTopupAmount")), "5.00");
+  await amountInput.fill("50");
+  await amountHelp.filter({ hasText: "$47.50 arrives, still $1.92 short." }).waitFor();
+  assert.equal(await payButton("Pay $50.00").isEnabled(), true);
+  await payButton("Use $52.02").click();
+  await payButton("Pay $52.02").waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem("walletTopupAmount")), "50.00");
+  availableUnits = String(4_750 * 86_400);
+  await page.getByRole("button", { name: "Reload", exact: true }).click();
+  await page.waitForURL(`${baseUrl}/account/wallet/?amount=1.92`);
+  await payButton("Pay $2.02").waitFor();
+  await page.reload();
+  await payButton("Pay $2.02").waitFor();
+  availableUnits = String(4_942 * 86_400);
+  await page.getByRole("button", { name: "Reload", exact: true }).click();
+  await page.waitForURL(`${baseUrl}/account/wallet/`);
+  await payButton("Pay $50.00").waitFor();
+  availableUnits = "0";
   assert.equal(topupCreates, 2);
 
   for (const retired of ["payments", "billing"]) {
