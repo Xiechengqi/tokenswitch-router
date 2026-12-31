@@ -488,3 +488,41 @@ mod tests {
         assert!(!is_share_owner(Some(""), Some("")));
     }
 }
+
+// Lost inventory can contain aliases repeated in otherwise valid display text.
+// Without that inventory even an empty provider list cannot prove a binding.
+pub(crate) fn hide_incomplete_accounts(share: &mut crate::models::ShareDescriptor) {
+    let apps = &mut share.app_runtimes;
+    for r in [
+        &mut share.upstream_provider,
+        &mut apps.claude,
+        &mut apps.codex,
+        &mut apps.gemini,
+        &mut apps.kiro,
+        &mut apps.cursor,
+        &mut apps.antigravity,
+        &mut apps.copilot,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        r.account_email = None;
+        r.account_label = None;
+        r.provider_name = None;
+        r.subscription_level = None;
+        if let Some(q) = &mut r.quota {
+            q.plan = None;
+        }
+    }
+    let p = &mut share.app_providers;
+    for v in p.claude.iter_mut().chain(&mut p.codex).chain(&mut p.gemini) {
+        v.account_email = None;
+        v.account_label = None;
+        v.name.clear();
+        v.provider_identity = None;
+        v.subscription_level = None;
+        if let Some(q) = &mut v.quota {
+            q.plan = None;
+        }
+    }
+}

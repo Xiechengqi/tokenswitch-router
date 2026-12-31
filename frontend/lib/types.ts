@@ -205,6 +205,7 @@ export type OperationalReasonCode =
   | "edit_pending"
   | "edit_failed"
   | "maintenance_enabled"
+  | "settings_unreadable"
   | "manually_disabled";
 
 export type OperationalReason = {

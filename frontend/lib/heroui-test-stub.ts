@@ -25,8 +25,9 @@ function part(tag: string): unknown {
 }
 
 const stub = {
-  Alert: part("div"), AlertDialog: part("div"), Button: part("button"), Checkbox: part("div"), Chip: part("span"),
-  Input: part("div"), ListBox: part("div"), Modal: part("div"), Select: part("div"), TextArea: part("div"), Tooltip: part("div"),
+  Alert: part("div"), AlertDialog: part("div"), Button: part("button"), Card: part("div"), Checkbox: part("div"), Chip: part("span"),
+  Input: part("div"), ListBox: part("div"), Modal: part("div"), ProgressBar: part("div"), Select: part("div"), Tabs: part("div"),
+  TextArea: part("div"), Tooltip: part("div"),
   toast: { success() {}, danger() {}, warning() {} },
 };
 const loader = Module as unknown as { _load(id: string, ...rest: unknown[]): unknown };

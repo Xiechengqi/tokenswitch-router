@@ -86,10 +86,13 @@ pub(crate) fn apply(apps: &mut ShareAppRuntimes, bound: &mut ShareAppProviders, 
     }
 }
 
-fn clear_inferred(blocked: &mut Option<bool>, quota: &mut Option<ShareUpstreamQuota>) {
-    if *blocked == Some(true)
-        && let Some(q) = quota
-        && q.blocked_reason.as_deref() == Some(REASON)
+pub(crate) fn inferred(blocked: Option<bool>, reason: Option<&str>) -> bool {
+    blocked == Some(true) && reason == Some(REASON)
+}
+
+pub(crate) fn clear_inferred(blocked: &mut Option<bool>, quota: &mut Option<ShareUpstreamQuota>) {
+    if let Some(q) = quota
+        && inferred(*blocked, q.blocked_reason.as_deref())
     {
         *blocked = None;
         q.availability = None;

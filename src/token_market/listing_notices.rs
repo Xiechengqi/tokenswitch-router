@@ -405,7 +405,11 @@ pub(crate) async fn live(state: &ServerState, seller: &str, payload: &Value) -> 
     if let Some(ended) = h.ended {
         return Ok(end_reason(&ended).is_some_and(|reason| payload["reason"] == reason));
     }
-    let items = crate::store::matching_share(&c, id, market)?;
+    let mut skip = HashSet::new();
+    let items = crate::store::sampled_shares(&c, market, Some(id), &mut skip)?;
+    if skip.contains(id) {
+        return Ok(false);
+    }
     let Some((install, s)) = items.first() else {
         return Ok(false);
     };

@@ -7,7 +7,9 @@ import type { DashboardClient, OperationalReason, OperationalState, OperationalS
 import { formatDateTime, formatRelativeTime } from "@/lib/utils";
 
 export function shareIsEnabled(share: ShareView) {
-  return String(share.shareStatus || "").trim().toLowerCase() === "active";
+  const status = String(share.shareStatus || "").trim().toLowerCase();
+  // Unreadable settings still count against service availability.
+  return status === "active" || status === "unavailable";
 }
 
 export function summarizeShareAvailability(shares: ShareView[]) {
@@ -40,6 +42,13 @@ export function summarizeShareAvailability(shares: ShareView[]) {
 
 function fallbackShareSummary(share: ShareView): OperationalSummary {
   const status = String(share.shareStatus || "").trim().toLowerCase();
+  if (status === "unavailable") {
+    return {
+      state: "degraded",
+      primaryReason: { code: "settings_unreadable", severity: "critical", entityType: "share", entityId: share.shareId },
+      additionalReasonCount: 0,
+    };
+  }
   if (status !== "active") {
     return {
       state: "disabled",
@@ -225,6 +234,7 @@ export function operationalReasonLabel(reason: OperationalReason | undefined, t:
     case "edit_pending": return t("dashboard.reason.editPending");
     case "edit_failed": return t("dashboard.reason.editFailed");
     case "maintenance_enabled": return t("dashboard.reason.maintenance");
+    case "settings_unreadable": return t("dashboard.reason.settingsUnreadable");
     case "manually_disabled": return t("dashboard.reason.disabled");
     default: return String(reason.code).replaceAll("_", " ");
   }
@@ -237,6 +247,7 @@ export function operationalImpactLabel(kind: "client" | "share", reason: Operati
   if (reason.code === "route_offline" || reason.code === "no_online_shares") return t("dashboard.impact.routeOffline");
   if (reason.code === "parallel_capacity_full") return t("dashboard.impact.capacityFull");
   if (reason.code === "provider_unavailable") return t("dashboard.impact.providerUnavailable");
+  if (reason.code === "settings_unreadable") return t("dashboard.impact.settingsUnreadable");
   if (reason.code === "maintenance_enabled" || reason.code === "manually_disabled") return t("dashboard.impact.disabled");
   return t("dashboard.impact.degraded");
 }
