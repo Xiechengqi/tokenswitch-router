@@ -401,7 +401,7 @@ async fn reconnecting_share_only_counts_as_offline_after_grace() {
     assert!(f.state.store.route_breakers.is_open(&scope, "queue-0"));
 }
 
-async fn capture_tunnel(
+pub(super) async fn capture_tunnel(
     f: &QueueFixture,
 ) -> (
     tokio::task::JoinHandle<()>,

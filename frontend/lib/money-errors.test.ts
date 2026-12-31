@@ -161,6 +161,8 @@ test("money errors prefer codes and keep the figures supplied with a refusal", (
   const byCode = (code: string, details = {}) => new ApiError(409, "Listing terms changed", code, details);
   assert.match(moneyErrorText(byCode("MARKET_FINANCE_HOLD"), zh), /核对.*余额不变/);
   assert.match(moneyErrorText(byCode("MARKET_FINANCE_HOLD"), en), /check the records/);
+  assert.equal(moneyErrorText(byCode("MARKET_FINANCE_HOLD"), zh), "账目正在核对，这一步暂时不能做。余额不变，API 照常使用。");
+  assert.equal(moneyErrorText(byCode("MARKET_FINANCE_HOLD"), en), "This step is paused while we check the records. Your balance is unchanged and API calls keep working.");
   const until = "2030-06-15T12:00:00Z";
   for (const t of [zh, en]) {
     assert.match(moneyErrorText(byCode("VOUCHER_REOPEN_STOCK", { missingCards: 3, faceMinor: 1000 }), t), /3.*\$10/);

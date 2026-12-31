@@ -350,7 +350,6 @@ export function Models({
       ) : null}
       {selected ? (
         <ModelDrawer
-          key={selected.model}
           alertSlot={
             selected.status === "ready" ? undefined : (
               <AlertButton market="token" criteria={{ model: selected.model }} alerts={alerts} className="relative z-10 inline-flex flex-wrap items-center gap-2" />

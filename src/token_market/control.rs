@@ -581,6 +581,9 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             &mut summary,
         )?;
         let listing = &source.listing;
+        if listing.current && !listing.declined.is_empty() {
+            summary["declined"] = json!(listing.declined);
+        }
         summary["allowWebSearch"] = json!(listing.current && listing.allow_web_search);
         summary["allowTrial"] = json!(listing.allow_trial);
         if listing.allow_trial {

@@ -637,6 +637,7 @@ export function ModelDrawer({
                     apis={endpoints.map((v) => v.api ?? "responses")}
                     api={m.api ?? "responses"}
                     setApi={setApi}
+                    market={{ models: catalog.models, open: catalog.open, choose, running }}
                     statusOf={(id) =>
                       offerStatus(endpoints.find((v) => (v.api ?? "responses") === id) ?? m, catalog.open)
                     }
@@ -683,7 +684,7 @@ export function ModelDrawer({
               >
                 {apis}
                 <TrialPane
-                  key={m.supplier + "/" + m.api}
+                  key={idOf(m) + "/" + m.api}
                   m={m}
                   open={catalog.open}
                   user={user}

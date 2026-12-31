@@ -373,12 +373,14 @@ pub(crate) async fn permit(s: &ServerState, d: &Dispatch) -> Result<()> {
             // No bytes left the Router and this is not a Client outage.
             return Err(rejected("supply_changed"));
         };
-        if let Some(started) = rates.trial_day
-            && (!offer.allow_trial
+        if let Some(started) = rates.trial_day {
+            trial::require_finance(c, &d.buyer)?;
+            if !offer.allow_trial
                 || !trial::enabled(c)?
-                || !trial::can_give(c, &offer.seller, started, Some(&m.order_id))?)
-        {
-            return Err(rejected("supply_changed"));
+                || !trial::can_give(c, &offer.seller, started, Some(&m.order_id))?
+            {
+                return Err(rejected("supply_changed"));
+            }
         }
         if !supply::confirm_seller(c, offer, ts)? {
             return Err(rejected("supply_changed"));

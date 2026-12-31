@@ -557,9 +557,7 @@ export function VoucherCardGrid({
         <div
           role="region"
           aria-label={t("Selected cards", "已选卡片")}
-          // Above the pinned site footer, which publishes its height.
-          style={{ bottom: "calc(var(--app-footer-h, 0px) + 0.75rem)" }}
-          className="sticky z-30 flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-slate-300 bg-white/95 p-2 shadow-lg backdrop-blur"
+          className="app-bottom-bar sticky lg:bottom-[calc(var(--app-footer-h,0px)+0.75rem)] z-30 flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-slate-300 bg-white/95 p-2 shadow-lg backdrop-blur"
         >
           <span className="px-1.5 text-sm tabular-nums text-slate-700">
             {t(

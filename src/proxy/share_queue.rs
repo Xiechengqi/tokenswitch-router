@@ -371,8 +371,8 @@ pub(super) async fn acquire(
             _ = state.metrics.run_health.drain.stop.cancelled() => return Err(reconnecting_response(None)),
             result = tokio::time::timeout_at(deadline, a.wait(state, route, app, &mut exceeded)) => result,
         };
-        if let Some(stream) = long_answer::stream(parts) {
-            stream.exclude(a.started.elapsed());
+        if let Some(wait) = long_answer::wait(parts) {
+            wait.exclude(a.started.elapsed());
         }
         if let Ok(result) = result {
             return result.map(|permit| (permit, true)).map_err(|r| {

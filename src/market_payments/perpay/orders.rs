@@ -183,10 +183,6 @@ pub(super) fn prepare(
         return Err(unavailable());
     }
     require_new_topups_open_tx(c)?;
-    crate::market_reconcile::ensure_finance_scopes_safe_tx(
-        c,
-        &[crate::market_reconcile::FinanceScope::User(user)],
-    )?;
     let settings = topup_channel_tx(c, &q.channel_id, owner)?;
     let at = Utc::now();
     let time = at.to_rfc3339();
@@ -544,10 +540,6 @@ async fn missing(state: &ServerState, cl: &Client, id: &str) -> Result<(), AppEr
             tx.commit().map_err(db_error("close absent PerPay order"))?;
             return Ok(());
         }
-        crate::market_reconcile::ensure_finance_scopes_safe_tx(
-            &tx,
-            &[crate::market_reconcile::FinanceScope::User(&o.user)],
-        )?;
         tx.execute(
             "UPDATE market_topup_orders SET create_attempts=create_attempts+1 WHERE id=?1",
             params![id],

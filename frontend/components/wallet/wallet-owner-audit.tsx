@@ -62,7 +62,7 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
     })[status] ?? status;
 
   return (
-    <section id={WALLET_AUDIT_ID} aria-labelledby="wallet-audit-title" className="grid min-w-0 scroll-mt-4 gap-2 border-t border-slate-200 pt-5">
+    <section id={WALLET_AUDIT_ID} aria-labelledby="wallet-audit-title" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <h2 id="wallet-audit-title" className={HEADING}>
           {t("Audit", "审计")}

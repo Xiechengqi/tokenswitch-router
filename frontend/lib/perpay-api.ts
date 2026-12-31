@@ -29,7 +29,7 @@ export type PerpayDecision = {
   evidence?: string; reason?: string; relatedOrderId?: string; unassignedConfirmed?: boolean; amountMinor?: number; expectedShortfallMinor?: number;
 };
 export type PerpayPreview = { principalMinor?: number; feeMinor?: number; shortfallMinor?: number; fromWalletMinor?: number; blocked?: boolean };
-type CreditBlock = "terms" | "amount" | "manual" | "risk" | "frozen";
+type CreditBlock = "terms" | "amount" | "manual" | "risk";
 export type PerpayComparison = {
   dueFen: number; receivedFen: number; creditMinor: number; feeMinor: number;
   receivedBlock: CreditBlock | null; orderBlock: CreditBlock | "short" | null;

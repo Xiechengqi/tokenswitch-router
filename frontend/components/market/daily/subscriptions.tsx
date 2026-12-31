@@ -62,9 +62,7 @@ export function Subscriptions({
   const clock = useClock();
   const { items, policy } = React.useContext(DailyBuyer);
   const now = useNow();
-  // Money under review is neither short nor enough. The paused cards explain it.
-  const reviewing = items?.some((s) => s.renewal?.waitingReason === "finance_hold");
-  const forecast = reviewing ? undefined : renewalSummary(summary, w, clock.day);
+  const forecast = renewalSummary(summary, w, clock.day);
   const [ended, showEnded] = React.useState(false);
   const running = downFirst((items ?? []).filter((s) => s.status !== "ended" && !(s.status === "closing" && s.kind === "trial")));
   const { suggestions, alternatives, dialog } = useGatewaySuggestions(running, now, policy?.trialUsdMicros);

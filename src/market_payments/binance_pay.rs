@@ -1108,12 +1108,6 @@ async fn create_order(
             "platform wallet top-up is not enabled".into(),
         ));
     }
-    crate::market_reconcile::ensure_finance_scopes_safe_tx(
-        &tx,
-        &[crate::market_reconcile::FinanceScope::User(
-            &session.user_id,
-        )],
-    )?;
     require_new_topups_open_tx(&tx)?;
     let channel = topup_channel_tx(&tx, &input.channel_id, owner)?;
     quotes::validate_current_tx(&tx, &quote, &channel, &time)?;

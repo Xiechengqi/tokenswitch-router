@@ -33,6 +33,8 @@ export const toolsFor = (apis: Api[], curl = true): Tool[] => [
   ...(curl ? ["curl" as const] : []),
   "other",
 ];
+/** In the Token Market these tabs also explain how to switch models. */
+export const marketToolsFor = (apis: Api[]) => toolsFor([...apis, "messages", "responses"]);
 export const toolOf = (api: Api): Tool =>
   (Object.keys(TOOL_API) as (keyof typeof TOOL_API)[]).find((tool) => TOOL_API[tool] === api) ?? "curl";
 

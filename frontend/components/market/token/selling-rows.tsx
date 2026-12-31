@@ -27,13 +27,13 @@ import {
   type Supply,
   type Words,
 } from "./common";
-import { apiNames } from "./endpoints";
+import { apiList, apiNames } from "./endpoints";
 import { inText } from "./listing-end";
 import { cardClass, focusRing } from "./route-table";
 import { ScheduleLine, scheduleText } from "./schedule-editor";
-import { SourceReview } from "./source-review";
+import { reviewable, SourceReview } from "./source-review";
 import { firstToken, seconds } from "./speed";
-import { availableText, demandDetail, lead, listingChanges, listingHint, offersOf, offerText, supplyState } from "./supply-state";
+import { availableText, demandDetail, extraApiOffers, lead, listingChanges, listingHint, offersOf, offerText, supplyState, targetId } from "./supply-state";
 import { cn } from "@/lib/utils";
 
 export function periodNames(w: Words): Record<ShareTokenPeriod, string> {
@@ -281,8 +281,8 @@ export type SellerContext = {
   canList: boolean;
   suggestions: string[];
   reload: () => void;
-  /** `add`: a model to select in the settings that open. */
-  edit: (s: Supply, remove: boolean, add?: string) => void;
+  /** Extra offer IDs to preselect in listing settings. */
+  edit: (s: Supply, remove: boolean, add?: string[]) => void;
 };
 
 /** What the listing earns and until when it sells, with its settings. The second
@@ -337,8 +337,11 @@ export function ListingBar({
         ? undefined
         : backText(w, s.reason, s.cooldownUntil!)
       : state.fix;
-  const hint = listingHint(w, s, list, fix, settable && !mustRenew(s));
   const changes = listingChanges(w, s, fee, !!model);
+  const extra = model && !stuck && !syncing && !fix && !changes.length && !mustRenew(s) && !reviewable(w, s)
+    ? extraApiOffers(rows)
+    : [];
+  const hint = extra.length ? undefined : listingHint(w, s, list, fix, settable && !mustRenew(s));
   const low = quota && (quota.percent <= 10 ? "text-rose-700" : quota.percent <= 30 ? "text-amber-800" : "");
   return (
     <div className="grid min-w-0 gap-1.5 border-t border-slate-200 px-3 py-2 text-xs leading-5 text-slate-600">
@@ -422,6 +425,22 @@ export function ListingBar({
           {text}
         </p>
       ))}
+      {extra.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-slate-700">
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {w("还能接 ", "You can also take ")}{apiList(extra.map((r) => r.api!), w)}{w(" 的单", " orders")}
+          </span>
+          <Button
+            size="sm"
+            className={cn("h-9 shrink-0", focusRing)}
+            variant="outline"
+            isDisabled={busy}
+            onPress={() => edit(s, false, extra.map(targetId))}
+          >
+            {w("一起接", "Add APIs")}
+          </Button>
+        </div>
+      )}
       {hint ? (
         <div className={cn("min-w-0 [overflow-wrap:anywhere]", stuck && "text-amber-800")}>
           {hint.text}
@@ -550,7 +569,7 @@ export function ReadyCard({
           size="sm"
           variant={listed ? "outline" : "primary"}
           isDisabled={seller.busy || !seller.canList || !s.schedule}
-          onPress={() => seller.edit(s, false, listed ? model : undefined)}
+          onPress={() => seller.edit(s, false, listed && model ? offersOf(rows).map(targetId) : undefined)}
         >
           {listed ? w("加上这个模型", "Add this model") : w("设置并挂售", "Review and list")}
         </Button>

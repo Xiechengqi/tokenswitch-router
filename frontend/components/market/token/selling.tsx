@@ -355,7 +355,7 @@ export function Selling({
     };
   }, [feed]);
   const earnings = useData<Ledger>(authed ? "me/earnings?summaryOnly=true" : null, version, 30000);
-  const [selected, select] = React.useState<{ s: Supply; remove: boolean; add?: string }>();
+  const [selected, select] = React.useState<{ s: Supply; remove: boolean; add?: string[] }>();
   const pendingId = React.useRef<{ request: string; id: string } | null>(null);
   const submit = useAction();
   const groups = supplyGroups(feed);
@@ -379,7 +379,7 @@ export function Selling({
   const mine = all.filter(isListed);
   const stuck = mine.filter((g) => {
     const s = lead(g);
-    return !["model_mismatch", "finance_review", "health"].includes(s.reason) && !!supplyState(w, s.reason, s).fix;
+    return !["model_mismatch", "health"].includes(s.reason) && !!supplyState(w, s.reason, s).fix;
   });
   const totals = earnings.data?.summary;
   const hasShares = !!all.length || !!Object.keys(feed?.schedules ?? {}).length;
@@ -663,8 +663,7 @@ function Limits({
   fee: number;
   s: Supply;
   remove: boolean;
-  /** A model to select besides what is listed. */
-  add?: string;
+  add?: string[];
   busy: boolean;
   error: string;
   close: () => void;
@@ -690,9 +689,7 @@ function Limits({
         s.schedule?.listedScope?.some((t) => t.api === r.api && t.model === r.model && t.supplier === r.supplier)),
   );
   const initial = (!s.authorized || (renew && !sold.length) ? offers : sold).map(targetId);
-  const [chosen, choose] = React.useState(() => [
-    ...new Set([...initial, ...offers.filter((r) => add && r.model === add).map(targetId)]),
-  ]);
+  const [chosen, choose] = React.useState(() => [...new Set([...initial, ...(add ?? [])])]);
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
   const { choices, changed: scopeChanged } = listingSelection(offers, initial, chosen, follow);
   const reason = searchReason(w, offers.filter((r) => chosen.includes(targetId(r))));
@@ -781,8 +778,8 @@ function Limits({
         </p>
       ) : (
         <>
-          {["finance_review", "usage_rejected", "suspended"].includes(s.reason) && (
-            <Alert status={s.reason === "finance_review" ? "default" : "warning"}>
+          {["usage_rejected", "suspended"].includes(s.reason) && (
+            <Alert status="warning">
               {supplyState(w, s.reason, s).fix}
               <UsageEvidence s={s} />
             </Alert>

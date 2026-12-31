@@ -213,6 +213,12 @@ test("the renewal row shows the server total, first short date and full funding 
   assert.equal(renewalSummary({ ...paused, shortfallUnits: "0" }, zh, String)!.href, undefined);
 });
 
+test("new purchases explain the review without telling an API user to stop", () => {
+  const error = new ApiError(503, "", "MARKET_FINANCE_HOLD", {});
+  assert.equal(explain(error, zh), messages["zh-CN"]["walletError.MARKET_FINANCE_HOLD"]);
+  assert.equal(explain(error, en), messages.en["walletError.MARKET_FINANCE_HOLD"]);
+});
+
 test("a pause offers the remaining gap only while the buyer needs to act", () => {
   const paused = (reason: string, gap = "108000000") => ({
     status: "renewing", renewal: { waitingReason: reason, shortfallUnits: gap, deadlineMs: 123, amountUnits: "388800000" },

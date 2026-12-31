@@ -32,6 +32,8 @@ export function NavbarWalletBalance() {
     : loading ? "…" : "—";
   const label = unavailable ? t("marketWallet.shortcutUnavailable")
     : loading ? t("common.loading") : amount;
+  // Long balances lose extra decimal places first. Keep the full label and title.
+  const compact = amount.length > 11 && !amount.includes("<") ? amount.replace(/(\.\d{2})\d+$/, "$1") : amount;
   const onWalletPage = pathname?.replace(/\/$/, "") === DASHBOARD_ACCOUNT_WALLET_PATH.replace(/\/$/, "");
 
   const activate = () => {
@@ -60,10 +62,12 @@ export function NavbarWalletBalance() {
         title={`${t("marketWallet.navBalance")}: ${label}`}
         data-wallet-balance
         data-state={unavailable ? "error" : loading ? "loading" : "ready"}
-        className="inline-flex h-11 min-w-0 max-w-24 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring active:bg-secondary sm:max-w-52 sm:px-2 sm:text-sm"
+        className="inline-flex h-11 min-w-11 max-w-24 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring active:bg-secondary sm:max-w-52 sm:px-2 sm:text-sm"
       >
         <WalletCards className="hidden size-4 shrink-0 text-muted-foreground sm:block" aria-hidden="true" />
-        <span className="min-w-0 truncate tabular-nums" aria-live="polite" aria-atomic="true">{amount}</span>
+        <span className="min-w-0 truncate tabular-nums" aria-live="polite" aria-atomic="true">
+          {compact}{compact !== amount && <span className="hidden sm:inline">{amount.slice(compact.length)}</span>}
+        </span>
       </button>
       {mounted ? (
         <React.Suspense fallback={null}>

@@ -9,6 +9,7 @@ import { VerificationBadge } from "@/components/common/market-verification";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { useBarHeight } from "@/components/layout/app-bars";
 import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
 import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
@@ -40,7 +41,7 @@ import {
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
 const PRESETS = [15, 30, 60, 120, 180];
 const GRID = "grid min-w-0 items-center gap-y-1 lg:grid-cols-[minmax(0,1.8fr)_minmax(0,1.15fr)_minmax(0,1fr)_minmax(0,1fr)_9.5rem] lg:gap-x-3 lg:gap-y-0 xl:gap-x-4";
-const ROW = "scroll-mt-32 xl:scroll-mt-52 min-w-0 border-b border-slate-200 px-2.5 py-2.5 last:border-b-0 sm:px-5 lg:py-1";
+const ROW = "app-scroll-target min-w-0 border-b border-slate-200 px-2.5 py-2.5 last:border-b-0 sm:px-5 lg:py-1";
 const ACTION = "h-9 shrink-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
 function OfferName({ item, showVerification }: { item: Item; showVerification?: boolean }) {
@@ -167,6 +168,7 @@ export function Shop({
   const [sort, setSort] = React.useState<Sort>("price");
   const [open, setOpen] = React.useState(linkedOffer ?? "");
   const target = React.useRef<HTMLLIElement>(null);
+  const quotaBar = useBarHeight("--page-header-h");
   React.useEffect(() => {
     if (linkedOffer) {
       setPicked({ value: "", pinned: true });
@@ -258,7 +260,7 @@ export function Shop({
   };
   const remind = <AlertButton market="share" criteria={criteria()} alerts={alerts} />;
   const accountAction = (item: Item) => item.own ? (
-    <span className={sub}>{w("你的商品", "Yours")}</span>
+    <span className={cn(sub, "lg:justify-self-end")}>{w("你的商品", "Yours")}</span>
   ) : item.subscriptionId ? (
     <Button size="sm" variant="outline" className={ACTION} onPress={() => openMine(item.subscriptionId!)}>{w("已订阅", "Subscribed")}</Button>
   ) : null;
@@ -284,7 +286,7 @@ export function Shop({
 
   return (
     <div className="grid min-w-0 gap-4">
-      <section aria-label={w("选择每日额度", "Choose a daily quota")} className="z-10 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-y-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 shadow-sm sm:px-5 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:gap-x-8 lg:gap-y-4 lg:py-4 xl:sticky xl:top-20">
+      <section ref={quotaBar} aria-label={w("选择每日额度", "Choose a daily quota")} className="z-10 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-y-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 shadow-sm sm:px-5 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:gap-x-8 lg:gap-y-4 lg:py-4 xl:sticky xl:top-[var(--app-header-h,0px)]">
         <h2 className="order-first flex items-center text-xs font-semibold text-slate-900 lg:hidden">
           {w("每天需要多少额度？", "Daily quota")}
           <InfoHint label={w("怎么算的", "How it works")} trigger={<span className="grid size-9 place-items-center text-slate-600"><Info aria-hidden className="size-4" /></span>}>

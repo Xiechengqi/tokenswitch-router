@@ -70,7 +70,7 @@ export function OperationsPage() {
         <InfoHint>{t("operations.description")}</InfoHint>
       </header>
       <section className="grid gap-5 lg:grid-cols-[230px_minmax(0,1fr)]">
-        <aside className="h-fit border-r pr-4 lg:sticky lg:top-4">
+        <aside className="h-fit border-r pr-4 lg:sticky lg:top-[var(--app-header-h,0px)]">
           <nav aria-label={t("operations.navigation")} className="grid gap-1">
             {ITEMS.map((item) => {
               const Icon = item.icon;

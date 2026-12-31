@@ -246,7 +246,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
   };
 
   return (
-    <section id={TOPUP_RECOVERY_SECTION_ID} tabIndex={-1} className="grid min-w-0 scroll-mt-6 gap-3 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring" aria-label={t("settings.marketFinance.topupRecovery.title")}>
+    <section id={TOPUP_RECOVERY_SECTION_ID} tabIndex={-1} className="grid min-w-0 gap-3 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring" aria-label={t("settings.marketFinance.topupRecovery.title")}>
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-1">
           <h4 className="text-sm font-semibold">{t("settings.marketFinance.topupRecovery.title")}</h4>
@@ -291,7 +291,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered, order
         {loadingMore ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
         {t("settings.marketFinance.topupRecovery.loadMore")}
       </Button> : null}
-      {selected ? <div className="grid min-w-0 scroll-mt-16 gap-3 rounded-md bg-muted/50 p-3"
+      {selected ? <div className="grid min-w-0 app-scroll-target gap-3 rounded-md bg-muted/50 p-3"
         ref={detailsRef}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm font-semibold">${(selected.amountMinor / 100).toFixed(2)} · {statusLabel(selected)}{selected.buyerAbandonedAt ? ` · ${t("settings.marketFinance.topupRecovery.buyerAbandoned")}` : ""}</p>
