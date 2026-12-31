@@ -113,8 +113,32 @@ struct DashboardSnapshots {
 struct DashboardSnapshotCacheEntry {
     viewer_key: String,
     expires_at: CacheInstant,
-    body: Bytes,
-    etag: String,
+    snapshot: DashboardSnapshot,
+}
+
+#[derive(Clone)]
+pub(crate) struct DashboardSnapshot {
+    pub body: Bytes,
+    pub gzip: Option<Bytes>,
+    pub etag: String,
+}
+
+impl DashboardSnapshot {
+    // Only the single builder compresses, after all store reads have finished.
+    pub(crate) async fn new(body: Bytes, etag: String) -> Self {
+        let source = body.clone();
+        let gzip = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(5));
+            encoder.write_all(&source).ok()?;
+            encoder.finish().ok().map(Bytes::from)
+        })
+        .await
+        .ok()
+        .flatten();
+        Self { body, gzip, etag }
+    }
 }
 
 impl DashboardSnapshotCache {
@@ -137,23 +161,22 @@ impl DashboardSnapshotCache {
         inner.generation
     }
 
-    pub fn get(&self, viewer_key: &str) -> Option<(Bytes, String)> {
+    pub(crate) fn get(&self, viewer_key: &str) -> Option<DashboardSnapshot> {
         let inner = self.inner();
         let now = CacheInstant::now();
         let entry = inner
             .entries
             .iter()
             .find(|entry| entry.viewer_key == viewer_key && entry.expires_at > now)?;
-        Some((entry.body.clone(), entry.etag.clone()))
+        Some(entry.snapshot.clone())
     }
 
     /// A snapshot started before a write must not repopulate the cache.
-    pub fn insert_if_current(
+    pub(crate) fn insert_if_current(
         &self,
         generation: u64,
         viewer_key: String,
-        body: Bytes,
-        etag: String,
+        snapshot: DashboardSnapshot,
     ) -> bool {
         let mut inner = self.inner();
         if generation != inner.generation {
@@ -171,8 +194,7 @@ impl DashboardSnapshotCache {
         inner.entries.push_back(DashboardSnapshotCacheEntry {
             viewer_key,
             expires_at: now + ttl,
-            body,
-            etag,
+            snapshot,
         });
         true
     }
@@ -180,8 +202,8 @@ impl DashboardSnapshotCache {
     pub(crate) async fn get_or_build(
         &self,
         viewer_key: String,
-        build: impl Future<Output = Result<(Bytes, String), AppError>>,
-    ) -> Result<(Bytes, String), AppError> {
+        build: impl Future<Output = Result<DashboardSnapshot, AppError>>,
+    ) -> Result<DashboardSnapshot, AppError> {
         if let Some(hit) = self.get(&viewer_key) {
             return Ok(hit);
         }
@@ -204,9 +226,9 @@ impl DashboardSnapshotCache {
             return Ok(hit);
         }
         let generation = self.generation();
-        let (body, etag) = build.await?;
-        self.insert_if_current(generation, viewer_key, body.clone(), etag.clone());
-        Ok((body, etag))
+        let snapshot = build.await?;
+        self.insert_if_current(generation, viewer_key, snapshot.clone());
+        Ok(snapshot)
     }
 }
 

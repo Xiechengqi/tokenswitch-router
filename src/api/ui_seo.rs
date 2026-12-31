@@ -186,7 +186,7 @@ pub(super) async fn serve_document(state: &ServerState, doc: DocumentRequest) ->
             .into_response()
             .into();
     }
-    let apex = is_apex_host(state, &doc.host);
+    let apex = is_apex_host(&state.config.tunnel_domain, &doc.host);
     if !apex && route_path == "/login/" {
         return Some(not_found_document_response(&doc.method));
     }
@@ -235,8 +235,8 @@ fn canonical_origin(state: &ServerState, host: &str) -> String {
     }
 }
 
-fn is_apex_host(state: &ServerState, host: &str) -> bool {
-    let Some(apex) = crate::config::tunnel_domain_host(&state.config.tunnel_domain) else {
+fn is_apex_host(tunnel_domain: &str, host: &str) -> bool {
+    let Some(apex) = crate::config::tunnel_domain_host(tunnel_domain) else {
         return true;
     };
     crate::config::tunnel_domain_host(host)
@@ -290,6 +290,10 @@ fn head_injection(origin: &str, path: &str, robots: Option<&str>) -> String {
 }
 
 fn early_catalog_endpoint(path: &str, query: Option<&str>) -> Option<&'static str> {
+    // rootTaskHref can send a query-bearing home to a different page.
+    if path == "/" {
+        return query.is_none_or(str::is_empty).then_some("/v1/dashboard");
+    }
     // Only the untouched default shop view. Filters, deep links and Share
     // subdomains all keep the normal client request path.
     let default_view = match path {
@@ -315,10 +319,62 @@ fn early_catalog_endpoint(path: &str, query: Option<&str>) -> Option<&'static st
 }
 
 fn early_catalog_script(endpoint: &str) -> String {
+    // A failed storage read leaves auth undefined. Only a known guest may
+    // preload the dashboard without a Bearer, and must never send cookies.
+    let dashboard = endpoint == "/v1/dashboard";
+    let (guard, credentials, timeout, cleanup, finish) = if dashboard {
+        (
+            r#"if(!auth)return;
+if(!token&&(auth.accessToken||auth.refreshToken||auth.email))return;
+var started=Date.now();"#,
+            r#"...(token?{credentials:"same-origin"}:{credentials:"omit"})"#,
+            10000,
+            "delete window.__routerCatalogPreloadAuth[u];",
+            r#"var now=Date.now();if(c.signal.aborted||now-started>10000){drop();return}
+result.completedAt=now;result.loginEpoch=auth.loginEpoch;result.email=auth.email;
+setTimeout(drop,15001);"#,
+        )
+    } else {
+        ("", r#"credentials:"same-origin""#, 8000, "", "")
+    };
     format!(
-        r#"<script>(function(){{var u={:?},c=new AbortController();window.__routerCatalogPreload=window.__routerCatalogPreload||{{}};window.__routerCatalogPreloadAuth=window.__routerCatalogPreloadAuth||{{}};var token="";try{{var auth=JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2")||"{{}}")||{{}};if(auth.accessToken&&Date.parse(auth.expiresAt||"")>Date.now()+10000)token=auth.accessToken}}catch(e){{}}window.__routerCatalogPreloadAuth[u]=token;var headers=token?{{authorization:"Bearer "+token}}:undefined;var timer=setTimeout(function(){{c.abort();delete window.__routerCatalogPreload[u]}},8000);window.__routerCatalogPreload[u]=fetch(u,{{cache:"no-store",credentials:"same-origin",signal:c.signal,headers:headers}}).then(function(r){{return r.arrayBuffer().then(function(body){{clearTimeout(timer);return{{status:r.status,headers:r.headers,body:body}}}})}}).catch(function(){{clearTimeout(timer);delete window.__routerCatalogPreload[u]}})}})();</script>"#,
-        endpoint
+        r#"<script>(function(){{
+var u={endpoint:?},c=new AbortController(),token="";
+try{{var auth=JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2")||"{{}}")||{{}};
+if(auth.accessToken&&Date.parse(auth.expiresAt||"")>Date.now()+10000)token=auth.accessToken}}catch(e){{}}
+{guard}
+window.__routerCatalogPreload=window.__routerCatalogPreload||{{}};
+window.__routerCatalogPreloadAuth=window.__routerCatalogPreloadAuth||{{}};
+window.__routerCatalogPreloadAuth[u]=token;
+function drop(){{delete window.__routerCatalogPreload[u];{cleanup}}}
+var headers=token?{{authorization:"Bearer "+token}}:undefined;
+var timer=setTimeout(function(){{c.abort();drop()}},{timeout});
+window.__routerCatalogPreload[u]=fetch(u,{{cache:"no-store",{credentials},signal:c.signal,headers:headers}})
+.then(function(r){{
+if({dashboard}&&r.status!==200){{clearTimeout(timer);c.abort();drop();return}}
+return r.arrayBuffer().then(function(body){{
+clearTimeout(timer);
+var result={{status:r.status,headers:r.headers,body:body}};
+{finish}
+return result
+}})}}).catch(function(){{clearTimeout(timer);drop()}})
+}})();</script>"#
     )
+}
+
+fn inject_early_catalog(
+    head: &mut String,
+    doc: &DocumentRequest,
+    apex: bool,
+    robots: Option<&str>,
+) {
+    if doc.method == Method::GET
+        && robots.is_none()
+        && apex
+        && let Some(endpoint) = early_catalog_endpoint(&doc.path, doc.query.as_deref())
+    {
+        head.push_str(&early_catalog_script(endpoint));
+    }
 }
 
 const PREVIEW: &str = r#"<div id="router-preview">"#;
@@ -1129,13 +1185,12 @@ async fn seo_document_response(
         // The answer of /v1/ui/context for this host, without the round trip.
         head.push_str(r#"<script>window.__routerUiContext={mode:"router"}</script>"#);
     }
-    if doc.method == Method::GET
-        && robots.is_none()
-        && is_apex_host(state, &doc.host)
-        && let Some(endpoint) = early_catalog_endpoint(path, doc.query.as_deref())
-    {
-        head.push_str(&early_catalog_script(endpoint));
-    }
+    inject_early_catalog(
+        &mut head,
+        doc,
+        is_apex_host(&state.config.tunnel_domain, &doc.host),
+        robots,
+    );
     let mut preview = String::new();
     // /login/ has its own statically rendered introduction. Only the public
     // dashboard needs a snapshot while RootPage resolves /v1/ui/context.
@@ -1191,7 +1246,7 @@ pub(super) fn not_found_document_response(method: &Method) -> Response {
 
 pub(super) fn robots_txt(state: &ServerState, host: &str) -> Response {
     let origin = canonical_origin(state, host);
-    let body = if is_apex_host(state, host) {
+    let body = if is_apex_host(&state.config.tunnel_domain, host) {
         format!("User-agent: *\nAllow: /\n\nSitemap: {origin}/sitemap.xml\n")
     } else {
         // Share and tunnel subdomain hosts exist for API traffic and owner
@@ -1206,7 +1261,7 @@ pub(super) fn robots_txt(state: &ServerState, host: &str) -> Response {
 }
 
 pub(super) fn sitemap_xml(state: &ServerState, host: &str) -> Response {
-    if !is_apex_host(state, host) {
+    if !is_apex_host(&state.config.tunnel_domain, host) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let origin = canonical_origin(state, host);
@@ -1242,6 +1297,70 @@ mod tests {
         assert_eq!(classify_route("/about/"), None);
         assert_eq!(classify_route("/login/"), Some(RouteClass::Public));
         assert_eq!(classify_route("/no-such-page/"), None);
+    }
+
+    #[test]
+    fn only_the_plain_apex_home_gets_a_dashboard_preload() {
+        let script = |method, host: &str, uri: &str| {
+            let req = Request::builder()
+                .method(method)
+                .header(header::HOST, host)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let doc = DocumentRequest::from_request(&req);
+            let apex = is_apex_host("router.test", &doc.host);
+            let robots = robots_meta_for(apex, RouteClass::Public, &doc.path, doc.query.as_deref());
+            let mut head = String::new();
+            inject_early_catalog(&mut head, &doc, apex, robots);
+            head
+        };
+        let home = script(Method::GET, "router.test", "/");
+        assert_eq!(home.matches("\"/v1/dashboard\"").count(), 1);
+        assert!(home.contains("window.__routerCatalogPreload"));
+        assert!(home.contains("localStorage.getItem"));
+        assert!(home.contains("completedAt"));
+        assert!(home.contains("if(!auth)return;"));
+        assert!(
+            home.contains("if(!token&&(auth.accessToken||auth.refreshToken||auth.email))return;")
+        );
+        assert!(home.contains(r#"credentials:"omit""#));
+        assert!(home.contains(r#"credentials:"same-origin""#));
+        assert!(home.contains("Date.now()+10000") && home.contains(",10000)"));
+        for uri in [
+            "/?view=catalog",
+            "/?utm_source=search",
+            "/?clientRedirect=x",
+            "/login/",
+        ] {
+            assert!(script(Method::GET, "router.test", uri).is_empty());
+        }
+        assert!(script(Method::GET, "share.router.test", "/").is_empty());
+        assert!(script(Method::GET, "another.test", "/").is_empty());
+        assert!(script(Method::HEAD, "router.test", "/").is_empty());
+    }
+
+    #[test]
+    fn default_market_preloads_keep_their_endpoints_and_timeout() {
+        for (path, view, endpoint) in [
+            ("/share-market/", "view=catalog", "/v1/share-daily/catalog"),
+            ("/token-market/", "view=catalog", "/v1/token-market/models"),
+            (
+                "/client-market/",
+                "view=catalog",
+                "/v1/client-market/online/listings?includeAvailableHours24=false",
+            ),
+            ("/vouchers/", "view=shop", "/v1/public/voucher-listings"),
+        ] {
+            assert_eq!(early_catalog_endpoint(path, None), Some(endpoint));
+            assert_eq!(early_catalog_endpoint(path, Some(view)), Some(endpoint));
+            assert_eq!(early_catalog_endpoint(path, Some("view=mine")), None);
+            let script = early_catalog_script(endpoint);
+            assert!(script.contains(endpoint) && script.contains("8000"));
+            assert!(script.contains(r#"credentials:"same-origin""#));
+            assert!(!script.contains(r#"credentials:"omit""#));
+            assert!(!script.contains("/v1/dashboard"));
+        }
     }
 
     #[test]
