@@ -8,7 +8,7 @@ import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { interpolate, messages } from "@/lib/i18n-all";
 import { HOUR, planName, WHOLE, type Item, type Policy, type Words } from "./model";
 import { Shop } from "./shop";
-import { mobileStats } from "./shop-summary";
+import { compactSpeed, mobileStats } from "./shop-summary";
 import { toolsFor } from "./tools";
 
 const policy: Policy = {
@@ -25,11 +25,11 @@ const offer: Item = {
 };
 const source = { custom: true, name: "Seller label", verification: null } as const;
 
-function row(over: Partial<Item> = {}, { open = false, tool = "" } = {}) {
+function row(over: Partial<Item> = {}, { open = false, tool = "" } = {}, ...others: Item[]) {
   const item = { ...offer, ...over };
   const noop = () => {};
   const shop = createElement(Shop, {
-    data: { policy, items: [item] }, loading: false, refresh: noop, tool, pickTool: noop, keepLinked: true,
+    data: { policy, items: [item, ...others] }, loading: false, refresh: noop, tool, pickTool: noop, keepLinked: true,
     linkedOffer: open ? item.id : undefined, whole: item.whole, wanted: item.whole ? WHOLE : 30,
     want: noop, rentWhole: noop, buy: noop, tryOut: noop, openMine: noop,
   });
@@ -80,10 +80,32 @@ test("tool icons have names, stop at three and disappear once a tool is picked",
   assert.ok(tools.length > 3);
   assert.deepEqual(icons(all), tools.slice(0, 3));
   assert.ok(all.includes(`${tools.length} total`));
+  const warning = row({ steady: false });
+  assert.deepEqual(icons(warning), tools.slice(0, 3));
+  assert.match(warning, /max-xl:hidden[^"]*"><span class="sr-only">Works in</);
   const selected = row({}, { tool: "codex" });
   assert.deepEqual(icons(selected), []);
   assert.ok(!selected.includes(`${tools.length} total`));
   assert.match(row({}, { tool: "claude-code", open: true }), /Not for Claude Code/);
+});
+
+test("a shared offer keeps the tool warning outside the details, even when unavailable", () => {
+  const summary = (over: Partial<Item>) => {
+    const linked = row(over, { tool: "claude-code", open: true });
+    const details = linked.indexOf('id="daily-example"');
+    assert.ok(details > 0);
+    assert.match(linked.slice(details), /Not for Claude Code\./);
+    return linked.slice(0, details);
+  };
+  const guest = summary({ steady: false, privateDays: 2 });
+  assert.match(guest, />Not for Claude Code<[\s\S]*>\+2</);
+  assert.match(guest, /2 more warnings in details/);
+  assert.doesNotMatch(guest, /Often down|Used privately/);
+  assert.match(summary({ blockedReason: "share_offline" }), /Offline right now[\s\S]*>Not for Claude Code</);
+  const limited = summary({ availableDailyUsd: 15, rateMilli: 34, steady: false });
+  assert.match(limited, /Only \$15 a day left[\s\S]*>Not for Claude Code<[\s\S]*>\+1</);
+  assert.match(limited, />Make it \$15 a day, \$15\.30<\/button>/);
+  assert.doesNotMatch(row({}, { tool: "codex", open: true }), /Not for Codex/);
 });
 
 test("a seller cannot name a custom source as an official account", () => {
@@ -110,6 +132,13 @@ test("daily, whole, own and subscribed offers keep their actions in keyboard ord
   for (const html of [own, subscribed]) assert.doesNotMatch(html, />Buy<|Try \$|You take/);
 });
 
+test("the desktop lowest label precedes the 30-day price and leaves the weekly discount together", () => {
+  const lowest = row({}, {}, { ...offer, id: "second", rateMilli: 34 });
+  assert.match(lowest, /hidden [^"]*lg:inline[^"]*">Lowest<\/span><b[^>]*>\$19\.80<\/b>/);
+  assert.match(lowest, />7 days \$4\.62<\/span><span[^>]*>97\.8% off<\/span>/);
+  assert.doesNotMatch(row(), />Lowest</);
+});
+
 test("unavailable rows keep the reason and the applicable action, with the same details", () => {
   const limited = row({ availableDailyUsd: 20 }, { open: true });
   assert.match(limited, /Only \$20 a day left/);
@@ -122,16 +151,33 @@ test("unavailable rows keep the reason and the applicable action, with the same 
   assert.match(row({ blockedReason: "share_offline", subscriptionId: "mine" }), />Subscribed<\/button>/);
 });
 
+test("compact desktop speed prefers the first token and falls back to success, including zero", () => {
+  for (const lang of ["zh-CN", "en"] as const) {
+    const zh = lang === "zh-CN";
+    const w: Words = (a, b) => zh ? a : b;
+    const speed = (firstMsP50: number | null, successMilli: number | null) =>
+      compactSpeed({ ...offer.speed!, firstMsP50, successMilli }, w, (key, values) => interpolate(messages[lang][key], values));
+    assert.equal(speed(100, 1000), zh ? "首字 0.1 秒" : "First token 0.1 s");
+    assert.equal(speed(null, 998), zh ? "成功 99.8%" : "99.8% success");
+    assert.equal(speed(null, 0), zh ? "成功 0%" : "0% success");
+    assert.equal(speed(null, null), null);
+  }
+  const listing = row();
+  assert.match(listing, /xl:hidden[^"]*">First token 0\.1 s</);
+  assert.match(listing, />100% success · First token 0\.1 s</);
+});
+
 test("mobile stats join only available figures in both languages", () => {
   for (const lang of ["zh-CN", "en"] as const) {
     const zh = lang === "zh-CN";
     const w: Words = (a, b) => zh ? a : b;
     const stats = (over: Partial<Item>) => mobileStats({ ...offer, ...over }, w, (key, values) => interpolate(messages[lang][key], values));
     const left = zh ? "剩 $125/天" : "$125/day left";
-    const first = zh ? "首字 0.1 秒" : "First token 0.1 s";
+    const first = zh ? "首字 0.1 秒" : "0.1 s first token";
     assert.equal(stats({}), `${left} · 98.0% · ${first}`);
     assert.equal(stats({ uptimeMilli: null }), `${left} · ${first}`);
     assert.equal(stats({ speed: null }), `${left} · 98.0%`);
+    assert.equal(stats({ speed: { ...offer.speed!, firstMsP50: null } }), `${left} · 98.0%`);
     assert.equal(stats({ whole: true, speed: null, uptimeMilli: 0 }), "0.0%");
     assert.equal(stats({ whole: true, uptimeMilli: null, speed: null }), "");
   }
