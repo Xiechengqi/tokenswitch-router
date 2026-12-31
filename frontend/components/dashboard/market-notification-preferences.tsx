@@ -74,9 +74,11 @@ export function MarketNotificationPreferencePanel({ items, error, status, ...act
   );
 }
 
-function PreferenceGroup({ id, bell, items, savingKind, toggle, t }: PreferenceActions & {
+function PreferenceGroup({ id, bell, mixed, locked = [], items, savingKind, toggle, t }: PreferenceActions & {
   id: string;
   bell?: boolean;
+  mixed?: boolean;
+  locked?: Preference[];
   items: Preference[];
 }) {
   const [open, setOpen] = React.useState(false);
@@ -102,7 +104,8 @@ function PreferenceGroup({ id, bell, items, savingKind, toggle, t }: PreferenceA
             </span>
             {description ? (
               <span className="text-xs leading-5 text-slate-600">
-                {bell === false ? t("marketNotifications.bellOff", { description }) : description}
+                {mixed ? t("marketNotifications.outageBell", { description })
+                  : bell === false ? t("marketNotifications.bellOff", { description }) : description}
               </span>
             ) : null}
             {!always && enabled && off > 0 ? (
@@ -116,7 +119,7 @@ function PreferenceGroup({ id, bell, items, savingKind, toggle, t }: PreferenceA
         {id === "outage" ? <p className="text-xs leading-5 text-slate-600">{t("marketNotifications.outageNote")}</p> : null}
         {always ? <p id="market-notification-mandatory-note" className="text-xs leading-5 text-slate-600">{t("marketNotifications.mandatoryNote")}</p> : null}
         <ul className="divide-y divide-border">
-          <MarketNotificationPreferenceRows items={items} savingKind={savingKind} toggle={(item) => toggle([item])} t={t} />
+          <MarketNotificationPreferenceRows items={[...items, ...locked]} savingKind={savingKind} toggle={(item) => toggle([item])} t={t} />
         </ul>
       </div>
     </div>

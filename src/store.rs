@@ -22844,7 +22844,10 @@ fn setup_login_methods(snapshot: &serde_json::Value) -> Option<crate::models::Se
     serde_json::from_value(snapshot.get("loginMethods")?.clone()).ok()
 }
 
-fn notification_client_url(dashboard_url: &str, subdomain: Option<&str>) -> Option<String> {
+pub(crate) fn notification_client_url(
+    dashboard_url: &str,
+    subdomain: Option<&str>,
+) -> Option<String> {
     let subdomain = subdomain.map(str::trim).filter(|value| !value.is_empty())?;
     let url = url::Url::parse(dashboard_url).ok()?;
     let host = url.host_str()?;
