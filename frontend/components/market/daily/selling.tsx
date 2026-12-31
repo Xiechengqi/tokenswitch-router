@@ -395,7 +395,7 @@ function Create({ reviews, approval, shares: listable, policy, shop, focus, canc
               {share.pricedModels.length
                 ? w("买家能用：", "Buyers can use: ") + share.pricedModels.join(w("、", ", "))
                 : w("模型跟随上游；没有平台价格的模型买家用不了。", "Models follow the upstream account; those without a platform price are not available.")}
-              {share.currentIssue ? <span className="text-amber-800"> {w("现在", "Right now: ")}{shareReason(share.currentIssue, w)}</span> : null}
+              {share.currentIssue ? <span className="text-amber-800"> {w("现在", "Right now: ")}{shareReason(share.currentIssue, w, undefined, share.creditsUsedUp, "seller")}</span> : null}
             </p>
           )}
           <SellerSource share={share} reviews={reviews} />

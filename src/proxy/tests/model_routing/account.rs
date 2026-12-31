@@ -102,6 +102,62 @@ async fn error(r: Response) -> Value {
     v
 }
 
+async fn credit_outage(f: &QueueFixture, available: Option<bool>) {
+    let mut apps = crate::account_credits::spent(Utc::now().timestamp_millis());
+    apps.codex.as_mut().unwrap().available = available;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET app_runtimes_json=?1 WHERE share_id=?2",
+            params![serde_json::to_string(&apps).unwrap(), ID],
+        )
+        .unwrap();
+    run(f, "UPDATE share_daily_outages SET reason='quota_blocked'").await;
+}
+
+#[tokio::test]
+async fn a_gateway_request_still_tries_the_share_after_it_runs_out_of_credits() {
+    let f = fixture().await;
+    // Without a Client availability signal the Share remains a candidate.
+    credit_outage(&f, None).await;
+    f.primary_status.store(200, AtomicOrdering::SeqCst);
+    assert_eq!(f.request().await.status(), 200);
+    assert_eq!(f.counts(), vec![1, 0, 0, 0, 0, 0]);
+    assert_eq!(orders(&f).await, 0);
+}
+
+#[tokio::test]
+async fn spent_credits_still_reach_the_share_and_only_opted_in_buyers_pay() {
+    for consent in [false, true] {
+        let f = fixture().await;
+        fund(&f).await;
+        credit_outage(&f, Some(false)).await;
+        if !consent {
+            run(
+                &f,
+                "UPDATE share_daily_subscriptions SET overflow_account=0",
+            )
+            .await;
+        }
+        let r = direct_attempt(&f, &f.token).await;
+        assert_eq!(f.counts()[0], 1);
+        assert_eq!(r.status(), 429);
+        assert_eq!(orders(&f).await, 0);
+        if consent {
+            let r = finish(&f, r).await;
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.headers()["x-tokenswitch-billing"], "token-market");
+        } else {
+            assert!(r.extensions().get::<overflow::Pending>().is_none());
+            error(refusals::finish(&f.state, PEER, r).await).await;
+        }
+        assert_eq!(orders(&f).await, i64::from(consent));
+    }
+}
+
 #[tokio::test]
 async fn one_order_survives_recovery_then_share_wins_again() {
     let f = fixture().await;

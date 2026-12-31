@@ -221,6 +221,27 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn a_block_only_explains_the_current_limited_app_and_leaves_history_alone() {
+    let mut f = Fixture::new().await;
+    f.push(0, "failed").await;
+    f.runtimes.claude = Some(ShareUpstreamProvider {
+        quota_blocked: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(f.status(0).await.reason_code, "upstream_rate_limited");
+    f.runtimes.codex.as_mut().unwrap().quota_blocked = Some(true);
+    let status = f.status(0).await;
+    assert_eq!(status.reason_code, "quota_blocked");
+    assert_eq!(status.state, "degraded");
+    assert_eq!(status.status_code, Some(429));
+    f.runtimes.codex.as_mut().unwrap().quota_blocked = Some(false);
+    assert_eq!(f.status(0).await.reason_code, "upstream_rate_limited");
+    f.runtimes.codex.as_mut().unwrap().quota_blocked = Some(true);
+    f.push(1, "success").await;
+    assert_eq!(f.status(1).await.reason_code, "probe_recovering");
+}
+
+#[tokio::test]
 async fn canonical_health_is_yellow_then_red_and_recovers_without_using_primary_app() {
     let f = Fixture::new().await;
     assert_eq!(f.status(0).await.state, "unknown");

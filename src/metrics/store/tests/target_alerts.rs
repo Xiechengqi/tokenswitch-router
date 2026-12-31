@@ -243,6 +243,54 @@ async fn december_failures_name_the_affected_share_only_on_active_notices() {
 }
 
 #[test]
+fn upgrading_v3_reclassifies_only_upstream_failures_with_429() {
+    let c = database();
+    c.execute_batch(
+        "DROP VIEW llm_analytics;
+        DROP VIEW llm_service_observations_v4;
+        CREATE VIEW llm_analytics AS SELECT * FROM llm_service_observations_v3;",
+    )
+    .unwrap();
+    let report = |status, stream: &str, outcome: &str, count| {
+        for i in 0..count {
+            c.execute("INSERT INTO llm_request_metrics
+                (timestamp,route_type,share_id,subdomain,actual_model,status,http_status,stream_status,terminal_outcome)
+                VALUES (?1,'direct','id-a','a',?2,'error',?3,?4,?5)",
+                params![800 + i % 2 * 100, MODEL, status, stream, outcome]).unwrap();
+        }
+    };
+    report(429, "upstream_error", "", 100);
+    report(429, "", "upstream_error", 29);
+    report(429, "rate_limited", "rate_limited", 1);
+    for _ in 0..2 {
+        init_metrics_db(&c).unwrap();
+        let old: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM llm_service_observations_v3
+            WHERE service_reason='upstream_error'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 129);
+        let sample = snapshot(&c, 1000);
+        assert_eq!((sample.service.failed, sample.service.unknown), (129, 1));
+        let targets = sample.targets.unwrap();
+        assert_eq!(targets.worst[0]["reason"], "upstream_limit");
+        assert!(targets.failing.is_empty());
+    }
+    report(502, "upstream_error", "upstream_error", 5);
+    let failing = llm_targets::load(&c, 1000).unwrap().failing;
+    assert_eq!(failing["a"]["targets"][0]["reason"], "service_error");
+    assert_eq!(failing["a"]["targets"][0]["eligible"], 5);
+    report(504, "timeout", "timeout", 5);
+    assert_eq!(
+        llm_targets::load(&c, 1000).unwrap().failing["a"]["targets"][0]["failed"],
+        10
+    );
+}
+
+#[test]
 fn target_thresholds_and_window_edges_exclude_limits_and_ineligible_requests() {
     let c = database();
     let failing = |end| !llm_targets::load(&c, end).unwrap().failing.is_empty();

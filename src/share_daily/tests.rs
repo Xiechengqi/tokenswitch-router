@@ -153,6 +153,86 @@ fn stock(c: &Connection) -> String {
     atomic(c, |c| offers::create(c, &seller, SHARE, &TERMS, T)).unwrap()
 }
 
+#[test]
+fn catalog_distinguishes_credit_packs_from_official_windows() {
+    let (c, _) = market();
+    let mut q = crate::account_credits::spent(T)
+        .codex
+        .unwrap()
+        .quota
+        .unwrap();
+    let item = |quota: &crate::models::ShareUpstreamQuota, blocked| {
+        let runtime =
+            json!({"codex":{"app":"codex","kind":"official","quotaBlocked":blocked,"quota":quota}});
+        c.execute(
+            "UPDATE shares SET app_runtimes_json=?1 WHERE share_id=?2",
+            params![runtime.to_string(), SHARE],
+        )
+        .unwrap();
+        views::catalog(&c, None, 30, None, T).unwrap()["items"][0].clone()
+    };
+    let candidate = |ts| {
+        views::candidate(&c, SHARE.into(), false, ts)
+            .unwrap()
+            .unwrap()
+            .view
+    };
+    let reset = T + HOUR_MS;
+    q.blocked_until = Some(time(reset).unwrap());
+    let down = item(&q, true);
+    assert_eq!(down["blockedReason"], "quota_blocked");
+    assert_eq!(down["creditsUsedUp"], true);
+    assert_eq!(down["outageResetMs"], reset);
+    let providers = json!({"codex":[{"app":"codex","id":"p","name":"test","enabled":true,
+        "quotaBlocked":true,"quota":q}]});
+    q.blocked_until = None;
+    assert!(item(&q, true)["outageResetMs"].is_null());
+    let seller = candidate(T);
+    assert_eq!(seller["currentIssue"], "quota_blocked");
+    assert_eq!(seller["creditsUsedUp"], true);
+    let offline = candidate(T + DAY_MS);
+    assert_eq!(offline["currentIssue"], "share_offline");
+    assert!(offline.get("creditsUsedUp").is_none());
+    q.blocked_reason = None;
+    assert!(item(&q, true).get("creditsUsedUp").is_none());
+    assert!(candidate(T).get("creditsUsedUp").is_none());
+
+    // Only the bound provider observed the refusal at this timestamp.
+    c.execute(
+        "UPDATE shares SET app_providers_json=?1 WHERE share_id=?2",
+        params![providers.to_string(), SHARE],
+    )
+    .unwrap();
+    let bound = item(&crate::account_credits::sample(T).quota.unwrap(), false);
+    assert_eq!(bound["creditsUsedUp"], true);
+    assert_eq!(bound["outageResetMs"], reset);
+}
+
+#[test]
+fn spent_credits_open_an_account_outage_on_a_listed_share() {
+    let (c, _) = market();
+    let mut apps = crate::account_credits::spent(T);
+    let quota = apps.codex.as_mut().unwrap().quota.as_mut().unwrap();
+    // A pack's ordinary end must never masquerade as a reset.
+    quota.blocked_until = None;
+    quota.tiers.remove(0);
+    quota.tiers[0].label = "30d".into();
+    quota.tiers[0].resets_at = Some(time(T + HOUR_MS).unwrap());
+    c.execute(
+        "UPDATE shares SET app_runtimes_json=?1 WHERE share_id=?2",
+        params![serde_json::to_string(&apps).unwrap(), SHARE],
+    )
+    .unwrap();
+    outage::evaluate(&c, SHARE, T + 1).unwrap();
+    assert_eq!(
+        outage::current(&c, SHARE).unwrap().unwrap().1,
+        "quota_blocked"
+    );
+    let account = limits::account_limit_tx(&c, SHARE, T + 1).unwrap().unwrap();
+    assert!(account.interrupted);
+    assert_eq!(account.reset, None);
+}
+
 /// The Client and the route are fine at `ts`.
 fn alive(c: &Connection, ts: i64) {
     c.execute(

@@ -12,7 +12,6 @@ import {
   boundProviderIdForApp,
   isApiProviderRuntime,
   mergeStandaloneOAuthRuntime,
-  modelHealthTitle,
   modelHealthTone,
   providerActualModelNames,
   providerApiEndpoint,
@@ -121,9 +120,12 @@ function shareProviderStatusView({
   const entries = PROVIDER_APPS.flatMap(({ key: app }) => {
     const provider = providers[app];
     if (!provider) return [];
+    const source = sources?.[app] || share;
     return [
       {
         app,
+        source,
+        tone: source && modelHealthTone(source, undefined, locale, provider),
         runtime: mergeStandaloneOAuthRuntime(
           providerRuntime(provider),
           sources?.[app]?.appRuntimes || appRuntimes,
@@ -134,10 +136,9 @@ function shareProviderStatusView({
   });
   const primary = entries[0];
   if (!primary) return null;
-  const { runtime } = primary;
+  const { runtime, source } = primary;
   const now = Date.now();
   const quotaStatusLine = providerQuotaStatusLine(runtime, locale, now);
-  const source = sources?.[primary.app] || share;
   const accountLine = providerStatusIdentity(runtime, source?.canViewAccountIdentity ?? source?.canManage === true);
   const modelsLine =
     entries
@@ -152,9 +153,11 @@ function shareProviderStatusView({
       .join(" · ") || "-";
   const isApiProvider = isApiProviderRuntime(runtime);
   const apiEndpoint = providerApiEndpoint(runtime);
-  const healthTone = share
-    ? modelHealthTone(share, undefined, locale)
-    : { className: "bg-slate-50 text-muted-foreground", label: "" };
+  const status = share?.liveModelHealthStatus || share?.modelHealthStatus;
+  const observed = entries.find(entry => entry.source === share && entry.app === status?.appType);
+  const healthTone = entries.find(({ tone }) => tone && "creditsUsedUp" in tone)?.tone
+    ?? (observed || primary).tone
+    ?? { className: "bg-slate-50 text-muted-foreground", label: "" };
   return {
     primaryLine: isApiProvider ? apiEndpoint : quotaStatusLine,
     showFullQuota: !isApiProvider && runtime?.providerType === "claude_oauth" && !!runtime.quota?.claudeLimitResets?.length,
@@ -165,7 +168,7 @@ function shareProviderStatusView({
       : providerQuotaDetails(runtime, locale, now),
     identityTitle: isApiProvider ? "-" : accountLine,
     modelsTitle: modelsLine,
-    panelTitle: share ? modelHealthTitle(share, undefined, locale) : undefined,
+    panelTitle: "title" in healthTone && typeof healthTone.title === "string" ? healthTone.title : undefined,
     primaryMonospace: isApiProvider,
     toneClassName: healthTone.className,
     healthLabel: "detailLabel" in healthTone && typeof healthTone.detailLabel === "string" ? healthTone.detailLabel : undefined,

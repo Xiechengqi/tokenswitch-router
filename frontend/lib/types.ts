@@ -1754,6 +1754,8 @@ export type BuddyCreditBoundary = {
 };
 
 export type ShareUpstreamProvider = {
+  quotaBlocked?: boolean;
+  health?: { healthy?: boolean; lastStatusCode?: number; lastRequestAtMs?: number };
   providerName?: string;
   kind?: string;
   app?: string;
@@ -1830,6 +1832,8 @@ export type ShareUpstreamProvider = {
 };
 
 export type ShareAppProvider = {
+  quotaBlocked?: boolean;
+  health?: ShareUpstreamProvider["health"];
   geminiIngress?: { profileId: string; driverId: string };
   providerIdentity?: PublicProviderIdentity & { revision: number };
   id: string;

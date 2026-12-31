@@ -393,7 +393,14 @@ pub(crate) fn current_status(
     now: DateTime<Utc>,
 ) -> Result<ShareModelHealthStatus, AppError> {
     let status = slot_status(conn, share_id, support, runtimes, bindings, now)?;
-    apply_request_warmup(conn, share_id, status, now.timestamp())
+    let mut status = apply_request_warmup(conn, share_id, status, now.timestamp())?;
+    if limited(&status)
+        && let Some(app) = status.app_type.as_deref()
+        && runtime_provider_for_app(runtimes, app).and_then(|r| r.quota_blocked) == Some(true)
+    {
+        status.reason_code = "quota_blocked".into();
+    }
+    Ok(status)
 }
 
 fn apply_request_warmup(

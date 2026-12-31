@@ -8,6 +8,8 @@ import {
   clientTunnelDisplayUrl,
   formatCompactQuotaTier,
   formatUnobservedQuotaTier,
+  modelHealthTitle,
+  modelHealthTone,
   providerAccountIdentity,
   providerAccountLevel,
   providerAccountTierLabel,
@@ -23,8 +25,64 @@ import {
   utilizationPercentForDisplay,
   buddyOfficialUsageText,
 } from "@/components/dashboard/share-dashboard-utils";
-import type { ShareUpstreamProvider } from "@/lib/types";
-import type { ShareRequestLog } from "@/lib/types";
+import type { ShareRequestLog, ShareUpstreamProvider, ShareView } from "@/lib/types";
+import { formatDateTime } from "@/lib/utils";
+
+test("credit refusals replace the upstream text in the panel, with only a future reset", (t) => {
+  const now = Date.parse("2026-12-31T12:13:00Z");
+  t.mock.method(Date, "now", () => now);
+  const blockedUntil = "2027-01-01T00:00:00+08:00";
+  const runtime = { quotaBlocked: true, quota: { blockedReason: "credits_used_up", blockedUntil } };
+  const share = {
+    appType: "codex", appRuntimes: { codex: runtime },
+    modelHealth: { codex: [{ status: "failed", statusCode: 429, checkedAt: now / 1000,
+      errorMessage: "CodeBuddy upstream error 14018", recentResults: ["failed", "failed", "failed"] }] },
+  } as unknown as ShareView;
+  for (const locale of ["zh-CN", "en"] as const) {
+    const zh = locale === "zh-CN";
+    const time = formatDateTime(blockedUntil, locale);
+    const label = zh ? "额度用完" : "Credits used up";
+    const known = zh ? `账号的额度用完了，${time} 重置。提前补充额度会自动恢复。`
+      : `This account has no credits left. They reset at ${time}. It recovers on its own if credits are added sooner.`;
+    const unknown = zh ? "账号的额度用完了，补充额度后会自动恢复。"
+      : "This account has no credits left. It recovers on its own once credits are added.";
+    runtime.quota.blockedUntil = blockedUntil;
+    for (const key of [undefined, "codex"] as const) {
+      const tone = modelHealthTone(share, key, locale);
+      assert.equal(tone.label, label);
+      assert.match(tone.className, /amber/);
+      assert.equal("detailLabel" in tone && tone.detailLabel, `${label}\n${known}`);
+      assert.equal(modelHealthTitle(share, key, locale), known);
+    }
+    for (const until of ["", "invalid", "2026-12-31T01:00:00Z"]) {
+      runtime.quota.blockedUntil = until;
+      assert.equal(modelHealthTitle(share, "codex", locale), unknown);
+    }
+  }
+  assert.doesNotMatch(modelHealthTitle(share, "claude", "zh-CN"), /额度用完/);
+  runtime.quotaBlocked = false;
+  assert.equal(modelHealthTone(share, "codex", "zh-CN").label, "上游限流");
+  assert.equal(modelHealthTone(share, "codex", "en").label, "Rate Limited");
+});
+
+test("current health reads credits from the bound provider only", () => {
+  const now = Math.floor(Date.now() / 1000);
+  const provider = { id: "p", app: "codex", name: "test", quotaBlocked: true, quota: { blockedReason: "credits_used_up" } };
+  const share = { appType: "codex", bindings: { codex: "p" }, appProviders: { codex: [provider] },
+    liveModelHealthStatus: { appType: "codex", reasonCode: "quota_blocked", statusCode: 429,
+      checkedAt: now, staleAt: now + 3900, state: "unavailable" },
+  } as unknown as ShareView;
+  assert.equal(shareAppProviderRuntime(provider).quotaBlocked, true);
+  const tone = modelHealthTone(share, undefined, "zh-CN");
+  assert.equal(tone.label, "额度用完");
+  assert.equal(modelHealthTitle(share, undefined, "en"), "This account has no credits left. It recovers on its own once credits are added.");
+  for (const app of ["codex", "claude"]) {
+    const other = modelHealthTone(share, undefined, "zh-CN", { app, name: "test", id: "other" });
+    assert.doesNotMatch(other.label, /额度/);
+  }
+  provider.id = "other";
+  assert.notEqual(modelHealthTone(share, undefined, "zh-CN").label, "额度用完");
+});
 
 test("Client console preserves only an explicit HTTP localhost ticket on the Router port", () => {
   const target = "http://nodeabc.localhost:18780/";

@@ -347,9 +347,18 @@ export function outageMessage(kind: string, p: Record<string, unknown>, w: Words
 }
 
 /** Why the Share cannot be used or sold. The server's word for it is stable. */
-export function shareReason(reason: string | null | undefined, w: Words, reset?: string) {
+export function shareReason(
+  reason: string | null | undefined, w: Words, reset?: string, creditsUsedUp = false,
+  audience: "buyer" | "seller" = "buyer",
+) {
   switch (reason) {
     case "quota_blocked":
+      if (creditsUsedUp && !reset && audience === "seller") {
+        return w("账号的额度用完了，补充额度后会自动恢复", "The account has no credits left. It recovers on its own once credits are added");
+      }
+      if (creditsUsedUp) return reset
+        ? w(`账号的额度用完了，${reset} 重置`, `The account has no credits left. They reset at ${reset}`)
+        : w("账号的额度用完了，暂时不能买", "The account has no credits left, so this cannot be bought right now");
       return reset
         ? w(`账号的官方限额用完，${reset} 重置`, `The account has reached its official limit. It resets at ${reset}`)
         : w("账号的官方限额用完，等上游重置", "The account has reached its official limit. Wait for it to reset");
