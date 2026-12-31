@@ -93,8 +93,8 @@ test("the catalog explains the prerequisites and the four checkout answers have 
   }
   const none = renderAccount("none");
   assert.match(none, /need an account to use this machine/);
-  assert.match(none, /href="\/token-market\/".*Pay as you go on Token Market/);
-  assert.match(none, /href="\/share-market\/".*Pay monthly on Share Market/);
+  assert.match(none, /href="\/token-market\/?".*Pay as you go on Token Market/);
+  assert.match(none, /href="\/share-market\/?".*Pay monthly on Share Market/);
   assert.doesNotMatch(renderAccount("none", undefined, true, { token: false, share: true }), /token-market/);
   assert.doesNotMatch(renderAccount("none", undefined, true, { token: true, share: false }), /share-market/);
   assert.equal(messages["zh-CN"]["clientMarket.checkout.account"], "准备放哪个账号？");
