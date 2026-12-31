@@ -57,7 +57,7 @@ async function check(page, path, js) {
   assert.deepEqual(await attrs('meta[property="og:title"]'), [title]);
   assert.deepEqual(await attrs('meta[property="og:description"]'), [description]);
   assert.deepEqual(await attrs('meta[name="robots"]'), []);
-  assert.deepEqual(await page.locator("h1").allTextContents(), [path === "/login/" ? "Sign in to TokenSwitch" : name]);
+  assert.deepEqual(await page.locator("h1").allInnerTexts(), [path === "/login/" ? "Sign in to TokenSwitch" : name]);
   const dimensions = await page.locator("h1").boundingBox();
   assert.ok(dimensions?.height > 10 && dimensions.width > 10, path + JSON.stringify(dimensions));
   assert.ok((await page.locator("body").innerText()).includes(description));
