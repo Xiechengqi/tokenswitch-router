@@ -121,6 +121,7 @@ fn credit_uses_thirty_utc_settlement_days_net_of_refunds_and_shortfalls() {
     let a = run(&c, &t, 100_000).unwrap();
     atomic(&c, |c| settle_tx(c, &a.order, complete(100_000), T + 1)).unwrap();
     let credit = |day: i64| credit_tx(&c, "b", T + day * demand::DAY_MS).unwrap();
+    assert_eq!(credit(0), 2 * USD);
     assert_eq!(credit(29), 2 * USD);
     assert_eq!(credit(30), USD);
     assert_eq!(credit(31), USD);
@@ -132,24 +133,44 @@ fn credit_uses_thirty_utc_settlement_days_net_of_refunds_and_shortfalls() {
     assert_eq!(credit(0), USD);
     let b = run(&c, &t, 100_000).unwrap();
     atomic(&c, |c| settle_tx(c, &b.order, complete(100_000), T + 3)).unwrap();
+    assert_eq!(credit(0), 2 * USD);
     let d = run(&c, &t, 100_000).unwrap();
     atomic(&c, |c| settle_tx(c, &d.order, complete(100_000), T + 4)).unwrap();
-    // Paid $3 minus $1 short, excluding the refunded $2.
-    assert_eq!(credit(0), 2 * USD);
+    // The $1 shortfall costs $10 of credit against $3 paid after refunds.
+    assert_eq!(credit(0), 0);
+    assert_eq!(credit(29), 0);
+    assert_eq!(credit(30), USD);
     assert_eq!(credit(31), USD);
+}
+
+#[test]
+fn credit_deducts_ten_times_the_shortfall_from_actual_payments() {
+    let c = memory(5_000);
+    let t = priced(&c, 5_050);
+    let a = run(&c, &t, 100_000).unwrap();
+    atomic(&c, |c| settle_tx(c, &a.order, complete(100_000), T + 1)).unwrap();
+    let (due, paid, _) = billed(&c, &a.order);
+    assert_eq!((paid, due - paid), (50 * USD, 50 * CENT));
+    assert_eq!(credit_tx(&c, "b", T + 1).unwrap(), 45 * USD);
 }
 
 #[test]
 fn credit_offsets_totals_larger_than_sqlite_integers() {
     let c = memory(100);
     let day = T / demand::DAY_MS;
-    for (model, short) in [("a", i64::MAX - 2 * USD), ("b", i64::MAX)] {
+    let large = i64::MAX / 10;
+    for (model, paid, short, expected) in [
+        ("a", 10 * large, 0, 10 * large),
+        ("b", 10 * large, 0, i64::MAX),
+        ("c", 2 * USD, 2 * large, 2 * USD),
+        ("d", i64::MAX, i64::MAX, 0),
+    ] {
         c.execute(
             "INSERT INTO token_market_daily VALUES('buyer','b','',?1,?2,?2,1,1,1,0,0,NULL,0,0,?3,?4,0,0,0,0)",
-            params![model, day, short, i64::MAX],
+            params![model, day, short, paid],
         ).unwrap();
+        assert_eq!(credit_tx(&c, "b", T).unwrap(), expected, "{model}");
     }
-    assert_eq!(credit_tx(&c, "b", T).unwrap(), 2 * USD);
 }
 
 #[test]
@@ -239,7 +260,7 @@ fn repeated_small_topups_exhaust_credit_then_require_the_smaller_of_price_and_on
             .unwrap();
         }
         let result = run(&c, &t, 120_000);
-        if i >= 3 {
+        if i > 0 {
             assert!(matches!(result, Err(AppError::Coded {
                 status: axum::http::StatusCode::PAYMENT_REQUIRED, code: "token_market_balance_low", details, ..
             }) if details["availableUnits"] == 11 * CENT && details["neededUnits"] == 48 * CENT));
@@ -250,7 +271,7 @@ fn repeated_small_topups_exhaust_credit_then_require_the_smaller_of_price_and_on
         let (due, paid, _) = billed(&c, &a.order);
         short += due - paid;
     }
-    assert_eq!(short, 111 * CENT);
+    assert_eq!(short, 37 * CENT);
     assert!(short <= USD + 48 * CENT);
     assert_eq!(credit_tx(&c, "b", T).unwrap(), 0);
     wallet::credit_verified_topup_tx(&c, "b", "exact", 37, "proof", &time(T).unwrap()).unwrap();
@@ -266,6 +287,53 @@ fn repeated_small_topups_exhaust_credit_then_require_the_smaller_of_price_and_on
     );
     wallet::credit_verified_topup_tx(&c, "b", "full", 52, "proof", &time(T).unwrap()).unwrap();
     run(&c, &expensive, 120_000).unwrap();
+}
+
+#[test]
+fn refilling_to_one_dollar_between_bursts_does_not_repeat_the_shortfall() {
+    let c = memory(100);
+    let t = priced(&c, 40);
+    let bounds = request_bounds(Some(60_000));
+    let maximum = t.units(&bounds.estimate(bounds.output_cap), 0).unwrap().0;
+    let balance = || wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units;
+    let mut short = 0;
+    for round in 1..=4 {
+        if round > 1 {
+            wallet::credit_verified_topup_tx(
+                &c,
+                "b",
+                &format!("refill-{round}"),
+                (USD - balance()) / CENT,
+                "proof",
+                &time(T).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(balance(), USD);
+        let mut orders = Vec::new();
+        loop {
+            match start_bounded(&c, "web", &t, &[offer("p", "a")], T, bounds) {
+                Ok(a) => orders.push(a.order),
+                Err(AppError::Coded {
+                    status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    code: "token_market_balance_busy",
+                    ..
+                }) => break,
+                Err(e) => panic!("round {round}: {e:?}"),
+            }
+        }
+        assert!(!orders.is_empty(), "round {round}");
+        for id in orders {
+            atomic(&c, |c| settle_tx(c, &id, complete(60_000), T + 1)).unwrap();
+            assert_eq!(reason(&c, &id).0, "success");
+            let (due, paid, _) = billed(&c, &id);
+            assert_eq!(due, 24 * CENT);
+            short += due - paid;
+        }
+        // Seven $0.24 orders in round one. Later rounds must add nothing.
+        assert_eq!(short, 68 * CENT, "after round {round}");
+    }
+    assert!(short <= USD + maximum);
 }
 
 #[test]

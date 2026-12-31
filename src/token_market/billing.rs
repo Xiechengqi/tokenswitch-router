@@ -11,6 +11,8 @@ use pricing::Terms;
 pub(super) const MINIMUM: i64 = 10 * crate::market_common::MONEY_UNITS_PER_MINOR;
 pub(super) const BALANCE_BUSY: &str = "token_market_balance_busy";
 const DOLLAR: i64 = 10 * MINIMUM;
+// At 1:1, spending each small top-up restores enough credit to keep running up shortfalls.
+const SHORTFALL_CREDIT_MULTIPLIER: i128 = 10;
 pub(crate) const MATURITY_MS: i64 = 7 * 86_400_000;
 /// Per-buyer cap on unresolved claims.
 pub(super) const OPEN_CLAIMS: i64 = 5;
@@ -133,7 +135,7 @@ pub(super) fn credit_tx(c: &Connection, buyer: &str, now: i64) -> Result<i64> {
     }
     Ok(gross
         .max(i128::from(DOLLAR))
-        .saturating_sub(short)
+        .saturating_sub(short.saturating_mul(SHORTFALL_CREDIT_MULTIPLIER))
         .clamp(0, i128::from(i64::MAX)) as i64)
 }
 
