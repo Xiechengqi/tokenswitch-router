@@ -1082,7 +1082,21 @@ export type TelegramBindLink = {
 
 export type AccountUsagePeriod = "24h" | "7d" | "30d";
 
-export type UsageTokenTotals = {
+// Older routers return just the token columns.
+export type UsageValue = {
+  requests?: number;
+  usdMicros?: string | null;
+  unpriced?: boolean;
+};
+
+type UsageAmounts = {
+  inputUsdMicros?: string | null;
+  outputUsdMicros?: string | null;
+  cacheReadUsdMicros?: string | null;
+  cacheWriteUsdMicros?: string | null;
+};
+
+export type UsageTokenTotals = UsageValue & {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -1094,7 +1108,7 @@ export type UsageModelRow = UsageTokenTotals & {
   model: string;
 };
 
-export type UsageDailyBucket = UsageTokenTotals & {
+export type UsageDailyBucket = UsageTokenTotals & UsageAmounts & {
   date: string;
 };
 
@@ -1104,15 +1118,22 @@ export type UsageCallerRow = UsageTokenTotals & {
 };
 
 export type UsageShareRow = UsageTokenTotals & {
+  subdomain?: string;
   shareId: string;
   shareName?: string;
   models?: UsageModelRow[];
 };
 
-export type AccountUsageResponse = UsageTokenTotals & {
+export type UsageSummary = UsageTokenTotals & UsageAmounts & {
   period: AccountUsagePeriod | string;
   bucketGranularity?: "hour" | "day" | string;
   days: number;
+  emptyRequests?: number;
+  unpricedModels?: string[];
+};
+
+export type AccountUsageResponse = UsageSummary & {
+  tokenMarket?: UsageValue & { totalTokens: number; paidUsdMicros: string };
   models: UsageModelRow[];
   daily: UsageDailyBucket[];
   byShare?: UsageShareRow[];
@@ -1132,10 +1153,7 @@ export type ProviderInstallationUsage = UsageTokenTotals & {
   shares: ProviderShareUsage[];
 };
 
-export type ProviderUsageResponse = UsageTokenTotals & {
-  period: AccountUsagePeriod | string;
-  bucketGranularity?: "hour" | "day" | string;
-  days: number;
+export type ProviderUsageResponse = UsageSummary & {
   installations: ProviderInstallationUsage[];
   /** Absent from routers older than the provider trend. */
   daily?: UsageDailyBucket[];

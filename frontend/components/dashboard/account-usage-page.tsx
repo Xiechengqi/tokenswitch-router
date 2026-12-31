@@ -4,11 +4,14 @@ import * as React from "react";
 import { useSearchParams } from "next/navigation";
 import { BarChart3, Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
-import { SegmentedControl } from "@/components/common/segmented-control";
 import { AccountInlineLoading, AccountSectionError, AccountSectionHeader } from "@/components/dashboard/account-section";
 import {
   UsageModelTable,
-  UsagePeriodChips,
+  FailedUsage,
+  USAGE_PERIODS,
+  UsageChips,
+  UsageSourceTable,
+  usageHeading,
   UsageTokenMixBar,
   UsageTotalsStrip,
   UsageTrendChart,
@@ -43,10 +46,10 @@ export function AccountUsagePage() {
     [period, view],
   );
   const usage = useCachedResource(key, fetcher);
-  const lastShown = React.useRef<{ view: AccountUsageView; data: AccountUsageResponse | ProviderUsageResponse } | null>(null);
-  if (usage.data) lastShown.current = { view, data: usage.data };
+  const lastShown = React.useRef<{ actor: string; view: AccountUsageView; data: AccountUsageResponse | ProviderUsageResponse } | null>(null);
+  if (usage.data) lastShown.current = { actor, view, data: usage.data };
   // Another period's numbers stand in only while this one loads, never after it failed.
-  const shown = usage.data ?? (!usage.error && lastShown.current?.view === view ? lastShown.current.data : undefined);
+  const shown = usage.data ?? (!usage.error && lastShown.current?.actor === actor && lastShown.current.view === view ? lastShown.current.data : undefined);
   const stale = !usage.data && !!shown;
 
   const setView = (next: AccountUsageView) => {
@@ -68,19 +71,13 @@ export function AccountUsagePage() {
                 {t("account.usage.refreshing")}
               </span>
             ) : null}
-            <UsagePeriodChips period={period} onChange={setPeriod} t={t} />
+            <UsageChips options={USAGE_PERIODS} value={period} onChange={setPeriod}
+              label={t("account.usage.periodLabel")} text={(item) => t(`account.usage.period.${item}`)} />
           </>
         )}
       />
-      <SegmentedControl
-        value={view}
-        onChange={setView}
-        ariaLabel={t("account.usage.view")}
-        size="md"
-        className="w-full max-w-sm"
-        fullWidth
-        items={ACCOUNT_USAGE_VIEWS.map((id) => ({ id, label: t(`account.usage.view.${id}`) }))}
-      />
+      <UsageChips options={ACCOUNT_USAGE_VIEWS} value={view} onChange={setView}
+        label={t("account.usage.view")} text={(item) => t(`account.usage.view.${item}`)} />
 
       {usage.error && !usage.refreshing ? (
         <AccountSectionError
@@ -93,47 +90,26 @@ export function AccountUsagePage() {
         <div className={cn("grid min-w-0 gap-6 transition-opacity", stale && "opacity-60")} aria-busy={stale}>
           <UsageTotalsStrip totals={shown} t={t} />
           <UsageTokenMixBar totals={shown} t={t} />
-          {"installations" in shown ? <ProviderUsageView usage={shown} /> : <ConsumerUsageView usage={shown} />}
+          <UsageTrendChart usage={shown} t={t} />
+          {"installations" in shown ? (
+            <>
+              <ProviderUsageInstallations installations={shown.installations} />
+              <FailedUsage count={shown.emptyRequests} t={t} />
+            </>
+          ) : (
+            <>
+              <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="usage-models">
+                <h3 id="usage-models" className={usageHeading}>{t("account.usage.models")}</h3>
+                <UsageModelTable models={shown.models} emptyRequests={shown.emptyRequests} t={t} />
+              </section>
+              <UsageSourceTable usage={shown} t={t} />
+            </>
+          )}
         </div>
       ) : !usage.error || usage.refreshing ? <AccountInlineLoading label={t("account.usage.loading")} /> : null}
 
       {view === "consumer" ? <AccountModerationEvents /> : null}
       {view === "consumer" ? <UsageCardSettings /> : null}
     </div>
-  );
-}
-
-function ConsumerUsageView({ usage }: { usage: AccountUsageResponse }) {
-  const { t } = useLocaleText();
-  const models = React.useMemo(
-    () => [...(usage.models || [])].sort((a, b) => b.totalTokens - a.totalTokens),
-    [usage.models],
-  );
-  return (
-    <>
-      <section className="grid gap-2">
-        <h3 className="text-sm font-semibold text-foreground">{t("account.consumerUsage.trend")}</h3>
-        <UsageTrendChart daily={usage.daily || []} label={t("account.consumerUsage.trend")} t={t} />
-      </section>
-      <section className="grid gap-2">
-        <h3 className="text-sm font-semibold text-foreground">{t("account.usage.models")}</h3>
-        <UsageModelTable models={models} t={t} />
-      </section>
-    </>
-  );
-}
-
-function ProviderUsageView({ usage }: { usage: ProviderUsageResponse }) {
-  const { t } = useLocaleText();
-  return (
-    <>
-      {usage.daily?.length ? (
-        <section className="grid gap-2">
-          <h3 className="text-sm font-semibold text-foreground">{t("account.consumerUsage.trend")}</h3>
-          <UsageTrendChart daily={usage.daily} label={t("account.consumerUsage.trend")} t={t} />
-        </section>
-      ) : null}
-      <ProviderUsageInstallations installations={usage.installations} />
-    </>
   );
 }

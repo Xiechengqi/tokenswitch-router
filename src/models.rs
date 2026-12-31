@@ -2925,15 +2925,73 @@ pub struct UsageDailyBucket {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UsageShareRow {
-    pub share_id: String,
-    pub share_name: String,
+pub struct UsageValue {
+    pub requests: u64,
+    pub usd_micros: Option<String>,
+    pub unpriced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageAmounts {
+    pub input_usd_micros: Option<String>,
+    pub output_usd_micros: Option<String>,
+    pub cache_read_usd_micros: Option<String>,
+    pub cache_write_usd_micros: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenMarketUsage {
+    pub total_tokens: u64,
+    pub paid_usd_micros: String,
+    #[serde(flatten)]
+    pub value: UsageValue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsageModel {
+    pub model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub total_tokens: u64,
-    pub models: Vec<UsageModelRow>,
+    #[serde(flatten)]
+    pub value: UsageValue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsageBucket {
+    pub date: String,
+    #[serde(flatten)]
+    pub amounts: UsageAmounts,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageShareRow {
+    pub share_id: String,
+    pub share_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subdomain: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
+    pub models: Vec<AccountUsageModel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2947,8 +3005,16 @@ pub struct AccountUsageResponse {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub total_tokens: u64,
-    pub models: Vec<UsageModelRow>,
-    pub daily: Vec<UsageDailyBucket>,
+    #[serde(flatten)]
+    pub value: UsageValue,
+    pub models: Vec<AccountUsageModel>,
+    #[serde(flatten)]
+    pub amounts: UsageAmounts,
+    pub empty_requests: u64,
+    pub unpriced_models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_market: Option<TokenMarketUsage>,
+    pub daily: Vec<AccountUsageBucket>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_share: Vec<UsageShareRow>,
 }
@@ -2964,6 +3030,8 @@ pub struct UsageCallerRow {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2978,7 +3046,9 @@ pub struct ProviderShareUsage {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub total_tokens: u64,
-    pub models: Vec<UsageModelRow>,
+    #[serde(flatten)]
+    pub value: UsageValue,
+    pub models: Vec<AccountUsageModel>,
     pub callers: Vec<UsageCallerRow>,
 }
 
@@ -2992,6 +3062,8 @@ pub struct ProviderInstallationUsage {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
     pub shares: Vec<ProviderShareUsage>,
 }
 
@@ -3006,9 +3078,30 @@ pub struct ProviderUsageResponse {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
+    #[serde(flatten)]
+    pub amounts: UsageAmounts,
+    pub empty_requests: u64,
+    pub unpriced_models: Vec<String>,
     pub installations: Vec<ProviderInstallationUsage>,
     /// Totals per bucket of the period, like the consumer view's trend.
     #[serde(default)]
+    pub daily: Vec<AccountUsageBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicUsageResponse {
+    pub period: String,
+    pub bucket_granularity: String,
+    pub days: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub total_tokens: u64,
+    pub models: Vec<UsageModelRow>,
     pub daily: Vec<UsageDailyBucket>,
 }
 

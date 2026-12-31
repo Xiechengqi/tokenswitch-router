@@ -379,15 +379,17 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 ### 账户用量（Provider / Consumer）
 
-账户页提供双视角用量（只计 model + token，不算 cost）：
+`/account/usage/` 按登录邮箱展示近 24 小时、7 天或 30 天的用量。小时标签用浏览器本地时间，日桶按 UTC 日计。
 
-- **Provider**：`owner_email` 下多 installation / share 的被消耗量 → `GET /v1/me/usage/provider`。Share 有地址时返回 `subdomain`。调用方的可选字段 `kind` 标识 Token 市场（`tokenMarket`）或卖家本人（`owner`），其他调用方省略该字段。
-- **Consumer**：`user_email` 跨 share 的调用量 → `GET /v1/me/usage/consumer`
-- **用量卡片设置**：`GET/PATCH /v1/me/usage-card`；公开统计默认开启，卡片身份直接使用账号邮箱，公开 URL 使用稳定的用户 UUID
+- **我使用的**走 `GET /v1/me/usage/consumer`。按邮箱读 `share_request_logs`，排除健康检查、重复的 Gateway 观测和请求 ID 命中 Token 市场尝试或订单的日志。用登录邮箱对应的用户 ID 读 `token_market_orders.buyer`，每个已结算订单按 `started_ms` 计一次。先取合同 `decision_json` 的 `usage`，缺失再取 `usage_json`。中断但有用量也算。订单按合同 `terms_json` 的 `tier` 估值，JSON 无效或档位缺失时用标准档。来源分为 `byShare` 和可选的 `tokenMarket`。后者的实付 `paidUsdMicros` 由累计的 `paid_units` 按钱包单位换算，不含已退款订单。退款订单仍计入用量和估值。
+- **我提供的**走 `GET /v1/me/usage/provider`。按 `shares.owner_email` 找安装实例和 Share。按请求 ID 和 Share 匹配 Gateway 观测，观测没用量时用日志补齐，其他日志各计一次。调用方的 `kind` 可为 `tokenMarket` 或 `owner`。Gateway 没有用户邮箱，不虚构调用方。
+- **估值**沿用[订阅用量](../share/subscription-usage.md#用量怎么算)的小时价格，按请求实际模型、供应商、档位和单次上下文折算。金额用微美元字符串。总额和趋势分别列输入、输出、缓存读和缓存写。部分缺价时 `usdMicros` 为下限，`unpriced` 为真，`unpricedModels` 列出缺价模型。全无价格时金额为 null，仍显示 Token。估值仅供参考，账单以平台余额记录为准。
+- **次数**中，`requests` 只数有用量的请求。`emptyRequests` 只数没有用量且 HTTP 状态码至少为 400 的请求。成功但没报用量的请求不算失败。
+- **查询**用时间和行号翻页，每页最多 512 行。页间释放主库锁，锁外定价和汇总。每个视角按邮箱、周期缓存 60 秒，最多 64 项，同一键只算一次。
+
+个人卡片的公开开关由 `GET/PATCH /v1/me/usage-card` 管理，默认开启。`GET /v1/public/embed/usage/:user_id` 每次先检查开关，使用稳定的用户 UUID，显示账号邮箱。全站 `GET /v1/public/embed/global.svg` 和 `GET /v1/public/usage/global` 共用 `usage_global`，按日志统计，已有市场尝试，不再加订单。公开接口默认 `24h`，SVG 默认浅色。公开数据使用独立结构，模型和时间桶只含原有 Token 统计，不含金额、实付、来源、请求数或缺价明细。没有个人 JSON 出口。
+
 - **Share 收藏**：`GET /v1/me/share-favorites`、`PUT/DELETE /v1/me/share-favorites/:share_id`；按会话邮箱存在 `user_share_favorites`（迁移 176），每个账户最多 500 个，已删除的 Share 读取时跳过。首页 Share 卡片星标和「收藏」范围页签使用它
-- **公开 SVG**：`GET /v1/public/embed/global.svg`（全站）、`GET /v1/public/embed/usage/:user_id`（可关闭的个人卡片）；默认 `24h`、浅色主题
-- **公开 JSON**：`GET /v1/public/usage/global`（全站，与上面那张 SVG 同一份 `usage_global` 数据）；默认 `24h`，默认返回全部模型行，`?models=N` 才截断。没有对应的个人 JSON —— 逐用户数据只经 SVG 出口，受用量卡片开关约束
-- 数据来自现有 `share_request_logs` / Gateway-only `capacity_request_observations` 短窗口聚合（24h / 7d / 30d）；migration 21 只把能关联已知 Share 且具备用户身份的旧 observation 最小化迁入 `share_request_logs`，原 `market_request_logs` 与 archive 已物理删除
 
 ### 已知限制
 

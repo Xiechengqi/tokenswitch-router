@@ -1104,6 +1104,7 @@ pub struct AppStore {
     request_health: Arc<request_health::RequestHealthCache>,
     /// Use of each upstream subscription over the last 7 and 30 days.
     pub(crate) subscription_usage: Arc<crate::subscription_usage::Book>,
+    pub(crate) account_usage: Arc<crate::usage_account::Cache>,
 }
 
 type RequestedModelBlockSnapshot = HashMap<String, HashMap<String, HashSet<String>>>;
@@ -1980,6 +1981,7 @@ impl AppStore {
             requested_model_blocks: Arc::new(StdRwLock::new(Arc::new(requested_model_blocks))),
             request_health: Arc::default(),
             subscription_usage: Arc::default(),
+            account_usage: Arc::default(),
         })
     }
 
@@ -2277,6 +2279,7 @@ impl AppStore {
             requested_model_blocks: Arc::new(StdRwLock::new(Arc::new(HashMap::new()))),
             request_health: Arc::default(),
             subscription_usage: Arc::default(),
+            account_usage: Arc::default(),
         })
     }
 
@@ -10700,8 +10703,7 @@ impl AppStore {
                     SELECT sr.share_id AS share_id,coalesce(sr.price_supplier,'') AS supplier,
                            (sr.created_at / {ROLLUP_BUCKET_SECONDS}) * {ROLLUP_BUCKET_SECONDS} AS bucket_start,
                            lower(COALESCE(NULLIF(trim(sr.actual_model), ''), NULLIF(trim(sr.model), ''), '')) AS model_key,
-                           CASE lower(COALESCE(NULLIF(trim(sr.effective_service_tier), ''),
-                                               NULLIF(trim(sr.client_service_tier), ''), 'standard'))
+                           CASE {tier_sr}
                                 WHEN 'priority' THEN 'priority'
                                 WHEN 'fast'     THEN 'priority'
                                 WHEN 'flex'     THEN 'flex'
@@ -10732,7 +10734,8 @@ impl AppStore {
                     COUNT(*), ?{computed_at}
                FROM entries e{thresholds_join}
               GROUP BY e.share_id, e.bucket_start, e.model_key, e.service_tier, context_tier",
-            computed_at = values.len()
+            computed_at = values.len(),
+            tier_sr = crate::model_pricing::service_tier_sql!("sr"),
         );
 
         let tx = conn
@@ -25376,8 +25379,7 @@ fn price_share_email_usage(
                 cache_read_tokens, cache_write_tokens,write_short,write_long,supplier,app FROM (
            SELECT lower(trim(ml.user_email)) AS email,
                   lower(COALESCE(NULLIF(trim(sl.actual_model), ''), NULLIF(trim(sl.model), ''), '')) AS model_key,
-                  lower(COALESCE(NULLIF(trim(sl.effective_service_tier), ''),
-                                 NULLIF(trim(sl.client_service_tier), ''), 'standard')) AS tier_raw,
+                  {tier_sl} AS tier_raw,
                   CASE WHEN ({capacity_total}) > 0 OR sl.request_id IS NULL
                        THEN {capacity_input} ELSE COALESCE(sl.input_tokens, 0) END AS input_tokens,
                   CASE WHEN ({capacity_total}) > 0 OR sl.request_id IS NULL
@@ -25399,8 +25401,7 @@ fn price_share_email_usage(
            UNION ALL
            SELECT lower(trim(sr.user_email)) AS email,
                   lower(COALESCE(NULLIF(trim(sr.actual_model), ''), NULLIF(trim(sr.model), ''), '')) AS model_key,
-                  lower(COALESCE(NULLIF(trim(sr.effective_service_tier), ''),
-                                 NULLIF(trim(sr.client_service_tier), ''), 'standard')) AS tier_raw,
+                  {tier_sr} AS tier_raw,
                   COALESCE(sr.input_tokens, 0) AS input_tokens,
                   COALESCE(sr.output_tokens, 0) AS output_tokens,
                   COALESCE(sr.cache_read_tokens, 0) AS cache_read_tokens,
@@ -25414,7 +25415,9 @@ fn price_share_email_usage(
                    WHERE ml.request_id = sr.request_id
                      AND COALESCE(ml.share_id, '') = sr.share_id
               )
-         )"
+         )",
+        tier_sl = crate::model_pricing::service_tier_sql!("sl"),
+        tier_sr = crate::model_pricing::service_tier_sql!("sr"),
     );
     let mut stmt = conn
         .prepare(&sql)
@@ -25527,11 +25530,10 @@ fn push_usage_breakdown_targets(
 /// The projection shared by both passes. `model_key` follows §6.1
 /// (`actual_model` first, `model` as the fallback) because the equivalent price
 /// has to describe what actually ran, not what the client asked for.
-const USAGE_BREAKDOWN_ENTRIES_SQL: &str = "
+const USAGE_BREAKDOWN_ENTRIES_SQL: &str = concat!("
        SELECT t.email AS email, coalesce(sr.price_supplier,'') AS supplier,
               lower(COALESCE(NULLIF(trim(sr.actual_model), ''), NULLIF(trim(sr.model), ''), '')) AS model_key,
-              lower(COALESCE(NULLIF(trim(sr.effective_service_tier), ''),
-                             NULLIF(trim(sr.client_service_tier), ''), 'standard')) AS tier_raw,
+              ", crate::model_pricing::service_tier_sql!("sr"), " AS tier_raw,
               lower(trim(COALESCE(sr.app_type, ''))) AS app_type,
               COALESCE(sr.input_tokens, 0) AS input_tokens,
               COALESCE(sr.output_tokens, 0) AS output_tokens,
@@ -25552,7 +25554,7 @@ const USAGE_BREAKDOWN_ENTRIES_SQL: &str = "
           AND sr.is_health_check = 0
           AND sr.user_email IS NOT NULL
           AND trim(sr.user_email) != ''
-";
+");
 
 /// Pass one: which models appear in these windows at all.
 fn query_share_user_model_keys(

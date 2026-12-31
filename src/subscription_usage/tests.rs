@@ -571,3 +571,122 @@ async fn complete_days_are_kept_one_by_one_at_the_same_prices() {
     assert_eq!(of(1).0 + 2 * of(7).0, i128::from(month));
     let _ = std::fs::remove_file(&config.database.path);
 }
+
+#[tokio::test]
+async fn decided_tiers_override_requests_everywhere() {
+    let (store, _config) = fixture("usage-tier-matrix").await;
+    let now = Utc::now().timestamp();
+    let cases = [
+        ("priority", "", "server_disabled", "standard"),
+        ("priority", " ", "client_standard", "standard"),
+        ("priority", "", "model_unsupported", "standard"),
+        ("priority", "", "capability_unknown", "standard"),
+        (
+            "standard",
+            " PRIORITY ",
+            "server_forced_priority",
+            "priority",
+        ),
+        ("priority", "standard", "passthrough", "standard"),
+        ("priority", "", "", "priority"),
+        ("", "", " ", "standard"),
+    ];
+    let book = store.price_book("inst-1").await.unwrap();
+    let price = book.at("gpt-5", now).unwrap();
+    let execution = crate::model_price_catalog::execution_price(price).unwrap();
+    let mut expected = 0;
+    {
+        let c = store.conn.lock().await;
+        for (i, (client, effective, decision, want)) in cases.into_iter().enumerate() {
+            let mut l = log(&format!("tier-{i}"), now, "gpt-5", 1000);
+            l.client_service_tier = Some(client.into());
+            l.effective_service_tier = (!effective.is_empty()).then(|| effective.to_string());
+            l.service_tier_decision = (!decision.is_empty()).then(|| decision.to_string());
+            upsert_share_request_log_tx(&c, "inst-1", l).unwrap();
+            use crate::share_daily::breakdown::{USAGE_COLUMNS, amount, usage};
+            let (tier, tokens, _) = c
+                .query_row(
+                    &format!(
+                        "SELECT {USAGE_COLUMNS} FROM share_request_logs l WHERE request_id=?1"
+                    ),
+                    params![format!("tier-{i}")],
+                    usage,
+                )
+                .unwrap();
+            assert_eq!(tier.as_str(), want);
+            expected += amount(Some(&execution), tier, &tokens).unwrap() / 1_000_000;
+        }
+        // Exercise both UNION arms, including the old observation with a user identity.
+        c.execute_batch("CREATE TEMP VIEW capacity_request_observations AS
+            SELECT request_id,share_id,user_email,request_agent,datetime(created_at,'unixepoch') AS created_at,
+            input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens
+            FROM share_request_logs WHERE request_id='tier-0'").unwrap();
+    }
+    let emails = store.share_usage_by_email(SHARE, "7d").await.unwrap();
+    assert_eq!(emails.equivalent_usd_micros, Some(expected.to_string()));
+    assert_eq!(
+        i128::from(spent_by_breakdown(&store, 7, now).await),
+        expected
+    );
+    Worker::default().run_at(&store, 30, now).await.unwrap();
+    assert_eq!(i128::from(used(&card(&store).await)[0]), expected);
+    store.rebuild_share_listing_usage_rollup(31).await.unwrap();
+    let c = store.conn.lock().await;
+    let listed: i128 = c.prepare("SELECT service_tier,input_tokens,output_tokens FROM share_listing_usage_rollup WHERE share_id=?1").unwrap()
+        .query_map(params![SHARE], |r| {
+            let split = crate::model_pricing::TokenSplit {input: r.get(1)?,output:r.get(2)?,..Default::default()};
+            let tier = crate::model_pricing::ServiceTier::parse(&r.get::<_, String>(0)?).unwrap();
+            Ok(crate::model_pricing::price_usage(price, tier, &split, 1000).unwrap().total_micros)
+        }).unwrap().map(|r| r.unwrap()).sum();
+    assert_eq!(listed, expected);
+}
+
+#[tokio::test]
+async fn restart_repairs_retained_priority_hours_once() {
+    let (store, _config) = fixture("usage-repair-hours").await;
+    let now = hours::hour_of(Utc::now().timestamp());
+    let mut disabled = log("disabled", now - HOUR, "gpt-5", 1000);
+    disabled.client_service_tier = Some("priority".into());
+    disabled.service_tier_decision = Some("server_disabled".into());
+    let mut priority = log("fast", now - 2 * HOUR, "gpt-5", 1000);
+    priority.effective_service_tier = Some("priority".into());
+    let mut gone = priority.clone();
+    gone.request_id = "gone".into();
+    gone.created_at = now - 8 * DAY;
+    record(&store, [disabled, priority, gone]).await;
+    Worker::default().run_at(&store, 30, now).await.unwrap();
+    let expected = used(&card(&store).await);
+    forget_logs(&store, now - 7 * DAY).await;
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE share_usage_hours SET service_tier='priority' WHERE share_id=?1",
+            params![SHARE],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let mut worker = Worker::default();
+        worker.run_at(&store, 7, now).await.unwrap();
+        worker.run_at(&store, 7, now + 1).await.unwrap();
+        assert_eq!(used(&card(&store).await), expected);
+        let c = store.conn.lock().await;
+        let tiers = c
+            .prepare(
+                "SELECT service_tier FROM share_usage_hours WHERE share_id=?1 ORDER BY hour DESC",
+            )
+            .unwrap()
+            .query_map(params![SHARE], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<crate::db::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(tiers, ["standard", "priority", "priority"]);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM share_usage_dirty_hours", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}

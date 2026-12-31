@@ -13,7 +13,7 @@ const BATCH: usize = 64;
 /// Two spare days: a row never disappears while a window still needs it.
 const KEEP_DAYS: i64 = 32;
 
-pub(super) fn hour_of(unix: i64) -> i64 {
+pub(crate) fn hour_of(unix: i64) -> i64 {
     unix - unix.rem_euclid(HOUR)
 }
 
@@ -23,7 +23,7 @@ fn window_start(now: i64, days: i64) -> i64 {
 
 /// The price in force that hour. A model priced only later uses its first
 /// known price: a new model's early hours are worth something, not nothing.
-fn price_for<'a>(
+pub(crate) fn price_for<'a>(
     book: &'a PriceBook,
     supplier: Option<&str>,
     model: &str,
@@ -67,14 +67,14 @@ fn count_hour(
     }
     let mut groups = BTreeMap::<(String, String, String, &'static str), Tokens>::new();
     let mut logs = c.prepare(
-        "SELECT provider_id,
+        concat!("SELECT provider_id,
                 lower(COALESCE(NULLIF(trim(actual_model),''),NULLIF(trim(model),''),'')),
-                lower(COALESCE(NULLIF(trim(effective_service_tier),''),NULLIF(trim(client_service_tier),''),'standard')),
+                ", crate::model_pricing::service_tier_sql!("l"), ",
                 input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
                 COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0),
                 COALESCE(quota_tokens,0),request_kind IN ('image','video') AND status_code<400,price_supplier,app_type
-         FROM share_request_logs
-         WHERE share_id=?1 AND created_at>=?2 AND created_at<?2+3600 AND is_health_check=0",
+         FROM share_request_logs l
+         WHERE share_id=?1 AND created_at>=?2 AND created_at<?2+3600 AND is_health_check=0"),
     )?;
     let rows = logs.query_map(params![share, hour], |r| {
         let n = |i: usize| -> crate::db::Result<u64> {
@@ -263,6 +263,16 @@ impl Worker {
                  WHERE NOT EXISTS (SELECT 1 FROM share_usage_coverage)",
                 params![logs_from],
             )?;
+            // Older rollups may have recorded the requested tier after a
+            // downgrade. Only complete hours can safely be counted again.
+            if self.hour == 0 {
+                c.execute(
+                    "INSERT OR IGNORE INTO share_usage_dirty_hours(share_id,hour)
+                     SELECT share_id,hour FROM share_usage_hours
+                     WHERE hour>=?1 AND service_tier!='standard'",
+                    params![logs_from],
+                )?;
+            }
             c.query_row(
                 "SELECT COALESCE(max(id),0) FROM share_value_owner_model_price_history",
                 [],

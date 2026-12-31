@@ -18,6 +18,25 @@
 
 use std::collections::BTreeMap;
 
+/// One SQL expression for the tier that actually ran. Expand at compile
+/// time so the two static projections (including key metering) can use it.
+macro_rules! service_tier_sql {
+    ($alias:literal) => {
+        concat!(
+            "lower(coalesce(nullif(trim(",
+            $alias,
+            ".effective_service_tier),''),",
+            "case when nullif(trim(",
+            $alias,
+            ".service_tier_decision),'') is null ",
+            "then nullif(trim(",
+            $alias,
+            ".client_service_tier),'') end,'standard'))"
+        )
+    };
+}
+pub(crate) use service_tier_sql;
+
 /// micro-USD per 1M tokens. `usd_per_token * 10^12`.
 pub type MicrosPer1M = i64;
 /// micro-USD. 1 USD == 1_000_000.

@@ -1,4 +1,20 @@
-use std::collections::BTreeMap;
+use crate::{
+    model_pricing::{PriceLineKind, ServiceTier, TokenSplit, price_usage},
+    models::{AccountUsageBucket, AccountUsageModel, TokenMarketUsage, UsageAmounts, UsageValue},
+    share_value_pricing::ValueTokens,
+    store::share_value_quotas::owner_prices::PriceBook,
+    subscription_usage::{hour_of, price_for},
+    supplier_prices::Bindings,
+};
+use std::collections::{BTreeMap, HashMap};
+
+mod cache;
+mod pages;
+mod provider;
+pub(crate) use cache::Cache;
+use pages::Request;
+#[cfg(test)]
+mod account_tests;
 
 use crate::db::{Connection, OptionalExtension, params};
 use chrono::{DateTime, Duration, Utc};
@@ -7,64 +23,21 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::models::{
     AccountUsageResponse, GlobalUsageResponse, ProviderInstallationUsage, ProviderShareUsage,
-    ProviderUsageResponse, UpdateUsageCardSettingsRequest, UsageCallerRow,
+    ProviderUsageResponse, PublicUsageResponse, UpdateUsageCardSettingsRequest, UsageCallerRow,
     UsageCardSettingsResponse, UsageDailyBucket, UsageModelRow, UsageShareRow,
 };
 use crate::store::AppStore;
 
 const ACTIVE_CLIENT_WINDOW_MINUTES: i64 = 15;
 const TOP_MODELS_LIMIT: usize = 32;
-const TOP_CALLERS_LIMIT: usize = 16;
 
 struct AccountUsagePeriodWindow {
     period: String,
     bucket_granularity: String,
     days: u32,
     start_at: DateTime<Utc>,
+    end: DateTime<Utc>,
     bucket_keys: Vec<String>,
-}
-
-#[derive(Default, Clone)]
-struct TokenAgg {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_creation: u64,
-}
-
-impl TokenAgg {
-    fn add(&mut self, input: u64, output: u64, cache_read: u64, cache_creation: u64) {
-        self.input += input;
-        self.output += output;
-        self.cache_read += cache_read;
-        self.cache_creation += cache_creation;
-    }
-
-    fn total(&self) -> u64 {
-        self.input + self.output + self.cache_read + self.cache_creation
-    }
-
-    fn to_model_row(&self, model: &str) -> UsageModelRow {
-        UsageModelRow {
-            model: model.to_string(),
-            input_tokens: self.input,
-            output_tokens: self.output,
-            cache_read_tokens: self.cache_read,
-            cache_creation_tokens: self.cache_creation,
-            total_tokens: self.total(),
-        }
-    }
-
-    fn to_daily(&self, date: &str) -> UsageDailyBucket {
-        UsageDailyBucket {
-            date: date.to_string(),
-            input_tokens: self.input,
-            output_tokens: self.output,
-            cache_read_tokens: self.cache_read,
-            cache_creation_tokens: self.cache_creation,
-            total_tokens: self.total(),
-        }
-    }
 }
 
 fn normalize_account_usage_period(value: &str) -> Result<AccountUsagePeriodWindow, AppError> {
@@ -78,6 +51,7 @@ fn normalize_account_usage_period(value: &str) -> Result<AccountUsagePeriodWindo
                 bucket_granularity: "hour".to_string(),
                 days: account_usage_date_keys(start_at, now).len() as u32,
                 start_at,
+                end: now,
                 bucket_keys,
             })
         }
@@ -112,6 +86,7 @@ fn account_usage_day_window(
         bucket_granularity: "day".to_string(),
         days,
         start_at,
+        end: now,
         bucket_keys: date_keys,
     })
 }
@@ -156,66 +131,6 @@ fn normalize_usage_email(value: &str) -> Result<String, AppError> {
         return Err(AppError::BadRequest("invalid email".into()));
     }
     Ok(email)
-}
-
-fn observation_input_tokens_expr(alias: &str) -> String {
-    let prefix = if alias.is_empty() {
-        String::new()
-    } else {
-        format!("{alias}.")
-    };
-    format!(
-        "CASE
-            WHEN lower(COALESCE({prefix}request_agent, '')) = 'codex' THEN
-                CASE
-                    WHEN COALESCE({prefix}input_tokens, 0) > COALESCE({prefix}cache_read_tokens, 0)
-                    THEN COALESCE({prefix}input_tokens, 0) - COALESCE({prefix}cache_read_tokens, 0)
-                    ELSE 0
-                END
-            ELSE COALESCE({prefix}input_tokens, 0)
-        END"
-    )
-}
-
-fn observation_total_tokens_expr(alias: &str) -> String {
-    let prefix = if alias.is_empty() {
-        String::new()
-    } else {
-        format!("{alias}.")
-    };
-    let input_expr = observation_input_tokens_expr(alias);
-    format!(
-        "({input_expr}
-          + COALESCE({prefix}output_tokens, 0)
-          + COALESCE({prefix}cache_read_tokens, 0)
-          + COALESCE({prefix}cache_creation_tokens, 0))"
-    )
-}
-
-fn share_model_expr(alias: &str) -> String {
-    let prefix = if alias.is_empty() {
-        String::new()
-    } else {
-        format!("{alias}.")
-    };
-    format!(
-        "COALESCE(NULLIF(trim({prefix}actual_model), ''), NULLIF(trim({prefix}model), ''), 'unknown')"
-    )
-}
-
-fn observation_model_expr(alias: &str) -> String {
-    let prefix = if alias.is_empty() {
-        String::new()
-    } else {
-        format!("{alias}.")
-    };
-    format!(
-        "COALESCE(\
-            NULLIF(trim({prefix}actual_model), ''), \
-            NULLIF(trim({prefix}model), ''), \
-            NULLIF(trim({prefix}requested_model), ''), \
-            'unknown')"
-    )
 }
 
 fn ensure_user_id(conn: &Connection, email: &str) -> Result<String, AppError> {
@@ -266,370 +181,6 @@ fn empty_daily(bucket_keys: &[String]) -> Vec<UsageDailyBucket> {
             total_tokens: 0,
         })
         .collect()
-}
-
-fn finish_models(models: BTreeMap<String, TokenAgg>, limit: usize) -> Vec<UsageModelRow> {
-    let mut rows = models
-        .into_iter()
-        .map(|(model, agg)| agg.to_model_row(&model))
-        .collect::<Vec<_>>();
-    rows.sort_by(|a, b| {
-        b.total_tokens
-            .cmp(&a.total_tokens)
-            .then_with(|| a.model.cmp(&b.model))
-    });
-    rows.truncate(limit);
-    rows
-}
-
-fn finish_daily(
-    bucket_keys: &[String],
-    mut daily: BTreeMap<String, TokenAgg>,
-) -> Vec<UsageDailyBucket> {
-    bucket_keys
-        .iter()
-        .map(|key| {
-            daily
-                .remove(key)
-                .map(|agg| agg.to_daily(key))
-                .unwrap_or_else(|| UsageDailyBucket {
-                    date: key.clone(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_creation_tokens: 0,
-                    total_tokens: 0,
-                })
-        })
-        .collect()
-}
-
-type UsageEvent = (String, String, String, String, u64, u64, u64, u64);
-
-fn apply_usage_event(
-    totals: &mut TokenAgg,
-    models: &mut BTreeMap<String, TokenAgg>,
-    daily: &mut BTreeMap<String, TokenAgg>,
-    by_share: &mut BTreeMap<String, (String, TokenAgg, BTreeMap<String, TokenAgg>)>,
-    share_id: &str,
-    share_name: &str,
-    model: &str,
-    bucket: &str,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_creation: u64,
-) {
-    totals.add(input, output, cache_read, cache_creation);
-    models
-        .entry(model.to_string())
-        .or_default()
-        .add(input, output, cache_read, cache_creation);
-    daily
-        .entry(bucket.to_string())
-        .or_default()
-        .add(input, output, cache_read, cache_creation);
-    if !share_id.is_empty() {
-        let entry = by_share
-            .entry(share_id.to_string())
-            .or_insert_with(|| (share_name.to_string(), TokenAgg::default(), BTreeMap::new()));
-        if entry.0.is_empty() && !share_name.is_empty() {
-            entry.0 = share_name.to_string();
-        }
-        entry.1.add(input, output, cache_read, cache_creation);
-        entry.2.entry(model.to_string()).or_default().add(
-            input,
-            output,
-            cache_read,
-            cache_creation,
-        );
-    }
-}
-
-fn build_account_usage(
-    window: &AccountUsagePeriodWindow,
-    events: impl IntoIterator<Item = UsageEvent>,
-    include_by_share: bool,
-) -> AccountUsageResponse {
-    let mut totals = TokenAgg::default();
-    let mut models = BTreeMap::<String, TokenAgg>::new();
-    let mut daily = BTreeMap::<String, TokenAgg>::new();
-    let mut by_share = BTreeMap::<String, (String, TokenAgg, BTreeMap<String, TokenAgg>)>::new();
-
-    for (share_id, share_name, model, bucket, input, output, cache_read, cache_creation) in events {
-        apply_usage_event(
-            &mut totals,
-            &mut models,
-            &mut daily,
-            &mut by_share,
-            &share_id,
-            &share_name,
-            &model,
-            &bucket,
-            input,
-            output,
-            cache_read,
-            cache_creation,
-        );
-    }
-
-    let mut by_share_rows = if include_by_share {
-        by_share
-            .into_iter()
-            .map(|(share_id, (share_name, agg, models))| UsageShareRow {
-                share_id,
-                share_name,
-                input_tokens: agg.input,
-                output_tokens: agg.output,
-                cache_read_tokens: agg.cache_read,
-                cache_creation_tokens: agg.cache_creation,
-                total_tokens: agg.total(),
-                models: finish_models(models, 8),
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    by_share_rows.sort_by(|a, b| {
-        b.total_tokens
-            .cmp(&a.total_tokens)
-            .then_with(|| a.share_id.cmp(&b.share_id))
-    });
-
-    AccountUsageResponse {
-        period: window.period.clone(),
-        bucket_granularity: window.bucket_granularity.clone(),
-        days: window.days,
-        input_tokens: totals.input,
-        output_tokens: totals.output,
-        cache_read_tokens: totals.cache_read,
-        cache_creation_tokens: totals.cache_creation,
-        total_tokens: totals.total(),
-        models: finish_models(models, TOP_MODELS_LIMIT),
-        daily: finish_daily(&window.bucket_keys, daily),
-        by_share: by_share_rows,
-    }
-}
-
-/// SQL for the bucket a row falls in: observations store RFC 3339 text,
-/// Share logs store Unix seconds.
-fn usage_bucket_exprs(window: &AccountUsagePeriodWindow) -> (&'static str, &'static str) {
-    if window.bucket_granularity == "hour" {
-        (
-            "strftime('%Y-%m-%dT%H:00:00Z', ml.created_at)",
-            "strftime('%Y-%m-%dT%H:00:00Z', sl.created_at, 'unixepoch')",
-        )
-    } else {
-        ("date(ml.created_at)", "date(sl.created_at, 'unixepoch')")
-    }
-}
-
-/// Provider usage per bucket of the period: the same rows as the provider
-/// breakdown (observations, plus Share logs without one), summed per bucket
-/// only, so the trend never multiplies the breakdown's row count.
-fn query_provider_daily(
-    conn: &Connection,
-    email: &str,
-    window: &AccountUsagePeriodWindow,
-) -> Result<BTreeMap<String, TokenAgg>, AppError> {
-    let (observation_bucket, share_bucket) = usage_bucket_exprs(window);
-    let observation_input = observation_input_tokens_expr("ml");
-    let observation_total = observation_total_tokens_expr("ml");
-    let observation_sql = format!(
-        "SELECT {observation_bucket} AS usage_bucket,
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN {observation_input} ELSE COALESCE(sl.input_tokens, 0) END), 0),
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.output_tokens, 0) ELSE COALESCE(sl.output_tokens, 0) END), 0),
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.cache_read_tokens, 0) ELSE COALESCE(sl.cache_read_tokens, 0) END), 0),
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.cache_creation_tokens, 0) ELSE COALESCE(sl.cache_creation_tokens, 0) END), 0)
-         FROM capacity_request_observations ml
-         INNER JOIN shares s
-           ON s.share_id = ml.share_id
-          AND lower(trim(s.owner_email)) = lower(trim(?1))
-         LEFT JOIN share_request_logs sl
-           ON sl.request_id = ml.request_id
-          AND sl.share_id = ml.share_id
-          AND sl.is_health_check = 0
-         WHERE ml.created_at >= ?2
-         GROUP BY usage_bucket"
-    );
-    let share_sql = format!(
-        "SELECT {share_bucket} AS usage_bucket,
-                COALESCE(SUM(sl.input_tokens), 0),
-                COALESCE(SUM(sl.output_tokens), 0),
-                COALESCE(SUM(sl.cache_read_tokens), 0),
-                COALESCE(SUM(sl.cache_creation_tokens), 0)
-         FROM share_request_logs sl
-         INNER JOIN shares s
-           ON s.share_id = sl.share_id
-          AND lower(trim(s.owner_email)) = lower(trim(?1))
-         WHERE sl.created_at >= ?2
-           AND sl.is_health_check = 0
-           AND NOT EXISTS (
-                SELECT 1
-                FROM capacity_request_observations ml
-                WHERE ml.request_id = sl.request_id
-                  AND COALESCE(ml.share_id, '') = sl.share_id
-           )
-         GROUP BY usage_bucket"
-    );
-    let map_row = |row: &crate::db::Row<'_>| -> Result<_, crate::db::Error> {
-        Ok((
-            row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-            row.get::<_, i64>(1)?.max(0) as u64,
-            row.get::<_, i64>(2)?.max(0) as u64,
-            row.get::<_, i64>(3)?.max(0) as u64,
-            row.get::<_, i64>(4)?.max(0) as u64,
-        ))
-    };
-    let mut daily = BTreeMap::<String, TokenAgg>::new();
-    let observation_rows = conn
-        .prepare(&observation_sql)
-        .and_then(|mut stmt| {
-            stmt.query_map(params![email, window.start_at.to_rfc3339()], map_row)?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|e| {
-            AppError::Internal(format!("query provider daily observations failed: {e}"))
-        })?;
-    let share_rows = conn
-        .prepare(&share_sql)
-        .and_then(|mut stmt| {
-            stmt.query_map(params![email, window.start_at.timestamp()], map_row)?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|e| AppError::Internal(format!("query provider daily share logs failed: {e}")))?;
-    for (bucket, input, output, cache_read, cache_creation) in
-        observation_rows.into_iter().chain(share_rows)
-    {
-        daily
-            .entry(bucket)
-            .or_default()
-            .add(input, output, cache_read, cache_creation);
-    }
-    Ok(daily)
-}
-
-fn query_consumer_events(
-    conn: &Connection,
-    email: Option<&str>,
-    window: &AccountUsagePeriodWindow,
-) -> Result<Vec<UsageEvent>, AppError> {
-    let start_ts = window.start_at.timestamp();
-    let start_rfc3339 = window.start_at.to_rfc3339();
-    let (observation_bucket_expr, share_bucket_expr) = usage_bucket_exprs(window);
-    let observation_input = observation_input_tokens_expr("ml");
-    let observation_total = observation_total_tokens_expr("ml");
-    let observation_model = observation_model_expr("ml");
-    let share_model = share_model_expr("sl");
-
-    let (observation_email_filter, share_email_filter, start_placeholder) = if email.is_some() {
-        (
-            "AND lower(trim(ml.user_email)) = lower(trim(?1))",
-            "AND lower(trim(sl.user_email)) = lower(trim(?1))",
-            "?2",
-        )
-    } else {
-        (
-            "AND ml.user_email IS NOT NULL AND trim(ml.user_email) != ''",
-            "AND sl.user_email IS NOT NULL AND trim(sl.user_email) != ''",
-            "?1",
-        )
-    };
-
-    let observation_sql = format!(
-        "SELECT COALESCE(ml.share_id, ''),
-                COALESCE(NULLIF(trim(s.share_name), ''), COALESCE(ml.share_subdomain, ''), ''),
-                {observation_model} AS usage_model,
-                {observation_bucket_expr} AS usage_bucket,
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN {observation_input} ELSE COALESCE(sl.input_tokens, 0) END), 0),
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.output_tokens, 0) ELSE COALESCE(sl.output_tokens, 0) END), 0),
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.cache_read_tokens, 0) ELSE COALESCE(sl.cache_read_tokens, 0) END), 0),
-                COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.cache_creation_tokens, 0) ELSE COALESCE(sl.cache_creation_tokens, 0) END), 0)
-         FROM capacity_request_observations ml
-         LEFT JOIN shares s ON s.share_id = ml.share_id
-         LEFT JOIN share_request_logs sl
-           ON sl.request_id = ml.request_id
-          AND sl.share_id = ml.share_id
-          AND sl.is_health_check = 0
-         WHERE ml.created_at >= {start_placeholder}
-           {observation_email_filter}
-         GROUP BY COALESCE(ml.share_id, ''), usage_model, usage_bucket,
-                  COALESCE(NULLIF(trim(s.share_name), ''), COALESCE(ml.share_subdomain, ''), '')"
-    );
-
-    let share_sql = format!(
-        "SELECT COALESCE(sl.share_id, ''),
-                COALESCE(NULLIF(trim(sl.share_name), ''), ''),
-                {share_model} AS usage_model,
-                {share_bucket_expr} AS usage_bucket,
-                COALESCE(SUM(sl.input_tokens), 0),
-                COALESCE(SUM(sl.output_tokens), 0),
-                COALESCE(SUM(sl.cache_read_tokens), 0),
-                COALESCE(SUM(sl.cache_creation_tokens), 0)
-         FROM share_request_logs sl
-         WHERE sl.created_at >= {start_placeholder}
-           AND sl.is_health_check = 0
-           {share_email_filter}
-           AND NOT EXISTS (
-                SELECT 1
-                FROM capacity_request_observations ml
-                WHERE ml.request_id = sl.request_id
-                  AND COALESCE(ml.share_id, '') = sl.share_id
-           )
-         GROUP BY COALESCE(sl.share_id, ''), usage_model, usage_bucket,
-                  COALESCE(NULLIF(trim(sl.share_name), ''), '')"
-    );
-
-    let mut events = Vec::new();
-
-    {
-        let mut stmt = conn.prepare(&observation_sql).map_err(|e| {
-            AppError::Internal(format!("prepare consumer observation usage failed: {e}"))
-        })?;
-        let mapped = if let Some(email) = email {
-            stmt.query_map(params![email, start_rfc3339], map_usage_event_row)
-        } else {
-            stmt.query_map(params![start_rfc3339], map_usage_event_row)
-        }
-        .map_err(|e| AppError::Internal(format!("query consumer observation usage failed: {e}")))?;
-        for row in mapped {
-            events.push(row.map_err(|e| {
-                AppError::Internal(format!("read observation usage row failed: {e}"))
-            })?);
-        }
-    }
-
-    {
-        let mut stmt = conn
-            .prepare(&share_sql)
-            .map_err(|e| AppError::Internal(format!("prepare consumer share usage failed: {e}")))?;
-        let mapped = if let Some(email) = email {
-            stmt.query_map(params![email, start_ts], map_usage_event_row)
-        } else {
-            stmt.query_map(params![start_ts], map_usage_event_row)
-        }
-        .map_err(|e| AppError::Internal(format!("query consumer share usage failed: {e}")))?;
-        for row in mapped {
-            events.push(
-                row.map_err(|e| AppError::Internal(format!("read share usage row failed: {e}")))?,
-            );
-        }
-    }
-
-    Ok(events)
-}
-
-fn map_usage_event_row(row: &crate::db::Row<'_>) -> Result<UsageEvent, crate::db::Error> {
-    Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-        row.get::<_, i64>(4)?.max(0) as u64,
-        row.get::<_, i64>(5)?.max(0) as u64,
-        row.get::<_, i64>(6)?.max(0) as u64,
-        row.get::<_, i64>(7)?.max(0) as u64,
-    ))
 }
 
 fn count_active_network(conn: &Connection) -> Result<(usize, usize), AppError> {
@@ -729,376 +280,98 @@ impl AppStore {
     ) -> Result<AccountUsageResponse, AppError> {
         let email = normalize_usage_email(email)?;
         let window = normalize_account_usage_period(period)?;
-        let conn = self.conn.lock().await;
-        let events = query_consumer_events(&conn, Some(&email), &window)?;
-        Ok(build_account_usage(&window, events, true))
+        self.account_usage
+            .consumer
+            .get(&email, &window.period, async {
+                let mut usage = Usage::new(&window, true);
+                usage.read_consumer(self, Some(&email), &window).await?;
+                Ok(usage.consumer(&window))
+            })
+            .await
     }
 
-    pub async fn usage_provider(
+    // Public projections use only the original token fields, including on
+    // nested models and buckets. No price book is loaded on this path.
+    async fn public_usage(
         &self,
-        email: &str,
-        period: &str,
-    ) -> Result<ProviderUsageResponse, AppError> {
-        let email = normalize_usage_email(email)?;
-        let window = normalize_account_usage_period(period)?;
-        let start_ts = window.start_at.timestamp();
-        let start_rfc3339 = window.start_at.to_rfc3339();
-        let conn = self.conn.lock().await;
-
-        let observation_input = observation_input_tokens_expr("ml");
-        let observation_total = observation_total_tokens_expr("ml");
-        let observation_model = observation_model_expr("ml");
-        let share_model = share_model_expr("sl");
-
-        // (installation_id, share_id, share_name, model, caller_email, tokens...)
-        type ProvRow = (String, String, String, String, String, u64, u64, u64, u64);
-        let mut rows: Vec<ProvRow> = Vec::new();
-
-        let observation_sql = format!(
-            "SELECT COALESCE(s.installation_id, ''),
-                    COALESCE(ml.share_id, ''),
-                    COALESCE(NULLIF(trim(s.share_name), ''), COALESCE(ml.share_subdomain, ''), ''),
-                    {observation_model} AS usage_model,
-                    COALESCE(lower(trim(ml.user_email)), ''),
-                    COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN {observation_input} ELSE COALESCE(sl.input_tokens, 0) END), 0),
-                    COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.output_tokens, 0) ELSE COALESCE(sl.output_tokens, 0) END), 0),
-                    COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.cache_read_tokens, 0) ELSE COALESCE(sl.cache_read_tokens, 0) END), 0),
-                    COALESCE(SUM(CASE WHEN ({observation_total}) > 0 OR sl.request_id IS NULL THEN COALESCE(ml.cache_creation_tokens, 0) ELSE COALESCE(sl.cache_creation_tokens, 0) END), 0)
-             FROM capacity_request_observations ml
-             INNER JOIN shares s
-               ON s.share_id = ml.share_id
-              AND lower(trim(s.owner_email)) = lower(trim(?1))
-             LEFT JOIN share_request_logs sl
-               ON sl.request_id = ml.request_id
-              AND sl.share_id = ml.share_id
-              AND sl.is_health_check = 0
-             WHERE ml.created_at >= ?2
-             GROUP BY COALESCE(s.installation_id, ''), COALESCE(ml.share_id, ''),
-                      usage_model, COALESCE(lower(trim(ml.user_email)), ''),
-                      COALESCE(NULLIF(trim(s.share_name), ''), COALESCE(ml.share_subdomain, ''), '')"
-        );
-        {
-            let mut stmt = conn.prepare(&observation_sql).map_err(|e| {
-                AppError::Internal(format!("prepare provider observation usage failed: {e}"))
-            })?;
-            let mapped = stmt
-                .query_map(params![email, start_rfc3339], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?.max(0) as u64,
-                        row.get::<_, i64>(6)?.max(0) as u64,
-                        row.get::<_, i64>(7)?.max(0) as u64,
-                        row.get::<_, i64>(8)?.max(0) as u64,
-                    ))
-                })
-                .map_err(|e| {
-                    AppError::Internal(format!("query provider observation usage failed: {e}"))
-                })?;
-            for row in mapped {
-                rows.push(row.map_err(|e| {
-                    AppError::Internal(format!("read provider observation row failed: {e}"))
-                })?);
-            }
-        }
-
-        let share_sql = format!(
-            "SELECT COALESCE(sl.installation_id, s.installation_id, ''),
-                    COALESCE(sl.share_id, ''),
-                    COALESCE(NULLIF(trim(sl.share_name), ''), NULLIF(trim(s.share_name), ''), ''),
-                    {share_model} AS usage_model,
-                    COALESCE(lower(trim(sl.user_email)), ''),
-                    COALESCE(SUM(sl.input_tokens), 0),
-                    COALESCE(SUM(sl.output_tokens), 0),
-                    COALESCE(SUM(sl.cache_read_tokens), 0),
-                    COALESCE(SUM(sl.cache_creation_tokens), 0)
-             FROM share_request_logs sl
-             INNER JOIN shares s
-               ON s.share_id = sl.share_id
-              AND lower(trim(s.owner_email)) = lower(trim(?1))
-             WHERE sl.created_at >= ?2
-               AND sl.is_health_check = 0
-               AND NOT EXISTS (
-                    SELECT 1
-                    FROM capacity_request_observations ml
-                    WHERE ml.request_id = sl.request_id
-                      AND COALESCE(ml.share_id, '') = sl.share_id
-               )
-             GROUP BY COALESCE(sl.installation_id, s.installation_id, ''),
-                      COALESCE(sl.share_id, ''), usage_model,
-                      COALESCE(lower(trim(sl.user_email)), ''),
-                      COALESCE(NULLIF(trim(sl.share_name), ''), NULLIF(trim(s.share_name), ''), '')"
-        );
-        {
-            let mut stmt = conn.prepare(&share_sql).map_err(|e| {
-                AppError::Internal(format!("prepare provider share usage failed: {e}"))
-            })?;
-            let mapped = stmt
-                .query_map(params![email, start_ts], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?.max(0) as u64,
-                        row.get::<_, i64>(6)?.max(0) as u64,
-                        row.get::<_, i64>(7)?.max(0) as u64,
-                        row.get::<_, i64>(8)?.max(0) as u64,
-                    ))
-                })
-                .map_err(|e| {
-                    AppError::Internal(format!("query provider share usage failed: {e}"))
-                })?;
-            for row in mapped {
-                rows.push(row.map_err(|e| {
-                    AppError::Internal(format!("read provider share row failed: {e}"))
-                })?);
-            }
-        }
-
-        // Also include owned shares with zero usage so empty provider views still list clients.
-        let owned_shares = conn
-            .prepare(
-                "SELECT s.share_id, COALESCE(s.share_name, ''), COALESCE(s.installation_id, ''),
-                        COALESCE(i.platform, ''), COALESCE(i.app_version, ''),
-                        t.subdomain AS client_subdomain, NULLIF(trim(s.subdomain), '') AS share_subdomain
-                 FROM shares s
-                 LEFT JOIN installations i ON i.id = s.installation_id
-                 LEFT JOIN installation_client_tunnels t ON t.installation_id = s.installation_id
-                 WHERE lower(trim(s.owner_email)) = lower(trim(?1))",
-            )
-            .and_then(|mut stmt| {
-                let mapped = stmt.query_map(params![email], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                })?;
-                mapped.collect::<Result<Vec<_>, _>>()
-            })
-            .map_err(|e| AppError::Internal(format!("query owned shares failed: {e}")))?;
-
-        let mut labels = BTreeMap::<String, String>::new();
-        for (_, _, installation_id, platform, app_version, client_subdomain, _) in &owned_shares {
-            if installation_id.is_empty() {
-                continue;
-            }
-            labels.entry(installation_id.clone()).or_insert_with(|| {
-                installation_label(platform, app_version, client_subdomain.as_deref())
-            });
-        }
-
-        // installation -> share -> (name, totals, models, callers)
-        #[derive(Default)]
-        struct ShareAcc {
-            name: String,
-            totals: TokenAgg,
-            models: BTreeMap<String, TokenAgg>,
-            callers: BTreeMap<String, TokenAgg>,
-        }
-        #[derive(Default)]
-        struct InstAcc {
-            totals: TokenAgg,
-            shares: BTreeMap<String, ShareAcc>,
-        }
-        let mut installations = BTreeMap::<String, InstAcc>::new();
-
-        // A historical log can carry a different installation ID for the same Share.
-        let mut share_subdomains = BTreeMap::new();
-        for (share_id, share_name, installation_id, .., share_subdomain) in owned_shares {
-            if let Some(subdomain) = share_subdomain {
-                share_subdomains.insert(share_id.clone(), subdomain);
-            }
-            let inst_key = if installation_id.is_empty() {
-                "_unknown".to_string()
-            } else {
-                installation_id
-            };
-            let inst = installations.entry(inst_key).or_default();
-            let share = inst.shares.entry(share_id).or_default();
-            if share.name.is_empty() {
-                share.name = share_name;
-            }
-        }
-
-        let daily = query_provider_daily(&conn, &email, &window)?;
-
-        let mut totals = TokenAgg::default();
-        for (
-            installation_id,
-            share_id,
-            share_name,
-            model,
-            caller,
-            input,
-            output,
-            cache_read,
-            cache_creation,
-        ) in rows
-        {
-            totals.add(input, output, cache_read, cache_creation);
-            let inst_key = if installation_id.is_empty() {
-                "_unknown".to_string()
-            } else {
-                installation_id
-            };
-            let inst = installations.entry(inst_key).or_default();
-            inst.totals.add(input, output, cache_read, cache_creation);
-            let share = inst.shares.entry(share_id).or_default();
-            if share.name.is_empty() && !share_name.is_empty() {
-                share.name = share_name;
-            }
-            share.totals.add(input, output, cache_read, cache_creation);
-            if input == 0 && output == 0 && cache_read == 0 && cache_creation == 0 {
-                continue;
-            }
-            share
-                .models
-                .entry(model)
-                .or_default()
-                .add(input, output, cache_read, cache_creation);
-            if !caller.is_empty() {
-                share.callers.entry(caller).or_default().add(
-                    input,
-                    output,
-                    cache_read,
-                    cache_creation,
-                );
-            }
-        }
-
-        let market_email = self.market_email.trim().to_ascii_lowercase();
-        let mut installation_rows = installations
+        email: Option<&str>,
+        window: &AccountUsagePeriodWindow,
+    ) -> Result<PublicUsageResponse, AppError> {
+        let mut usage = Usage::new(window, false);
+        usage.read_consumer(self, email, window).await?;
+        let mut models = usage
+            .models
             .into_iter()
-            .map(|(installation_id, inst)| {
-                let mut shares = inst
-                    .shares
-                    .into_iter()
-                    .map(|(share_id, share)| {
-                        let mut callers = share
-                            .callers
-                            .into_iter()
-                            .map(|(caller, agg)| UsageCallerRow {
-                                kind: if caller == market_email {
-                                    Some("tokenMarket".into())
-                                } else if caller == email {
-                                    Some("owner".into())
-                                } else {
-                                    None
-                                },
-                                email: caller,
-                                input_tokens: agg.input,
-                                output_tokens: agg.output,
-                                cache_read_tokens: agg.cache_read,
-                                cache_creation_tokens: agg.cache_creation,
-                                total_tokens: agg.total(),
-                            })
-                            .collect::<Vec<_>>();
-                        callers.sort_by(|a, b| {
-                            b.total_tokens
-                                .cmp(&a.total_tokens)
-                                .then_with(|| a.email.cmp(&b.email))
-                        });
-                        callers.truncate(TOP_CALLERS_LIMIT);
-                        ProviderShareUsage {
-                            subdomain: share_subdomains.get(&share_id).cloned(),
-                            share_id,
-                            share_name: share.name,
-                            input_tokens: share.totals.input,
-                            output_tokens: share.totals.output,
-                            cache_read_tokens: share.totals.cache_read,
-                            cache_creation_tokens: share.totals.cache_creation,
-                            total_tokens: share.totals.total(),
-                            models: finish_models(share.models, TOP_MODELS_LIMIT),
-                            callers,
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                shares.sort_by(|a, b| {
-                    b.total_tokens
-                        .cmp(&a.total_tokens)
-                        .then_with(|| a.share_id.cmp(&b.share_id))
-                });
-                let label = if installation_id == "_unknown" {
-                    "unknown".to_string()
-                } else {
-                    labels
-                        .get(&installation_id)
-                        .cloned()
-                        .unwrap_or_else(|| installation_id.clone())
-                };
-                ProviderInstallationUsage {
-                    installation_id: if installation_id == "_unknown" {
-                        String::new()
-                    } else {
-                        installation_id
-                    },
-                    label,
-                    input_tokens: inst.totals.input,
-                    output_tokens: inst.totals.output,
-                    cache_read_tokens: inst.totals.cache_read,
-                    cache_creation_tokens: inst.totals.cache_creation,
-                    total_tokens: inst.totals.total(),
-                    shares,
-                }
+            .map(|(model, c)| UsageModelRow {
+                model,
+                input_tokens: c.tokens.input,
+                output_tokens: c.tokens.output,
+                cache_read_tokens: c.tokens.cache_read,
+                cache_creation_tokens: c.tokens.cache_write,
+                total_tokens: c.tokens.total(),
             })
             .collect::<Vec<_>>();
-        installation_rows.sort_by(|a, b| {
-            b.total_tokens
-                .cmp(&a.total_tokens)
-                .then_with(|| a.installation_id.cmp(&b.installation_id))
-        });
-
-        Ok(ProviderUsageResponse {
-            period: window.period,
-            bucket_granularity: window.bucket_granularity,
+        models.sort_by_key(|m| std::cmp::Reverse(m.total_tokens));
+        models.truncate(TOP_MODELS_LIMIT);
+        let daily = window
+            .bucket_keys
+            .iter()
+            .zip(usage.daily)
+            .map(|(date, c)| UsageDailyBucket {
+                date: date.clone(),
+                input_tokens: c.tokens.input,
+                output_tokens: c.tokens.output,
+                cache_read_tokens: c.tokens.cache_read,
+                cache_creation_tokens: c.tokens.cache_write,
+                total_tokens: c.tokens.total(),
+            })
+            .collect();
+        let t = usage.totals.tokens;
+        Ok(PublicUsageResponse {
+            period: window.period.clone(),
+            bucket_granularity: window.bucket_granularity.clone(),
             days: window.days,
-            input_tokens: totals.input,
-            output_tokens: totals.output,
-            cache_read_tokens: totals.cache_read,
-            cache_creation_tokens: totals.cache_creation,
-            total_tokens: totals.total(),
-            installations: installation_rows,
-            daily: finish_daily(&window.bucket_keys, daily),
+            input_tokens: t.input,
+            output_tokens: t.output,
+            cache_read_tokens: t.cache_read,
+            cache_creation_tokens: t.cache_write,
+            total_tokens: t.total(),
+            models,
+            daily,
         })
     }
 
     pub async fn usage_global(&self, period: &str) -> Result<GlobalUsageResponse, AppError> {
         let window = normalize_account_usage_period(period)?;
-        let conn = self.conn.lock().await;
-        let events = query_consumer_events(&conn, None, &window)?;
-        let usage = build_account_usage(&window, events, false);
-        let (active_shares, active_clients) = count_active_network(&conn)?;
-        Ok(GlobalUsageResponse {
-            period: usage.period,
-            bucket_granularity: usage.bucket_granularity,
-            days: usage.days,
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_read_tokens: usage.cache_read_tokens,
-            cache_creation_tokens: usage.cache_creation_tokens,
-            total_tokens: usage.total_tokens,
-            models: usage.models,
-            daily: usage.daily,
-            active_shares,
-            active_clients,
-        })
+        self.account_usage
+            .global
+            .get("", &window.period, async {
+                let usage = self.public_usage(None, &window).await?;
+                let (active_shares, active_clients) =
+                    count_active_network(&*self.conn.lock().await)?;
+                Ok(GlobalUsageResponse {
+                    period: usage.period,
+                    bucket_granularity: usage.bucket_granularity,
+                    days: usage.days,
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cache_read_tokens: usage.cache_read_tokens,
+                    cache_creation_tokens: usage.cache_creation_tokens,
+                    total_tokens: usage.total_tokens,
+                    models: usage.models,
+                    daily: usage.daily,
+                    active_shares,
+                    active_clients,
+                })
+            })
+            .await
     }
 
     pub async fn usage_consumer_by_user_id(
         &self,
         user_id: &str,
         period: &str,
-    ) -> Result<Option<(String, AccountUsageResponse)>, AppError> {
+    ) -> Result<Option<(String, PublicUsageResponse)>, AppError> {
         let Ok(user_id) = Uuid::parse_str(user_id.trim()) else {
             return Ok(None);
         };
@@ -1120,9 +393,325 @@ impl AppStore {
         if !public_stats_enabled {
             return Ok(None);
         }
-        let events = query_consumer_events(&conn, Some(&email), &window)?;
-        let usage = build_account_usage(&window, events, false);
+        drop(conn);
+        let usage = self
+            .account_usage
+            .card
+            .get(
+                &email,
+                &window.period,
+                self.public_usage(Some(&email), &window),
+            )
+            .await?;
         Ok(Some((email, usage)))
+    }
+}
+
+// The same priced request feeds every dimension. Keep the two cache write
+// lines together, including TTL-specific rates and the kernel's truncation.
+type Amounts = [i128; 4];
+
+#[derive(Default)]
+struct Prices {
+    books: HashMap<String, Option<PriceBook>>,
+    bindings: HashMap<String, Option<Bindings>>,
+}
+
+impl Prices {
+    async fn quote(&mut self, store: &AppStore, r: &Request, now: i64) -> Option<Amounts> {
+        if !self.books.contains_key(&r.installation) {
+            self.books.insert(
+                r.installation.clone(),
+                store.price_book(&r.installation).await.ok(),
+            );
+        }
+        let book = self.books.get(&r.installation)?.as_ref()?;
+        let mut supplier = r.supplier.as_deref();
+        if supplier.is_none() && !r.app.is_empty() {
+            if !self.bindings.contains_key(&r.share) {
+                let bindings = Bindings::share(&*store.conn.lock().await, &r.share).ok();
+                self.bindings.insert(r.share.clone(), bindings);
+            }
+            supplier = self.bindings.get(&r.share)?.as_ref()?.get(&r.app);
+        }
+        let price = price_for(
+            book,
+            supplier,
+            &r.model.to_ascii_lowercase(),
+            hour_of(r.at),
+            now,
+        )?;
+        let tier = ServiceTier::parse(&r.tier).unwrap_or(ServiceTier::Standard);
+        let t = &r.tokens;
+        let input = t
+            .input
+            .saturating_add(t.cache_read)
+            .saturating_add(t.cache_write);
+        let mut amounts = [0; 4];
+        for line in price_usage(price, tier, t, input)?.lines {
+            let i = match line.kind {
+                PriceLineKind::Input => 0,
+                PriceLineKind::Output => 1,
+                PriceLineKind::CacheRead => 2,
+                PriceLineKind::CacheWrite => 3,
+            };
+            amounts[i] += line.amount_micros;
+        }
+        Some(amounts)
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    tokens: TokenSplit,
+    requests: u64,
+    priced: Option<Amounts>,
+    unpriced: bool,
+}
+
+impl Counts {
+    fn add(&mut self, t: &TokenSplit, price: Option<Amounts>) {
+        let sum = &mut self.tokens;
+        sum.input = sum.input.saturating_add(t.input);
+        sum.output = sum.output.saturating_add(t.output);
+        sum.cache_read = sum.cache_read.saturating_add(t.cache_read);
+        sum.cache_write = sum.cache_write.saturating_add(t.cache_write);
+        self.requests += 1;
+        if let Some(lines) = price {
+            for (total, n) in self.priced.get_or_insert([0; 4]).iter_mut().zip(lines) {
+                *total = total.saturating_add(n);
+            }
+        } else {
+            self.unpriced = true;
+        }
+    }
+    fn micros(&self) -> Option<i128> {
+        self.priced.map(|a| a.into_iter().sum())
+    }
+    fn value_order(&self) -> std::cmp::Reverse<(Option<i128>, u64)> {
+        std::cmp::Reverse((self.micros(), self.tokens.total()))
+    }
+    fn value(&self) -> UsageValue {
+        UsageValue {
+            requests: self.requests,
+            usd_micros: self.micros().map(|x| x.to_string()),
+            unpriced: self.unpriced,
+        }
+    }
+    fn amounts(&self) -> UsageAmounts {
+        let at = |i: usize| self.priced.map(|a| a[i].to_string());
+        UsageAmounts {
+            input_usd_micros: at(0),
+            output_usd_micros: at(1),
+            cache_read_usd_micros: at(2),
+            cache_write_usd_micros: at(3),
+        }
+    }
+}
+
+type Breakdown = BTreeMap<String, Counts>;
+fn models(groups: Breakdown) -> Vec<AccountUsageModel> {
+    let mut rows = groups.into_iter().collect::<Vec<_>>();
+    rows.sort_by_key(|(_, c)| c.value_order());
+    rows.into_iter()
+        .map(|(model, c)| AccountUsageModel {
+            model,
+            input_tokens: c.tokens.input,
+            output_tokens: c.tokens.output,
+            cache_read_tokens: c.tokens.cache_read,
+            cache_creation_tokens: c.tokens.cache_write,
+            total_tokens: c.tokens.total(),
+            value: c.value(),
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Share {
+    name: String,
+    subdomain: Option<String>,
+    totals: Counts,
+    models: Breakdown,
+    callers: Breakdown,
+}
+
+struct Usage {
+    prices: Option<Prices>,
+    now: i64,
+    bucket_seconds: i64,
+    first: i64,
+    totals: Counts,
+    empty: u64,
+    models: Breakdown,
+    daily: Vec<Counts>,
+    shares: BTreeMap<(String, String), Share>,
+    installations: Option<BTreeMap<String, Counts>>,
+    market: Option<Counts>,
+    paid: i128,
+}
+
+impl Usage {
+    fn new(window: &AccountUsagePeriodWindow, private: bool) -> Self {
+        let bucket_seconds = if window.bucket_granularity == "hour" {
+            3600
+        } else {
+            86400
+        };
+        Self {
+            prices: private.then(Prices::default),
+            now: window.end.timestamp(),
+            bucket_seconds,
+            first: window.start_at.timestamp().div_euclid(bucket_seconds),
+            daily: window
+                .bucket_keys
+                .iter()
+                .map(|_| Counts::default())
+                .collect(),
+            totals: Counts::default(),
+            empty: 0,
+            models: Breakdown::new(),
+            shares: BTreeMap::new(),
+            installations: None,
+            market: None,
+            paid: 0,
+        }
+    }
+    async fn record(&mut self, store: &AppStore, mut r: Request) {
+        if let Some(order) = &r.order {
+            r.tokens = order.tokens();
+            if self.prices.is_some() {
+                self.paid += i128::from(order.paid);
+                self.market.get_or_insert_default();
+            }
+        }
+        if r.tokens.is_empty() {
+            self.empty += u64::from(r.failed);
+            return;
+        }
+        let price = match &mut self.prices {
+            Some(prices) => prices.quote(store, &r, self.now).await,
+            None => None,
+        };
+        self.totals.add(&r.tokens, price);
+        let idx = r.at.div_euclid(self.bucket_seconds) - self.first;
+        if let Some(day) = self.daily.get_mut(idx as usize) {
+            day.add(&r.tokens, price);
+        }
+        self.models
+            .entry(r.model.clone())
+            .or_default()
+            .add(&r.tokens, price);
+        if self.prices.is_none() {
+            return;
+        }
+        if r.order.is_some() {
+            self.market.get_or_insert_default().add(&r.tokens, price);
+        } else {
+            let installation = if let Some(installations) = &mut self.installations {
+                installations
+                    .entry(r.installation.clone())
+                    .or_default()
+                    .add(&r.tokens, price);
+                r.installation
+            } else {
+                String::new()
+            };
+            let share = self.shares.entry((installation, r.share)).or_default();
+            if !r.caller.is_empty() && self.installations.is_some() {
+                share
+                    .callers
+                    .entry(r.caller)
+                    .or_default()
+                    .add(&r.tokens, price);
+            }
+            if share.name.is_empty() {
+                share.name = r.name;
+            }
+            if share.subdomain.is_none() {
+                share.subdomain = r.subdomain;
+            }
+            share.totals.add(&r.tokens, price);
+            share
+                .models
+                .entry(r.model)
+                .or_default()
+                .add(&r.tokens, price);
+        }
+    }
+
+    fn unpriced(&self) -> Vec<String> {
+        self.models
+            .iter()
+            .filter(|(_, c)| c.unpriced)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+    fn buckets(&self, window: &AccountUsagePeriodWindow) -> Vec<AccountUsageBucket> {
+        window
+            .bucket_keys
+            .iter()
+            .zip(&self.daily)
+            .map(|(date, c)| AccountUsageBucket {
+                date: date.clone(),
+                input_tokens: c.tokens.input,
+                output_tokens: c.tokens.output,
+                cache_read_tokens: c.tokens.cache_read,
+                cache_creation_tokens: c.tokens.cache_write,
+                total_tokens: c.tokens.total(),
+                value: c.value(),
+                amounts: c.amounts(),
+            })
+            .collect()
+    }
+
+    fn consumer(self, window: &AccountUsagePeriodWindow) -> AccountUsageResponse {
+        let daily = self.buckets(window);
+        let unpriced_models = self.unpriced();
+        let mut shares = self.shares.into_iter().collect::<Vec<_>>();
+        shares.sort_by_key(|(_, share)| share.totals.value_order());
+        let by_share = shares
+            .into_iter()
+            .map(|((_, share_id), share)| {
+                let t = share.totals.tokens;
+                UsageShareRow {
+                    share_id,
+                    share_name: share.name,
+                    subdomain: share.subdomain,
+                    input_tokens: t.input,
+                    output_tokens: t.output,
+                    cache_read_tokens: t.cache_read,
+                    cache_creation_tokens: t.cache_write,
+                    total_tokens: t.total(),
+                    value: share.totals.value(),
+                    models: models(share.models),
+                }
+            })
+            .collect();
+        let t = self.totals.tokens;
+        AccountUsageResponse {
+            period: window.period.clone(),
+            bucket_granularity: window.bucket_granularity.clone(),
+            days: window.days,
+            input_tokens: t.input,
+            output_tokens: t.output,
+            cache_read_tokens: t.cache_read,
+            cache_creation_tokens: t.cache_write,
+            total_tokens: t.total(),
+            value: self.totals.value(),
+            amounts: self.totals.amounts(),
+            empty_requests: self.empty,
+            unpriced_models,
+            models: models(self.models),
+            daily,
+            by_share,
+            token_market: self.market.map(|m| TokenMarketUsage {
+                total_tokens: m.tokens.total(),
+                value: m.value(),
+                paid_usd_micros: (self.paid * 10_000
+                    / i128::from(crate::market_common::MONEY_UNITS_PER_MINOR))
+                .to_string(),
+            }),
+        }
     }
 }
 

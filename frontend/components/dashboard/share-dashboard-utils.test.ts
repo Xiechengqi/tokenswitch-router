@@ -17,6 +17,7 @@ import {
   quotaSummary,
   providerQuotaDetails,
   recentSharePerformance,
+  requestServiceTierLabel,
   shareOutputThroughput,
   shareAppProviderRuntime,
   utilizationPercentForDisplay,
@@ -176,6 +177,22 @@ test("Cursor account fields survive the app-provider runtime projection", () => 
 
   assert.equal(providerAccountIdentity(runtime), "owner@example.com");
   assert.equal(providerAccountLevel(runtime), "Cursor Pro+");
+});
+
+test("Share logs show the requested and applied tiers only when they differ", () => {
+  assert.equal(requestServiceTierLabel({
+    clientServiceTier: "priority", serviceTierDecision: "server_disabled",
+  }), "priority → standard");
+  assert.equal(requestServiceTierLabel({
+    clientServiceTier: "standard", effectiveServiceTier: " ", serviceTierDecision: "client_standard",
+  }), "standard");
+  assert.equal(requestServiceTierLabel({
+    clientServiceTier: "standard", effectiveServiceTier: " PRIORITY ", serviceTierDecision: "forced_priority",
+  }), "standard → priority");
+  assert.equal(requestServiceTierLabel({ effectiveServiceTier: "priority" }), "priority");
+  assert.equal(requestServiceTierLabel({ clientServiceTier: "priority" }), "priority");
+  assert.equal(requestServiceTierLabel({ serviceTierDecision: "server_disabled" }), null);
+  assert.equal(requestServiceTierLabel({}), null);
 });
 
 function performanceLog(overrides: Partial<ShareRequestLog> = {}): ShareRequestLog {

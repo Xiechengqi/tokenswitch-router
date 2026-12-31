@@ -3632,8 +3632,8 @@ async fn embed_global_usage_svg(
                 GLOBAL_USAGE_CARD_CACHE_CONTROL,
             )
         }
-        Err(err) => svg_usage_response(
-            crate::embed_usage::render_usage_error_svg(&err.to_string(), &opts),
+        Err(_) => svg_usage_response(
+            crate::embed_usage::render_usage_error_svg("usage unavailable", &opts),
             GLOBAL_USAGE_CARD_CACHE_CONTROL,
         ),
     }
@@ -3669,8 +3669,8 @@ async fn embed_user_usage_svg(
             crate::embed_usage::render_usage_error_svg("usage not found or not public", &opts),
             USER_USAGE_CARD_CACHE_CONTROL,
         ),
-        Err(err) => svg_usage_response(
-            crate::embed_usage::render_usage_error_svg(&err.to_string(), &opts),
+        Err(_) => svg_usage_response(
+            crate::embed_usage::render_usage_error_svg("usage unavailable", &opts),
             USER_USAGE_CARD_CACHE_CONTROL,
         ),
     }
@@ -4291,20 +4291,22 @@ async fn my_usage_consumer(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(query): Query<AccountUsageQuery>,
-) -> Result<Json<AccountUsageResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     let email = require_session_email(&state, &headers).await?;
     let period = query.period.as_deref().unwrap_or("7d");
-    Ok(Json(state.store.usage_consumer(&email, period).await?))
+    let usage: AccountUsageResponse = state.store.usage_consumer(&email, period).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
 }
 
 async fn my_usage_provider(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(query): Query<AccountUsageQuery>,
-) -> Result<Json<ProviderUsageResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     let email = require_session_email(&state, &headers).await?;
     let period = query.period.as_deref().unwrap_or("7d");
-    Ok(Json(state.store.usage_provider(&email, period).await?))
+    let usage: ProviderUsageResponse = state.store.usage_provider(&email, period).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
 }
 
 async fn dashboard_presence(

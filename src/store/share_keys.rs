@@ -531,4 +531,62 @@ mod tests {
         assert!(create(&c, &user.id, rules(), now, None).is_err());
         assert!(create(&c, &user.id, rules(), now + chrono::Duration::days(1), None).is_ok());
     }
+
+    #[tokio::test]
+    async fn disabled_priority_leaves_daily_headroom() {
+        let (store, _config) = setup_store("key-standard").await;
+        let user = store
+            .ensure_user_by_email("keys@example.org")
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let book = store.price_book("inst").await.unwrap();
+        let mut log = test_share_request_log_entry("standard", "s", now.timestamp());
+        log.input_tokens = 1000;
+        log.output_tokens = 0;
+        log.client_service_tier = Some("priority".into());
+        log.service_tier_decision = Some("server_disabled".into());
+        let price =
+            crate::model_price_catalog::execution_price(book.at("gpt-5", now.timestamp()).unwrap())
+                .unwrap();
+        let tokens = crate::share_value_pricing::ValueTokens {
+            fresh_input: 1000,
+            ..Default::default()
+        };
+        let cost = price.price("standard", &tokens).unwrap().usage_picos;
+        assert!(price.price("priority", &tokens).unwrap().usage_picos > cost + 1);
+        let c = store.conn.lock().await;
+        let raw = create(
+            &c,
+            &user.id,
+            Rules {
+                name: "Limited".into(),
+                share_ids: vec![],
+                daily_limit_picos: Some((cost + 1).to_string()),
+                expires_ms: None,
+            },
+            now,
+            None,
+        )
+        .unwrap();
+        let hash = hash_token(&raw);
+        let actor = lookup(&c, &hash, now.timestamp_millis(), false)
+            .unwrap()
+            .unwrap();
+        c.execute("INSERT INTO share_key_requests(request_id,key_id,share_id,installation_id,accepted_at) VALUES('standard',?1,'s','inst',?2)",params![actor.key_id,now.timestamp()]).unwrap();
+        assert!(save_log(&c, "inst", &log, &book).unwrap());
+        let used: String = c
+            .query_row(
+                "SELECT usage_picos FROM share_key_days WHERE key_id=?1",
+                params![actor.key_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(used, cost.to_string());
+        assert!(
+            lookup(&c, &hash, now.timestamp_millis(), false)
+                .unwrap()
+                .is_ok()
+        );
+    }
 }

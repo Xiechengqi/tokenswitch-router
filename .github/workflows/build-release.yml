@@ -145,6 +145,7 @@ jobs:
           npm run test:providers
           npm run test:share-model-probe
           npm run test:share-email-usage
+          npm run test:account-usage
           npm run test:share-model-health-heatmap
           npm run test:share-account-identity
           npm run test:model-routing

@@ -385,6 +385,15 @@ location.reload();
 | AC-21 | 账户 → 安全 | 查看空态，切换「不发送」并刷新，分别测试直连、网关、WebSocket 和 Token 市场 | 双语 400，提示移除上下文或新开会话，不能自动重试。上游、额度、订单、钱包、熔断和按量继续均无变化。普通请求和本人 Share 可用 |
 | AC-22 | 切回提醒 | 查看 TokenSwitch 停用链接，点「我已更换」，再发送同一测试密钥 | 已处理行消失，再出现会重新提醒。管理和调用 Key 均无法读写设置、查看或处理记录 |
 | AC-23 | 误报与性能 | 检查示例、占位符、普通单词、图片、只有标题的 PEM、UUID 和 git 哈希，另测 JSON 转义多行私钥 | 只有完整私钥命中。release 下 1 MiB 常规正文扫描不超过 5 ms，更大的正文在阻塞线程检查 |
+| AC-24 | 中英文，390 和 1360 像素 | 打开 `/account/usage/`，切换两个视角 | 顶部有官方价估值、平台余额链接、Token 和请求数。数字不折行，页面不横向滚动。窄表只留模型、请求、Token 和金额 |
+| AC-25 | 含缓存读写，浏览器时区与 UTC 不同 | 切换 24 小时、7 天、30 天，再切金额和 Token | 默认按金额。每小时显示本地 HH:00，每日注明按 UTC 日计。输入、输出、缓存读、缓存写在占比条、图例、趋势中颜色一致，四项金额之和等于总额 |
+| AC-26 | 同一模型有长短请求、请求快速但按标准执行的日志 | 核对模型表、趋势和来源表 | 单次判断长上下文，降档按标准价。三处合计与总额一致，模型按金额降序，正数不到一分显示 `<$0.01` |
+| AC-27 | 分别准备部分缺价、全部缺价、失败和成功但没报用量的请求 | 查看金额、图表、模型表下方 | 部分缺价标 ≥ 并列出模型。全部缺价只画 Token，隐藏切换。无价行排最后。有用量但无模型名显示「未知模型」。无用量不列模型，只提示其中状态码出错的次数 |
+| AC-28 | 两名买家，含多次尝试、成功、中断有用量及失败无用量的订单 | 查看「按来源」，切换账号和供应视角 | 每个 Share 显示地址或名称。Token 市场每单只算一次，实付单列。看不到另一买家的订单。供应视角可展开查看各 Share、模型、调用方的金额和请求数 |
+| AC-29 | 有 Token 市场消费并已打开用量页 | 访问个人和全站 SVG、全站 JSON，关掉公开开关后再访问个人卡片 | 公开输出没有金额、实付、来源或新增明细。全站不重复加订单。关掉后个人卡片立即不可见 |
+| AC-30 | 有每日上限的 Key，标准价低于上限且快速价高于上限 | 发送一笔被降为标准档的请求，再调用一次 | 今日用量按标准价计入，下一次调用不因这笔用量被拦 |
+
+账户用量的前端单测为 `npm run test:account-usage`。用 12 万行日志另测首次加载和最长单次持锁时间，单次持锁应不超过 100 毫秒。
 
 ### 9.1 账户 Share 只读监控(AS)
 
@@ -794,6 +803,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | 文件 | 用例 |
 |---|---|
 | `market/actual-price.ts`、`market/usage-comparison.tsx`、`market/token/bill-table.tsx`、`market/token/model-drawer.tsx`、`market/daily/day-usage.tsx`、`market/daily/shop.tsx`、`market/daily/checkout.tsx`、`market/daily/subscriptions.tsx`、`lib/user-notifications.ts` | UC-01~UC-05 |
+| `dashboard/account-usage-page.tsx`、`dashboard/account-usage-shared.tsx`、`dashboard/provider-usage-installations.tsx` | AC-24~AC-30 |
 | `layout/app-shell.tsx` | A-01, A-07~A-15, A-20 |
 | `auth/login-dialog.tsx`, `auth-provider.tsx` | A-02~A-06, A-12, A-21~A-26 |
 | `announcement/*` | A-16~A-19 |

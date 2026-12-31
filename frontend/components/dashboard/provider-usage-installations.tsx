@@ -3,27 +3,41 @@
 import * as React from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { UsageModelTable } from "@/components/dashboard/account-usage-shared";
+import { formatUsageValue, usageHeading, UsageModelTable, UsageRow, UsageTable } from "@/components/dashboard/account-usage-shared";
 import { shareDisplayName } from "@/lib/share-display-name";
 import type { ProviderInstallationUsage, ProviderShareUsage, UsageCallerRow } from "@/lib/types";
-import { compactTokens } from "@/lib/utils";
+import { compactTokens, formatNumber } from "@/lib/utils";
 
-export function ProviderCallerRow({ row, t }: {
-  row: UsageCallerRow;
-  t: ReturnType<typeof useLocaleText>["t"];
-}) {
+type Translate = ReturnType<typeof useLocaleText>["t"];
+
+export function ProviderCallerRow({ row, t }: { row: UsageCallerRow; t: Translate }) {
   const label = row.kind === "tokenMarket"
     ? t("account.providerUsage.tokenMarket")
     : row.kind === "owner"
       ? t("account.providerUsage.owner", { email: row.email })
       : row.email || "-";
+  return <UsageRow row={row} label={label} t={t} />;
+}
+
+function UsageToggle({ name, hint, data, open, toggle, t }: {
+  name: string; hint?: string; data: ProviderShareUsage | ProviderInstallationUsage;
+  open: boolean; toggle: () => void; t: Translate;
+}) {
+  const Arrow = open ? ChevronDown : ChevronRight;
   return (
-    <tr className="border-t">
-      <td className="break-words px-1.5 py-2">{label}</td>
-      <td className="overflow-hidden px-1.5 py-2 text-right font-mono font-semibold tabular-nums">
-        {compactTokens(row.totalTokens)}
-      </td>
-    </tr>
+    <button type="button" aria-expanded={open} onClick={toggle}
+      className="flex h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left text-xs hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+      <Arrow className="size-3.5 shrink-0 text-slate-500" aria-hidden />
+      <span title={name} className="min-w-0 flex-1 truncate font-semibold">{name}</span>
+      {hint && <span className="hidden max-w-40 truncate text-slate-500 @2xl:inline">{hint}</span>}
+      <span className="flex flex-col items-end whitespace-nowrap text-[11px] tabular-nums text-slate-600 @lg:flex-row @lg:gap-3 @lg:text-xs">
+        {data.requests != null && <span>{formatNumber(data.requests)} {t("account.usage.requests")}</span>}
+        <span>{compactTokens(data.totalTokens)} {t("account.usage.tokens")}</span>
+      </span>
+      <span className="whitespace-nowrap font-semibold tabular-nums">
+        {formatUsageValue(data.usdMicros, data.unpriced) ?? (data.totalTokens ? t("account.usage.noPrice") : "—")}
+      </span>
+    </button>
   );
 }
 
@@ -31,73 +45,21 @@ function ShareBlock({ share }: { share: ProviderShareUsage }) {
   const { t } = useLocaleText();
   const [open, setOpen] = React.useState(false);
   const name = shareDisplayName(share, share.shareId);
-  const sortedModels = React.useMemo(() => {
-    const rows = [...(share.models || [])];
-    rows.sort((a, b) => b.totalTokens - a.totalTokens);
-    return rows;
-  }, [share.models]);
-
   return (
-    <div className="min-w-0 rounded-lg border border-border bg-background">
-      <button
-        type="button"
-        aria-expanded={open}
-        className="flex min-h-11 w-full items-center gap-2 px-3 py-2.5 text-left"
-        onClick={() => setOpen((value) => !value)}
-      >
-        {open ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        )}
-        <span title={name} className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
-          {name}
-        </span>
-        {name !== share.shareId ? (
-          <span className="hidden max-w-[140px] truncate font-mono text-[10px] text-muted-foreground sm:inline">
-            {share.shareId}
-          </span>
-        ) : null}
-        <span className="font-mono text-sm font-semibold tabular-nums text-foreground">
-          {compactTokens(share.totalTokens)}
-        </span>
-      </button>
-      {open ? (
-        <div className="grid gap-3 border-t px-3 py-3">
-          <div>
-            <div className="mb-1.5 text-[11px] font-mono uppercase tracking-[0.08em] text-muted-foreground">
-              {t("account.usage.models")}
-            </div>
-            <UsageModelTable models={sortedModels} t={t} emptyMessage={t("account.usage.empty")} />
-          </div>
-          {(share.callers || []).length ? (
-            <div>
-              <div className="mb-1.5 text-[11px] font-mono uppercase tracking-[0.08em] text-muted-foreground">
-                {t("account.providerUsage.caller")}
-              </div>
-              <div className="overflow-hidden rounded-md border">
-                <table className="w-full table-fixed border-collapse text-[11px]">
-                  <colgroup>
-                    <col className="w-[55%]" />
-                    <col className="w-[45%]" />
-                  </colgroup>
-                  <thead className="bg-muted/50 text-left font-mono uppercase tracking-[0.08em] text-muted-foreground">
-                    <tr>
-                      <th className="px-1.5 py-2">{t("account.providerUsage.caller")}</th>
-                      <th className="px-1.5 py-2 text-right">{t("account.usage.total")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(share.callers || []).map((row) => (
-                      <ProviderCallerRow key={row.email} row={row} t={t} />
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ) : null}
+    <div className="@container min-w-0 rounded-lg border border-slate-300">
+      <UsageToggle name={name} hint={name !== share.shareId ? share.shareId : undefined} data={share}
+        open={open} toggle={() => setOpen(!open)} t={t} />
+      {open && (
+        <div className="grid min-w-0 gap-2 border-t p-2 sm:p-3">
+          <h4 className={usageHeading}>{t("account.usage.models")}</h4>
+          <UsageModelTable models={share.models} t={t} />
+          {!!share.callers?.length && (
+            <UsageTable label={t("account.providerUsage.caller")} t={t}>
+              {share.callers.map((row) => <ProviderCallerRow key={row.email} row={row} t={t} />)}
+            </UsageTable>
+          )}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }
@@ -105,60 +67,25 @@ function ShareBlock({ share }: { share: ProviderShareUsage }) {
 function InstallationBlock({ installation }: { installation: ProviderInstallationUsage }) {
   const { t } = useLocaleText();
   const [open, setOpen] = React.useState(true);
-  const label = installation.label || installation.installationId;
   return (
-    <section className="grid gap-2 rounded-xl border border-border bg-card p-3 sm:p-4">
-      <button
-        type="button"
-        aria-expanded={open}
-        className="flex w-full items-center gap-3 text-left"
-        onClick={() => setOpen((value) => !value)}
-      >
-        {open ? (
-          <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
-        ) : (
-          <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-semibold text-foreground">{label}</div>
-          <div className="truncate font-mono text-[11px] text-muted-foreground">
-            {installation.installationId}
-          </div>
-        </div>
-        <div className="text-right">
-          <div className="font-mono text-base font-semibold tabular-nums tracking-tight text-foreground">
-            {compactTokens(installation.totalTokens)}
-          </div>
-          <div className="text-[11px] text-muted-foreground">
-            {t("account.providerUsage.shares")}: {installation.shares.length}
-          </div>
-        </div>
-      </button>
-      {open ? (
-        <div className="grid gap-2 pl-1 sm:pl-2">
-          {installation.shares.map((share) => (
-            <ShareBlock key={share.shareId} share={share} />
-          ))}
-        </div>
-      ) : null}
-    </section>
+    <div className="@container grid min-w-0 gap-2 rounded-xl border border-border bg-card p-2 sm:p-3">
+      <UsageToggle name={installation.label || installation.installationId}
+        hint={`${installation.installationId} · ${installation.shares.length} ${t("account.providerUsage.shares")}`}
+        data={installation} open={open} toggle={() => setOpen(!open)} t={t} />
+      {open && installation.shares.map((share) => <ShareBlock key={share.shareId} share={share} />)}
+    </div>
   );
 }
 
-/** Provider usage by Client installation, then by Share, busiest first. */
 export function ProviderUsageInstallations({ installations }: { installations: ProviderInstallationUsage[] }) {
   const { t } = useLocaleText();
   return (
-    <section className="grid gap-2">
-      <h3 className="text-sm font-semibold text-foreground">{t("account.providerUsage.installations")}</h3>
-      {installations.length ? (
-        <div className="grid gap-3">
-          {installations.map((installation) => (
-            <InstallationBlock key={installation.installationId} installation={installation} />
-          ))}
-        </div>
-      ) : (
-        <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-sm text-muted-foreground">
+    <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="usage-installations">
+      <h3 id="usage-installations" className={usageHeading}>{t("account.providerUsage.installations")}</h3>
+      {installations.length ? installations.map((installation) => (
+        <InstallationBlock key={installation.installationId} installation={installation} />
+      )) : (
+        <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">
           {t("account.providerUsage.noInstallations")}
         </p>
       )}

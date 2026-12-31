@@ -95,6 +95,7 @@ import {
   providerModelMap,
   requestBelongsToApp,
   requestModelRoute,
+  requestServiceTierLabel,
   resolveShareAppRuntime,
   runtimeEndpointSummary,
   shareApiParts,
@@ -2434,6 +2435,7 @@ export function ShareRequestLogs({
   return (
     <div className="grid gap-2">
       {logs.slice(0, 10).map((log) => {
+        const serviceTier = requestServiceTierLabel(log);
         const imagePreview = imagePreviews[log.requestId];
         const test = log.imageSummary?.isTest ? testResults.find(item => item.requestId === log.requestId) : undefined;
         const deliveryFailed = test && test.delivery !== "received";
@@ -2482,15 +2484,8 @@ export function ShareRequestLogs({
                           log.effectiveReasoningEffort}
                     </span>
                   ) : null}
-                  {log.clientServiceTier || log.effectiveServiceTier ? (
-                    <span>
-                      {t("dashboard.serviceTier")}:{" "}
-                      {log.clientServiceTier &&
-                      log.effectiveServiceTier &&
-                      log.clientServiceTier !== log.effectiveServiceTier
-                        ? `${log.clientServiceTier} → ${log.effectiveServiceTier}`
-                        : log.effectiveServiceTier || log.clientServiceTier}
-                    </span>
+                  {serviceTier ? (
+                    <span>{t("dashboard.serviceTier")}: {serviceTier}</span>
                   ) : null}
                   <span title={formatDateTime(log.createdAt * 1000)}>
                     {formatRelativeTime(log.createdAt * 1000, locale)}

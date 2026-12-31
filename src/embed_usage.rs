@@ -1,6 +1,6 @@
 use chrono::Utc;
 
-use crate::models::{AccountUsageResponse, GlobalUsageResponse, UsageModelRow};
+use crate::models::{GlobalUsageResponse, PublicUsageResponse, UsageModelRow};
 
 struct ThemePalette {
     bg: &'static str,
@@ -402,7 +402,7 @@ pub fn render_global_usage_svg(
 
 pub fn render_user_usage_svg(
     email: &str,
-    data: &AccountUsageResponse,
+    data: &PublicUsageResponse,
     opts: &EmbedRenderOptions,
 ) -> String {
     let mut opts = opts.clone();
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn render_hides_optional_blocks() {
-        let data = AccountUsageResponse {
+        let data = PublicUsageResponse {
             period: "7d".into(),
             bucket_granularity: "day".into(),
             days: 7,
@@ -575,7 +575,6 @@ mod tests {
                 cache_creation_tokens: 20,
             }],
             daily: vec![],
-            by_share: vec![],
         };
         let mut opts = EmbedRenderOptions::default();
         opts.show_breakdown = false;
