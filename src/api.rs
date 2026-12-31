@@ -615,6 +615,7 @@ pub fn router(state: ServerState) -> Router {
             "/v1/shares/:share_id/settings",
             patch(update_share_settings),
         )
+        .route("/v1/shares/:share_id/free-users", get(share_free_users))
         .route(
             "/v1/shares/:share_id/account-reset-details",
             get(share_account_reset_details),
@@ -8397,6 +8398,24 @@ async fn batch_sync_share_descriptors(
         .batch_sync_share_descriptors(input, extract_client_metadata(&headers, addr))
         .await?;
     Ok(Json(ShareDescriptorBatchSyncResponse { ok: true, acks }))
+}
+
+async fn share_free_users(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    require_share_owner(&state, &headers, &share_id).await?;
+    let conn = state.store.conn.lock().await;
+    let count = crate::market_notifications::free_user_count_tx(
+        &conn,
+        &share_id,
+        Utc::now().timestamp_millis(),
+    )?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({"count": count})),
+    ))
 }
 
 async fn get_share_settings_edit(

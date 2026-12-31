@@ -59,7 +59,7 @@ pub(crate) mod starts;
 pub(crate) mod supply;
 mod switch;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) mod usage;
 pub(crate) mod views;
 pub(crate) mod whole;

@@ -1104,3 +1104,57 @@ test("broken manual access payloads never leak contact data or throw in the bell
     }
   }
 });
+
+test("free Share notices use the queued market and price snapshot, with one local action", () => {
+  const a = { id: "a", name: "alpha", offerId: "sdo_a", dailyUnits: "12960000", trial: true, marketAvailable: true };
+  const b = { id: "b", name: "beta", offerId: "sdo_b", dailyUnits: "43200", trial: false, marketAvailable: true };
+  for (const locale of ["zh-CN", "en"] as const) {
+    const zh = locale === "zh-CN";
+    for (const kind of ["share_free_ended", "share_free_listed"] as const) {
+      const listed = kind === "share_free_listed";
+      const one = accessBell(kind, [a]);
+      const group = accessBell(kind, [a, b]);
+      assert.ok(MARKET_NOTIFICATION_KINDS.includes(kind));
+      assert.equal(notificationCategoryKey(one), "notificationCenter.category.shareAccess");
+      assert.ok(messages[locale][notificationKindKey(kind)]);
+      assert.ok(messages[locale][notificationTypeKey(kind)]);
+      assert.equal(messages[locale][shareAccessActionKey(one)], listed ? (zh ? "查看" : "View") : (zh ? "看看 Share 市场" : "Open Share market"));
+      assert.equal(notificationHref(one), listed ? "/share-market/?offer=sdo_a" : "/share-market/");
+      assert.equal(notificationHref(group), "/share-market/");
+      const single = localizedNotice(one, locale)!;
+      const multiple = localizedNotice(group, locale)!;
+      assert.equal(single.title, listed
+        ? zh ? "你免费用过的 alpha 开始出租" : "alpha, which you used for free, is now for rent"
+        : zh ? "alpha 不再免费开放" : "alpha is no longer free to use");
+      assert.equal(single.summary, listed
+        ? zh ? "每天 $1.50 起。可以先试用。" : "From $1.50 a day. A trial is available."
+        : zh ? "新的请求会被拒绝。Share 市场里有别的可以租。" : "New requests are refused. Other Shares are available to rent.");
+      assert.equal(multiple.title, listed
+        ? zh ? "你免费用过的 2 份 Share 开始出租" : "2 Shares you used for free are now for rent"
+        : zh ? "2 份 Share 不再免费开放" : "2 Shares are no longer free to use");
+      assert.match(multiple.summary!, /alpha.*\nbeta/);
+      if (listed) {
+        assert.match(multiple.summary!, /beta.*\$0\.005/);
+        assert.equal(multiple.summary!.split(zh ? "可以先试用。" : "A trial is available.").length, 2);
+      } else {
+        const empty = localizedNotice(accessBell(kind, [{ ...a, marketAvailable: false }]), locale)!;
+        assert.equal(empty.summary, zh ? "新的请求会被拒绝。可以在 Share 市场设个上架提醒。"
+          : "New requests are refused. You can set an alert in the Share market.");
+      }
+    }
+  }
+});
+
+test("broken free Share snapshots cannot expose a contact or supply a link", () => {
+  for (const shares of [null, [], [null], [1], [{ name: "guest@example.test", offerId: "a/b?x", dailyUnits: "NaN" }],
+    [{ name: "192.0.2.5", offerId: "guest@example.test", dailyUnits: "12960000", marketAvailable: false }],
+    [{ name: "guest@example.test", offerId: "https://untrusted.example", dailyUnits: "9".repeat(1000) }]]) {
+    for (const kind of ["share_free_ended", "share_free_listed"]) {
+      const row = accessBell(kind, shares);
+      assert.equal(notificationHref(row), "/share-market/");
+      for (const locale of ["en", "zh-CN"]) {
+        assert.doesNotMatch(JSON.stringify(localizedNotice(row, locale)), /@|192\.0|undefined|NaN|untrusted/);
+      }
+    }
+  }
+});

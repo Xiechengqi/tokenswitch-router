@@ -92,7 +92,9 @@ fn opted_out_bell_kinds_are_still_queued_but_external_delivery_is_disabled() {
         );
         expected.push(event);
     }
-    assert_eq!(expected.len(), 39);
+    assert_eq!(expected.len(), 41);
+    assert!(expected.iter().any(|kind| kind == "share_free_ended"));
+    assert!(expected.iter().any(|kind| kind == "share_free_listed"));
     assert!(expected.iter().any(|kind| kind == "share_access_granted"));
     assert!(expected.iter().any(|kind| kind == "share_access_ended"));
     assert!(expected.iter().any(|kind| kind == "client_console_down"));

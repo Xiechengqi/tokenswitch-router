@@ -232,6 +232,8 @@ export default {
  "clientShares.unlisted": "Not currently listed. Your existing rental can still be managed here.",
  "dashboard.access.private": "Private",
  "dashboard.access.privateHint": "Only the owner and the users below can call it.",
+ "dashboard.access.freeUser": "1 person used this Share for free in the last 30 days. We’ll notify them when you turn off free access.",
+ "dashboard.access.freeUsers": "{count} people used this Share for free in the last 30 days. We’ll notify them when you turn off free access.",
  "dashboard.access.public": "Public",
  "dashboard.access.publicHint": "Signed-in users outside the blocklist can call this Share with their own API token.",
  "dashboard.access.publicUsersNote": "Public: users below only carry personal limits. Removing a user lifts their limit; it does not block them.",

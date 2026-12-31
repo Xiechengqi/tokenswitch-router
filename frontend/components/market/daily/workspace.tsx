@@ -95,8 +95,10 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const [query, setQuery] = React.useState(() => new URLSearchParams(typeof window === "undefined" ? address : window.location.search));
   const tool = useTool(address);
   const target = marketTarget(query, catalog.data?.items);
-  const [wanted, want] = React.useState(target.dailyUsd ?? 30);
-  const [whole, rentWhole] = React.useState(target.whole);
+  const [pickedDaily, want] = React.useState<number>();
+  const [pickedWhole, rentWhole] = React.useState<boolean>();
+  const wanted = pickedDaily ?? target.dailyUsd ?? 30;
+  const whole = pickedWhole ?? target.whole;
   const [buying, buy] = React.useState<Item>();
   const [trying, tryOut] = React.useState<Item>();
   const [buyLinkFailed, setBuyLinkFailed] = React.useState(false);
@@ -144,11 +146,15 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
 
   React.useEffect(() => {
     const next = new URLSearchParams(window.location.search);
-    const { dailyUsd, whole } = marketTarget(next);
+    const { dailyUsd, whole, offer } = marketTarget(next);
     setQuery(next);
     setBuyLinkFailed(false);
     if (dailyUsd) want(dailyUsd);
     if (dailyUsd || whole) rentWhole(whole);
+    if (offer && !dailyUsd && !whole) {
+      want(undefined);
+      rentWhole(undefined);
+    }
   }, [address]);
 
   // Consume a press only once the viewer's own list is ready. The dialog

@@ -556,6 +556,8 @@ export default {
  "shareMarket.idle.loss": "From their next renewals, you’d take home {loss} less every 30 days from {count} existing buyers combined.",
  "shareMarket.idle.lossOne": "From the next renewal, you’d take home {loss} less every 30 days from one existing buyer.",
  "shareMarket.idle.minimum": "Your minimum is ${min}/day. The median for similar Shares is ${median}/day.",
+ "shareMarket.freeUser": "1 person used this Share for free in the last 30 days. We’ll notify them when you list it.",
+ "shareMarket.freeUsers": "{count} people used this Share for free in the last 30 days. We’ll notify them when you list it.",
  "shareMarket.idle.noTrial": "At least half of similar Shares offer a free trial. Yours doesn’t.",
  "shareMarket.idle.notWorth": "Matching the lowest price wouldn’t pay off. New income wouldn’t exceed the loss on renewals.",
  "shareMarket.idle.rank": "Your price ranks {rank} of {count} comparable Shares available now. The lowest price is {price}.",

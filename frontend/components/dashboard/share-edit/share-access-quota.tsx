@@ -5,6 +5,7 @@ import { Button } from "@heroui/react";
 import { Globe2, Lock } from "lucide-react";
 import { ChoiceCard } from "@/components/common/choice-card";
 import { InfoHint } from "@/components/common/info-hint";
+import { ShareFreeUsers } from "@/components/dashboard/share-free-users";
 import type { TFn } from "@/components/dashboard/share-dashboard-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
@@ -27,11 +28,13 @@ import { ShareEditSection, ShareEditSubheading } from "./share-edit-section";
 export function ShareAccessModeField({
   t,
   freeAccess,
+  publicShareId,
   disabled,
   onChange,
 }: {
   t: TFn;
   freeAccess: boolean;
+  publicShareId?: string;
   disabled?: boolean;
   onChange?: (freeAccess: boolean) => void;
 }) {
@@ -63,7 +66,10 @@ export function ShareAccessModeField({
           onChange={() => onChange(false)}
           icon={Lock}
           title={t("dashboard.access.private")}
-          description={t("dashboard.access.privateHint")}
+          description={<>
+            {t("dashboard.access.privateHint")}
+            {publicShareId && !freeAccess && !disabled ? <ShareFreeUsers shareId={publicShareId} action="close" /> : null}
+          </>}
           selectedLabel={t("dashboard.access.selected")}
         />
         <ChoiceCard

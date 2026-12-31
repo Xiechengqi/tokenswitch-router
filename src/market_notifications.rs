@@ -51,6 +51,7 @@ mod safety;
 mod safety_tests;
 mod seller;
 mod share_access;
+pub(crate) use share_access::count_tx as free_user_count_tx;
 mod share_account;
 mod topup;
 mod tracking;
@@ -547,6 +548,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Share 使用权限已结束",
     },
     NotificationKind {
+        kind: "share_free_ended",
+        mandatory: false,
+        subject_en: "Free Share access ended",
+        subject_zh: "Share 不再免费开放",
+    },
+    NotificationKind {
+        kind: "share_free_listed",
+        mandatory: false,
+        subject_en: "A Share you used for free is now for rent",
+        subject_zh: "免费用过的 Share 开始出租",
+    },
+    NotificationKind {
         kind: "share_quota_low",
         mandatory: false,
         subject_en: "Less than 20% of the Share allowance remains",
@@ -1002,19 +1015,7 @@ fn preferences_tx(conn: &Connection, user_id: &str) -> Result<Vec<PreferenceView
             )
         })
         .map(|entry| {
-            let enabled = if entry.mandatory {
-                true
-            } else {
-                conn.query_row(
-                    "SELECT enabled FROM market_notification_preferences
-                     WHERE user_id = ?1 AND event_kind = ?2",
-                    params![user_id, entry.kind],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(db_error("read notification preference"))?
-                .is_none_or(|value| value == 1)
-            };
+            let enabled = entry.mandatory || !opted_out_tx(conn, user_id, entry.kind)?;
             Ok(PreferenceView {
                 event_kind: entry.kind,
                 mandatory: entry.mandatory,
@@ -1197,10 +1198,13 @@ struct Recipient {
 }
 
 pub(crate) fn opted_out_tx(conn: &Connection, user: &str, event: &str) -> Result<bool, AppError> {
+    // Honour an existing group opt-out until the new kinds have explicit preferences.
+    let fallback =
+        matches!(event, "share_free_ended" | "share_free_listed").then_some("share_access_ended");
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM market_notification_preferences
-         WHERE user_id=?1 AND event_kind=?2 AND enabled=0)",
-        params![user, event],
+        "SELECT coalesce((SELECT enabled=0 FROM market_notification_preferences
+         WHERE user_id=?1 AND event_kind IN (?2,?3) ORDER BY event_kind=?2 DESC LIMIT 1),0)",
+        params![user, event, fallback],
         |row| row.get(0),
     )
     .map_err(db_error("read notification preference"))
@@ -2493,10 +2497,19 @@ pub async fn run_service(
     let mut accounts = share_account::Monitor::default();
     let mut consoles = client_console::Monitor::default();
     let mut access = share_access::Monitor::default();
+    let mut free = share_access::Monitor::default();
+    let mut free_checks = tokio::time::interval(Duration::from_secs(600));
+    free_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut digests = tokio::time::interval(Duration::from_secs(60));
     digests.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = free_checks.tick() => {
+                let conn = state.store.conn.lock().await;
+                if free.tick_free(&conn, Utc::now()).is_err() {
+                    tracing::warn!("free Share notice check deferred");
+                }
+            }
             _ = digests.tick() => {
                 let conn = state.store.conn.lock().await;
                 let result = conn.transaction_with_behavior(TransactionBehavior::Immediate)

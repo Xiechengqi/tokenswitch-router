@@ -556,6 +556,8 @@ export default {
  "shareMarket.idle.loss": "现有 {count} 个买家下期起每 30 天共少付 {loss}（按扣佣后到手额算）。",
  "shareMarket.idle.lossOne": "现有 1 个买家下期起每 30 天少付 {loss}（按扣佣后到手额算）。",
  "shareMarket.idle.minimum": "最低要买 ${min}/天，同类多数的最低购买不超过 ${median}/天。",
+ "shareMarket.freeUser": "最近 30 天有 1 个人免费用过这份 Share，上架后会通知他们。",
+ "shareMarket.freeUsers": "最近 30 天有 {count} 个人免费用过这份 Share，上架后会通知他们。",
  "shareMarket.idle.noTrial": "至少一半同类能免费试用，你的没开。",
  "shareMarket.idle.notWorth": "跟到最低价不划算，新收入抵不过续订少收的钱。",
  "shareMarket.idle.rank": "同类 {count} 个能买的里，你的价格排第 {rank}，最低 {price}。",
