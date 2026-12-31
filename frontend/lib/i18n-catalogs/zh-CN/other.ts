@@ -45,7 +45,7 @@ export default {
  "binancePay.cashier.tab.app": "币安 App",
  "binancePay.cashier.tab.manual": "手动",
  "binancePay.cashier.tab.scan": "扫码",
- "binancePay.cashier.tagline": "即时到账 · 0 手续费",
+ "binancePay.cashier.tagline": "付款后自动确认到账",
  "binancePay.cashier.timeLeft": "剩余时间",
  "binancePay.cashier.timeLeftLabel": "剩余支付时间：{time}",
  "binancePay.cashier.title": "Binance Pay 转账",

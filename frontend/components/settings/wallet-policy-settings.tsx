@@ -5,7 +5,7 @@ import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { WALLET_INPUT } from "@/components/market/wallet-primitives";
 import { ApiError } from "@/lib/api";
-import { formatMinorUsd, parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
+import { formatMinorUsd, parseNonNegativeUsdMinor, topupCredit } from "@/lib/market-wallet-money";
 import {
   getWalletPolicy,
   saveWalletPolicy,
@@ -98,6 +98,7 @@ export function WalletPolicySettings({ canManageFinance }: { canManageFinance: b
     }
   };
   const rateBps = parseNonNegativeUsdMinor(fee);
+  const exampleCredit = rateBps !== null && rateBps <= 10_000 ? topupCredit(10_000, rateBps) : null;
   const canEdit = canManageFinance && policy?.canEdit === true;
   const disabled = busy || !canEdit || stale;
   const transfer = transferDraft ?? policy;
@@ -117,7 +118,11 @@ export function WalletPolicySettings({ canManageFinance }: { canManageFinance: b
         <label className="grid max-w-xs gap-1 text-sm font-medium">{t("walletPolicy.rate")}
           <input required inputMode="decimal" className={WALLET_INPUT} disabled={disabled} value={fee} onChange={e => { setFee(e.target.value); setSaved(false); }} />
         </label>
-        {rateBps !== null && rateBps <= 10000 && <p className="text-sm text-muted-foreground">{t("settings.wallet.feeExample", { paid: formatMinorUsd(10000 + rateBps) })}</p>}
+        {exampleCredit !== null && <p className="text-sm text-muted-foreground">
+          {exampleCredit === 0 ? t("settings.wallet.feeBlocksTopup") : t("settings.wallet.feeExample", {
+            credit: formatMinorUsd(exampleCredit), fee: formatMinorUsd(10_000 - exampleCredit),
+          })}
+        </p>}
         <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4">
           <div className="mr-auto flex min-w-0 items-center gap-1">
             <h3 className="font-semibold">{t("settings.wallet.transfers")} · {t(`settings.wallet.${transferState(policy)}`)}</h3>
