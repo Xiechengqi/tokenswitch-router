@@ -17,7 +17,7 @@ import { clearBalanceErrand } from "@/lib/balance-errand";
 import { trialHours } from "@/lib/client-checkout";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { updateShareAfterTrial } from "@/lib/market-wallet-api";
-import { formatUnitsCentsUp, suggestedTopupAmount } from "@/lib/market-wallet-money";
+import { formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { validWalletQuoteFunding } from "@/lib/market-wallet-quote";
 import { onlineMarketError } from "@/lib/online-client-market";
 import { sameLoginContext } from "@/lib/password-auth";
@@ -113,7 +113,6 @@ export function ClientAfterTrialDialog({
                 active
                 purpose={t("clientMarket.afterTrial.topupPurpose", { missing: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })}
                 requiredUnits={(BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString()}
-                suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
                 idPrefix="client-after-trial-topup"
                 returnPath="/client-market/?view=catalog&scope=mine"
                 onBusyChange={setTopupBusy}

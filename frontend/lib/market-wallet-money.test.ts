@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  defaultTopupAmount, linkedTopupUnits, remainingTopupMinor, topupFormAmount,
+  topupProgress, topupQuoteCoverage, topupTarget, voucherTopup, walletAmountPath, walletTopupNeeds,
+} from "./wallet-topup";
+import {
   formatWalletUnits,
   formatCnyFen,
   verifiedPerpayCheckoutUrl,
@@ -10,6 +14,8 @@ import {
   parseNonNegativeUsdMinor,
   parseTopupMinor,
   topupBounds,
+  topupCredit,
+  topupPayFor,
   payableCheckoutUrl,
   safeCheckoutUrl,
   safeMarketReturnPath,
@@ -21,7 +27,7 @@ import {
   topupAutoCheckCountdown,
   formatTopupCountdown,
   walletTopupHref,
-  suggestedTopupAmount,
+  suggestedTokenTopupUnits,
   shortfallMinor,
   formatUnitsCentsUp,
   formatUnitsCentsDown,
@@ -81,6 +87,196 @@ test("missing, empty and malformed credit ranges fail closed", () => {
   ]) assert.equal(topupBounds(channel), null);
   // An exactly one-cent-wide feasible interval is not an empty range.
   assert.deepEqual(topupBounds({ minCreditMinor: 100, maxCreditMinor: 100 }), { min: 100, max: 100 });
+});
+
+const paymentRange = { min: 100, max: 100_000 };
+
+test("maintenance fees match Rust topup_amounts and topup_bounds, including a half cent", () => {
+  for (const [pay, fee, credit] of [[1_000, 50, 950], [100_000, 5_000, 95_000], [110, 6, 104]]) {
+    assert.equal(topupCredit(pay, 500), credit);
+    assert.equal(pay - topupCredit(pay, 500), fee);
+  }
+  assert.equal(topupCredit(100, 0), 100);
+  assert.equal(topupCredit(101, 5_000), 50);
+  assert.equal(topupCredit(100, 10_000), 0);
+});
+
+test("top-ups cover the credit shortfall or show exactly what the channel maximum buys", () => {
+  const pay = (needMinor: number, whole = false, bounds = paymentRange, feeBps = 500) =>
+    topupPayFor({ needMinor, feeBps, bounds, whole });
+  assert.deepEqual(pay(15_022), { payMinor: 15_813, creditMinor: 15_022, enough: true });
+  assert.deepEqual(pay(15_022, true), { payMinor: 15_900, creditMinor: 15_105, enough: true });
+  assert.deepEqual(pay(4_942), { payMinor: 5_202, creditMinor: 4_942, enough: true });
+  assert.deepEqual(pay(4_942, true), { payMinor: 5_300, creditMinor: 5_035, enough: true });
+  assert.deepEqual(pay(10), { payMinor: 100, creditMinor: 95, enough: true });
+  assert.deepEqual(pay(97), { payMinor: 102, creditMinor: 97, enough: true });
+  assert.deepEqual(pay(120_000), { payMinor: 100_000, creditMinor: 95_000, enough: false });
+  assert.deepEqual(pay(4_942, false, paymentRange, 0), { payMinor: 4_942, creditMinor: 4_942, enough: true });
+  assert.equal(pay(10, false, paymentRange, 0)?.payMinor, 100);
+  assert.equal(pay(100, false, paymentRange, 5_000)?.payMinor, 200);
+  const custom = { min: 201, max: 485 };
+  assert.equal(pay(10, false, custom)?.payMinor, 201);
+  assert.equal(pay(10, true, custom)?.payMinor, 300);
+  assert.deepEqual(pay(500, true, custom), { payMinor: 400, creditMinor: 380, enough: false });
+  assert.deepEqual(pay(500, false, custom), { payMinor: 485, creditMinor: 461, enough: false });
+  assert.equal(pay(100, true, { min: 101, max: 199 }), null);
+  assert.equal(pay(100, false, { min: 200, max: 100 }), null);
+  assert.equal(pay(100, false, paymentRange, 10_000), null);
+  assert.equal(pay(100, false, custom, 9_999), null);
+});
+
+test("every shortfall through $20 gets the smallest allowed payment that covers it", () => {
+  for (const feeBps of [0, 1, 500, 725, 5_000]) {
+    for (const whole of [false, true]) {
+      const step = whole ? 100 : 1;
+      for (let needMinor = 1; needMinor <= 2_000; needMinor++) {
+        const result = topupPayFor({ needMinor, feeBps, bounds: paymentRange, whole });
+        assert.ok(result?.enough);
+        const { payMinor, creditMinor } = result;
+        assert.equal(payMinor % step, 0);
+        assert.ok(payMinor >= paymentRange.min && payMinor <= paymentRange.max);
+        assert.equal(creditMinor, topupCredit(payMinor, feeBps));
+        assert.ok(creditMinor >= needMinor);
+        assert.ok(payMinor - step < paymentRange.min || topupCredit(payMinor - step, feeBps) < needMinor);
+      }
+    }
+  }
+});
+
+test("only a buyer edit overrides automatic top-ups, until a credit or a new request", () => {
+  const needMinor = 4_942;
+  const plan = (whole: boolean, feeBps = 500, bounds = paymentRange) =>
+    topupPayFor({ needMinor, feeBps, bounds, whole });
+  const form = {
+    needMinor, plan: plan(false), draft: { value: "25.00" }, request: 1, credited: 0, creating: null,
+  };
+  assert.equal(topupFormAmount(form), "52.02");
+  assert.equal(topupFormAmount({ ...form, plan: plan(true) }), "53.00");
+  assert.equal(topupFormAmount({ ...form, plan: plan(false, 0) }), "49.42");
+  assert.equal(topupFormAmount({ ...form, plan: plan(false, 500, { min: 100, max: 500 }) }), "5.00");
+  assert.equal(topupFormAmount({ ...form, plan: null }), "");
+  const draft = { value: "50", request: 1, credited: 0 };
+  assert.equal(topupFormAmount({ ...form, draft, plan: plan(true) }), "50");
+  assert.equal(topupFormAmount({ ...form, draft: { ...draft, value: "" } }), "");
+  assert.equal(topupFormAmount({ ...form, draft, request: 2 }), "52.02");
+  const remaining = { ...form, draft, needMinor: 192,
+    plan: topupPayFor({ needMinor: 192, feeBps: 500, bounds: paymentRange, whole: false }) };
+  assert.equal(topupFormAmount(remaining), "50");
+  assert.equal(topupFormAmount({ ...form, draft, credited: 1, refreshingBalance: true }), "",
+    "a cashier credit can reach the form before the refreshed balance");
+  assert.equal(topupFormAmount({ ...remaining, credited: 1 }), "2.02");
+  assert.equal(topupFormAmount({ ...remaining, credited: 1, creating: "50" }), "50");
+  assert.equal(topupFormAmount({ ...remaining, creating: "50", refreshingBalance: true }), "50");
+  assert.equal(topupFormAmount({ ...form, needMinor: null, plan: null }), "25.00");
+  assert.equal(defaultTopupAmount("", paymentRange), "1.00");
+  assert.equal(defaultTopupAmount("25.00", paymentRange), "25.00");
+  assert.equal(defaultTopupAmount("25.00", { min: 500, max: 1_000 }), "5.00");
+});
+
+test("coverage uses the current quote and suggests a change only when it can help", () => {
+  const plan = topupPayFor({ needMinor: 4_942, feeBps: 500, bounds: paymentRange, whole: false });
+  const paid = { payMinor: 5_000, creditMinor: 4_750 };
+  assert.equal(topupQuoteCoverage(null, plan, paid), null);
+  assert.equal(topupQuoteCoverage(4_942, plan, null), null);
+  assert.deepEqual(topupQuoteCoverage(4_942, plan, paid), { missing: 192, atLimit: false, change: true });
+  assert.deepEqual(topupQuoteCoverage(4_942, plan, { ...paid, creditMinor: 4_950 }), { missing: 0, atLimit: false, change: false });
+  const capped = topupPayFor({ needMinor: 120_000, feeBps: 500, bounds: paymentRange, whole: false });
+  assert.deepEqual(topupQuoteCoverage(120_000, capped, { payMinor: 100_000, creditMinor: 95_000 }),
+    { missing: 25_000, atLimit: true, change: false });
+  assert.deepEqual(topupQuoteCoverage(120_000, capped, paid), { missing: 115_250, atLimit: false, change: true });
+});
+
+test("in-place top-ups follow the live balance, including fractional cents", () => {
+  const target = 6_120n * 86_400n + 1n;
+  assert.equal(remainingTopupMinor(target, String(1_178n * 86_400n + 1n)), 4_942);
+  assert.equal(remainingTopupMinor(target, String(target - 192n * 86_400n)), 192);
+  assert.equal(remainingTopupMinor(target, String(target - 1n)), 1);
+  assert.equal(remainingTopupMinor(target, String(target)), null);
+  assert.equal(remainingTopupMinor(target, String(target + 1n)), null);
+});
+
+test("only orders created in this form count towards progress", () => {
+  const paid = { id: "one", status: "credited" };
+  const other = { id: "other", status: "pending" };
+  assert.deepEqual(topupProgress([], [paid]), { credited: 0, state: "idle" });
+  assert.deepEqual(topupProgress(["one"], [other]), { credited: 0, state: "waiting" });
+  assert.deepEqual(topupProgress(["one", "two"], [paid, { id: "two", status: "verifying" }]),
+    { credited: 1, state: "waiting" });
+  assert.deepEqual(topupProgress(["one", "two"], [other, paid, { id: "two", status: "credited" }]),
+    { credited: 2, state: "arrived" });
+});
+
+test("closed top-ups stop waiting without counting as credits, but unlisted orders still wait", () => {
+  const paid = { id: "paid", status: "credited" };
+  const expired = { id: "old", status: "expired" };
+  assert.deepEqual(topupProgress(["old", "paid"], [expired, paid]), { credited: 1, state: "arrived" });
+  assert.deepEqual(topupProgress(["cancelled"], [{ id: "cancelled", status: "cancelled" }]),
+    { credited: 0, state: "idle" });
+  const confirming = {
+    id: "stopped", status: "pending",
+    buyerView: { state: "confirming", canPay: false, canClose: false, payUntil: null },
+  } as const;
+  assert.deepEqual(topupProgress(["stopped"], [{ ...confirming, buyerAbandonedAt: "2026-12-31T00:00:00Z" }]),
+    { credited: 0, state: "idle" });
+  assert.deepEqual(topupProgress(["paid", "new"], [paid]), { credited: 1, state: "waiting" });
+});
+
+test("wallet targets wait for a server balance and retain the original goal after partial credit", () => {
+  assert.equal(linkedTopupUnits("0.10"), 10n * 86_400n);
+  assert.equal(linkedTopupUnits("1200.00"), 120_000n * 86_400n);
+  for (const raw of [null, "0", "0.001", "-10", "1e2"]) assert.equal(linkedTopupUnits(raw), null);
+  const short = linkedTopupUnits("49.42");
+  assert.equal(topupTarget(short, null), null);
+  const first = 1_178n * 86_400n + 123n;
+  const target = topupTarget(short, String(first));
+  assert.equal(target, first + 4_942n * 86_400n);
+  assert.equal(remainingTopupMinor(target!, String(first + 4_750n * 86_400n)), 192);
+  assert.equal(remainingTopupMinor(target!, String(first + 4_942n * 86_400n)), null);
+  assert.equal(topupTarget(86_401n, String(first)), first + 86_401n, "upcoming charges retain sub-cent precision");
+});
+
+test("a visible errand supplies the wallet and voucher shortfall until covered or dismissed", () => {
+  const wallet = {
+    goal: { target: null, shortfall: null }, availableUnits: String(1_178n * 86_400n), fresh: true,
+    errand: { requiredUnits: String(16_200n * 86_400n) },
+  };
+  const needs = walletTopupNeeds(wallet);
+  assert.deepEqual(needs, { target: null, goalNeedMinor: null, needMinor: 15_022 });
+  assert.equal(walletAmountPath(new URL("https://router.invalid/account/wallet/"), needs.goalNeedMinor), null);
+  assert.equal(voucherTopup(needs.needMinor, null).amount, "$150.22");
+  assert.equal(walletTopupNeeds({ ...wallet, availableUnits: wallet.errand.requiredUnits }).needMinor, null);
+  assert.equal(walletTopupNeeds({ ...wallet, errand: null }).needMinor, null);
+});
+
+test("an explicit wallet goal takes priority until covered, then only the form follows the errand", () => {
+  const wallet = {
+    goal: { target: null, shortfall: linkedTopupUnits("49.42") }, availableUnits: String(1_178n * 86_400n),
+    fresh: true, errand: { requiredUnits: String(16_200n * 86_400n) },
+  };
+  assert.deepEqual(walletTopupNeeds({ ...wallet, fresh: false }), { target: null, goalNeedMinor: 4_942, needMinor: 4_942 });
+  const target = 6_120n * 86_400n;
+  assert.deepEqual(walletTopupNeeds(wallet), { target, goalNeedMinor: 4_942, needMinor: 4_942 });
+  const covered = walletTopupNeeds({ ...wallet, goal: { target, shortfall: null }, availableUnits: String(target) });
+  assert.deepEqual(covered, { target, goalNeedMinor: null, needMinor: 10_080 });
+  assert.equal(walletAmountPath(new URL("https://router.invalid/account/wallet/?amount=49.42"), covered.goalNeedMinor),
+    "/account/wallet/");
+});
+
+test("rewriting the remaining credit preserves the task and hash and stops at the same URL", () => {
+  const url = new URL("https://router.invalid/account/wallet/?amount=49.42&returnTo=%2Fshare-market%2F#actions");
+  assert.equal(walletAmountPath(url, 4_942), null);
+  assert.equal(walletAmountPath(url, 192), "/account/wallet/?amount=1.92&returnTo=%2Fshare-market%2F#actions");
+  assert.equal(walletAmountPath(url, 192), null);
+  assert.equal(walletAmountPath(url, null), "/account/wallet/?returnTo=%2Fshare-market%2F#actions");
+  assert.equal(walletAmountPath(url, null), null);
+  assert.equal(walletAmountPath(url, 10), "/account/wallet/?returnTo=%2Fshare-market%2F&amount=0.10#actions");
+});
+
+test("vouchers show the exact credit needed and promise a saved order only with a way back", () => {
+  assert.deepEqual(voucherTopup(4_942, null), { amount: "$49.42", keepOrder: false });
+  assert.deepEqual(voucherTopup(10, "/share-market/"), { amount: "$0.10", keepOrder: true });
+  assert.deepEqual(voucherTopup(120_000, null), { amount: "$1,200.00", keepOrder: false });
+  assert.deepEqual(voucherTopup(null, "/client-market/"), { amount: "", keepOrder: false });
 });
 
 test("service dispute resolution can record zero or exact cent refunds", () => {
@@ -176,7 +372,7 @@ test("auto-check countdown warns before the durable deadline without claiming cl
 test("wallet recharge links preserve only local Market context", () => {
   assert.equal(
     walletTopupHref("86400", "/share-market/?focus=share-1"),
-    "/account/wallet/?amount=1.00&returnTo=%2Fshare-market%2F%3Ffocus%3Dshare-1",
+    "/account/wallet/?amount=0.01&returnTo=%2Fshare-market%2F%3Ffocus%3Dshare-1",
   );
   assert.equal(safeMarketReturnPath("//evil.example/share-market/"), null);
   assert.equal(safeMarketReturnPath("https://evil.example/client-market/"), null);
@@ -190,12 +386,19 @@ test("wallet recharge links preserve only local Market context", () => {
   assert.equal(safeMarketReturnPath("/client-market/?focusHost=host-1"), "/client-market/?focusHost=host-1");
 });
 
-test("wallet recharge amounts round up to cents and respect the fixed $1–$1,000 range", () => {
-  // Below the minimum top-up the suggestion is the minimum, never an invalid amount.
-  assert.match(walletTopupHref("86401", "/client-market/"), /amount=1\.00/);
-  assert.match(walletTopupHref("864000000000000", "/client-market/"), /amount=1000\.00/);
-  assert.equal(suggestedTopupAmount("0"), null);
-  assert.equal(suggestedTopupAmount(String(1234n * 86_400n + 1n)), "12.35");
+test("the seven-day Token suggestion is a credit target, with the fee applied only in the form", () => {
+  const units = suggestedTokenTopupUnits("8640000", "8640000");
+  assert.equal(walletTopupHref(units, ""), "/account/wallet/?amount=6.00");
+  assert.deepEqual(topupPayFor({ needMinor: shortfallMinor(units), feeBps: 500, bounds: paymentRange, whole: false }),
+    { payMinor: 632, creditMinor: 600, enough: true });
+});
+
+test("wallet links round the needed credit up to cents without payment limits", () => {
+  assert.match(walletTopupHref("86401", "/client-market/"), /amount=0\.02&/);
+  assert.match(walletTopupHref("864000000000000", "/client-market/"), /amount=100000000\.00&/);
+  assert.equal(walletTopupHref("0", ""), "/account/wallet/");
+  assert.equal(walletTopupHref(String(1234n * 86_400n + 1n), ""), "/account/wallet/?amount=12.35");
+  assert.equal(walletTopupHref("864000", ""), "/account/wallet/?amount=0.10");
   assert.equal(shortfallMinor(String(90n * 86_400n + 1n)), 91);
 });
 

@@ -187,15 +187,37 @@ export function shortfallMinor(shortfallUnits: string): number {
   return minor > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(minor);
 }
 
-/**
- * The top-up amount (dollars, two decimals) to suggest for a shortfall: the
- * shortfall rounded up to cents, but never below the fixed minimum top-up.
- */
-export function suggestedTopupAmount(shortfallUnits: string): string | null {
-  const minor = shortfallMinor(shortfallUnits);
-  if (minor <= 0) return null;
-  const capped = Math.min(MAX_TOPUP_MINOR, Math.max(MIN_TOPUP_MINOR, minor));
-  return (capped / 100).toFixed(2);
+/** Matches market_wallet_policy::topup_amounts. Products fit exactly within the payment limits. */
+export function topupCredit(payMinor: number, feeBps: number): number {
+  return payMinor - Math.floor((payMinor * feeBps + 5_000) / 10_000);
+}
+
+/** Credit is nondecreasing, even when rounding takes the entire next cent as a fee. */
+export function topupPayFor({ needMinor, feeBps, bounds, whole }: {
+  needMinor: number;
+  feeBps: number;
+  bounds: { min: number; max: number } | null;
+  whole: boolean;
+}) {
+  if (!bounds || !Number.isSafeInteger(needMinor) || needMinor <= 0
+    || !Number.isInteger(feeBps) || feeBps < 0 || feeBps >= 10_000) return null;
+  const step = whole ? 100 : 1;
+  let low = Math.ceil(bounds.min / step);
+  let high = Math.floor(bounds.max / step);
+  if (low > high || topupCredit(high * step, feeBps) <= 0) return null;
+  // If nothing covers the shortfall, the search ends at the highest payable amount.
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (topupCredit(mid * step, feeBps) < needMinor) low = mid + 1;
+    else high = mid;
+  }
+  const payMinor = low * step;
+  const creditMinor = topupCredit(payMinor, feeBps);
+  return { payMinor, creditMinor, enough: creditMinor >= needMinor };
+}
+
+export function topupAmountInput(minor: number) {
+  return `${Math.floor(minor / 100)}.${String(minor % 100).padStart(2, "0")}`;
 }
 
 /**
@@ -223,8 +245,8 @@ export function formatUnitsCentsDown(raw: string, currencySymbol = "$", locale =
 
 export function walletTopupHref(shortfallUnits: string, returnTo: string): string {
   const params = new URLSearchParams();
-  const amount = suggestedTopupAmount(shortfallUnits);
-  if (amount) params.set("amount", amount);
+  const needMinor = shortfallMinor(shortfallUnits);
+  if (needMinor) params.set("amount", topupAmountInput(needMinor));
   const path = safeMarketReturnPath(returnTo);
   if (path) params.set("returnTo", path);
   const query = params.toString();
@@ -232,19 +254,17 @@ export function walletTopupHref(shortfallUnits: string, returnTo: string): strin
 }
 
 export const TOPUP_PRESET_MINOR = [100, 500, 1_000, 5_000, 10_000] as const;
-/** Preselected top-up credit (US cents) until the buyer picks their own amount. */
+/** Preselected payment (US cents) until the buyer picks their own amount. */
 export const DEFAULT_TOPUP_MINOR = 100;
-const DEFAULT_TOPUP_MIN_MINOR = 100;
-const DEFAULT_TOPUP_MAX_MINOR = 100_000;
 
-/** Only server-provided principal bounds are valid input bounds. Maintenance
- * fees are additional; missing, empty or malformed ranges fail closed. */
+/** Server bounds apply to the payment before the maintenance fee is deducted.
+ * Missing, empty or malformed ranges fail closed. */
 export function topupBounds(channel: { minCreditMinor?: unknown; maxCreditMinor?: unknown } | null | undefined) {
   const min = channel?.minCreditMinor;
   const max = channel?.maxCreditMinor;
   if (typeof min !== "number" || typeof max !== "number"
     || !Number.isSafeInteger(min) || !Number.isSafeInteger(max)
-    || min < DEFAULT_TOPUP_MIN_MINOR || max > DEFAULT_TOPUP_MAX_MINOR || min > max) return null;
+    || min < MIN_TOPUP_MINOR || max > MAX_TOPUP_MINOR || min > max) return null;
   return { min, max };
 }
 

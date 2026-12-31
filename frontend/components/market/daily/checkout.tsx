@@ -13,7 +13,6 @@ import { Dialog } from "@/components/market/token/common";
 import { SpendWarning } from "@/components/wallet/upcoming-charges";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
-import { suggestedTopupAmount } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { offerParams } from "./route";
@@ -90,7 +89,7 @@ export function TopUp({ quote, purpose, onFunded, returnPath, errandLabel }: {
 }) {
   const needed = BigInt(quote.funding.availableUnits) + BigInt(quote.funding.shortfallUnits);
   return (
-    <InPlaceTopup active purpose={purpose} requiredUnits={needed.toString()} suggestedAmount={suggestedTopupAmount(quote.funding.shortfallUnits)} idPrefix="daily-topup" returnPath={returnPath} errandLabel={errandLabel} onFunded={onFunded} />
+    <InPlaceTopup active purpose={purpose} requiredUnits={needed.toString()} idPrefix="daily-topup" returnPath={returnPath} errandLabel={errandLabel} onFunded={onFunded} />
   );
 }
 /** `refund` arrives with the order, so it is not part of the balance yet. */

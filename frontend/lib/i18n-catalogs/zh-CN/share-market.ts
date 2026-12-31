@@ -957,6 +957,8 @@ export default {
  "shareRent.termsChanged": "价格或条款已更新，请确认后继续",
  "shareRent.timeline": "租用过程",
  "shareRent.title": "租用拼车位 #{position}",
+ "shareRent.topup.arrivedOnce": "已到账，还差 {missing}。再充一次就够。",
+ "shareRent.topup.arrivedShort": "已到账，还差 {missing}。",
  "shareRent.topup.back": "返回",
  "shareRent.topup.balanceLine": "可用余额 {balance} · 还差 {missing}",
  "shareRent.topup.funded": "余额已到账，可以继续租用",

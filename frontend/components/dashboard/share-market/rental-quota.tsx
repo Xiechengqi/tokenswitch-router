@@ -13,7 +13,7 @@ import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { ApiError, changeShareRental, shareRentalQuotas } from "@/lib/api";
 import { trialHours } from "@/lib/client-checkout";
 import type { MessageKey } from "@/lib/i18n";
-import { suggestedTopupAmount, formatUnitsCentsDown } from "@/lib/market-wallet-money";
+import { formatUnitsCentsDown } from "@/lib/market-wallet-money";
 import { formatQuotaPicos, formatUsdLimit } from "@/lib/share-value-quota";
 import type { MarketWalletQuoteFunding, RentalQuota, RentalAddonOrder, ShareMarketSubscription } from "@/lib/types";
 import { cn, compactTokens } from "@/lib/utils";
@@ -215,7 +215,6 @@ function ChangeConfirm({ change }: { change: RentalChange }) {
           idPrefix={"quota-" + current.key}
           returnPath="/share-market/?view=mine"
           requiredUnits={(BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString()}
-          suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
           onBusyChange={change.setCharging}
           onFunded={change.funded}
         />

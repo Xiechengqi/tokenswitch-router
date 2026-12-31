@@ -288,7 +288,7 @@ export type MarketWalletChannel = TopupHealth & Pick<MarketPaymentChannel, "id" 
   methods?: MarketWalletPaymentMethod[];
   minTopupMinor?: number;
   maxTopupMinor?: number;
-  /** Authoritative wallet-credit bounds, excluding the additional maintenance fee. */
+  /** Payment bounds before the maintenance fee is deducted. */
   minCreditMinor: number | null;
   maxCreditMinor: number | null;
   maintenanceFeeBps: number;

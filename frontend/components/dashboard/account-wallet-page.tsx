@@ -24,7 +24,8 @@ export function AccountWalletPage() {
  */
 function WalletLoader({ actorId }: { actorId: string }) {
   const viewKey = walletViewKey(actorId);
-  const [wallet, setWallet] = React.useState<MarketWallet | undefined>(() => rememberedView<MarketWallet>(viewKey));
+  const [cached] = React.useState(() => rememberedView<MarketWallet>(viewKey));
+  const [wallet, setWallet] = React.useState(cached);
   const [error, setError] = React.useState("");
   const [attempt, setAttempt] = React.useState(0);
   const needsFetch = wallet === undefined;
@@ -41,7 +42,7 @@ function WalletLoader({ actorId }: { actorId: string }) {
     return () => { active = false; };
   }, [attempt, needsFetch]);
 
-  if (wallet) return <PlatformWalletPanel initialWallet={wallet} rememberKey={viewKey} />;
+  if (wallet) return <PlatformWalletPanel initialWallet={wallet} initialWalletFresh={!cached} rememberKey={viewKey} />;
   if (error) return <AccountSectionError message={error} onRetry={() => setAttempt((value) => value + 1)} />;
   return <PageSkeleton inset />;
 }

@@ -18,7 +18,7 @@ import { connectHref, remember, type RentalReceipt } from "@/lib/share-onboardin
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { shareMarketTenantHref } from "@/lib/dashboard-nav";
 import { sameLoginContext } from "@/lib/password-auth";
-import { formatUnitsCentsDown, formatUnitsCentsUp, suggestedTopupAmount } from "@/lib/market-wallet-money";
+import { formatUnitsCentsDown, formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { formatMarketPrice } from "@/lib/market-money";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { shareCheckoutState, isWalletQuoteConflict, isUnknownShareCheckoutError } from "@/lib/share-checkout";
@@ -422,7 +422,6 @@ export function useShareSeatCheckout({
     : rentTarget && afterTrial !== "now" && rentTarget.quote.trialSecondsRemaining > 0 ? t("shareRent.action.trial")
     : offer?.pricingModel === "prepaid_calendar_month" ? t("shareRent.action.pay", { amount: cyclePrice })
     : t("shareRent.action.rent");
-  const topupAmount = funding ? suggestedTopupAmount(funding.shortfallUnits) : null;
   const requiredUnits = funding ? (BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString() : "0";
 
   const isOpen = visible && !passwordSettingsOpen && (!!rentTarget || !!quoting || unknown || !!receipt);
@@ -469,7 +468,6 @@ export function useShareSeatCheckout({
               active={isOpen && step === "topup"}
               purpose={t("shareRent.topup.purpose", { position: rentTarget.quote.offer.seatPosition, missing: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })}
               requiredUnits={requiredUnits}
-              suggestedAmount={topupAmount}
               idPrefix="share-rent-topup"
               returnPath="/share-market/?view=mine"
               onBusyChange={setTopupBusy}
