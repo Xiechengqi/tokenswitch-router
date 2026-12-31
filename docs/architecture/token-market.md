@@ -394,7 +394,7 @@ curl -iN "$MARKET_BASE/responses" \
 
 ### 限流与健康状态
 
-能否接单只看最近一次健康检查或更新的真实成功、真实请求造成的冷却，以及 Client 明确上报的限流或额度用尽（`quota_blocked`）。额度窗口和额度包的百分比只用于展示，不停止派单。
+能否接单只看最近一次健康检查或更新的真实成功、真实请求造成的冷却，以及 Client 明确上报的限流或额度用尽（`quota_blocked`）。有效期内，定时或手动健康检查成功但偏慢照常出售。额度窗口和额度包的百分比只用于展示，不停止派单。
 
 Client 上报了限流的结束时间时，到时即解除，原因为 `quota`，细分原因 `capacityReason` 为 `upstream_limited` 或 `window_exhausted`。结束时间落在本次 30 分钟检查周期内时，健康检查等到限流结束后随即进行。限流已解除、复查还没通过时，原因为 `health`，细分原因为 `limit_recheck`。这两种情况不发「请检查 Client」的通知。这类 Share 不进候选，但没有别的 Share 可用时，买家收到的错误仍带最早的恢复时间（`retryAfterSeconds`，`limited`）。
 

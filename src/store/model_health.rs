@@ -371,6 +371,22 @@ pub(crate) fn live_status(
     Ok(status)
 }
 
+/// Whether the latest live check succeeded, regardless of latency or earlier failures.
+pub(crate) fn answered(status: &ShareModelHealthStatus) -> bool {
+    // A newer manual check leaves the periodic history in recent_results.
+    if status.source.as_deref() == Some("periodic") {
+        return matches!(
+            status.recent_results.first().map(String::as_str),
+            Some("success" | "degraded")
+        );
+    }
+    status.state == "healthy"
+        || matches!(
+            status.reason_code.as_str(),
+            "manual_probe_verified" | "probe_recovering" | "probe_slow"
+        )
+}
+
 /// The last look at this Share ended at an upstream limit, not at a fault.
 pub(crate) fn limited(status: &ShareModelHealthStatus) -> bool {
     status.state != "healthy"
