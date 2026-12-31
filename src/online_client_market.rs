@@ -34,6 +34,7 @@ mod reconcile;
 pub(crate) use reconcile::apply_egress;
 pub(crate) use reconcile::run;
 mod record;
+pub(crate) use record::reclaimed_early_tx;
 mod seller;
 mod shares;
 mod upgrades;
@@ -1161,6 +1162,8 @@ fn create_quote(
         "autoRenew": auto_renew, "currency": "USD",
         "healthPolicy": "utc_hour_10_of_12_v1", "terminationPolicy": termination,
         "hostLabel": terms.host_label,
+        // The seller pays the same rate for taking the machine back early.
+        "reclaimCompensation": terms.price > 0 && !terms.self_rental && termination.rate_bps > 0,
     });
     tx.execute(
         "INSERT INTO online_client_quotes
@@ -2001,6 +2004,12 @@ struct SellerItem {
     /// The tenant's blocked requests in the last 30 days, omitted at 0.
     #[serde(rename = "violations30d", skip_serializing_if = "Option::is_none")]
     violations_30d: Option<i64>,
+    /// What an early reclaim would pay the tenant now. Omitted when it never does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reclaim_compensation: Option<crate::client_market_termination::ReclaimEstimate>,
+    /// Taken from this rental's income for an early reclaim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reclaim_paid_units: Option<String>,
 }
 
 const SELLER_HISTORY_PAGE_SIZE: i64 = 5;
@@ -2182,6 +2191,8 @@ fn seller_items(
                     income_units: None,
                     tenant_user_id: row.get(19)?,
                     violations_30d: None,
+                    reclaim_compensation: None,
+                    reclaim_paid_units: None,
                 })
             },
         )
@@ -2237,7 +2248,20 @@ fn seller_items(
             .filter_map(|item| item.tenant_user_id.as_deref()),
         "client-seller-rentals",
     );
+    let contracts = |running: bool| -> Vec<&str> {
+        items
+            .iter()
+            .filter(|item| item.reclaimable == running)
+            .filter_map(|item| item.contract_id.as_deref())
+            .collect()
+    };
+    let mut estimates = crate::client_market_termination::estimates_tx(conn, &contracts(true))?;
+    let mut paid = crate::client_market_termination::reclaims_paid_tx(conn, &contracts(false))?;
     for item in items.iter_mut() {
+        if let Some(id) = item.contract_id.as_ref() {
+            item.reclaim_compensation = estimates.remove(id);
+            item.reclaim_paid_units = paid.remove(id).map(|units| units.to_string());
+        }
         item.violations_30d = item
             .tenant_user_id
             .as_ref()
@@ -2430,6 +2454,23 @@ fn buyer_leases(
             params![json!(first_calls).to_string(), buyer_id],
         )
         .market()?;
+    }
+    // The tenant sees the estimate once a reclaim is on its way.
+    let mut estimates = {
+        let reclaiming: Vec<&str> = rows
+            .iter()
+            .filter(|row| row["reclaimEffectiveAt"].is_i64())
+            .filter_map(|row| row["contractId"].as_str())
+            .collect();
+        crate::client_market_termination::estimates_tx(c, &reclaiming)?
+    };
+    for row in rows.iter_mut() {
+        if let Some(estimate) = row["contractId"]
+            .as_str()
+            .and_then(|id| estimates.remove(id))
+        {
+            row["reclaimCompensation"] = json!(estimate);
+        }
     }
     let profiles = provider_contacts(c, sellers.iter().flatten().map(String::as_str))?;
     for (row, seller) in rows.iter_mut().zip(sellers) {

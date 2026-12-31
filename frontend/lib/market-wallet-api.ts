@@ -398,6 +398,8 @@ export type MarketServiceDispute = {
   version: number;
   createdAt: string;
   resolvedAt: string | null;
+  /** The seller took a Client back early: this dispute decides its compensation, or comes before it. */
+  reclaim?: { terminationId: string; state: "deciding" | "waiting"; capUnits: string; violation: boolean; sellerNote: string } | null;
 };
 
 export type MarketFinanceCaseSummary = {

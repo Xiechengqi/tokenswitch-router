@@ -70,6 +70,26 @@ test("current rental actions require a valid matching live lifecycle", () => {
     assert.throws(() => parseClientRentalDetail({ ...detail(), record: current, rental: { ...rental, ...patch } }, record().id));
   }
 });
+test("a reclaim's compensation may be missing but never malformed", () => {
+  const current = { ...record(), group: "current", status: "paid", endedAt: null };
+  const live = (reclaimCompensation: unknown) => parseClientRentalDetail({ ...detail(), record: current, rental: {
+    leaseId: current.installationId, contractId: current.contractId, canDispute: false, openDispute: false, reclaimCompensation,
+  } }, current.id).rental?.reclaimCompensation;
+  const saved = (reclaimCompensation: unknown) => parseClientRentalDetail({ ...detail(), settlement: {
+    reason: "provider_reclaim", heldUnits: "0", returnedUnits: "100", compensationUnits: "0",
+    responsibility: "provider", cutoffAt: at, cleanupConfirmedAt: null, claim: "note", reclaimCompensation,
+  } }, current.id).settlement?.reclaimCompensation;
+  const estimate = { rateBps: 1000, capUnits: "86400000", payableUnits: "0" };
+  const paid = { state: "paid", capUnits: "86400000", paidUnits: "86400000", contestUntil: null, settledAt: at };
+  for (const value of [undefined, null]) {
+    assert.equal(live(value), value);
+    assert.equal(saved(value), value);
+  }
+  assert.deepEqual(live(estimate), estimate);
+  assert.deepEqual(saved(paid), paid);
+  assert.throws(() => live({ ...estimate, payableUnits: 5 }));
+  assert.throws(() => saved({ ...paid, paidUnits: null }));
+});
 test("live changes may be pending but settlement only accepts confirmed countries and known services", () => {
   const current = { ...record(), group: "current", status: "paid", endedAt: null };
   const live = (change: unknown) => parseClientRentalDetail({ ...detail(), record: current, rental: {

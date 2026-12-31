@@ -56,7 +56,7 @@ export function MarketBuyerDisputesList() {
               </p>
               {item.status === "resolved" ? (
                 <p className="text-xs">
-                  {item.resolutionCode ? <span className="font-mono text-muted-foreground">{item.resolutionCode} · </span> : null}
+                  {item.resolutionCode && item.reasonCode !== "seller_reclaim" ? <span className="font-mono text-muted-foreground">{item.resolutionCode} · </span> : null}
                   <span className={refunded ? "font-medium tabular-nums text-emerald-800" : "text-muted-foreground"}>
                     {refunded
                       ? t("marketWallet.disputes.refunded", { amount: formatWalletUnits(item.refundedUnits, "$", locale) })

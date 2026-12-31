@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseTerminationRate, parseTerminationAward, terminationCanDispute, terminationCanDecide, terminationCanWithdraw, terminationCanRespond, terminationTimeoutDue, terminationRemainingCompensation, terminationExplanationValid, terminationActionAllowed, terminationServerNow, clientTerminationHref, parseClientTerminationDetail, parseClientTerminationWorkspace, parseClientTerminationWorkPage, type ClientTermination, type ClientTerminationDetail } from "./client-termination";
+import { parseTerminationRate, parseTerminationAward, terminationCanDispute, terminationCanDecide, terminationCanWithdraw, terminationCanRespond, terminationTimeoutDue, terminationRemainingCompensation, terminationExplanationValid, terminationActionAllowed, terminationServerNow, validReclaimCompensation, clientTerminationHref, parseClientTerminationDetail, parseClientTerminationWorkspace, parseClientTerminationWorkPage, type ClientTermination, type ClientTerminationDetail } from "./client-termination";
 import { clientTerminationMessagesEn, clientTerminationMessagesZh } from "./client-termination-messages";
+import { ApiError } from "./api";
+import { reclaimContestError, reclaimResultText } from "./client-reclaim-result";
+import { interpolate, messages } from "./i18n-all";
+import type { AppLocale, MessageKey, MessageValues } from "./i18n";
 const at = Date.parse("2026-10-01T00:00:00Z");
 function settlement(patch: Partial<ClientTermination> = {}): ClientTermination {
   return { id: "termination", installationId: "client", hostId: "host", contractId: "contract", periodId: "period",
@@ -112,4 +116,46 @@ test("workbench projections reject malformed money, dates, capabilities and pagi
   assert.equal(parseClientTerminationWorkPage(page), page);
   assert.throws(() => parseClientTerminationWorkPage({ ...page, items: [{ ...detail, heldUnits: "bad" }] }), /Invalid termination records/);
   assert.throws(() => parseClientTerminationWorkPage({ ...page, nextCursor: "" }), /Invalid termination records/);
+});
+
+const words = (locale: AppLocale) => (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+const reclaim = (state: string, paidUnits = "0", contestUntil: string | null | undefined = null) =>
+  ({ state, capUnits: "86400000", paidUnits, contestUntil }) as NonNullable<ClientTermination["reclaimCompensation"]>;
+
+test("every state of a reclaim compensation reads well for both sides in both languages", () => {
+  const until = "2026-10-04T00:00:00Z";
+  const zh = (value: ReturnType<typeof reclaim>, buyer: boolean) => reclaimResultText(value, buyer, "zh-CN", words("zh-CN"));
+  assert.equal(zh(reclaim("paid", "86400000"), true), "卖家提前收回，另外补偿你 $10.00，已到账。");
+  assert.equal(zh(reclaim("paid", "86400000"), false), "提前收回，已补偿租客 $10.00，从这笔租金收入里扣。");
+  assert.match(zh(reclaim("paid", "43200000"), true), /补偿你 \$5\.00.*约定是 \$10\.00/);
+  assert.match(zh(reclaim("paid"), true), /没有另外补偿/);
+  assert.match(zh(reclaim("contestable", "0", until), true), /不认可可以在 .* 前申请，由站长裁定，最多 \$10\.00/);
+  assert.match(zh(reclaim("contested", "0", until), true), /等站长裁定/);
+  assert.match(zh(reclaim("expired", "0", until), true), /期限已过/);
+  assert.match(zh(reclaim("resolved", "0", until), true), /不补偿/);
+  assert.match(zh(reclaim("resolved", "8640000", until), true), /裁定补偿你 \$1\.00/);
+  const seen = new Set<string>();
+  for (const locale of ["zh-CN", "en"] as const) for (const buyer of [true, false]) {
+    for (const value of [reclaim("pending"), reclaim("paid"), reclaim("paid", "86400000"), reclaim("contestable", "0", until), reclaim("contested"),
+      reclaim("expired"), reclaim("resolved"), reclaim("resolved", "8640000"), reclaim("contestable"), reclaim("contestable", "0", undefined), reclaim("a-later-state")]) {
+      const text = reclaimResultText(value, buyer, locale, words(locale));
+      assert.ok(text && !/[{}]|undefined|NaN|clientTermination\./.test(text), `${locale} ${value.state}: ${text}`);
+      seen.add(text);
+    }
+  }
+  assert.ok(seen.size > 30);
+});
+test("a refused objection explains itself and anything else keeps its own message", () => {
+  const t = words("zh-CN");
+  assert.equal(reclaimContestError(new ApiError(409, "x", "CLIENT_RECLAIM_CONTEST_EXPIRED"), t), "申请期限已过。");
+  assert.match(reclaimContestError(new ApiError(409, "x", "CLIENT_RECLAIM_NOTHING_REFUNDABLE"), t), /没有可退的部分/);
+  assert.equal(reclaimContestError(new Error("offline"), t), "offline");
+});
+test("the compensation is optional but never malformed", () => {
+  for (const value of [undefined, null, reclaim("paid", "86400000"), reclaim("contestable", "0", "2026-10-04T00:00:00Z")]) {
+    assert.equal(validReclaimCompensation(value), true);
+  }
+  for (const bad of ["paid", {}, { ...reclaim("paid"), paidUnits: 5 }, { ...reclaim("paid"), capUnits: "-1" }, { ...reclaim("paid"), contestUntil: "soon" }]) {
+    assert.equal(validReclaimCompensation(bad), false);
+  }
 });

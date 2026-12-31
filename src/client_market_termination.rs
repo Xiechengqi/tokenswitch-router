@@ -20,9 +20,17 @@ use crate::{
     online_client_market::{changes, outage, price_changes},
 };
 
+mod reclaim;
 #[cfg(test)]
 mod tests;
 mod workbench;
+#[cfg(test)]
+pub(crate) use reclaim::tests::paid_reclaim;
+pub(crate) use reclaim::{
+    ReclaimContext, ReclaimEstimate, dispute_cap_tx, dispute_context_tx, estimates_tx,
+    paid_tx as reclaims_paid_tx, recover_isolated as recover_reclaims_isolated, resolved_tx,
+    upcoming_tx as reclaim_notice_tx, view_tx as reclaim_view_tx,
+};
 pub(crate) use workbench::todos;
 
 fn time(at: &str) -> Result<DateTime<Utc>, AppError> {
@@ -57,7 +65,7 @@ pub(crate) fn freeze_quote_tx(conn: &Connection, quote: &str) -> Result<Policy, 
     let p = policy_tx(conn)?;
     let inserted = conn
         .execute(
-            "INSERT OR IGNORE INTO client_termination_quote_terms VALUES (?1,?2,?3)",
+            "INSERT OR IGNORE INTO client_termination_quote_terms VALUES (?1,?2,?3,1)",
             params![quote, p.version, p.rate_bps],
         )
         .map_err(db_error("freeze Client termination quote"))?;
@@ -564,6 +572,7 @@ pub(crate) fn accept_tx(
         None,
         at,
     )?;
+    reclaim::freeze_tx(conn, &id, at)?;
     if responsibility == "undetermined" && cap > 0 {
         crate::store::client_chat::ensure_termination_chat_tx(conn, installation, at)?;
         notify_claim_tx(conn, &by_id_tx(conn, &id)?, "opened", at)?;
@@ -629,6 +638,7 @@ pub(crate) struct Termination {
     pub decision_note: Option<String>,
     pub resolution: Option<String>,
     pub chat_available: bool,
+    pub reclaim_compensation: Option<reclaim::ReclaimCompensation>,
 }
 fn read_tx(conn: &Connection, installation: &str) -> Result<Option<Termination>, AppError> {
     conn.query_row("SELECT t.id,t.installation_id,t.host_id,t.contract_id,t.period_id,t.buyer_user_id,t.provider_user_id,
@@ -654,13 +664,15 @@ fn read_tx(conn: &Connection, installation: &str) -> Result<Option<Termination>,
             client_subdomain:r.get(26)?,buyer_email:r.get(27)?,provider_email:r.get(28)?,decision_note:r.get(29)?,
             dispute_opened_at:r.get(30)?,dispute_deadline_at:r.get(31)?,provider_responded_at:r.get(32)?,
             resolution:r.get(33)?,chat_available:r.get(34)?,
-            change_waiver:r.get::<_,Option<String>>(35)?.and_then(|s|serde_json::from_str(&s).ok())}))
+            change_waiver:r.get::<_,Option<String>>(35)?.and_then(|s|serde_json::from_str(&s).ok()),
+            reclaim_compensation:None}))
         .optional().map_err(db_error("read Client termination"))?
         .map(|mut t| {
             // Preserve sub-millisecond precision: SQLite strftime would round
             // a deadline earlier than the authoritative chrono comparison.
             t.dispute_deadline_at = t.dispute_opened_at.as_deref().map(time).transpose()?
                 .map(|opened| (opened + Duration::days(3)).to_rfc3339());
+            t.reclaim_compensation = reclaim::view_tx(conn, &t.id, &Utc::now().to_rfc3339())?;
             Ok(t)
         }).transpose()
 }
@@ -1038,6 +1050,7 @@ fn settle_tx(
         at,
     )?;
     clear_cleanup_case_tx(conn, installation, at)?;
+    reclaim::settle_tx(conn, &t, at)?;
     notify_tx(conn, &by_id_tx(conn, &t.id)?, "settled", at)
 }
 
@@ -1097,6 +1110,7 @@ fn notify_tx(conn: &Connection, t: &Termination, stage: &str, at: &str) -> Resul
             payload["leaseId"] = json!(t.installation_id);
             payload["deleted"] = json!(deleted);
         }
+        reclaim::notice_tx(conn, &t.id, &mut payload)?;
         crate::market_notifications::enqueue_user_notification_tx(
             conn,
             role,
@@ -1620,6 +1634,10 @@ pub fn router() -> Router<ServerState> {
         )
         .route("/v1/client-market/terminations/:id/waive", post(waive))
         .route("/v1/client-market/terminations/:id/dispute", post(dispute))
+        .route(
+            "/v1/client-market/terminations/:id/contest-reclaim",
+            post(contest_reclaim),
+        )
         .route("/v1/client-market/terminations/:id/respond", post(respond))
         .route(
             "/v1/client-market/terminations/:id/withdraw",
@@ -1870,6 +1888,21 @@ async fn dispute(
         .map_err(db_error("commit Client compensation dispute"))?;
     Ok((no_store(), Json(view)))
 }
+async fn contest_reclaim(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    let actor = session(&state, &headers).await?;
+    let conn = state.store.conn.lock().await;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error("begin Client reclaim objection"))?;
+    let view = reclaim::contest_tx(&tx, &id, &actor.user_id, &Utc::now().to_rfc3339())?;
+    tx.commit()
+        .map_err(db_error("commit Client reclaim objection"))?;
+    Ok((no_store(), Json(view)))
+}
 async fn respond(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1973,6 +2006,9 @@ pub(crate) fn expire_disputes_isolated(
 /// Independent evidence check used before credit and by the finance audit.
 /// The unfulfilled period audit also checks compensation separately from rent.
 pub(crate) fn evidence_valid_tx(conn: &Connection, id: &str) -> Result<bool, AppError> {
+    if !reclaim::evidence_valid_tx(conn, id)? {
+        return Ok(false);
+    }
     conn.query_row("SELECT t.returned_units=COALESCE((SELECT -SUM(p.signed_units)
             FROM market_journal_transactions j JOIN market_journal_postings p ON p.journal_id=j.id
             WHERE j.source_kind='client_termination' AND j.source_id=t.id

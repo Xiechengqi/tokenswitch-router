@@ -127,7 +127,7 @@ pub(crate) fn queue_contract_tx(c: &Connection, id: &str, now: i64) -> Result<()
 
 pub(crate) fn queue_tx(c: &Connection, now: i64, lease: Option<&str>) -> Result<usize, AppError> {
     let mut queued = 0;
-    for r in due(c, now, lease)? {
+    for mut r in due(c, now, lease)? {
         if c.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?1)",
             params![r.key],
@@ -136,6 +136,9 @@ pub(crate) fn queue_tx(c: &Connection, now: i64, lease: Option<&str>) -> Result<
         .market()?
         {
             continue;
+        }
+        if r.payload["term"] == "reclaim" {
+            crate::client_market_termination::reclaim_notice_tx(c, &r.lease, &mut r.payload)?;
         }
         crate::market_notifications::enqueue_user_notification_tx(
             c,

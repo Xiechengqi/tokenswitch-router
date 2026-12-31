@@ -1,5 +1,6 @@
 import type { MessageKey, MessageValues } from "@/lib/i18n";
-import type { ReclaimRequest, SellerRentalRecord } from "@/lib/online-client-market";
+import { formatWalletUnits } from "@/lib/market-wallet-money";
+import type { ClientReclaimEstimate, ReclaimReason, ReclaimRequest, SellerRentalRecord } from "@/lib/online-client-market";
 import { reclaimCounts } from "./price-changes";
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
@@ -22,6 +23,36 @@ export function reclaimEffectText(
   return target.reclaimed == null
     ? t("clientMarket.record.countsUnknown")
     : t("clientMarket.record.counts", { count: target.reclaimed + 1 });
+}
+
+/** What this choice costs the seller on top of the unused rent. Empty when nothing was agreed. */
+export function reclaimCostText(
+  target: { ownEnd?: number | null; compensation?: ClientReclaimEstimate | null },
+  mode: ReclaimRequest["mode"],
+  reason: ReclaimReason,
+  now: number,
+  locale: string,
+  t: Translate,
+) {
+  if (!target.compensation) return "";
+  if (!reclaimCounts(mode, target.ownEnd, now)) return t("clientMarket.reclaim.costNone");
+  if (mode === "immediate" || reason === "tenant_violation") return t("clientMarket.reclaim.costViolation");
+  const { payableUnits } = target.compensation;
+  return payableUnits === "0" ? t("clientMarket.reclaim.costEmpty")
+    : t("clientMarket.reclaim.cost", { amount: formatWalletUnits(payableUnits, "$", locale) });
+}
+
+/** What the tenant reads while a reclaim that cuts the paid month short is on its way. */
+export function reclaimComingText(
+  lease: { reclaimEffectiveAt?: number | null; reclaimReason?: ReclaimReason | null; reclaimCompensation?: ClientReclaimEstimate | null },
+  paidThrough: number | null | undefined,
+  locale: string,
+  t: Translate,
+) {
+  if (!lease.reclaimCompensation || !lease.reclaimEffectiveAt || !paidThrough || lease.reclaimEffectiveAt >= paidThrough) return "";
+  if (lease.reclaimReason === "tenant_violation") return t("clientMarket.mine.reclaimViolation");
+  const { payableUnits } = lease.reclaimCompensation;
+  return payableUnits === "0" ? "" : t("clientMarket.mine.reclaimPay", { amount: formatWalletUnits(payableUnits, "$", locale) });
 }
 
 export function recordRows(record: SellerRentalRecord, locale: string, t: Translate): [string, string][] {

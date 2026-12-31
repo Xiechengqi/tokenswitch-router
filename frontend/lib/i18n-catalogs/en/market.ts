@@ -573,6 +573,8 @@ export default {
  "marketWallet.allChannelsDown": "No top-up methods are available right now. Please try again later.",
  "marketWallet.channelDown": "Temporarily unavailable. Choose another method.",
  "marketWallet.channelUnstable": "Several recent orders failed. Try another method if you can.",
+ "marketWallet.disputeReason.seller_reclaim": "Paid automatically for an early reclaim",
+ "marketWallet.disputeReason.seller_reclaim_contested": "Compensation asked after a claimed violation",
  "marketWallet.fxUnavailable": "The exchange rate is temporarily unavailable.",
  "marketWallet.noChannelHelp": "The Router owner has not enabled a payment channel.",
  "marketWallet.noPaymentMethods": "This channel has no payment methods available right now.",
