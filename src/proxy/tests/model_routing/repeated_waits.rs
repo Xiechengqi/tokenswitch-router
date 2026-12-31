@@ -222,6 +222,23 @@ async fn a_fast_response_and_a_failed_hash_keep_the_request_and_reply_bytes() {
 }
 
 const TIMEOUT: &str = r#"{"error":{"code":"tokenswitch_timeout","type":"timeout_error","message":"proxy upstream streaming first byte timeout after 300000ms"}}"#;
+const FORWARD: &str = r#"{"error":{"message":"proxy upstream request failed: error sending request","type":"upstream_error","code":"tokenswitch_forward_failed","param":null,"details":{"retryable":true}},"request_id":"req-1"}"#;
+const MESSAGES: &str = r#"{"type":"error","error":{"type":"upstream_error","message":"proxy upstream request failed: error sending request","code":"tokenswitch_forward_failed"}}"#;
+const READ: &str = r#" { "error":{"message":"read upstream response body: timed out","code":"tokenswitch_forward_failed"} } "#;
+
+async fn failures<const N: usize>(bodies: [&'static str; N]) -> QueueFixture {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let next = AtomicUsize::new(0);
+    QueueFixture::with_body(
+        [true; 6],
+        [StatusCode::BAD_GATEWAY; 6],
+        headers,
+        move || Body::from(bodies[next.fetch_add(1, AtomicOrdering::Relaxed)]),
+        (HeaderMap::new(), ""),
+    )
+    .await
+}
 
 async fn client_timeout() -> QueueFixture {
     let mut headers = HeaderMap::new();
@@ -251,6 +268,82 @@ async fn slow(f: &QueueFixture, path: &str, raw: &'static str, seconds: u64) -> 
     advance(seconds - 91).await;
     drop(hold);
     bytes(r).await
+}
+
+#[tokio::test]
+async fn unanswered_502_counts_after_a_stream_or_another_json_wait() {
+    for (path, first, raw) in [
+        (PATH, TIMEOUT, FORWARD),
+        ("/v1/messages", MESSAGES, MESSAGES),
+    ] {
+        let f = failures([first, raw]).await;
+        long_answers::protocols(&f).await;
+        if first == TIMEOUT {
+            f.primary_status.store(504, AtomicOrdering::SeqCst);
+            slow(&f, path, STREAM, 300).await;
+            f.primary_status.store(502, AtomicOrdering::SeqCst);
+        } else {
+            slow(&f, path, JSON, 300).await;
+        }
+        let data = slow(&f, path, JSON, 300).await;
+        let mut expected: Value = serde_json::from_str(raw).unwrap();
+        let body: Value = serde_json::from_slice(&data).unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("等了300秒，Share 没有开始回答"));
+        assert!(!message.contains("proxy upstream"));
+        expected["error"]["message"] = message.into();
+        assert_eq!(body, expected);
+        let r = send(&f, false, request(&f, false, path, JSON)).await;
+        assert_eq!(r.status(), 504);
+        assert_eq!(r.headers()["x-should-retry"], "false");
+        assert_eq!(f.counts()[0], 2);
+    }
+}
+
+#[tokio::test]
+async fn short_and_body_read_502s_clear_the_wait_and_keep_the_original_bytes() {
+    for (seconds, raw) in [(200, FORWARD), (240, READ)] {
+        let f = failures([FORWARD, FORWARD, raw, FORWARD]).await;
+        slow(&f, PATH, JSON, 300).await;
+        // Keep a second wait in flight so expiry alone cannot pass this test.
+        let hold = f.primary_headers_gate.write().await;
+        let parallel = f
+            .at_target(0, send(&f, false, request(&f, false, PATH, JSON)))
+            .await;
+        drop(hold);
+        let data = slow(&f, PATH, JSON, seconds).await;
+        assert_eq!(data.strip_prefix(b"\n").unwrap(), raw.as_bytes());
+        advance(240 - seconds).await;
+        let full = bytes(parallel.await).await;
+        assert!(std::str::from_utf8(&full).unwrap().contains("等了240秒"));
+        let r = send(&f, false, request(&f, false, PATH, JSON)).await;
+        assert_eq!(r.status(), 502);
+        assert_eq!(bytes(r).await, FORWARD);
+        assert_eq!(f.counts()[0], 4);
+    }
+}
+
+#[tokio::test]
+async fn short_router_timeout_preserves_the_first_wait() {
+    let mut f = client_timeout().await;
+    slow(&f, PATH, STREAM, 300).await;
+    let config = f.state.config.proxy_stream.clone();
+    f.state.config.proxy_stream.max_request_lifetime_secs = 30;
+    let hold = f.primary_headers_gate.write().await;
+    let call = f
+        .at_target(0, send(&f, false, request(&f, false, PATH, STREAM)))
+        .await;
+    advance(30).await;
+    let r = call.await;
+    assert_eq!(r.status(), 504);
+    assert!(r.extensions().get::<RouterHeaderTimeout>().is_some());
+    drop(hold);
+    f.state.config.proxy_stream = config;
+    slow(&f, PATH, JSON, 300).await;
+    let r = send(&f, false, request(&f, false, PATH, JSON)).await;
+    assert_eq!(r.status(), 504);
+    assert_eq!(r.headers()["x-should-retry"], "false");
+    assert_eq!(f.counts()[0], 3);
 }
 
 #[tokio::test]

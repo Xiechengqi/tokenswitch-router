@@ -115,40 +115,48 @@ async fn client_timeout(
     config: &ProxyStreamConfig,
     budget: &Arc<BodyBudget>,
 ) -> bool {
-    if response.status() != StatusCode::GATEWAY_TIMEOUT || elapsed < repeated_wait::FULL_WAIT {
+    if elapsed < repeated_wait::FULL_WAIT {
         return false;
     }
+    let (expected, prefix) = match response.status() {
+        StatusCode::GATEWAY_TIMEOUT => (TIMEOUT, "proxy upstream streaming first byte timeout"),
+        StatusCode::BAD_GATEWAY => (
+            "tokenswitch_forward_failed",
+            "proxy upstream request failed: error sending request",
+        ),
+        _ => return false,
+    };
     let header = share_error_code(response.status(), response.headers());
-    if header.is_some_and(|code| code != TIMEOUT) {
+    if header.is_some_and(|code| code != expected) {
         return false;
     }
-    let known = header == Some(TIMEOUT);
+    let known = header.is_some();
+    // A 502 can also mean the body failed after the Share started answering.
+    let header_only = known && response.status() == StatusCode::GATEWAY_TIMEOUT;
     let limit = MAX_PROXY_ERROR_RESPONSE_BODY_BYTES;
     let Some(wire) = refusals::peek_body(response.body_mut(), limit, Duration::from_secs(1)).await
     else {
-        return known;
+        return header_only;
     };
     let Ok(bytes) =
         crate::proxy_request_body::decode_body(&wire, response.headers(), limit, config, budget)
             .await
     else {
-        return known;
+        return header_only;
     };
     let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
-        return known;
+        return header_only;
     };
     let code = body["error"]["code"]
         .as_str()
         .or_else(|| body["code"].as_str());
-    if code.map_or(!known, |c| c != TIMEOUT) {
+    if code.map_or(!known, |c| c != expected) {
         return false;
     }
     let mut changed = false;
     for path in ["/error/message", "/message"] {
         if let Some(message) = body.pointer_mut(path)
-            && message
-                .as_str()
-                .is_some_and(|s| s.starts_with("proxy upstream streaming first byte timeout"))
+            && message.as_str().is_some_and(|s| s.starts_with(prefix))
         {
             *message = Value::String(timeout_message(elapsed, language));
             changed = true;
@@ -164,7 +172,7 @@ async fn client_timeout(
             response.headers_mut().remove(name);
         }
     }
-    true
+    changed || response.status() == StatusCode::GATEWAY_TIMEOUT
 }
 
 const START: Duration = Duration::from_secs(90);
@@ -278,7 +286,11 @@ impl Wait {
             && let Some(attempt) = retry.attempt.get()
             && let Some(elapsed) = self.elapsed(attempt.received)
         {
-            let timeout = router_timeout(response)
+            let router = router_timeout(response);
+            if router && elapsed < repeated_wait::FULL_WAIT {
+                return;
+            }
+            let timeout = router
                 || client_timeout(
                     response,
                     elapsed,
@@ -1136,6 +1148,41 @@ mod tests {
                 .unwrap(),
             "abcdef"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_502_header_requires_a_readable_send_error_after_the_full_wait() {
+        let config = ProxyStreamConfig::default();
+        let budget = Arc::new(BodyBudget::default());
+        let raw = r#"{"error":{"message":"proxy upstream request failed: error sending request: timeout"}}"#;
+        for readable in [false, true] {
+            let chunks = async_stream::stream! {
+                if !readable {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                yield Ok::<_, std::io::Error>(raw);
+            };
+            let mut r = (
+                StatusCode::BAD_GATEWAY,
+                [("x-tokenswitch-error-code", "tokenswitch_forward_failed")],
+                Body::from_stream(chunks),
+            )
+                .into_response();
+            let at = Instant::now();
+            let short = Duration::from_secs(200);
+            assert!(!client_timeout(&mut r, short, Language::Both, &config, &budget).await);
+            assert_eq!(Instant::now(), at);
+            let full = repeated_wait::FULL_WAIT;
+            assert_eq!(
+                client_timeout(&mut r, full, Language::Both, &config, &budget).await,
+                readable
+            );
+            assert_eq!(r.status(), 502);
+            let data = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+            if !readable {
+                assert_eq!(data, raw);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
