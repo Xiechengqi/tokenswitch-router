@@ -67,7 +67,9 @@ export function apiGap(missing: Api[], w: Words) {
   const apps = apiApps(w);
   const tools = new Intl.ListFormat(w("zh-CN", "en")).format(missing.map((id) => apps[id]));
   return w(
-    `还没开放 ${names}，${tools}用不了。`.replace(/([a-z])([和用])/gi, "$1 $2"),
+    `还没开放 ${names}，${tools}用不了。`
+      .replace(/([a-zA-Z])(\p{Script=Han})/gu, "$1 $2")
+      .replace(/(\p{Script=Han})([a-zA-Z])/gu, "$1 $2"),
     `${names} ${missing.length === 1 ? "is" : "are"} off, so ${tools} can't use it.`,
   );
 }

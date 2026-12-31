@@ -59,6 +59,7 @@ test("API gaps mention exactly the affected tools", () => {
   assert.equal(apiGap(["messages", "chat"], en),
     "Messages and Chat Completions are off, so Claude Code and most chat apps can't use it.");
   assert.equal(apiGap(["messages", "chat"], zh), "还没开放 Messages、Chat Completions，Claude Code 和多数聊天软件用不了。");
+  assert.equal(apiGap(["messages", "gemini"], zh), "还没开放 Messages、Gemini，Claude Code 和 Gemini CLI 用不了。");
   assert.equal(apiApps(en).gemini, "Gemini CLI");
 });
 
