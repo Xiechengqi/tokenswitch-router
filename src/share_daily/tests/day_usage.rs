@@ -302,16 +302,17 @@ async fn comparisons_follow_the_request_once_without_changing_daily_debits() {
         assert_eq!(notice["model"], "actual");
         assert_eq!(notice["inputHigh"], true);
         assert_eq!(notice["ratio"], 3.);
-        // 10,000 + 1,200 + 8,000 for the input where 19,000 is the most, and
-        // 1,600 for the output: three times the Tokens, 1% of the money.
+        // 10,000 + 1,200 + 8,000 for the input. The 19,000 Tokens allowed hold
+        // the 18,000 dear ones and 1,000 cache reads, so 18,100. The output is
+        // 1,600 in both: three times the Tokens, 6% of the money.
         let (charged, fair) = c
             .query_row("SELECT charged,fair FROM usage_comparisons", [], |r| {
                 Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
             })
             .unwrap();
         assert!((charged - 30. * 20_800.).abs() < 1e-3, "{charged}");
-        assert!((fair - 30. * 20_600.).abs() < 1e-3, "{fair}");
-        assert_eq!(burn(&c), None);
+        assert!((fair - 30. * 19_700.).abs() < 1e-3, "{fair}");
+        assert_eq!(burn(&c), Some(1056));
         assert_eq!(notice["outputHigh"], false);
         let v = view(&c, &sub, T + 34);
         assert_eq!(v["usedPicos"], "123000000");
