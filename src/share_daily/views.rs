@@ -871,54 +871,63 @@ pub(super) fn candidates(
         params![owner, installation],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
     let mut out = Vec::new();
     for (id, client_listed) in shares {
-        let Some(share) = daily::share_tx(c, &id)? else {
-            continue;
-        };
-        let shown = shown_from(c, &id, Some(&share), ts)?;
-        let listed: Option<String> = c
-            .query_row(
-                "SELECT id FROM share_daily_offers WHERE share_id=?1 AND status!='closed'",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut candidate = Candidate {
-            supplier: crate::supplier_prices::Bindings::share(c, &id)?
-                .get(&share.app)
-                .map(String::from),
-            view: json!({
-                "shareId": id,
-                "shareName": shown.name,
-                "clientListed": client_listed,
-                "appType": share.app,
-                "providerType": offers::provider_type(share.capability.as_ref()),
-                "provider": shown.provider,
-                "providerIdentity": shown.identity,
-                "subscriptionLevel": shown.subscription_level,
-                "fixedModel": shown.fixed_model,
-                "parallelLimit": share.parallel_limit,
-                "offerId": listed,
-                "capacity": usage::capacity(c, &id, ts)?,
-                "plan": pools::plan_of(&share).filter(|_| !share.custom),
-                "webSearch": shown.search,
-                "blockedReason": offers::obstacle(c, &id, &share.installation, None, false)?,
-                "wholeBlockedReason": offers::obstacle(c, &id, &share.installation, None, true)?,
-                "currentIssue": daily::blocking_reason_tx(c, &id, &share.app, at)?,
-                "ending": ending::date(&share, ts),
-            }),
-            share: id,
-            installation: share.installation,
-            models: shown.models,
-        };
-        if let Some(source) = shown.source {
-            candidate.view["source"] = source;
-        }
-        out.push(candidate);
+        out.extend(candidate(c, id, client_listed, ts)?);
     }
     Ok(out)
+}
+
+pub(super) fn candidate(
+    c: &Connection,
+    id: String,
+    client_listed: bool,
+    ts: i64,
+) -> Result<Option<Candidate>> {
+    let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
+    let Some(share) = daily::share_tx(c, &id)? else {
+        return Ok(None);
+    };
+    let shown = shown_from(c, &id, Some(&share), ts)?;
+    let listed: Option<String> = c
+        .query_row(
+            "SELECT id FROM share_daily_offers WHERE share_id=?1 AND status!='closed'",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut candidate = Candidate {
+        supplier: crate::supplier_prices::Bindings::share(c, &id)?
+            .get(&share.app)
+            .map(String::from),
+        view: json!({
+            "shareId": id,
+            "shareName": shown.name,
+            "clientListed": client_listed,
+            "appType": share.app,
+            "providerType": offers::provider_type(share.capability.as_ref()),
+            "provider": shown.provider,
+            "providerIdentity": shown.identity,
+            "subscriptionLevel": shown.subscription_level,
+            "fixedModel": shown.fixed_model,
+            "parallelLimit": share.parallel_limit,
+            "offerId": listed,
+            "capacity": usage::capacity(c, &id, ts)?,
+            "plan": pools::plan_of(&share).filter(|_| !share.custom),
+            "webSearch": shown.search,
+            "blockedReason": offers::obstacle(c, &id, &share.installation, None, false)?,
+            "wholeBlockedReason": offers::obstacle(c, &id, &share.installation, None, true)?,
+            "currentIssue": daily::blocking_reason_tx(c, &id, &share.app, at)?,
+            "ending": ending::date(&share, ts),
+        }),
+        share: id,
+        installation: share.installation,
+        models: shown.models,
+    };
+    if let Some(source) = shown.source {
+        candidate.view["source"] = source;
+    }
+    Ok(Some(candidate))
 }
 
 pub(super) const PAYING_BUYERS: &str = "kind='paid' AND status IN ('active','renewing')";

@@ -45,6 +45,11 @@ fn rented(c: &Connection, share: &str, offer: &str) -> Result<bool> {
     )
 }
 
+/// Every Share `rented` starts from: listed or rented as a whole.
+pub(super) const OCCUPIED: &str = "
+    SELECT share_id FROM share_daily_offers WHERE whole=1 AND status!='closed'
+    UNION SELECT share_id FROM share_daily_subscriptions WHERE whole=1 AND status!='ended'";
+
 /// Why this Share cannot be sold next to what already runs on its account.
 pub(super) fn conflict(
     c: &Connection,

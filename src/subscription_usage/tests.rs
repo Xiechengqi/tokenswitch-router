@@ -540,3 +540,34 @@ async fn only_the_share_owner_and_router_admins_get_the_figures() {
     }
     let _ = std::fs::remove_file(&config.database.path);
 }
+
+#[tokio::test]
+async fn complete_days_are_kept_one_by_one_at_the_same_prices() {
+    let (store, config) = fixture("subscription-usage-days").await;
+    let now = Utc::now().timestamp();
+    let today = now.div_euclid(DAY);
+    let noon = |ago: i64| (today - ago) * DAY + 12 * HOUR;
+    assert_eq!(store.subscription_usage.first_full_day(), None);
+    record(
+        &store,
+        [
+            log("a", noon(1), MODEL, 100_000),
+            log("b", noon(1) + HOUR, MODEL, 50_000),
+            log("c", noon(3), "nobody-priced-this", 1_000),
+            log("d", noon(7), MODEL, 100_000),
+            log("e", noon(8), MODEL, 100_000),
+        ],
+    )
+    .await;
+    Worker::default().run_at(&store, 30, now).await.unwrap();
+    let book = &store.subscription_usage;
+    assert_eq!(book.first_full_day(), Some(today - 29));
+    let of = |ago: i64| book.on_day(SHARE, today - ago);
+    assert!(of(1).0 > of(7).0 && of(7).0 > 0);
+    assert_eq!((of(2), of(3)), ((0, false), (0, true)));
+    assert_eq!(of(8), (0, false), "older days are not kept");
+    assert_eq!(book.on_day("nobody", today - 1), (0, false));
+    let month = used(&card(&store).await)[1];
+    assert_eq!(of(1).0 + 2 * of(7).0, i128::from(month));
+    let _ = std::fs::remove_file(&config.database.path);
+}
