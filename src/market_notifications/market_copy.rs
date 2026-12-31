@@ -1029,6 +1029,77 @@ fn share_access_notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
     let mut zh;
     let mut en;
     match item.event_kind.as_str() {
+        "share_free_ended" => {
+            n.cta = "看看 Share 市场 / Open Share market";
+            n.title = if count == 1 {
+                format!("{share} 不再免费开放 / {share} is no longer free to use")
+            } else {
+                format!("{count} 份 Share 不再免费开放 / {count} Shares are no longer free to use")
+            };
+            let (market, english) = if first["marketAvailable"] == true {
+                (
+                    "Share 市场里有别的可以租。",
+                    "Other Shares are available to rent.",
+                )
+            } else {
+                (
+                    "可以在 Share 市场设个上架提醒。",
+                    "You can set an alert in the Share market.",
+                )
+            };
+            zh = format!("新的请求会被拒绝。{market}");
+            en = format!("New requests are refused. {english}");
+            if count > 1 {
+                for s in shares {
+                    let label = name(s);
+                    zh.push_str(&format!("\n\n{label}"));
+                    en.push_str(&format!("\n\n{label}"));
+                }
+            }
+        }
+        "share_free_listed" => {
+            n.cta = "查看 / View";
+            n.title = if count == 1 {
+                format!(
+                    "你免费用过的 {share} 开始出租 / {share}, which you used for free, is now for rent"
+                )
+            } else {
+                format!(
+                    "你免费用过的 {count} 份 Share 开始出租 / {count} Shares you used for free are now for rent"
+                )
+            };
+            zh = String::new();
+            en = String::new();
+            for s in shares {
+                // The shop keeps mills for sub-dollar amounts and cents otherwise.
+                let fee = s["dailyUnits"]
+                    .as_str()?
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v > 0)?;
+                let cent = crate::market_common::MONEY_UNITS_PER_MINOR;
+                let price = crate::token_market::spend::units_usd(if fee >= 100 * cent {
+                    fee / cent * cent
+                } else {
+                    fee
+                });
+                if count > 1 {
+                    if !zh.is_empty() {
+                        zh.push_str("\n\n");
+                        en.push_str("\n\n");
+                    }
+                    let label = name(s);
+                    zh.push_str(&format!("{label}，"));
+                    en.push_str(&format!("{label}. "));
+                }
+                zh.push_str(&format!("每天 {price} 起。"));
+                en.push_str(&format!("From {price} a day."));
+                if s["trial"] == true {
+                    zh.push_str("可以先试用。");
+                    en.push_str(" A trial is available.");
+                }
+            }
+        }
         "share_access_granted" => {
             n.title = if count == 1 {
                 format!("你可以使用 {share} 了 / You can now use {share}")

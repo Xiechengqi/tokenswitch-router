@@ -603,7 +603,8 @@ pub(super) fn refusal_reason(error: &AppError) -> &'static str {
         },
         AppError::RateLimited { .. }
         | AppError::Coded {
-            code: trial::BUSY, ..
+            code: trial::BUSY | billing::BALANCE_BUSY,
+            ..
         } => "rate_limited",
         _ => error.code().unwrap_or("rejected"),
     }
@@ -668,6 +669,13 @@ enum Admission {
     Replay(Value),
     New(Box<Attempt>, String, Option<keys::Scope>),
 }
+
+pub(super) fn conversation_tag(secret: &str, buyer: &str, raw: &str) -> String {
+    let mut digest = hash(json!([secret, "session", buyer, raw]).to_string());
+    digest.truncate(24);
+    digest
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     state: &ServerState,
@@ -765,6 +773,13 @@ async fn execute(
     let session = session.or(request.session.clone());
     // One conversation may use several models and Keys.
     let conversation = session.clone();
+    let tool = crate::agent_detect::display_agent(
+        &axum::http::Extensions::new(),
+        Some(api.app()),
+        &api.path(&model, request.stream),
+        h,
+        state.store.agent_detect.mode() != crate::agent_detect::policy::DetectionMode::Off,
+    );
     let home = session
         .as_ref()
         .map(|s| hash(json!(["home", b.uid, s]).to_string()));
@@ -876,11 +891,7 @@ async fn execute(
                     |r| r.get(0),
                 )?;
                 if let Some(raw) = &conversation {
-                    tag.get_or_init(|| {
-                        let mut digest = hash(json!([secret, "session", b.uid, raw]).to_string());
-                        digest.truncate(24);
-                        digest
-                    });
+                    tag.get_or_init(|| conversation_tag(&secret, &b.uid, raw));
                 }
                 let full = (scope.is_some() || rules.as_ref().is_some_and(|r| r.scope.is_some()))
                     .then(|| product.clone());
@@ -999,6 +1010,8 @@ async fn execute(
                     ts,
                     ceiling,
                     &funding,
+                    tag.get().map(String::as_str),
+                    tool,
                 )?;
                 if request.search.is_some() {
                     let state = if rules.as_ref().and_then(|r| r.allow_web_search) == Some(true) {
@@ -1067,8 +1080,8 @@ async fn execute(
             });
             // Register after rollback, before a finisher can take the lock.
             let wait_for = match &result {
-                Err(e) if e.code() == Some(trial::BUSY) => {
-                    Some(queue::Capacity::Trial(b.uid.clone()))
+                Err(e) if matches!(e.code(), Some(trial::BUSY | billing::BALANCE_BUSY)) => {
+                    Some(queue::Capacity::Buyer(b.uid.clone()))
                 }
                 Err(e)
                     if refusal_reason(e) == "market_busy"
@@ -1095,8 +1108,13 @@ async fn execute(
                             .iter()
                             .any(|x| x.state == "busy" && x.reason.as_deref() == Some("probing"))
                     {
-                        slot.limit_probe_wait();
+                        slot.limit_wait();
                     }
+                }
+                if let Some(slot) = &mut ticket
+                    && matches!(&result, Err(e) if e.code() == Some(billing::BALANCE_BUSY))
+                {
+                    slot.limit_wait();
                 }
             } else {
                 ticket = None;
@@ -3711,6 +3729,116 @@ pub(crate) mod tests {
         assert!(check_preview_consent(&h, true).is_ok());
         h.insert("x-token-market-consent", "paid".parse().unwrap());
         assert!(check_preview_consent(&h, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn paid_balance_errors_preserve_protocol_details_and_round_in_opposite_directions() {
+        let state = market_state();
+        let url = "http://router.test/account/wallet/";
+        let cent = crate::market_common::MONEY_UNITS_PER_MINOR;
+        let available = 12 * cent - 1;
+        let needed = 64 * cent + 1;
+        for path in [
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1beta/models/gemini:generateContent",
+        ] {
+            for (lang, busy, low) in [
+                (
+                    "zh-CN",
+                    format!(
+                        "正在运行的 2 个请求可能会用完余额（可用 $0.11）。等它们结束后会自动重试，也可以先充值：{url}"
+                    ),
+                    format!(
+                        "余额 $0.11 不够这次请求，至少需要 $0.65。请充值，或调低最大输出 token 数：{url}"
+                    ),
+                ),
+                (
+                    "en",
+                    format!(
+                        "Your 2 running requests may use up your balance ($0.11 available). This will retry when they finish, or top up now: {url}"
+                    ),
+                    format!(
+                        "Your balance of $0.11 is too low for this request, which needs at least $0.65. Top up, or lower the max output tokens: {url}"
+                    ),
+                ),
+            ] {
+                let mut h = HeaderMap::new();
+                h.insert(header::ACCEPT_LANGUAGE, lang.parse().unwrap());
+                let mut payment = trial::low(available, None, false);
+                if let AppError::Coded { details, .. } = &mut payment {
+                    details["neededUnits"] = json!(needed);
+                }
+                for (error, status, code, message, kind, rpc) in [
+                    (
+                        billing::balance_busy(available, 2),
+                        429,
+                        "token_market_balance_busy",
+                        busy,
+                        "rate_limit_error",
+                        "RESOURCE_EXHAUSTED",
+                    ),
+                    (
+                        payment,
+                        402,
+                        "token_market_balance_low",
+                        low,
+                        "permission_error",
+                        "PERMISSION_DENIED",
+                    ),
+                ] {
+                    assert_eq!(
+                        refusal_reason(&error),
+                        if status == 429 { "rate_limited" } else { code }
+                    );
+                    let error = spend::request_error(&state, &h, "key", "m", error);
+                    let response = inference_error(&state.config, path, error);
+                    assert_eq!(response.status(), status);
+                    assert_eq!(
+                        response
+                            .headers()
+                            .get(header::RETRY_AFTER)
+                            .map(|v| v.to_str().unwrap()),
+                        (status == 429).then_some("5")
+                    );
+                    let body = payload(response).await;
+                    assert_eq!(body["message"], message);
+                    assert_eq!(body["error"]["message"], message);
+                    assert_eq!(body["code"], code);
+                    assert_eq!(body["details"]["availableUnits"], available);
+                    assert_eq!(body["details"]["topupUrl"], url);
+                    if status == 429 {
+                        assert_eq!(body["details"]["runningOrders"], 2);
+                    } else {
+                        assert_eq!(body["details"]["neededUnits"], needed);
+                    }
+                    if path.contains("/v1beta/") {
+                        assert_eq!(body["error"]["status"], rpc);
+                        assert_eq!(body["error"]["code"], status);
+                    } else {
+                        assert_eq!(body["error"]["type"], kind);
+                        assert_eq!(body["error"]["code"], code);
+                        if path == "/v1/messages" {
+                            assert_eq!(body["type"], "error");
+                        }
+                    }
+                }
+            }
+        }
+        let error = spend::request_error(
+            &state,
+            &HeaderMap::new(),
+            "key",
+            "m",
+            billing::balance_busy(available, 1),
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Your 1 running request may use up your balance ($0.11 available). This will retry when it finishes, or top up now: {url}"
+            )
+        );
     }
 
     #[tokio::test]

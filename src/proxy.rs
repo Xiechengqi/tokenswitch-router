@@ -17,7 +17,7 @@ mod responses_ws;
 pub(crate) use overflow::restarting;
 pub(crate) use responses_ws::requested as responses_upgrade;
 pub(crate) mod share_queue;
-use crate::share_daily::concurrency::Grant as DailyGrant;
+use crate::share_daily::concurrency::{Admission as ShareAdmission, Grant as DailyGrant};
 
 #[derive(Clone)]
 struct UnifiedIdentity {
@@ -661,7 +661,7 @@ impl ShareRequestRegistry {
         app: Option<&str>,
         parallel_limit: i64,
         user_email: Option<&str>,
-        daily: Option<&mut share_queue::Attempt<'_>>,
+        attempt: Option<&mut share_queue::Attempt<'_>>,
     ) -> Result<ShareConcurrencyPermit, ConcurrencyLimitExceeded> {
         let app = app
             .map(str::trim)
@@ -672,7 +672,7 @@ impl ShareRequestRegistry {
             .filter(|value| !value.is_empty())
             .map(str::to_ascii_lowercase);
         let mut requests = self.lock();
-        requests.admit(share_id, parallel_limit, daily)?;
+        requests.admit(share_id, parallel_limit, attempt)?;
         let now = Instant::now();
         let lease_id = format!("lease_{}", Uuid::new_v4().simple());
         let cancellation = CancellationToken::new();
@@ -3793,7 +3793,12 @@ fn model_route_concurrency_conflict(response: &Response, reason: Option<&str>) -
         .headers()
         .get_all("x-tokenswitch-error-code")
         .iter();
-    codes.next().is_some_and(|code| code != "value_quota_busy") && codes.next().is_none()
+    let Some(code) = codes.next() else {
+        return false;
+    };
+    code != "value_quota_busy"
+        && codes.next().is_none()
+        && (code != share_queue::FULL || share_queue::unsent(response.headers()))
 }
 
 /// Statuses that can move a request on without a specific error code.
@@ -5930,7 +5935,7 @@ async fn authenticate_share(
     (share_id, installation, subdomain): (&str, Option<&str>, &str),
     error_capture: &StdMutex<ShareErrorCapture>,
     shared: bool,
-) -> Result<(UserApiTokenPrincipal, Option<i64>, Option<DailyGrant>), Response> {
+) -> Result<(UserApiTokenPrincipal, Option<i64>, ShareAdmission), Response> {
     let path = parts.uri.path();
     let path_and_query = parts.uri.path_and_query().map_or(path, |v| v.as_str());
     let simple_response = |status, reason: &str| {
@@ -6103,9 +6108,9 @@ async fn authenticate_share(
         capture.skip = !is_llm_inference_request(&parts.method, path);
     }
     match access {
-        Ok((true, scope, grant)) => {
+        Ok((true, scope, admission)) => {
             long_answer::authenticated(parts, &hash);
-            Ok((principal, scope, grant))
+            Ok((principal, scope, admission))
         }
         Ok((false, _, _)) => {
             // A rented-out account goes on to the refusal below, which names
@@ -7108,7 +7113,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     // Only the in-process order allocator can construct this extension.
     // Never accept an HTTP header as a replacement for buyer authorization.
     let market = parts.extensions.get::<crate::token_market::Dispatch>();
-    let mut daily_grant = None;
+    let mut admission = ShareAdmission::Immediate;
     let mut allow_overflow = false;
     if let Some(d) = market {
         if skips_share_edge_auth
@@ -7130,7 +7135,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         api_user_email = Some(d.email.clone());
         api_user_id = Some(d.buyer.clone());
     } else if !skips_share_edge_auth && let Some(share_id) = route.share_id() {
-        let (principal, scope, grant) = match authenticate_share(
+        let (principal, scope, mode) = match authenticate_share(
             &state,
             &parts,
             &mut body,
@@ -7149,7 +7154,17 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             Err(response) => return response,
         };
         history_scope = scope;
-        daily_grant = grant;
+        admission = match mode {
+            ShareAdmission::Ordinary
+                if route.is_free_share
+                    || !share_request
+                    || parts.extensions.get::<DashboardProbe>().is_some()
+                    || is_token_count_path(&path) =>
+            {
+                ShareAdmission::Immediate
+            }
+            mode => mode,
+        };
         allow_overflow = eligible && !principal.has_daily_limit;
         api_key_id = principal.key_id;
         api_user_email = Some(principal.email);
@@ -7537,9 +7552,14 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     if model_route_dispatch.is_none() {
         body_context.stage("body_received", None);
     }
+    let mut queued = None;
     let share_permit = if skips_share_edge_auth || list.is_some() {
         None
-    } else if let Some(grant) = daily_grant.as_ref() {
+    } else if !matches!(admission, ShareAdmission::Immediate) {
+        let grant = match &admission {
+            ShareAdmission::Daily(g) => Some(g),
+            _ => None,
+        };
         let email = api_user_email.as_deref().unwrap();
         let app = infer_share_request_app(&path).unwrap();
         let (permit, waited) = match share_queue::acquire(
@@ -7552,6 +7572,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             grant,
             &parts,
             &error_capture,
+            &mut queued,
         )
         .await
         {
@@ -7559,7 +7580,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             Err(response) => return response,
         };
         if waited {
-            continuation = match share_queue::recheck(
+            match share_queue::recheck(
                 &state,
                 &route,
                 &parts,
@@ -7574,9 +7595,10 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             )
             .await
             {
-                Ok(grant) => grant,
+                Ok(updated) if grant.is_some() => continuation = updated,
+                Ok(_) => {}
                 Err(response) => return response,
-            };
+            }
         }
         Some(permit)
     } else if let Some(share_id) = route.share_id.as_deref() {
@@ -7724,7 +7746,8 @@ pub(crate) async fn proxy_handler_inner_unboxed(
 
     // Generate the downstream identity before signing. Recording happens only after all
     // local request preparation succeeds, so early local failures cannot leak inflight rows.
-    let live_request_id = if list.is_none() && !skips_share_edge_auth && !is_share_router_probe {
+    let mut live_request_id = if list.is_none() && !skips_share_edge_auth && !is_share_router_probe
+    {
         route.share_id.as_ref().map(|_| {
             admission_request_id
                 .clone()
@@ -7737,9 +7760,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .request_id = live_request_id.clone();
-    if let Some(ref request_id) = live_request_id {
-        builder = builder.header("X-TokenSwitch-Request-Id", request_id.as_str());
-    }
+    let mut retry = None;
     let compressed = if negotiate_zstd {
         state
             .proxy
@@ -7840,8 +7861,21 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         if let Some(turn) = parts.extensions.get::<responses_ws::Turn>() {
             turn.bind(&route, &mut ingress);
         }
-        let signed = match crate::ingress_context::sign(ingress, &control_secret) {
-            Ok(signed) => signed,
+        builder = builder.header(
+            crate::ingress_context::INGRESS_BODY_LIMIT_HEADER,
+            ingress_body_limit.to_string(),
+        );
+        if queued.is_some()
+            && let Some(template) = builder.try_clone()
+        {
+            retry = Some(Box::new(share_queue::Retry {
+                template,
+                ingress: ingress.clone(),
+                secret: control_secret.clone(),
+            }));
+        }
+        builder = match signed_request(builder, ingress, &control_secret) {
+            Ok(builder) => builder,
             Err(error) => {
                 warn!(error, "proxy ingress context signing failed");
                 return simple_response(
@@ -7850,19 +7884,9 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                 );
             }
         };
-        builder = builder
-            .header(
-                crate::ingress_context::INGRESS_CONTEXT_HEADER,
-                signed.encoded_context,
-            )
-            .header(
-                crate::ingress_context::INGRESS_SIGNATURE_HEADER,
-                signed.signature,
-            )
-            .header(
-                crate::ingress_context::INGRESS_BODY_LIMIT_HEADER,
-                ingress_body_limit.to_string(),
-            );
+    }
+    if let Some(ref request_id) = live_request_id {
+        builder = builder.header("X-TokenSwitch-Request-Id", request_id.as_str());
     }
     // Bind a completion guard to the recorded request id. While this binding
     // lives at function scope it covers the early-return-on-upstream-error
@@ -8018,7 +8042,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     }
     // Inspect the final Share request, before transport compression. A
     // diagnostic key can exercise a real grant without being a buyer call.
-    let comparison = if market.is_none()
+    let mut comparison = if market.is_none()
         && request_source == "user"
         && !is_health_check_request
         && is_text_metric_request(&method, &path)
@@ -8112,8 +8136,59 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     let forwarded_probe = is_health_check_request
         && method == axum::http::Method::GET
         && route.pending_probes().forward(&parts.headers);
-    let upstream = match send_proxy_upstream_request(
-        builder.body(outgoing_body(&state, exposure, compressed.unwrap_or(body))),
+    let send = async {
+        let wire = compressed.unwrap_or(body);
+        let retry = retry.map(|r| (r, wire.clone()));
+        let mut response = builder
+            .body(outgoing_body(&state, exposure, wire))
+            .send()
+            .await?;
+        // One lease, timeout, dispatch and completion guard cover all sends.
+        if let (Some((mut retry, wire)), Some(log)) = (retry, queued.as_mut()) {
+            for delay in [200, 400, 800] {
+                if !share_queue::client_full(response.status(), response.headers()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let Some((request, id)) = retry
+                    .next(&state, &route, &parts, api_key_id.as_deref())
+                    .await
+                else {
+                    break;
+                };
+                if let Some(guard) = recent_traffic_guard.as_mut() {
+                    guard
+                        .traffic
+                        .replace_request_id(&guard.request_id, &id)
+                        .await;
+                    guard.request_id = id.clone();
+                }
+                if let Some(permit) = &share_permit
+                    && let Some(entry) = permit.registry.lock().running.get_mut(&permit.lease_id)
+                {
+                    entry.request_id = id.clone();
+                }
+                if let Some(guard) = share_llm_metrics_guard.as_mut() {
+                    guard.request_id = id.clone();
+                }
+                if let Some(count) = comparison.as_mut() {
+                    count.id = id.clone();
+                }
+                error_capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .request_id = Some(id.clone());
+                log.request_id.clone_from(&id);
+                live_request_id = Some(id);
+                log.retries += 1;
+                drop(response);
+                response = request.body(wire.clone()).send().await?;
+            }
+        }
+        Ok(response)
+    };
+    let upstream = match wait_for_proxy_headers(
+        send,
         header_timeout,
         share_permit
             .as_ref()
@@ -8961,6 +9036,15 @@ async fn send_proxy_upstream_request(
     cancellation: Option<CancellationToken>,
     dispatch: Option<&ModelRouteDispatch>,
 ) -> Result<reqwest::Response, ProxyUpstreamRequestError> {
+    wait_for_proxy_headers(request.send(), timeout, cancellation, dispatch).await
+}
+
+async fn wait_for_proxy_headers(
+    send: impl Future<Output = reqwest::Result<reqwest::Response>>,
+    timeout: Duration,
+    cancellation: Option<CancellationToken>,
+    dispatch: Option<&ModelRouteDispatch>,
+) -> Result<reqwest::Response, ProxyUpstreamRequestError> {
     let cancellation = cancellation.unwrap_or_default();
     let mut waiting = HeaderWait {
         dispatch,
@@ -8969,7 +9053,7 @@ async fn send_proxy_upstream_request(
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(ProxyUpstreamRequestError::Cancelled),
-        result = tokio::time::timeout(timeout, request.send()) => match result {
+        result = tokio::time::timeout(timeout, send) => match result {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(ProxyUpstreamRequestError::Request(error)),
             Err(_) => Err(ProxyUpstreamRequestError::ResponseHeaderTimeout),
@@ -10766,8 +10850,8 @@ fn is_text_metric_request(method: &axum::http::Method, path: &str) -> bool {
         && !path.ends_with(":countTokens")
 }
 
-/// No request reached the upstream. Only the daily queue has a known wait
-/// and returns 429 with Retry-After. A full slot otherwise returns 409.
+/// No request reached the upstream. Only daily admission returns 429
+/// with Retry-After. Other full slots return 409 even after queueing.
 /// The unified gateway tries the next Share before returning this refusal.
 #[allow(clippy::too_many_arguments)]
 fn llm_concurrency_response(
@@ -11079,6 +11163,23 @@ fn outbound_request_path_and_query(builder: &reqwest::RequestBuilder) -> Result<
     }
     crate::ingress_context::normalize_path_and_query(&path_and_query)
         .ok_or_else(|| "outbound request path and query are invalid".to_string())
+}
+
+fn signed_request(
+    builder: reqwest::RequestBuilder,
+    ingress: crate::ingress_context::IngressContext,
+    secret: &str,
+) -> Result<reqwest::RequestBuilder, &'static str> {
+    let signed = crate::ingress_context::sign(ingress, secret)?;
+    Ok(builder
+        .header(
+            crate::ingress_context::INGRESS_CONTEXT_HEADER,
+            signed.encoded_context,
+        )
+        .header(
+            crate::ingress_context::INGRESS_SIGNATURE_HEADER,
+            signed.signature,
+        ))
 }
 
 async fn with_signed_ingress_context(

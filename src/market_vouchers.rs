@@ -439,9 +439,16 @@ fn safe(c: &Connection, user: &str) -> Result<(), AppError> {
     )
 }
 fn mintable(c: &Connection, user: &str, time: &str) -> Result<i64, AppError> {
+    Ok(mint_capacity(c, user, time)?.0)
+}
+fn mint_capacity(
+    c: &Connection,
+    user: &str,
+    time: &str,
+) -> Result<(i64, Option<crate::token_market::spend::TokenReserve>), AppError> {
     let available = wallet_snapshot_tx(c, user)?.available_units;
     let due = crate::market_platform_contracts::prior_due_funding_units_tx(c, user, None, time)?;
-    Ok(available.saturating_sub(due).max(0))
+    crate::token_market::spend::outflow_tx(c, user, available.saturating_sub(due))
 }
 /// The wallet policy, when wallet outflows are open.
 fn transferable(c: &Connection) -> Result<WalletPolicy, AppError> {

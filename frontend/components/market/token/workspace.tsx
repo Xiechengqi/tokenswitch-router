@@ -38,7 +38,7 @@ const [LazyModelConnection] = lazyModule<ConnectionProps>(async () => (await imp
 const [LazyKeyDialog] = lazyModule<KeyDialogProps>(async () => (await import("./keys")).KeyDialog);
 
 type View = "catalog" | "keys" | "usage" | "selling" | "manage";
-type Usage = { mode: "usage"; receipt?: string; keyId?: string } | { mode: "earnings" };
+type Usage = { mode: "usage"; receipt?: string; keyId?: string; conversation?: string } | { mode: "earnings" };
 const page = publicPages["/token-market/"];
 const titleOf = (w: Words) => w(page.zhName, page.name);
 /** Search engines and visitors read what the market is before anything else. */
@@ -84,6 +84,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const [usage, setUsage] = React.useState<Usage>(() => {
     const id = params.get("order") ?? "";
     if (view === "usage" && /^tm_[0-9a-f]{32}$/.test(id)) return { mode: "usage", receipt: id };
+    if (view === "usage") return { mode: "usage", conversation: params.get("conversation") ?? "" };
     return { mode: view === "selling" && earnings ? "earnings" : "usage" };
   });
   const usageKey = usage.mode === "usage" ? (usage.keyId ?? "") : "";
@@ -103,6 +104,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       if (id) {
         query.set("offer", id);
         query.set("view", "catalog");
+        query.delete("conversation");
         query.delete("order");
         query.delete("tab");
       } else query.delete("offer");
@@ -116,6 +118,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     setView(next);
     replaceCurrentSearch((query) => {
       query.set("view", next);
+      query.delete("conversation");
       query.delete("claim");
       query.delete("share");
       query.delete("offer");
@@ -268,6 +271,8 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           mode="usage"
           key={usageKey}
           keyId={usageKey}
+          user={user}
+          initialConversation={usage.mode === "usage" ? usage.conversation : undefined}
           spend={spend}
           version={version}
           refresh={bump}

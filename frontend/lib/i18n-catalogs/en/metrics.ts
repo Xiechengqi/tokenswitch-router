@@ -410,6 +410,7 @@ export default {
  "metrics.refusals.reason.stream_error": "Stream error",
  "metrics.refusals.reason.supply_unreachable": "Client unreachable",
  "metrics.refusals.reason.suspended_seller": "Orders suspended",
+ "metrics.refusals.reason.token_market_balance_busy": "Running requests may use up the balance",
  "metrics.refusals.reason.token_market_balance_low": "Insufficient balance",
  "metrics.refusals.reason.token_market_key_limit": "Spending limit reached",
  "metrics.refusals.reason.token_market_price_limit": "Price limit exceeded",

@@ -1,5 +1,15 @@
 const UNITS_PER_DOLLAR = 8_640_000n;
 
+export type TokenReserve = { runningOrders: number; setAsideUnits: string };
+
+export function validTokenReserve(value: unknown): value is TokenReserve {
+  if (!value || typeof value !== "object") return false;
+  const { runningOrders, setAsideUnits } = value as TokenReserve;
+  return Number.isSafeInteger(runningOrders) && runningOrders > 0
+    && typeof setAsideUnits === "string" && /^[1-9]\d{0,18}$/.test(setAsideUnits)
+    && BigInt(setAsideUnits) <= 9_223_372_036_854_775_807n;
+}
+
 export function formatWalletUnitsAsCny(raw: string, rateMicros: number, locale = "en-US") {
   const units = BigInt(raw);
   const scaled = units * BigInt(rateMicros);

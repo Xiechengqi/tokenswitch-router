@@ -2,6 +2,7 @@ import { AuthError, authFetch, readAuthState } from "@/lib/auth";
 import { ApiError, parseJson } from "@/lib/api";
 import { FinancialConfirmCancelled } from "@/lib/financial-confirm";
 import { sameLoginContext } from "@/lib/password-auth";
+import { validTokenReserve, type TokenReserve } from "./market-wallet-money";
 
 export type CommissionTerms = { policyVersion: number; rateBps: number; effectiveAt: string };
 export type CommissionPolicy = { version: number; current: CommissionTerms; scheduled: CommissionTerms | null; increaseNoticeDays: number; canEdit: boolean };
@@ -46,6 +47,7 @@ export type TopupQuote = {
 };
 export type TransferCapacity = {
   transferableUnits: string;
+  tokenReserve?: TokenReserve;
   committedUnits: string;
   dailyRemainingUnits: string;
   enabled: boolean;
@@ -57,7 +59,8 @@ export type TransferCapacity = {
 export function parseTransferCapacity(value: unknown): TransferCapacity {
   const unavailable = () => new Error("Wallet transfer capacity unavailable; reload to retry.");
   if (!value || typeof value !== "object" || Array.isArray(value)) throw unavailable();
-  const { transferableUnits, committedUnits, dailyRemainingUnits, enabled, verified, blockers } = value as Record<string, unknown>;
+  const { transferableUnits, committedUnits, dailyRemainingUnits, enabled, verified, blockers, tokenReserve } = value as Record<string, unknown>;
+  if (tokenReserve != null && !validTokenReserve(tokenReserve)) throw unavailable();
   const validUnits = (units: unknown): units is string =>
     typeof units === "string" && /^(?:0|[1-9]\d{0,18})$/.test(units)
     && BigInt(units) <= 9_223_372_036_854_775_807n;
@@ -68,7 +71,7 @@ export function parseTransferCapacity(value: unknown): TransferCapacity {
     || !Array.isArray(blockers) || !blockers.every(validBlocker)
     || enabled !== (blockers.length === 0) || verified !== !blockers.includes("identity")
     || BigInt(transferableUnits) > BigInt(dailyRemainingUnits)) throw unavailable();
-  return { transferableUnits, committedUnits, dailyRemainingUnits, enabled, verified, blockers };
+  return { transferableUnits, committedUnits, dailyRemainingUnits, enabled, verified, blockers, ...(tokenReserve && { tokenReserve }) };
 }
 
 export type TransferQuote = {

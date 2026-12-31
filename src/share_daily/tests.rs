@@ -31,9 +31,9 @@ mod web_search;
 mod whole_share;
 
 /// 10:00 UTC on some day.
-const T: i64 = 1_800_000_000_000 / DAY_MS * DAY_MS + 10 * HOUR_MS;
+pub(crate) const T: i64 = 1_800_000_000_000 / DAY_MS * DAY_MS + 10 * HOUR_MS;
 const USD: i64 = 8_640_000;
-const SHARE: &str = "share-a";
+pub(crate) const SHARE: &str = "share-a";
 const TERMS: offers::Terms = offers::Terms {
     total_daily_usd: 300,
     min_daily_usd: 30,
@@ -119,7 +119,7 @@ fn share(c: &Connection, id: &str) {
 }
 
 /// A seller with one Share on sale and two buyers with $1000 each.
-fn market() -> (Connection, String) {
+pub(crate) fn market() -> (Connection, String) {
     let c = crate::test_support::database().unwrap();
     let offer = stock(&c);
     (c, offer)
@@ -235,7 +235,7 @@ fn spent_credits_open_an_account_outage_on_a_listed_share() {
 }
 
 /// The Client and the route are fine at `ts`.
-fn alive(c: &Connection, ts: i64) {
+pub(crate) fn alive(c: &Connection, ts: i64) {
     c.execute(
         "INSERT OR REPLACE INTO share_health_checks(share_id,checked_at,is_healthy,status,reason,router_epoch)
          SELECT share_id,?1,1,'healthy','test','test' FROM shares",

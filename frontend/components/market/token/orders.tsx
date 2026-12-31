@@ -5,6 +5,7 @@ import { ApiError } from "@/lib/api";
 import { roundWalletUnits } from "@/lib/market-wallet-money";
 import { Alert, Button } from "@heroui/react";
 import {
+  ArrowLeft,
   CalendarDays,
   ChevronRight,
   CircleMinus,
@@ -60,6 +61,17 @@ import { reportedOutputRow } from "./bill";
 import { BillTable } from "./bill-table";
 import { apiNames } from "./endpoints";
 import { ModelTotals, OrderTable } from "./order-table";
+import { ConversationTable } from "./conversation-table";
+import {
+  closeConversation,
+  conversationText,
+  openConversation,
+  readMode,
+  saveMode,
+  usageMode,
+  type Conversation,
+  type UsageMode,
+} from "./conversation";
 import { claimText, codesLike, estimated, keyText, names, net, TONES } from "./order-text";
 import { PlanAdviceStrip } from "./plan-advice-strip";
 import { timingText } from "./speed";
@@ -145,6 +157,8 @@ export function Orders({
   mode,
   back,
   keyId,
+  user = "",
+  initialConversation = "",
   spend,
   receipt,
   dismissReceipt,
@@ -153,6 +167,8 @@ export function Orders({
 }: {
   /** Show one API key's orders first. */
   keyId: string;
+  user?: string;
+  initialConversation?: string;
   spend?: Spend;
   receipt: string;
   dismissReceipt: () => void;
@@ -163,17 +179,64 @@ export function Orders({
     labels = names(w);
   const admin = mode === "audit";
   const seller = mode === "earnings";
+  const buyer = mode === "usage";
+  const { locale } = useLocaleText();
   const [filters, setFilters] = React.useState({ ...FILTERS, key: keyId });
   const [offset, setOffset] = React.useState(0);
+  const [selected, setSelected] = React.useState(receipt);
+  const [preferred, setPreferred] = React.useState<UsageMode>(() => (buyer ? readMode(user) : "requests"));
+  const [session, setSession] = React.useState(buyer && !receipt ? initialConversation : "");
+  const [cursors, setCursors] = React.useState<string[]>([]);
+  const origin = React.useRef<{ id: string; y: number; filters: typeof FILTERS } | null>(null);
+  const grouped = buyer && !session && usageMode(preferred, receipt, filters.search, filters.status) === "conversations";
   const change = (next: Partial<typeof FILTERS>) => {
     setFilters((old) => ({ ...old, ...next }));
     setOffset(0);
+    if (buyer && !session) setCursors([]);
   };
+  const choose = (view: UsageMode) => {
+    setPreferred(view);
+    saveMode(user, view);
+    if (view === "conversations") {
+      if (receipt) dismissReceipt();
+      change({ search: "", status: "" });
+    }
+    setOffset(0);
+  };
+  const enter = (row: Conversation) => {
+    origin.current = { id: row.id, y: window.scrollY, filters };
+    openConversation(row.id);
+    setSession(row.id);
+    setOffset(0);
+  };
+  const leave = React.useCallback(() => {
+    setSession("");
+    setSelected("");
+    setOffset(0);
+    setFilters(origin.current?.filters ?? FILTERS);
+    setPreferred("conversations");
+  }, []);
+  React.useEffect(() => {
+    if (!buyer) return;
+    const restore = () => {
+      const p = new URLSearchParams(location.search);
+      if (p.get("view") !== "usage") return;
+      const next = p.get("conversation");
+      if (next) {
+        setSession(next);
+        setOffset(0);
+      } else if (session) leave();
+    };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, [buyer, session, leave]);
   const search = useSettled(filters.search.trim());
   const query = React.useMemo(() => {
     const p = new URLSearchParams();
     const { model, key, status } = filters;
     for (const [name, value] of Object.entries({ model, key })) if (value) p.set(name, value);
+    if (grouped) return p.toString();
+    if (session) p.set("session", session);
     if (status)
       p.set(
         ...(((FLAGS as readonly string[]).includes(status) ? [status, "true"] : ["status", status]) as [
@@ -186,25 +249,56 @@ export function Orders({
     const codes = admin && search.length > 1 ? codesLike(names(w), search) : [];
     if (codes.length) p.set("codes", codes.join());
     return p.toString();
-  }, [admin, filters, search, w]);
+  }, [admin, filters, grouped, session, search, w]);
   const filtered = Object.values(filters).some((v) => v.trim());
-  const [selected, setSelected] = React.useState(receipt);
   const select = (id: string) => {
     if (receipt && receipt !== id) dismissReceipt();
     setSelected(id);
   };
   const [op, act] = React.useState<Operation>();
-  const res = useData<Ledger>(
-    (admin ? "admin/orders" : seller ? "me/earnings" : "me/orders") + "?offset=" + offset + "&" + query,
+  const waiting = buyer && !grouped && filters.search.trim() !== search;
+  const path = admin ? "admin/orders" : seller ? "me/earnings" : "me/orders";
+  const ledger = path + (grouped ? "?summaryOnly=true&" : "?offset=" + offset + "&") + query;
+  const res = useData<Ledger>(waiting ? null : ledger, version, 30000);
+  const before = cursors.at(-1);
+  const conversations = useData<{ items: Conversation[]; hasMore: boolean }>(
+    grouped ? "me/conversations?" + query + (before ? "&before=" + encodeURIComponent(before) : "") : null,
     version,
     30000,
   );
+  const backButton = React.useRef<HTMLButtonElement>(null);
+  React.useLayoutEffect(() => {
+    if (session) {
+      backButton.current?.focus({ preventScroll: true });
+      backButton.current?.scrollIntoView({ block: "nearest" });
+    } else if (origin.current && conversations.data) {
+      const { id, y } = origin.current;
+      const frame = requestAnimationFrame(() => {
+        document.getElementById("tm-conversation-" + id)?.focus({ preventScroll: true });
+        window.scrollTo(0, y);
+        origin.current = null;
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [session, conversations.data]);
   // The page stays in place while a new filter loads.
   const [last, keep] = React.useState<Ledger>();
   React.useEffect(() => {
     if (res.data) keep(res.data);
   }, [res.data]);
-  const data = res.data ?? (res.loading ? last : undefined);
+  const data = res.data ?? (res.loading || waiting ? last : undefined);
+  const detail = session && data?.conversation?.id === session
+    ? conversationText(data.conversation, w, locale, filters.model) : undefined;
+  const page = grouped ? cursors.length : offset / 50;
+  const more = grouped ? conversations.data?.hasMore : data?.hasMore;
+  const paginate = (forward: boolean) => {
+    if (!grouped) setOffset(offset + (forward ? 50 : -50));
+    else if (!forward) setCursors(cursors.slice(0, -1));
+    else {
+      const end = conversations.data?.items.at(-1);
+      if (end) setCursors([...cursors, end.lastMs + "-" + end.id]);
+    }
+  };
   const rows = data?.summary ?? [],
     listed = data?.items.find((o) => o.id === selected);
   // Keep the full ledger behind the dialog, even if the target is
@@ -231,7 +325,14 @@ export function Orders({
     () => (data?.day === undefined ? undefined : trend(data.daily ?? [], data.day, series)),
     [data?.daily, data?.day, series],
   );
-  const models = [...new Set(rows.map((r) => r.model))].sort((a, b) => modelName(a).localeCompare(modelName(b)));
+  // The financial summary omits trials, but these are still filterable requests.
+  const modelIds = new Set(rows.map((r) => r.model));
+  if (buyer) {
+    if (filters.model) modelIds.add(filters.model);
+    for (const row of conversations.data?.items ?? []) for (const id of row.models) modelIds.add(id);
+    for (const row of data?.items ?? []) modelIds.add(row.model);
+  }
+  const models = [...modelIds].sort((a, b) => modelName(a).localeCompare(modelName(b)));
   const key = keys.data?.items.find((k) => k.id === filters.key);
   const keyName = filters.key === "web" ? w("网页体验", "Web preview") : key?.label;
   const hints: Record<Flag, [string, string]> = {
@@ -263,7 +364,7 @@ export function Orders({
           <h3 className={heading}>{admin ? w("全站概览", "Overview") : w("消费概览", "Overview")}</h3>
         )}
         <span className={"ml-auto " + muted}>{w("按 UTC 日期统计", "Days in UTC")}</span>
-        <MarketRefreshButton busy={res.loading} onRefresh={refresh} />
+        <MarketRefreshButton busy={res.loading || conversations.loading} onRefresh={refresh} />
       </div>
       {res.error || lookup.error ? <Alert status="danger">{res.error || lookup.error}</Alert> : null}
       {keys.error && <Alert status="warning">{keys.error}</Alert>}
@@ -359,9 +460,19 @@ export function Orders({
       ) : null}
       <section aria-labelledby="tm-orders" className="grid min-w-0 gap-3 border-t border-slate-200 pt-5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h3 id="tm-orders" className={heading + " mr-auto"}>
+          <h3 id="tm-orders" className={buyer && !session ? heading : heading + " mr-auto"}>
             {admin ? w("全站订单", "All orders") : seller ? w("接单记录", "Orders received") : w("用量记录", "Usage history")}
           </h3>
+          {buyer && !session && (
+            <div role="group" aria-label={w("查看方式", "Group usage")} className="mr-auto flex min-w-0 gap-1 overflow-x-auto">
+              <button type="button" aria-pressed={grouped} className={tab(grouped)} onClick={() => choose("conversations")}>
+                {w("按对话", "By conversation")}
+              </button>
+              <button type="button" aria-pressed={!grouped} className={tab(!grouped)} onClick={() => choose("requests")}>
+                {w("按请求", "By request")}
+              </button>
+            </div>
+          )}
           <div className="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full">
             <CompactSelect
               className="max-sm:flex-1 max-sm:basis-[30%]"
@@ -441,17 +552,38 @@ export function Orders({
                 size="sm"
                 className="h-9"
                 variant="ghost"
-                onPress={() => {
-                  setFilters(FILTERS);
-                  setOffset(0);
-                }}
+                onPress={() => change(FILTERS)}
               >
                 {w("清空筛选", "Clear filters")}
               </Button>
             ) : null}
           </div>
         </div>
-        {data?.items.length ? (
+        {session && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-9"
+              ref={backButton}
+              onPress={() => closeConversation(session, leave)}
+            >
+              <ArrowLeft aria-hidden className="size-4" />{w("返回", "Back")}
+            </Button>
+            <span className="min-w-0 text-sm font-medium tabular-nums text-slate-900">
+              {detail?.summary ?? w("这次对话", "Conversation")}
+              {detail?.note && <small className="ml-2 text-xs font-normal text-slate-600">{detail.note}</small>}
+            </span>
+          </div>
+        )}
+        {conversations.error && <Alert status="danger">{conversations.error}</Alert>}
+        {grouped ? (
+          conversations.data?.items.length ? (
+            <ConversationTable items={conversations.data.items} keys={keys.data?.items} model={filters.model} select={enter} />
+          ) : conversations.data ? (
+            <Empty>{filtered ? w("没有符合筛选条件的对话", "No conversations match your filters") : w("暂无对话", "No conversations")}</Empty>
+          ) : null
+        ) : data?.items.length ? (
           <OrderTable
             items={data.items}
             mode={mode}
@@ -460,24 +592,24 @@ export function Orders({
             stale={!res.data}
             select={select}
           />
-        ) : data ? (
+        ) : res.data ? (
           <Empty>
             {filtered ? w("没有符合筛选条件的订单", "No orders match your filters") : w("暂无订单", "No orders")}
           </Empty>
         ) : null}
-        {offset || data?.hasMore ? (
+        {page || more ? (
           <div className="flex items-center justify-end gap-2">
             <span className={"mr-1 tabular-nums " + muted}>
               {w("第 ", "Page ")}
-              {offset / 50 + 1}
+              {page + 1}
               {w(" 页", "")}
             </span>
             <Button
               size="sm"
               className="h-9"
               variant="outline"
-              isDisabled={offset === 0}
-              onPress={() => setOffset(offset - 50)}
+              isDisabled={page === 0}
+              onPress={() => paginate(false)}
             >
               {w("上一页", "Previous")}
             </Button>
@@ -485,8 +617,8 @@ export function Orders({
               size="sm"
               className="h-9"
               variant="outline"
-              isDisabled={!data?.hasMore}
-              onPress={() => setOffset(offset + 50)}
+              isDisabled={!more}
+              onPress={() => paginate(true)}
             >
               {w("下一页", "Next")}
             </Button>

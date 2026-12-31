@@ -104,6 +104,33 @@ pub(crate) fn admission_level_tx(c: &Connection, buyer: &str) -> Result<(Balance
     admission_balance_tx(c, buyer)
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TokenReserve {
+    running_orders: i64,
+    #[serde(serialize_with = "wallet::serialize_units")]
+    set_aside_units: i64,
+}
+
+/// Transfers and voucher issuance only. The wallet already excludes the
+/// actual holds; leave the rest of the potential charge available for settlement.
+pub(crate) fn outflow_tx(
+    c: &Connection,
+    buyer: &str,
+    uncommitted: i64,
+) -> Result<(i64, Option<TokenReserve>)> {
+    let running = billing::running_tx(c, buyer)?;
+    let free = uncommitted.max(0);
+    let extra = (running.maximum - i128::from(running.held)).clamp(0, i128::from(free)) as i64;
+    Ok((
+        free - extra,
+        (extra > 0).then_some(TokenReserve {
+            running_orders: running.count,
+            set_aside_units: extra,
+        }),
+    ))
+}
+
 /// Whether a reservation cannot start within a key limit. Rows use MINIMUM as
 /// the reservation size; admission uses the real reservation.
 pub(crate) fn over_limit(spent: i64, reserve: i64, limit: i64) -> bool {
@@ -483,6 +510,50 @@ fn reset_text(ms: i64) -> Option<String> {
     DateTime::from_timestamp_millis(ms).map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
 }
 
+fn usd_cents(cents: i64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+pub(super) fn busy_message(available: i64, n: i64, zh: bool, url: Option<&str>) -> String {
+    let amount = usd_cents(crate::market_common::floor_minor_units(available));
+    if zh {
+        let action = url.map_or_else(|| "去钱包充值。".to_owned(), |url| format!("充值：{url}"));
+        format!(
+            "正在运行的 {n} 个请求可能会用完余额（可用 {amount}）。等它们结束后会自动重试，也可以先{action}"
+        )
+    } else {
+        let (requests, finish) = if n == 1 {
+            ("request", "it finishes")
+        } else {
+            ("requests", "they finish")
+        };
+        let action = url.map_or_else(|| " in the wallet.".to_owned(), |url| format!(": {url}"));
+        format!(
+            "Your {n} running {requests} may use up your balance ({amount} available). This will retry when {finish}, or top up now{action}"
+        )
+    }
+}
+
+fn needed_message(available: i64, needed: i64, zh: bool, url: Option<&str>) -> String {
+    let amount = usd_cents(crate::market_common::floor_minor_units(available));
+    let needed = usd_cents(crate::market_common::ceil_minor_units(needed));
+    if zh {
+        let action = url.map_or_else(
+            || "到钱包充值，或调低最大输出 token 数。".to_owned(),
+            |url| format!("充值，或调低最大输出 token 数：{url}"),
+        );
+        format!("余额 {amount} 不够这次请求，至少需要 {needed}。请{action}")
+    } else {
+        let action = url.map_or_else(
+            || "Top up in the wallet, or lower the max output tokens.".to_owned(),
+            |url| format!("Top up, or lower the max output tokens: {url}"),
+        );
+        format!(
+            "Your balance of {amount} is too low for this request, which needs at least {needed}. {action}"
+        )
+    }
+}
+
 pub(super) fn balance_error_message(url: &str, absolute: bool) -> String {
     if absolute {
         format!(
@@ -597,11 +668,16 @@ pub(super) fn request_error(
                 details,
             }
         }
-        "token_market_balance_low" => {
+        billing::BALANCE_BUSY | "token_market_balance_low" => {
             let (url, absolute) = action_url(state, "/account/wallet/");
             details["topupUrl"] = json!(url);
             let zh = crate::proxy::chinese(h.get(axum::http::header::ACCEPT_LANGUAGE));
+            let available = details["availableUnits"].as_i64().unwrap_or_default();
+            let needed = details["neededUnits"].as_i64().unwrap_or_default();
+            let topup = absolute.then_some(url.as_str());
             let message = match (details["trial"].as_str(), zh) {
+                _ if code == billing::BALANCE_BUSY => busy_message(available, details["runningOrders"].as_i64().unwrap_or_default(), zh, topup),
+                _ if needed > billing::MINIMUM => needed_message(available, needed, zh, topup),
                 (Some("used"), true) => "免费试用已用完。充值后继续用，Key 和配置都不用改。".into(),
                 (Some("used"), false) => {
                     "Your free trial is used up. Top up to continue with the same key and settings."

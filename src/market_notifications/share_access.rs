@@ -1,10 +1,12 @@
-//! Manual Share grants. The Client's grant map stays private to this scan.
+//! Manual grants and previous free use. The Client's grant map stays private.
 use super::*;
 use crate::models::{ShareGrantManager, ShareTokenPeriod, ShareUserGrant};
 use crate::share_account_identity::{is_share_owner, viewer_has_share_access};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod free;
+pub(crate) use free::count_tx;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +34,14 @@ impl Access {
 
 pub(super) fn safe_id(id: &str) -> bool {
     share_account::safe_id(id) && id.parse::<std::net::IpAddr>().is_err()
+}
+
+fn name(label: &str) -> &str {
+    if share_account::valid_subdomain(label) {
+        label
+    } else {
+        "Share"
+    }
 }
 
 // A changing usage counter must not change an attempted email's idempotency key.
@@ -75,11 +85,7 @@ fn scan_tx(c: &Connection, now: i64, shares: Option<&Value>) -> Result<Vec<Acces
         if !safe_id(&id) {
             continue;
         }
-        let name = if share_account::valid_subdomain(&label) {
-            &label
-        } else {
-            "Share"
-        };
+        let name = name(&label);
         for (email, grant) in &grants {
             if grant.role != "shareto"
                 || grant.manager != ShareGrantManager::Manual
@@ -120,31 +126,44 @@ fn scan_tx(c: &Connection, now: i64, shares: Option<&Value>) -> Result<Vec<Acces
 }
 
 #[derive(Default)]
-pub(super) struct Monitor {
-    seen: BTreeMap<Key, (bool, i64)>,
+pub(super) struct Monitor<S = bool> {
+    seen: BTreeMap<Key, (S, i64)>,
+}
+
+impl<S: Eq> Monitor<S> {
+    fn observe_states(&mut self, states: impl Iterator<Item = (Key, S)>, now: i64) {
+        self.seen = states
+            .map(|(key, state)| {
+                let since = self
+                    .seen
+                    .get(&key)
+                    .filter(|(previous, _)| previous == &state)
+                    .map_or(now, |(_, since)| (*since).min(now));
+                (key, (state, since))
+            })
+            .collect();
+    }
+
+    fn since(&self, key: &Key, now: i64, wait: i64) -> Option<i64> {
+        let since = self.seen.get(key)?.1;
+        (now - since >= wait).then_some(since)
+    }
 }
 
 impl Monitor {
     fn observe(&mut self, access: &[Access], now: i64) {
         // Dropped, free and market-managed grants also lose their timers.
-        self.seen = access
-            .iter()
-            .filter(|a| !a.free)
-            .map(|a| {
-                let key = a.key();
-                let since = self
-                    .seen
-                    .get(&key)
-                    .filter(|(state, _)| *state == a.usable)
-                    .map_or(now, |(_, since)| (*since).min(now));
-                (key, (a.usable, since))
-            })
-            .collect();
+        self.observe_states(
+            access
+                .iter()
+                .filter(|a| !a.free)
+                .map(|a| (a.key(), a.usable)),
+            now,
+        );
     }
 
     fn stable_since(&self, a: &Access, now: i64) -> Option<i64> {
-        let (_, since) = *self.seen.get(&a.key())?;
-        (now - since >= FIVE_MINUTES).then_some(since)
+        self.since(&a.key(), now, FIVE_MINUTES)
     }
 }
 
@@ -161,14 +180,34 @@ struct History {
 
 fn history_tx(c: &Connection, now: i64) -> Result<BTreeMap<Key, History>, AppError> {
     let mut history = BTreeMap::<Key, History>::new();
-    let mut stmt = c.prepare("SELECT recipient_user_id,event_kind,created_at,payload_json,
+    visit_history_tx(c, [GRANTED, ENDED], None, |key, kind, at, pending| {
+        let h = history.entry(key).or_default();
+        h.usable = kind == GRANTED;
+        h.pending = pending;
+        h.recent += usize::from(at > now - DAY);
+    })?;
+    Ok(history)
+}
+
+fn visit_history_tx(
+    c: &Connection,
+    kinds: [&str; 2],
+    recipient: Option<&str>,
+    mut visit: impl FnMut(Key, &str, i64, bool),
+) -> Result<(), AppError> {
+    let scope = if recipient.is_some() {
+        "idx_market_notification_outbox_recipient WHERE recipient_user_id=?3"
+    } else {
+        "idx_market_notification_outbox_service WHERE ?3 IS NULL"
+    };
+    let mut stmt = c.prepare(&format!("SELECT recipient_user_id,event_kind,created_at,payload_json,
           status IN ('queued','claimed') AND read_at IS NULL AND NOT EXISTS(
             SELECT 1 FROM market_notification_deliveries d WHERE d.event_id=m.id AND d.status='sent')
-        FROM market_notification_outbox m INDEXED BY idx_market_notification_outbox_service
-        WHERE object_kind='share_access' AND event_kind IN ('share_access_granted','share_access_ended')
+        FROM market_notification_outbox m INDEXED BY {scope}
+          AND object_kind='share_access' AND event_kind IN (?1,?2)
           AND (delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
-        ORDER BY rowid")?;
-    for row in stmt.query_map([], |r| {
+        ORDER BY rowid"))?;
+    for row in stmt.query_map(params![kinds[0], kinds[1], recipient], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -188,13 +227,15 @@ fn history_tx(c: &Connection, now: i64) -> Result<BTreeMap<Key, History>, AppErr
             continue;
         };
         for id in shares.iter().filter_map(|s| s["id"].as_str()) {
-            let h = history.entry((user.clone(), id.to_owned())).or_default();
-            h.usable = kind == GRANTED;
-            h.pending = pending;
-            h.recent += usize::from(at.timestamp_millis() > now - DAY);
+            visit(
+                (user.clone(), id.to_owned()),
+                &kind,
+                at.timestamp_millis(),
+                pending,
+            );
         }
     }
-    Ok(history)
+    Ok(())
 }
 
 impl Access {
@@ -258,7 +299,7 @@ impl Monitor {
         }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let history = history_tx(&tx, now)?;
-        let mut groups = BTreeMap::<_, Vec<Value>>::new();
+        let mut groups = Groups::new();
         for a in &access {
             if let Some(quota) = a.quota_tx(&tx, at)? {
                 quota.enqueue_tx(&tx, a, at)?;
@@ -273,24 +314,35 @@ impl Monitor {
                     .push(a.change(now));
             }
         }
-        let stamp = at.to_rfc3339();
-        for ((user, kind), shares) in groups {
-            let id = shares[0]["id"].as_str().unwrap_or_default();
-            enqueue_user_notification_tx(
-                &tx,
-                "buyer",
-                user,
-                kind,
-                OBJECT,
-                id,
-                &format!("{OBJECT}:{kind}:{user}:{id}:{stamp}"),
-                json!({"shares":shares}),
-                &stamp,
-            )?;
-        }
+        enqueue_groups_tx(&tx, groups, at)?;
         tx.commit()?;
         Ok(())
     }
+}
+
+type Groups<'a> = BTreeMap<(&'a str, &'static str), Vec<Value>>;
+
+fn enqueue_groups_tx(
+    c: &Connection,
+    groups: Groups<'_>,
+    at: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let stamp = at.to_rfc3339();
+    for ((user, kind), shares) in groups {
+        let id = shares[0]["id"].as_str().unwrap_or_default();
+        enqueue_user_notification_tx(
+            c,
+            "buyer",
+            user,
+            kind,
+            OBJECT,
+            id,
+            &format!("{OBJECT}:{kind}:{user}:{id}:{stamp}"),
+            json!({"shares":shares}),
+            &stamp,
+        )?;
+    }
+    Ok(())
 }
 
 const LOW: &str = "share_quota_low";
@@ -421,9 +473,42 @@ pub(super) fn current_tx(
     } else {
         &item.payload["shares"]
     };
-    let Some(count) = old.as_array().map(Vec::len) else {
+    let Some(original) = old.as_array() else {
         return Ok(None);
     };
+    let free_notice = matches!(item.event_kind.as_str(), free::ENDED | free::LISTED);
+    let live = if free_notice {
+        free::current_tx(c, item, old, now)?
+    } else {
+        current_grants_tx(c, item, old, at)?
+    };
+    if live.is_empty() {
+        return Ok(None);
+    }
+    // Keep the original bell snapshot for surviving Shares, even when prices
+    // or the rest of the market have changed since the notice was queued.
+    if live.len() < original.len() {
+        let kept = if free_notice {
+            json!({"shares": original.iter().filter(|s| live.iter().any(|v| v["id"] == s["id"])).collect::<Vec<_>>()})
+        } else {
+            json!({"shares":live})
+        };
+        c.execute("UPDATE market_notification_outbox SET payload_json=?2,object_id=?3
+            WHERE id=?1 AND object_kind='share_access' AND read_at IS NULL AND status IN ('queued','claimed')
+              AND NOT EXISTS(SELECT 1 FROM market_notification_deliveries WHERE event_id=?1
+                    AND status IN ('sent','claimed','uncertain'))",
+            params![item.id,kept.to_string(),live[0]["id"].as_str()])?;
+    }
+    Ok(Some(json!({"shares":live})))
+}
+
+fn current_grants_tx(
+    c: &Connection,
+    item: &Claimed,
+    old: &Value,
+    at: DateTime<Utc>,
+) -> Result<Vec<Value>, AppError> {
+    let now = at.timestamp_millis();
     let mut live = Vec::new();
     for a in scan_tx(c, now, Some(old))? {
         if a.user != item.recipient_user_id {
@@ -444,18 +529,5 @@ pub(super) fn current_tx(
             _ => {}
         }
     }
-    if live.is_empty() {
-        return Ok(None);
-    }
-    let p = json!({"shares":live});
-    // A trimmed, unseen group must not leave a phantom transition in the
-    // bell or history. Never rewrite what a recipient already saw.
-    if live.len() < count {
-        c.execute("UPDATE market_notification_outbox SET payload_json=?2,object_id=?3
-            WHERE id=?1 AND object_kind='share_access' AND read_at IS NULL AND status IN ('queued','claimed')
-              AND NOT EXISTS(SELECT 1 FROM market_notification_deliveries WHERE event_id=?1
-                    AND status IN ('sent','claimed','uncertain'))",
-            params![item.id,p.to_string(),live[0]["id"].as_str()])?;
-    }
-    Ok(Some(p))
+    Ok(live)
 }

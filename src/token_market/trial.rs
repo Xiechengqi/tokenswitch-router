@@ -120,8 +120,7 @@ pub(super) fn filter(
 }
 
 pub(super) fn low(available: i64, reason: Option<&str>, search: bool) -> AppError {
-    let mut details =
-        json!({"minimumUnits":billing::MINIMUM,"availableUnits":available,"trial":reason});
+    let mut details = json!({"minimumUnits":billing::MINIMUM,"neededUnits":billing::MINIMUM,"availableUnits":available,"trial":reason});
     if search {
         details["trialSearchExcluded"] = json!(true);
     }
@@ -156,8 +155,8 @@ pub(super) enum Supply<'a> {
 }
 
 pub(super) enum Funding {
-    Wallet,
-    Busy,
+    Wallet(i64),
+    Busy(i64),
     Out(i64),
     Trial { paid_only: Vec<Offer> },
 }
@@ -181,10 +180,10 @@ pub(super) fn funding(
 ) -> Result<Funding> {
     let (level, available) = spend::admission_level_tx(c, buyer)?;
     match level {
-        BalanceLevel::Busy => return Ok(Funding::Busy),
+        BalanceLevel::Busy => return Ok(Funding::Busy(available)),
         BalanceLevel::Out if !overflow => {}
         BalanceLevel::Out => return Ok(Funding::Out(available)),
-        _ => return Ok(Funding::Wallet),
+        _ => return Ok(Funding::Wallet(available)),
     }
     let Some(a) = account(c, buyer, ts)? else {
         return Ok(Funding::Out(available));

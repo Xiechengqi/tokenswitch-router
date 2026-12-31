@@ -35,9 +35,9 @@ export function ChoiceCard({
         "group relative flex min-h-16 cursor-pointer items-center gap-3 rounded-xl border px-3 py-3 transition-all duration-200 sm:px-4",
         checked
           ? "border-accent bg-accent/5 shadow-[0_4px_14px_rgba(0,82,255,0.15)]"
-          : "border-border bg-card hover:border-accent/30 hover:shadow-md",
-        disabled && !checked && "cursor-not-allowed opacity-60 hover:border-border hover:shadow-none",
-        "focus-within:ring-2 focus-within:ring-accent focus-within:ring-offset-2",
+          : "border-input bg-card hover:border-slate-400 hover:shadow-md",
+        disabled && !checked && "cursor-not-allowed opacity-60 hover:border-input hover:shadow-none",
+        "focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent",
       )}
     >
       <input

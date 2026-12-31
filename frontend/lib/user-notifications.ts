@@ -8,6 +8,8 @@ import { parseJson } from "@/lib/api";
 import { interpolate, messages, type MessageKey } from "@/lib/i18n";
 import { formatTokenAmount, formatTokenMillions } from "./token-units";
 import { faceLabel, money } from "./voucher-text";
+import { money as dailyMoney } from "@/components/market/daily/model";
+import { validId as dailyId } from "@/components/market/daily/route";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
@@ -179,6 +181,23 @@ function shareAccessNotice({ eventKind, payload }: UserNotification, locale: str
   const first = shares[0];
   const group = shares.length > 1;
   const values = { share: name(first), count: shares.length };
+  if (eventKind === "share_free_ended") {
+    if (typeof first.marketAvailable !== "boolean") return null;
+    const title = interpolate(copy[group ? "notificationCenter.access.freeEndedGroup" : "notificationCenter.access.freeEnded"], values);
+    const intro = copy[first.marketAvailable ? "notificationCenter.access.otherShares" : "notificationCenter.access.setAlert"];
+    return { title, summary: group ? [intro, ...shares.map(name)].join("\n") : intro };
+  }
+  if (eventKind === "share_free_listed") {
+    const title = interpolate(copy[group ? "notificationCenter.access.freeListedGroup" : "notificationCenter.access.freeListed"], values);
+    const rows = [];
+    for (const s of shares) {
+      if (typeof s.dailyUnits !== "string" || !/^[1-9]\d{0,14}$/.test(s.dailyUnits)) return null;
+      const price = interpolate(copy["notificationCenter.access.fromPrice"], { price: dailyMoney(s.dailyUnits) });
+      const trial = s.trial === true ? (zh ? "" : " ") + copy["notificationCenter.access.trial"] : "";
+      rows.push((group ? name(s) + (zh ? "，" : ". ") : "") + price + trial);
+    }
+    return { title, summary: rows.join("\n") };
+  }
   if (eventKind === "share_access_granted") {
     const title = interpolate(copy[group ? "notificationCenter.access.grantedGroup" : "notificationCenter.access.granted"], values);
     const intro = copy[group ? "notificationCenter.access.groupBody" : "notificationCenter.access.grantBody"];
@@ -368,6 +387,8 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 
 export function shareAccessActionKey(item: UserNotification): MessageKey {
   if (item.objectKind !== "share_access") return "notificationCenter.view";
+  if (item.eventKind === "share_free_ended") return "notificationCenter.access.market";
+  if (item.eventKind === "share_free_listed") return "notificationCenter.access.view";
   if (item.eventKind === "share_access_ended") return "notificationCenter.access.dashboard";
   return item.eventKind === "share_access_granted" ? "notificationCenter.access.open" : "notificationCenter.access.usage";
 }
@@ -376,6 +397,11 @@ export function shareAccessActionKey(item: UserNotification): MessageKey {
 export function notificationHref(item: UserNotification): string {
   if (item.objectKind === "share_access") {
     const { shares } = item.payload;
+    if (item.eventKind === "share_free_ended") return shareMarketHref();
+    if (item.eventKind === "share_free_listed") {
+      const offer = Array.isArray(shares) && shares.length === 1 && dailyId(shares[0]?.offerId);
+      return shareMarketHref() + (offer ? "?offer=" + encodeURIComponent(offer) : "");
+    }
     const id = Array.isArray(shares) && shares.length === 1 && shares[0]?.id;
     return item.eventKind !== "share_access_ended" && typeof id === "string" && /^[!-~]+$/.test(id) && !id.includes("@")
       ? "/?focusKind=share&focusId=" + encodeURIComponent(id) : "/?tab=mine";

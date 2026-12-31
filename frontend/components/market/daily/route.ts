@@ -1,6 +1,6 @@
 /* The Share Market holds two products for a while: daily quota, and seats that
  * were rented before it. Links to a seat keep working. */
-import { PERIOD, STEP, WHOLE, type Item, type Term } from "./model";
+import { choices, PERIOD, STEP, WHOLE, type Item, type Term } from "./model";
 
 const SEAT = ["legacy", "subscriptionId", "terminationId", "marketShare", "seatId", "provider"];
 
@@ -19,7 +19,7 @@ export function viewOf(params: URLSearchParams): View {
   return view === "pools" || view === "selling" || view === "manage" ? view : "catalog";
 }
 
-const validId = (id: string | null) => id && /^[A-Za-z0-9_-]{1,256}$/.test(id) ? id : undefined;
+export const validId = (id: unknown) => typeof id === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(id) ? id : undefined;
 
 export const poolParams = (pool: string) => new URLSearchParams({ view: "pools", pool });
 export function offerParams(item: Pick<Item, "id" | "whole">, amount: number, days: Term = PERIOD) {
@@ -36,10 +36,13 @@ export function marketTarget(params: URLSearchParams, items?: Item[]) {
   const whole = params.get("whole") === "1";
   const days: Term = !whole && params.get("days") === "7" ? 7 : PERIOD;
   const view = viewOf(params);
-  const offer = view === "catalog" && (dailyUsd || whole) ? validId(params.get("offer")) : undefined;
-  const linked = offer ? items?.find((item) => item.id === offer && item.whole === whole) : undefined;
+  // A notice names only the offer. Resolve its current terms from the shop.
+  const bare = !params.has("dailyUsd") && !params.has("whole");
+  const offer = view === "catalog" && (dailyUsd || whole || bare) ? validId(params.get("offer")) : undefined;
+  const linked = offer ? items?.find((item) => item.id === offer && (bare || item.whole === whole)) : undefined;
   return {
-    dailyUsd, whole, offer, linked, days,
+    dailyUsd: bare && linked ? choices(linked)[0] ?? linked.minDailyUsd : dailyUsd,
+    whole: linked?.whole ?? whole, offer, linked, days,
     gone: !!offer && !!items && !linked,
     pool: view === "pools" ? validId(params.get("pool")) : undefined,
   };
@@ -62,7 +65,7 @@ export function takeIntent(params: URLSearchParams) {
   const buy = buyDeepLinkOf(params);
   for (const key of ["intent", "buy", "start"]) params.delete(key);
   if (action === "join" && pool) return { action, pool } as const;
-  if ((action === "buy" || action === "trial") && offer)
+  if ((action === "buy" || action === "trial") && offer && (whole || dailyUsd))
     return { action, offerId: offer, dailyUsd: whole ? WHOLE : dailyUsd!, whole, days, start: undefined } as const;
   if (!buy || viewOf(params) !== "catalog") return null;
   return { action: "buy", ...buy, whole: undefined } as const;

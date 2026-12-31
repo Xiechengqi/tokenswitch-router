@@ -329,6 +329,18 @@ impl RecentTraffic {
         }
     }
 
+    // A pre-upstream refusal can change the Client request ID. Keep a single
+    // event so completion and the Client's later usage refer to the same row.
+    pub(crate) async fn replace_request_id(&self, old: &str, new: &str) {
+        let mut state = self.inner.write().await;
+        if state.inflight_request_ids.remove(old) {
+            state.inflight_request_ids.insert(new.to_owned());
+            if let Some(event) = state.events.iter_mut().rev().find(|e| e.request_id == old) {
+                event.request_id = new.to_owned();
+            }
+        }
+    }
+
     /// Mark a previously-recorded request as no longer in-flight. The matching
     /// event stays in the ring (so it can still appear in the ticker briefly
     /// during its `leaving` animation) until the freshness window evicts it.

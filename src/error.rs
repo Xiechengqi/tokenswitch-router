@@ -135,6 +135,7 @@ impl AppError {
                 code:
                     "model_temporarily_unavailable"
                     | "token_market_trial_busy"
+                    | "token_market_balance_busy"
                     | "PERPAY_AMOUNT_BUSY"
                     | "PERPAY_UNAVAILABLE"
                     | "PERPAY_RATE_LIMIT"

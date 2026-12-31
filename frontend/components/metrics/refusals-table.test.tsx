@@ -20,6 +20,11 @@ function render(locale: AppLocale, items: LlmRefusalsResponse["items"]) {
 for (const locale of ["zh-CN", "en"] as const) {
   const zh = locale === "zh-CN";
 
+  test(`running requests are a translated balance limit in ${locale}`, () => {
+    const html = render(locale, [{ ...row, reason: "token_market_balance_busy" }]);
+    assert.ok(html.includes(zh ? "运行中的请求可能用完余额" : "Running requests may use up the balance"));
+  });
+
   test(`refusals show separate counts, a translated reason and the routes link in ${locale}`, () => {
     const html = render(locale, [row]);
     assert.match(html, /gpt-6\.3-astra.*>55<.*>10<.*>4<.*>8</);

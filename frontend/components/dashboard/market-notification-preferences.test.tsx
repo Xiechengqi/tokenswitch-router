@@ -375,3 +375,20 @@ test("Share access switches join subscriptions and quota switches stay under usa
     }
   }
 });
+
+test("free Share notices follow subscriptions without adding switches", () => {
+  const free = ["share_free_ended", "share_free_listed"].map(kind => preference(kind));
+  const { groups } = groupPreferences(free);
+  assert.deepEqual(groups.map(g => [g.id, g.bell, g.items]), [["subscriptions", true, free]]);
+  assert.deepEqual(preferenceUpdates(groups[0].items), free.map(({ eventKind }) => ({ eventKind, enabled: false })));
+  for (const locale of ["zh-CN", "en"] as const) {
+    const html = renderPanel(locale, [...all, ...free]);
+    assert.equal(html.match(/role="switch"/g)?.length, 9 + 54);
+    assert.doesNotMatch(html, /market-notification-pref-share_free/);
+    assert.ok(html.includes(locale === "en" ? "free Shares closing or going up for rent" : "免费 Share 关闭或开始出租"));
+    const wallet = locale === "en" ? marketWalletMessagesEn : marketWalletMessagesZh;
+    for (const key of ["marketNotifications.kind.share_free_ended", "marketNotifications.kind.share_free_listed"] as const) {
+      assert.equal(messages[locale][key], wallet[key]);
+    }
+  }
+});

@@ -76,6 +76,8 @@ fn buy_tx(
         ts,
         None,
         &funding,
+        None,
+        None,
     )?;
     let a = allocate_tx(c, &id, &offers, None, ts, &any)?;
     c.execute(
@@ -239,7 +241,11 @@ fn account_is_shared_by_web_and_keys_and_topup_restores_normal_billing() {
     let paid = call(&k, T + 3).unwrap();
     assert!(matches!(
         call("web", T + 4),
-        Err(AppError::RateLimited { .. })
+        Err(AppError::Coded {
+            status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+            code: "token_market_balance_busy",
+            ..
+        })
     ));
     settle_tx(&c, &paid.order, complete(1000), T + 5).unwrap();
     assert!(billed(&c, &paid.order).1 > 0);
@@ -906,6 +912,15 @@ fn trial_keeps_health_but_is_never_a_sale_or_spend_notice() {
             .is_empty()
     );
     settle_tx(&c, &a.order, complete(1000), T + 1).unwrap();
+    assert!(
+        c.query_row(
+            "SELECT requests=1 AND tokens=1000 AND paid_units=0 AND active=0
+        FROM token_market_conversations WHERE buyer='b'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
     let metrics = control::scheduling_summary(&c, T + 1).unwrap();
     assert_eq!(metrics["successful"], 1);
     assert_eq!(metrics["sales"], 0);
@@ -1198,4 +1213,115 @@ async fn seller_review_keeps_live_supply_but_manual_suspension_stops_it() {
     )
     .unwrap();
     assert_eq!(offered(), 0);
+}
+
+#[test]
+fn an_unsettled_trial_uses_no_paid_budget_after_topup() {
+    let c = fresh();
+    let free = buy(&c, Api::Responses, "web", &[willing("free")], T).unwrap();
+    assert_eq!(running_tx(&c, "b").unwrap().count, 0);
+    wallet::credit_verified_topup_tx(&c, "b", "paid", 10, "proof", &time(T).unwrap()).unwrap();
+    buy(&c, Api::Responses, "web", &[willing("paid")], T + 1).unwrap();
+    let paid = running_tx(&c, "b").unwrap();
+    assert_eq!((paid.count, paid.held), (1, MINIMUM));
+    settle_tx(&c, &free.order, complete(100_000), T + 2).unwrap();
+    assert_eq!(credit_tx(&c, "b", T + 3).unwrap(), 10 * MINIMUM);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_paid_settlement_wakes_just_its_buyer() {
+    use futures_util::FutureExt;
+    let drain = crate::shutdown::Drain::default();
+    let wait = |buyer: &str| {
+        queue::QUEUE
+            .join(
+                &drain.stop,
+                buyer,
+                queue::Capacity::Buyer(buyer.into()),
+                90_000,
+            )
+            .unwrap()
+    };
+    let other = wait("other-paid-waiter");
+    let buyer = "paid-wake";
+    for path in ["success", "failure", "stop", "timeout", "restart"] {
+        let c = fresh();
+        let ts = now();
+        wallet::credit_verified_topup_tx(&c, buyer, "paid", 100, "proof", &time(ts).unwrap())
+            .unwrap();
+        let a = buy_as(&c, buyer, Api::Responses, "web", &[offer("p", "s")], ts).unwrap();
+        let ticket = wait(buyer);
+        assert_eq!(ticket.wait().now_or_never(), None);
+        if path == "restart" {
+            worker::release(&c, ts + 1).unwrap();
+        } else {
+            atomic(&c, |c| {
+                match path {
+                    "success" => settle_tx(c, &a.order, complete(500), ts + 1)?,
+                    "failure" => settle_tx(c, &a.order, Outcome::Failed("failed"), ts + 1)?,
+                    "stop" => {
+                        evidence::create(c, &a.order)?;
+                        assert!(cancel_tx(c, buyer, None, &a.order, ts + 1)?);
+                    }
+                    _ => assert!(expire_tx(c, &a.order, ts + 600_000)?),
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(ticket.wait().now_or_never(), Some(true), "{path}");
+        assert_eq!(other.wait().now_or_never(), None);
+        assert_eq!(running_tx(&c, buyer).unwrap().count, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paid_wait_times_out_without_creating_an_order_or_taking_a_seller_slot() {
+    use tokio::time::{Duration, Instant};
+    for (buyer, cents) in [("queue-held", 10), ("queue-coverage", 100)] {
+        let (state, key) = queued_trial(buyer).await;
+        {
+            let c = state.store.conn.lock().await;
+            wallet::credit_verified_topup_tx(
+                &c,
+                buyer,
+                "topup",
+                cents,
+                "proof",
+                &time(now()).unwrap(),
+            )
+            .unwrap();
+            set_price(&c, MODEL, 10, 200, T);
+            buy_as(
+                &c,
+                buyer,
+                Api::Responses,
+                "web",
+                &[offer("one", "one")],
+                now(),
+            )
+            .unwrap();
+        }
+        let start = Instant::now();
+        let response = inference::handle(state.clone(), trial_request(&key)).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        assert_eq!(response.status(), 429);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "token_market_balance_busy");
+        assert_eq!(body["details"]["runningOrders"], 1);
+        let c = state.store.conn.lock().await;
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM token_market_attempts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            wallet::wallet_snapshot_tx(&c, buyer).unwrap().held_units,
+            MINIMUM
+        );
+    }
 }

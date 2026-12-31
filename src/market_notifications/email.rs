@@ -160,6 +160,20 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     url.set_fragment(None);
     if super::share_access::is_notice(item) {
         url.domain()?;
+        if matches!(
+            item.event_kind.as_str(),
+            "share_free_ended" | "share_free_listed"
+        ) {
+            url.set_path("/share-market/");
+            if let [one] = item.payload["shares"].as_array()?.as_slice()
+                && item.event_kind == "share_free_listed"
+                && let Some(id) =
+                    field(one, "offerId").filter(|id| super::share_access::safe_id(id))
+            {
+                url.query_pairs_mut().append_pair("offer", id);
+            }
+            return Some(url.into());
+        }
         url.set_path("/");
         match item.payload["shares"].as_array()?.as_slice() {
             [] => return None,

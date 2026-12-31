@@ -133,6 +133,99 @@ fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
         .min_by_key(|daily| ((daily - wanted).abs(), *daily))
 }
 
+fn blocked_reason(
+    c: &Connection,
+    o: &Offer,
+    policy: &Policy,
+    left: i64,
+    taken: i64,
+    wanted: i64,
+    ts: i64,
+) -> Result<Option<String>> {
+    match offers::ready(c, o, ts) {
+        Ok(_) => {
+            Ok(refusal(o, policy, left, taken >= policy.max_buyers, wanted).map(str::to_owned))
+        }
+        Err(AppError::Coded { details, .. }) => Ok(Some(
+            details["reason"]
+                .as_str()
+                .unwrap_or("unavailable")
+                .to_owned(),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn offers_trial(c: &Connection, o: &Offer, blocked: Option<&str>, ts: i64) -> Result<bool> {
+    // The trial needs a working Share, not quota on sale.
+    Ok(o.trial
+        && blocked.is_none_or(|reason| {
+            matches!(
+                reason,
+                "below_minimum" | "not_enough" | "remainder" | "sold_out" | "buyers_full"
+            )
+        })
+        && orders::trial_slots(c, &o.share, ts)?)
+}
+
+pub(crate) struct StartingPrice {
+    pub id: String,
+    pub daily_units: String,
+    seller: String,
+    trial: bool,
+}
+
+impl StartingPrice {
+    /// Callers have already ruled out any previous subscription or trial.
+    pub(crate) fn for_new_buyer(
+        &self,
+        c: &Connection,
+        buyer: &orders::Buyer,
+        ts: i64,
+    ) -> Result<Option<bool>> {
+        let access = BuyerAccess::default().for_seller(c, &self.seller, Some(buyer), ts)?;
+        Ok(match access {
+            Some(AccessState::Denied) => None,
+            Some(_) => Some(false), // May apply, but cannot start a trial yet.
+            None => Some(self.trial),
+        })
+    }
+}
+
+/// Just the shop facts needed for notices, without loading card metrics or models.
+pub(crate) fn starting_prices(
+    c: &Connection,
+    ts: i64,
+    requested: &std::collections::BTreeSet<&str>,
+) -> Result<std::collections::BTreeMap<String, StartingPrice>> {
+    let policy = policy(c)?;
+    let mut prices = std::collections::BTreeMap::new();
+    for o in active(c, &policy)? {
+        // One available offer answers the market-wide question. Other
+        // offers only need a readiness check for their own former callers.
+        if !prices.is_empty() && !requested.contains(o.share.as_str()) {
+            continue;
+        }
+        let left = o.total - sold(c, &o.share)?;
+        let Some(min) = nearest(&o, &policy, left, 0) else {
+            continue;
+        };
+        if blocked_reason(c, &o, &policy, left, buyers(c, &o.share)?, min, ts)?.is_none() {
+            let trial = offers_trial(c, &o, None, ts)?;
+            prices.insert(
+                o.share,
+                StartingPrice {
+                    id: o.id,
+                    seller: o.seller,
+                    daily_units: units(day_fee(min, o.rate)),
+                    trial,
+                },
+            );
+        }
+    }
+    Ok(prices)
+}
+
 pub(super) fn active(c: &Connection, policy: &Policy) -> Result<Vec<Offer>> {
     if policy.sales_enabled {
         rows(
@@ -246,18 +339,7 @@ pub(super) fn catalog_with_models(
         let taken = buyers(c, &o.share)?;
         let since = o.created;
         let uptime = outage::uptime(c, &o.share, since, ts)?;
-        let blocked = match offers::ready(c, &o, ts) {
-            Ok(_) => {
-                refusal(&o, &policy, left, taken >= policy.max_buyers, wanted).map(str::to_owned)
-            }
-            Err(AppError::Coded { details, .. }) => Some(
-                details["reason"]
-                    .as_str()
-                    .unwrap_or("unavailable")
-                    .to_owned(),
-            ),
-            Err(error) => return Err(error),
-        };
+        let blocked = blocked_reason(c, &o, &policy, left, taken, wanted, ts)?;
         let own = buyer.is_some_and(|buyer| buyer.id == o.seller);
         let access = permissions.for_seller(c, &o.seller, buyer, ts)?;
         let blocked = if access.is_some() {
@@ -276,15 +358,7 @@ pub(super) fn catalog_with_models(
                 .optional()?,
             None => None,
         };
-        let trial = o.trial
-            && blocked.as_deref().is_none_or(|reason| {
-                // The trial needs a working Share, not quota on sale.
-                matches!(
-                    reason,
-                    "below_minimum" | "not_enough" | "remainder" | "sold_out" | "buyers_full"
-                )
-            })
-            && orders::trial_slots(c, &o.share, ts)?
+        let trial = offers_trial(c, &o, blocked.as_deref(), ts)?
             && match buyer {
                 Some(buyer) => !own && subscription.is_none() && !orders::tried(c, buyer, &o)?,
                 None => true,

@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub(crate) mod admission;
 pub(crate) mod authority;
 mod billing;
+mod conversations;
 pub(crate) use billing::MATURITY_MS;
 mod demand;
 mod estimates;
@@ -216,7 +217,7 @@ mod spend_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::continue_with_test_offer;
+pub(crate) use tests::{continue_with_test_offer, running_paid_request};
 
 pub(crate) fn verified_tx(c: &Connection, id: &str) -> Result<bool> {
     if !c.query_row(

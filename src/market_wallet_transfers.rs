@@ -73,6 +73,8 @@ struct Capacity {
     committed_units: i64,
     #[serde(serialize_with = "serialize_units")]
     daily_remaining_units: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_reserve: Option<crate::token_market::spend::TokenReserve>,
     enabled: bool,
     verified: bool,
     blockers: Vec<&'static str>,
@@ -113,12 +115,12 @@ fn capacity_tx(conn: &Connection, user: &str, time: &str) -> Result<Capacity, Ap
         Err(e) if crate::market_reconcile::is_finance_hold(&e) => blockers.push("finance_hold"),
         Err(e) => return Err(e),
     }
+    let limit = units_from_minor(policy.transfer_max_minor)?.min(remaining);
+    let (free, token_reserve) =
+        crate::token_market::spend::outflow_tx(conn, user, available.saturating_sub(committed))?;
     Ok(Capacity {
-        transferable_units: available
-            .saturating_sub(committed)
-            .max(0)
-            .min(units_from_minor(policy.transfer_max_minor)?)
-            .min(remaining),
+        transferable_units: free.min(limit),
+        token_reserve: token_reserve.filter(|_| free < limit),
         committed_units: committed,
         daily_remaining_units: remaining,
         enabled: blockers.is_empty(),
@@ -1466,6 +1468,38 @@ mod tests {
         crate::market_wallet::reconcile_wallet_tx(&conn, "recipient").unwrap();
         crate::market_wallet::reconcile_wallet_tx(&conn, "sender").unwrap();
     }
+    #[test]
+    fn paid_orders_reduce_capacity_even_for_a_quote_made_before_admission() {
+        let (conn, auth) = fixture();
+        let amount = units_from_minor(800).unwrap();
+        let stale = quoted(&conn, amount + 1, "stale");
+        let finish = crate::token_market::running_paid_request(&conn, "sender");
+        let cap = capacity_tx(&conn, "sender", AT).unwrap();
+        assert_eq!(cap.transferable_units, amount);
+        assert_eq!(cap.committed_units, 0);
+        assert_eq!(
+            serde_json::to_value(cap).unwrap()["tokenReserve"],
+            serde_json::json!({"runningOrders":1,"setAsideUnits":units_from_minor(190).unwrap().to_string()})
+        );
+        assert_eq!(
+            commit(&conn, &auth, "transfer-stale", &stale, AT)
+                .map(drop)
+                .unwrap_err()
+                .code(),
+            Some("WALLET_TRANSFER_INSUFFICIENT")
+        );
+        let exact = quoted(&conn, amount, "exact");
+        commit(&conn, &auth, "transfer-exact", &exact, AT).unwrap();
+        assert_eq!(
+            capacity_tx(&conn, "sender", AT).unwrap().transferable_units,
+            0
+        );
+        finish();
+        let cap = capacity_tx(&conn, "sender", AT).unwrap();
+        assert_eq!(cap.transferable_units, units_from_minor(200).unwrap());
+        assert!(cap.token_reserve.is_none());
+    }
+
     #[test]
     fn transfers_preserve_due_service_commitments_and_existing_holds() {
         let (conn, runtime) = fixture();

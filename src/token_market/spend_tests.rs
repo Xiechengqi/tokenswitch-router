@@ -263,6 +263,18 @@ fn rejection_collection_is_bounded_and_drained() {
 }
 
 #[test]
+fn paid_balance_waits_without_an_absolute_wallet_url() {
+    assert_eq!(
+        spend::busy_message(0, 1, true, None),
+        "正在运行的 1 个请求可能会用完余额（可用 $0.00）。等它们结束后会自动重试，也可以先去钱包充值。"
+    );
+    assert_eq!(
+        spend::busy_message(0, 1, false, None),
+        "Your 1 running request may use up your balance ($0.00 available). This will retry when it finishes, or top up now in the wallet."
+    );
+}
+
+#[test]
 fn payment_error_wording_contains_links_and_recovery_time() {
     let balance = spend::balance_error_message("https://router.example/account/wallet/", true);
     assert!(balance.contains("https://router.example/account/wallet/"));
