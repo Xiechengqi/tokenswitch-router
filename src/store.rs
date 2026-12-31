@@ -8117,7 +8117,7 @@ impl AppStore {
             }
             let should_refresh_geo =
                 should_refresh_installation_geo(&installation, metadata.ip.as_deref());
-            touch_installation_activity(&conn, &installation_id, &metadata, now)?;
+            touch_installation_activity(&conn, &installation_id, &metadata, Utc::now())?;
             let tx = conn.unchecked_transaction().map_err(|e| {
                 AppError::Internal(format!("begin client tunnel claim tx failed: {e}"))
             })?;
@@ -8263,10 +8263,22 @@ impl AppStore {
         {
             return Ok(None);
         }
-        record_verified_email_user(&tx, &session.user_id, now)?;
+        // The lookup already checked active status in this same transaction.
+        let timestamp = now.to_rfc3339();
         tx.execute(
-            "UPDATE user_sessions SET last_used_at = ?2 WHERE id = ?1",
-            params![session.session_id, now.to_rfc3339()],
+            "UPDATE users SET email_verified_at = ?2
+             WHERE id = ?1 AND status = 'active' AND email_verified_at IS NULL",
+            params![session.user_id, timestamp],
+        )
+        .map_err(|e| AppError::Internal(format!("record verified email failed: {e}")))?;
+        tx.execute(
+            "UPDATE user_sessions SET last_used_at = ?2
+             WHERE id = ?1 AND (last_used_at < ?3 OR last_used_at > ?2)",
+            params![
+                session.session_id,
+                timestamp,
+                (now - Duration::minutes(5)).to_rfc3339()
+            ],
         )
         .map_err(|e| AppError::Internal(format!("touch session failed: {e}")))?;
         tx.commit()
@@ -8317,8 +8329,13 @@ impl AppStore {
             ));
         }
         conn.execute(
-            "UPDATE user_api_tokens SET last_used_at=?2 WHERE id=?1",
-            params![actor.key_id, now.to_rfc3339()],
+            "UPDATE user_api_tokens SET last_used_at = ?2
+             WHERE id = ?1 AND (last_used_at IS NULL OR last_used_at < ?3 OR last_used_at > ?2)",
+            params![
+                actor.key_id,
+                now.to_rfc3339(),
+                (now - Duration::seconds(60)).to_rfc3339()
+            ],
         )?;
         Ok(Ok(actor))
     }
@@ -10582,29 +10599,110 @@ impl AppStore {
         &self,
         window_days: u32,
     ) -> Result<u64, AppError> {
-        let catalog = self.pricing_catalog();
-        let now_unix = Utc::now().timestamp();
-        let horizon = rollup_bucket_start(now_unix)
-            - i64::from(window_days).saturating_mul(ROLLUP_BUCKET_SECONDS);
+        self.rebuild_listing_usage_at(window_days, Utc::now().timestamp())
+            .await
+    }
 
+    async fn rebuild_listing_usage_at(
+        &self,
+        window_days: u32,
+        now_unix: i64,
+    ) -> Result<u64, AppError> {
+        let catalog = self.pricing_catalog();
+        let today = rollup_bucket_start(now_unix);
+        let horizon = today - i64::from(window_days) * ROLLUP_BUCKET_SECONDS;
+        let mut rows = Vec::new();
+        // Preserve the inclusive lower bound and the open end (even future buckets).
+        for offset in 0..=window_days {
+            let start = horizon + i64::from(offset) * ROLLUP_BUCKET_SECONDS;
+            let end = (start < today).then_some(start + ROLLUP_BUCKET_SECONDS);
+            let mut retries = 0;
+            loop {
+                // All statements die in the synchronous helper, then the guard
+                // drops before we retry, yield to other tasks or publish.
+                let result = {
+                    let conn = self.conn.lock().await;
+                    Self::listing_usage_day(&conn, &catalog, start, end, now_unix)
+                };
+                match result {
+                    Ok(day) => {
+                        rows.extend(day);
+                        break;
+                    }
+                    Err(error) if retries == 3 => return Err(error),
+                    Err(_) => {
+                        retries += 1;
+                        sleep(StdDuration::from_secs(1)).await;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| AppError::Internal(format!("begin usage rollup rebuild failed: {e}")))?;
+        tx.execute(
+            "DELETE FROM share_listing_usage_rollup WHERE bucket_start >= ?1",
+            params![horizon],
+        )
+        .map_err(|e| AppError::Internal(format!("clear usage rollup buckets failed: {e}")))?;
+        let mut inserted = 0;
+        // Keep each batch below 999 parameters, inside one atomic replacement.
+        for batch in rows.chunks(64) {
+            let placeholders = std::iter::repeat_n("(?,?,?,?,?,?,?,?,?,?,?,?,?)", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            inserted += tx
+                .execute(
+                    &format!(
+                        "INSERT INTO share_listing_usage_rollup (
+                 share_id, bucket_start, model_key, service_tier, context_tier,
+                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                 unattributed_tokens, distinct_users, request_count, computed_at)
+                 VALUES {placeholders}"
+                    ),
+                    params_from_iter(batch.iter().flatten()),
+                )
+                .map_err(|e| AppError::Internal(format!("rebuild usage rollup failed: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("commit usage rollup rebuild failed: {e}")))?;
+        Ok(inserted as u64)
+    }
+
+    fn listing_usage_day(
+        conn: &Connection,
+        catalog: &crate::model_price_catalog::PricingCatalog,
+        start: i64,
+        end: Option<i64>,
+        now_unix: i64,
+    ) -> Result<Vec<Vec<crate::db::types::Value>>, AppError> {
         // Long-context classification has to follow the same resolve path as
         // the owner breakdown: `e.model_key` is the wire text
         // (`actual_model`/`model`), which is not always the catalog
         // `price_key` (aliases, date suffixes). Joining thresholds on
         // `price_key` would silently classify aliased long-context traffic
         // as `base`.
-        let conn = self.conn.lock().await;
+        let mut values = vec![crate::db::types::Value::Integer(start)];
+        let upper = if let Some(end) = end {
+            values.push(crate::db::types::Value::Integer(end));
+            " AND created_at < ?2"
+        } else {
+            ""
+        };
         let mut observed_stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT DISTINCT coalesce(price_supplier,''), lower(COALESCE(NULLIF(trim(actual_model), ''),
                                                 NULLIF(trim(model), ''), ''))
                    FROM share_request_logs
-                  WHERE created_at >= ?1
-                    AND is_health_check = 0",
-            )
+                  WHERE created_at >= ?1{upper}
+                    AND is_health_check = 0"
+            ))
             .map_err(|e| AppError::Internal(format!("prepare rollup model keys failed: {e}")))?;
         let observed_models: Vec<(String, String)> = observed_stmt
-            .query_map(params![horizon], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map(values.as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|e| AppError::Internal(format!("query rollup model keys failed: {e}")))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| AppError::Internal(format!("read rollup model key failed: {e}")))?;
@@ -10627,8 +10725,6 @@ impl AppStore {
             }
         }
 
-        let mut values: Vec<crate::db::types::Value> =
-            vec![crate::db::types::Value::Integer(horizon)];
         let (thresholds_cte, thresholds_join, long_ctx_expr) = if thresholds.is_empty() {
             (String::new(), String::new(), "'base'".to_string())
         } else {
@@ -10686,13 +10782,9 @@ impl AppStore {
                                      + COALESCE(sr.cache_read_tokens, 0) + COALESCE(sr.cache_creation_tokens, 0) = 0
                                 THEN COALESCE(sr.quota_tokens, 0) ELSE 0 END AS unattributed_tokens
                       FROM share_request_logs sr
-                     WHERE sr.created_at >= ?1
+                     WHERE sr.created_at >= ?1{upper}
                        AND sr.is_health_check = 0
                   )
-             INSERT INTO share_listing_usage_rollup (
-                 share_id, bucket_start, model_key, service_tier, context_tier,
-                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                 unattributed_tokens, distinct_users, request_count, computed_at)
              SELECT e.share_id, e.bucket_start, e.model_key, e.service_tier,
                     {long_ctx_expr} AS context_tier,
                     SUM(e.input_tokens), SUM(e.output_tokens), SUM(e.cache_read_tokens),
@@ -10705,20 +10797,12 @@ impl AppStore {
             tier_sr = crate::model_pricing::service_tier_sql!("sr"),
         );
 
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| AppError::Internal(format!("begin usage rollup rebuild failed: {e}")))?;
-        tx.execute(
-            "DELETE FROM share_listing_usage_rollup WHERE bucket_start >= ?1",
-            params![horizon],
-        )
-        .map_err(|e| AppError::Internal(format!("clear usage rollup buckets failed: {e}")))?;
-        let inserted = tx
-            .execute(&sql, params_from_iter(values))
-            .map_err(|e| AppError::Internal(format!("rebuild usage rollup failed: {e}")))?;
-        tx.commit()
-            .map_err(|e| AppError::Internal(format!("commit usage rollup rebuild failed: {e}")))?;
-        Ok(inserted as u64)
+        let mut stmt = conn.prepare(&sql)?;
+        collect_rows(stmt.query_map(values, |row| {
+            (0..row.column_count())
+                .map(|index| row.get(index))
+                .collect()
+        })?)
     }
 
     /// Public listing pricing (§9.2). Anonymous; the model price list is the
@@ -11773,7 +11857,7 @@ impl AppStore {
                         "tunnel route head belongs to another generation".into(),
                     ));
                 }
-                touch_installation_activity(conn, &input.installation_id, &metadata, now)?;
+                touch_installation_activity(conn, &input.installation_id, &metadata, Utc::now())?;
                 Ok((lease.0, lease.1))
             })?
         };
@@ -15687,10 +15771,10 @@ impl AppStore {
              ) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(share_id) DO UPDATE SET
                  installation_id = excluded.installation_id,
-                 export_sequence = CASE WHEN installation_id = excluded.installation_id
-                     THEN max(share_request_log_recovery_cursors.export_sequence, excluded.export_sequence)
-                     ELSE excluded.export_sequence END,
-                 updated_at = excluded.updated_at",
+                 export_sequence = excluded.export_sequence,
+                 updated_at = excluded.updated_at
+             WHERE installation_id IS NOT excluded.installation_id
+                OR export_sequence < excluded.export_sequence",
             params![
                 share_id,
                 installation_id,
@@ -15699,7 +15783,9 @@ impl AppStore {
             ],
         )
         .map_err(|error| {
-            AppError::Internal(format!("advance share request log recovery cursor failed: {error}"))
+            AppError::Internal(format!(
+                "advance share request log recovery cursor failed: {error}"
+            ))
         })?;
         tx.commit().map_err(|error| {
             AppError::Internal(format!(
@@ -16260,7 +16346,8 @@ impl AppStore {
         };
         let should_refresh_geo =
             should_refresh_installation_geo(&installation, metadata.ip.as_deref());
-        touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
+        // This legacy endpoint has no preceding authenticated presence write.
+        write_installation_activity(&conn, &input.installation_id, &metadata, Utc::now(), true)?;
         drop(conn);
         if should_refresh_geo {
             self.refresh_installation_geo(&input.installation_id, &metadata.ip, false)
@@ -24394,17 +24481,33 @@ fn touch_installation_activity(
     metadata: &ClientMetadata,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
+    write_installation_activity(conn, installation_id, metadata, now, false)
+}
+
+fn write_installation_activity(
+    conn: &Connection,
+    installation_id: &str,
+    metadata: &ClientMetadata,
+    now: DateTime<Utc>,
+    heartbeat: bool,
+) -> Result<(), AppError> {
     conn.execute(
         "UPDATE installations
          SET last_seen_at = ?2,
              last_seen_ip = COALESCE(?3, last_seen_ip),
              country_code = COALESCE(?4, country_code)
-         WHERE id = ?1",
+         WHERE id = ?1 AND (
+             ?5 OR last_seen_at < ?6 OR last_seen_at > ?2
+             OR (?3 IS NOT NULL AND last_seen_ip IS NOT ?3)
+             OR (?4 IS NOT NULL AND country_code IS NOT ?4)
+         )",
         params![
             installation_id,
             now.to_rfc3339(),
             metadata.ip.as_deref(),
             metadata.country_code.as_deref(),
+            heartbeat,
+            (now - Duration::seconds(5)).to_rfc3339(),
         ],
     )
     .map_err(|e| AppError::Internal(format!("update installation failed: {e}")))?;
@@ -34499,9 +34602,12 @@ fn gateway_share_label(share_id: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    mod conditional_writes;
     mod identity_recovery;
+    mod listing_usage_rollup;
     mod model_health_status;
     mod offline_unlisting;
+    mod request_recovery;
     mod share_account_identity;
     mod share_edit_cycles;
     mod share_market_control;
