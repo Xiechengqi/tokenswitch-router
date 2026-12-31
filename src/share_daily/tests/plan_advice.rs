@@ -104,6 +104,19 @@ fn the_best_quota_is_found_by_replaying_every_day() {
 }
 
 #[test]
+fn a_custom_source_is_never_the_advice() {
+    let (c, _) = shop();
+    (1..=10).for_each(|ago| order(&c, "ann", ago, "gpt-6.3-astra", 2.0));
+    assert!(!advice(&c).is_null());
+    c.execute(
+        "UPDATE shares SET market_source_json='{\"profile\":\"codex.custom_http\"}'",
+        [],
+    )
+    .unwrap();
+    assert!(advice(&c).is_null());
+}
+
+#[test]
 fn light_new_or_irregular_use_gets_no_advice() {
     let silent = |orders: &[(i64, f64)]| {
         let (c, _) = shop();

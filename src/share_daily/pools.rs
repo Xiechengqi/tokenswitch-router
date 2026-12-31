@@ -611,11 +611,12 @@ pub(super) fn bind(
     }
     let share = offers::own_share(c, seller, share_id)?;
     let plan = plan(&p.plan)?;
-    if !plan.covers(&share) {
+    // Members were promised a plan, and a self-entered source cannot prove one.
+    if share.custom || !plan.covers(&share) {
         return Err(conflict(
             "DAILY_POOL_WRONG_PLAN",
             "This Share does not run on the promised subscription",
-            json!({"plan": plan.name, "found": share.capability.as_ref().and_then(|found| found.subscription_level.clone())}),
+            json!({"plan": plan.name, "found": share.level()}),
         ));
     }
     let all = members(c, &p.id)?;

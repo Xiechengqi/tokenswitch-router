@@ -45,6 +45,17 @@
 
 整台 Client 出租与 Share 使用也互相独占。没有买家的按日或整租挂售不阻止整台出租；租约成立后这些挂售暂停接新单，租约结束再恢复。一旦已有未结束的按日、整租、试用或拼团订阅（或未释放的旧车位），整台 Client 在 Client Market 进入 `share_in_use`，不能报价或成交，全部订阅结束后自动恢复。反方向也一样：只要整台 Client 还有未释放租约（包括正在开通的 `starting`），新购买、试用和拼团绑定都会被拒绝。
 
+### 自定义来源 / Custom sources
+
+卖家自己填接口地址的 Share 可以照常挂售，价格、扣费和退款规则不变。买家看到的标题是「自定义来源」，固定模型时写成「自定义来源 · GPT-6.1 Terra」。卖家填的名字只以「卖家命名：…」出现在 Share 名后。详情、购买、试用和换 Share 的提示写明这不是官方账号直连、本站无法确认背后是哪家，有免费试用时建议先试用。
+
+- 已绑定供应商的身份是 `custom`，或任一应用（含 `interfaces`）的执行方案以 `.custom_http` 结尾，就算自定义来源。两者矛盾时按自定义处理，缺少资料时不改变原有显示。判断只写在 [`is_custom`](../../src/provider_presentation.rs)。
+- 目录、报价、订阅、挂售和供应商主页返回 `source: {custom: true, name, verification}`，其他来源没有这个字段，报价的 `service.source` 为 `null`。同时 `providerIdentity` 换成中性的 `custom`，`subscriptionLevel` 和 `officialLimits` 为 `null`，买家看不到容量估算。`name` 最多 40 字，去掉控制字符，含接口地址时为 `null`。
+- `verification` 沿用 Token 市场的[来源核验](../architecture/token-market.md#接收规则与来源核验)，只含公开说明、模型和到期时间，显示为「本站核验」。整页只查一次。到期、撤销或来源变化后，下一次请求就没有。卖家在挂售页申请核验，两个市场共用一份结果。
+- 自定义来源只和自定义来源比价。买了官方来源的人换 Share 时不会被推荐自定义来源，按量买家的包月建议也不推荐。它不能用来给拼团上线，因为档位无法确认。首页的最低价仍包含它，各产品的最低价和到货提醒不包含。
+
+Sellers may list a Share whose API address they entered themselves. Buyers see “Custom source” as the title, followed by the model if it is fixed. The seller's own name for it appears only as a note. Plans and official limits are hidden because this site cannot confirm them. The “Verified” badge comes from the Token Market source review and disappears when that review expires, is revoked or the source changes. Prices, billing and refunds are unchanged.
+
 ### 账号的官方限额 / Official account limits
 
 每日额度和整租共用卖家账号的官方限额。商店详情列出各窗口的已用比例和重置时间。限额吃紧时，商店、购买、试用、换 Share、买家订阅和卖家挂售都会提示。购买和换购以最新报价为准，试用沿用目录。提示不改变排序、价格、可买数量或试用资格。
@@ -75,6 +86,10 @@
 到期时已通知买家的变化还在，就不自动扣款。未满 30 分钟的变化不影响续订，累计时间和原来的服务记录带入下一期，满 30 分钟照样通知并可退出。锁价后，买家可在订阅卡片上确认已告知的服务变化和新价格。两项同时发生只确认一次。内容再次变差需重新确认。到期未确认按 `content_not_confirmed` 结束。
 
 Each quote and paid period records the provider category, any clear indication of a relay, the plan and the fixed model or model choice. A change before payment requires a fresh quote. Existing periods start with the first reliable observation after the upgrade. Trials are excluded.
+
+比较用的是 Client 上报的原始身份，不受页面上「自定义来源」写法影响。`sold_json.custom` 记录购买时是否走自填地址。旧记录没有这一项，升级后按当前情况静默补记，不算变化。只有记录写明原来不是自填地址、现在变成自填地址，才按换成中转处理。
+
+The comparison uses what the Client reports, never the wording on the page. Older periods take the current source type as sold, without a notice. Only a recorded move from an official source to a self-entered address counts as a switch to a relay.
 
 A provider change, a switch to a relay, a lower plan, a new or different fixed model, or a filter blocking a model the buyer used successfully alerts the seller first. The listing shows the affected buyers, earliest exit time and potential loss after commission. After 30 minutes of the same change within seven days, the buyer can leave or switch with the usual downtime refund. Restoring service closes that option. Missing information pauses the clock. Whole-account renters keep immediate exit for a downgrade or confirmed private use.
 

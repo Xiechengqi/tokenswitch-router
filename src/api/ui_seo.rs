@@ -528,7 +528,10 @@ fn render_daily_body(catalog: &Value) -> Option<String> {
         }
         out.push_str(&format!(
             "<li><article><h2>{}</h2><p>{}</p></article></li>",
-            escape_html(&name),
+            match custom_source_name(item, "自定义来源") {
+                Some(zh) => bilingual_text(&name, &zh),
+                None => escape_html(&name),
+            },
             facts.join(" · ")
         ));
         names.push(name);
@@ -958,6 +961,9 @@ impl ShareLink {
 /// `frontend/components/market/daily/model.ts`. A bare `plus` or `Pro 20x`
 /// needs the product's name in front.
 fn plan_name(item: &Value) -> String {
+    if let Some(name) = custom_source_name(item, "Custom source") {
+        return name;
+    }
     let identity = &item["providerIdentity"];
     let provider = item["providerType"].as_str().unwrap_or("Share");
     let category = identity["category"].as_str().filter(|c| *c != "unknown");
@@ -990,6 +996,47 @@ fn plan_name(item: &Value) -> String {
     }
     let family = product.as_deref().or(display).unwrap_or(provider);
     format!("{family} {}", words.concat())
+}
+
+/// What the seller typed never names a custom source.
+fn custom_source_name(item: &Value, word: &str) -> Option<String> {
+    (item["source"]["custom"] == true).then(|| match item["fixedModel"].as_str() {
+        Some(model) => format!("{word} · {}", model_name(model)),
+        None => word.to_owned(),
+    })
+}
+
+/// `modelName` in `frontend/components/market/token/model-groups.ts`.
+fn model_name(id: &str) -> String {
+    let parts: Vec<_> = id.split('-').collect();
+    let plain = |part: &&str| {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+    };
+    let family = parts[0].to_ascii_lowercase();
+    let gpt = family == "gpt"
+        && parts
+            .get(1)
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+    if parts.len() < 2
+        || !parts.iter().all(plain)
+        || !(gpt || matches!(family.as_str(), "claude" | "gemini"))
+    {
+        return id.to_owned();
+    }
+    let word = |part: &str| part[..1].to_ascii_uppercase() + &part[1..];
+    if gpt {
+        let mut words = vec![format!("GPT-{}", parts[1])];
+        words.extend(parts[2..].iter().map(|part| word(part)));
+        return words.join(" ");
+    }
+    // claude-opus-4-5-20251101: a short number pair is a version, a long one a date.
+    let short = |part: &str| part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit());
+    let mut words: Vec<String> = parts.iter().map(|part| word(part)).collect();
+    if let Some(at) = (1..parts.len() - 1).find(|&i| short(parts[i]) && short(parts[i + 1])) {
+        let minor = words.remove(at + 1);
+        words[at] = format!("{}.{minor}", words[at]);
+    }
+    words.join(" ")
 }
 
 // Flight strings are JSON inside a JavaScript string. A leading dollar sign
@@ -1429,6 +1476,22 @@ mod tests {
             assert_eq!(plan_name(&item), name);
         }
         assert_eq!(plan_name(&json!({})), "Share");
+        let mut item = json!({"subscriptionLevel":null,"providerType":"codex","fixedModel":null,
+            "providerIdentity":{"category":"custom","displayName":"Newbie"},"source":{"custom":true,"name":"Newbie"}});
+        assert_eq!(plan_name(&item), "Custom source");
+        for (model, name) in [
+            ("gpt-6.1-terra", "GPT-6.1 Terra"),
+            ("claude-opus-4-5-20251101", "Claude Opus 4.5 20251101"),
+            ("gemini-3.5-pro", "Gemini 3.5 Pro"),
+            ("glm-5.3-flash", "glm-5.3-flash"),
+            ("gpt", "gpt"),
+        ] {
+            item["fixedModel"] = json!(model);
+            assert_eq!(plan_name(&item), format!("Custom source · {name}"));
+        }
+        item["rateMilli"] = json!(50);
+        let body = render_daily_body(&json!({"dailyUsd":30,"items":[item]})).unwrap();
+        assert!(body.contains("自定义来源 · gpt") && !body.contains("Newbie"));
     }
 
     #[test]

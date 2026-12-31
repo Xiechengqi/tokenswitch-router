@@ -18,6 +18,7 @@ struct Shown {
     parallel_limit: Option<i64>,
     provider: Value,
     identity: Value,
+    source: Option<Value>,
     models: Vec<String>,
     fixed_model: Option<String>,
     subscription_level: Option<String>,
@@ -51,11 +52,15 @@ fn shown_from(
     ts: i64,
 ) -> Result<Shown> {
     let name = bound.and_then(|s| s.name.clone());
-    let limits = bound.map(|s| limits::view(s, ts)).unwrap_or_default();
+    let custom = bound.is_some_and(|s| s.custom);
+    let mut limits = bound.map(|s| limits::view(s, ts)).unwrap_or_default();
+    if custom {
+        limits.official = Value::Null;
+    }
     let search = search::support(c, share, bound)?;
     let parallel_limit = bound.and_then(|s| s.parallel_limit);
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
-        (json!(share.identity), share.capability.as_ref())
+        (json!(share.identity()), share.capability.as_ref())
     });
     let mut models: Vec<String> = capability
         .iter()
@@ -69,13 +74,14 @@ fn shown_from(
         search,
         name,
         parallel_limit,
-        provider: capability.map_or(Value::Null, |capability| {
+        provider: capability.filter(|_| !custom).map_or(Value::Null, |capability| {
             json!({"family": capability.provider_family, "name": capability.provider_name})
         }),
         identity,
+        source: bound.and_then(source::view),
         models,
         fixed_model,
-        subscription_level: capability.and_then(|capability| capability.subscription_level.clone()),
+        subscription_level: bound.and_then(|s| s.level()).map(str::to_owned),
     })
 }
 
@@ -322,6 +328,11 @@ pub(crate) fn catalog(
         if let Some(access) = access {
             item["access"] = json!(access);
         }
+        if let Some(source) = shown.source {
+            // Measured against limits that nobody can confirm.
+            item["capacity"] = Value::Null;
+            item["source"] = source;
+        }
         items.push(item);
     }
     // Cheapest first; what is often down, and what cannot be bought, last.
@@ -355,12 +366,15 @@ fn summary(
         Some(week) => (!s.whole).then(|| week.today()),
         None => usage::on(c, &s.id, today)?.map(|(used, _)| used.to_string()),
     };
-    let account = if s.whole {
+    let mut account = if s.whole {
         whole::view(c, s, ts)?
     } else {
         Value::Null
     };
     let used = used.or_else(|| Some(account["today"]["renterPicos"].as_str()?.to_owned()));
+    if shown.source.is_some() && account["today"].is_object() {
+        account["today"]["windows"] = json!([]);
+    }
     let open = open_lot(c, &s.id)?;
     let content = content_notices::current(c, s, ts)?;
     let exit = settle::exit_clock(c, s, ts, &content)?.map(|clock| {
@@ -449,6 +463,12 @@ fn summary(
         "endReason": s.end_reason,
         "createdMs": s.created,
     });
+    if let Some(source) = shown.source {
+        view["source"] = source;
+        if !seller {
+            view["capacity"] = Value::Null;
+        }
+    }
     view["allowWebSearch"] = json!(s.allow_web_search);
     // Empty while the bound account cannot search, whatever was sold.
     view["webSearchPricePicos"] = json!(
@@ -865,7 +885,7 @@ pub(super) fn candidates(
                 |r| r.get(0),
             )
             .optional()?;
-        out.push(Candidate {
+        let mut candidate = Candidate {
             supplier: crate::supplier_prices::Bindings::share(c, &id)?
                 .get(&share.app)
                 .map(String::from),
@@ -882,7 +902,7 @@ pub(super) fn candidates(
                 "parallelLimit": share.parallel_limit,
                 "offerId": listed,
                 "capacity": usage::capacity(c, &id, ts)?,
-                "plan": pools::plan_of(&share),
+                "plan": pools::plan_of(&share).filter(|_| !share.custom),
                 "webSearch": shown.search,
                 "blockedReason": offers::obstacle(c, &id, &share.installation, None, false)?,
                 "wholeBlockedReason": offers::obstacle(c, &id, &share.installation, None, true)?,
@@ -892,7 +912,11 @@ pub(super) fn candidates(
             share: id,
             installation: share.installation,
             models: shown.models,
-        });
+        };
+        if let Some(source) = shown.source {
+            candidate.view["source"] = source;
+        }
+        out.push(candidate);
     }
     Ok(out)
 }
@@ -1106,6 +1130,9 @@ fn offer_view(
         "escrowUnits": number(waiting),
         "createdMs": since,
     });
+    if let Some(source) = shown.source {
+        view["source"] = source;
+    }
     view["coverUnits"] = json!(number(cover));
     view["officialLimits"] = shown.limits.official;
     view["allowWebSearch"] = json!(o.allow_web_search);

@@ -3,7 +3,6 @@ import { LimitLine, LimitWindows } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 import { BurnNote, UsageTrend } from "../usage-comparison";
 
-import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { ChevronRight } from "lucide-react";
@@ -19,6 +18,7 @@ import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, p
 import { cn } from "@/lib/utils";
 import { Block, choice, chosen, Discount, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
 import { BuyerAccess } from "./access";
+import { SellerNamed, SellerNotice } from "./custom-source";
 import { shareReason, weekUptime } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
@@ -293,7 +293,7 @@ export function Shop({
                   <div className="contents min-w-0 lg:block">
                     <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}<InterruptionTag steady={item.steady} w={w} /><PrivateRecord days={item.privateDays} /></>}>
                       <span className="flex min-w-0 items-center gap-2">
-                        <span className="truncate">{item.shareName}</span>
+                        <span className="truncate" title={item.source?.name ?? undefined}>{item.shareName}<SellerNamed source={item.source} /></span>
                         <button
                           type="button"
                           aria-expanded={open === item.id}
@@ -359,7 +359,7 @@ export function Shop({
                 <MaintenanceLine plan={item.maintenance} shop />
                 <LimitLine source={item} />
                 {open !== item.id && <BurnNote item={item} dailyUsd={wanted} />}
-                {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} /> : null}
+                {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} trialUsd={item.trial ? data!.policy.trialUsdMicros / 1_000_000 : undefined} /> : null}
               </li>
             ))}
           </ul>
@@ -379,7 +379,7 @@ export function Shop({
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}</>}>
-                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w, item.burnMilli)}
+                    {item.shareName}<SellerNamed source={item.source} /> · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w, item.burnMilli)}
                     {!item.access || item.subscriptionId ? <> · {whyNot(item, wanted, w, clock.at)}</> : null}
                     <SpeedLine speed={item.speed} showModel={sort === "first"} />
                     <MaintenanceLine plan={item.maintenance} shop />
@@ -408,7 +408,7 @@ export function Shop({
   );
 }
 
-function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: number; reset: string }) {
+function More({ id, item, wanted, reset, trialUsd }: { id: string; item: Item; wanted: number; reset: string; trialUsd?: number }) {
   const w = useWords();
   const { t } = useLocaleText();
   const parts: [string, React.ReactNode][] = [
@@ -435,7 +435,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
       <SpeedDetails speed={item.speed} />
       <LimitWindows windows={item.officialLimits?.windows} />
       <SellerHistory record={item.sellerRecord} />
-      {!item.own && <SellerRequestNotice />}
+      {!item.own && <SellerNotice source={item.source} trialUsd={trialUsd} />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-3">
         {parts.map(([title, text]) => (
           <div key={title} className="min-w-0">

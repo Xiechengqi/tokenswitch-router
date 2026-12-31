@@ -735,6 +735,35 @@ fn disabled_and_unverified_users_neither_scan_nor_count() {
 }
 
 #[test]
+fn a_chatgpt_condition_ignores_a_custom_source_that_claims_to_be_one() {
+    let (c, _offer) = share_market();
+    let providers = json!({"codex":[{"id":"p","app":"codex","name":"p","enabled":true,"providerType":"codex_oauth",
+        "providerIdentity":{"schemaVersion":1,"familyId":"family.openai_oauth","category":"openai",
+          "displayName":"OpenAI","catalogVersion":"1","revision":1}}]});
+    let found = |profile: &str, family: &str| {
+        c.execute(
+            "UPDATE shares SET app_providers_json=?1,market_source_json=?2",
+            params![
+                providers.to_string(),
+                json!({"profile": profile}).to_string()
+            ],
+        )
+        .unwrap();
+        let wanted = Criteria::Share {
+            whole: false,
+            daily_usd: Some(30),
+            provider: Some(family.into()),
+        };
+        worker::share_available_tx(&c, &buyer("ann"), &wanted, T)
+            .unwrap()
+            .0
+    };
+    assert!(found("codex.codex_oauth", "openai"));
+    assert!(!found("codex.custom_http", "openai"));
+    assert!(found("codex.custom_http", "custom"));
+}
+
+#[test]
 fn share_provider_conditions_match_by_family_not_raw_type() {
     let (c, _offer) = share_market();
     // Whatever family the fixture's offer lands in, a condition naming it

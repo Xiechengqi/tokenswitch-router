@@ -173,7 +173,7 @@ function Decide({ claim, close, done }: { claim: Overview["claims"][number]; clo
   return (
     <Dialog
       title={w("处理申诉", "Decide a claim")}
-      subtitle={data ? `${planName(data)} · ${data.shareName ?? ""}` : claim.share}
+      subtitle={data ? `${planName(data, w)} · ${data.shareName ?? ""}` : claim.share}
       close={close}
       footer={
         <>

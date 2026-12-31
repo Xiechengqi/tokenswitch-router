@@ -10,6 +10,8 @@ pub struct DailySupply {
     pub id: String,
     pub share_name: String,
     pub provider_identity: Option<PublicProviderIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Value>,
     pub available_daily_usd: i64,
     pub total_daily_usd: i64,
     pub min_daily_usd: i64,
@@ -67,7 +69,8 @@ pub(crate) fn for_seller(
             };
             Ok(DailySupply {
                 share_name: public_share_name(&o.id, name.as_deref().unwrap_or_default()),
-                provider_identity: share.map(|s| s.identity),
+                provider_identity: share.as_ref().map(|s| s.identity()),
+                source: share.as_ref().and_then(source::view),
                 available_daily_usd: left,
                 total_daily_usd: o.total,
                 min_daily_usd: o.least(&policy),

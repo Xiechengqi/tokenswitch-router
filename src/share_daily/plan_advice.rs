@@ -91,6 +91,8 @@ fn candidates(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Vec<Cand
             // The quota would not last as long as the replay assumes.
             || !item["burnMilli"].is_null()
             || !item["subscriptionId"].is_null()
+            // The Token price it is compared with comes from a known source.
+            || item["source"]["custom"] == true
         {
             continue;
         }

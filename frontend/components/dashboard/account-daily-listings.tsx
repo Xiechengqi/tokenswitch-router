@@ -39,11 +39,11 @@ export function AccountDailyListings({ offers }: { offers: Offer[] }) {
       ariaLabel={t("account.listings.shareSection")}
       rows={offers}
       rowKey={offer => offer.id}
-      rowLabel={offer => offer.shareName || planName(offer)}
+      rowLabel={offer => offer.shareName || planName(offer, w)}
       rowTone={offer => offer.outage ? "attention" : undefined}
       columns={[
         { id: "share", header: t("account.market.col.share"), className: "wrap-anywhere", cell: offer => (
-          <><strong className="font-medium">{planName(offer)}</strong><p className="text-xs text-slate-600">{offer.shareName}</p></>
+          <><strong className="font-medium">{planName(offer, w)}</strong><p className="text-xs text-slate-600">{offer.shareName}</p></>
         ) },
         { id: "status", header: t("account.market.col.status"), className: "w-[38%] wrap-anywhere lg:w-1/4", cell: offer => {
           const outage = sellingOutage(offer, now, w, clock.at);

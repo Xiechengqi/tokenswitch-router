@@ -3,7 +3,6 @@ import { LimitLine } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { BurnNote } from "../usage-comparison";
-import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Loader2 } from "lucide-react";
@@ -13,6 +12,7 @@ import { Dialog, Empty } from "@/components/market/token/common";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, FOOTER, Progress, TermPicker, TopUp, usePayment, useQuote } from "./checkout";
+import { SellerNamed, SellerNotice } from "./custom-source";
 import { SellerHistory } from "./seller-record";
 import { SpeedLine } from "./speed";
 import { daily, Discount, Facts, FixedModel, label, Points, Stepper, sub, Tag, useTask, useWords, Who } from "./common";
@@ -47,7 +47,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
   if (pay.topup && quote)
     return (
       <Dialog title={title} close={close} footer={<Button variant="outline" className={FOOTER} onPress={pay.closeTopup}>{w("返回订单", "Back")}</Button>}>
-        <TopUp quote={quote} purpose={w(`算上退款还差 ${charge(pay.short)}`, `Still ${charge(pay.short)} short after the refund`)} returnPath={returnPath} errandLabel={w(`把 ${planName(from)} 换成新的 Share`, `Switching ${planName(from)}`)} onFunded={pay.funded} />
+        <TopUp quote={quote} purpose={w(`算上退款还差 ${charge(pay.short)}`, `Still ${charge(pay.short)} short after the refund`)} returnPath={returnPath} errandLabel={w(`把 ${planName(from, w)} 换成新的 Share`, `Switching ${planName(from, w)}`)} onFunded={pay.funded} />
       </Dialog>
     );
   const order = () =>
@@ -67,7 +67,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
   return (
     <Dialog
       title={title}
-      subtitle={`${w("现在用的是", "Now")} ${planName(from)} · ${from.shareName ?? ""}`}
+      subtitle={`${w("现在用的是", "Now")} ${planName(from, w)} · ${from.shareName ?? ""}`}
       close={close}
       footer={
         <>
@@ -83,7 +83,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
         </>
       }
     >
-      {chosen && !chosen.own && <SellerRequestNotice />}
+      {chosen && !chosen.own && <SellerNotice source={quote?.service ? quote.service.source : chosen.source} />}
       {whole ? null : (
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <p className={label}>{w("每日额度", "Daily quota")}</p>
@@ -104,7 +104,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
               >
                 <input type="radio" name="daily-switch-to" className="sr-only" checked={item === chosen} onChange={() => pick(item.id)} />
                 <Who offered={item === chosen ? { ...item, ...quote?.service } : item} tag={<>{(item === chosen && quote?.service ? quote.service.fixedModel : item.fixedModel) ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}</>}>
-                  {item.shareName} · {item.uptimeMilli === null ? w("刚上架", "New") : w(`近 7 天可用 ${percent(item.uptimeMilli)}`, `${percent(item.uptimeMilli)} uptime`)}
+                  {item.shareName}<SellerNamed source={item.source} /> · {item.uptimeMilli === null ? w("刚上架", "New") : w(`近 7 天可用 ${percent(item.uptimeMilli)}`, `${percent(item.uptimeMilli)} uptime`)}
                   <SpeedLine speed={item === chosen && quote ? quote.speed : item.speed} showModel />
                 </Who>
                 <span className="ml-auto flex items-center gap-2 tabular-nums">

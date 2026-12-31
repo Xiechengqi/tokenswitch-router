@@ -4,10 +4,10 @@ import { offerParams, poolParams } from "./route";
 
 export const discountText = (rate: number, w: Words, burn?: Burn) => priceText(rate * 1000, burn, w);
 
-type Listing = Pick<Item, "id" | "whole" | "rateMilli" | "subscriptionLevel" | "providerIdentity" | "providerType" | "burnMilli">;
+type Listing = Pick<Item, "id" | "whole" | "rateMilli" | "subscriptionLevel" | "providerIdentity" | "providerType" | "burnMilli" | "source" | "fixedModel">;
 
 export function offerShare(item: Listing, amount: number, w: Words, days: Term = PERIOD) {
-  const name = planName(item).replace(/\s+/g, " ");
+  const name = planName(item, w).replace(/\s+/g, " ");
   const price = money(cost(item.whole ? WHOLE : amount, item.rateMilli, item.whole ? PERIOD : days));
   const discount = discountText(item.rateMilli, w, item.burnMilli);
   const text = item.whole

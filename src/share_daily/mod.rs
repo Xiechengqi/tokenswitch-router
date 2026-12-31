@@ -51,6 +51,7 @@ mod routes;
 pub(crate) mod search;
 pub(crate) mod service_counts;
 mod settle;
+pub(crate) mod source;
 mod speed;
 pub(crate) mod starts;
 pub(crate) mod supply;

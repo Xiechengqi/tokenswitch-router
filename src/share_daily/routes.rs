@@ -129,9 +129,15 @@ async fn write<T>(state: &ServerState, f: impl FnOnce(&Connection) -> Result<T>)
     Ok(value)
 }
 
+/// An answer that may show daily products: says which custom sources were checked.
+fn shown(state: &ServerState, c: &Connection, mut view: Value) -> Answer {
+    source::attach(c, &state.store.market_email, &mut view, now())?;
+    Ok(Json(view))
+}
+
 async fn subscription(state: &ServerState, user: &str, id: &str) -> Answer {
     let c = state.store.conn.lock().await;
-    Ok(Json(views::buyer_detail(&c, user, id, now())?))
+    shown(state, &c, views::buyer_detail(&c, user, id, now())?)
 }
 
 #[derive(Deserialize)]
@@ -156,7 +162,7 @@ async fn catalog(
         ));
     }
     let c = state.store.conn.lock().await;
-    Ok(Json(views::catalog(
+    let view = views::catalog(
         &c,
         session.as_ref().map(buyer).as_ref(),
         wanted,
@@ -165,7 +171,8 @@ async fn catalog(
             .as_deref()
             .filter(|provider| !provider.is_empty()),
         now(),
-    )?))
+    )?;
+    shown(&state, &c, view)
 }
 
 #[derive(Deserialize)]
@@ -202,7 +209,7 @@ async fn quote(
             now(),
         )
     })?;
-    Ok(Json(json!(quote)))
+    shown(&state, &c, json!(quote))
 }
 
 #[derive(Deserialize)]
@@ -244,7 +251,7 @@ async fn trial(
 async fn mine(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     let c = state.store.conn.lock().await;
-    Ok(Json(views::mine(&c, &who, now())?))
+    shown(&state, &c, views::mine(&c, &who, now())?)
 }
 
 async fn detail(
@@ -327,7 +334,7 @@ async fn expansion_quote(
     let quote = atomic(&c, |c| {
         orders::expansion_quote(c, &who, &id, input.to_daily_usd, now())
     })?;
-    Ok(Json(json!(quote)))
+    shown(&state, &c, json!(quote))
 }
 
 #[derive(Deserialize)]
@@ -394,7 +401,11 @@ async fn overflow(
             ts,
         )
     })?;
-    Ok(Json(views::buyer_detail(&c, &who.user_id, &id, now())?))
+    shown(
+        &state,
+        &c,
+        views::buyer_detail(&c, &who.user_id, &id, now())?,
+    )
 }
 
 async fn next(
@@ -487,7 +498,7 @@ async fn switch_quote(
 ) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     let c = state.store.conn.lock().await;
-    Ok(Json(json!(switch::quote(
+    let quote = switch::quote(
         &c,
         &who,
         &id,
@@ -495,7 +506,8 @@ async fn switch_quote(
         input.daily_usd,
         input.days,
         now(),
-    )?)))
+    )?;
+    shown(&state, &c, json!(quote))
 }
 
 /// Answers with the new subscription.
@@ -545,7 +557,11 @@ async fn claim(
             ts,
         )
     })?;
-    Ok(Json(views::buyer_detail(&c, &who.user_id, &id, now())?))
+    shown(
+        &state,
+        &c,
+        views::buyer_detail(&c, &who.user_id, &id, now())?,
+    )
 }
 
 pub(super) fn seller(session: &AuthSession) -> offers::Seller {
@@ -625,7 +641,8 @@ async fn candidates(State(state): State<ServerState>, headers: HeaderMap) -> Ans
         candidate.view["models"] = json!(candidate.models);
         items.push(candidate.view);
     }
-    Ok(Json(json!({"policy": policy, "items": items})))
+    let c = state.store.conn.lock().await;
+    shown(&state, &c, json!({"policy": policy, "items": items}))
 }
 
 async fn market_sales(
@@ -660,13 +677,13 @@ async fn market_sales(
 async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = session(&state, &headers).await?;
     let c = state.store.conn.lock().await;
-    Ok(Json(views::selling(&c, &who.user_id, now())?))
+    shown(&state, &c, views::selling(&c, &who.user_id, now())?)
 }
 
 async fn offer_detail(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
     let c = state.store.conn.lock().await;
     let o = offers::owned(&c, &who.user_id, id)?;
-    Ok(Json(views::selling_detail(&c, &o, now())?))
+    shown(state, &c, views::selling_detail(&c, &o, now())?)
 }
 
 async fn selling_detail(
@@ -968,7 +985,7 @@ async fn evidence(
 ) -> Answer {
     crate::api::require_admin_session(&state, &headers).await?;
     let c = state.store.conn.lock().await;
-    Ok(Json(views::evidence(&c, &id, now())?))
+    shown(&state, &c, views::evidence(&c, &id, now())?)
 }
 
 #[derive(Deserialize)]

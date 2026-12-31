@@ -73,6 +73,56 @@ fn neutral(category: &str) -> PublicProviderIdentity {
     }
 }
 
+/// The seller typed this address in: nobody can tell from it who answers.
+pub(crate) const CUSTOM_SOURCE: &str = "custom";
+const CUSTOM_FAMILY: &str = "family.custom_http";
+const CUSTOM_PROFILE: &str = ".custom_http";
+
+/// The one place that decides what a self-entered source is. A Client sends a
+/// display identity and, separately, the profile calls really run on; when the
+/// two disagree the custom one counts. Without either report nothing is known
+/// and nothing is claimed.
+pub(crate) fn is_custom(
+    bindings: &BTreeMap<String, String>,
+    apps: &ShareAppProviders,
+    source: Option<&serde_json::Value>,
+) -> bool {
+    custom_profile(source) == Some(true)
+        || bindings.iter().any(|(app, id)| {
+            providers(apps)
+                .filter(|p| &p.app == app && &p.id == id)
+                .filter_map(|p| p.provider_identity.as_ref())
+                .any(|i| i.category == CUSTOM_SOURCE || i.family_id == CUSTOM_FAMILY)
+        })
+}
+
+/// Whether any App of the reported `market_source` runs on a self-entered
+/// address. None when the Client did not report a profile.
+pub(crate) fn custom_profile(source: Option<&serde_json::Value>) -> Option<bool> {
+    let source = source?;
+    let own = source["profile"].as_str().filter(|name| !name.is_empty());
+    let interfaces = source["interfaces"].as_object();
+    own.map(|name| name.ends_with(CUSTOM_PROFILE))
+        .into_iter()
+        .chain(
+            interfaces
+                .into_iter()
+                .flat_map(|apps| apps.values())
+                .filter_map(|app| custom_profile(Some(app))),
+        )
+        .reduce(|a, b| a || b)
+}
+
+/// What everyone sees of a self-entered source instead of the seller's words.
+pub(crate) fn custom_source() -> PublicProviderIdentity {
+    PublicProviderIdentity {
+        family_id: Some(CUSTOM_FAMILY.into()),
+        display_name: "Custom source".into(),
+        icon: Some(CUSTOM_SOURCE.into()),
+        ..neutral(CUSTOM_SOURCE)
+    }
+}
+
 pub(crate) fn valid(identity: &ProviderIdentity) -> bool {
     identity.schema_version == 1
         && !identity.display_name.trim().is_empty()
@@ -223,6 +273,61 @@ mod tests {
 
     fn fixtures() -> Vec<Value> {
         serde_json::from_str(include_str!("../assets/provider-identity-fixtures.json")).unwrap()
+    }
+
+    #[test]
+    fn a_custom_source_is_told_by_its_identity_or_its_profile() {
+        let bindings: BTreeMap<String, String> =
+            serde_json::from_value(serde_json::json!({"codex":"p","claude":"q"})).unwrap();
+        let apps = |codex: &str, claude: &str| -> ShareAppProviders {
+            let one = |app: &str, id: &str, category: &str| {
+                serde_json::json!([{"id":id,"app":app,"name":id,"providerIdentity":{"schemaVersion":1,
+                    "familyId":format!("family.{category}"),"category":category,"displayName":"x","catalogVersion":"1","revision":1}}])
+            };
+            serde_json::from_value(
+                serde_json::json!({"codex":one("codex","p",codex),"claude":one("claude","q",claude)}),
+            )
+            .unwrap()
+        };
+        let official = apps("openai", "anthropic");
+        let plain = Some(serde_json::json!({"profile":"codex.codex_oauth"}));
+        let inside = Some(serde_json::json!({"profile":"codex.codex_oauth",
+            "interfaces":{"claude":{"profile":"claude.custom_http"}}}));
+        let own = Some(serde_json::json!({"profile":"codex.custom_http",
+            "interfaces":{"claude":{"profile":"claude.claude_oauth"}}}));
+        for (apps, source, custom, profile) in [
+            (&official, None, false, None),
+            (&official, plain.as_ref(), false, Some(false)),
+            // The identity says official, the calls do not go there.
+            (&official, own.as_ref(), true, Some(true)),
+            (&official, inside.as_ref(), true, Some(true)),
+            // One of several Apps is enough, and so is the identity alone.
+            (&apps("openai", "custom"), None, true, None),
+            (
+                &apps("custom", "anthropic"),
+                plain.as_ref(),
+                true,
+                Some(false),
+            ),
+            (
+                &official,
+                Some(&serde_json::json!({"profile":""})),
+                false,
+                None,
+            ),
+            (&official, Some(&serde_json::json!("odd")), false, None),
+        ] {
+            assert_eq!(is_custom(&bindings, apps, source), custom, "{source:?}");
+            assert_eq!(custom_profile(source), profile, "{source:?}");
+        }
+        // Another Provider that no App uses does not count.
+        let unused = serde_json::from_value(serde_json::json!({"codex":"other"})).unwrap();
+        assert!(!is_custom(&unused, &apps("custom", "custom"), None));
+        assert!(!is_custom(
+            &BTreeMap::new(),
+            &ShareAppProviders::default(),
+            None
+        ));
     }
 
     #[test]

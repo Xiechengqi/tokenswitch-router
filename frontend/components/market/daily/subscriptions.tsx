@@ -744,7 +744,7 @@ function Claim({ s, day, close, done }: { s: Detail; day: number; close: () => v
   return (
     <Dialog
       title={w(`${clock.day(day * DAY)} 有什么问题？`, `What was wrong on ${clock.day(day * DAY)}?`)}
-      subtitle={`${planName(s)} · ${s.shareName ?? ""}`}
+      subtitle={`${planName(s, w)} · ${s.shareName ?? ""}`}
       close={close}
       footer={
         <>

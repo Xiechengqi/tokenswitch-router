@@ -18,9 +18,10 @@ import { PROVIDER_ACCESS_HREF } from "@/lib/dashboard-nav";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { modelName } from "@/components/market/token/model-groups";
 import { discountText as inputText, editDiscount, type DiscountDraft } from "@/components/market/token/pricing";
-import { Dialog, Empty, field, heading } from "@/components/market/token/common";
+import { Dialog, Empty, field, heading, useData, type Supply } from "@/components/market/token/common";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
+import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
 import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { offerShare } from "./share";
@@ -195,6 +196,10 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>(authed ? "me/candidates" : null, version, 60_000);
   const offers = useDaily<{ items: Offer[]; sellerRecord: SellerRecord; approvalRequired: boolean }>(authed ? "me/offers" : null, version, 20_000);
   const approval = offers.data?.approvalRequired ? t("marketAccess.approvalRequired") : "";
+  // The check of a self-entered address is asked for in the Token Market.
+  const custom = [...(shares.data?.items ?? []), ...(offers.data?.items ?? [])].some((item) => item.source?.custom);
+  const supply = useData<{ items: Supply[] }>(authed && custom ? "me/supply" : null, version, 60_000);
+  const reviews: SourceReviews = { rows: supply.data?.items, settled: !!supply.data || !!supply.error, reload: bump };
   const refresh = () => {
     bump();
     changed();
@@ -247,7 +252,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
           <p>{w("你还没有 Share。先在自己的 Client 上建一个，它会出现在这里。", "You have no Shares yet. Create one on your Client and it appears here.")}</p>
         </Empty>
       ) : shares.data && form ? (
-        <Create key={focus ?? ""} approval={approval} shares={free} policy={shares.data.policy} shop={shop} focus={focus} cancel={open.length ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
+        <Create key={focus ?? ""} reviews={reviews} approval={approval} shares={free} policy={shares.data.policy} shop={shop} focus={focus} cancel={open.length ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
       ) : null}
       {approval && visible.length > 0 && (
         <p className={sub}>
@@ -269,7 +274,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
                 <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售另一个 Share", "Sell another Share")}</Button>
               ) : null}
             </div>
-            {list.map((offer) => <Listing key={offer.id} offer={offer} focused={offer === target} buyer={offer === target ? buyer : undefined} showSellLink={offer === firstEarned} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
+            {list.map((offer) => <Listing key={offer.id} reviews={reviews} offer={offer} focused={offer === target} buyer={offer === target ? buyer : undefined} showSellLink={offer === firstEarned} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
           </section>
         ) : null,
       )}
@@ -284,7 +289,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   );
 }
 
-function Create({ approval, shares, policy, shop, focus, cancel, done }: { approval: string; shares: Candidate[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
+function Create({ reviews, approval, shares, policy, shop, focus, cancel, done }: { reviews: SourceReviews; approval: string; shares: Candidate[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
   const [whole, setWhole] = React.useState(false);
@@ -297,7 +302,7 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
   const rate = useRate(50);
   const price = usePrice(null);
   const set = whole ? price.rate : rate.rate;
-  const rents = shop.filter((item) => item.whole && !item.own && item.burnMilli == null && planName(item) === planName(share)).map((item) => item.rateMilli);
+  const rents = shop.filter((item) => item.whole && !item.own && item.burnMilli == null && planName(item, w) === planName(share, w)).map((item) => item.rateMilli);
   const peers = peerRates(shop, share);
   const ending = endingHint(share.ending, useNow(), w, useClock().day);
   const [bps, setBps] = React.useState<number>();
@@ -346,7 +351,7 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
           <select id="daily-share" className={cn(field, "h-10 w-full pr-8")} value={share.shareId} onChange={(event) => { choose(event.target.value); setTerms({ ...terms, allowWebSearch: undefined }); }}>
             {shares.map((candidate) => (
               <option key={candidate.shareId} value={candidate.shareId}>
-                {planName(candidate)}（{candidate.shareName}）{blocked(candidate) ? w(" · 暂不能卖", " · not sellable") : ""}
+                {planName(candidate, w)}（{candidate.shareName}）{blocked(candidate) ? w(" · 暂不能卖", " · not sellable") : ""}
               </option>
             ))}
           </select>
@@ -364,6 +369,7 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
               {share.currentIssue ? <span className="text-amber-800"> {w("现在", "Right now: ")}{shareReason(share.currentIssue, w)}</span> : null}
             </p>
           )}
+          <SellerSource share={share} reviews={reviews} />
         </div>
         <SellerFixedModel model={share.fixedModel} />
         {whole ? (
@@ -426,8 +432,8 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
           <div className="grid gap-2">
             <h3 className="text-xs font-semibold text-slate-600">{w("租客看到的样子", "What a renter sees")}</h3>
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-300 px-4 py-3">
-              <Who offered={share} />
-              <Estimate rate={price.rate ?? 1} capacity={price.rate === null ? null : share.capacity} />
+              <Who offered={share}>{share.shareName}<SellerNamed source={share.source} /></Who>
+              <Estimate rate={price.rate ?? 1} capacity={price.rate === null || share.source ? null : share.capacity} />
               <p className="shrink-0 text-right tabular-nums">
                 <b className="block text-lg font-semibold text-slate-900">{full === null ? "—" : money(full)}</b>
                 <span className={sub}>{w("30 天", "30 days")}</span>
@@ -438,7 +444,7 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
           <div className="grid gap-2">
             <h3 className="text-xs font-semibold text-slate-600">{w(`买家选 $${seen}/天 时看到的价格`, `What a buyer of $${seen} a day sees`)}</h3>
             <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-slate-300 px-4 py-3">
-              <Who offered={share} tag={rate.rate === null ? null : <Discount rate={rate.rate} />} />
+              <Who offered={share} tag={rate.rate === null ? null : <Discount rate={rate.rate} />}>{share.shareName}<SellerNamed source={share.source} /></Who>
               <p className="shrink-0 text-right tabular-nums">
                 <b className="block text-lg font-semibold text-slate-900">{rate.rate === null ? "—" : money(cost(seen, rate.rate))}</b>
                 <span className={sub}>{w("30 天", "30 days")} · {w(`${parallel(seen, policy.maxParallel)} 个同时请求`, `${parallel(seen, policy.maxParallel)} at once`)}</span>
@@ -463,7 +469,7 @@ function Rents({ rents }: { rents: number[] }) {
   );
 }
 
-function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }: { offer: Offer; focused: boolean; buyer?: string; showSellLink: boolean; policy?: Policy; shop: Item[]; changed: () => void }) {
+function Listing({ reviews, offer, focused, buyer, showSellLink, policy, shop, changed }: { reviews: SourceReviews; offer: Offer; focused: boolean; buyer?: string; showSellLink: boolean; policy?: Policy; shop: Item[]; changed: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -580,6 +586,7 @@ function Listing({ offer, focused, buyer, showSellLink, policy, shop, changed }:
           </div>
         )}
       </header>
+      <SellerSource share={offer} reviews={reviews} />
       <LimitLine source={offer} context="seller" />
       {outage ? <Notice compact tone="danger" title={outage.title}>{outage.fix}</Notice> : null}
       {orderWaiting ? <Notice compact tone="warn" title={orderWaiting} /> : null}
@@ -761,7 +768,7 @@ function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: O
   return (
     <Dialog
       title={w("修改挂售", "Edit the listing")}
-      subtitle={`${planName(offer)} · ${offer.shareName ?? ""}`}
+      subtitle={`${planName(offer, w)} · ${offer.shareName ?? ""}`}
       close={close}
       footer={
         <>

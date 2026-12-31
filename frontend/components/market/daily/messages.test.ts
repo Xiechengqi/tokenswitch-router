@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, closeListingDescription, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -24,6 +24,23 @@ test("scheduled starts only wait during an outage in both languages", () => {
     assert.equal(currentQuota({ ...reserved, outageReason: "share_offline" }, false, w, String, DAY),
       w("等你恢复后开始", "Starts when you restore service"));
   }
+});
+
+test("one notice covers a self-entered address and the request privacy", () => {
+  const source = (expiresMs?: number) => ({
+    custom: true as const, name: "Newbie",
+    verification: expiresMs === undefined ? null : { models: ["gpt-6.1-terra"], explanation: "Checked by hand", expiresMs },
+  });
+  const notice = (w: Words, expiresMs?: number, trialUsd?: number) =>
+    customSourceNotice(source(expiresMs), "PRIVACY", 1_000, (ms) => `D${ms}`, w, trialUsd);
+  const unknown = "卖家自己填的接口地址，不是官方账号直连，本站无法确认背后是哪家。请求会经过卖家的设备，不要发送密码、密钥或保密资料。";
+  assert.equal(notice(zh), unknown);
+  assert.equal(notice(zh, undefined, 1), unknown + "建议先试用 $1。");
+  assert.match(notice(en, undefined, 1), /cannot tell who is behind it.*Try it with \$1 first\.$/);
+  assert.equal(notice(zh, 2_000, 1), "卖家自己填的接口地址，站长已核验（到 D2000）。PRIVACY");
+  assert.equal(notice(en, 2_000), "The seller entered this API address. The site owner has checked it (until D2000). PRIVACY");
+  // A check that has run out counts for nothing.
+  assert.equal(notice(zh, 1_000), unknown);
 });
 
 test("platform waits name the platform and both cancellation dialogs stay neutral in both languages", () => {
