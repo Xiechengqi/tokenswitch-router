@@ -11,6 +11,9 @@ import { ApiError } from "@/lib/api";
 import { listingBlocker, onlineMarketError, type OnlineListing } from "@/lib/online-client-market";
 import { onlineListingCatalogVisible, sortShopListings } from "./host-utils";
 import { ClientOfferAction, ClientReliability } from "./online-shop";
+import { rentalAccountState, type RentalAccount } from "@/lib/client-checkout";
+import { ApprovalTrial, RentalAccountQuestion } from "./rental-account";
+import { publicPages } from "@/lib/public-pages";
 
 test("an unreachable console shows a public explanation instead of Online and cannot be rented", () => {
   const down: OnlineListing = {
@@ -64,6 +67,62 @@ test("console messages distinguish buyers, sellers, tenants and first-time listi
 const ok = { state: "ok", checkedAt: 1_790_000_000 } as const;
 const blocked = { state: "blocked", checkedAt: 1_790_003_600 } as const;
 const unknown = { state: "unknown", checkedAt: null } as const;
+
+function renderAccount(value: RentalAccount | null, reach?: ClientAiReach, required = true, markets = { token: true, share: true }) {
+  const state = rentalAccountState({ account: value, ack: true, inCatalog: true, selfRental: false, reach });
+  return renderToStaticMarkup(<LocaleProvider>
+    <RentalAccountQuestion value={value} onChange={() => {}} disabled={false} required={required}
+      markets={markets} blocked={state.blocked?.key} onFilter={() => {}} />
+  </LocaleProvider>);
+}
+
+test("the catalog explains the prerequisites and the four checkout answers have the right next step", () => {
+  const page = publicPages["/client-market/"];
+  assert.match(page.description, /your chosen region.*your own Claude, ChatGPT.*API URL.*any computer/);
+  assert.match(page.zhDescription, /在你选的地区.*自己的 Claude、ChatGPT.*哪台电脑都能用的 API 地址/);
+  const blank = renderAccount(null);
+  assert.match(blank, /Which account will you add\?.*Claude plan.*ChatGPT plan.*API key or other.*None yet/);
+  assert.equal(blank.match(/type="radio"/g)?.length, 4);
+  assert.doesNotMatch(blank, /checked=""/);
+  assert.match(blank, /required="".*Choose one first/);
+  for (const account of ["claude", "openai", "other"] as const) {
+    const html = renderAccount(account, { claude: unknown, openai: unknown });
+    assert.equal(html.match(/checked=""/g)?.length, 1);
+    assert.match(html, /Account setup opens.*Add your account to get your API URL and key/);
+    assert.doesNotMatch(html, /Show machines|href="\/(token|share)-market/);
+  }
+  const none = renderAccount("none");
+  assert.match(none, /need an account to use this machine/);
+  assert.match(none, /href="\/token-market\/?".*Pay as you go on Token Market/);
+  assert.match(none, /href="\/share-market\/?".*Pay monthly on Share Market/);
+  assert.doesNotMatch(renderAccount("none", undefined, true, { token: false, share: true }), /token-market/);
+  assert.doesNotMatch(renderAccount("none", undefined, true, { token: true, share: false }), /share-market/);
+  assert.equal(messages["zh-CN"]["clientMarket.checkout.account"], "准备放哪个账号？");
+  assert.equal(messages["zh-CN"]["workspace.noAccount"], "没有账号，租来也用不了。");
+});
+
+test("the account warning is specific, and an application can skip the question", () => {
+  const reach = { claude: blocked, openai: blocked };
+  assert.match(renderAccount("claude", reach), /reach Claude right now.*Show machines that can connect/);
+  assert.match(renderAccount("openai", reach), /reach ChatGPT right now.*Show machines that can connect/);
+  assert.doesNotMatch(renderAccount("other", reach), /Show machines/);
+  assert.doesNotMatch(renderAccount("openai", { claude: blocked, openai: unknown }), /Show machines/);
+  const application = renderAccount(null, reach, false);
+  assert.match(application, /Which account will you add/);
+  assert.doesNotMatch(application, /required=""|Choose one first/);
+  assert.match(renderAccount("openai", reach, false), /reach ChatGPT right now/);
+});
+
+test("approval mentions only a known free trial on a paid offer", () => {
+  const listing = { cyclePriceMinor: 500, trialHours: 12, rentalRecord: { everRented: false } } as OnlineListing;
+  const trial = (patch: Partial<OnlineListing>) => renderToStaticMarkup(<LocaleProvider>
+    <ApprovalTrial listing={{ ...listing, ...patch }} />
+  </LocaleProvider>);
+  assert.match(trial({}), /Once approved, you can try it free for 12 hr\./);
+  for (const patch of [{ trialHours: 0 }, { trialHours: undefined }, { cyclePriceMinor: 0 }, { owned: true }, { rentalRecord: undefined }]) {
+    assert.equal(trial(patch), "");
+  }
+});
 
 function renderReach(reach?: ClientAiReach, mode?: React.ComponentProps<typeof ClientAiReachStatus>["mode"]) {
   return renderToStaticMarkup(<LocaleProvider><ClientAiReachStatus reach={reach} mode={mode} /></LocaleProvider>);
