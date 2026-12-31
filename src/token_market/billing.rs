@@ -180,7 +180,7 @@ pub(super) fn begin_tx(c: &Connection, p: &Purchase<'_>, now: i64) -> Result<Str
             required_search: false,
         },
     )?;
-    begin_with_ceiling_tx(c, p, now, None, &funding)
+    begin_with_ceiling_tx(c, p, now, None, &funding, None, None)
 }
 pub(super) fn begin_with_ceiling_tx(
     c: &Connection,
@@ -188,6 +188,8 @@ pub(super) fn begin_with_ceiling_tx(
     now: i64,
     initial_cap: Option<i64>,
     funding: &trial::Funding,
+    tag: Option<&str>,
+    tool: Option<crate::agent_detect::AgentKey>,
 ) -> Result<String> {
     let cap = if p.key == "web" {
         None
@@ -231,9 +233,11 @@ pub(super) fn begin_with_ceiling_tx(
         )?
     };
     c.execute("INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,
-        input_estimate,input_cap,output_cap,reserve_units,status,max_coefficient_ppm,api,trial_value_units) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'active',?15,?16,?17)",
+        input_estimate,input_cap,output_cap,reserve_units,status,max_coefficient_ppm,api,trial_value_units,session)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'active',?15,?16,?17,coalesce(?18,'d'||(?9/86400000)||':'||?3))",
         params![id,p.buyer,p.key,p.idem,p.hash,p.model,encode(p.terms)?,hold,now,p.deadline,
-            p.bounds.input_estimate,p.bounds.input_cap,p.bounds.output_cap,reserve(p.terms, &p.bounds)?,cap,p.api.id(),trial.then_some(0)])?;
+            p.bounds.input_estimate,p.bounds.input_cap,p.bounds.output_cap,reserve(p.terms, &p.bounds)?,cap,p.api.id(),trial.then_some(0),tag])?;
+    conversations::start(c, &id, tool);
     Ok(id)
 }
 
@@ -608,6 +612,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
     if changed != 1 {
         return Err(AppError::Conflict("order changed during settlement".into()));
     }
+    conversations::settle(c, id);
     if trial {
         queue::QUEUE.trial_released(&buyer);
     }
@@ -871,6 +876,10 @@ pub(super) fn post_payout_tx(
         _ => return Err(AppError::Conflict("invalid or final payout state".into())),
     }
     c.execute("UPDATE token_market_orders SET payout=?2,paid_out_ms=CASE WHEN ?2 IN ('credited','refunded') THEN ?3 END WHERE id=?1",params![id,action,now])?;
+    // A hold, its release and a seller credit all leave buyer gross unchanged.
+    if action == "refunded" {
+        conversations::refund(c, id);
+    }
     audit(
         c,
         actor,

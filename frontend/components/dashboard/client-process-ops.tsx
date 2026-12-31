@@ -11,7 +11,7 @@
 import { TextArea, toast } from "@heroui/react";
 import { Power, RotateCw } from "lucide-react";
 import * as React from "react";
-import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { ConfirmAlertDialog } from "@/components/common/lazy-confirm-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, getClientRestartStatus, restartClientInstallation, shutdownClientInstallation } from "@/lib/api";
 import type { DashboardClient, DashboardClientProcessOperation } from "@/lib/types";
@@ -147,7 +147,7 @@ export function useClientRestart(client: DashboardClient, allowed: boolean) {
     ? t("dashboard.clientRestarting")
     : state.phase === "failed" ? t("dashboard.clientRestartFailedButton") : t("dashboard.clientRestart");
 
-  const dialog = (
+  const dialog = confirmOpen && (
     <ConfirmAlertDialog
       open={confirmOpen}
       title={t("dashboard.clientRestartConfirmTitle")}
@@ -219,7 +219,7 @@ export function useClientShutdown(client: DashboardClient, allowed: boolean) {
   }
 
   const command = "tokenswitch-client resume";
-  const dialog = (
+  const dialog = confirmOpen && (
     <ConfirmAlertDialog
       open={confirmOpen}
       title={t("dashboard.clientShutdownConfirmTitle")}

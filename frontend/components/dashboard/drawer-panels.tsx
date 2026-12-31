@@ -459,11 +459,7 @@ export function ShareStatusCell({
   );
 }
 
-export function clientOwnerEmail(client?: DashboardClient | null) {
-  return (
-    client?.clientTunnel?.ownerEmail || client?.installation.ownerEmail || "-"
-  );
-}
+export { clientOwnerEmail } from "./share-dashboard-utils";
 
 export function clientRegionLabel(client?: DashboardClient | null) {
   return client?.installation.countryCode || client?.installation.region || "-";

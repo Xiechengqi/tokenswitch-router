@@ -52,6 +52,7 @@ import { rentalTermText } from "./share-rental-detail";
 import { needsRentalAttention } from "./subscription-utils";
 import { scrollToRentalHistory } from "@/lib/rental-navigation";
 import { ClientShareRecoveryCards, useCatalogRentals } from "../client-share-market";
+import { preloadOnIntent } from "@/components/common/lazy-module";
 import { CatalogRefreshButton } from "../market-refresh-button";
 import { DashboardDataProvider, useDashboardData } from "../dashboard-data";
 import { ShareCard } from "../share-card";
@@ -691,7 +692,7 @@ function RentedShares({ families, query, ids: fallbackIds, model, recent, onChan
           onConnect={item => setConnectId(item.shareId)}
           rentalFooter={lease && <div data-no-row-drawer className="grid min-w-0 gap-2.5 border-t border-slate-200 pt-2.5">
             <MaintenanceLine plan={lease.maintenance} />
-            <RentalQuotaPanel shareId={share.shareId} lease={lease} onManage={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })} />
+            <RentalQuotaPanel shareId={share.shareId} lease={lease} preloadManage={rentals.preload} onManage={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })} />
             <div className="flex min-w-0 items-center justify-between gap-2">
               <div className="grid min-w-0 gap-0.5 text-[11px] leading-4 text-slate-600">
                 <span className="text-xs font-semibold tabular-nums text-slate-900">{rentalPrice(lease, locale, t)}</span>
@@ -699,7 +700,7 @@ function RentedShares({ families, query, ids: fallbackIds, model, recent, onChan
                   ? <span className="font-medium text-amber-800">{t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>
                   : <span>{rentalTermText(lease, locale, t)}</span>}
               </div>
-              <Button size="sm" variant="outline" className="h-9 shrink-0" onPress={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })}>
+              <Button size="sm" variant="outline" className="h-9 shrink-0" {...preloadOnIntent(rentals.preload)} onPress={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })}>
                 <Settings2 className="size-3.5" aria-hidden />{t("onboard.manage")}
               </Button>
             </div>
@@ -712,7 +713,7 @@ function RentedShares({ families, query, ids: fallbackIds, model, recent, onChan
         <div key={lease.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-input p-3 text-sm">
           <MaintenanceLine plan={lease.maintenance} />
           <span className="min-w-0 flex-1 break-all">{lease.subdomain || lease.shareId} · {t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>
-          <Button size="sm" variant="outline" onPress={() => rentals.open({ shareId: lease.shareId, subscriptionId: lease.id })}>{t("onboard.manage")}</Button>
+          <Button size="sm" variant="outline" {...preloadOnIntent(rentals.preload)} onPress={() => rentals.open({ shareId: lease.shareId, subscriptionId: lease.id })}>{t("onboard.manage")}</Button>
         </div>)}
       <ClientShareRecoveryCards rentalsOnly knownShareIds={rented.map(share => share.shareId)} />
     </>}

@@ -272,6 +272,8 @@ Router 默认邮箱验证码登录，可选密码登录。`store::password_auth`
 
 见 [协议文档](protocol.md) 第 5 节。要点:仅一次性密码认证、用户名必须为 UUID、无 shell / exec / sftp、只放行 `tcpip_forward`。
 
+每份 SSH 凭据只能登录一次。Client 控制台或 Share 通道登录后若在激活前断开，在凭据仍有效时用同一 `rotationId` 和相同的通道信息再次申领，Router 会换发新凭据。
+
 ### 分层限流
 
 | 层 | 结构 | 存储 |

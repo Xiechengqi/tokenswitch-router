@@ -26,7 +26,8 @@ import {
 } from "@/components/dashboard/share-market/market-utils";
 import type { MessageKey } from "@/lib/i18n";
 import type { ShareMarketRentQuote } from "@/lib/types";
-import { valueReadinessActor } from "@/lib/use-value-quota-readiness";
+import { useQuotaActor, valueReadinessActor } from "@/lib/use-value-quota-readiness";
+export { useQuotaActor } from "@/lib/use-value-quota-readiness";
 
 /** USD requests per buyer never run more than this many at once. */
 export const USD_SEAT_PARALLEL_CAP = 4;
@@ -43,18 +44,6 @@ function loadReadiness(shareId: string, actor: string, force: boolean) {
   if (readinessCache.size >= 64) readinessCache.clear();
   readinessCache.set(key, { at: Date.now(), promise });
   return promise;
-}
-
-/** Isolate quota reads and stale responses across logout/login and tabs. */
-export function useQuotaActor() {
-  const [actor, setActor] = React.useState(valueReadinessActor);
-  React.useEffect(() => {
-    const update = () => setActor(valueReadinessActor());
-    window.addEventListener("router-auth-changed", update);
-    window.addEventListener("storage", update);
-    return () => { window.removeEventListener("router-auth-changed", update); window.removeEventListener("storage", update); };
-  }, []);
-  return actor;
 }
 
 export type MarketValueReadinessState = {

@@ -1,5 +1,7 @@
 "use client";
 
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { preloadTermination } from "@/components/dashboard/client-market/lazy-dialogs";
 import { Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { ClientTerminationHostSummary } from "@/lib/client-termination";
@@ -35,6 +37,7 @@ export function ClientTerminationHostAction({
         variant="danger"
         className="min-h-11 shrink-0 whitespace-nowrap px-2 text-xs focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2"
         aria-describedby={describedBy}
+        {...preloadOnIntent(preloadTermination)}
         onPress={() => onOpen(summary.terminationId)}
       >
         {t(

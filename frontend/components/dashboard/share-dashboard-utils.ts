@@ -15,6 +15,7 @@ import type {
   ShareRequestLog,
   ShareUpstreamProvider,
   ShareUpstreamQuotaTierHint,
+  ShareEditView,
   ShareView,
 } from "@/lib/types";
 import { compactTokens, formatDateTime } from "@/lib/utils";
@@ -518,6 +519,22 @@ export function formatClientAppVersion(version?: string) {
     return embeddedCommit[1].toLowerCase().slice(0, 7);
   }
   return normalized;
+}
+
+export function shareEditPendingLabel(edit: ShareEditView, t: TFn) {
+  if (edit.patch.managedGrant?.action === "upsert") {
+    return t("dashboard.shareMarketGrantPending");
+  }
+  if (edit.patch.managedGrant?.action === "revoke") {
+    return t("dashboard.shareMarketRevokePending");
+  }
+  return t("dashboard.pendingApply");
+}
+
+export function clientOwnerEmail(client?: DashboardClient | null) {
+  return (
+    client?.clientTunnel?.ownerEmail || client?.installation.ownerEmail || "-"
+  );
 }
 
 export function clientPlatformLabel(client: DashboardClient) {

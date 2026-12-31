@@ -14,6 +14,7 @@ mod long_answers;
 mod model_lists;
 mod no_model;
 mod no_response;
+mod ordinary_queue;
 mod overloaded;
 mod own_limit;
 pub(crate) mod quota;
@@ -70,6 +71,7 @@ pub(crate) struct QueueFixture {
     route_id: String,
     hits: Vec<Arc<AtomicUsize>>,
     primary_status: Arc<std::sync::atomic::AtomicU16>,
+    signed_attempts: Arc<StdMutex<Vec<HeaderMap>>>,
     primary_headers_gate: Arc<tokio::sync::RwLock<()>>,
     backup_headers_gate: Arc<tokio::sync::RwLock<()>>,
     waiting: Arc<tokio::sync::Semaphore>,
@@ -180,6 +182,7 @@ impl QueueFixture {
         let mut hits = Vec::new();
         let mut servers = Vec::new();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let signed_attempts = Arc::new(StdMutex::new(Vec::new()));
         let primary_status = Arc::new(std::sync::atomic::AtomicU16::new(statuses[0].as_u16()));
         let primary_headers_gate = Arc::new(tokio::sync::RwLock::new(()));
         let backup_headers_gate = Arc::new(tokio::sync::RwLock::new(()));
@@ -206,7 +209,11 @@ impl QueueFixture {
             let primary_body = primary_body.clone();
             let backup_body = backup.1.clone();
             let seen = seen.clone();
+            let signed_attempts = signed_attempts.clone();
             let upstream = axum::Router::new().fallback(any(move |req: Request| {
+                if headers.get("x-tokenswitch-error-code").is_some_and(|code| code == "tokenswitch_share_concurrency_limit_exceeded") {
+                    signed_attempts.lock().unwrap().push(req.headers().clone());
+                }
                 let count = count.clone();
                 let seen = seen.clone();
                 let primary_status = primary_status.clone();
@@ -352,6 +359,7 @@ impl QueueFixture {
             route_id: profile.routes[0].id.clone(),
             hits,
             primary_status,
+            signed_attempts,
             primary_headers_gate,
             backup_headers_gate,
             waiting,

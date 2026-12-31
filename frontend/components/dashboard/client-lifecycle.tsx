@@ -150,14 +150,12 @@ function LocalUninstallCommand({ t }: { t: Translate }) {
   </div>;
 }
 
-export function ReservedClientAddresses() {
+export function ReservedAddressesDialog({ setOpen }: { setOpen: (open: boolean) => void }) {
   const { t } = useLocaleText();
-  const [open, setOpen] = React.useState(false);
   const [items, setItems] = React.useState<Awaited<ReturnType<typeof reservedClients>>["items"]>();
   const [target, setTarget] = React.useState<string>();
   const [error, setError] = React.useState("");
   React.useEffect(() => {
-    if (!open) return;
     const controller = new AbortController();
     setItems(undefined);
     setError("");
@@ -165,10 +163,9 @@ export function ReservedClientAddresses() {
       if (!controller.signal.aborted) setItems(res.items);
     }).catch(e => { if (!controller.signal.aborted) setError(failureMessage(t, e)); });
     return () => controller.abort();
-  }, [open, t]);
+  }, [t]);
   return <>
-    <Button size="sm" variant="outline" className="shrink-0 text-xs" onPress={() => setOpen(true)}>{t("lifecycle.reserved")}</Button>
-    <Modal.Backdrop isOpen={open} onOpenChange={setOpen}>
+    <Modal.Backdrop isOpen onOpenChange={setOpen}>
       <Modal.Container><Modal.Dialog>
         <Modal.CloseTrigger />
         <Modal.Header><Modal.Heading>{t("lifecycle.reserved")}</Modal.Heading></Modal.Header>

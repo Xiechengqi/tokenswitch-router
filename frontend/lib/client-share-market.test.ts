@@ -61,13 +61,14 @@ test("seat actions distinguish occupancy and gate approval on the same service p
 test("homepage batches cards and missing rental contexts stay in the market", () => {
   const source=(file:string)=>readFileSync(new URL(file,import.meta.url),"utf8");
   const provider=source("../components/dashboard/client-share-market.tsx");
-  assert.match(provider,/useShareSeatCheckout\(/);
-  assert.match(provider,/useShareMarketRentalActions\(/);
-  assert.match(provider,/ShareRentalDetail .*subscription=\{sub\}/);
+  const dialogs=source("../components/dashboard/client-share-dialogs.tsx");
+  assert.match(dialogs,/useShareSeatCheckout\(/);
+  assert.match(dialogs,/useShareMarketRentalActions\(/);
+  assert.match(dialogs,/ShareRentalDetail .*subscription=\{sub\}/);
   assert.match(provider,/requested.slice\(i \* 100, \(i \+ 1\) \* 100\)/);
   assert.match(provider,/document.visibilityState !== "hidden"/);
   assert.match(provider,/key=\{`\$\{userId\}:\$\{actor\}`\}/);
-  assert.match(provider,/!ownLive && !detailError && \["login", "rent", "approval"\]/);
+  assert.match(dialogs,/!ownLive && !detailError && \["login", "rent", "approval"\]/);
   assert.match(provider,/event.stopPropagation\(\)/);
   assert.doesNotMatch(source("../components/dashboard/client-board.tsx"), /ClientShareRecoveryCards/);
   assert.match(source("../components/dashboard/share-market/buyer-catalog.tsx"), /ClientShareRecoveryCards rentalsOnly/);

@@ -11,6 +11,25 @@ pub(crate) struct Grant {
     pub limit: usize,
 }
 
+pub(crate) enum Admission {
+    Immediate,
+    Ordinary,
+    Daily(Grant),
+}
+
+// A single daily buyer or a trial has no shared grant. Keep their original
+// admission without another ACL read or treating them as an ordinary caller.
+pub(crate) fn admission(grants: &BTreeMap<String, ShareUserGrant>, email: &str) -> Admission {
+    if grants
+        .get(email)
+        .is_some_and(|g| g.policy.daily_quota && g.manager == ShareGrantManager::RouterShareMarket)
+    {
+        shared_grant(grants, email).map_or(Admission::Immediate, Admission::Daily)
+    } else {
+        Admission::Ordinary
+    }
+}
+
 fn paid(g: &ShareUserGrant) -> bool {
     g.active
         && g.role == "shareto"

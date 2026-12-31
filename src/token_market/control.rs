@@ -65,6 +65,10 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/token-market/me/try", post(experience))
         .route("/v1/token-market/me/intents/:action", post(intent))
         .route("/v1/token-market/me/orders", get(orders))
+        .route(
+            "/v1/token-market/me/conversations",
+            get(buyer_conversations),
+        )
         .route("/v1/token-market/me/orders/:id/cancel", post(cancel))
         .route("/v1/token-market/me/orders/:id/dispute", post(dispute))
         .route("/v1/token-market/me/earnings", get(earnings))
@@ -116,7 +120,11 @@ pub(super) async fn reader(state: &ServerState, h: &HeaderMap, admin: bool) -> R
     state.store.check_non_market_email(&s.email)?;
     Ok(s)
 }
-fn list(c: &Connection, sql: &str, values: impl crate::db::Params) -> Result<Vec<Value>> {
+pub(super) fn list(
+    c: &Connection,
+    sql: &str,
+    values: impl crate::db::Params,
+) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(sql)?;
     let rows = stmt
         .query_map(values, |r| r.get::<_, String>(0))?
@@ -897,6 +905,8 @@ async fn dispute(
 #[serde(rename_all = "camelCase")]
 struct Filter {
     id: Option<String>,
+    session: Option<String>,
+    before: Option<String>,
     model: Option<String>,
     seller: Option<String>,
     status: Option<String>,
@@ -916,6 +926,23 @@ struct Filter {
     cursor_id: Option<String>,
     offset: Option<i64>,
     summary_only: Option<bool>,
+}
+async fn buyer_conversations(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Query(f): Query<Filter>,
+) -> Result<Json<Value>> {
+    let u = reader(&s, &h, false).await?;
+    let c = s.store.conn.lock().await;
+    auth::require_live_session_tx(&c, &u, &time(now())?)?;
+    conversations::list_tx(
+        &c,
+        &u.user_id,
+        f.model.as_deref(),
+        f.key.as_deref(),
+        f.before.as_deref(),
+    )
+    .map(Json)
 }
 async fn orders(
     State(s): State<ServerState>,
@@ -1088,47 +1115,13 @@ pub(super) fn inspect_ledger(
     )
 }
 
-fn ledger_tx(
-    c: &Connection,
-    uid: &str,
-    f: Filter,
-    role: &str,
-    now: DateTime<Utc>,
-) -> Result<Value> {
-    let admin = role == "admin";
-    let reviewing = admin && f.review == Some(true);
-    let category = if reviewing {
-        f.review_kind.as_deref().unwrap_or("all")
-    } else {
-        "all"
-    };
-    if !matches!(
-        category,
-        "all" | "claim" | "waiting" | "frozen" | "blocked" | "evidence" | "finance" | "resolved"
-    ) || (reviewing && f.cursor_ms.is_some() != f.cursor_id.is_some())
-    {
-        return Err(invalid("invalid review category or cursor"));
-    }
-    let day = now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis();
-    let month = now
-        .date_naive()
-        .with_day(1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis();
+pub(super) fn order_sql(role: &str, review: Option<&str>, by_session: bool) -> String {
     let scope = match role {
         "buyer" => "o.buyer=?1",
         "seller" => "o.seller=?1",
         _ => "?1 IS NOT NULL",
     };
-    let scope = if reviewing {
+    let scope = if let Some(category) = review {
         match category {
             "waiting" => "?1 IS NOT NULL AND o.id IN (SELECT id FROM waiting)",
             "resolved" => scope,
@@ -1167,7 +1160,15 @@ fn ledger_tx(
            'lowestCost',(SELECT decision_json->>'lowestCost' FROM token_market_attempts WHERE id=o.attempt_id),
            'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
     };
-    let query=format!("{REVIEW_QUEUE}, people(id) AS (
+    let (session, ordering) = if by_session {
+        ("o.session=?19", "o.started_ms DESC,o.id")
+    } else {
+        (
+            "?19 IS NULL",
+            "CASE WHEN ?12 THEN coalesce(o.unlock_ms,o.started_ms) ELSE -o.started_ms END,o.id",
+        )
+    };
+    format!("{REVIEW_QUEUE}, people(id) AS (
         SELECT id FROM users WHERE id=?17 OR (length(?17)>2 AND instr(email_normalized,lower(?17))>0)
         UNION SELECT ?17 WHERE ?17 IS NOT NULL)
       SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
@@ -1181,7 +1182,7 @@ fn ledger_tx(
       'evidence',(SELECT json(decision_json) FROM token_market_contracts WHERE order_id=o.id),
       'evidenceDueMs',(SELECT due_ms FROM token_market_contracts WHERE order_id=o.id),
       'attempts',(SELECT count(*) FROM token_market_attempts a WHERE a.order_id=o.id){buyer_prices}{projection})
-      FROM token_market_orders o WHERE {scope} AND (?2 IS NULL OR o.id=?2) AND (?3 IS NULL OR o.model=?3) AND (?4 IS NULL OR o.seller=?4)
+      FROM token_market_orders o WHERE {scope} AND {session} AND (?2 IS NULL OR o.id=?2) AND (?3 IS NULL OR o.model=?3) AND (?4 IS NULL OR o.seller=?4)
       AND (?5 IS NULL OR o.status=?5 OR o.payout=?5) AND (?6 IS NULL OR o.reason=?6 OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id AND a.result=?6))
       AND (NOT ?7 OR o.due_units>o.paid_units) AND (NOT ?8 OR (o.settlement_seq IS NOT NULL AND (NOT EXISTS(SELECT 1 FROM token_market_verified_orders v WHERE v.id=o.id) OR EXISTS(SELECT 1 FROM token_market_reviews WHERE order_id=o.id AND valid=0) OR
          EXISTS(SELECT 1 FROM market_finance_reconciliation_cases x WHERE x.code='token_order_mismatch' AND x.object_id=o.id AND x.status='open'))))
@@ -1204,7 +1205,49 @@ fn ledger_tx(
           AND o.id NOT IN (SELECT id FROM queue)
        ELSE o.id IN (SELECT id FROM queue) END)
       AND (?13 IS NULL OR (coalesce(o.unlock_ms,o.started_ms),o.id)>(?13,?14))
-      ORDER BY CASE WHEN ?12 THEN coalesce(o.unlock_ms,o.started_ms) ELSE -o.started_ms END,o.id LIMIT 51 OFFSET ?9");
+      ORDER BY {ordering} LIMIT 51 OFFSET ?9")
+}
+
+fn ledger_tx(
+    c: &Connection,
+    uid: &str,
+    f: Filter,
+    role: &str,
+    now: DateTime<Utc>,
+) -> Result<Value> {
+    let admin = role == "admin";
+    let reviewing = admin && f.review == Some(true);
+    let category = if reviewing {
+        f.review_kind.as_deref().unwrap_or("all")
+    } else {
+        "all"
+    };
+    if !matches!(
+        category,
+        "all" | "claim" | "waiting" | "frozen" | "blocked" | "evidence" | "finance" | "resolved"
+    ) || (reviewing && f.cursor_ms.is_some() != f.cursor_id.is_some())
+    {
+        return Err(invalid("invalid review category or cursor"));
+    }
+    let day = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let month = now
+        .date_naive()
+        .with_day(1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let session = f
+        .session
+        .as_deref()
+        .filter(|s| role == "buyer" && !s.is_empty());
+    let query = order_sql(role, reviewing.then_some(category), session.is_some());
     let search = f.q.filter(|q| admin && !q.is_empty());
     let codes = search.as_deref().map_or_else(Vec::new, |q| {
         f.codes
@@ -1245,7 +1288,8 @@ fn ledger_tx(
                 category,
                 now.timestamp_millis(),
                 search,
-                json!(codes).to_string()
+                json!(codes).to_string(),
+                session
             ],
         )?
     };
@@ -1298,6 +1342,9 @@ fn ledger_tx(
     let mut data =
         json!({"items":rows,"hasMore":more,"summary":summary,"daily":daily,"day":day/86400000});
     if role == "buyer" {
+        if let Some(id) = session {
+            data["conversation"] = conversations::one_tx(c, uid, id)?;
+        }
         data["claimSlots"] = json!(slots);
         data["wallet"] = json!(crate::market_wallet::wallet_snapshot_tx(c, uid)?)
     }

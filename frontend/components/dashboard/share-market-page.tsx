@@ -4,13 +4,18 @@ import { Alert } from "@heroui/react";
 import { useSearchParams } from "next/navigation";
 import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { lazyModule } from "@/components/common/lazy-module";
 import { PageSkeleton } from "@/components/common/page-skeleton";
-import { ShareMarketWorkspace } from "@/components/dashboard/share-market/share-market-workspace";
 import { useDaily, useWords } from "@/components/market/daily/common";
 import type { Catalog } from "@/components/market/daily/model";
 import { isSeatLink } from "@/components/market/daily/route";
 import { DailyMarket } from "@/components/market/daily/workspace";
 import { useLoginContextKey } from "@/lib/use-login-context";
+
+const [ShareMarketWorkspace] = lazyModule<object>(
+  async () => (await import("./share-market/share-market-workspace")).ShareMarketWorkspace,
+  { fallback: <PageSkeleton />, regions: ["market", "share-market", "clients", "client-market", "account", "providers", "other"] },
+);
 
 /** Daily quota once it is on sale, seats until then and for whoever still has
  * one. An administrator reaches the new pages before the switch is on. */

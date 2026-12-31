@@ -32,7 +32,7 @@ test("an older Router without the record hides the row, and only frequent reclai
   assert.match(shop, /listing\.rentalRecord\.frequentReclaims \? "text-amber-800" : "text-foreground"/);
   // The offer card shows it; the seller's own card and the drawer's connection facts do not.
   assert.equal(shop.match(/<ClientReliability listing=\{listing\} offer \/>/g)?.length, 1);
-  assert.match(source("./shop-catalog.tsx"), /<ClientReliability listing=\{listing\} inline \/>/);
+  assert.match(source("./client-detail-drawer.tsx"), /<ClientReliability listing=\{listing\} inline \/>/);
   const block = source("./seller-record-block.tsx");
   assert.match(block, /if \(!record\) return null;/);
   assert.match(block, /if \(!record\?\.everRented\) return null;/);

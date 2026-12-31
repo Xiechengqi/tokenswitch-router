@@ -616,6 +616,11 @@ export function suggestedDailyUsd(s: Pick<Subscription, "currentDailyUsd" | "exp
   return Math.max(s.currentDailyUsd, Math.floor(wanted / STEP) * STEP);
 }
 
+/** Even a resolved latest claim can have older claims still waiting for a reply. */
+export function subscriptionDetailPath(s: Pick<Subscription, "id" | "latestClaim">, expanded: boolean) {
+  return expanded || s.latestClaim ? "me/subscriptions/" + s.id : null;
+}
+
 export const fitKey = (s: Pick<Subscription, "id" | "periodSeq">) => `share-daily-fit:${s.id}:${s.periodSeq}`;
 
 export function cardFit(s: Subscription, quota: DailyQuotaState) {

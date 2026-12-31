@@ -341,6 +341,20 @@ curl -iN "$MARKET_BASE/responses" \
 
 推理入口产生的错误保留顶层 `message` 和原有的 `code`、`details`、`errorId` 字段，另按请求协议提供 `error.message`。OpenAI 和 Messages 使用 `error.type`，Messages 还带顶层 `type: "error"`。Gemini 使用数字 `error.code` 和 `error.status`。密钥错误头和稳定代码见[协议第 9.3 节](protocol.md#93-错误host-隔离与-cors)。
 
+### 我的用量
+
+「用量记录」默认按对话显示，浏览器会为每个账号记住选择。打开订单链接、输入订单 ID 或筛选状态会切到「按请求」。选一行查看这次对话的请求和订单详情，点「返回」或用浏览器后退可回到刚才那一行。直达地址为 `/token-market/?view=usage&conversation=代号`。
+
+对话按最后一次请求的当地日期分组，起止时间取最早和最晚的请求开始时间。没有对话编号的请求和升级前的订单列在「零散请求」，每把 Key 每个 UTC 日一组。跨日对话的实付包括所有日期，概览里的今日和本月仍按 UTC 结算日计算。
+
+- 登录买家用 `GET /v1/token-market/me/conversations` 查自己的对话。按 `lastMs` 和 `id` 降序，每页 50 条。返回 `items`、`hasMore`。下一页的 `before` 取末行的 `lastMs-id`，整个值按查询参数编码。
+- 每行含 `id`、`keyIds`、`models`、`tool`、`firstMs`、`lastMs`、`requests`、`failed`、`tokens`、`paidUnits` 和 `active`。金额用整数字符串。试用计请求，实付为零。失败只计 `failed` 状态，进行中含等待用量核验的订单。Token 和请求行一样合计各项用量，含取消时记录的用量。
+- `model`、`key` 筛选至少有一次匹配请求的对话。两个条件一起选时须同一请求匹配，金额和次数仍是整次对话的合计。用 `GET /v1/token-market/me/orders?session=代号` 看明细，筛选只影响请求列表，返回的 `conversation` 仍是整次合计。两个接口都按当前买家隔离。
+
+主库的 `token_market_orders.session` 复用按买家加盐的 24 位对话代号，缺失时写 `d<UTC 天数>:<key_id>`。不保存原始编号、对话内容或标题。工具名沿用请求头识别结果，仅用于显示。识别关闭、没有匹配或工具冲突时留空。站长链路记录的保留时间和会话统计不变。
+
+`token_market_conversations` 按买家、代号、Key 和模型累加，跟订单一起保留。建单记一次请求和一笔在途，结算或补结算时扣掉在途并记用量和实付。实付取实际扣款，退款扣回，争议冻结、解除和卖家入账都不改变实付。更新和订单在同一事务内，汇总写入失败只回滚到保存点并记日志。此时展示可能不全，可在只读副本上按 `token_market_conversation_orders` 核对，资金以订单和钱包凭证为准。
+
 ## 调度与失败
 
 ### 选择供给

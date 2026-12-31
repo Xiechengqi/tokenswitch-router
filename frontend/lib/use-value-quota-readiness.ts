@@ -7,6 +7,19 @@ export const valueReadinessActor = () => {
   const auth = readAuthState();
   return `${auth.email ?? ""}:${auth.loginEpoch ?? ""}:${!!auth.accessToken}`;
 };
+
+/** Isolate quota reads and stale responses across logout/login and tabs. */
+export function useQuotaActor() {
+  const [actor, setActor] = React.useState(valueReadinessActor);
+  React.useEffect(() => {
+    const update = () => setActor(valueReadinessActor());
+    window.addEventListener("router-auth-changed", update);
+    window.addEventListener("storage", update);
+    return () => { window.removeEventListener("router-auth-changed", update); window.removeEventListener("storage", update); };
+  }, []);
+  return actor;
+}
+
 const POLL_MS = 30_000;
 /**
  * Infrastructure readiness, separate from a policy preview. `enabled` checks

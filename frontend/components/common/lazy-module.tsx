@@ -7,6 +7,10 @@ import { loadCurrentRegions, type MessageRegion } from "@/lib/i18n";
 
 type Loader<P extends object> = () => Promise<React.ComponentType<P>>;
 
+export function preloadOnIntent(preload?: () => void) {
+  return { onPointerEnter: preload, onFocus: preload, onPointerDown: preload };
+}
+
 /** Small inline status used only while a user-opened lazy surface arrives. */
 function LazyModuleStatus() {
   const { t } = useLocaleText();
@@ -25,6 +29,8 @@ function LazyModuleStatus() {
 }
 
 type LazyOptions = {
+  /** A page can keep its skeleton in place until the module is ready. */
+  fallback?: React.ReactNode;
   /** Nobody asked for this surface (the bell, a reminder): show no status. */
   quiet?: boolean;
   /** Text the surface needs beyond its page's own, fetched along with it. */
@@ -36,7 +42,7 @@ type LazyOptions = {
  * bundle. A chunk the network dropped is fetched again by `chunk-recovery`, so
  * the import below just takes longer. `preload` is safe for hover or idle.
  */
-export function lazyModule<P extends object>(loader: Loader<P>, { quiet = false, regions = [] }: LazyOptions = {}) {
+export function lazyModule<P extends object>(loader: Loader<P>, { fallback, quiet = false, regions = [] }: LazyOptions = {}) {
   let component: React.ComponentType<P> | null = null;
   let pending: Promise<void> | null = null;
   const listeners = new Set<() => void>();
@@ -57,7 +63,7 @@ export function lazyModule<P extends object>(loader: Loader<P>, { quiet = false,
     const Loaded = React.useSyncExternalStore(subscribe, () => component, () => null);
     React.useEffect(load, []);
     if (Loaded) return <Loaded {...props} />;
-    return quiet ? null : <LazyModuleStatus />;
+    return quiet ? null : fallback ?? <LazyModuleStatus />;
   }
   return [LazyModule, load] as const;
 }
