@@ -116,6 +116,7 @@ try {
   await installFinancialBrowserIdentity(page);
   await page.goto(`${baseUrl}/account/security/`);
   await page.getByRole("link", { name: "Login", exact: true }).waitFor();
+  await page.locator("header").getByRole("button", { name: "Open chats", exact: true }).waitFor();
   assert.equal(await balance.count(), 0);
   assert.equal(walletCalls, 0);
   actor = "buyer";
@@ -195,8 +196,18 @@ try {
   available = "9223372036854775807";
   await changed("buyer");
   await balance.filter({ hasText: "$1,067,519,911,673." }).waitFor();
-  for (const width of [320, 375, 414, 768, 1024, 1280, 1536]) {
+  const chat = page.getByRole("button", { name: "打开聊天室", exact: true });
+  await page.getByRole("button", { name: /^通知中心，/ }).waitFor();
+  for (const width of [320, 375, 414, 768, 1024, 1280, 1360, 1536]) {
     await page.setViewportSize({ width, height: 900 });
+    assert.ok(await chat.evaluate(button => {
+      const header = button.closest("header");
+      const bell = header?.querySelector('button[aria-label^="通知中心，"]')?.getBoundingClientRect();
+      const tabs = header?.querySelector("nav")?.getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      return rect.width === 44 && rect.height === 44 && bell && rect.right <= bell.left
+        && (!tabs || rect.bottom <= tabs.top || tabs.right <= rect.left);
+    }), `${width}px chat fits before the bell`);
     const layout = await balance.evaluate((link) => {
       const header = link.closest("header");
       const rect = link.getBoundingClientRect();
@@ -216,7 +227,7 @@ try {
   await page.getByRole("button", { name: /^用户菜单/ }).focus();
   await page.keyboard.press("Shift+Tab");
   assert.ok(await balance.evaluate((link) => link === document.activeElement && getComputedStyle(link).outlineStyle !== "none"));
-  console.log("PASS long/precise balances at seven viewport widths and keyboard focus");
+  console.log("PASS chat and long balances at eight viewport widths and keyboard focus");
 
   // An aborted response belonging to the previous account must never overwrite the next account.
   holdNext = true;
@@ -245,6 +256,12 @@ try {
   await page.getByRole("navigation", { name: "控制台分区" }).getByRole("link", { name: "供应商", exact: true }).click();
   await page.waitForURL(`${baseUrl}/providers/`);
   await expectAmount("$10.00");
+  await chat.click();
+  const chats = page.getByRole("dialog", { name: "聊天室", exact: true });
+  await chats.waitFor();
+  await page.keyboard.press("Escape");
+  await chats.waitFor({ state: "hidden" });
+  assert.ok(await chat.evaluate(button => button === document.activeElement));
   assert.equal(await page.getByRole("complementary", { name: "平台钱包", exact: true }).count(), 0);
   const beforeSharedPoll = walletCalls;
   available = "77760000";

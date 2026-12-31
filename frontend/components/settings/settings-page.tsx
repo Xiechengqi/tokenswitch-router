@@ -433,7 +433,7 @@ function SettingsWorkspace() {
       ) : null}
 
       <section className="grid gap-5 lg:grid-cols-[230px_minmax(0,1fr)]">
-        <aside className="h-fit rounded-md bg-muted/35 p-2 lg:sticky lg:top-4">
+        <aside className="h-fit rounded-md bg-muted/35 p-2 lg:sticky lg:top-[var(--app-header-h,0px)]">
           <nav aria-label={t("settings.categoriesAria")} className="grid gap-1">
             <SettingsNavButton
               active={activeCategory === "overview" && !searching}
@@ -578,7 +578,7 @@ function SettingsWorkspace() {
       </section>
 
       {dirtyCount ? (
-        <div className="sticky bottom-[calc(var(--app-footer-h,0px)+1rem)] z-20 flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background/95 px-4 py-3 shadow-lg backdrop-blur">
+        <div className="app-bottom-bar sticky lg:bottom-[calc(var(--app-footer-h,0px)+1rem)] z-20 flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background/95 px-4 py-3 shadow-lg backdrop-blur">
           <span className="text-sm font-medium text-amber-700">{t("settings.unsavedChanges", { count: dirtyCount })}</span>
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" onClick={resetDraft} isDisabled={!!busy}>

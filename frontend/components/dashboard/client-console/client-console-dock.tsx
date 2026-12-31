@@ -2,7 +2,7 @@
 
 import { Trash2, X } from "lucide-react";
 import * as React from "react";
-import { CONSOLE_DOCK_BOTTOM_INSET, CONSOLE_DOCK_HEIGHT, useClientConsole } from "@/components/dashboard/client-console/client-console-manager";
+import { CONSOLE_DOCK_HEIGHT, useClientConsole } from "@/components/dashboard/client-console/client-console-manager";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { cn } from "@/lib/utils";
 
@@ -15,8 +15,8 @@ export function ClientConsoleDock() {
   return (
     <div
       data-console-dock
-      className="fixed left-1/2 z-50 -translate-x-1/2"
-      style={{ bottom: CONSOLE_DOCK_BOTTOM_INSET, maxWidth: "min(calc(100vw - 2rem), 720px)" }}
+      className="app-bottom-bar fixed left-1/2 z-50 -translate-x-1/2 lg:bottom-[var(--console-dock-inset)]"
+      style={{ maxWidth: "min(calc(100vw - 2rem), 720px)" }}
       role="toolbar"
       aria-label={t("dashboard.clientConsole.dockLabel")}
     >

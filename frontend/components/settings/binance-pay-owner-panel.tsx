@@ -282,7 +282,7 @@ export function BinancePayOwnerPanel({ canEdit, active }: { canEdit: boolean; ac
   const disabled = !!busy || !canEdit;
 
   return (
-    <section id="binance-pay" className="min-w-0 scroll-mt-16 rounded-lg border border-border" aria-labelledby={headingId}>
+    <section id="binance-pay" className="min-w-0 rounded-lg border border-border" aria-labelledby={headingId}>
       <header className="flex min-w-0 flex-wrap items-center gap-2 px-4 py-2 sm:px-5">
         <h3 id={headingId} className="min-w-0">
           <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((value) => !value)}

@@ -373,6 +373,10 @@ try {
   };
 
   await page.goto(`${base}/account/security/`);
+  const topbar = await page.locator("header.app-header-tabs").elementHandle();
+  const main = await page.locator("#main-content").elementHandle();
+  const chat = page.locator('button[aria-label="Open chats"]');
+  await chat.waitFor();
   await page.getByRole("link", { name: "Login", exact: true }).click();
   assert.equal(
     await dialog()
@@ -410,6 +414,10 @@ try {
     window.dispatchEvent(new Event("router-auth-changed")),
   );
   await page.getByRole("button", { name: user.email }).waitFor();
+  assert.ok(await main.evaluate(node => !node.isConnected), "login resets the main content");
+  assert.ok(await topbar.evaluate(node => node.isConnected), "login keeps the top bar mounted");
+  assert.equal(await chat.count(), 1, "login leaves exactly one chat button");
+  assert.ok(await chat.evaluate((button, header) => button.closest("header") === header, topbar));
   await page.reload();
   await page.getByRole("button", { name: user.email }).waitFor();
   assert.equal(

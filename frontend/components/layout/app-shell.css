@@ -1,0 +1,18 @@
+/* The bell renders an inline panel. Keep its trigger in view while it is open. */
+@media (width < 80rem) {
+  html:has(.app-header-tabs button[aria-expanded="true"]:not([aria-haspopup])) {
+    overflow-y: hidden;
+  }
+}
+
+/* Explicit scroll margins on individual targets still take precedence. */
+@layer components {
+  .app-bottom-bar {
+    bottom: calc(var(--app-footer-h, 0px) + env(safe-area-inset-bottom));
+  }
+
+  #main-content,
+  #main-content :where([id], :focus, .app-scroll-target) {
+    scroll-margin-top: calc(var(--app-header-h, 0px) + var(--page-header-h, 0px) + 0.5rem);
+  }
+}
