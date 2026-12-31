@@ -2387,6 +2387,48 @@ fn pool_state(c: &Connection, id: &str) -> (String, Option<String>) {
 }
 
 #[test]
+fn reviews_still_block_purchases_expansions_and_group_joins() {
+    for (reason, who) in [
+        ("wallet_projection_mismatch", "ann"),
+        ("journal_unsealed", "journal"),
+    ] {
+        let (c, offer) = market();
+        let ann = buyer("ann");
+        let id = subscribed(&c, &ann, &offer, 30, T);
+        let grow = orders::expansion_quote(&c, &ann, &id, 60, T).unwrap();
+        let other = another(&c, T);
+        let q = orders::quote(&c, &ann, &other, 30, PERIOD_DAYS, false, T).unwrap();
+        let pool = pools::create(&c, &seller(), &group(), T).unwrap();
+        let before = wallet_of(&c, "ann");
+        crate::market_reconcile::case_tx(&c, reason, "test", who, &time(T).unwrap()).unwrap();
+        assert_eq!(
+            code(atomic(&c, |c| orders::purchase(
+                c,
+                &ann,
+                &q.id,
+                "review-buy-01",
+                T
+            ))),
+            "MARKET_FINANCE_HOLD"
+        );
+        assert_eq!(
+            code(atomic(&c, |c| orders::expand(
+                c,
+                &ann,
+                &id,
+                &grow.id,
+                "review-grow-01",
+                None,
+                T
+            ))),
+            "MARKET_FINANCE_HOLD"
+        );
+        assert_eq!(code(join(&c, "ann", &pool, 30, T)), "MARKET_FINANCE_HOLD");
+        assert_eq!(wallet_of(&c, "ann"), before);
+    }
+}
+
+#[test]
 fn a_group_reserves_money_and_gives_it_back_when_the_target_is_missed() {
     let (c, _) = market();
     let id = pools::create(&c, &seller(), &group(), T).unwrap();
@@ -2539,6 +2581,13 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     pass(&c, midnight + 8 * DAY_MS + HOUR_MS);
     assert!(wallet_of(&c, "seller").0 > 0);
     sound(&c);
+    crate::market_reconcile::case_tx(&c, "journal_unsealed", "journal", "j", &time(T).unwrap())
+        .unwrap();
+    let due = midnight + PERIOD_DAYS * DAY_MS;
+    pass(&c, due);
+    assert_eq!(sub(&c, &sub_id).unwrap().seq, 2);
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD - 2 * MONTH, 0));
+    assert!(!client(&c, true, due).contains(&"revoke".to_string()));
 }
 
 #[test]

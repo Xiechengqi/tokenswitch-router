@@ -4,6 +4,12 @@ const KEY: &str = "12345678";
 const EXTRA: &str = "87654321";
 
 fn fixture() -> Connection {
+    let c = channel();
+    order(&c, "o", "buyer");
+    c
+}
+
+fn channel() -> Connection {
     let c = crate::test_support::database().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;
         INSERT INTO market_payment_channels(id,gateway_kind,display_name,current_revision,created_at,updated_at)
@@ -15,8 +21,52 @@ fn fixture() -> Connection {
             api_key_ciphertext,api_key_nonce,api_secret_ciphertext,api_secret_nonce,proxy_ciphertext,proxy_nonce,
             api_key_hint,proxy_hint,verified_at,created_at,updated_at)
             VALUES('a','ch','account','uid',1,'c','n','c','n','c','n','hint','hint','t','t','t');").unwrap();
-    order(&c, "o", "buyer");
     c
+}
+
+#[tokio::test]
+async fn binance_can_quote_create_and_credit_once_during_review() {
+    for code in ["wallet_projection_mismatch", "token_order_orphan_journal"] {
+        let (state, headers, quote_id) =
+            crate::market_payments::tests::reviewed_topup(channel(), "ch", code).await;
+        let create = || {
+            create_order(
+                State(state.clone()),
+                ConnectInfo("192.0.2.1:1234".parse().unwrap()),
+                headers.clone(),
+                Json(CreateOrderRequest {
+                    channel_id: "ch".into(),
+                    amount_minor: 5000,
+                    quote_id: quote_id.clone(),
+                    currency: "USDT".into(),
+                }),
+            )
+        };
+        assert_eq!(
+            create().await.err().unwrap().code(),
+            Some("MARKET_TOPUP_PAUSED")
+        );
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE market_finance_control SET new_topups_paused=0", [])
+            .unwrap();
+        create().await.unwrap();
+        let c = state.store.conn.lock().await;
+        receive(&c, KEY, "50", "USDT", 0);
+        evaluate_transfer_tx(&c, "a", KEY).unwrap();
+        assert_eq!(count(&c, "SELECT count(*) FROM market_topup_receipts"), 1);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT posted_units FROM market_wallet_accounts WHERE user_id='buyer'"
+            ),
+            4750 * 86400
+        );
+        crate::market_wallet::reconcile_wallet_tx(&c, "buyer").unwrap();
+    }
 }
 
 fn order(c: &Connection, id: &str, buyer: &str) {

@@ -30,7 +30,7 @@ export function financeHoldKey(hold: MarketWallet["financeHold"]) {
   return hold.earningsOnly ? "marketWallet.hold.earnings" : "marketWallet.hold.account";
 }
 
-export function upcomingStatus(firstShortfallMs: number | null, held: boolean) {
-  if (firstShortfallMs != null) return { key: "marketWallet.upcoming.short", showTopup: !held } as const;
-  return { key: held ? "marketWallet.upcoming.held" : "marketWallet.upcoming.covered", showTopup: false } as const;
+export function upcomingStatus(firstShortfallMs: number | null) {
+  if (firstShortfallMs != null) return { key: "marketWallet.upcoming.short", showTopup: true } as const;
+  return { key: "marketWallet.upcoming.covered", showTopup: false } as const;
 }

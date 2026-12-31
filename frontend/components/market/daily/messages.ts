@@ -622,7 +622,7 @@ export function explain(reason: unknown, w: Words): string {
         `The balance is ${money(String(details.shortfallUnits ?? 0))} short`,
       );
     case "MARKET_FINANCE_HOLD":
-      return w("账目正在核对，暂时不能操作", "The books are being checked; try again later");
+      return w("账目正在核对，这一步暂时不能做。余额不变，API 照常使用。", "This step is paused while we check the records. Your balance is unchanged and API calls keep working.");
   }
   if (code?.startsWith("DAILY_CLAIM")) return w("这一天不能申诉了", "This day can no longer be disputed");
   if (reason.status === 401) return w("请先登录", "Please sign in");

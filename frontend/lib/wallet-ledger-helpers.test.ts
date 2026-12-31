@@ -198,32 +198,29 @@ test("account and site-wide holds explain the pause and how it ends", () => {
   const account = financeHoldKey({ sinceAt, siteWide: false, earningsOnly: false });
   const site = financeHoldKey({ sinceAt, siteWide: true, earningsOnly: false });
   assert.ok(account && site);
-  assert.match(messages["zh-CN"][account], /^正在核对你账户的一笔账目，余额不会变。.*不用充值，核对完会通知你。$/);
-  assert.match(messages["zh-CN"][site], /^平台正在核对账目，余额不会变。.*不用充值，核对完会自动恢复。$/);
   assert.match(messages.en[account], /your account.*let you know/);
   assert.match(messages.en[site], /across the platform.*resume automatically/);
-  for (const key of [site, account] as const) {
-    assert.match(messages["zh-CN"][key], /不能充值、转账、买卖卡密、使用 Token 市场，也不能新租或续租。已经付过的租期照常使用。/);
-    assert.match(messages.en[key], /Paid rental periods continue as usual. No top-up is needed/);
-  }
   const earnings = financeHoldKey({ sinceAt, siteWide: false, earningsOnly: true });
   assert.ok(earnings);
-  assert.match(messages["zh-CN"][earnings], /收入不会转入余额.*充值、转账和购买不受影响。核对完会通知你。$/);
+  assert.equal(messages["zh-CN"][account], "正在核对你账户的一笔账目，余额不受影响。API 照常使用，Share 照常续订，也可以充值。核对期间不能转账、买卖或兑换卡密，也不能新买 Share 或 Client。核对完会通知你。");
+  assert.equal(messages.en[account], "We’re checking a transaction on your account. Your balance isn’t affected. API calls, Share renewals and top-ups keep working. Transfers, vouchers and new Share or Client purchases are paused. We’ll let you know when the check is complete.");
+  assert.equal(messages["zh-CN"][site], "平台正在核对账目，余额不受影响。API 照常使用，Share 照常续订，也可以充值。核对期间不能转账、买卖或兑换卡密，也不能新买 Share 或 Client。核对完会自动恢复。");
+  assert.equal(messages.en[site], "We’re checking payment records across the platform. Your balance isn’t affected. API calls, Share renewals and top-ups keep working. Transfers, vouchers and new Share or Client purchases are paused. They’ll resume automatically when the check is complete.");
+  assert.equal(messages["zh-CN"][earnings], "正在核对你的一笔收入，金额不会变。核对期间收入先不转入余额，Share 和 Client 暂不接新买家。Token 照常卖，已有买家照常使用。充值、转账和购买不受影响。核对完会通知你。");
+  assert.equal(messages.en[earnings], "We’re checking some of your earnings. The amount won’t change. Until we finish, earnings won’t be added to your balance and your Share and Client listings won’t take new buyers. Token sales and current buyers aren’t affected. Top-ups, transfers and purchases still work. We’ll let you know when the check is complete.");
   assert.match(messages.en[earnings], /Top-ups, transfers and purchases still work/);
 });
 
-test("upcoming charges distinguish coverage, a pause and a real shortfall", () => {
+test("upcoming charges offer a top-up exactly when the forecast falls short", () => {
   const zh = messages["zh-CN"];
-  assert.equal(zh[upcomingStatus(null, false).key], "够用");
-  assert.equal(zh[upcomingStatus(null, true).key], "核对结束后再扣");
-  assert.match(messages.en[upcomingStatus(null, true).key], /resume after the review/);
-  for (const held of [true, false]) {
-    const status = upcomingStatus(123, held);
-    assert.match(zh[status.key], /还差\W*\{amount\}/);
-    assert.match(messages.en[status.key], /\{amount\}/);
-    assert.equal(status.showTopup, !held);
-    assert.equal(upcomingStatus(null, held).showTopup, false);
-  }
+  assert.equal(zh[upcomingStatus(null).key], "够用");
+  assert.equal(messages.en[upcomingStatus(null).key], "Your balance covers all charges");
+  assert.equal(upcomingStatus(null).showTopup, false);
+  const status = upcomingStatus(123);
+  assert.match(zh[status.key], /还差\W*\{amount\}/);
+  assert.match(messages.en[status.key], /\{amount\}/);
+  assert.equal(status.showTopup, true);
+  for (const catalog of [zh, messages.en]) assert.equal(Object.hasOwn(catalog, "marketWallet.upcoming.held"), false);
 });
 
 test("every critical code in the Router has both case labels", () => {

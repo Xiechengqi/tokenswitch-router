@@ -325,7 +325,6 @@ export function supplyState(w: Words, reason: string, s?: Supply, detail = s?.ca
       label: w("只给自己用", "Personal use only"),
       fix: w("在 Client 的分享设置里关闭「先只给自己用」后可接单。", "Turn off “Just me for now” in the share settings of the Client to sell."),
     },
-    finance_review: { tone: "idle", label: w("平台对账中", "Platform review") },
     usage_rejected: { tone: "warn", label: w("暂停接单 · 用量越界", "Paused · Usage over limit") },
     suspended: {
       tone: "danger",

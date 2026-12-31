@@ -208,7 +208,6 @@ export default {
  "perpay.reviewDue": "应付 {amount}，正在核对支付宝付款归属。请勿重复付款。",
  "perpay.returned": "支付宝付款已退回，未入账。退款编号为 {reference}。",
  "perpay.owner.block.amount": "换算并扣除维护费后，可入账金额为零。",
- "perpay.owner.block.frozen": "入账已冻结，请查看财务提醒。",
  "perpay.owner.block.manual": "只有人工认款才能按实收入账。",
  "perpay.owner.block.risk": "风控已暂停这笔入账。",
  "perpay.owner.block.terms": "付款状态、退款状态或金额有疑问，暂不能入账。",

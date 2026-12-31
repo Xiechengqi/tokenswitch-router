@@ -872,6 +872,16 @@ test("claim notices link to the exact seller row or buyer order", () => {
   }
 });
 
+test("account and earnings notices show the complete wallet banner text", () => {
+  for (const [state, key] of [["started", "marketWallet.hold.account"], ["earnings", "marketWallet.hold.earnings"]] as const) {
+    const payload = { state, titleZh: "核对", title: "Review", summaryZh: messages["zh-CN"][key], summaryEn: messages.en[key] };
+    const entry = { ...item, eventKind: "finance_hold", objectKind: "finance_case", payload };
+    for (const locale of ["zh-CN", "en"] as const) {
+      assert.equal(localizedNotice(entry, locale)?.summary, messages[locale][key]);
+    }
+  }
+});
+
 test("finance hold notices use the localized state and open the wallet", () => {
   for (const state of ["started", "ended"]) {
     const payload = state === "started"

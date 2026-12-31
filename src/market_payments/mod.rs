@@ -5568,12 +5568,6 @@ async fn create_topup(
                     "platform wallet top-up is not enabled".into(),
                 ));
             }
-            crate::market_reconcile::ensure_finance_scopes_safe_tx(
-                &tx,
-                &[crate::market_reconcile::FinanceScope::User(
-                    &session.user_id,
-                )],
-            )?;
             require_new_topups_open_tx(&tx)?;
             let channel = topup_channel_tx(&tx, &input.channel_id, owner)?;
             quotes::validate_current_tx(&tx, &quote, &channel, &now())?;
@@ -8605,6 +8599,127 @@ mod tests {
 
     fn memory() -> Connection {
         crate::test_support::database().expect("copy finance schema")
+    }
+
+    pub(super) async fn reviewed_topup(
+        c: Connection,
+        channel: &str,
+        code: &str,
+    ) -> (ServerState, HeaderMap, String) {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let mut config = proxy_test_config("review-topup");
+        config.router_owner_email = Some("buyer@example.test".into());
+        let mut state = proxy_test_state(&config, Default::default());
+        // An unsupported URL scheme keeps the gateway offline. Exercise the
+        // real local order commit, then supply the verified payment below.
+        state.market_payments = Arc::new(MarketPaymentsRuntime {
+            client: DujiaoPayClient::with_base_url("offline://gateway"),
+            ..MarketPaymentsRuntime::for_test()
+        });
+        crate::market_finance_auth::test_session(&c, "buyer");
+        c.execute(
+            "UPDATE user_sessions SET access_token_hash=?1 WHERE user_id='buyer'",
+            params![crate::store::hash_token("review-token")],
+        )
+        .unwrap();
+        c.execute_batch(
+            "UPDATE market_finance_control SET mode='shadow';
+            UPDATE market_payment_channels SET enabled=1, rollout_state='canary';
+            UPDATE market_wallet_policy SET maintenance_fee_bps=500;",
+        )
+        .unwrap();
+        crate::market_reconcile::case_tx(&c, code, "test", "buyer", &now()).unwrap();
+        let quote = || {
+            quotes::quote_tx(
+                &c,
+                "buyer",
+                true,
+                quotes::QuoteRequest {
+                    channel_id: channel.into(),
+                    amount_minor: 5000,
+                    token_id: None,
+                },
+                Utc::now(),
+            )
+        };
+        let q = quote().unwrap();
+        assert_eq!((q.pay_minor, q.credit_minor), (5000, 4750));
+        c.execute("UPDATE market_finance_control SET new_topups_paused=1", [])
+            .unwrap();
+        assert_eq!(quote().err().unwrap().code(), Some("MARKET_TOPUP_PAUSED"));
+        *state.store.conn.lock().await = c;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer review-token".parse().unwrap(),
+        );
+        headers.insert("Idempotency-Key", "review-topup".parse().unwrap());
+        (state, headers, q.id)
+    }
+
+    #[tokio::test]
+    async fn dujiaopay_can_quote_create_and_credit_once_during_review() {
+        for code in ["wallet_projection_mismatch", "token_order_orphan_journal"] {
+            let c = memory();
+            seed_live_revision(
+                &c,
+                &MarketPaymentsRuntime::for_test(),
+                1,
+                "key",
+                "secret",
+                None,
+            );
+            let (state, headers, quote_id) = reviewed_topup(c, "channel", code).await;
+            let create = || {
+                create_topup(
+                    State(state.clone()),
+                    ConnectInfo("192.0.2.1:1234".parse().unwrap()),
+                    headers.clone(),
+                    Json(CreateTopupRequest {
+                        channel_id: "channel".into(),
+                        amount_minor: 5000,
+                        quote_id: quote_id.clone(),
+                        token_id: None,
+                    }),
+                )
+            };
+            assert_eq!(
+                create().await.err().unwrap().code(),
+                Some("MARKET_TOPUP_PAUSED")
+            );
+            state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute("UPDATE market_finance_control SET new_topups_paused=0", [])
+                .unwrap();
+            assert!(create().await.is_err()); // no transport, local order committed
+            let c = state.store.conn.lock().await;
+            let (id, merchant): (String, String) = c
+                .query_row(
+                    "SELECT id,merchant_order_id FROM market_topup_orders
+                WHERE quote_id=?1 AND status='create_unknown'",
+                    params![quote_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let loaded = load_revision(&c, &state.market_payments, "channel", 1).unwrap();
+            let mut gateway = paid_order(&merchant, "tx-50");
+            gateway.fiat_amount_minor = 5000;
+            gateway.payable_amount = Some("50.00".into());
+            gateway.settled_amount = Some("50.00".into());
+            gateway.paid_at = Some(now());
+            for _ in 0..2 {
+                apply_paid_order_tx(&c, &id, "channel", 1, &loaded, &event(&gateway), &gateway)
+                    .unwrap();
+            }
+            assert_eq!(
+                wallet_snapshot_tx(&c, "buyer").unwrap().posted_units,
+                4750 * 86400
+            );
+            reconcile_wallet_tx(&c, "buyer").unwrap();
+        }
     }
 
     #[test]
