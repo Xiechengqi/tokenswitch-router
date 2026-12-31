@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { moved, tableOrder, type RouteTable, type RouteTableRow } from "./route-table-model";
+import { cooldownsOf, modelStatus, moved, tableOrder, type RouteTable, type RouteTableRow } from "./route-table-model";
 
 const row = (share: string, rank: number, next = false) => ({ share, rank, next }) as RouteTableRow;
 const table = (...shares: RouteTableRow[]) => ({ model: "m", manual: false, shares }) as RouteTable;
@@ -25,4 +25,31 @@ test("a new order shows at once and keeps the places among other sellers", () =>
   assert.equal(tableOrder(own, []), own);
   assert.equal(tableOrder(own, ["a"]), own);
   assert.equal(tableOrder(own, ["a", "gone"]), own);
+});
+
+test("one line tells who is next, where a seller stands, or what stops a model", () => {
+  const now = 1000;
+  const at = (share: string, more: Partial<RouteTableRow>) =>
+    ({ share, rank: 1, next: false, state: "excluded", until: null, cooldowns: { count: 0 }, ...more }) as RouteTableRow;
+  const status = (own: boolean, ready: number, ...shares: RouteTableRow[]) => {
+    const s = modelStatus({ ...table(...shares), ready }, own, now);
+    return [s.kind, s.row?.share, ...(s.kind === "stopped" ? [s.all, s.back] : [])];
+  };
+  const resting = at("a", { state: "cooldown", until: 9000 });
+  const ready = at("b", { state: "ready" });
+  assert.deepEqual(status(false, 1, resting, { ...ready, next: true }), ["next", "b"]);
+  // Right after a drag nothing is marked as next yet.
+  assert.deepEqual(status(false, 1, resting, ready), ["next", "b"]);
+  // Another seller comes first.
+  assert.deepEqual(status(true, 2, resting, ready), ["place", "b"]);
+  // The Share that is back first counts, then a full one, and a past time says nothing.
+  assert.deepEqual(status(false, 0, at("x", {}), resting, at("c", { until: 2000 })), ["stopped", "c", true, true]);
+  assert.deepEqual(status(false, 0, at("x", { until: 500 }), at("f", { state: "busy" })), ["stopped", "f", true, true]);
+  assert.deepEqual(status(true, 3, at("x", {})), ["stopped", "x", false, false]);
+  assert.deepEqual(status(false, 0, at("x", {})), ["stopped", "x", true, false]);
+});
+
+test("cooldowns of a model add up over its Shares", () => {
+  const row = (count: number) => ({ cooldowns: { count } }) as RouteTableRow;
+  assert.equal(cooldownsOf(table(row(6), row(0), row(2))), 8);
 });

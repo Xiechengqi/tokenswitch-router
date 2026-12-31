@@ -66,3 +66,21 @@ export function tableOrder(table: RouteTable, shares: string[]): RouteTable {
   if (list.length !== table.shares.length) return table;
   return { ...table, manual: true, shares: list.map((x, i) => ({ ...x, rank: ranks[i], next: false })) };
 }
+
+/** What one line can say about a model: who serves the next conversation, where
+ * the seller stands among others, or what stops it. */
+export type ModelStatus =
+  | { kind: "next"; row: RouteTableRow }
+  | { kind: "place"; row: RouteTableRow }
+  /** `row`: the Share expected back first, if any is. */
+  | { kind: "stopped"; all: boolean; back: boolean; row?: RouteTableRow };
+
+export function modelStatus({ shares, ready }: RouteTable, own: boolean, now: number): ModelStatus {
+  const row = shares.find((x) => x.next) ?? shares.find((x) => x.state === "ready");
+  if (row) return { kind: own && !row.next ? "place" : "next", row };
+  const due = (x: RouteTableRow) => (x.until && x.until > now ? x.until : Infinity);
+  const first = [...shares].sort((a, b) => due(a) - due(b) || Number(b.state === "busy") - Number(a.state === "busy"))[0];
+  return { kind: "stopped", all: !ready, back: !!first && (due(first) < Infinity || first.state === "busy"), row: first };
+}
+
+export const cooldownsOf = (table: RouteTable) => table.shares.reduce((n, x) => n + x.cooldowns.count, 0);

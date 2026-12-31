@@ -4,7 +4,7 @@
  * Router owner arranges every Share, a seller only their own. */
 import * as React from "react";
 import { MotionConfig, motion } from "motion/react";
-import { ChevronDown, RotateCcw } from "lucide-react";
+import { ChevronLeft, RotateCcw } from "lucide-react";
 import { Alert, Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ModelHubSort, useModelHubSortable } from "@/components/dashboard/model-hub-sort";
@@ -18,7 +18,15 @@ import { apiNames } from "./endpoints";
 import { names as labelNames } from "./order-text";
 import { priceBadge } from "./pricing";
 import { clockOf, Dot, INK, nameOf } from "./route-text";
-import { moved, tableOrder, type RouteTable, type RouteTableRow, type RouteTablesData } from "./route-table-model";
+import {
+  cooldownsOf,
+  modelStatus,
+  moved,
+  tableOrder,
+  type RouteTable,
+  type RouteTableRow,
+  type RouteTablesData,
+} from "./route-table-model";
 import { supplyState } from "./supply-state";
 
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -76,7 +84,7 @@ function RowBody({
     <div
       className={cn(
         "grid min-h-[3.75rem] min-w-0 grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-x-2.5 gap-y-2 rounded-lg border py-2 pl-1 pr-3",
-        "@3xl:grid-cols-[auto_auto_minmax(9rem,1.1fr)_minmax(0,1fr)_minmax(9rem,0.9fr)_9.5rem]",
+        "@3xl:grid-cols-[auto_auto_minmax(11rem,1.6fr)_minmax(0,1fr)_minmax(8rem,0.9fr)_9.5rem]",
         x.state === "cooldown" || state.tone === "warn"
           ? "border-amber-300 bg-amber-50"
           : state.tone === "danger"
@@ -243,13 +251,125 @@ function SortableRow({
   );
 }
 
+/** Left side: every model with what happens to its next conversation. */
+function ModelList({
+  tables,
+  unlisted,
+  value,
+  names,
+  now,
+  own,
+  onSelect,
+}: {
+  tables: RouteTable[];
+  unlisted: string[];
+  value: string;
+  names: Record<string, string>;
+  now: number;
+  own: boolean;
+  onSelect: (model: string) => void;
+}) {
+  const w = useWords();
+  const { locale } = useLocaleText();
+  const labels = labelNames(w);
+  const line = (table: RouteTable): { tone: RentalTone; text: string } => {
+    const status = modelStatus(table, own, now);
+    if (status.kind === "next")
+      return { tone: "ok", text: w("下一单 ", "Next: ") + nameOf(names, status.row.share) };
+    if (status.kind === "place")
+      return { tone: "ok", text: w(`你排第 ${status.row.rank}`, `You are number ${status.row.rank}`) };
+    const { row, back, all } = status;
+    const why = row ? stateOf(w, labels, row, now, locale).text : "";
+    const until = row?.until && row.until > now ? clockOf(row.until, locale) : "";
+    return {
+      tone: back || !all ? "warn" : "danger",
+      text: until ? w(`预计 ${until} 恢复 · `, `Back around ${until} · `) + why : why,
+    };
+  };
+  return (
+    <nav aria-label={w("模型", "Models")} className="grid min-w-0 content-start gap-0.5 p-2.5">
+      <ul className="grid min-w-0 gap-0.5">
+        {tables.map((table) => {
+          const on = table.model === value;
+          const { tone, text } = line(table);
+          const cooldowns = cooldownsOf(table);
+          return (
+            <li key={table.model} className="min-w-0">
+              <button
+                type="button"
+                aria-current={on || undefined}
+                onClick={() => onSelect(table.model)}
+                className={cn(
+                  "grid min-h-14 w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors duration-200 max-md:min-h-16 motion-reduce:transition-none",
+                  focusRing,
+                  on ? "bg-sky-100 text-sky-800" : "bg-white text-slate-900 hover:bg-slate-50",
+                )}
+              >
+                <Dot tone={tone} />
+                <span className="grid min-w-0">
+                  <span className="truncate text-[13px] font-semibold" title={table.model}>
+                    {modelName(table.model)}
+                  </span>
+                  <span
+                    title={text}
+                    className={cn(
+                      "truncate text-xs",
+                      tone !== "ok" ? INK[tone] : on ? "text-sky-800" : "text-slate-600",
+                    )}
+                  >
+                    {text}
+                  </span>
+                </span>
+                <span
+                  className={cn(
+                    "grid justify-items-end gap-0.5 whitespace-nowrap text-[11px] tabular-nums",
+                    on ? "text-sky-800" : "text-slate-600",
+                  )}
+                >
+                  <span title={w("可接单的 Share / 全部", "Shares ready / all")}>
+                    <span className="sr-only">{w("可接单 ", "Ready ")}</span>
+                    {table.ready} / {table.total}
+                  </span>
+                  {cooldowns ? (
+                    <span
+                      className="font-medium text-amber-800"
+                      title={w("最近 24 小时的冷却次数", "Cooldowns in the last 24 hours")}
+                    >
+                      {w(`冷却 ${cooldowns}`, cooldowns === 1 ? "1 cooldown" : `${cooldowns} cooldowns`)}
+                    </span>
+                  ) : null}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {unlisted.length ? (
+        <>
+          <h4 className={cn(heading, "px-2.5 pb-1 pt-3")}>
+            {w("没有 Share 挂售", "No Share listed")}
+            <span className="ml-1.5 tabular-nums text-slate-400">{unlisted.length}</span>
+          </h4>
+          <ul className="grid min-w-0 gap-1 px-2.5 pb-1 text-xs text-slate-600">
+            {unlisted.map((model) => (
+              <li key={model} className="truncate" title={model}>
+                {modelName(model)}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+    </nav>
+  );
+}
+
+/** Right side: the Shares of one model, in order. */
 function ModelTable({
   table,
   names,
   now,
   own,
-  open,
-  toggle,
+  back,
   busy,
   save,
 }: {
@@ -257,14 +377,13 @@ function ModelTable({
   names: Record<string, string>;
   now: number;
   own: boolean;
-  open: boolean;
-  toggle: () => void;
+  /** Back to the list, on a phone. */
+  back?: () => void;
   busy: boolean;
   save: (shares: string[]) => void;
 }) {
   const w = useWords();
   const { t } = useLocaleText();
-  const id = React.useId();
   const { shares, total, ready } = table;
   const ids = shares.map((x) => x.share);
   const label = w(`${modelName(table.model)} 的接单顺序`, `Order of Shares for ${modelName(table.model)}`);
@@ -276,27 +395,36 @@ function ModelTable({
     return true;
   };
   return (
-    <article className="min-w-0 rounded-xl border border-slate-300 bg-white">
-      <h4>
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls={id}
-          onClick={toggle}
-          className={cn(
-            "flex min-h-11 w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 rounded-xl px-4 py-2 text-left transition-colors hover:bg-slate-50",
-            focusRing,
-          )}
-        >
-          <span className="min-w-0 truncate text-sm font-semibold text-slate-900" title={table.model}>
-            {modelName(table.model)}
-          </span>
-          {table.manual && !table.bySite ? (
-            <span className="shrink-0 rounded bg-sky-100 px-1.5 text-[11px] font-medium leading-5 text-sky-800">
-              {w("手动顺序", "Set by hand")}
-            </span>
-          ) : null}
-          <span className="ml-auto flex shrink-0 flex-wrap items-center gap-x-3 text-xs text-slate-600">
+    <div className="grid min-w-0 content-start gap-3">
+      <header className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+        {back ? (
+          <button
+            type="button"
+            onClick={back}
+            aria-label={w("返回模型列表", "Back to the models")}
+            className={cn(
+              "inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 md:hidden",
+              focusRing,
+            )}
+          >
+            <ChevronLeft className="size-5" aria-hidden />
+          </button>
+        ) : null}
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-2">
+            <h4
+              className="min-w-0 truncate text-lg font-semibold leading-snug tracking-[-0.01em] text-slate-900"
+              title={table.model}
+            >
+              {modelName(table.model)}
+            </h4>
+            {table.manual && !table.bySite ? (
+              <span className="shrink-0 rounded bg-sky-100 px-1.5 text-[11px] font-medium leading-5 text-sky-800">
+                {w("手动顺序", "Set by hand")}
+              </span>
+            ) : null}
+          </div>
+          <p className="flex min-w-0 flex-wrap gap-x-3 text-[13px] leading-5 text-slate-600">
             {own ? <span>{w(`你的 ${shares.length} 个`, `${shares.length} yours`)}</span> : null}
             <span className={ready ? undefined : "font-medium text-amber-800"}>
               {ready
@@ -309,66 +437,82 @@ function ModelTable({
                 {priceBadge(table.lowestPpm, w)}
               </span>
             )}
-          </span>
-          <ChevronDown
-            aria-hidden
-            className={cn("size-4 shrink-0 text-slate-500 transition-transform", open && "rotate-180")}
-          />
-        </button>
-      </h4>
-      {open ? (
-        <div id={id} className="grid min-w-0 gap-2 border-t border-slate-200 p-2 sm:p-3">
-          {table.bySite ? (
-            <p className={muted}>
-              {w(
-                "站长已设置这个模型的顺序，你自己的顺序暂不生效。",
-                "The site owner set the order of this model, so yours has no effect for now.",
-              )}
-            </p>
-          ) : table.manual ? (
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <p className={"min-w-0 flex-1 " + muted}>
-                {w("正在按你排的顺序接单。", "New conversations follow your order.")}
-              </p>
-              <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={() => save([])}>
-                <RotateCcw aria-hidden className="size-3.5" />
-                {w("恢复自动顺序", "Back to automatic")}
-              </Button>
-            </div>
-          ) : null}
-          {fixed ? (
-            <ol className="@container grid min-w-0 gap-1.5" aria-label={label}>
-              {shares.map((x) => (
-                <li key={x.share} className="min-w-0">
-                  <RowBody {...row(x)} />
-                </li>
-              ))}
-            </ol>
-          ) : (
-            <MotionConfig reducedMotion="user">
-              <ModelHubSort ids={ids} names={ids.map((s) => nameOf(names, s))} onMove={move} t={t}>
-                {(onMove) => (
-                  <ol className="@container grid min-w-0 gap-1.5" aria-label={label}>
-                    {shares.map((x, i) => (
-                      <SortableRow
-                        key={x.share}
-                        {...row(x)}
-                        index={i}
-                        count={ids.length}
-                        busy={busy}
-                        onMove={onMove}
-                        layoutKey={ids.join("|")}
-                      />
-                    ))}
-                  </ol>
-                )}
-              </ModelHubSort>
-            </MotionConfig>
-          )}
+          </p>
         </div>
+        {table.manual && !table.bySite ? (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-9 shrink-0 pointer-coarse:h-11"
+            isDisabled={busy}
+            onPress={() => save([])}
+          >
+            <RotateCcw aria-hidden className="size-3.5" />
+            {w("恢复自动顺序", "Back to automatic")}
+          </Button>
+        ) : null}
+      </header>
+      {table.bySite ? (
+        <p className={muted}>
+          {w(
+            "站长已设置这个模型的顺序，你自己的顺序暂不生效。",
+            "The site owner set the order of this model, so yours has no effect for now.",
+          )}
+        </p>
       ) : null}
-    </article>
+      {fixed ? (
+        <ol className="@container grid min-w-0 gap-1.5" aria-label={label}>
+          {shares.map((x) => (
+            <li key={x.share} className="min-w-0">
+              <RowBody {...row(x)} />
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <MotionConfig reducedMotion="user">
+          <ModelHubSort ids={ids} names={ids.map((s) => nameOf(names, s))} onMove={move} t={t}>
+            {(onMove) => (
+              <ol className="@container grid min-w-0 gap-1.5" aria-label={label}>
+                {shares.map((x, i) => (
+                  <SortableRow
+                    key={x.share}
+                    {...row(x)}
+                    index={i}
+                    count={ids.length}
+                    busy={busy}
+                    onMove={onMove}
+                    layoutKey={ids.join("|")}
+                  />
+                ))}
+              </ol>
+            )}
+          </ModelHubSort>
+        </MotionConfig>
+      )}
+    </div>
   );
+}
+
+const PICKED_KEY = "tokenswitch_token_market_route_model_v1_";
+
+/** The model this browser looked at last. */
+function usePicked(scope: string) {
+  const [picked, setPicked] = React.useState(() => {
+    try {
+      return window.localStorage.getItem(PICKED_KEY + scope) ?? "";
+    } catch {
+      return ""; // Storage can be blocked. The first model opens then.
+    }
+  });
+  const pick = (model: string) => {
+    setPicked(model);
+    try {
+      window.localStorage.setItem(PICKED_KEY + scope, model);
+    } catch {
+      // Kept for this visit only.
+    }
+  };
+  return [picked, pick] as const;
 }
 
 /** `site`: every Share, for the Router owner. `own`: the seller's Shares. */
@@ -390,10 +534,15 @@ export function RouteTables({
   const [draft, setDraft] = React.useState<{ model: string; revision: number; shares: string[] }>();
   const [saving, setSaving] = React.useState(false);
   const [failed, fail] = React.useState("");
-  const [toggled, setToggled] = React.useState<Record<string, boolean>>({});
+  const [picked, pick] = usePicked(scope);
+  // A phone shows either the models or the Shares of one.
+  const [detail, setDetail] = React.useState(false);
   if (error && !data) return <Alert status="danger">{error}</Alert>;
   if (!data) return null;
-  const { models, names, nowMs, unlisted } = data;
+  const { names, nowMs, unlisted = [] } = data;
+  const models = data.models.map((table) =>
+    draft?.model === table.model && draft.revision === table.revision ? tableOrder(table, draft.shares) : table,
+  );
   if (own && !models.length) return null;
   const save = async (table: RouteTable, shares: string[]) => {
     fail("");
@@ -410,6 +559,8 @@ export function RouteTables({
     }
   };
   const count = models.length;
+  const shown = models.find((x) => x.model === picked) ?? models[0];
+  const aside = count + unlisted.length > 1;
   return (
     <section
       aria-labelledby="tm-routing"
@@ -431,29 +582,50 @@ export function RouteTables({
             )}
       </p>
       {error || failed ? <Alert status="danger">{failed || error}</Alert> : null}
-      {models.length ? (
-        models.map((table) => (
-          <ModelTable
-            key={table.model}
-            table={draft?.model === table.model && draft.revision === table.revision ? tableOrder(table, draft.shares) : table}
-            names={names}
-            now={nowMs}
-            own={own}
-            open={toggled[table.model] ?? count <= 3}
-            toggle={() => setToggled((old) => ({ ...old, [table.model]: !(old[table.model] ?? count <= 3) }))}
-            busy={saving}
-            save={(shares) => void save(table, shares)}
-          />
-        ))
+      {shown ? (
+        <div
+          className={cn(
+            "grid min-w-0 rounded-xl border border-slate-200 bg-white shadow-sm",
+            aside && "md:grid-cols-[17rem_minmax(0,1fr)] xl:grid-cols-[19rem_minmax(0,1fr)]",
+          )}
+        >
+          {aside ? (
+            <div
+              className={cn(
+                "min-w-0 border-slate-200 md:max-h-[42rem] md:overflow-y-auto md:border-r",
+                detail && "max-md:hidden",
+              )}
+            >
+              <ModelList
+                tables={models}
+                unlisted={unlisted}
+                value={shown.model}
+                names={names}
+                now={nowMs}
+                own={own}
+                onSelect={(model) => {
+                  pick(model);
+                  setDetail(true);
+                }}
+              />
+            </div>
+          ) : null}
+          <div className={cn("min-w-0 p-5 max-sm:p-3.5", aside && !detail && "max-md:hidden")}>
+            <ModelTable
+              key={shown.model}
+              table={shown}
+              names={names}
+              now={nowMs}
+              own={own}
+              back={aside ? () => setDetail(false) : undefined}
+              busy={saving}
+              save={(shares) => void save(shown, shares)}
+            />
+          </div>
+        </div>
       ) : (
         <Empty>{w("没有挂售中的 Share", "No Shares are listed")}</Empty>
       )}
-      {unlisted?.length ? (
-        <p className={muted}>
-          {w("没有 Share 挂售：", "No Share is listed for: ")}
-          {unlisted.map(modelName).join(w("、", ", "))}
-        </p>
-      ) : null}
     </section>
   );
 }

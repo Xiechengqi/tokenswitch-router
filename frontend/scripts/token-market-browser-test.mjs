@@ -333,6 +333,8 @@ try {
         models: own && !sellerRoutes ? [] : [
           { model: "gpt-6.1-fixture", shares, total: 3, ready: 1, lowestPpm: 150_000, manual: !!table.order.length,
             revision: table.revision, updatedMs: null, bySite: false },
+          ...(own ? [] : [{ model: "gpt-6.1-rest", shares: [{ ...rows[0], rank: 1 }], total: 1, ready: 0,
+            lowestPpm: null, manual: false, revision: 0, updatedMs: null, bySite: false }]),
         ],
         ...(own ? {} : { unlisted: ["gpt-6.1-other"] }),
         names: routeNames,
@@ -899,7 +901,26 @@ try {
   assert.match(await queue.nth(0).innerText(), /alpha--home[^]*上游限流[^]*预计 .* 恢复[^]*失败 6[^]*冷却 6 次 · 最近/);
   assert.match(await queue.nth(1).innerText(), /beta--home[^]*下一单[^]*b\*\*\*@x\.test[^]*剩 15%[^]*可接单[^]*Chat[^]*并发已满[^]*并发 1 \/ 2/);
   assert.match(await queue.nth(2).innerText(), /gamma--home[^]*只给自己用[^]*先只给自己用[^]*冷却 0 次/);
-  await page.getByText("没有 Share 挂售：GPT-6.1 Other").waitFor();
+  // The models on the left, each with its state in one line.
+  const models = page.getByRole("navigation", { name: "模型" });
+  const [busiest, stopped] = [/^GPT-6\.1 Fixture/, /^GPT-6\.1 Rest/].map((name) => models.getByRole("button", { name }));
+  assert.match(await busiest.innerText(), /下一单 beta--home[^]*1 \/ 3[^]*冷却 6/);
+  assert.equal(await busiest.getAttribute("aria-current"), "true");
+  assert.match(await stopped.innerText(), /预计 .* 恢复 · 上游限流[^]*0 \/ 1[^]*冷却 6/);
+  assert.match(await models.innerText(), /没有 Share 挂售[^]*GPT-6\.1 Other/);
+  await stopped.click();
+  await page.getByRole("list", { name: "GPT-6.1 Rest 的接单顺序" }).waitFor();
+  assert.equal(await page.getByRole("list", { name: /的接单顺序$/ }).count(), 1);
+  // On a phone the Shares replace the list until one goes back.
+  const phoneStyles = await loadStyles();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await models.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "返回模型列表" }).click();
+  await busiest.click();
+  await queue.nth(2).waitFor();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await models.waitFor();
+  await Promise.all(phoneStyles.map((style) => style.evaluate((node) => node.remove())));
   await queue.nth(1).getByRole("button", { name: /把 beta--home 移到最前/ }).click();
   await page.getByText("手动顺序", { exact: true }).waitFor();
   assert.match(await queue.nth(0).innerText(), /beta--home/);
