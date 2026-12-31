@@ -29,7 +29,7 @@ fn visible_sql(query: &str) -> String {
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
-            'share_quota_low', 'share_quota_exhausted',
+            'share_access_granted', 'share_access_ended', 'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
             'share_account_failed', 'share_account_ok',
             'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_order_failed', 'share_daily_order_waiting', 'share_daily_changed',
@@ -42,7 +42,7 @@ fn visible_sql(query: &str) -> String {
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND event_kind NOT IN ('email_check','owner_alert')
-        AND (event_kind NOT IN ('share_account_failed','client_console_down') OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
+        AND ((object_kind!='share_access' AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
         AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
@@ -832,6 +832,59 @@ mod tests {
         assert_eq!(unread_tx(&c, &buyer()).unwrap(), 0);
         c.execute("UPDATE market_notification_outbox SET delivered_channels='superseded' WHERE event_kind='client_console_down'",[]).unwrap();
         assert_eq!(unread_tx(&c, &seller()).unwrap(), 1);
+    }
+
+    #[test]
+    fn share_access_bells_are_private_and_supersession_does_not_hide_rentals() {
+        let c = memory();
+        for kind in [
+            "share_access_granted",
+            "share_access_ended",
+            "share_quota_low",
+            "share_quota_exhausted",
+        ] {
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                "buyer",
+                "buyer",
+                kind,
+                "share_access",
+                "one",
+                kind,
+                json!({"shares":[{"id":"one","name":"alpha"}]}),
+                "2026-12-31T04:30:00Z",
+            )
+            .unwrap();
+        }
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "buyer",
+            "buyer",
+            "share_quota_low",
+            "share_subscription",
+            "one",
+            "rental",
+            json!({"subscriptionId":"one"}),
+            "2026-12-31T04:30:00Z",
+        )
+        .unwrap();
+        let rows = feed_tx(&c, &buyer(), None).unwrap().items;
+        assert_eq!(rows.len(), 5);
+        assert!(
+            rows.iter()
+                .all(|r| r.category == "service" && !r.payload.to_string().contains('@'))
+        );
+        assert_eq!(unread_tx(&c, &seller()).unwrap(), 0);
+        c.execute(
+            "UPDATE market_notification_outbox SET delivered_channels='superseded'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(unread_tx(&c, &buyer()).unwrap(), 1);
+        assert_eq!(
+            feed_tx(&c, &buyer(), None).unwrap().items[0].object_kind,
+            "share_subscription"
+        );
     }
 
     #[test]

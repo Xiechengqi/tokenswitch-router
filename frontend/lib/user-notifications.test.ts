@@ -3,7 +3,7 @@ import test from "node:test";
 import { messages } from "./i18n-all";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import { linkedItem, loaded, signInTarget } from "../components/market/personal-link";
 import sellerNotices from "./seller-notices.test.json";
@@ -452,7 +452,7 @@ test("notification center labels cover every category and known new kind in both
   }
   // Owner alerts render their localized title from the payload, so the kind
   // label may fall back to the generic account update.
-  const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
+  const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_access_granted", "share_access_ended", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
     "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
@@ -1020,6 +1020,87 @@ test("owner console bells name the Client once and link to its drawer or My Clie
     }
     for (const clientLabel of ["person@example.test", "192.0.2.1", ""]) {
       assert.equal(localizedNotice({ ...single, payload: { clients: [{ clientLabel }] } }, "en"), null);
+    }
+  }
+});
+
+function accessBell(eventKind: string, shares: unknown): UserNotification {
+  return { ...item, eventKind, category: "service", objectKind: "share_access", objectId: "a/b&c",
+    payload: { shares, href: "https://untrusted.example", subscriptionId: "unrelated" } };
+}
+
+test("manual Share access names the Share once, uses local time and opens My Shares after access ends", () => {
+  const one = { id: "a/b&c", name: "alpha", expiresAtMs: 1234, unit: "picos", limit: "700000000000000", period: "accountReset" };
+  const other = { id: "beta", name: "beta", expired: true };
+  const local = (ms: number) => "local-" + ms;
+  for (const eventKind of ["share_access_granted", "share_access_ended"] as const) {
+    const start = eventKind === "share_access_granted";
+    const single = accessBell(eventKind, [one]);
+    const group = accessBell(eventKind, [one, other]);
+    assert.ok(MARKET_NOTIFICATION_KINDS.includes(eventKind));
+    assert.equal(notificationCategoryKey(single), "notificationCenter.category.shareAccess");
+    assert.equal(notificationHref(single), start ? "/?focusKind=share&focusId=a%2Fb%26c" : "/?tab=mine");
+    assert.equal(notificationHref(group), "/?tab=mine");
+    for (const locale of ["zh-CN", "en"] as const) {
+      const zh = locale === "zh-CN";
+      const copy = localizedNotice(single, locale, local)!;
+      assert.equal(copy.title, zh ? (start ? "你可以使用 alpha 了" : "alpha 已停止对你开放")
+        : (start ? "You can now use alpha" : "Your access to alpha has ended"));
+      assert.ok(copy.summary && !copy.summary.includes(copy.title!));
+      if (start) {
+        assert.ok(copy.summary.includes(zh ? "额度：$700，随账号周期重置。有效期到 local-1234。" : "Allowance: $700, resets with the account. Valid until local-1234."));
+        assert.doesNotMatch(localizedNotice(accessBell(eventKind, [other]), locale)!.summary!, /额度|Allowance/);
+      } else {
+        const expired = localizedNotice(accessBell(eventKind, [other]), locale)!;
+        assert.equal(expired.title, zh ? "beta 的使用权限已到期" : "Your access to beta has expired");
+        assert.doesNotMatch(expired.summary!, /主人关闭|turned off/);
+      }
+      const many = localizedNotice(group, locale, local)!;
+      assert.equal(many.title, zh ? (start ? "你可以使用 2 个新的 Share" : "2 个 Share 已停止对你开放")
+        : (start ? "You can now use 2 new Shares" : "Your access to 2 Shares has ended"));
+      assert.match(many.summary!, /alpha.*\nbeta/);
+      assert.doesNotMatch(many.summary!, /@|。 /);
+      assert.equal(messages[locale][shareAccessActionKey(single)], zh ? (start ? "查看 Share" : "打开控制台")
+        : (start ? "Open Share" : "Open dashboard"));
+    }
+  }
+});
+
+test("only manual quota notices use the dashboard, truncating USD and respecting lifetime limits", () => {
+  const share = { id: "a/b&c", name: "alpha", unit: "picos", used: "699999999999999", limit: "700000000000000", resetsAtMs: 2000 };
+  for (const eventKind of ["share_quota_low", "share_quota_exhausted"]) {
+    const low = eventKind === "share_quota_low";
+    const entry = accessBell(eventKind, [share]);
+    const rental = { ...entry, objectKind: "share_subscription" };
+    assert.equal(notificationHref(entry), "/?focusKind=share&focusId=a%2Fb%26c");
+    assert.equal(notificationHref(rental), "/share-market/?scope=mine&subscriptionId=a%2Fb%26c");
+    assert.equal(localizedNotice(rental, "en"), null);
+    assert.equal(shareAccessActionKey(rental), "notificationCenter.view");
+    for (const locale of ["en", "zh-CN"] as const) {
+      const zh = locale === "zh-CN";
+      const copy = localizedNotice(entry, locale, ms => "local-" + ms)!;
+      assert.equal(copy.title, zh ? (low ? "alpha 的额度剩余不足 20%" : "alpha 的额度已用完")
+        : (low ? "Less than 20% of your allowance on alpha is left" : "Your allowance on alpha is used up"));
+      assert.match(copy.summary!, /local-2000/);
+      assert.ok(copy.summary!.includes(low ? "$699.99" : "$700"));
+      assert.ok(!copy.summary!.includes(copy.title!));
+      assert.equal(messages[locale][shareAccessActionKey(entry)], zh ? "查看用量" : "View usage");
+      const total = localizedNotice(accessBell(eventKind, [{ ...share, resetsAtMs: null }]), locale)!;
+      assert.doesNotMatch(total.summary!, /重置|恢复|Resets|until/);
+      const token = localizedNotice(accessBell(eventKind, [{...share, unit:"tokens", limit:"1000000", used:"990000"}]), locale)!;
+      assert.ok(token.summary!.includes(zh ? "100万" : "1 M"));
+    }
+  }
+});
+
+test("broken manual access payloads never leak contact data or throw in the bell", () => {
+  for (const shares of [null, 1, [], [null], ["x"], [{ name:"guest@example.test", id:"guest@example.test" }],
+    [{ name:"alpha", id:"a", unit:"picos", used:"bad", limit:"-1", period:"constructor", expiresAtMs: 1e45, resetsAtMs: 1e45 }]]) {
+    for (const kind of ["share_access_granted", "share_access_ended", "share_quota_low", "share_quota_exhausted"]) {
+      const row = accessBell(kind, shares);
+      const result = localizedNotice(row, "zh-CN", () => assert.fail("invalid date"));
+      assert.doesNotMatch(JSON.stringify(result), /@|undefined|NaN/);
+      assert.doesNotMatch(notificationHref(row), /untrusted|%40/);
     }
   }
 });

@@ -292,40 +292,16 @@ fn consumption(
             return Ok(None);
         }
     }
-    let (start, end) = crate::store::token_period_window(&g.policy, now)?;
-    let (used, pending, at) = if g.policy.value_quota.is_some() {
-        let payload:Option<String>=c.query_row("SELECT payload_json FROM share_value_quota_projections WHERE installation_id=?1 AND share_id=?2 AND email=?3 AND window_id=?4",params![s.installation_id,s.share_id,s.renter_email,crate::store::share_value_quotas::natural_window_id(g.policy.token_period,start.map_or(0,|v|v.timestamp_millis()),end.map(|v|v.timestamp_millis()))],|r|r.get(0)).optional().map_err(map_db("read USD projection"))?;
-        let Some(status) = payload.and_then(|raw| {
-            serde_json::from_str::<crate::share_value_pricing::ValueQuotaStatus>(&raw).ok()
-        }) else {
-            return Ok(None);
-        };
-        if status.metering_status == "blocked"
-            || crate::store::share_value_quotas::current_projection(&g, &status, now).is_err()
-        {
-            return Ok(None);
-        }
-        (
-            crate::share_value_pricing::unsigned_decimal(&status.used_picos)
-                .map_err(|_| AppError::Internal("invalid USD usage".into()))?,
-            crate::share_value_pricing::unsigned_decimal(&status.pending_risk_picos)
-                .map_err(|_| AppError::Internal("invalid USD reservation".into()))?,
-            status.synced_at_ms,
-        )
-    } else {
-        (
-            i128::from(crate::store::grant_usage_tokens(&g, start.as_ref())),
-            0,
-            parse_time(&synced)?.timestamp_millis(),
-        )
-    };
-    Ok(Some((
-        used,
-        pending,
-        at,
-        start.map(|v| v.timestamp_millis()),
-        end.map(|v| v.timestamp_millis()),
-    )))
+    Ok(crate::store::share_value_quotas::grant_consumption(
+        c,
+        &s.installation_id,
+        &s.share_id,
+        &s.renter_email,
+        &g,
+        &synced,
+        now,
+    )?
+    .map(|v| (v.used, v.pending, v.synced, v.start, v.end)))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1210,6 +1186,16 @@ async fn stop_renewal(
     Ok(Json(json!({"ok":true})))
 }
 
+pub(crate) fn quota_notice_kind(used: i128, cap: i128) -> Option<&'static str> {
+    if used >= cap {
+        Some("share_quota_exhausted")
+    } else if used >= cap - cap / 5 {
+        Some("share_quota_low")
+    } else {
+        None
+    }
+}
+
 pub(super) fn notify(
     c: &Connection,
     s: &SubscriptionRecord,
@@ -1228,19 +1214,14 @@ pub(super) fn notify(
         return Ok(());
     }
     let cap = base(s).unwrap_or_default();
-    if used < cap - cap / 5 {
+    let Some(kind) = quota_notice_kind(used, cap) else {
         return Ok(());
-    }
+    };
     let has_pack:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM share_addon_orders WHERE period_id=?1 AND (status='pending' OR (status='active' AND amount!=used)))",params![p.id],|r|r.get(0)).map_err(map_db("check usable packs"))?;
     if has_pack {
         return Ok(());
     }
     let key = format!("{}-{}", p.id, start.unwrap_or_default());
-    let kind = if used >= cap {
-        "share_quota_exhausted"
-    } else {
-        "share_quota_low"
-    };
     let date = now.to_rfc3339();
     if c.execute(
         "INSERT OR IGNORE INTO share_rental_alerts VALUES(?1,?2,?3,?4)",
