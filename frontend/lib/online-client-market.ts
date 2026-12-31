@@ -165,6 +165,9 @@ export type ClientPriceChange = {
   agreedAt: number | null;
 };
 
+/** What an early reclaim would pay the tenant now, out of this rental's income. */
+export type ClientReclaimEstimate = { rateBps: number; capUnits: string; payableUnits: string };
+
 export type OnlineLease = {
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   outage?: ClientLeaseOutage | null;
@@ -208,6 +211,8 @@ export type OnlineLease = {
   sellerContacts?: ProviderContact[];
   /** The seller's explanation, before and after the reclaim. */
   reclaimNote?: string | null;
+  /** Only while a reclaim that owes something is on its way. */
+  reclaimCompensation?: ClientReclaimEstimate | null;
   /** The rental ended because the seller reclaimed it. */
   reclaimed?: boolean;
   egressDiffers?: boolean;
@@ -232,6 +237,10 @@ export type OnlineSellerItem = {
   reclaimEffectiveAt?: number | null;
   reclaimMode?: "notice" | "immediate" | null;
   reclaimable?: boolean;
+  /** Absent for a trial, a free rental and one signed under the older terms. */
+  reclaimCompensation?: ClientReclaimEstimate | null;
+  /** Taken from this rental's income for an early reclaim. */
+  reclaimPaidUnits?: string | null;
   startedAt?: number | null;
   endReason?: string | null;
   /** Service time of the current period, as settlement recorded it. */
@@ -331,6 +340,8 @@ export type OnlineQuote = {
     freeSecondsRemaining?: number | null;
     hostLabel?: string | null;
     terminationPolicy: { version: number; rateBps: number };
+    /** The seller pays the same rate for taking the Client back early. */
+    reclaimCompensation?: boolean;
   };
   expiresAt: number;
   expiresInSeconds?: number;

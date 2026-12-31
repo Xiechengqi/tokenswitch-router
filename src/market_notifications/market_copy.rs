@@ -434,6 +434,10 @@ fn termination(n: &mut Notice, item: &Claimed) -> &'static str {
         "卖家补偿 / Total seller compensation",
         client::positive_units(p, "compensationUnits"),
     );
+    n.row(
+        "提前收回补偿 / Early reclaim compensation",
+        client::positive_units(p, "reclaimPaidUnits"),
+    );
     "查看退租记录 / View termination"
 }
 

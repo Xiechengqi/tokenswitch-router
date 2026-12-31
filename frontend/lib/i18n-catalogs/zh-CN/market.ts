@@ -573,6 +573,8 @@ export default {
  "marketWallet.allChannelsDown": "现在没有能用的充值方式，请稍后再来。",
  "marketWallet.channelDown": "暂时收不了，请换一种。",
  "marketWallet.channelUnstable": "刚才有几笔没下成功，建议换一种。",
+ "marketWallet.disputeReason.seller_reclaim": "卖家提前收回，自动补偿",
+ "marketWallet.disputeReason.seller_reclaim_contested": "不认可违规，申请补偿",
  "marketWallet.fxUnavailable": "汇率暂时取不到。",
  "marketWallet.noChannelHelp": "Router 管理员尚未启用支付渠道。",
  "marketWallet.noPaymentMethods": "该渠道暂时没有可用的支付方式。",

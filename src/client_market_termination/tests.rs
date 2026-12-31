@@ -8,7 +8,12 @@ pub(super) const HOST: &str = "client-host";
 pub(super) fn fixture(price: i64, terms: bool, trial: i64) -> (Connection, String) {
     fixture_with_rate(price, terms, trial, 1000)
 }
-fn fixture_with_rate(price: i64, terms: bool, trial: i64, rate: i64) -> (Connection, String) {
+pub(super) fn fixture_with_rate(
+    price: i64,
+    terms: bool,
+    trial: i64,
+    rate: i64,
+) -> (Connection, String) {
     let conn = crate::test_support::database().unwrap();
     if rate != 1000 {
         conn.execute(
@@ -120,7 +125,7 @@ pub(super) fn accept(conn: &Connection, at: &str, reason: &str) -> Termination {
     .unwrap();
     read_tx(conn, INSTALL).unwrap().unwrap()
 }
-fn assert_clean(conn: &Connection, at: &str) {
+pub(super) fn assert_clean(conn: &Connection, at: &str) {
     crate::market_wallet::reconcile_wallet_tx(conn, "buyer").unwrap();
     assert_eq!(
         crate::market_reconcile::audit_finance_tx(conn, at).unwrap(),

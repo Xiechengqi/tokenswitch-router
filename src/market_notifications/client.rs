@@ -111,6 +111,96 @@ pub(super) fn positive_units(p: &Value, key: &str) -> Option<String> {
     dollars(&json!({"amountUnits":units}))
 }
 
+/// The compensation part of a settlement after the seller took the machine back.
+fn reclaim_result(p: &Value) -> Option<(String, String)> {
+    let seller = p["role"] == "provider";
+    let paid = positive_units(p, "reclaimPaidUnits");
+    let until = || notice_time(p["contestUntil"].as_str()?);
+    Some(match (p["reclaimState"].as_str()?, paid) {
+        ("paid", Some(x)) if seller => (
+            format!("提前收回另补偿租客 {x}，从这笔租金收入里扣。"),
+            format!(
+                " The renter also received {x} for the early reclaim, taken from what this rental earned you."
+            ),
+        ),
+        ("paid", Some(x)) => (
+            format!("卖家提前收回，另补偿你 {x}，已到账。"),
+            format!(" You also received {x} because the seller took it back early."),
+        ),
+        ("paid", None) if seller => (
+            "这笔租金收入已没有可退的部分，不用另外补偿。".into(),
+            " No extra compensation was due because this rental had no refundable income left."
+                .into(),
+        ),
+        ("paid", None) => (
+            "卖家这笔租金收入已没有可退的部分，所以没有另外补偿。".into(),
+            " There was no extra compensation because the seller had no refundable income left from this rental.".into(),
+        ),
+        ("pending", _) => (
+            "提前收回的补偿还在处理，办好会再通知。".into(),
+            " The compensation for the early reclaim is still being processed. We'll let you know."
+                .into(),
+        ),
+        ("contestable", _) if seller => {
+            let at = until()?;
+            (
+                format!("你选了租客违规，没有自动补偿。租客可在 {at} 前申请，由站长裁定。"),
+                format!(
+                    " You reported a violation, so nothing was paid automatically. The renter can object until {at}, and the site owner decides."
+                ),
+            )
+        }
+        ("contestable", _) => {
+            let (at, cap) = (until()?, positive_units(p, "reclaimCapUnits")?);
+            (
+                format!(
+                    "卖家说你违规，所以没有自动补偿。不认可可在 {at} 前申请，最多 {cap}，由站长裁定。"
+                ),
+                format!(
+                    " The seller reported a violation, so no compensation was paid. If you disagree, you can ask for up to {cap} before {at}. The site owner decides."
+                ),
+            )
+        }
+        ("contested", _) => (
+            "提前收回的补偿等站长裁定。".into(),
+            " The site owner is deciding on compensation for the early reclaim.".into(),
+        ),
+        ("resolved", Some(x)) => (
+            format!("站长裁定提前收回补偿 {x}。"),
+            format!(" The site owner awarded {x} for the early reclaim."),
+        ),
+        ("resolved", None) => (
+            "站长裁定这次提前收回不用补偿。".into(),
+            " The site owner decided that no compensation is due for the early reclaim.".into(),
+        ),
+        _ => return None,
+    })
+}
+
+/// Compensation paid after the settlement notice went out.
+fn reclaim_paid(p: &Value, label: &str) -> Option<LocalizedCopy> {
+    let x = positive_units(p, "reclaimPaidUnits")?;
+    Some(if p["role"] == "provider" {
+        LocalizedCopy {
+            title_zh: format!("{label} 提前收回的补偿已付"),
+            title_en: format!("Early reclaim compensation paid for {label}"),
+            zh: format!("你提前收回了 {label}，已补偿租客 {x}，从这笔租金收入里扣。"),
+            en: format!(
+                "You took {label} back early. The renter received {x}, taken from what this rental earned you."
+            ),
+        }
+    } else {
+        LocalizedCopy {
+            title_zh: format!("{label} 提前收回的补偿已到账"),
+            title_en: format!("Compensation received for {label}"),
+            zh: format!("卖家提前收回了 {label}，补偿 {x} 已到你的钱包。"),
+            en: format!(
+                "The seller took {label} back early. {x} in compensation is in your wallet."
+            ),
+        }
+    })
+}
+
 fn seller_settlement(p: &Value, label: &str) -> LocalizedCopy {
     use crate::client_market_termination::{
         AI_REASON, COUNTRY_REASON, OUTAGE_REASON, PRICE_REASON,
@@ -186,6 +276,10 @@ fn seller_settlement(p: &Value, label: &str) -> LocalizedCopy {
         zh += &format!("已退给租客 {amount}。");
         en += &format!(" The renter received a refund of {amount}.");
     }
+    if let Some((more_zh, more_en)) = reclaim_result(p) {
+        zh += &more_zh;
+        en += &more_en;
+    }
     if let Some(amount) = held {
         zh += &format!("有争议的 {amount} 暂时冻结。");
         en += &format!(" The disputed {amount} is on hold.");
@@ -255,6 +349,9 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         p.get("leaseId")?.as_str()?;
     }
     let label = label(p);
+    if event == "client_termination_settled" && p["action"] == "reclaim_paid" {
+        return reclaim_paid(p, label.trim());
+    }
     if event == "client_termination_settled" && p["role"] == "provider" {
         return Some(seller_settlement(p, label.trim()));
     }
@@ -420,10 +517,26 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                     format!("{label} expires at {at}. Auto-renewal is off"),
                 ),
             };
+            // Only a reclaim that cuts the paid month short carries these.
+            let (pay_zh, pay_en) = if p["reclaimViolation"] == true {
+                (
+                    "没用完的租金全退。卖家说你违规，不认可可在结束后 72 小时内申请补偿。".into(),
+                    " All unused rent is refunded. The seller reported a violation. If you disagree, you can ask for compensation within 72 hours after it ends.".into(),
+                )
+            } else if let Some(x) = positive_units(p, "reclaimPayUnits") {
+                (
+                    format!("没用完的租金全退，卖家另补偿你约 {x}。"),
+                    format!(
+                        " All unused rent is refunded, and the seller also pays you about {x}."
+                    ),
+                )
+            } else {
+                (String::new(), String::new())
+            };
             (
-                format!("{zh}。到期后这台机器上的账号、Share 和 Key 都会删除。"),
+                format!("{zh}。{pay_zh}到期后这台机器上的账号、Share 和 Key 都会删除。"),
                 format!(
-                    "{en}. All accounts, Shares and API keys on this machine will be deleted when the rental ends."
+                    "{en}.{pay_en} All accounts, Shares and API keys on this machine will be deleted when the rental ends."
                 ),
             )
         }
@@ -530,6 +643,10 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             if let Some(amount) = positive_units(p, "compensationUnits") {
                 zh += &format!("付给卖家的提前退租补偿 {amount}。");
                 en += &format!(" The seller received {amount} for the early end.");
+            }
+            if let Some((more_zh, more_en)) = reclaim_result(p) {
+                zh += &more_zh;
+                en += &more_en;
             }
             (zh, en)
         }

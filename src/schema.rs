@@ -705,6 +705,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0232_token_market_route_orders.sql"),
     ),
     (233, include_str!("../schema/0233_usage_burn.sql")),
+    (
+        234,
+        include_str!("../schema/0234_client_reclaim_compensation.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1953,7 +1957,8 @@ mod tests {
     // Migration 230 adds the platform's downtime payments to Share sellers.
     // Migration 231 adds supplier prices, history, candidates, usage, state and overlays.
     // Migration 232 adds the hand-set order of Shares per Token Market model.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 445;
+    // Migration 234 adds what a seller owes for taking a Client back early.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 446;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

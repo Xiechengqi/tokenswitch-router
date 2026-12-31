@@ -34,7 +34,7 @@ export type AuditEvent = { id: string; action: string; actorEmail: string | null
 export type AuditDetail = {
   record: AuditRecord; periods: AuditPeriod[]; periodsNextCursor: number | null;
   events: AuditEvent[]; eventsNextCursor: string | null; trialConsumedSeconds: number; serverNow: string;
-  settlement: { changeWaiver?: ClientLeaseChange | null; heldUnits: string; returnedUnits: string; compensationUnits: string; reason: string; responsibility: string; cutoffAt: string; cleanupConfirmedAt: string | null } | null;
+  settlement: { changeWaiver?: ClientLeaseChange | null; reclaimCompensation?: import("./client-termination").ClientReclaimCompensation | null; claim?: string; heldUnits: string; returnedUnits: string; compensationUnits: string; reason: string; responsibility: string; cutoffAt: string; cleanupConfirmedAt: string | null } | null;
 };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 2048;

@@ -46,6 +46,16 @@ fn validate_reason_code(value: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Reason codes of the disputes that settle an early Client reclaim. Only the
+/// termination opens them: the system pays, or the tenant objects to a claimed
+/// violation. Both have a cap of their own.
+pub(crate) const RECLAIM_PAY: &str = "seller_reclaim";
+pub(crate) const RECLAIM_CONTEST: &str = "seller_reclaim_contested";
+
+fn is_reclaim(reason: &str) -> bool {
+    matches!(reason, RECLAIM_PAY | RECLAIM_CONTEST)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DisputeView {
@@ -60,9 +70,12 @@ pub(crate) struct DisputeView {
     refunded_units: i64,
     #[serde(serialize_with = "serialize_units")]
     pub(crate) refundable_units: i64,
-    version: i64,
+    pub(crate) version: i64,
     created_at: String,
     resolved_at: Option<String>,
+    /// Set when the seller took the machine back early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reclaim: Option<crate::client_market_termination::ReclaimContext>,
 }
 
 fn view_tx(conn: &Connection, id: &str) -> Result<DisputeView, AppError> {
@@ -86,6 +99,7 @@ fn view_tx(conn: &Connection, id: &str) -> Result<DisputeView, AppError> {
                     version: row.get(8)?,
                     created_at: row.get(9)?,
                     resolved_at: row.get(10)?,
+                    reclaim: None,
                 })
             },
         )
@@ -96,6 +110,11 @@ fn view_tx(conn: &Connection, id: &str) -> Result<DisputeView, AppError> {
             sum.checked_add(lot.refundable_gross())
                 .ok_or_else(|| AppError::Internal("service refund capacity overflow".into()))
         })?;
+    if let Some(cap) = crate::client_market_termination::dispute_cap_tx(conn, id)? {
+        view.refundable_units = view.refundable_units.min(cap);
+    }
+    view.reclaim =
+        crate::client_market_termination::dispute_context_tx(conn, id, &view.contract_id)?;
     Ok(view)
 }
 
@@ -155,8 +174,11 @@ pub(crate) fn open_dispute_tx(
     // A reviewed no-refund decision still requires new service evidence.
     // Keep earlier no-refund decisions protected even after a later partial
     // refund, which must not reopen already adjudicated older deliveries.
-    let latest_resolution: Option<String> = conn
-        .query_row(
+    // Taking the machine back is a new ground: no earlier review covered it.
+    let latest_resolution: Option<String> = if is_reclaim(reason) {
+        None
+    } else {
+        conn.query_row(
             "SELECT resolved_at FROM market_service_disputes
          WHERE contract_id = ?1 AND status = 'resolved' AND refunded_units = 0
          ORDER BY julianday(resolved_at) DESC, id DESC LIMIT 1",
@@ -164,7 +186,8 @@ pub(crate) fn open_dispute_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(db_error("read protected service dispute resolution"))?;
+        .map_err(db_error("read protected service dispute resolution"))?
+    };
     if let Some(resolved_at) = latest_resolution.as_deref() {
         let new_delivery: i64 = conn
             .query_row(
@@ -220,12 +243,20 @@ pub(crate) fn open_dispute_tx(
     .map_err(db_error("record earnings frozen by service dispute"))?;
     // Holds stack: a lot already held for another cause is registered too,
     // so resolving either cause alone never releases it early.
-    crate::market_finance::hold_dispute_earnings_tx(conn, &id, time)?;
+    // The system resolves its own payment at once, so nobody is told of a hold.
+    let automatic = reason == RECLAIM_PAY;
+    crate::market_finance::hold_dispute_earnings_tx(conn, &id, !automatic, time)?;
     conn.execute(
         "INSERT INTO market_finance_audit_events
             (id, actor_user_id, action, object_kind, object_id, reason_code, created_at)
          VALUES (?1, ?2, 'open', 'service_dispute', ?3, ?4, ?5)",
-        params![Uuid::new_v4().to_string(), buyer, id, reason, time],
+        params![
+            Uuid::new_v4().to_string(),
+            if automatic { "system" } else { buyer },
+            id,
+            reason,
+            time
+        ],
     )
     .map_err(db_error("audit service dispute opening"))?;
     view_tx(conn, &id)
@@ -245,7 +276,25 @@ struct RefundableLot {
     fee_unlocked: i64,
 }
 
+const REFUNDABLE_COLUMNS: &str = "lot.id, lot.amount_units, lot.reversed_units, lot.unlocked_units,
+                    lot.held_units, lot.paid_units, lot.commission_units,
+                    lot.commission_reversed_units, lot.commission_unlocked_units, lot.converted_units";
+
 impl RefundableLot {
+    fn read(row: &crate::db::Row<'_>) -> crate::db::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            amount: row.get(1)?,
+            reversed: row.get(2)?,
+            unlocked: row.get(3)?,
+            held: row.get(4)?,
+            paid: row.get(5)?,
+            converted: row.get(9)?,
+            fee: row.get(6)?,
+            fee_reversed: row.get(7)?,
+            fee_unlocked: row.get(8)?,
+        })
+    }
     fn net(&self) -> i64 {
         self.amount - self.fee
     }
@@ -280,35 +329,53 @@ impl RefundableLot {
 
 fn refundable_lots_tx(conn: &Connection, dispute_id: &str) -> Result<Vec<RefundableLot>, AppError> {
     let mut statement = conn
-        .prepare(
-            "SELECT lot.id, lot.amount_units, lot.reversed_units, lot.unlocked_units,
-                    lot.held_units, lot.paid_units, lot.commission_units,
-                    lot.commission_reversed_units, lot.commission_unlocked_units, lot.converted_units
+        .prepare(&format!(
+            "SELECT {REFUNDABLE_COLUMNS}
              FROM market_service_dispute_lots scope
              JOIN market_provider_earning_lots lot ON lot.id = scope.earning_lot_id
              JOIN market_delivery_slices slice ON slice.id = lot.delivery_slice_id
              WHERE scope.dispute_id = ?1
-             ORDER BY slice.ended_at DESC, lot.id DESC",
-        )
+             ORDER BY slice.ended_at DESC, lot.id DESC"
+        ))
         .map_err(db_error("prepare service refund lots"))?;
     statement
-        .query_map(params![dispute_id], |row| {
-            Ok(RefundableLot {
-                id: row.get(0)?,
-                amount: row.get(1)?,
-                reversed: row.get(2)?,
-                unlocked: row.get(3)?,
-                held: row.get(4)?,
-                paid: row.get(5)?,
-                converted: row.get(9)?,
-                fee: row.get(6)?,
-                fee_reversed: row.get(7)?,
-                fee_unlocked: row.get(8)?,
-            })
-        })
+        .query_map(params![dispute_id], RefundableLot::read)
         .map_err(db_error("query service refund lots"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error("read service refund lots"))
+}
+
+/// What each contract's earnings could still return to its buyer, platform fee
+/// included. One read for all of them.
+pub(crate) fn refundable_by_contract_tx(
+    conn: &Connection,
+    contracts: &[&str],
+) -> Result<std::collections::HashMap<String, i64>, AppError> {
+    let mut totals = std::collections::HashMap::new();
+    if contracts.is_empty() {
+        return Ok(totals);
+    }
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT {REFUNDABLE_COLUMNS}, slice.contract_id
+             FROM json_each(?1) ids
+             CROSS JOIN market_delivery_slices slice ON slice.contract_id = ids.value
+             JOIN market_provider_earning_lots lot ON lot.delivery_slice_id = slice.id"
+        ))
+        .map_err(db_error("prepare contract refund capacity"))?;
+    let rows = statement
+        .query_map(params![serde_json::json!(contracts).to_string()], |row| {
+            Ok((row.get::<_, String>(10)?, RefundableLot::read(row)?))
+        })
+        .map_err(db_error("query contract refund capacity"))?;
+    for row in rows {
+        let (contract, lot) = row.map_err(db_error("read contract refund capacity"))?;
+        let total: &mut i64 = totals.entry(contract).or_default();
+        *total = total
+            .checked_add(lot.refundable_gross())
+            .ok_or_else(|| AppError::Internal("contract refund capacity overflow".into()))?;
+    }
+    Ok(totals)
 }
 
 pub(crate) fn resolve_dispute_tx(
@@ -333,6 +400,14 @@ pub(crate) fn resolve_dispute_tx(
         return Err(AppError::Conflict("service dispute version changed".into()));
     }
     crate::market_reconcile::ensure_contract_finance_safe_tx(conn, &dispute.contract_id)?;
+    let cap = crate::client_market_termination::dispute_cap_tx(conn, dispute_id)?;
+    if cap.is_some_and(|cap| refund_units > cap) {
+        return Err(AppError::coded_conflict(
+            "SERVICE_DISPUTE_ABOVE_RECLAIM_CAP",
+            "the award is above the agreed compensation for an early reclaim",
+            serde_json::json!({}),
+        ));
+    }
     let lots = refundable_lots_tx(conn, dispute_id)?;
     let refundable = lots.iter().try_fold(0_i64, |sum, lot| {
         let amount = lot.refundable_gross();
@@ -486,9 +561,13 @@ pub(crate) fn resolve_dispute_tx(
     if changed != 1 {
         return Err(AppError::Conflict("service dispute version changed".into()));
     }
-    crate::market_finance::release_earning_holds_tx(
+    crate::client_market_termination::resolved_tx(conn, dispute_id, refund_units, time)?;
+    let released = crate::market_finance::release_holds_tx(
         conn, "dispute", dispute_id, owner, resolution, time,
     )?;
+    if dispute.reason_code != RECLAIM_PAY {
+        crate::market_finance::notify_released_tx(conn, "dispute", dispute_id, &released, time)?;
+    }
     conn.execute(
         "INSERT INTO market_finance_audit_events
             (id, actor_user_id, action, object_kind, object_id, reason_code, created_at)
@@ -548,6 +627,11 @@ async fn open_dispute(
     Json(request): Json<OpenRequest>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = require_session(&state, &headers).await?;
+    if is_reclaim(&request.reason_code) {
+        return Err(AppError::BadRequest(
+            "this dispute is opened from the rental's end record".into(),
+        ));
+    }
     let conn = state.store.conn.lock().await;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

@@ -129,7 +129,7 @@ export function AccountClientSection({ listings }: { listings: ReturnType<typeof
                 ) : null}
                 {entry.reclaimable && entry.reclaimMode !== "immediate" ? (
                   <Button size="sm" className="h-9" variant="outline" onPress={() => setReclaiming({ leaseId: entry.id, name: clientDisplayName(entry), escalate: entry.reclaimEffectiveAt != null, starting: entry.state === "starting",
-                    ownEnd: rentalOwnEnd(entry, Math.floor(Date.now() / 1000)), reclaimed: page?.rentalRecord?.reclaimed })}>
+                    ownEnd: rentalOwnEnd(entry, Math.floor(Date.now() / 1000)), reclaimed: page?.rentalRecord?.reclaimed, compensation: entry.reclaimCompensation })}>
                     {t(entry.reclaimEffectiveAt != null ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
                   </Button>
                 ) : null}

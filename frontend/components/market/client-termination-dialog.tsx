@@ -18,6 +18,7 @@ import {
   terminationTimeoutDue, withdrawClientTerminationClaim,
   type ClientTerminationAction, type ClientTerminationDetail, type ClientTerminationRole,
 } from "@/lib/client-termination";
+import { ClientReclaimResult } from "./client-reclaim-result";
 import { ClientTerminationWorkList } from "./client-termination-work-list";
 
 /** One stable dialog for Market rows, deep links, wallet/history and Owner tools.
@@ -178,11 +179,16 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
             <p className="text-xs text-muted-foreground">{t(`clientTermination.${current.status}`)}</p>
           </div>
           <dl className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 text-sm tabular-nums">{([
-            ["clientTermination.return", current.returnedUnits], ["clientTermination.compensation", current.compensationUnits],
-            ["clientTermination.held", current.responsibility === "undetermined" ? cap : current.heldUnits],
+            ["clientTermination.return", current.returnedUnits],
+            ...(current.reclaimCompensation ? [["clientTermination.reclaim.amount", current.reclaimCompensation.paidUnits] as const] : [
+              ["clientTermination.compensation", current.compensationUnits] as const,
+              ["clientTermination.held", current.responsibility === "undetermined" ? cap : current.heldUnits] as const,
+            ]),
           ] as const).map(([key, value]) => <React.Fragment key={key}><dt>{t(key)}</dt><dd className="text-right">{money(value)}</dd></React.Fragment>)}</dl>
           <p className="text-xs">{t("clientTermination.reason")} · {endReasonText(current.reason, current.changeWaiver, locale, t)}</p>
-          {current.claim ? <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{current.claim}</p> : null}
+          {current.reclaimCompensation ? <ClientReclaimResult key={current.id} terminationId={current.id} value={current.reclaimCompensation} note={current.claim} buyer={role === "buyer"}
+            onChanged={async () => { callbacks.current.onChanged?.(); await load(true); }} />
+            : current.claim ? <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{current.claim}</p> : null}
           {current.disputeDeadlineAt && current.responsibility === "undetermined" && !current.providerRespondedAt ? <p className="text-xs">{t("clientTermination.responseDeadline")}: {date(current.disputeDeadlineAt)}</p> : null}
           {(["buyer", "provider", "owner"] as const).filter(value => current.permissions[value]).length > 1 ? <div className="grid gap-1 text-xs"><span>{t("clientTermination.actingAs")}</span><CompactSelect ariaLabel={t("clientTermination.actingAs")} className="w-full" triggerClassName="h-11" value={role} disabled={busy || !!action} onChange={value => setRole(value as ClientTerminationRole)}
             options={(["buyer", "provider", "owner"] as const).filter(value => current.permissions[value]).map(value => ({ value, label: t(`clientTermination.role.${value}`) }))} /></div> : null}
@@ -207,7 +213,7 @@ function TerminationDialogContent({ actor, id, initialRole, initialAction, onClo
             <div className="flex flex-wrap justify-end gap-2"><Button variant="ghost" isDisabled={busy} onPress={() => { setAction(null); setError(""); }}>{t("common.cancel")}</Button><Button variant="primary" className="whitespace-nowrap" isDisabled={busy || loading || reviewRequired || !allowed || action === "decision" && !validAward || action !== "withdraw" && !terminationExplanationValid(note, action !== "dispute")} onPress={() => void submit()}>{t(busy ? "common.loading" : "common.save")}</Button></div>
           </section> : null}
           {current.chatAvailable ? <div className="grid gap-1 text-xs"><a className="justify-self-start underline" href={`/?chat=${encodeURIComponent(current.installationId)}`} target="_blank" rel="noopener noreferrer">{t("clientTermination.chat")}</a><p className="text-muted-foreground">{t("clientTermination.chatHelp")}</p></div> : null}
-          <details className="min-w-0 text-xs"><summary className="min-h-9 cursor-pointer py-2 font-medium">{t("clientTermination.timeline")}</summary><ol className="grid gap-3 py-2">{current.events.map(event => <li key={event.id} className="grid min-w-0 gap-1 border-l-2 border-border pl-3"><p>{t(`clientTermination.event.${["accepted","provider_waiver","owner_decision","provider_response","buyer_withdrawal","timeout_waiver","disputed"].includes(event.action) ? event.action as "accepted" : "other"}`)} · {date(event.createdAt)}</p>{event.note ? <p className="whitespace-pre-wrap break-words text-muted-foreground">{event.note}</p> : null}</li>)}</ol>{current.eventsNextCursor ? <Button size="sm" variant="ghost" isDisabled={busy || loading} onPress={() => void moreEvents()}>{t("marketWallet.more")}</Button> : null}</details>
+          <details className="min-w-0 text-xs"><summary className="min-h-9 cursor-pointer py-2 font-medium">{t("clientTermination.timeline")}</summary><ol className="grid gap-3 py-2">{current.events.map(event => <li key={event.id} className="grid min-w-0 gap-1 border-l-2 border-border pl-3"><p>{t(`clientTermination.event.${["accepted","provider_waiver","owner_decision","provider_response","buyer_withdrawal","timeout_waiver","disputed","reclaim_contested","reclaim_compensation"].includes(event.action) ? event.action as "accepted" : "other"}`)} · {date(event.createdAt)}</p>{event.note ? <p className="whitespace-pre-wrap break-words text-muted-foreground">{event.note}</p> : null}</li>)}</ol>{current.eventsNextCursor ? <Button size="sm" variant="ghost" isDisabled={busy || loading} onPress={() => void moreEvents()}>{t("marketWallet.more")}</Button> : null}</details>
           {!action && (current.permissions.provider || current.permissions.owner) ? <details className="min-w-0 text-xs" open={hostHistoryOpen} onToggle={event => setHostHistoryOpen(event.currentTarget.open)}><summary className="min-h-9 cursor-pointer py-2 font-medium">{t("clientTermination.hostHistory")}</summary>{hostHistoryOpen ? <ClientTerminationWorkList hostId={current.hostId} excludeId={current.id} revision={current.version} onOpen={next => { if (!busyRef.current) { setHistoryId(next); setAction(null); setSaved(false); setHostHistoryOpen(false); } }} /> : null}</details> : null}
         </> : null}
         {saved ? <p role="status" className="text-sm text-success">{t("clientTermination.saved")}</p> : null}

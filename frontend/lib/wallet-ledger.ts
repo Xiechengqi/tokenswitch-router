@@ -79,6 +79,7 @@ export function ledgerHref(entry: Pick<MarketWalletTransaction, "kind" | "target
     case "client_renewal":
     case "client_usage":
     case "client_refund":
+    case "client_reclaim_pay":
       return clientMarketTenantHref(target);
     case "client_compensation":
       return clientMarketMineHref();

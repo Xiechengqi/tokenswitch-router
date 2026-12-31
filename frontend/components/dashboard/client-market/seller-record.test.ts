@@ -5,7 +5,7 @@ import test from "node:test";
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import type { SellerRentalRecord } from "@/lib/online-client-market";
 import { rentalOwnEnd } from "./price-changes";
-import { reclaimEffectText, reclaimText, recordRows } from "./seller-record";
+import { reclaimComingText, reclaimCostText, reclaimEffectText, reclaimText, recordRows } from "./seller-record";
 
 const fresh: SellerRentalRecord = {
   everRented: false, rentals: 0, active: 0, reclaimed: 0, violationClaimed: 0,
@@ -84,4 +84,43 @@ test("the reclaim dialog says what each choice does to the record, as the Router
   for (const file of ["./seller-workspace.tsx", "../account-client-section.tsx"]) {
     assert.match(source(file), /ownEnd: rentalOwnEnd\([a-z]+, Math\.floor\(Date\.now\(\) \/ 1000\)\), reclaimed: /);
   }
+});
+
+test("the reclaim dialog says what each choice pays the tenant", () => {
+  const now = 1_800_000_000;
+  const day = 86400;
+  const compensation = { rateBps: 1000, capUnits: "86400000", payableUnits: "86400000" };
+  const month = { ownEnd: now + 20 * day, compensation };
+  const text = (target: Parameters<typeof reclaimCostText>[0], mode: Parameters<typeof reclaimCostText>[1], reason: Parameters<typeof reclaimCostText>[2] = "need_machine", t = zh) =>
+    reclaimCostText(target, mode, reason, now, t === zh ? "zh-CN" : "en", t);
+  assert.equal(text(month, "notice"), "租客会另外得到约 $10.00，从你这笔租金收入里扣。");
+  assert.equal(text(month, "notice", "need_machine", en), "The tenant also gets about $10.00, taken from your income on this rental.");
+  assert.equal(text(month, "period_end"), "不用赔。");
+  // The month runs out before a 24-hour notice does.
+  assert.equal(text({ ...month, ownEnd: now + day }, "notice"), "不用赔。");
+  for (const claimed of [text(month, "immediate"), text(month, "notice", "tenant_violation")]) {
+    assert.equal(claimed, "不自动赔。租客不认可可以申请，由站长裁定。");
+  }
+  assert.match(text({ ...month, compensation: { ...compensation, payableUnits: "0" } }, "notice"), /有多少扣多少，不会动你的余额/);
+  // An older rental, a trial or an older Router: nothing was agreed, nothing is said.
+  for (const compensation of [undefined, null]) assert.equal(text({ ...month, compensation }, "notice"), "");
+  for (const file of ["./seller-workspace.tsx", "../account-client-section.tsx"]) assert.match(source(file), /compensation: [a-z]+\.reclaimCompensation/);
+});
+
+test("the tenant reads what a coming reclaim pays only when it cuts the paid month short", () => {
+  const lease = { reclaimEffectiveAt: 100, reclaimReason: "need_machine" as const, reclaimCompensation: { rateBps: 1000, capUnits: "86400000", payableUnits: "43200000" } };
+  const text = (patch: Partial<Parameters<typeof reclaimComingText>[0]>, paidThrough: number | null = 200) => reclaimComingText({ ...lease, ...patch }, paidThrough, "zh-CN", zh);
+  assert.equal(text({}), "卖家另外补偿你约 $5.00。");
+  assert.match(text({ reclaimReason: "tenant_violation" }), /72 小时内申请/);
+  for (const value of [text({}, 100), text({}, null), text({ reclaimEffectiveAt: null }), text({ reclaimCompensation: undefined }), text({ reclaimCompensation: null })]) assert.equal(value, "");
+});
+
+test("renting shows both sides the same rate, and only where the Router froze it", () => {
+  assert.match(zh("clientMarket.record.sellerPays", { rate: 10 }), /没用完的租金全退，再赔你月租的 10%/);
+  assert.match(zh("clientMarket.record.youPay", { rate: 10 }), /赔卖家月租的 10%/);
+  assert.match(en("clientMarket.record.sellerPays", { rate: 7.25 }), /plus 7\.25% of the monthly rent/);
+  const checkout = source("./client-checkout.tsx");
+  assert.match(checkout, /const bothSidesPay = paid && !trialOnly && quote\.terms\.reclaimCompensation === true;/);
+  assert.match(checkout, /\{bothSidesPay && <EarlyEndTerms rateBps=\{quote\.terms\.terminationPolicy\.rateBps\} \/>\}/);
+  assert.match(checkout, /\{!bothSidesPay && <p>\{t\("clientTermination\.quote"/);
 });

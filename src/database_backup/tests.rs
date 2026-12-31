@@ -106,10 +106,9 @@ fn migration_version(db: &crate::db::Connection) -> i64 {
 /// Takes the newest migration back, so opening the database applies it again.
 fn rewind_newest(db: &crate::db::Connection) {
     db.execute_batch(
-        "ALTER TABLE usage_comparisons DROP COLUMN burn;
-         ALTER TABLE usage_comparisons DROP COLUMN charged;
-         ALTER TABLE usage_comparisons DROP COLUMN fair;
-         DELETE FROM schema_migrations WHERE version=233",
+        "DROP TABLE client_reclaim_compensations;
+         ALTER TABLE client_termination_quote_terms DROP COLUMN reclaim_compensation;
+         DELETE FROM schema_migrations WHERE version=234",
     )
     .unwrap();
 }

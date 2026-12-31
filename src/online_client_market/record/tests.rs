@@ -67,6 +67,7 @@ fn rent_on(c: &Connection, lease: &str, host: &str, seller: &str, kind: Kind, st
         &at,
     )
     .unwrap();
+    crate::client_market_termination::freeze_quote_tx(c, lease).unwrap();
     let contract = wallet::prepare_contract_tx(
         c,
         &wallet::PrepareContract {
@@ -183,6 +184,19 @@ fn record(c: &Connection, seller: &str, now: i64) -> RentalRecord {
     of(c, [seller], now).remove(seller).unwrap()
 }
 
+/// The compensation uses the record's own test: an early reclaim of a paid month
+/// owes it, and nothing else does.
+fn assert_owed(c: &Connection, kind: Kind, reclaimed: i64) {
+    let owed: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM client_reclaim_compensations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owed, if kind == Kind::Month { reclaimed } else { 0 });
+}
+
 /// `(rentals, active, reclaimed)` after one rental ran through `ending`.
 fn after(kind: Kind, start: i64, now: i64, ending: impl Fn(&Connection)) -> (i64, i64, i64) {
     let c = crate::test_support::database().unwrap();
@@ -190,6 +204,7 @@ fn after(kind: Kind, start: i64, now: i64, ending: impl Fn(&Connection)) -> (i64
     ending(&c);
     let record = record(&c, "seller", now);
     assert!(record.ever_rented);
+    assert_owed(&c, kind, record.reclaimed);
     (record.rentals, record.active, record.reclaimed)
 }
 
@@ -384,24 +399,100 @@ fn endings_the_seller_did_not_cause_never_count() {
 #[test]
 fn a_reclaim_whose_accounting_is_deferred_still_counts() {
     let now = stamp();
-    let result = after(Kind::Month, now - 10 * DAY, now, |c| {
-        // The fence stands even when the wallet refuses the termination record.
+    let c = crate::test_support::database().unwrap();
+    rent(&c, "a", "seller", Kind::Month, now - 10 * DAY);
+    // The fence stands even when the wallet refuses the termination record.
+    let service = text(
+        &c,
+        "SELECT service_ref FROM market_platform_contracts WHERE product_ref=?1",
+        "a",
+    );
+    let refer = |to: &str| {
         c.execute(
-            "UPDATE market_platform_contracts SET service_ref='someone-else'",
-            [],
+            "UPDATE market_platform_contracts SET service_ref=?1",
+            params![to],
         )
         .unwrap();
-        reclaim(c, "a", "immediate", now);
-        assert_eq!(
-            number(
-                c,
-                "SELECT count(*) FROM client_market_terminations WHERE installation_id=?1",
-                "a"
-            ),
-            0
-        );
-    });
-    assert_eq!(result, (1, 0, 1));
+    };
+    refer("someone-else");
+    reclaim(&c, "a", "immediate", now);
+    let ended = "SELECT count(*) FROM client_market_terminations WHERE installation_id=?1";
+    let counts = |c: &Connection| {
+        let record = record(c, "seller", now);
+        (record.rentals, record.active, record.reclaimed)
+    };
+    assert_eq!(number(&c, ended, "a"), 0);
+    assert_eq!(counts(&c), (1, 0, 1));
+    assert_owed(&c, Kind::Month, 0);
+    // The retry records it at the same cutoff, compensation included.
+    refer(&service);
+    reconcile::automatic_exit_tx(&c, "a", now).unwrap();
+    assert_eq!(number(&c, ended, "a"), 1);
+    assert_eq!(counts(&c), (1, 0, 1));
+    assert_owed(&c, Kind::Month, 1);
+}
+
+#[test]
+fn each_page_reads_what_a_reclaim_costs_and_only_where_it_applies() {
+    let now = stamp();
+    let c = crate::test_support::database().unwrap();
+    rent(&c, "month", "seller", Kind::Month, now - 10 * DAY);
+    rent(&c, "trial", "seller", Kind::Trial(TRIAL), now - DAY);
+    rent(&c, "open", "seller", Kind::Open, now - DAY);
+    let seller = || {
+        let scope = SellerInventoryScope {
+            seller_id: "seller",
+            ..Default::default()
+        };
+        let rows = super::super::seller_items(&c, &scope, -1, 0).unwrap();
+        json!(rows)
+    };
+    let of = |rows: &Value, key: &str, id: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[key] == id)
+            .unwrap()
+            .clone()
+    };
+    let dollar = (100 * 86_400).to_string();
+    let rows = seller();
+    let cost = &of(&rows, "id", "month")["reclaimCompensation"];
+    assert_eq!(cost["rateBps"], 1000);
+    assert_eq!(cost["capUnits"], dollar);
+    // Nothing has been earned yet, so nothing could be paid.
+    assert_eq!(cost["payableUnits"], "0");
+    for id in ["trial", "open"] {
+        assert!(of(&rows, "id", id).get("reclaimCompensation").is_none());
+    }
+    let config = crate::store::tests::test_config("client-reclaim-cost");
+    let tenant = |user: &str| {
+        let query = LeaseListQuery {
+            current: false,
+            focus: None,
+            lease_id: None,
+        };
+        json!(super::super::buyer_leases(&c, &config, user, &query).unwrap())
+    };
+    let month = || of(&tenant("buyer-month"), "leaseId", "month");
+    assert!(month().get("reclaimCompensation").is_none());
+    reclaim(&c, "month", "notice", now);
+    assert_eq!(month()["reclaimCompensation"]["capUnits"], dollar);
+    // Once it is over the seller reads what was taken from the income instead.
+    fence(&c, "month", now + DAY);
+    c.execute_batch(
+        "DROP TRIGGER trg_client_reclaim_compensation_immutable;
+         PRAGMA ignore_check_constraints=ON;",
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE client_reclaim_compensations SET paid_units=86400",
+        [],
+    )
+    .unwrap();
+    let ended = of(&seller(), "id", "month");
+    assert!(ended.get("reclaimCompensation").is_none());
+    assert_eq!(ended["reclaimPaidUnits"], "86400");
 }
 
 #[test]

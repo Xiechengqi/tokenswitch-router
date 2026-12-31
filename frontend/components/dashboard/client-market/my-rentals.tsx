@@ -24,6 +24,7 @@ import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "@/component
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { outageDuration, trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
+import { reclaimComingText } from "./seller-record";
 import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, clientReclaimBannerKey, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
@@ -193,6 +194,7 @@ function RentalCard({
   // Anything else (ending, cleaning) is on its way out.
   const leaving = !active && !starting;
   const reclaimAt = leaving ? null : lease.reclaimEffectiveAt ?? null;
+  const coming = reclaimComingText(lease, lease.paidThrough, locale, t);
   const trial = inTrial(lease);
   const trialOnly = trial && lease.afterTrial === "end";
   const paused = lease.contractStatus === "suspended";
@@ -296,6 +298,7 @@ function RentalCard({
           <p className="min-w-0">
             {reclaimAt ? t(clientReclaimBannerKey(reclaimAt, lease.paidThrough), { date: date(reclaimAt) }) : t("clientMarket.mine.reclaimedBanner")}
             {lease.reclaimReason ? ` ${t("clientMarket.mine.reclaimReason", { reason: t(`clientMarket.reclaim.reason.${lease.reclaimReason}`) })}` : ""}
+            {reclaimAt && coming ? ` ${coming}` : ""}
             {lease.reclaimNote ? (
               <span className="mt-1 block whitespace-pre-wrap break-words text-amber-900">{t("clientMarket.mine.reclaimNote", { note: lease.reclaimNote })}</span>
             ) : null}

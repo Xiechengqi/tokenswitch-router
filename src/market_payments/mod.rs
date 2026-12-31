@@ -8541,6 +8541,10 @@ async fn unlock_due_earnings(state: &ServerState) {
     if crate::client_market_termination::recover_cleanup_isolated(&conn, &now()).is_err() {
         tracing::warn!("Client cleanup financial recovery deferred");
     }
+    // Before earnings mature, so a waiting compensation is taken from them.
+    if crate::client_market_termination::recover_reclaims_isolated(&conn, &now(), 50).is_err() {
+        tracing::warn!("Client reclaim compensation recovery deferred");
+    }
     let result = crate::market_finance::unlock_due_earnings_isolated(&conn, &now(), 200);
     if result.is_err() {
         tracing::warn!("market earning maturity deferred");

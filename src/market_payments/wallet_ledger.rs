@@ -51,6 +51,7 @@ enum Kind {
     ClientUsage,
     ClientRefund,
     ClientCompensation,
+    ClientReclaimPay,
     ServicePayment,
     ServiceRenewal,
     ServiceUsage,
@@ -242,12 +243,24 @@ struct Subject {
     market: Option<Market>,
     title: Option<String>,
     target_id: Option<String>,
+    /// A service dispute that settled an early Client reclaim.
+    reclaim: bool,
+}
+
+impl Subject {
+    fn source<'a>(&self, source: &'a str) -> &'a str {
+        if self.reclaim {
+            "client_reclaim"
+        } else {
+            source
+        }
+    }
 }
 
 fn product_market(product: &str) -> Option<Market> {
     match product {
         "share" => Some(Market::Share),
-        "client_host" => Some(Market::Client),
+        "client_host" | "client_reclaim" => Some(Market::Client),
         _ => None,
     }
 }
@@ -336,7 +349,8 @@ const SERVICE_SUBJECT: &str = "
         LEFT JOIN online_client_leases l ON l.id=c.product_ref AND l.seller_id=?1
         WHERE ms.id=j.source_id AND c.provider_user_id=?1 AND c.product_kind='client_host')
     ELSE (
-        SELECT json_array(c.product_kind,
+        SELECT json_array(CASE WHEN j.source_kind='service_dispute' AND EXISTS(SELECT 1 FROM client_reclaim_compensations
+                WHERE dispute_id=j.source_id) THEN 'client_reclaim' ELSE c.product_kind END,
             CASE c.product_kind WHEN 'share' THEN sh.subdomain
                  ELSE coalesce(l.host_label,r.client_subdomain,l.alias) END,
             CASE c.product_kind WHEN 'share' THEN s.id ELSE coalesce(r.id,l.id) END)
@@ -374,6 +388,7 @@ fn service_subject(source: &str, data: Option<String>) -> db::Result<Subject> {
         _ => product.as_deref().and_then(product_market),
     };
     Ok(Subject {
+        reclaim: product.as_deref() == Some("client_reclaim"),
         market,
         title,
         target_id,
@@ -450,6 +465,7 @@ fn classify(source: &str, action: &str, delta: i64, market: Option<Market>, dail
         "client_termination" => ClientRefund,
         "client_compensation" => ClientCompensation,
         "monthly_segment" if action == "platform_cover" => EarningConversion,
+        "client_reclaim" => ClientReclaimPay,
         "service_dispute" => ServiceDispute,
         "earning_conversion" => EarningConversion,
         "buyer_refund" => ExternalRefund,
@@ -529,6 +545,7 @@ fn entry(
                 market: Some(Market::Share),
                 title: row.get(13)?,
                 target_id: row.get(12)?,
+                ..Subject::default()
             }
         }
         _ => lookup_service_subject(conn, user, &source_kind, &row.get::<_, String>(2)?, &action)?,
@@ -536,7 +553,13 @@ fn entry(
     let kind = if legacy_trade {
         Kind::LegacyTrade
     } else {
-        classify(&source_kind, &action, delta_units, subject.market, &daily)
+        classify(
+            subject.source(&source_kind),
+            &action,
+            delta_units,
+            subject.market,
+            &daily,
+        )
     };
     Ok(WalletTransactionView {
         id: row.get(0)?,

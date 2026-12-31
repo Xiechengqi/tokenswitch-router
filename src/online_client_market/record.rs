@@ -31,25 +31,43 @@ pub(super) struct RentalRecord {
 // rental has no end of its own. The set time decides, not the exit, so a tenant
 // who leaves early under a month-end reclaim does not count against the seller.
 // `schedule_tx` caps a notice at that end, hence the full day for a trial.
-const HISTORY: &str = "
-WITH requested(seller) AS (SELECT DISTINCT value FROM json_each(?1))
-SELECT r.seller_id, r.activated_at, coalesce(r.cutoff_at,r.released_at), r.reclaim_reason IS 'tenant_violation',
+//
+// Needs `r`, `q`, the termination `t` and the [`LEASE_TERM_JOINS`]; `?2` is the
+// full notice. The compensation for an early reclaim uses the same test.
+const RECLAIMED_EARLY: &str = "
     coalesce(r.reclaim_effective_at IS NOT NULL AND r.reclaim_cancelled_at IS NULL
         AND coalesce(t.reason='provider_reclaim', r.reclaim_effective_at<=r.cutoff_at)
         AND CASE WHEN c.paid_started_at IS NOT NULL THEN r.reclaim_effective_at<unixepoch(p.period_end)
                  WHEN c.id IS NOT NULL THEN c.trial_seconds_remaining>0
                       AND (r.reclaim_mode='immediate' OR r.reclaim_effective_at-r.reclaim_requested_at>=?2)
                  WHEN q.free_days IS NOT NULL THEN r.reclaim_effective_at<r.grant_until
-                 ELSE 1 END, 0)
-FROM requested s CROSS JOIN online_client_leases r ON r.seller_id=s.seller
+                 ELSE 1 END, 0)";
+const HISTORY_JOINS: &str = "
 JOIN online_client_quotes q ON q.id=r.quote_id
 LEFT JOIN client_market_terminations t ON t.installation_id=r.id";
 
 fn history_sql() -> String {
     format!(
-        "{HISTORY}{LEASE_TERM_JOINS}
+        "
+WITH requested(seller) AS (SELECT DISTINCT value FROM json_each(?1))
+SELECT r.seller_id, r.activated_at, coalesce(r.cutoff_at,r.released_at), r.reclaim_reason IS 'tenant_violation',{RECLAIMED_EARLY}
+FROM requested s CROSS JOIN online_client_leases r ON r.seller_id=s.seller{HISTORY_JOINS}{LEASE_TERM_JOINS}
 WHERE r.activated_at IS NOT NULL AND r.buyer_id!=r.seller_id"
     )
+}
+
+/// Whether the seller took this ended rental back before its own end.
+pub(crate) fn reclaimed_early_tx(c: &Connection, lease: &str) -> Result<bool, AppError> {
+    c.query_row(
+        &format!(
+            "SELECT {RECLAIMED_EARLY} FROM online_client_leases r{HISTORY_JOINS}{LEASE_TERM_JOINS} WHERE r.id=?1"
+        ),
+        params![lease, seller::RECLAIM_NOTICE_SECS],
+        |r| r.get(0),
+    )
+    .optional()
+    .market()
+    .map(Option::unwrap_or_default)
 }
 
 #[derive(Default)]

@@ -103,9 +103,12 @@ export function ClientTerminationRecord({ item, role, onOpen }: {
         <p className="break-all text-muted-foreground">{role !== "buyer" ? item.buyerEmail : item.providerEmail}</p>
         <p className="text-muted-foreground">{t("clientTermination.cutoff")}: {new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(item.cutoffAt))}</p>
         <dl className="grid grid-cols-2 gap-x-4 gap-y-1 tabular-nums">{([
-          ["clientTermination.return", item.returnedUnits], ["clientTermination.compensation", item.compensationUnits],
-          ["clientTermination.held", item.status === "disputed" && BigInt(item.heldUnits) === 0n ? item.compensationUnits : item.heldUnits],
-          ["clientTermination.credited", item.creditedUnits],
+          ["clientTermination.return", item.returnedUnits],
+          ...(item.reclaimCompensation ? [["clientTermination.reclaim.amount", item.reclaimCompensation.paidUnits] as const] : [
+            ["clientTermination.compensation", item.compensationUnits] as const,
+            ["clientTermination.held", item.status === "disputed" && BigInt(item.heldUnits) === 0n ? item.compensationUnits : item.heldUnits] as const,
+            ["clientTermination.credited", item.creditedUnits] as const,
+          ]),
         ] as const).map(([key, value]) => <React.Fragment key={key}><dt>{t(key)}</dt><dd className="text-right">{formatWalletUnits(value, "$", locale)}</dd></React.Fragment>)}</dl>
         {item.claim ? <p className="whitespace-pre-wrap break-words rounded bg-muted p-2">{item.claim}</p> : null}
         <p>{t("clientTermination.responsibility")}: {t(`clientTermination.${item.responsibility as "buyer" | "provider" | "platform" | "none" | "undetermined"}`)}</p>

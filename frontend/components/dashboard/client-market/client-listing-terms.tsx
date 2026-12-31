@@ -172,6 +172,7 @@ export function ListingTermsFields({
               </span>
             ) : null}
           </label>
+          {paid ? <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.reclaimRule")}</p> : null}
         </>
       ) : null}
     </div>

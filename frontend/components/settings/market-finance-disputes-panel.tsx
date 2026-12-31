@@ -9,8 +9,20 @@ import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { clientTerminationHref } from "@/lib/client-termination";
 import { getAdminMarketServiceDisputes, resolveMarketServiceDispute, type MarketServiceDispute } from "@/lib/market-wallet-api";
 import { formatWalletUnits, parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
+
+function ReclaimFacts({ reclaim }: { reclaim: NonNullable<MarketServiceDispute["reclaim"]> }) {
+  const { locale, t } = useLocaleText();
+  const amount = formatWalletUnits(reclaim.capUnits, "$", locale);
+  return <div className="grid min-w-0 gap-1 text-xs leading-5">
+    {reclaim.violation && reclaim.sellerNote ? <p className="whitespace-pre-wrap break-words">{t("clientMarket.mine.reclaimNote", { note: reclaim.sellerNote })}</p> : null}
+    <p className="font-medium text-foreground">{t(reclaim.state === "deciding" ? "settings.marketFinance.reclaimCap"
+      : reclaim.violation ? "settings.marketFinance.reclaimNextDecision" : "settings.marketFinance.reclaimNextPayment", { amount })}</p>
+    <a className="justify-self-start rounded underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" href={clientTerminationHref(reclaim.terminationId)} target="_blank" rel="noopener noreferrer">{t("online.exitRecord")}</a>
+  </div>;
+}
 
 export function MarketFinanceDisputesPanel() {
   const { locale, t } = useLocaleText();
@@ -62,7 +74,8 @@ export function MarketFinanceDisputesPanel() {
     {disputes.length ? <ul className="grid gap-2">{disputes.map((item) => <li key={item.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-sm">
       <div className="grid min-w-0 gap-1">
         <span className="break-all font-mono text-xs">{item.contractId}</span>
-        <span className="break-all text-xs text-muted-foreground">{item.reasonCode} · {item.buyerUserId} → {item.providerUserId}</span>
+        <span className="break-all text-xs text-muted-foreground">{item.reclaim?.state === "deciding" ? t("settings.marketFinance.reclaimContested") : item.reasonCode} · {item.buyerUserId} → {item.providerUserId}</span>
+        {item.reclaim ? <ReclaimFacts reclaim={item.reclaim} /> : null}
       </div>
       <Button size="sm" variant="outline" className="min-h-11 whitespace-nowrap" isDisabled={busy} onPress={() => {
         setSelected(item); setAmount("0.00"); setReason(""); setConfirmed(false); setError("");
@@ -78,6 +91,7 @@ export function MarketFinanceDisputesPanel() {
           <form onSubmit={(event) => void submit(event)}>
             <Modal.Body className="grid max-h-[65vh] min-w-0 gap-3 overflow-y-auto text-sm">
               {selected ? <p className="break-all font-mono text-xs">{selected.contractId}</p> : null}
+              {selected?.reclaim ? <ReclaimFacts reclaim={selected.reclaim} /> : null}
               <p className="text-xs text-muted-foreground">{t("settings.marketFinance.disputeRefundLimit")}</p>
               {selected ? <p className="text-sm font-medium tabular-nums">{t("settings.marketFinance.disputeRefundable", { amount: formatWalletUnits(selected.refundableUnits, "$", locale) })}</p> : null}
               <label className="grid gap-1">

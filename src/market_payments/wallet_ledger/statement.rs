@@ -175,7 +175,7 @@ fn entry(row: &Row<'_>) -> db::Result<Entry> {
             } else {
                 row.get(9)?
             },
-            target_id: None,
+            ..Subject::default()
         },
         "share_daily" | "share_daily_day" => {
             // SQLite stores both flags as integers, including EXISTS in json_array.
@@ -199,12 +199,19 @@ fn entry(row: &Row<'_>) -> db::Result<Entry> {
                 market: Some(Market::Share),
                 title,
                 target_id,
+                ..Subject::default()
             }
         }
         _ => service_subject(&source, row.get(4)?)?,
     };
     Ok(Entry {
-        kind: classify(&source, &action, delta, subject.market, &daily),
+        kind: classify(
+            subject.source(&source),
+            &action,
+            delta,
+            subject.market,
+            &daily,
+        ),
         subject,
         key,
         model: row.get(3)?,
@@ -346,7 +353,7 @@ impl Totals {
             | ShareWholeRenewal | ShareGroup | ShareGroupRenewal | ShareRefund | ShareSeat
             | ShareSeatRenewal | ShareUsage | ShareAddon | ShareAddonRefund | ShareSeatRefund
             | ClientPayment | ClientRenewal | ClientUsage | ClientRefund | ServicePayment
-            | ServiceRenewal | ServiceUsage | ServiceRefund | ServiceDispute => {
+            | ServiceRenewal | ServiceUsage | ServiceRefund | ServiceDispute | ClientReclaimPay => {
                 self.spend.add(&e);
                 if !details {
                     return;
