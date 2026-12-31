@@ -8,6 +8,7 @@ mod api;
 mod bark;
 mod cf;
 mod client_chat;
+mod client_clock;
 mod client_logs;
 mod client_market_audit;
 mod client_market_coordination;
@@ -1553,6 +1554,11 @@ async fn run_route_health_probe_cycle(
         if reason == "route_changed" {
             return;
         }
+        store.client_clock.record_probe(
+            &target.installation_id,
+            reason,
+            chrono::Utc::now().timestamp(),
+        );
         metrics.record_web_probe_result(reason);
         if let Err(err) = store
             .record_installation_route_health(&target.installation_id, status, reason, router_epoch)

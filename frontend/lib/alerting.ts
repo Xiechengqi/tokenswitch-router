@@ -10,7 +10,7 @@ export function alertChannelLabel(channel: string) {
 }
 
 export function retiredAlertLabel(kind: unknown, reason: unknown) {
-  if (kind === "router_peer_down" && reason === "watch_removed") return "metrics.peer.removed";
+  if ((kind === "router_peer_down" || kind === "client_entry_failing") && reason === "watch_removed") return "metrics.peer.removed";
   return reason === "rule_replaced" ? "metrics.llm.ruleReplaced" : null;
 }
 

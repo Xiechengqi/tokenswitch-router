@@ -162,6 +162,21 @@ export function localizedNotice(item: UserNotification, locale: string) {
         : null;
     return { title: copy[notificationKindKey(eventKind)], summary };
   }
+  if (eventKind === "share_account_failed" || eventKind === "share_account_ok") {
+    const { accounts } = payload;
+    if (!Array.isArray(accounts) || !accounts.length) return null;
+    const copy = messages[locale.startsWith("zh") ? "zh-CN" : "en"];
+    const account = accounts[0]?.name;
+    const count = accounts.length;
+    const failed = eventKind === "share_account_failed";
+    if (count > 1) {
+      const title = copy[failed ? "notificationCenter.accountsFailed" : "notificationCenter.accountsOk"];
+      return { title: interpolate(title, { count }), summary: null };
+    }
+    if (typeof account !== "string" || !account.trim() || /[@\r\n]/.test(account)) return null;
+    const title = copy[failed ? "notificationCenter.accountFailed" : "notificationCenter.accountOk"];
+    return { title: interpolate(title, { account }), summary: null };
+  }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (eventKind === "topup_reversed" && !payload.titleZh) return null;
   const overflowLimit = (eventKind === "token_key_limit_low" || eventKind === "token_key_limit_used")
@@ -243,6 +258,11 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 
 /** Only open market alerts can supply a dashboard path. Never follow a payload URL. */
 export function notificationHref(item: UserNotification): string {
+  if (item.eventKind === "share_account_failed" || item.eventKind === "share_account_ok") {
+    const { accounts } = item.payload;
+    const id = Array.isArray(accounts) && accounts[0]?.shares?.[0]?.id;
+    return typeof id === "string" && id ? "/?focusKind=share&focusId=" + encodeURIComponent(id) : "/";
+  }
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
   if (item.category === "system" && item.objectKind === "incident"
     && (item.payload.kind === "database_backup_stale" || item.payload.kind === "database_backup_offsite_stale")) return "/operations/?section=service";

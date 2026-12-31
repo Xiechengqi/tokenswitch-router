@@ -95,6 +95,7 @@ use crate::scheduling_signals::{
     ShareFeedbackKind, ShareFeedbackRequest, ShareFeedbackResponse, ShareHeadroomEntry,
     ShareHeadroomRequest, ShareHeadroomResponse,
 };
+use crate::server_state::DashboardSnapshot;
 use crate::shutdown::Feed;
 use crate::store::{ShareForTest, image_result_path};
 use crate::supplier_prices::admin as supplier_admin;
@@ -1681,6 +1682,10 @@ async fn upgrade_installation(
                 .map_err(|error| {
                     AppError::Internal(format!("client upgrade request failed: {error}"))
                 })?;
+            state
+                .store
+                .client_clock
+                .observe_response(&installation_id, &response);
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
@@ -1962,6 +1967,10 @@ async fn reconcile_installation_upgrade_status_from_client(
         .map_err(|error| {
             AppError::ServiceUnavailable(format!("client upgrade status request failed: {error}"))
         })?;
+    state
+        .store
+        .client_clock
+        .observe_response(installation_id, &response);
     let status = response.status();
     let body = read_bounded_upgrade_status_body(response).await?;
     if !status.is_success() {
@@ -2069,7 +2078,7 @@ async fn client_upgrade_target(
             method: method.to_string(),
             path_and_query: path_and_query.to_string(),
             body_sha256: crate::ingress_context::body_sha256_hex(body),
-            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+            issued_at_ms: state.store.client_clock.issued_at_ms(installation_id),
         },
         &control_secret,
     )
@@ -2395,17 +2404,17 @@ async fn dashboard(
         require_dashboard_session_email(session.as_ref().map(|a| a.email.clone()))?;
     }
     let viewer_key = dashboard_viewer_cache_key(session.as_ref());
-    let (body, etag) = state
+    let snapshot = state
         .dashboard_cache
         .get_or_build(viewer_key, build_dashboard(&state, session.as_ref()))
         .await?;
-    Ok(dashboard_cached_response(&headers, body, etag))
+    Ok(dashboard_cached_response(&headers, snapshot))
 }
 
 async fn build_dashboard(
     state: &ServerState,
     session: Option<&AuthSession>,
-) -> Result<(Bytes, String), AppError> {
+) -> Result<DashboardSnapshot, AppError> {
     let viewer_email = session.map(|a| a.email.as_str());
     let mut runtime_config = state.config.clone();
     let viewer_is_admin = {
@@ -2432,7 +2441,9 @@ async fn build_dashboard(
         .await?;
     populate_visible_ticker(&mut response, snapshot, global_ticker_logs);
     apply_dashboard_request_log_visibility(&mut response, viewer_is_admin, viewer_email);
-    dashboard_body_and_etag(&response)
+    let (body, etag) = dashboard_body_and_etag(&response)?;
+    drop(response);
+    Ok(DashboardSnapshot::new(body, etag).await)
 }
 
 /// The signed-in account's own latest AI requests for the map's "mine only"
@@ -2540,12 +2551,30 @@ fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn dashboard_cached_response(headers: &HeaderMap, body: Bytes, etag: String) -> Response {
-    let not_modified = crate::share_market::if_none_match_matches(headers, &etag);
+fn dashboard_cached_response(headers: &HeaderMap, snapshot: DashboardSnapshot) -> Response {
+    let DashboardSnapshot { body, gzip, etag } = snapshot;
+    let not_modified = etag_matches(headers, &etag);
+    let gzip = gzip.filter(|_| accepts_gzip(headers));
+    let send_gzip = gzip.is_some();
+    let etag = if send_gzip {
+        format!("\"{}-gzip\"", etag.trim_matches('"'))
+    } else {
+        etag
+    };
     let mut response = if not_modified {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+        let mut response = (
+            [(header::CONTENT_TYPE, "application/json")],
+            gzip.unwrap_or(body),
+        )
+            .into_response();
+        if send_gzip {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        response
     };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -2553,7 +2582,7 @@ fn dashboard_cached_response(headers: &HeaderMap, body: Bytes, etag: String) -> 
     );
     response.headers_mut().insert(
         header::VARY,
-        HeaderValue::from_static("Authorization, Cookie"),
+        HeaderValue::from_static("Authorization, Cookie, Accept-Encoding"),
     );
     if let Ok(value) = HeaderValue::from_str(&etag) {
         response.headers_mut().insert(header::ETAG, value);
@@ -5572,13 +5601,14 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
-        let not_modified = dashboard_cached_response(&headers, body.clone(), etag.clone());
+        let snapshot = dashboard_fixture(body, etag.clone());
+        let not_modified = dashboard_cached_response(&headers, snapshot.clone());
         assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(
             not_modified.headers().get(header::ETAG).unwrap(),
             &HeaderValue::from_str(&etag).unwrap()
         );
-        let fresh = dashboard_cached_response(&HeaderMap::new(), body, etag.clone());
+        let fresh = dashboard_cached_response(&HeaderMap::new(), snapshot);
         assert_eq!(fresh.status(), StatusCode::OK);
         assert_eq!(
             fresh.headers().get(header::CACHE_CONTROL).unwrap(),
@@ -5597,6 +5627,120 @@ mod tests {
             sha256_hex(&serde_json::to_vec(&canonical_json(&value)).unwrap())
         );
         (serde_json::to_vec(&fingerprint).unwrap().into(), etag)
+    }
+
+    fn dashboard_fixture(body: Bytes, etag: impl Into<String>) -> DashboardSnapshot {
+        DashboardSnapshot {
+            body,
+            etag: etag.into(),
+            gzip: None,
+        }
+    }
+
+    fn gunzip_dashboard(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut body)
+            .unwrap();
+        body
+    }
+
+    #[tokio::test]
+    async fn dashboard_negotiates_gzip_and_revalidates_both_encodings() {
+        let body = Bytes::from_static(br#"{"generatedAt":"now","shares":[]}"#);
+        let mut snapshot = DashboardSnapshot::new(body.clone(), "\"dash\"".into()).await;
+        for (encoding, tag) in [
+            (None, "\"dash\""),
+            (Some("gzip;q=0"), "\"dash\""),
+            (Some("gzip"), "\"dash-gzip\""),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = encoding {
+                headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+            }
+            let response = dashboard_cached_response(&headers, snapshot.clone());
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::VARY],
+                "Authorization, Cookie, Accept-Encoding"
+            );
+            assert_eq!(response.headers()[header::ETAG], tag);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-cache"
+            );
+            let (parts, payload) = response.into_parts();
+            let bytes = axum::body::to_bytes(payload, 1024).await.unwrap();
+            if encoding == Some("gzip") {
+                assert_eq!(parts.headers[header::CONTENT_ENCODING], "gzip");
+                assert_eq!(gunzip_dashboard(&bytes), body.as_ref());
+            } else {
+                assert!(!parts.headers.contains_key(header::CONTENT_ENCODING));
+                assert_eq!(bytes, body);
+            }
+            for validator in ["\"dash\"", "\"dash-gzip\"", "W/\"dash\"", "W/\"dash-gzip\""] {
+                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static(validator));
+                let response = dashboard_cached_response(&headers, snapshot.clone());
+                assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(response.headers()[header::ETAG], tag);
+                assert_eq!(
+                    response.headers()[header::VARY],
+                    "Authorization, Cookie, Accept-Encoding"
+                );
+                assert!(
+                    axum::body::to_bytes(response.into_body(), 0)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        snapshot.gzip = None;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let fallback = dashboard_cached_response(&headers, snapshot);
+        assert!(!fallback.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(fallback.headers()[header::ETAG], "\"dash\"");
+        assert_eq!(
+            axum::body::to_bytes(fallback.into_body(), 1024)
+                .await
+                .unwrap(),
+            body
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_reuses_one_gzip_per_viewer_until_a_write() {
+        let cache = crate::server_state::DashboardSnapshotCache::new();
+        let build = |key: &'static str| async move {
+            Ok(DashboardSnapshot::new(Bytes::from(key), format!("\"{key}\"")).await)
+        };
+        let first = cache
+            .get_or_build("a".into(), build("owner"))
+            .await
+            .unwrap();
+        let other = cache
+            .get_or_build("b".into(), build("buyer"))
+            .await
+            .unwrap();
+        let hit = cache
+            .get_or_build("a".into(), async { panic!("rebuilt") })
+            .await
+            .unwrap();
+        assert_eq!(
+            first.gzip.as_ref().unwrap().as_ptr(),
+            hit.gzip.as_ref().unwrap().as_ptr()
+        );
+        assert_eq!(gunzip_dashboard(hit.gzip.as_ref().unwrap()), b"owner");
+        assert_eq!(gunzip_dashboard(other.gzip.as_ref().unwrap()), b"buyer");
+        cache.invalidate();
+        assert!(cache.get("a").is_none() && cache.get("b").is_none());
+        let fresh = cache
+            .get_or_build("a".into(), build("updated"))
+            .await
+            .unwrap();
+        assert_eq!(fresh.body, "updated");
+        assert_eq!(gunzip_dashboard(fresh.gzip.as_ref().unwrap()), b"updated");
     }
 
     #[test]
@@ -5665,13 +5809,16 @@ mod tests {
         for key in &keys {
             cache
                 .get_or_build(key.clone(), async {
-                    Ok((Bytes::from(key.clone()), format!("etag-{key}")))
+                    Ok(dashboard_fixture(
+                        Bytes::from(key.clone()),
+                        format!("etag-{key}"),
+                    ))
                 })
                 .await
                 .unwrap();
         }
         for key in &keys {
-            let (body, etag) = cache
+            let DashboardSnapshot { body, etag, .. } = cache
                 .get_or_build(key.clone(), async { panic!("evicted viewer") })
                 .await
                 .unwrap();
@@ -5688,7 +5835,11 @@ mod tests {
         let guest = dashboard_viewer_cache_key(None);
         let user = dashboard_viewer_cache_key(Some(&dev_auth_session()));
         for key in [&guest, &user] {
-            cache.insert_if_current(cache.generation(), key.clone(), Bytes::new(), "tag".into());
+            cache.insert_if_current(
+                cache.generation(),
+                key.clone(),
+                dashboard_fixture(Bytes::new(), "tag"),
+            );
         }
         tokio::time::advance(Duration::from_millis(1999)).await;
         assert!(cache.get(&user).is_some());
@@ -5707,14 +5858,14 @@ mod tests {
         cache
             .get_or_build(guest.clone(), async {
                 tokio::time::advance(Duration::from_millis(100)).await;
-                Ok((Bytes::from_static(b"first"), "one".into()))
+                Ok(dashboard_fixture(Bytes::from_static(b"first"), "one"))
             })
             .await
             .unwrap();
         tokio::time::advance(Duration::from_millis(4900)).await;
-        let (body, _) = cache
+        let DashboardSnapshot { body, .. } = cache
             .get_or_build(guest, async {
-                Ok((Bytes::from_static(b"second"), "two".into()))
+                Ok(dashboard_fixture(Bytes::from_static(b"second"), "two"))
             })
             .await
             .unwrap();
@@ -5725,7 +5876,11 @@ mod tests {
     async fn dashboard_cache_prunes_expired_before_evicting_the_oldest_of_sixteen() {
         let cache = crate::server_state::DashboardSnapshotCache::new();
         let insert = |key: String| {
-            assert!(cache.insert_if_current(cache.generation(), key, Bytes::new(), "tag".into()));
+            assert!(cache.insert_if_current(
+                cache.generation(),
+                key,
+                dashboard_fixture(Bytes::new(), "tag")
+            ));
         };
         insert(dashboard_viewer_cache_key(None));
         insert("expired".into());
@@ -5749,14 +5904,16 @@ mod tests {
             cache.get_or_build("anonymous".into(), async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 tokio::task::yield_now().await;
-                Ok((Bytes::from(vec![42; 128]), "shared".into()))
+                Ok(dashboard_fixture(Bytes::from(vec![42; 128]), "shared"))
             })
         });
         let results = futures_util::future::join_all(requests).await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let (first, _) = results[0].as_ref().unwrap();
+        let first = &results[0].as_ref().unwrap().body;
         for result in &results {
-            let (body, tag) = result.as_ref().unwrap();
+            let DashboardSnapshot {
+                body, etag: tag, ..
+            } = result.as_ref().unwrap();
             assert_eq!(body.as_ptr(), first.as_ptr());
             assert_eq!(tag, "shared");
         }
@@ -5772,13 +5929,13 @@ mod tests {
         let mut rest = Box::pin(join_all((0..5).map(|_| {
             cache.get_or_build("a".into(), async {
                 calls.fetch_add(1, Ordering::Relaxed);
-                Ok((Bytes::from_static(b"a"), "tag-a".into()))
+                Ok(dashboard_fixture(Bytes::from_static(b"a"), "tag-a"))
             })
         })));
         assert!(poll!(&mut rest).is_pending());
-        let (other, _) = cache
+        let DashboardSnapshot { body: other, .. } = cache
             .get_or_build("b".into(), async {
-                Ok((Bytes::from_static(b"b"), "tag-b".into()))
+                Ok(dashboard_fixture(Bytes::from_static(b"b"), "tag-b"))
             })
             .now_or_never()
             .unwrap()
@@ -5790,7 +5947,7 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         for result in results {
-            assert_eq!(result.unwrap().0, "a");
+            assert_eq!(result.unwrap().body, "a");
         }
     }
 
@@ -5801,8 +5958,7 @@ mod tests {
         cache.insert_if_current(
             started,
             "anonymous".into(),
-            Bytes::from_static(b"{}"),
-            "\"one\"".into(),
+            dashboard_fixture(Bytes::from_static(b"{}"), "\"one\""),
         );
         assert!(cache.get("anonymous").is_some());
         let after_write = cache.invalidate();
@@ -5811,17 +5967,15 @@ mod tests {
         assert!(!cache.insert_if_current(
             started,
             "anonymous".into(),
-            Bytes::from_static(b"{\"stale\":true}"),
-            "\"stale\"".into(),
+            dashboard_fixture(Bytes::from_static(b"{\"stale\":true}"), "\"stale\""),
         ));
         assert!(cache.get("anonymous").is_none());
         assert!(cache.insert_if_current(
             after_write,
             "anonymous".into(),
-            Bytes::from_static(b"{\"fresh\":true}"),
-            "\"fresh\"".into(),
+            dashboard_fixture(Bytes::from_static(b"{\"fresh\":true}"), "\"fresh\""),
         ));
-        let (body, etag) = cache.get("anonymous").unwrap();
+        let DashboardSnapshot { body, etag, .. } = cache.get("anonymous").unwrap();
         assert_eq!(body.as_ref(), b"{\"fresh\":true}");
         assert_eq!(etag, "\"fresh\"");
         assert!(cache.get("other@example.com").is_none());

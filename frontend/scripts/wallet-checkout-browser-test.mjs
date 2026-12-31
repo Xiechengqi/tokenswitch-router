@@ -623,9 +623,22 @@ try {
       policyVersion, status: "pending", checkoutUrl: null, buyerAbandonedAt: null,
       createdAt: new Date().toISOString(), buyerView: view("awaiting_payment"),
     };
+    let conflict = null;
+    const twoFrames = () => tab.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     await tab.route("**/v1/market-wallet/topups", route => route.fulfill({ json: { items: [order], nextCursor: null } }));
-    await tab.route("**/v1/market-wallet/topups/direct-50", route => route.fulfill({ json: order }));
+    await tab.route("**/v1/market-wallet/topups/direct-50", async route => {
+      if (conflict) {
+        conflict.calls.push("order");
+        await twoFrames(); // Leave time to paint any premature warning.
+        if (conflict.paid) return route.fulfill({ json: { ...order, status: "credited", buyerView: view("credited") } });
+      }
+      return route.fulfill({ json: order });
+    });
     await tab.route("**/v1/market-wallet/topups/direct-50/payment-instructions", route => {
+      if (conflict) {
+        conflict.calls.push("instructions");
+        return route.fulfill({ status: 409, json: { message: "Order changed" } });
+      }
       const pending = order.status === "pending";
       return route.fulfill({ json: {
         gatewayStatus: pending ? "pending" : "paid", canPay: pending, canCancel: false,
@@ -642,14 +655,39 @@ try {
       assert.equal(await root.locator("dl dt").count(), fee ? 3 : 1);
       assert.ok(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `checkout overflow at ${width}px`);
     };
+    const checkConflict = async (root, paid) => {
+      const warning = zh ? "暂时无法确认能否付款，请稍后核实此订单。" : "Payment availability cannot be verified yet. Check this order again shortly.";
+      // Observe every render, including a warning that disappears before a locator can see it.
+      await root.evaluate((el, { hint, warning, receipt }) => {
+        const states = window.checkoutStates = [];
+        const record = () => {
+          const text = el.textContent;
+          const state = text.includes(warning) ? "warning" : text.includes(receipt) ? "credited" : text.includes(hint) ? "payable" : "other";
+          if (states.at(-1) !== state) states.push(state);
+        };
+        record();
+        new MutationObserver(record).observe(el, { subtree: true, childList: true, characterData: true });
+      }, { hint, warning, receipt });
+      conflict = { paid, calls: [] };
+      await tab.waitForResponse(res => res.url().endsWith("/payment-instructions") && res.status() === 409);
+      await root.getByText(paid ? receipt : warning, { exact: true }).waitFor({ timeout: 3_000 });
+      await twoFrames();
+      assert.deepEqual(conflict.calls, ["instructions", "order"]);
+      assert.deepEqual(await tab.evaluate(() => window.checkoutStates), ["payable", paid ? "credited" : "warning"]);
+      if (paid) assert.equal(await root.getByRole("button", { name: zh ? "取消支付" : "Cancel payment" }).count(), 0);
+      conflict = null;
+    };
     const url = `${baseUrl}/wallet-checkout/?topup=${order.id}`;
     await tab.goto(url);
     await checkPending(tab.getByRole("main"));
+    if (!zh) await checkConflict(tab.getByRole("main"), false);
+    if (width === 390) await checkConflict(tab.getByRole("main"), true);
     await tab.goto(`${baseUrl}/account/wallet/`);
     await tab.locator("form[data-topup-channel]").getByRole("button", { name: zh ? "继续支付" : "Continue paying", exact: true }).click();
     const dialog = tab.getByRole("dialog");
     await checkPending(dialog);
     Object.assign(order, { status: "credited", buyerView: view("credited") });
+    if (!zh) await checkConflict(dialog, true);
     await dialog.getByText(receipt, { exact: true }).waitFor();
     await tab.goto(url);
     await tab.getByText(receipt, { exact: true }).waitFor();

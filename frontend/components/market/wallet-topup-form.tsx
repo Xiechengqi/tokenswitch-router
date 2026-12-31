@@ -174,13 +174,14 @@ export function WalletUsageNote({ busy, onNavigate }: { busy?: boolean; onNaviga
  * way in, so it takes the form's place instead of a dead-end notice.
  * `onNavigate` closes a dialog that outlives the route change.
  */
-export function VoucherBuyPanel({ needMinor, returnPath, onNavigate }: {
+export function VoucherBuyPanel({ needMinor, returnPath, forOrder, onNavigate }: {
   needMinor: number | null;
   returnPath: string | null;
+  forOrder: boolean;
   onNavigate?: () => void;
 }) {
   const { t } = useLocaleText();
-  const { amount, keepOrder } = voucherTopup(needMinor, returnPath);
+  const { amount, keepOrder } = voucherTopup(needMinor, returnPath, forOrder);
   return (
     <div className="grid min-w-0 content-start justify-items-start gap-3 rounded-lg border border-slate-300 bg-slate-50 p-4">
       <p className="flex items-center gap-2 text-sm font-semibold text-slate-900">
@@ -210,6 +211,7 @@ export function WalletTopupForm({
   topups,
   ready,
   returnPath = null,
+  forOrder = true,
   needMinor = null,
   request = 0,
   externalBusy = false,
@@ -228,6 +230,7 @@ export function WalletTopupForm({
   /** False until `topups` reflects the server; submitting waits for it. */
   ready: boolean;
   returnPath?: string | null;
+  forOrder?: boolean;
   /** Additional credit needed, in cents. */
   needMinor?: number | null;
   /** An explicit new request takes precedence over a previous edit. */
@@ -783,7 +786,7 @@ export function WalletTopupForm({
       {wallet.mode === "shadow" ? <p className="text-sm text-muted-foreground">{t("marketWallet.shadow")}</p> : null}
       {!wallet.canTopup ? <>
         {wallet.topupChannelsMissing ? <p className="text-sm text-muted-foreground">{t("marketWallet.noChannelHelp")}</p> : null}
-        <VoucherBuyPanel needMinor={needMinor} returnPath={returnPath} onNavigate={onNavigate} />
+        <VoucherBuyPanel needMinor={needMinor} returnPath={returnPath} forOrder={forOrder} onNavigate={onNavigate} />
       </> : null}
       {wallet.canTopup && (methodOptions.length > 1 || methodOptions.some(({ channel }) => topupHintKey(channel))) ? (
         <fieldset className="grid min-w-0 gap-2 text-sm">

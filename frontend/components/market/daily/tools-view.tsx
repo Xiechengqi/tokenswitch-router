@@ -134,11 +134,11 @@ export function useToolCheck(offered: ToolSource, tool: string, order: Order) {
 export function ToolPicker({ value, change, count }: { value: string; change: (tool: string) => void; count: (tool: string) => number }) {
   const w = useWords();
   return (
-    <span className="relative flex min-w-0 flex-1 basis-36 sm:flex-none sm:basis-auto">
-      <span aria-hidden className="pointer-events-none absolute inset-y-0 left-2.5 inline-flex items-center text-slate-500">
+    <span className="relative flex min-w-0 flex-1 lg:flex-none">
+      <span aria-hidden className="pointer-events-none absolute inset-y-0 left-1.5 inline-flex items-center text-slate-500 lg:left-2.5">
         {value ? <AgentClientLogo client={value} /> : <Wrench className="size-4" />}
       </span>
-      <select aria-label={w("我用的工具", "My tool")} title={value ? toolName(value) : undefined} className={cn(field, "w-full pl-8 pr-8 text-xs")} value={value} onChange={(event) => change(event.target.value)}>
+      <select aria-label={w("我用的工具", "My tool")} title={value ? toolName(value) : undefined} className={cn(field, "w-full pl-6 pr-3 text-xs lg:pl-8 lg:pr-8")} value={value} onChange={(event) => change(event.target.value)}>
         <option value="">{w("全部工具", "All tools")} · {count("")}</option>
         {TOOLS.map(({ key, name }) => <option key={key} value={key}>{name} · {count(key)}</option>)}
       </select>

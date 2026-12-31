@@ -6,6 +6,7 @@
 //! (region · domain · deep link) are built once here so every channel shows
 //! the same, branded, minimal frame.
 
+use crate::client_clock::KIND as CLIENT_ENTRY;
 use crate::entry_health::PEER_KIND;
 use crate::notification_kinds::{self, NoticeLevel};
 
@@ -259,7 +260,7 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
             return;
         }
         "client_removed" => return,
-        "client_recovered" => {}
+        "client_recovered" | CLIENT_ENTRY => {}
         _ if is_market_alert(kind) => {
             if !copy.summary_zh.is_empty() {
                 copy.summary_zh = format!("原告警：{}", sentence(&copy.summary_zh, "。"));
@@ -516,6 +517,7 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
     if matches!(
         kind,
         "platform_email_failing"
+            | CLIENT_ENTRY
             | crate::entry_health::KIND
             | PEER_KIND
             | crate::database_watch::KIND
@@ -917,6 +919,42 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         summary_zh: String::new(),
         summary_en: String::new(),
     };
+    if kind == CLIENT_ENTRY
+        && let Some(entry) = entry
+    {
+        let label = facts.get("name").unwrap_or(&facts["trigger"]["name"]);
+        let name = crate::client_clock::client_name(label.as_str().unwrap_or_default());
+        if resolved && facts["reason"] == "watch_removed" {
+            copy.summary_zh = format!("{name} 已离线或下架，不再跟踪。");
+            copy.summary_en = format!("{name} is offline or removed, so we stopped tracking it.");
+        } else if resolved {
+            copy.summary_zh = format!("{name} 又能打开了。");
+            copy.summary_en = format!("{name} can be opened again.");
+            recovery_summary(&mut copy, kind, facts);
+        } else {
+            let (zh, en) = alert_duration(facts["failedSecs"].as_u64().unwrap_or_default());
+            if facts["reason"] == "tunnel" {
+                copy.summary_zh = format!(
+                    "{name} 有心跳，但隧道已经 {zh}没连上。它的控制台打不开，上面的 Share 可能也用不了。"
+                );
+                copy.summary_en = format!(
+                    "{name} is sending heartbeats, but its tunnel has been down for {en}. Its console won't open, and its Shares may not work."
+                );
+            } else {
+                copy.summary_zh = entry
+                    .copy
+                    .summary_zh
+                    .replace("{name}", name)
+                    .replace("{duration}", &zh);
+                copy.summary_en = entry
+                    .copy
+                    .summary_en
+                    .replace("{name}", name)
+                    .replace("{duration}", &en);
+            }
+        }
+        return copy;
+    }
     if kind == crate::database_backup::offsite::KIND
         && let Some(entry) = entry
     {
@@ -1275,7 +1313,8 @@ impl ComposedNotice {
         Self {
             level,
             kind: kind.to_string(),
-            state: if kind == PEER_KIND && facts["reason"] == "watch_removed" {
+            state: if matches!(kind, PEER_KIND | CLIENT_ENTRY) && facts["reason"] == "watch_removed"
+            {
                 String::new()
             } else {
                 state.to_string()
@@ -1290,6 +1329,7 @@ impl ComposedNotice {
                 || matches!(
                     kind,
                     "llm_target_failing"
+                        | CLIENT_ENTRY
                         | "token_model_unavailable"
                         | "platform_email_failing"
                         | crate::entry_health::KIND
@@ -2175,6 +2215,83 @@ mod tests {
         assert_eq!(done.summary_zh, "主数据库已恢复响应。卡了 17 分钟。");
         assert!(done.summary_en.contains("The outage lasted 17 minutes."));
         assert!(done.action_zh.is_none() && done.action_en.is_none());
+    }
+
+    #[test]
+    fn client_entry_notices_are_bilingual_private_and_distinguish_removal() {
+        let kind = crate::client_clock::KIND;
+        let mut facts = json!({"name":"henlagoon","failedSecs":720,"reason":"tunnel",
+            "ip":"192.0.2.5","email":"test@example.org","error":"RAW_CLIENT_RESPONSE"});
+        let tunnel = run_notice(kind, "firing", facts.clone());
+        assert_eq!(tunnel.level, NoticeLevel::Attention);
+        assert_eq!(tunnel.title_zh, "Client 在线，但打不开");
+        assert_eq!(tunnel.title_en, "Client online but unreachable");
+        assert_eq!(
+            tunnel.summary_zh,
+            "henlagoon 有心跳，但隧道已经 12 分钟没连上。它的控制台打不开，上面的 Share 可能也用不了。"
+        );
+        assert!(
+            tunnel
+                .summary_en
+                .contains("its tunnel has been down for 12 minutes.")
+        );
+        assert_eq!(
+            tunnel.action_zh.as_deref(),
+            Some("重启那台机器上的 tokenswitch-client。还不行，就看它的日志。")
+        );
+        assert!(
+            tunnel
+                .action_en
+                .unwrap()
+                .contains("Restart tokenswitch-client")
+        );
+        assert!(tunnel.facts.is_empty());
+        facts["reason"] = json!("entry");
+        let normal = run_notice(kind, "firing", facts.clone());
+        assert!(
+            normal
+                .summary_zh
+                .contains("Router 已经 12 分钟打不开它的控制台")
+        );
+        assert!(
+            normal
+                .summary_en
+                .contains("open its console for 12 minutes")
+        );
+        for private in ["192.0.2.5", "test@example.org", "RAW_CLIENT_RESPONSE"] {
+            assert!(!normal.telegram_plain().contains(private));
+            facts["name"] = json!(private);
+            assert!(
+                !run_notice(kind, "firing", facts.clone())
+                    .summary_en
+                    .contains(private)
+            );
+        }
+        let fast = run_notice(kind, "resolved", json!({"name":"alpha","durationSecs":20}));
+        assert_eq!(fast.summary_zh, "alpha 又能打开了。告警持续不到 1 分钟。");
+        let ok = run_notice(
+            kind,
+            "resolved",
+            json!({"name":"alpha","durationSecs":3660}),
+        );
+        assert_eq!(ok.summary_zh, "alpha 又能打开了。告警持续 1 小时 1 分钟。");
+        assert_eq!(
+            ok.summary_en,
+            "alpha can be opened again. The alert lasted 1 h 1 min."
+        );
+        assert!(ok.action_zh.is_none() && ok.action_en.is_none());
+        let stopped = run_notice(
+            kind,
+            "resolved",
+            json!({"name":"alpha","reason":"watch_removed"}),
+        );
+        assert_eq!(stopped.summary_zh, "alpha 已离线或下架，不再跟踪。");
+        assert_eq!(
+            stopped.summary_en,
+            "alpha is offline or removed, so we stopped tracking it."
+        );
+        assert!(!stopped.telegram_plain().contains("已恢复"));
+        assert!(!stopped.bark_title().contains("已恢复"));
     }
 
     #[test]

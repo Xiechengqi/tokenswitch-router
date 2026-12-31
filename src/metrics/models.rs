@@ -219,9 +219,15 @@ pub struct ClientMetricsSnapshot {
     pub items: Vec<ClientMetricsItem>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientMetricsItem {
+    #[serde(skip)]
+    pub(crate) entry_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_failing_since: Option<i64>,
     pub installation_id: String,
     pub client_label: String,
     pub status: String,

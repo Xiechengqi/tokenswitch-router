@@ -1596,11 +1596,11 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 
 Router 的 Share/Gateway 转发剥离客户端 `authorization`、`x-api-key` 等凭据头，并注入签名身份上下文。所有隧道路由（含 Client Web）剥离 Cookie，上游 Set-Cookie 不回传浏览器，见 `src/proxy.rs`。
 
-结构见 `src/ingress_context.rs:31-55`:`signatureVersion`(=2)、`protocolEpoch`、`routerId`、`routeId`、`installationId`、`targetLaneId`、`publicHost`、`shareId`、`requestId`、`userEmail`、`userRole`(`owner` / `admin`)、`userCountry`、`isHealthCheck`(仅为 true 时出现)、`method`、`pathAndQuery`、`bodySha256`、`issuedAtMs`。结构拒绝未知字段。
+结构见 `src/ingress_context.rs` 中的 `IngressContext`，包括`signatureVersion`(=2)、`protocolEpoch`、`routerId`、`routeId`、`installationId`、`targetLaneId`、`publicHost`、`shareId`、`requestId`、`userEmail`、`userRole`(`owner` / `admin`)、`userCountry`、`isHealthCheck`(仅为 true 时出现)、`method`、`pathAndQuery`、`bodySha256`、`issuedAtMs`。结构拒绝未知字段。
 
 v2 把上下文绑定到本次请求:`method` 为大写方法,`pathAndQuery` 为以 `/` 开头、不超过 16 KiB 的原始路径与查询串,`bodySha256` 为转发 body 原始字节的小写 hex SHA-256。Share 路由的 `routeId` 为 `share:{shareId}`,Client Web 为 `client:{installationId}`。
 
-签名以 `control_secret`(至少 32 字节)为密钥做 HMAC-SHA256,输入为 `tokenswitch-router-ingress-v2\n{PROTOCOL_EPOCH}\n{encoded_context}`。上下文 JSON 与签名都用 base64url 无填充编码(`sign`,`src/ingress_context.rs:67`)。
+签名以 `control_secret`(至少 32 字节)为密钥做 HMAC-SHA256,输入为 `tokenswitch-router-ingress-v2\n{PROTOCOL_EPOCH}\n{encoded_context}`。上下文 JSON 与签名都用 base64url 无填充编码（见 `src/ingress_context.rs` 的 `sign`）。
 
 Server 侧必须:
 
@@ -1612,7 +1612,11 @@ Server 侧必须:
 
 Server 只在 2026-09-08 00:00 UTC(`V1_COMPAT_UNTIL_MS`)之前接受无请求绑定的 v1 上下文。此后 v1 一律以 `v1_compatibility_ended` 拒绝。
 
-> Router 侧 `sign` 只做字段校验(`issued_at_ms > 0`,`src/ingress_context.rs:101`),**不做接收侧重放窗口检查**。新鲜度与重放判定由 Server 执行;若 Server 放宽窗口或去掉重放缓存,历史签名上下文可被重放。
+**签发时间按目标 Client 的时钟计算。** Router 按 `installationId` 在内存保存最近 5 分钟的偏差，最多 4096 台，满时淘汰最久未更新的一台。偏差为 Client 时间减去 Router 收到请求的时间，单位为毫秒。申请租约、续租和激活隧道时，Router 在等待主库锁前取接收时间，等签名和 nonce 都通过后才采纳。网络延迟会让 Client 显得更慢，因此取窗口内最大的偏差。
+
+偏差绝对值大于 2 秒且不超过 60 秒时，`issuedAtMs` 等于 Router 当前时间加上该偏差。绝对值不超过 2 秒时沿用 Router 时间。超过 60 秒的样本丢弃。并发读写样本时会等待缓存锁，锁内只做内存操作。样本缺失、缓存锁中毒或计算异常时沿用 Router 时间。所有入口签名都遵循这一规则，包括图片、WebSocket 回合和中断、Client 连接鉴权与升级。控制请求的 `x-ctl-*` 签名和 Token 市场派单时间保持原样。
+
+时钟差只来自这台 Client 自己验过签且通过 nonce 检查的请求，或它自己通过隧道返回的时间类拒绝应答。公网请求的 `x-tokenswitch-internal-*` 头会被剥离，不能提供样本。偏差只影响发给这台 Client 的 `issuedAtMs`。签名格式不变，新鲜度和重放窗口仍由 Client 按自己的时钟计算，窗口长度不变。
 
 这个窗口要求 Router 和 Server 主机都保持可信 UTC 时间,但不能通过简单扩大窗口掩盖校时故障。Router 使用外部 HTTPS Date 仲裁观测主机偏差:本机慢 15/25 秒分别告警 warning/critical,本机快 2/4 秒分别告警 warning/critical,为接收边界保留余量。Router 进程不负责改系统时间。
 
@@ -1624,7 +1628,9 @@ Server 拒绝带 ingress 的请求时仍返回空正文 `401`,并仅向 Router �
 | `x-tokenswitch-internal-ingress-age-ms` | 仅时间类错误存在,值为 `server_now - issuedAtMs`,可以为负数 |
 | `x-tokenswitch-internal-ingress-server-time-ms` | 仅时间类错误存在,Server 校验时的 Unix 毫秒时间 |
 
-Router 对所有上游响应无条件剥离 `x-tokenswitch-internal-*`。带 typed freshness 原因的 `401` 映射为 `503 ingress-clock-skew` 并附 `Retry-After: 5`;其他 typed ingress `401` 映射为 `502 ingress-contract-rejected`;没有 typed 头的普通业务 `401` 保持不变。不得根据空正文或 URL 猜测时钟偏差。
+收到目标 Client 的 `401`，且原因为 `expired` 或 `future_timestamp` 时，Router 用 `x-tokenswitch-internal-ingress-server-time-ms` 减去收到应答的时间。差值有效就清掉这台 Client 的旧样本，直接采用新值。没有有效时间和其他拒绝原因都不更新偏差。
+
+Router 剥离上游响应中的 `x-tokenswitch-internal-*`。代理将时间类拒绝映射为 `503 ingress-clock-skew` 并附 `Retry-After: 5`。本次不自动重发，下次签名使用更新后的时间。其他明确的入口拒绝映射为 `502 ingress-contract-rejected`。普通业务 `401` 保持原样，不根据空正文或 URL 猜测原因。
 
 滚动发布必须先部署剥离/识别这些内部头的 Router,再部署发送诊断头的 Server；回滚先 Server 后 Router。
 

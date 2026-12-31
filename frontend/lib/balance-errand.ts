@@ -1,16 +1,26 @@
+import { WALLET_UPCOMING_HREF } from "./dashboard-nav";
 import { safeMarketReturnPath } from "./market-wallet-money";
 
-/** What a buyer left checkout to buy balance for. No quote or secret belongs here. */
+/** No kind means a named checkout, including previously saved orders. */
 export type BalanceErrand = {
+  kind?: "balance";
   requiredUnits: string;
   returnPath: string;
-  label: string;
+  label?: string;
   savedAt: number;
 };
 
 export const BALANCE_ERRAND_TTL_MS = 48 * 60 * 60 * 1000;
 export const BALANCE_ERRAND_EVENT = "tokenswitch-balance-errand";
 const KEY_PREFIX = "tokenswitch.balanceErrand.";
+
+/** A successful empty schedule means zero. An unavailable one leaves the saved target in effect. */
+export function errandMissingUnits(requiredUnits: string, availableUnits: string, liveShortfall: string | null | undefined) {
+  const saved = BigInt(requiredUnits) - BigInt(availableUnits);
+  const live = liveShortfall === undefined ? saved : BigInt(liveShortfall ?? "0");
+  const missing = live < saved ? live : saved;
+  return String(missing > 0n ? missing : 0n);
+}
 
 const key = (actor: string) => KEY_PREFIX + actor;
 const validUnits = (value: unknown): value is string => typeof value === "string" && /^[1-9]\d{0,18}$/.test(value);
@@ -20,16 +30,16 @@ const validLabel = (value: unknown): value is string =>
 function validErrand(value: unknown, now: number): BalanceErrand | null {
   if (!value || typeof value !== "object") return null;
   const item = value as Partial<BalanceErrand>;
-  const returnPath = safeMarketReturnPath(typeof item.returnPath === "string" ? item.returnPath : null);
-  if (!validUnits(item.requiredUnits) || !returnPath || !validLabel(item.label)
+  if (item.kind !== undefined && item.kind !== "balance") return null;
+  const returnPath = item.kind === "balance" && item.returnPath === WALLET_UPCOMING_HREF
+    ? WALLET_UPCOMING_HREF
+    : safeMarketReturnPath(typeof item.returnPath === "string" ? item.returnPath : null);
+  if (!validUnits(item.requiredUnits) || !returnPath
     || typeof item.savedAt !== "number" || !Number.isFinite(item.savedAt)
     || item.savedAt > now || now - item.savedAt >= BALANCE_ERRAND_TTL_MS) return null;
-  return {
-    requiredUnits: item.requiredUnits,
-    returnPath,
-    label: item.label.trim(),
-    savedAt: item.savedAt,
-  };
+  const base = { requiredUnits: item.requiredUnits, returnPath, savedAt: item.savedAt };
+  if (item.kind === "balance") return { ...base, kind: item.kind };
+  return validLabel(item.label) ? { ...base, label: item.label.trim() } : null;
 }
 
 function store() {

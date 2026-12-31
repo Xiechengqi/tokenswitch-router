@@ -2,7 +2,7 @@ import { parseRequestMetering } from "./share-request-metering";
 import type { OwnerAlertEmail } from "./alerting";
 import { parseGrantCapabilityPreview, type GrantCapabilityInput } from "./share-grant-capabilities";
 import { parseCapabilityPreview } from "@/lib/share-capabilities";
-import { authFetch, readAuthState, type AuthState } from "@/lib/auth";
+import { authFetch, callerAbortError, readAuthState, waitForCaller, type AuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import { fixtureFilename } from "@/lib/agent-detection";
 import { routerLogParams, type RouterLogPage, type RouterLogScope } from "@/lib/router-log";
@@ -198,27 +198,11 @@ function storeShareMarketCacheEntry(key: string, entry: ShareMarketGetCacheEntry
   }
 }
 
-function callerAbortError() {
-  return typeof DOMException === "undefined"
-    ? new Error("request aborted")
-    : new DOMException("request aborted", "AbortError");
-}
-
-function assertCurrentLoginContext(started: AuthState) {
+function assertCurrentLoginContext(started: AuthState, signal?: AbortSignal) {
   const current = readAuthState();
-  if (!sameLoginContext(started, current) || loginContextKey(started) !== loginContextKey(current)) {
+  if (signal?.aborted || !sameLoginContext(started, current) || loginContextKey(started) !== loginContextKey(current)) {
     throw callerAbortError();
   }
-}
-
-function waitForCaller<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(callerAbortError());
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(callerAbortError());
-    signal.addEventListener("abort", abort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
 }
 
 async function fetchShareMarketCached<T>(url: string, signal?: AbortSignal): Promise<T> {
@@ -277,11 +261,11 @@ export async function getDashboard(signal?: AbortSignal) {
     headers: etag ? { "If-None-Match": etag } : undefined,
   }, started);
   let response = await request(cached?.etag);
-  assertCurrentLoginContext(started);
+  assertCurrentLoginContext(started, signal);
   if (response.status === 304) {
     if (!cached) {
       response = await request();
-      assertCurrentLoginContext(started);
+      assertCurrentLoginContext(started, signal);
     } else {
       const body = { ...cached.body, generatedAt: new Date().toISOString() };
       dashboardGetCache = { actor, entry: { etag: cached.etag, body } };
@@ -289,10 +273,9 @@ export async function getDashboard(signal?: AbortSignal) {
     }
   }
   const body = await parseJson<DashboardResponse>(response);
-  assertCurrentLoginContext(started);
-  if (loginContextKey(readAuthState()) === actor) {
-    dashboardGetCache = { actor, entry: { etag: response.headers.get("etag") || undefined, body } };
-  }
+  assertCurrentLoginContext(started, signal);
+  if (loginContextKey(readAuthState()) !== actor) throw callerAbortError();
+  dashboardGetCache = { actor, entry: { etag: response.headers.get("etag") || undefined, body } };
   return body;
 }
 

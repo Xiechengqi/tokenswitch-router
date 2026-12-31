@@ -350,11 +350,13 @@ impl MetricsRegistry {
             let mut baseline = self.alert_router_baseline.lock().await;
             (baseline.previous_for(&router), baseline.committed.is_some())
         };
-        let (clients, client_metrics_error) = match read_clients(app_store).await {
+        let (mut clients, client_metrics_error) = match read_clients(app_store).await {
             Ok(clients) => (clients, None),
             Err(error) => (None, Some(error.to_string())),
         };
         let client_timeout = clients.is_none() && client_metrics_error.is_none();
+        // Only the totals go into the metrics database.
+        let client_items = clients.as_mut().map(|c| std::mem::take(&mut c.items));
         // Stalled or incomplete projection must not clear an open service incident.
         let projection = self.writer.status();
         let mut llm = if projection.is_current(host.timestamp) && !projection.backfilling {
@@ -422,6 +424,11 @@ impl MetricsRegistry {
                         .unavailable_kinds
                         .insert(crate::entry_health::KIND.into());
                 }
+                app_store.client_clock.add_conditions(
+                    &mut conditions,
+                    client_items.as_deref(),
+                    host.timestamp,
+                );
                 peer_generation = self
                     .peers
                     .add_conditions(&mut conditions, tokio::time::Instant::now());
@@ -491,8 +498,13 @@ impl MetricsRegistry {
         } else {
             None
         };
-        let clients = read_clients(app_store).await.ok().flatten();
-        if clients.is_none() {
+        let mut clients = read_clients(app_store).await.ok().flatten();
+        if let Some(snapshot) = &mut clients {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            for client in &mut snapshot.items {
+                app_store.client_clock.describe(client, now_ms);
+            }
+        } else {
             unavailable.push("clients");
         }
         let active = alerting

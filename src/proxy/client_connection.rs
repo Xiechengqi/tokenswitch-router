@@ -86,7 +86,7 @@ pub(super) async fn password_owner(
             method: "GET".into(),
             path_and_query: path.into(),
             body_sha256: ingress::body_sha256_hex(&[]),
-            issued_at_ms: Utc::now().timestamp_millis(),
+            issued_at_ms: state.store.client_clock.issued_at_ms(id),
         },
         &secret,
     )
@@ -104,6 +104,7 @@ pub(super) async fn password_owner(
         .send()
         .await
         .map_err(|_| unavailable())?;
+    state.store.client_clock.observe_response(id, &response);
     if response.status() == StatusCode::UNAUTHORIZED {
         return Err(unauthenticated());
     }

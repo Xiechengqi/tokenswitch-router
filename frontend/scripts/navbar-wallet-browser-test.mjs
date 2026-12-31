@@ -86,6 +86,15 @@ try {
     }, providers: [] });
     if (path.endsWith("/channels")) return json(route, []);
     if (path.endsWith("/topups") || path.endsWith("/transactions")) return json(route, { items: [], nextCursor: null });
+    if (path.endsWith("/secret-protection")) return json(route, { block: false, items: [] });
+    if (path === "/v1/market-wallet/upcoming") return json(route, null);
+    if (path === "/v1/market-wallet/vouchers" || path.endsWith("/awaiting")) return json(route, { items: [], next: null });
+    if (path === "/v1/market-wallet/statement") return json(route, {
+      month: "2026-12", months: ["2026-12"], count: 0, openingUnits: "0", closingUnits: "0", topupUnits: "0", topupReversalUnits: "0",
+      externalRefundUnits: "0", incomeUnits: "0", transferInUnits: "0", transferOutUnits: "0", voucherUnits: "0", voucherIssueUnits: "0",
+      voucherRedeemUnits: "0", otherUnits: "0", otherInUnits: "0", otherOutUnits: "0", previousNetUnits: null, items: [],
+      spend: { grossUnits: "0", refundUnits: "0", netUnits: "0", count: 0 },
+    });
     if (path.endsWith("/rooms")) return json(route, { rooms: [], totalUnread: 0 });
     return json(route, {});
   });
@@ -180,7 +189,7 @@ try {
   await preferences.getByRole("button", { name: "Currency: CNY. Switch to USD", exact: true }).click();
   await expectAmount("$17.00");
   await preferences.getByRole("button", { name: "Language: English. Switch to 中文", exact: true }).click();
-  assert.match(await balance.getAttribute("aria-label"), /平台余额/);
+  await page.locator('[data-wallet-balance][aria-label*="平台余额"]').waitFor();
   console.log("PASS failed/malformed response recovery, USD/CNY conversion, and bilingual labels");
 
   available = "9223372036854775807";

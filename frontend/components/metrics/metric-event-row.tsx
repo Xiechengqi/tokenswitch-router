@@ -1,4 +1,5 @@
 import type { useLocaleText } from "@/components/i18n/locale-provider";
+import { retiredAlertLabel } from "@/lib/alerting";
 import type { MetricEvent } from "@/lib/types";
 import { formatDateTime } from "@/lib/utils";
 
@@ -17,6 +18,7 @@ export function MetricEventRow({ event, full, locale, t }: {
     : details?.entityKind === "model" ? t("metrics.refusals.model") : null;
   const summary = (zh ? copy?.summaryZh : copy?.summaryEn)
     || (entity && typeof details?.entityId === "string" ? `${entity} ${details.entityId}` : null);
+  const retired = retiredAlertLabel(event.kind, details?.reason);
   const state = eventStates.find((value) => value === (details?.transition ?? details?.status));
   const dot = severity === "critical" ? "bg-red-500" : severity === "warning" ? "bg-amber-500" : "bg-slate-400";
   return (
@@ -26,7 +28,7 @@ export function MetricEventRow({ event, full, locale, t }: {
         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
           <span className="text-sm font-medium">
             {title}
-            {state ? <span className="whitespace-nowrap text-xs text-slate-600"> · {t(`metrics.alerts.status.${state}`)}</span> : null}
+            {state ? <span className="whitespace-nowrap text-xs text-slate-600"> · {t(retired ?? `metrics.alerts.status.${state}`)}</span> : null}
           </span>
           <span className="text-xs text-muted-foreground">{formatDateTime(event.timestamp * 1000, locale)}</span>
         </div>

@@ -1,41 +1,104 @@
 "use client";
-import { LimitLine, LimitWindows } from "./limits";
-import { MaintenanceLine } from "@/components/market/maintenance";
-import { BurnNote, UsageTrend } from "../usage-comparison";
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Info } from "lucide-react";
+import { AgentClientLogo } from "@/components/common/agent-client-logo";
+import { InfoHint } from "@/components/common/info-hint";
+import { VerificationBadge } from "@/components/common/market-verification";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { Empty, field, heading } from "@/components/market/token/common";
 import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
 import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import type { AlertCriteria } from "@/components/market/alerts/messages";
+import { MaintenanceLine, maintenanceText } from "@/components/market/maintenance";
+import { Empty, field, heading } from "@/components/market/token/common";
 import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
-import { Block, DailyBuyer, WorkTime, choice, chosen, Discount, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
+import { actualText } from "../actual-price";
+import { BurnNote, burnNoteText, UsageTrend } from "../usage-comparison";
+import { LimitLine, LimitWindows } from "./limits";
+import { Block, DailyBuyer, WorkTime, choice, chosen, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords } from "./common";
 import { dayAdvice } from "./guidance";
 import { BuyerAccess } from "./access";
 import { SellerNamed, SellerNotice } from "./custom-source";
-import { shareReason, weekUptime } from "./messages";
+import { accessMessage, limitWarning, shareReason, weekUptime } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
+import { compactSpeed, mobileStats, shopReminder } from "./shop-summary";
 import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { toolName, toolsFor, toolShelf, worksIn } from "./tools";
-import { ToolDetail, ToolLine, ToolPicker } from "./tools-view";
+import { ToolDetail, ToolPicker } from "./tools-view";
 import { Estimate, PrivateRecord } from "./whole";
 import {
-  actualRate, cheapest, choices, cost, family, familyKeyName, familyName, filterFamilies, money, nearest, nextReset, parallel, parallelRange, refusal, searchTerms, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
+  actualRate, cheapest, choices, cost, family, familyKeyName, familyName, filterFamilies, forcedRefundCount, forcedRefundText, money, nearest, nextReset, parallel, parallelRange, planName, refusal, searchTerms, selectedFamily, sorted, type Catalog, type Item, type Sort, type Words,
 } from "./model";
 
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
 const PRESETS = [15, 30, 60, 120, 180];
-const GRID =
-  "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)_minmax(13.5rem,1.4fr)_8rem_11rem]";
+const GRID = "grid min-w-0 items-center gap-y-1 lg:grid-cols-[minmax(0,1.8fr)_minmax(0,1.15fr)_minmax(0,1fr)_minmax(0,1fr)_9.5rem] lg:gap-x-3 lg:gap-y-0 xl:gap-x-4";
+const ROW = "scroll-mt-32 xl:scroll-mt-52 min-w-0 border-b border-slate-200 px-2.5 py-2.5 last:border-b-0 sm:px-5 lg:py-1";
+const ACTION = "h-9 shrink-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+function OfferName({ item, showVerification }: { item: Item; showVerification?: boolean }) {
+  const name = planName(item, useWords());
+  return (
+    <div className="flex min-w-0 items-center gap-2 lg:col-start-1 lg:row-start-1">
+      <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white">
+        <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined, providerName: item.providerType }} size={18} />
+      </span>
+      <strong title={name} className="min-w-0 text-sm font-semibold text-slate-900 max-lg:line-clamp-2 max-lg:wrap-anywhere lg:truncate">{name}</strong>
+      {showVerification && item.source?.verification && <span className="hidden shrink-0 lg:inline-flex"><VerificationBadge value={item.source.verification} /></span>}
+    </div>
+  );
+}
+
+function ToolIcons({ item, narrow }: { item: Item; narrow: boolean }) {
+  const w = useWords();
+  const tools = toolsFor(item).filter((one) => one.fits);
+  if (!tools.length) return null;
+  return (
+    <span className={cn("mr-1.5 inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap", narrow && "max-xl:hidden")}>
+      <span className="sr-only">{w("能用在", "Works in")}</span>
+      {tools.slice(0, 3).map(({ key, name }) => (
+        <span key={key} role="img" aria-label={name} title={name}><AgentClientLogo client={key} /></span>
+      ))}
+      {tools.length > 3 && <span className="ml-0.5">{w(`等 ${tools.length} 种`, `${tools.length} total`)}</span>}
+    </span>
+  );
+}
+
+function Reminder({ text, more }: NonNullable<ReturnType<typeof shopReminder>>) {
+  const w = useWords();
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1 text-amber-800 max-lg:order-first">
+      <span className="truncate" title={text}>{text}</span>
+      {more > 0 && <>
+        <span aria-hidden className="shrink-0 tabular-nums">+{more}</span>
+        <span className="sr-only">{w(`还有 ${more} 条提醒，在详情里`, `${more} more ${more === 1 ? "warning" : "warnings"} in details`)}</span>
+      </>}
+    </span>
+  );
+}
+
+function Quota({ item, wanted, compact }: { item: Item; wanted: number; compact?: boolean }) {
+  const w = useWords();
+  if (item.whole) return <div className={compact ? "truncate" : undefined}><Estimate rate={item.rateMilli} capacity={item.capacity} /></div>;
+  const mine = item.own || item.subscriptionId ? 0 : wanted;
+  const left = w(`共 $${item.totalDailyUsd}/天，剩 $${item.availableDailyUsd}`, `$${item.availableDailyUsd} of $${item.totalDailyUsd}/day left`);
+  return (
+    <div className="grid min-w-0 gap-1">
+      <Block total={item.totalDailyUsd} sold={item.soldParts} mine={mine} />
+      <p className={cn(sub, "flex justify-between gap-x-1 tabular-nums", !compact && "flex-wrap")}>
+        {mine > 0 && <span className="shrink-0">{w("你买走 ", "You take ")}<b className="font-semibold text-slate-900">${mine}</b></span>}
+        <span className={compact ? "truncate" : undefined} title={left}>{left}</span>
+      </p>
+    </div>
+  );
+}
 
 export function whyNot(item: Item, wanted: number, w: Words, at: (ms: number) => string) {
   const left = item.availableDailyUsd;
@@ -149,6 +212,7 @@ export function Shop({
   const mine = toolName(tool);
   const best = cheapest(buyable);
   const low = best[0]?.rateMilli ?? 0;
+  const lowest = (item: Item) => item.steady && best.includes(item) && buyable.length > 1;
   const cheaperUnsteady = !!best[0]?.steady && buyable.some((item) => !item.steady && actualRate(item) < actualRate(best[0]));
   const reset = clock.time(nextReset(now));
   const minimum = data?.policy.minDailyUsd ?? 15;
@@ -159,6 +223,20 @@ export function Shop({
     : whole
       ? w(`${buyable.length} 个可租，最低`, `${buyable.length} to choose from, from`)
       : w(`${buyable.length} 个可买，最低`, `${buyable.length} to choose from, from`);
+  const stockShort = whole
+    ? w(`${buyable.length} 件可租`, `${buyable.length} to rent`)
+    : w(`${buyable.length} 件可买`, `${buyable.length} available`);
+  const compare = buyable.some((item) => item.allowSevenDays) ? t("shareMarket.term.compare") : w("30 天价格", "30 days");
+  const atOnce = parallel(wanted, data?.policy.maxParallel ?? 10);
+  const quotaNote = whole
+    ? w(
+        "一个账号只租给你一个人，不设每日额度，只受官方限额约束。租期 30 天。",
+        "The account behind it serves nobody but you. There is no daily quota, only the provider's own limits. Rented for 30 days.",
+      )
+    : w(
+        `按官方 API 价格折算的用量。每天 ${reset} 重置，没用完不结转。最多 ${atOnce} 个请求同时进行。`,
+        `Usage at official API prices. Resets every day at ${reset}; nothing carries over. Up to ${atOnce} requests at once.`,
+      );
   const name = (key: string) => {
     const group = groups.get(key);
     if (group) {
@@ -179,61 +257,94 @@ export function Shop({
     return out;
   };
   const remind = <AlertButton market="share" criteria={criteria()} alerts={alerts} />;
+  const accountAction = (item: Item) => item.own ? (
+    <span className={sub}>{w("你的商品", "Yours")}</span>
+  ) : item.subscriptionId ? (
+    <Button size="sm" variant="outline" className={ACTION} onPress={() => openMine(item.subscriptionId!)}>{w("已订阅", "Subscribed")}</Button>
+  ) : null;
+  const details = (item: Item) => (
+    <button type="button" aria-expanded={open === item.id} aria-controls={"daily-" + item.id}
+      className={cn(ACTION, "inline-flex items-center rounded text-xs font-medium text-accent hover:underline focus-visible:outline-none")}
+      onClick={() => setOpen(open === item.id ? "" : item.id)}>
+      {w("详情", "Details")}
+      <ChevronRight aria-hidden className={cn("size-3 transition-transform motion-reduce:transition-none", open === item.id && "rotate-90")} />
+    </button>
+  );
+
+  const more = (item: Item, reason?: string | null) => open === item.id && (
+    <More item={item} wanted={wanted} reset={reset} lowest={lowest(item)} tool={tool} reason={reason}
+      trialUsd={reason == null && item.trial ? data!.policy.trialUsdMicros / 1_000_000 : undefined} />
+  );
+  const reminderFor = (item: Item) => shopReminder(item, w, {
+    incompatibleTool: item === guest ? mine : undefined,
+    burn: burnNoteText({ item, dailyUsd: wanted }, t),
+    limit: item.blockedReason === "quota_blocked" ? undefined : limitWarning(item.officialLimits, w, clock, undefined, item.outageResetMs),
+    maintenance: maintenanceText(item.maintenance, true, now, clock, t),
+  });
 
   return (
     <div className="grid min-w-0 gap-4">
-      <section aria-label={w("选择每日额度", "Choose a daily quota")} className="z-10 grid min-w-0 items-center gap-x-8 gap-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:px-5 md:grid-cols-[auto_minmax(0,1fr)_auto] xl:sticky xl:top-20">
-        <div className="grid gap-2">
-          <h2 className={label}>{w("每天需要多少额度？", "How much do you need a day?")}</h2>
-          {whole ? (
-            <p className="flex h-12 items-center text-2xl font-semibold text-slate-900">{w("整个 Share", "The whole Share")}</p>
-          ) : (
-            <Stepper id="daily-quota" name={w("每日额度，美元", "Daily quota in dollars")} value={wanted} min={minimum} onChange={want} />
-          )}
-        </div>
-        <div className="grid min-w-0 gap-2">
-          <div role="group" aria-label={w("常用额度", "Common amounts")} className="flex min-w-0 flex-wrap gap-1">
-            {PRESETS.filter((daily) => daily >= minimum).map((daily) => (
-              <button key={daily} type="button" aria-pressed={wanted === daily} className={cn(choice, wanted === daily ? chosen : other)} onClick={() => want(daily)}>
-                ${daily}
-              </button>
-            ))}
-            <button type="button" aria-pressed={whole} className={cn(choice, whole ? chosen : other)} onClick={rentWhole}>
-              {w("整租", "Whole Share")}
-              <span className="font-normal">{w("独享", "Just you")}</span>
-            </button>
+      <section aria-label={w("选择每日额度", "Choose a daily quota")} className="z-10 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-y-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 shadow-sm sm:px-5 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:gap-x-8 lg:gap-y-4 lg:py-4 xl:sticky xl:top-20">
+        <h2 className="order-first flex items-center text-xs font-semibold text-slate-900 lg:hidden">
+          {w("每天需要多少额度？", "Daily quota")}
+          <InfoHint label={w("怎么算的", "How it works")} trigger={<span className="grid size-9 place-items-center text-slate-600"><Info aria-hidden className="size-4" /></span>}>
+            <span className="grid gap-1 text-left font-normal">
+              <span>{quotaNote}</span>
+              {buyable.length > 0 && <span>{compare}</span>}
+              {!whole && text && <span>{text}</span>}
+            </span>
+          </InfoHint>
+        </h2>
+        <div className="-m-px col-span-full flex min-w-0 items-center gap-2 overflow-x-auto p-px lg:contents">
+          <div className="grid shrink-0 gap-2">
+            <h2 className={cn(label, "hidden lg:block")}>{w("每天需要多少额度？", "How much do you need a day?")}</h2>
+            {whole ? (
+              <p className="flex h-9 items-center text-base font-semibold text-slate-900 lg:h-12 lg:text-2xl">{w("整个 Share", "The whole Share")}</p>
+            ) : (
+              <Stepper size="shop" id="daily-quota" name={w("每日额度，美元", "Daily quota in dollars")} value={wanted} min={minimum} onChange={want} />
+            )}
           </div>
-          <p className={sub}>
-            {whole
-              ? w(
-                  "一个账号只租给你一个人，不设每日额度，只受官方限额约束。租期 30 天。",
-                  "The account behind it serves nobody but you. There is no daily quota, only the provider's own limits. Rented for 30 days.",
-                )
-              : w(
-                  `按官方 API 价格折算的用量。每天 ${reset} 重置，没用完不结转。最多 ${parallel(wanted, data?.policy.maxParallel ?? 10)} 个请求同时进行。`,
-                  `Usage at official API prices. Resets every day at ${reset}; nothing carries over. Up to ${parallel(wanted, data?.policy.maxParallel ?? 10)} requests at once.`,
-                )}
-          </p>
+          <div className="contents lg:grid lg:min-w-0 lg:gap-2">
+            <div role="group" aria-label={w("常用额度", "Common amounts")} className="flex shrink-0 gap-2 lg:min-w-0 lg:flex-wrap lg:gap-1">
+              {PRESETS.filter((daily) => daily >= minimum).map((daily) => (
+                <button key={daily} type="button" aria-pressed={wanted === daily} className={cn(choice, wanted === daily ? chosen : other)} onClick={() => want(daily)}>
+                  ${daily}
+                </button>
+              ))}
+              <button type="button" aria-pressed={whole} className={cn(choice, whole ? chosen : other)} onClick={rentWhole}>
+                {w("整租", "Whole Share")}
+                <span className="font-normal">{w("独享", "Just you")}</span>
+              </button>
+            </div>
+            <p className={cn(sub, "hidden lg:block")}>{quotaNote}</p>
+          </div>
         </div>
-        <div aria-live="polite" className="flex flex-wrap items-baseline gap-x-2 tabular-nums md:grid md:justify-items-end">
+        <div aria-live="polite" className="order-first flex min-w-0 flex-wrap items-baseline justify-end gap-x-1 text-right tabular-nums lg:order-none lg:grid lg:justify-items-end lg:gap-x-2">
           {buyable.length ? (
             <>
-              <span className={sub}>{stockSummary}</span>
-              <b className="text-2xl font-semibold leading-8 text-slate-900">{money(cost(wanted, low))}</b>
-              <span className={sub}>{buyable.some((item) => item.allowSevenDays) ? t("shareMarket.term.compare") : w("30 天价格", "30 days")}</span>
+              <span className={cn(sub, "lg:hidden")}>{stockShort}{cheaperUnsteady ? w("，稳定的最低", ", steady from") : w("，最低", ", from")}</span>
+              <span className={cn(sub, "hidden lg:inline")}>{stockSummary}</span>
+              <b className="text-sm font-semibold text-slate-900 lg:text-2xl lg:leading-8">{money(cost(wanted, low))}</b>
+              <span className={cn(sub, "hidden lg:inline")}>{compare}</span>
             </>
           ) : data ? (
             <span className={sub}>{whole ? w("暂时没有可租的", "Nothing to rent right now") : w("这个额度暂时没有", "Nothing at this amount")}</span>
           ) : null}
         </div>
+        <p className="col-span-full text-xs leading-5 text-slate-600 lg:hidden">
+          {whole
+            ? w("独享 30 天，无每日额度，只受官方限额约束。", "Just you for 30 days. Only provider limits apply.")
+            : w(`每天 ${reset} 重置，用不完不结转，最多 ${atOnce} 个同时用`, `Resets ${reset} daily, no rollover, up to ${atOnce} at once`)}
+        </p>
         {!whole && (
-          <div className={cn(sub, "grid min-w-0 gap-1 tabular-nums md:col-span-full")} aria-live="polite">
+          <div className={cn(sub, "col-span-full flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 tabular-nums lg:grid")} aria-live="polite">
             <WorkTime items={buyable} daily={wanted} />
-            <div className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-              {text && <span>{text}</span>}
+            <div className="contents lg:flex lg:min-h-9 lg:min-w-0 lg:flex-wrap lg:items-center lg:gap-x-2 lg:gap-y-1">
+              {text && <span className="hidden lg:inline">{text}</span>}
               {suggested !== undefined && (
-                <Button size="sm" variant="outline" className="h-9" onPress={() => want(suggested)}>
-                  {w(`选 $${suggested}`, `Use $${suggested}`)}
+                <Button size="sm" variant="outline" className={ACTION} onPress={() => want(suggested)}>
+                  <span className="lg:hidden">{w(`建议选 $${suggested}`, `Try $${suggested}`)}</span>
+                  <span className="hidden lg:inline">{w(`选 $${suggested}`, `Use $${suggested}`)}</span>
                 </Button>
               )}
               {warning && <span className="text-amber-800">{warning}</span>}
@@ -242,8 +353,8 @@ export function Shop({
         )}
       </section>
 
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <div role="group" aria-label={w("供应商", "Provider")} className="-m-1 flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto p-1 sm:basis-auto">
+      <div className="flex min-w-0 flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center">
+        <div role="group" aria-label={w("供应商", "Provider")} className="-m-1 flex min-w-0 items-center gap-2 overflow-x-auto p-1 lg:flex-1 lg:gap-1">
           <button type="button" aria-pressed={!selected} className={cn(choice, selected ? other : chosen)} onClick={() => choose("")}>
             {w("全部", "All")} <span className="font-normal">{items.filter((item) => worksIn(item, tool) && fits(item)).length}</span>
           </button>
@@ -262,15 +373,17 @@ export function Shop({
             );
           })}
         </div>
-        <ToolPicker value={tool} change={pickTool} count={(key) => inFamily.filter((item) => worksIn(item, key) && fits(item)).length} />
-        <select aria-label={w("排序", "Sort")} className={cn(field, "grow pr-8 text-xs sm:grow-0")} value={whole && sort === "left" ? "price" : sort} onChange={(event) => setSort(event.target.value as Sort)}>
-          <option value="price">{w("价格从低到高", "Lowest price")}</option>
-          <option value="uptime">{w("可用率从高到低", "Best uptime")}</option>
-          <option value="first">{w("首字最快", "Fastest first token")}</option>
-          {whole ? null : <option value="left">{w("剩余额度从多到少", "Most quota left")}</option>}
-        </select>
-        <MyAlerts market="share" alerts={alerts} names={{ providerName: name }} />
-        <MarketRefreshButton busy={loading} onRefresh={refresh} />
+        <div className="flex min-w-0 items-center gap-2 lg:contents">
+          <ToolPicker value={tool} change={pickTool} count={(key) => inFamily.filter((item) => worksIn(item, key) && fits(item)).length} />
+          <select aria-label={w("排序", "Sort")} className={cn(field, "flex-1 pl-1.5 pr-3 text-xs lg:flex-none lg:pl-2.5 lg:pr-8")} value={whole && sort === "left" ? "price" : sort} onChange={(event) => setSort(event.target.value as Sort)}>
+            <option value="price">{w("价格从低到高", "Lowest price")}</option>
+            <option value="uptime">{w("可用率从高到低", "Best uptime")}</option>
+            <option value="first">{w("首字最快", "Fastest first token")}</option>
+            {whole ? null : <option value="left">{w("剩余额度从多到少", "Most quota left")}</option>}
+          </select>
+          <MyAlerts compact market="share" alerts={alerts} names={{ providerName: name }} />
+          <MarketRefreshButton busy={loading} onRefresh={refresh} />
+        </div>
       </div>
 
       {error ? <Alert status="danger">{error}</Alert> : null}
@@ -332,82 +445,70 @@ export function Shop({
             <span />
           </div>
           <ul>
-            {listed.map((item) => (
-              <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
-                <div className={GRID}>
-                  <ToolLine offered={item} tool={tool} className="order-3 col-span-2 -mt-2 pl-12 lg:order-last lg:col-span-5" />
-                  <div className="contents min-w-0 lg:block">
-                    <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}<InterruptionTag steady={item.steady} w={w} /><PrivateRecord days={item.privateDays} /></>}>
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span className="truncate" title={item.source?.name ?? undefined}>{item.shareName}<SellerNamed source={item.source} /></span>
-                        <button
-                          type="button"
-                          aria-expanded={open === item.id}
-                          aria-controls={"daily-" + item.id}
-                          className="inline-flex shrink-0 items-center rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                          onClick={() => setOpen(open === item.id ? "" : item.id)}
-                        >
-                          {w("详情", "Details")}
-                          <ChevronRight aria-hidden className={cn("size-3 transition-transform motion-reduce:transition-none", open === item.id && "rotate-90")} />
-                        </button>
+            {listed.map((item) => {
+              const reminder = reminderFor(item);
+              const speed = compactSpeed(item.speed, w, t);
+              const discount = !whole && (actualText(item.rateMilli * 1000, item.burnMilli, w) || discountText(item.rateMilli, w));
+              return (
+                <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className={ROW}>
+                  <div className={GRID}>
+                    <div className="flex min-w-0 items-center justify-between gap-2 lg:contents">
+                      <OfferName item={item} showVerification />
+                      <span className="flex min-w-0 shrink-0 items-baseline justify-end gap-1 tabular-nums lg:col-start-4 lg:row-start-1">
+                        <span className={cn(sub, "lg:sr-only")}>{w("30 天", "30 days")}</span>
+                        {lowest(item) && <span className="hidden truncate text-xs font-medium text-emerald-800 lg:inline lg:max-xl:text-[11px]">{w("最低价", "Lowest")}</span>}
+                        <b className="text-lg font-semibold text-slate-900">{money(cost(wanted, item.rateMilli))}</b>
                       </span>
-                    </Who>
-                    <SellerHistory compact record={item.sellerRecord} className="order-3 col-span-2 -mt-2 pl-12 lg:mt-0" />
-                  </div>
-                  <div className="order-3 col-span-2 grid min-w-0 gap-1 lg:order-none lg:col-span-1">
-                    {whole ? (
-                      <Estimate rate={item.rateMilli} capacity={item.capacity} />
-                    ) : (
-                      <>
-                        <Block total={item.totalDailyUsd} sold={item.soldParts} mine={item.own || item.subscriptionId ? 0 : wanted} />
-                        <p className={cn(sub, "flex flex-wrap justify-between gap-x-3 tabular-nums")}>
-                          <span>
-                            {item.own || item.subscriptionId ? null : <>{w("你买走 ", "You take ")}<b className="font-semibold text-slate-900">${wanted}</b></>}
-                          </span>
-                          <span>{w(`共 $${item.totalDailyUsd}/天，剩 $${item.availableDailyUsd}`, `$${item.availableDailyUsd} of $${item.totalDailyUsd} a day left`)}</span>
-                        </p>
-                      </>
-                    )}
-                  </div>
-                  <div className="contents min-w-0 lg:block">
-                    <div className="order-4 min-w-0">
-                      <Uptime days={item.uptimeDays} average={item.uptimeMilli}>
-                        {item.speed?.slow && <Slow />}
-                      </Uptime>
                     </div>
-                    <SpeedLine speed={item.speed} showModel={sort === "first"} shop />
+                    <div className="flex min-w-0 items-center justify-between gap-1.5 text-[11px] leading-5 tabular-nums text-slate-600 sm:text-xs lg:contents">
+                      <span className="truncate lg:hidden">{mobileStats(item, w, t)}</span>
+                      <span className="flex min-w-0 shrink-0 items-center justify-end gap-1 max-lg:max-w-[45%] lg:col-start-4 lg:row-start-2 lg:max-xl:text-[11px]">
+                        {item.allowSevenDays && <span className="shrink-0">{t("shareMarket.term.price", { days: 7, amount: money(cost(wanted, item.rateMilli, 7)) })}</span>}
+                        {discount && <span className={cn("truncate font-medium", item.burnMilli != null ? "text-amber-800" : "text-sky-800")}>{discount}</span>}
+                      </span>
+                    </div>
+                    <div className="hidden min-w-0 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:block">
+                      <Quota item={item} wanted={wanted} compact />
+                    </div>
+                    <div className="hidden min-w-0 gap-1 lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:grid">
+                      <Uptime days={item.uptimeDays} average={item.uptimeMilli} inline />
+                      {speed && <span className={cn(sub, "truncate tabular-nums xl:hidden")}>{speed}</span>}
+                      <div className={speed ? "hidden xl:contents" : "contents"}>
+                        <SpeedLine speed={item.speed} showModel={sort === "first"} shop />
+                      </div>
+                    </div>
+                    <div className="flex min-w-0 items-center justify-between gap-2 lg:contents">
+                      <div className={cn(sub, "flex min-w-0 items-center lg:@container lg:col-start-1 lg:row-start-2")}>
+                        {/* The name yields first. If the icons cannot fit as a group, hide the wrapped line. */}
+                        <span className="flex max-h-5 min-w-0 flex-wrap items-center overflow-hidden">
+                          <span className="hidden h-5 min-w-0 max-w-max flex-1 sm:block">
+                            {item.shareName && <span className={cn("mr-1.5 block truncate", reminder && "max-w-[25cqi]")} title={item.shareName}>{item.shareName}</span>}
+                          </span>
+                          {!tool && <ToolIcons item={item} narrow={!!reminder} />}
+                        </span>
+                        <span className="flex min-w-0 max-w-full shrink-0 items-center gap-1.5">
+                          {details(item)}
+                          {reminder && <Reminder {...reminder} />}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center justify-end gap-2 lg:col-start-5 lg:row-span-2 lg:row-start-1">
+                        {accountAction(item) ?? (
+                          <>
+                            {item.trial && (
+                              <Button size="sm" variant="ghost" className={cn(ACTION, "px-2")} onPress={() => tryOut(item)}>
+                                {w("试用", "Try")} ${data!.policy.trialUsdMicros / 1_000_000}
+                              </Button>
+                            )}
+                            <Button size="sm" variant="primary" className={cn(ACTION, "px-4")} onPress={() => buy(item)}>{whole ? w("整租", "Rent") : w("购买", "Buy")}</Button>
+                          </>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div className="order-2 grid justify-items-end gap-0.5 lg:order-none">
-                    <b className="text-lg font-semibold tabular-nums text-slate-900">{money(cost(wanted, item.rateMilli))}</b>
-                    {item.allowSevenDays && <span className={cn(sub, "tabular-nums")}>{t("shareMarket.term.price", { days: 7, amount: money(cost(wanted, item.rateMilli, 7)) })}</span>}
-                    <span className="flex max-w-36 flex-wrap justify-end gap-1 text-right sm:max-w-none">
-                      {item.steady && best.includes(item) && buyable.length > 1 ? <Tag tone="ok">{w("最低价", "Lowest")}</Tag> : null}
-                      {whole ? null : <Discount rate={item.rateMilli} burn={item.burnMilli} />}
-                    </span>
-                  </div>
-                  <div className="order-5 flex items-center justify-end gap-2 lg:order-none">
-                    {item.own ? (
-                      <span className={sub}>{w("你的商品", "Yours")}</span>
-                    ) : item.subscriptionId ? (
-                      <Button size="sm" variant="outline" className="h-9" onPress={() => openMine(item.subscriptionId!)}>{w("已订阅", "Subscribed")}</Button>
-                    ) : (
-                      <>
-                        {item.trial ? (
-                          <Button size="sm" variant="ghost" className="h-9" onPress={() => tryOut(item)}>
-                            {w("试用", "Try")} ${data!.policy.trialUsdMicros / 1_000_000}
-                          </Button>
-                        ) : null}
-                        <Button size="sm" variant="primary" className="h-9 px-4" onPress={() => buy(item)}>{whole ? w("整租", "Rent") : w("购买", "Buy")}</Button>
-                      </>
-                    )}
-                  </div>
-                </div>
-                <MaintenanceLine plan={item.maintenance} shop />
-                <LimitLine source={item} />
-                {open !== item.id && <BurnNote item={item} dailyUsd={wanted} />}
-                {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} trialUsd={item.trial ? data!.policy.trialUsdMicros / 1_000_000 : undefined} /> : null}
-              </li>
-            ))}
+                  {more(item)}
+                </li>
+              );
+            })}
           </ul>
         </div>
       ) : null}
@@ -422,29 +523,31 @@ export function Shop({
             {unavailable.map((item) => {
               const byAmount = ["below_minimum", "not_enough", "remainder"].includes(refusal(item, wanted) ?? "");
               const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
+              const access = !item.own && !item.subscriptionId && item.access;
+              const request = access && accessMessage(access, t);
+              const reason = request ? request.text : whyNot(item, wanted, w, clock.at);
+              const reminder = item === guest ? reminderFor(item) : null;
+              const hasButton = item.subscriptionId || (!item.own && (request ? request.button : near));
               return (
-                <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
-                  <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}</>}>
-                    {item.shareName}<SellerNamed source={item.source} /> · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w, item.burnMilli)}
-                    {!item.access || item.subscriptionId ? <> · <span className={item.creditsUsedUp ? "text-amber-800" : undefined}>{whyNot(item, wanted, w, clock.at)}</span></> : null}
-                    <SpeedLine speed={item.speed} showModel={sort === "first"} />
-                    <MaintenanceLine plan={item.maintenance} shop />
-                    {item.blockedReason !== "quota_blocked" && <LimitLine source={item} />}
-                    <SellerHistory compact record={item.sellerRecord} />
-                    <ToolLine offered={item} tool={tool} />
-                  </Who>
-                  {item.own ? (
-                    <span className={sub}>{w("你的商品", "Yours")}</span>
-                  ) : item.subscriptionId ? (
-                    <Button size="sm" variant="outline" className="h-9" onPress={() => openMine(item.subscriptionId!)}>{w("已订阅", "Subscribed")}</Button>
-                  ) : item.access ? (
-                    <BuyerAccess access={item.access} targetKind="share_daily_offer" targetId={item.id} refresh={refresh} />
-                  ) : near ? (
-                    <Button size="sm" variant="outline" className="h-9 tabular-nums" onPress={() => want(near)}>
-                      {w(`改为 $${near}/天，${money(cost(near, item.rateMilli))}`, `Make it $${near} a day, ${money(cost(near, item.rateMilli))}`)}
-                    </Button>
-                  ) : null}
-                  <BurnNote item={item} dailyUsd={wanted} />
+                <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className={ROW}>
+                  <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_14rem] lg:py-1 lg:[&_button]:justify-self-end">
+                    <div className="col-span-full flex min-w-0 items-center gap-2 lg:col-span-1">
+                      <OfferName item={item} />
+                      {details(item)}
+                    </div>
+                    <div className={cn(sub, "flex min-w-0 items-center gap-x-1.5 leading-4", reminder && hasButton && "max-lg:flex-wrap")}>
+                      <span title={reason ?? undefined} className={cn("line-clamp-2 min-w-0", reminder && "max-lg:line-clamp-1", item.creditsUsedUp && "text-amber-800")}>{reason}</span>
+                      {reminder && <span className="flex min-w-0 max-w-full shrink-0"><Reminder {...reminder} /></span>}
+                    </div>
+                    {accountAction(item) ?? (access ? (
+                      <BuyerAccess actionOnly access={access} targetKind="share_daily_offer" targetId={item.id} refresh={refresh} />
+                    ) : near ? (
+                      <Button size="sm" variant="outline" className={cn(ACTION, "tabular-nums max-lg:px-2 max-lg:text-xs")} onPress={() => want(near)}>
+                        {w(`改为 $${near}/天，${money(cost(near, item.rateMilli))}`, `Make it $${near} a day, ${money(cost(near, item.rateMilli))}`)}
+                      </Button>
+                    ) : null)}
+                  </div>
+                  {more(item, reason)}
                 </li>
               );
             })}
@@ -463,14 +566,24 @@ export function Shop({
   );
 }
 
-function More({ id, item, wanted, reset, trialUsd }: { id: string; item: Item; wanted: number; reset: string; trialUsd?: number }) {
+function More({ item, wanted, reset, lowest, trialUsd, tool, reason }: {
+  item: Item; wanted: number; reset: string; lowest: boolean; trialUsd?: number; tool: string; reason?: string | null;
+}) {
   const w = useWords();
   const { t } = useLocaleText();
-  const tools = toolsFor(item);
+  const available = reason == null;
+  const refunds = item.sellerRecord && forcedRefundText(forcedRefundCount(item.sellerRecord.claims), t);
+  const price = (days: 7 | 30) => t("shareMarket.term.price", { days, amount: money(cost(wanted, item.rateMilli, days)) });
   const parts: [string, React.ReactNode][] = [
+    [w("价格", "Price"), [
+      (available || item.whole) && price(30),
+      available && item.allowSevenDays && price(7),
+      !item.whole && discountText(item.rateMilli, w, item.burnMilli),
+    ].filter(Boolean).join(" · ")],
+    [item.whole ? w("账号大约能用多少", "Estimated capacity") : w("每日额度", "Daily quota"), <Quota item={item} wanted={available ? wanted : 0} />],
     [w("联网与生图", "Search and images"), searchTerms(item.webSearchPricePicos, item.whole, w)],
     [w("可用模型", "Models"), <>{item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")}<FixedModel model={item.fixedModel} /></>],
-    [
+    !available ? [item.whole ? w("暂时租不了", "Unavailable") : w("暂时买不了", "Unavailable"), reason] : [
       w("你能得到", "What you get"),
       item.whole
         ? w(
@@ -482,18 +595,43 @@ function More({ id, item, wanted, reset, trialUsd }: { id: string; item: Item; w
             {t("shareMarket.queue.atOnce", parallelRange(item, wanted))}
           </>,
     ],
-    [w("近 7 天", "Last 7 days"), weekUptime(item.uptimeMilli, item.whole, t, w)],
+    [w("近 7 天", "Last 7 days"), <>
+      <Uptime days={item.uptimeDays} average={item.uptimeMilli} inline />
+      {weekUptime(item.uptimeMilli, item.whole, t, w)}
+    </>],
   ];
   return (
-    <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
-      <BurnNote item={item} dailyUsd={wanted} />
-      <UsageTrend value={item.usageComparison} showModel />
+    <div id={"daily-" + item.id} className="mt-2 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-3 text-sm leading-6 text-slate-700 wrap-anywhere sm:p-4">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span className="min-w-0">
+          <strong className={label}>{planName(item, w)}</strong>
+          {item.shareName && <> · {item.shareName}</>}
+          <SellerNamed source={item.source} />
+        </span>
+        <VerificationBadge value={item.source?.verification} />
+        {item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}
+        {item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}
+        {lowest && <Tag tone="ok">{w("最低价", "Lowest")}</Tag>}
+      </div>
+      <div className="grid min-w-0 gap-1 empty:hidden">
+        {!worksIn(item, tool) && <span className="text-xs text-amber-800">{w(`用不了 ${toolName(tool)}。`, `Not for ${toolName(tool)}.`)}</span>}
+        <div className="flex flex-wrap items-center gap-2 empty:hidden">
+          <InterruptionTag steady={item.steady} w={w} />
+          <PrivateRecord days={item.privateDays} />
+          {item.speed?.slow && <Slow />}
+          {refunds && <span className="text-xs font-medium text-amber-800">{refunds}</span>}
+        </div>
+        <BurnNote item={item} dailyUsd={wanted} />
+        <UsageTrend value={item.usageComparison} showModel wrap />
+        {item.blockedReason !== "quota_blocked" && <LimitLine source={item} />}
+        <MaintenanceLine plan={item.maintenance} shop />
+      </div>
       <SpeedDetails speed={item.speed} />
       <LimitWindows windows={item.officialLimits?.windows} />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerNotice source={item.source} trialUsd={trialUsd} />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-4">
-        {tools.length ? (
+        {toolsFor(item).length ? (
           <div className="col-span-full min-w-0">
             <dt className="text-xs font-semibold text-slate-900">{w("适用工具", "Tools")}</dt>
             <dd className="[overflow-wrap:anywhere]"><ToolDetail offered={item} /></dd>
@@ -506,9 +644,9 @@ function More({ id, item, wanted, reset, trialUsd }: { id: string; item: Item; w
           </div>
         ))}
       </dl>
-      <div className="flex flex-wrap justify-end gap-2">
+      {available && <div className="flex justify-end">
         <ShareButton {...offerShare(item, wanted, w)} />
-      </div>
+      </div>}
     </div>
   );
 }
