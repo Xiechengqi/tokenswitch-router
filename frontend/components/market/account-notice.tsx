@@ -4,7 +4,7 @@ import { Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { signInTarget } from "./personal-link";
 
-type Destination = NonNullable<ReturnType<typeof signInTarget>> | "cards" | "chat";
+type Destination = NonNullable<ReturnType<typeof signInTarget>> | "cards";
 type Notice = { signIn: Destination; missing?: never } | { missing: string; signIn?: never };
 
 export function AccountNotice({ signIn, missing, children }: Notice & { children?: React.ReactNode }) {
@@ -19,7 +19,6 @@ export function AccountNotice({ signIn, missing, children }: Notice & { children
       case "settlement": return zh ? "登录后即可查看这次退租。" : "Sign in to see this rental's settlement.";
       case "rentals": return t("clientMarket.mine.signIn");
       case "account": return t("account.signInRequiredAll");
-      case "chat": return t("chat.replySignIn");
       case "cards": return zh ? "登录后即可查看你的订单和卡密。" : "Sign in to see your orders and cards.";
       case "hours": return zh ? "请用这张 Share 的所有者账号登录，继续设置接单时段。" : "Sign in as the Share owner to set selling hours.";
       default: return missing;

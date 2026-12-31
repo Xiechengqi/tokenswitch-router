@@ -51,7 +51,6 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
   const { session } = useAuth();
   const [open, setOpen] = React.useState(false);
   const [selectedRoom, setSelectedRoom] = React.useState<ClientChatRoom | null>(null);
-  const [fromLink, setFromLink] = React.useState(false);
   const [opening, setOpening] = React.useState(false);
   const [rooms, setRooms] = React.useState<ClientChatRoom[]>([]);
   const [totalUnread, setTotalUnread] = React.useState(0);
@@ -106,7 +105,7 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
   );
 
   const openClientChat = React.useCallback(
-    async (installationId: string, linked = false) => {
+    async (installationId: string) => {
       openedDeepLinkRef.current = installationId;
       const requestId = ++openRequestRef.current;
       setOpening(true);
@@ -118,7 +117,6 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
         else upsertAnonymousVisit(installationId);
         if (openRequestRef.current !== requestId) return;
         setSelectedRoom(room);
-        setFromLink(linked);
         setOpen(true);
         const url = new URL(window.location.href);
         url.searchParams.set("chat", installationId);
@@ -256,7 +254,7 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
     const url = new URL(window.location.href);
     const installationId = url.searchParams.get("chat");
     if (installationId && openedDeepLinkRef.current !== installationId) {
-      void openClientChat(installationId, true);
+      void openClientChat(installationId);
     }
   }, [openClientChat]);
 
@@ -322,7 +320,6 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
           totalUnread={totalUnread}
           remindersMuted={remindersMuted}
           selectedRoom={selectedRoom}
-          fromLink={fromLink}
           listLoading={listLoading}
           markingAllRead={markingAllRead}
           error={error}

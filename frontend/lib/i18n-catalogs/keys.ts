@@ -1071,7 +1071,6 @@ export type MessageKey =
   | "chat.hideDetails"
   | "chat.linkCopied"
   | "chat.loadOlder"
-  | "chat.replySignIn"
   | "chat.loginHint"
   | "chat.loginToSend"
   | "chat.markAllRead"

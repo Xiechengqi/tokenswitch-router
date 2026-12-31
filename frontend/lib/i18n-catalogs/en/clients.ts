@@ -168,7 +168,6 @@ export default {
  "chat.hideDetails": "Hide",
  "chat.linkCopied": "Chat link copied",
  "chat.loadOlder": "Load earlier messages",
- "chat.replySignIn": "Sign in with the account you used to ask your question to mark replies as read.",
  "chat.loginHint": "Log in to join the conversation and send messages.",
  "chat.loginToSend": "Log in to send a message",
  "chat.markAllRead": "Mark all read",
