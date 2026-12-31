@@ -3,6 +3,7 @@
 import { Badge } from "@heroui/react";
 import { Loader2, MessageCircle } from "lucide-react";
 import * as React from "react";
+import { createPortal } from "react-dom";
 import {
   CLOSED_POLL_MS,
   CHAT_REMINDERS_MUTED_KEY,
@@ -221,6 +222,9 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
     window.history.replaceState(window.history.state, "", url);
   }, []);
 
+  const [slot, setSlot] = React.useState<HTMLElement | null>(null);
+  React.useLayoutEffect(() => { setSlot(document.getElementById("client-chat-slot")); }, []);
+
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const restoreFocus = React.useRef(false);
   React.useEffect(() => {
@@ -308,6 +312,7 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
   return (
     <ClientChatContext.Provider value={context}>
       {children}
+      {slot && createPortal(<ClientChatTrigger />, slot)}
       {open ? (
         <LazyClientChatDock
           opening={opening}

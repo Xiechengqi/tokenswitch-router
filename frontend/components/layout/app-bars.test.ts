@@ -9,12 +9,13 @@ import { ClientChatProvider, ClientChatTrigger } from "@/components/chat/client-
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { stickyHeight, topbarPosition } from "./app-bars";
 
-test("only pages with chat render one header trigger at every width", () => {
+test("chat has no inline fallback and uses one header trigger at every width", () => {
   const render = (children: ReactNode) => renderToStaticMarkup(
     createElement(LocaleProvider, { children: createElement(AuthProvider, { children }) }),
   );
   const trigger = createElement(ClientChatTrigger);
   assert.equal(render(trigger), "");
+  assert.equal(render(createElement(ClientChatProvider, { children: null })), "");
   const html = render(createElement(ClientChatProvider, { children: trigger }));
   assert.equal(html.match(/<button\b/g)?.length, 1);
   assert.match(html, /aria-label="Open chats"/);
