@@ -52,7 +52,7 @@ fn admission_balance_tx(c: &Connection, buyer: &str) -> Result<(BalanceLevel, i6
     let snapshot = wallet::wallet_snapshot_tx(c, buyer)?;
     let open = snapshot.available_units < billing::MINIMUM
         && snapshot.posted_units >= billing::MINIMUM
-        && c.query_row(
+        && c.cached_row(
             "SELECT EXISTS(SELECT 1 FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL AND trial_value_units IS NULL)",
             params![buyer],
             |r| r.get::<_, bool>(0),

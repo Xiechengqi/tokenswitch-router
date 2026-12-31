@@ -25,6 +25,11 @@ fn site(here: &Location<'static>) -> Site {
 
 pub(crate) struct DatabaseLock {
     inner: AsyncMutex<Connection>,
+    // Only used to open independent handles. Never query this clone of the writer.
+    reader_source: Option<Connection>,
+    #[cfg(test)]
+    pub(crate) reader_wait: tokio::sync::Notify,
+    pub(crate) readers: Arc<tokio::sync::Semaphore>,
     origin: Instant,
     started_at: i64,
     stats: Mutex<Stats>,
@@ -171,11 +176,29 @@ impl Drop for Waiter<'_> {
 impl DatabaseLock {
     pub(crate) fn new(conn: Connection) -> Self {
         Self {
+            reader_source: conn.file_backed.then(|| conn.clone()),
+            #[cfg(test)]
+            reader_wait: Default::default(),
+            readers: Arc::new(tokio::sync::Semaphore::new(4)),
             inner: AsyncMutex::new(conn),
             origin: Instant::now(),
             started_at: chrono::Utc::now().timestamp(),
             stats: Mutex::default(),
         }
+    }
+
+    pub(crate) fn open_reader(&self) -> Option<Connection> {
+        let source = self.reader_source.as_ref()?;
+        #[cfg(test)]
+        if let Ok(current) = self.inner.try_lock() {
+            let source = current.clone();
+            drop(current);
+            return source
+                .file_backed
+                .then(|| source.open_reader().ok())
+                .flatten();
+        }
+        source.open_reader().ok()
     }
 
     #[cfg(test)]

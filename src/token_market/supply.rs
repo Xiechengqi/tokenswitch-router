@@ -64,6 +64,10 @@ pub(super) fn suppliers(c: &Connection) -> Result<BTreeMap<String, i64>> {
 }
 
 pub(super) fn products(c: &Connection) -> Result<Vec<Product>> {
+    c.page_value("", || read_products(c))
+}
+
+fn read_products(c: &Connection) -> Result<Vec<Product>> {
     let rates = suppliers(c)?;
     let mut rules = routes::read(c)?;
     let global = rules.remove("").unwrap_or_else(routes::defaults);
@@ -377,11 +381,12 @@ fn can_spend(
         if g.value_metering.is_none() || store::grant_quota_window(g, now).is_err() {
             return Ok(false);
         }
-        let mut stmt=c.prepare("SELECT payload_json FROM share_value_quota_projections WHERE installation_id=?1 AND share_id=?2 AND email=?3 LIMIT 4")?;
-        for row in stmt.query_map(params![install, s.share_id, g.email], |r| {
-            r.get::<_, String>(0)
-        })? {
-            let v: crate::share_value_pricing::ValueQuotaStatus = decode(&row?)?;
+        let rows = c.batch_rows(crate::db::By::Listing,
+            "SELECT p.payload_json,k.value FROM json_each(?1) k JOIN share_value_quota_projections p
+             ON p.installation_id=k.value->>1 AND p.share_id=k.value->>0 AND p.email=?2",
+            params![listing_key(install,s),g.email],|r|r.get::<_,String>(0))?;
+        for row in rows.into_iter().take(4) {
+            let v: crate::share_value_pricing::ValueQuotaStatus = decode(&row)?;
             if store::share_value_quotas::current_projection(g, &v, now).is_ok() {
                 return Ok(
                     matches!(v.metering_status.as_str(), "observed" | "conservative")
@@ -394,6 +399,53 @@ fn can_spend(
         return Ok(false);
     }
     Ok(true)
+}
+
+pub(super) fn listing_key(install: &str, s: &ShareDescriptor) -> String {
+    json!([s.share_id, install, s.owner_email, s.capacity_pool_id]).to_string()
+}
+
+pub(super) fn prepare(c: &Connection, items: &[(String, ShareDescriptor)]) -> Result<()> {
+    use crate::db::By;
+    if !c.is_page() {
+        return Ok(());
+    }
+    c.page_keys(By::Share, items.iter().map(|(_, s)| s.share_id.as_str()));
+    c.page_keys(By::Client, items.iter().map(|(i, _)| i.as_str()));
+    let listings: Vec<_> = items.iter().map(|(i, s)| listing_key(i, s)).collect();
+    c.page_keys(By::Listing, listings.iter().map(String::as_str));
+    let stops: Vec<_> = items
+        .iter()
+        .map(|(i, s)| authority::stop_key(i, &s.share_id, s.owner_email.as_deref().unwrap_or("")))
+        .collect();
+    c.page_keys(By::Stop, stops.iter().map(String::as_str));
+    let owners: BTreeSet<_> = items
+        .iter()
+        .filter_map(|(_, s)| s.owner_email.as_deref())
+        .collect();
+    c.page_keys(By::Email, owners.iter().copied());
+    let mut sellers = HashMap::new();
+    for owner in owners {
+        if let Some(id) = seller_id(c, owner)? {
+            sellers.insert(owner, id);
+        }
+    }
+    c.page_keys(By::Seller, sellers.values().map(String::as_str));
+    let blocks: Vec<_> = items
+        .iter()
+        .filter_map(|(_, s)| {
+            let seller = sellers.get(s.owner_email.as_deref()?)?;
+            Some(json!([seller, s.share_id]).to_string())
+        })
+        .collect();
+    c.page_keys(By::Block, blocks.iter().map(String::as_str));
+    Ok(())
+}
+
+fn seller_id(c: &Connection, owner: &str) -> Result<Option<String>> {
+    Ok(c.batch_row(crate::db::By::Email,
+        "SELECT id,email_normalized FROM users WHERE email_normalized IN (SELECT value FROM json_each(?1))
+         AND email_verified_at IS NOT NULL AND status='active'",params![owner], |r|r.get(0)).optional()?)
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -486,7 +538,7 @@ impl Snapshot {
         }
     }
     pub fn open(&self, c: &Connection, store: &AppStore) -> Result<bool> {
-        Ok(!self.conflict && c.query_row("SELECT (s.enabled OR ?2) AND NOT f.new_orders_paused AND NOT EXISTS(SELECT 1 FROM users WHERE email_normalized=?1)
+        Ok(!self.conflict && c.cached_row("SELECT (s.enabled OR ?2) AND NOT f.new_orders_paused AND NOT EXISTS(SELECT 1 FROM users WHERE email_normalized=?1)
             AND NOT EXISTS(SELECT 1 FROM public_hosts WHERE label='token' AND lifecycle IN ('active','disabled'))
             FROM token_market_settings s,market_finance_control f WHERE s.id=1 AND f.id=1",params![store.market_email.as_str(),self.preview],|r|r.get::<_,bool>(0))?)
     }
@@ -511,6 +563,7 @@ pub(super) fn price_book(
     include: impl Fn(&str) -> bool,
 ) -> Result<PriceBook> {
     let items = crate::store::matching_shares(c, None, Some(&store.market_email))?;
+    prepare(c, &items)?;
     let mut book = PriceBook::new();
     for p in products(c)?
         .into_iter()
@@ -662,10 +715,11 @@ impl Pause {
 }
 
 pub(super) fn pause(c: &Connection, seller: &str, share: &str) -> Result<Option<Pause>> {
-    Ok(c.query_row(
-        "SELECT kind,reason FROM token_market_blocks WHERE (kind='seller' AND subject=?1)
-         OR (kind='share' AND subject=?2) ORDER BY kind LIMIT 1",
-        params![seller, share],
+    Ok(c.batch_row(crate::db::By::Block,
+        "SELECT b.kind,b.reason,k.value FROM json_each(?1) k JOIN token_market_blocks b
+         ON (b.kind='seller' AND b.subject=k.value->>0) OR (b.kind='share' AND b.subject=k.value->>1)
+         ORDER BY b.kind",
+        params![json!([seller,share]).to_string()],
         |r| {
             Ok(if r.get::<_, String>(0)? == "seller" {
                 Pause::Seller
@@ -881,9 +935,7 @@ pub(super) fn evaluate(
                 return Ok("owner_missing");
             };
             if !sellers.contains_key(owner) {
-                let id: Option<String> = c.query_row(
-                    "SELECT id FROM users WHERE email_normalized=?1 AND email_verified_at IS NOT NULL AND status='active'",
-                    params![owner],|r| r.get(0)).optional()?;
+                let id = seller_id(c, owner)?;
                 sellers.insert(owner.to_owned(), id);
             }
             let Some(seller) = sellers[owner].clone() else {
@@ -907,9 +959,11 @@ pub(super) fn evaluate(
                 }
                 return Ok(block.reason());
             }
-            if c.query_row("SELECT EXISTS(SELECT 1 FROM share_market_listings WHERE share_id=?1 AND status='active' AND deleted_at IS NULL)
-              OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=?1 AND status NOT IN ('released','grant_failed'))
-              OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?2 AND released_at IS NULL)",params![id,installation],|r|r.get::<_,bool>(0))?
+            if c.batch_scalar::<bool>(crate::db::By::Listing,
+              "SELECT EXISTS(SELECT 1 FROM share_market_listings WHERE share_id=(?1->>0) AND status='active' AND deleted_at IS NULL)
+              OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=(?1->>0) AND status NOT IN ('released','grant_failed'))
+              OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=(?1->>1) AND released_at IS NULL)",
+              params![listing_key(installation,s)])?
                 || crate::share_daily::whole::occupies(c,id)?{return Ok("rental")}
             let offline = !network.routes.contains_key(&s.subdomain);
             // Only admission can consider a returning Share. Apply the ordinary

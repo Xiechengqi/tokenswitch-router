@@ -57,11 +57,12 @@ fn scope(targets: &[MarketTarget], allow: Option<bool>) -> Result<String> {
 }
 impl Listing {
     pub fn read(c: &Connection, i: &str, s: &ShareDescriptor, market: &str) -> Result<Self> {
-        let row=c.query_row("SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined,l.seller,l.allow_trial FROM token_market_listings l
+        let row=c.batch_row(crate::db::By::Listing,"SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined,l.seller,l.allow_trial,k.value
+         FROM json_each(?1) k JOIN token_market_listings l ON l.share_id=k.value->>0
          JOIN users u ON u.id=l.seller AND u.email_normalized=l.owner AND u.status='active' AND u.email_verified_at IS NOT NULL
-         WHERE l.share_id=?1 AND l.installation=?2 AND l.owner=?3 AND l.market=?4 AND l.pool=?5 AND l.retired_ms IS NULL
-         ORDER BY l.applied_ms IS NULL LIMIT 1",
-         params![s.share_id,i,s.owner_email,market,s.capacity_pool_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,bool>(8)?))).optional()?;
+         WHERE l.installation=k.value->>1 AND l.owner=k.value->>2 AND l.market=?2 AND l.pool=k.value->>3 AND l.retired_ms IS NULL
+         ORDER BY l.applied_ms IS NULL",
+         params![supply::listing_key(i,s),market],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,bool>(8)?))).optional()?;
         let Some((op, raw, rev, applied, consent, expires, declined, seller, allow_trial)) = row
         else {
             return Ok(Self::default());
@@ -137,11 +138,11 @@ pub(super) fn last_end(
     s: &ShareDescriptor,
     owner: &str,
 ) -> Result<Option<Value>> {
-    Ok(c.query_row(
-        "SELECT reason,retired_ms FROM token_market_listings
-         WHERE share_id=?1 AND installation=?2 AND owner=?3 AND applied_ms IS NOT NULL
-         ORDER BY created_ms DESC LIMIT 1",
-        params![s.share_id, install, owner],
+    Ok(c.batch_row(crate::db::By::Listing,
+        "SELECT l.reason,l.retired_ms,k.value FROM json_each(?1) k JOIN token_market_listings l
+         ON l.share_id=k.value->>0 AND l.installation=k.value->>1 AND l.owner=?2 AND l.applied_ms IS NOT NULL
+         ORDER BY l.created_ms DESC",
+        params![supply::listing_key(install,s),owner],
         |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
     )
     .optional()?

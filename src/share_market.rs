@@ -1493,8 +1493,8 @@ fn ensure_share_market_app_scope_supported_tx(
     share_id: &str,
 ) -> Result<(), AppError> {
     let version = conn
-        .query_row(
-            "SELECT COALESCE(share_access_policy_version, 0) FROM shares WHERE share_id = ?1",
+        .batch_row(crate::db::By::Share,
+            "SELECT COALESCE(share_access_policy_version, 0),share_id FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))",
             params![share_id],
             |row| row.get::<_, i64>(0),
         )
@@ -1894,14 +1894,15 @@ fn load_share_availability_record_tx(
     conn: &Connection,
     share_id: &str,
 ) -> Result<Option<ShareAvailabilityRecord>, AppError> {
-    conn.query_row(
+    conn.batch_row(
+        crate::db::By::Share,
         "SELECT share_status, expires_at, COALESCE(share_access_policy_version, 0),
                 app_type, parallel_limit, runtime_refreshed_at,
                 COALESCE(bindings_json, '{}'), app_runtimes_json,
                 app_providers_json, COALESCE(enabled_claude, 0),
                 COALESCE(enabled_codex, 0), COALESCE(enabled_gemini, 0),
-                token_limit, COALESCE(tokens_used, 0)
-         FROM shares WHERE share_id = ?1",
+                token_limit, COALESCE(tokens_used, 0),share_id
+         FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))",
         params![share_id],
         |row| {
             Ok(ShareAvailabilityRecord {
@@ -1942,33 +1943,25 @@ fn confirmed_model_unavailable_tx(
     now: DateTime<Utc>,
 ) -> Result<(bool, bool), AppError> {
     let rows = conn
-        .prepare(
-            "SELECT requested_model, actual_model, last_status, recent_results_json,
-                    last_checked_at
-             FROM share_model_health_state
-             WHERE share_id = ?1 AND app_type = ?2
-               AND last_checked_at >= ?3",
+        .batch_rows(
+            crate::db::By::Share,
+            "SELECT requested_model, actual_model, last_status, recent_results_json, share_id
+         FROM share_model_health_state WHERE share_id IN (SELECT value FROM json_each(?1))
+           AND app_type=?2 AND last_checked_at>=?3",
+            params![
+                share_id,
+                required_app,
+                now.timestamp() - crate::share_model_health::MODEL_HEALTH_EVIDENCE_FRESHNESS_SECS
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
         )
-        .and_then(|mut statement| {
-            statement
-                .query_map(
-                    params![
-                        share_id,
-                        required_app,
-                        now.timestamp()
-                            - crate::share_model_health::MODEL_HEALTH_EVIDENCE_FRESHNESS_SECS
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                        ))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()
-        })
         .map_err(map_db("read required App model health"))?;
     if rows.is_empty() {
         return Ok((false, false));
@@ -7288,10 +7281,10 @@ fn pending_free_access_tx(conn: &Connection, share_id: &str) -> Result<bool, App
         return Ok(true);
     }
     let patch_json = conn
-        .query_row(
-            "SELECT patch_json FROM share_edit_requests
-             WHERE share_id = ?1 AND status = 'pending' AND retired_at IS NULL
-             ORDER BY revision DESC LIMIT 1",
+        .batch_row(crate::db::By::Share,
+            "SELECT patch_json,share_id FROM share_edit_requests
+             WHERE share_id IN (SELECT value FROM json_each(?1)) AND status = 'pending' AND retired_at IS NULL
+             ORDER BY revision DESC",
             params![share_id],
             |row| row.get::<_, String>(0),
         )

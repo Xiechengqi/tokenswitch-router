@@ -79,20 +79,16 @@ fn installed_rates(
     Ok(found)
 }
 
+type ClientReport = (Arc<Report>, Option<String>);
+
 impl Support {
     pub fn load(c: &Connection, installation: &str, share: &str) -> Result<Self> {
-        let row: Option<(String, Option<String>)> = c.query_row(
-            "SELECT i.token_market_search_json,a.revision FROM installation_value_capabilities i
-             LEFT JOIN share_value_pricing_activations a USING(installation_id)
-             WHERE i.installation_id=?1 AND i.resources=1 AND i.token_market_search_json IS NOT NULL",
-            params![installation],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?;
-        let Some((raw, revision)) = row else {
+        let Some((report, revision)) =
+            c.page_value(installation, || Self::report(c, installation))?
+        else {
             return Ok(Self::default());
         };
-        let mut report: Report = decode(&raw)?;
-        let apis = report.shares.remove(share).unwrap_or_default();
+        let apis = report.shares.get(share).cloned().unwrap_or_default();
         let local = revision.filter(|r| !apis.is_empty() && report.revision.as_ref() == Some(r));
         Ok(Self {
             market: if local.is_some() {
@@ -104,6 +100,18 @@ impl Support {
             installation: installation.into(),
             apis: Some(apis),
         })
+    }
+
+    fn report(c: &Connection, installation: &str) -> Result<Option<ClientReport>> {
+        let row: Option<(String, Option<String>)> = c.batch_row(crate::db::By::Client,
+            "SELECT i.token_market_search_json,a.revision,i.installation_id FROM installation_value_capabilities i
+             LEFT JOIN share_value_pricing_activations a USING(installation_id)
+             WHERE i.installation_id IN (SELECT value FROM json_each(?1)) AND i.resources=1 AND i.token_market_search_json IS NOT NULL",
+            params![installation],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        row.map(|(raw, revision)| Ok((Arc::new(decode(&raw)?), revision)))
+            .transpose()
     }
 
     pub fn price(

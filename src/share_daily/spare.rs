@@ -53,7 +53,7 @@ pub(super) fn accounts(
         c,
         &format!(
             "SELECT s.share_id,{KEY},s.created_at,
-                EXISTS(SELECT 1 FROM share_daily_offers o WHERE o.share_id=s.share_id AND o.status!='closed')
+                EXISTS(SELECT 1 FROM share_daily_offers o WHERE o.share_id=s.share_id AND o.status!='closed'),s.installation_id
              FROM shares s WHERE lower(s.owner_email)=lower(?1) ORDER BY s.subdomain"
         ),
         params![seller.email],
@@ -63,12 +63,15 @@ pub(super) fn accounts(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, bool>(3)?,
+                r.get::<_, String>(4)?,
             ))
         },
     )?;
     let mut index = HashMap::new();
     let mut found: Vec<(String, Account)> = Vec::new();
-    for (share, key, created, listed) in owned {
+    c.page_keys(By::Share, owned.iter().map(|r| r.0.as_str()));
+    c.page_keys(By::Client, owned.iter().map(|r| r.4.as_str()));
+    for (share, key, created, listed, _) in owned {
         let at = *index.entry(key.clone()).or_insert_with(|| {
             found.push((key, Account::default()));
             found.len() - 1

@@ -127,10 +127,15 @@ fn require_monotonic_timestamp(
 }
 
 fn alias_profile_tx(tx: &Connection, kind: &str, value: &str) -> Result<Option<String>, AppError> {
-    tx.query_row(
-        "SELECT market_provider_id FROM market_provider_aliases
-         WHERE alias_kind = ?1 AND alias_value = ?2",
-        params![kind, value],
+    tx.batch_row(
+        if kind == "email" {
+            crate::db::By::Email
+        } else {
+            crate::db::By::Seller
+        },
+        "SELECT market_provider_id,alias_value FROM market_provider_aliases
+         WHERE alias_kind = ?2 AND alias_value IN (SELECT value FROM json_each(?1))",
+        params![value, kind],
         |row| row.get(0),
     )
     .optional()
@@ -138,8 +143,8 @@ fn alias_profile_tx(tx: &Connection, kind: &str, value: &str) -> Result<Option<S
 }
 
 fn profile_for_email_tx(tx: &Connection, email: &str) -> Result<Option<String>, AppError> {
-    tx.query_row(
-        "SELECT id FROM market_provider_profiles WHERE canonical_email = ?1",
+    tx.batch_row(crate::db::By::Email,
+        "SELECT id,canonical_email FROM market_provider_profiles WHERE canonical_email IN (SELECT value FROM json_each(?1))",
         params![email],
         |row| row.get(0),
     )
@@ -148,8 +153,8 @@ fn profile_for_email_tx(tx: &Connection, email: &str) -> Result<Option<String>, 
 }
 
 fn profile_for_user_tx(tx: &Connection, user_id: &str) -> Result<Option<String>, AppError> {
-    tx.query_row(
-        "SELECT id FROM market_provider_profiles WHERE user_id = ?1",
+    tx.batch_row(crate::db::By::Seller,
+        "SELECT id,user_id FROM market_provider_profiles WHERE user_id IN (SELECT value FROM json_each(?1))",
         params![user_id],
         |row| row.get(0),
     )
@@ -196,7 +201,7 @@ fn profile_claim_tx(
     tx: &Connection,
     profile_id: &str,
 ) -> Result<Option<(Option<String>, String, String)>, AppError> {
-    tx.query_row(
+    tx.cached_row(
         "SELECT user_id, canonical_email, status
          FROM market_provider_profiles WHERE id = ?1",
         params![profile_id],

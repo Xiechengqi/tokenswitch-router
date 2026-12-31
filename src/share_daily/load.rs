@@ -104,6 +104,7 @@ impl Snapshot {
              GROUP BY o.share_id",
             params![seller, share, start * DAY_MS],
             |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?)))?;
+        c.page_keys(By::Share, stock.iter().map(|(id, _, _)| id.as_str()));
         for (id, account, listed) in stock {
             let parts = sold_parts(c, &id)?;
             let sold = parts.iter().sum::<i64>();

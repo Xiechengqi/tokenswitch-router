@@ -372,8 +372,8 @@ impl Market {
     }
 
     pub(crate) fn attach(self, c: &Connection, id: &str, claim: &mut Value) -> Result<()> {
-        let row=c.query_row("SELECT problem,facts_json,deadline_ms,response,reply,note FROM market_claim_feedback WHERE market=?1 AND claim_id=?2",
-            params![self.name(),id],|r|Ok(json!({"problem":r.get::<_,String>(0)?,
+        let row=c.batch_row(crate::db::By::Claim,"SELECT problem,facts_json,deadline_ms,response,reply,note,claim_id FROM market_claim_feedback WHERE market=?2 AND claim_id IN (SELECT value FROM json_each(?1))",
+            params![id,self.name()],|r|Ok(json!({"problem":r.get::<_,String>(0)?,
                 "facts":serde_json::from_str::<Value>(&r.get::<_,String>(1)?).unwrap_or_default(),
                 "deadlineMs":r.get::<_,i64>(2)?,"response":r.get::<_,String>(3)?,
                 "reply":r.get::<_,String>(4)?,"reviewNote":r.get::<_,String>(5)?}))).optional()?;

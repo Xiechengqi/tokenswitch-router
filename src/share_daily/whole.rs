@@ -27,22 +27,22 @@ const FULL_MILLI: i64 = 980;
 const RECORD_MS: i64 = 90 * DAY_MS;
 
 /// Every Share on the same upstream account, this one included.
-const ACCOUNT: &str = "SELECT share_id FROM shares WHERE share_id=?1 OR (capacity_pool_id!=''
-    AND capacity_pool_id=(SELECT capacity_pool_id FROM shares WHERE share_id=?1))";
+const ACCOUNT: &str = "SELECT share_id AS requested,share_id FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))
+    UNION ALL SELECT a.share_id,b.share_id FROM shares a JOIN shares b USING(capacity_pool_id)
+    WHERE a.share_id IN (SELECT value FROM json_each(?1)) AND a.capacity_pool_id!=''
+      AND a.share_id!=b.share_id";
 
-/// The account is, or is about to be, someone else's alone. `offer` is the
-/// listing that asks.
+/// The account is, or is about to be, someone else's alone. Exclude the
+/// current offer even when it already has a tenant.
 fn rented(c: &Connection, share: &str, offer: &str) -> Result<bool> {
-    exists(
-        c,
-        &format!(
-            "WITH account AS ({ACCOUNT})
-             SELECT EXISTS(SELECT 1 FROM share_daily_offers WHERE whole=1 AND status!='closed' AND id!=?2 AND share_id IN account)
-                 OR EXISTS(SELECT 1 FROM share_daily_subscriptions WHERE whole=1 AND status!='ended' AND offer_id!=?2
-                    AND share_id IN account)"
-        ),
-        params![share, offer],
-    )
+    let occupied = c.batch_rows(By::Share, &format!(
+        "WITH account AS ({ACCOUNT})
+         SELECT o.id,a.requested FROM account a JOIN share_daily_offers o USING(share_id)
+           WHERE o.whole=1 AND o.status!='closed'
+         UNION ALL SELECT s.offer_id,a.requested FROM account a JOIN share_daily_subscriptions s USING(share_id)
+           WHERE s.whole=1 AND s.status!='ended'"),
+        params![share], |r| r.get::<_,String>(0))?;
+    Ok(occupied.iter().any(|id| id != offer))
 }
 
 /// Every Share `rented` starts from: listed or rented as a whole.
@@ -63,16 +63,15 @@ pub(super) fn conflict(
     if !whole {
         return Ok(None);
     }
-    let busy = exists(
-        c,
+    let busy = !c.batch_rows(By::Share,
         &format!(
             "WITH account AS ({ACCOUNT})
-             SELECT EXISTS(SELECT 1 FROM share_daily_offers WHERE whole=0 AND status!='closed' AND share_id IN account)
-                 OR EXISTS(SELECT 1 FROM share_daily_subscriptions WHERE whole=0 AND status!='ended' AND share_id IN account)
-                 OR EXISTS(SELECT 1 FROM share_market_listings WHERE status='active' AND deleted_at IS NULL AND share_id IN account)
+             SELECT DISTINCT 1,a.requested FROM account a WHERE EXISTS(SELECT 1 FROM share_daily_offers WHERE whole=0 AND status!='closed' AND share_id=a.share_id)
+                 OR EXISTS(SELECT 1 FROM share_daily_subscriptions WHERE whole=0 AND status!='ended' AND share_id=a.share_id)
+                 OR EXISTS(SELECT 1 FROM share_market_listings WHERE status='active' AND deleted_at IS NULL AND share_id=a.share_id)
                  OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE status NOT IN ('released','grant_failed')
-                    AND share_id IN account)
-                 OR EXISTS(SELECT 1 FROM shares s WHERE s.share_id IN account AND
+                    AND share_id=a.share_id)
+                 OR EXISTS(SELECT 1 FROM shares s WHERE s.share_id=a.share_id AND
                     CASE WHEN s.user_grants_json IS NULL OR trim(s.user_grants_json)='' THEN 0
                          WHEN NOT json_valid(s.user_grants_json) THEN 1
                          WHEN json_type(s.user_grants_json)!='object' THEN 1
@@ -82,8 +81,8 @@ pub(super) fn conflict(
                                  ELSE 1 END)
                     END)"
         ),
-        params![share],
-    )?;
+        params![share], |_| Ok(()),
+    )?.is_empty();
     Ok(busy.then_some("account_in_use"))
 }
 
@@ -479,10 +478,10 @@ pub(super) fn breach(
     state: &content::State,
 ) -> Result<Option<&'static str>> {
     if s.whole
-        && exists(
-            c,
-            "SELECT EXISTS(SELECT 1 FROM share_daily_private_use WHERE subscription_id=?1 AND status='confirmed' AND day>=?2)",
-            params![s.id, s.first_day.unwrap_or(0)],
+        && c.batch_scalar(crate::db::By::Subscription,
+            "SELECT EXISTS(SELECT 1 FROM share_daily_private_use WHERE subscription_id=?1 AND status='confirmed'
+             AND day>=coalesce((SELECT period_first_day FROM share_daily_subscriptions WHERE id=?1),0))",
+            params![s.id],
         )?
     {
         return Ok(Some("private_use"));
@@ -493,20 +492,20 @@ pub(super) fn breach(
 /// Days in the last three months on which this seller used what they had
 /// rented out. Everyone sees it before buying.
 pub(super) fn record(c: &Connection, seller: &str, ts: i64) -> Result<i64> {
-    Ok(c.query_row(
+    Ok(c.batch_scalar(
+        crate::db::By::Seller,
         "SELECT COUNT(DISTINCT subscription_id||':'||day) FROM share_daily_private_use
          WHERE provider_user_id=?1 AND status='confirmed' AND created_ms>?2",
         params![seller, ts - RECORD_MS],
-        |r| r.get(0),
     )?)
 }
 
 /// Both sides see the same figures.
 pub(super) fn view(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
     let today: Option<Value> = c
-        .query_row(
-            "SELECT counted_picos,requests,renter_picos,renter_requests,windows_json,received_ms FROM share_daily_self_use
-             WHERE subscription_id=?1 AND day=?2",
+        .batch_row(crate::db::By::Subscription,
+            "SELECT counted_picos,requests,renter_picos,renter_requests,windows_json,received_ms,subscription_id FROM share_daily_self_use
+             WHERE subscription_id IN (SELECT value FROM json_each(?1)) AND day=?2",
             params![s.id, day_of(ts)],
             |r| {
                 Ok(json!({"selfPicos": r.get::<_, String>(0)?, "selfRequests": r.get::<_, i64>(1)?,
@@ -516,9 +515,8 @@ pub(super) fn view(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
             },
         )
         .optional()?;
-    let violations = rows(
-        c,
-        "SELECT day,source,gap_milli FROM share_daily_private_use WHERE subscription_id=?1 AND status='confirmed' ORDER BY day DESC LIMIT 30",
+    let mut violations = c.batch_rows(crate::db::By::Subscription,
+        "SELECT day,source,gap_milli,subscription_id FROM share_daily_private_use WHERE subscription_id IN (SELECT value FROM json_each(?1)) AND status='confirmed' ORDER BY day DESC",
         params![s.id],
         |r| {
             Ok(
@@ -526,6 +524,7 @@ pub(super) fn view(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
             )
         },
     )?;
+    violations.truncate(30);
     Ok(
         json!({"today": today, "allowancePicos": ALLOWANCE_PICOS.to_string(), "violations": violations}),
     )

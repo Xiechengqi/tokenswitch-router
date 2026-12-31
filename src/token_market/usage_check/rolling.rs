@@ -480,13 +480,15 @@ pub(crate) fn public(
     model: Option<&str>,
     seller: Option<&str>,
 ) -> Result<Option<Value>> {
-    let row=c.query_row("SELECT model,hidden,input_high,output_high,ratio,burn FROM usage_comparisons
-        WHERE market=?1 AND source=?2 AND (?3 IS NULL OR listed_model=?3) AND (?4 IS NULL OR seller=?4)
-        ORDER BY episode IS NOT NULL DESC,burn DESC,ratio DESC,hidden DESC LIMIT 1",
-        params![market,source,model,seller],|r| Ok(json!({"model":r.get::<_,String>(0)?,
+    Ok(c.batch_row(crate::db::By::Comparison,
+        "SELECT u.model,u.hidden,u.input_high,u.output_high,u.ratio,u.burn,k.value
+         FROM json_each(?1) k JOIN usage_comparisons u ON u.market=?2 AND u.source=k.value->>0
+         WHERE (k.value->>1 IS NULL OR u.listed_model=k.value->>1)
+           AND (k.value->>2 IS NULL OR u.seller=k.value->>2)
+         ORDER BY u.episode IS NOT NULL DESC,u.burn DESC,u.ratio DESC,u.hidden DESC",
+        params![json!([source,model,seller]).to_string(),market], |r| Ok(json!({"model":r.get::<_,String>(0)?,
             "hidden":r.get::<_,Option<f64>>(1)?,"inputHigh":r.get::<_,bool>(2)?,
-            "outputHigh":r.get::<_,bool>(3)?,"ratio":r.get::<_,Option<f64>>(4)?,"burn":r.get::<_,Option<f64>>(5)?}))).optional()?;
-    Ok(row)
+            "outputHigh":r.get::<_,bool>(3)?,"ratio":r.get::<_,Option<f64>>(4)?,"burn":r.get::<_,Option<f64>>(5)?}))).optional()?)
 }
 
 /// How much faster than by the Router's own count an offer uses up quota or

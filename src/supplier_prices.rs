@@ -157,8 +157,12 @@ impl Bindings {
     }
     const SELECT: &'static str = "SELECT coalesce(bindings_json,'{}'),coalesce(app_providers_json,'{}'),market_source_json,app_type,provider_id,installation_id,share_id FROM shares";
     pub(crate) fn share(c: &Connection, share: &str) -> Result<Self> {
-        Ok(c.query_row(
-            &format!("{} WHERE share_id=?1", Self::SELECT),
+        Ok(c.batch_row(
+            crate::db::By::Share,
+            &format!(
+                "SELECT *,share_id FROM ({}) WHERE share_id IN (SELECT value FROM json_each(?1))",
+                Self::SELECT
+            ),
             params![share],
             Self::parse,
         )

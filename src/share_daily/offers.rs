@@ -70,8 +70,8 @@ pub(super) fn obstacle(
     if let Some(reason) = whole::conflict(c, share, offer, whole)? {
         return Ok(Some(reason));
     }
-    if !exists(
-        c,
+    if !c.batch_scalar::<bool>(
+        By::Client,
         "SELECT EXISTS(SELECT 1 FROM share_daily_clients WHERE installation_id=?1 AND whole>=?2)",
         params![installation, whole],
     )? {
@@ -84,6 +84,17 @@ pub(super) fn obstacle(
 
 /// The Share behind an offer, provided a new buyer could use it this minute.
 pub(super) fn ready(c: &Connection, o: &Offer, ts: i64) -> Result<DailyShare> {
+    let share = daily::share_tx(c, &o.share)?;
+    check_ready(c, o, share.as_ref(), ts)?;
+    Ok(share.expect("presence checked"))
+}
+
+pub(super) fn check_ready(
+    c: &Connection,
+    o: &Offer,
+    share: Option<&DailyShare>,
+    ts: i64,
+) -> Result<()> {
     let unavailable = |reason: &str| {
         conflict(
             "DAILY_SHARE_UNAVAILABLE",
@@ -91,7 +102,7 @@ pub(super) fn ready(c: &Connection, o: &Offer, ts: i64) -> Result<DailyShare> {
             json!({"reason": reason}),
         )
     };
-    let share = daily::share_tx(c, &o.share)?.ok_or_else(|| unavailable("share_missing"))?;
+    let share = share.ok_or_else(|| unavailable("share_missing"))?;
     if share.installation != o.installation || share.owner_email != o.seller_email {
         return Err(unavailable("share_changed"));
     }
@@ -105,8 +116,7 @@ pub(super) fn ready(c: &Connection, o: &Offer, ts: i64) -> Result<DailyShare> {
     if outage::open(c, &o.share)? {
         return Err(unavailable("outage"));
     }
-    crate::store::model_filters::ensure_orders_open(c, &o.share)?;
-    Ok(share)
+    crate::store::model_filters::ensure_orders_open(c, &o.share)
 }
 
 pub(crate) struct Seller {

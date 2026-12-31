@@ -214,7 +214,7 @@ struct SettingsMeta {
 /// or hashes the (up to 4 MiB) snapshot.
 fn read_settings_meta(conn: &Connection) -> Result<SettingsMeta, AppError> {
     let row: Option<(i64, String, i64)> = conn
-        .query_row(
+        .cached_row(
             "SELECT c.version,s.revision,s.effective_from_ms FROM share_value_pricing_config c
              JOIN share_value_pricing_snapshots s ON s.revision=c.revision WHERE c.singleton=1",
             [],
@@ -1250,10 +1250,10 @@ pub(crate) fn acknowledged_tariff(
     installation: &str,
 ) -> Result<Option<&'static str>, AppError> {
     let known: bool = conn
-        .query_row(
+        .batch_scalar(
+            crate::db::By::Client,
             "SELECT EXISTS(SELECT 1 FROM share_value_pricing_acks WHERE installation_id=?1)",
             params![installation],
-            |r| r.get(0),
         )
         .map_err(db_error)?;
     let resources = resource_tariff::installation_supports_resources(conn, installation)?;

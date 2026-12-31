@@ -169,24 +169,57 @@ async fn catalog(
             json!({"stepUsd": STEP_USD}),
         ));
     }
-    let hourly = guidance::cached(&state.store, now());
-    let mut models = guidance::Capabilities::new();
-    let c = state.store.conn.lock().await;
-    let view = views::catalog_with_models(
-        &c,
-        session.as_ref().map(buyer).as_ref(),
-        wanted,
-        query
-            .provider
-            .as_deref()
-            .filter(|provider| !provider.is_empty()),
-        now(),
-        (!hourly.is_empty()).then_some(&mut models),
-    )?;
-    let Json(mut view) = shown(&state, &c, view)?;
-    drop(c);
-    guidance::attach(&mut view, hourly, models);
-    Ok(Json(view))
+    let provider = query.provider.filter(|p| !p.is_empty());
+    Ok(Json(
+        catalog_page(&state.store, session.as_ref().map(buyer), wanted, provider).await?,
+    ))
+}
+
+pub(super) async fn catalog_page(
+    store: &crate::store::AppStore,
+    who: Option<orders::Buyer>,
+    wanted: i64,
+    provider: Option<String>,
+) -> Result<Value> {
+    let slot = if who.is_none() {
+        let mut cache = store.share_daily_catalog.lock().await;
+        cache.retain(|_, cell| match cell.get() {
+            Some((at, _)) => at.elapsed() < std::time::Duration::from_secs(5),
+            None => std::sync::Arc::strong_count(cell) > 1,
+        });
+        Some(cache.entry((wanted, provider.clone())).or_default().clone())
+    } else {
+        None
+    };
+    let page = store.clone();
+    let build = || {
+        store.read(move |c| {
+            let ts = now();
+            let hourly = guidance::cached(&page, ts);
+            let mut models = guidance::Capabilities::new();
+            let mut view = views::catalog_with_models(
+                c,
+                who.as_ref(),
+                wanted,
+                provider.as_deref(),
+                ts,
+                (!hourly.is_empty()).then_some(&mut models),
+            )?;
+            source::attach(c, &page.market_email, &mut view, now())?;
+            guidance::attach(&mut view, hourly, models);
+            Ok(view)
+        })
+    };
+    let Some(slot) = slot else {
+        return build().await;
+    };
+    let (_, view) = slot
+        .get_or_try_init(|| async {
+            let value = build().await?;
+            Ok::<_, AppError>((std::time::Instant::now(), value))
+        })
+        .await?;
+    Ok(view.clone())
 }
 
 #[derive(Deserialize)]
@@ -276,8 +309,11 @@ async fn usual(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
 
 async fn mine(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
-    let c = state.store.conn.lock().await;
-    shown(&state, &c, views::mine(&c, &who, now())?)
+    state
+        .store
+        .clone()
+        .read(move |c| shown(&state, c, views::mine(c, &who, now())?))
+        .await
 }
 
 async fn detail(
@@ -647,97 +683,106 @@ fn priced(
     models
 }
 
+fn page_pricing<'a>(
+    c: &'a Connection,
+    state: &ServerState,
+) -> impl FnMut(&mut views::Candidate) -> Result<Vec<String>> + use<'a> {
+    let catalog = state.store.pricing_catalog();
+    let mut clients = std::collections::HashMap::new();
+    move |item| {
+        let prices = match clients.entry(item.installation.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(EffectivePrices::read(c, &item.installation, &catalog)?)
+            }
+        };
+        Ok(priced(prices, &catalog, item))
+    }
+}
+
 async fn candidates(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
-    let (policy, found, accounts) = {
-        let c = state.store.conn.lock().await;
-        let (policy, ts) = (policy(&c)?, now());
-        let accounts = spare::accounts(&c, &who, &state.store.subscription_usage, &policy, ts)?;
-        (
-            policy,
-            views::candidates(&c, &who.email, None, ts)?,
-            accounts,
-        )
-    };
-    // Added here and not in the view, which also feeds what Clients get.
-    let spares: std::collections::HashMap<&str, spare::Spare> = accounts
-        .iter()
-        .flat_map(|a| a.shares.iter().map(|id| (id.as_str(), a.spare)))
-        .filter_map(|(id, spare)| Some((id, spare?)))
-        .collect();
-    let mut items = Vec::new();
-    for mut candidate in found {
-        candidate.view["spare"] = json!(spares.get(candidate.share.as_str()));
-        let prices = state
-            .store
-            .installation_effective_prices(&candidate.installation)
-            .await?;
-        candidate.view["pricedModels"] = json!(priced(
-            &prices,
-            &state.store.pricing_catalog(),
-            &mut candidate
-        ));
-        candidate.view["models"] = json!(candidate.models);
-        items.push(candidate.view);
-    }
-    let c = state.store.conn.lock().await;
-    shown(&state, &c, json!({"policy": policy, "items": items}))
+    state
+        .store
+        .clone()
+        .read(move |c| {
+            let (policy, ts) = (policy(c)?, now());
+            let accounts = spare::accounts(c, &who, &state.store.subscription_usage, &policy, ts)?;
+            let found = views::candidates(c, &who.email, None, ts)?;
+            let mut prices = page_pricing(c, &state);
+            // Added here and not in the view, which also feeds what Clients get.
+            let spares: std::collections::HashMap<&str, spare::Spare> = accounts
+                .iter()
+                .flat_map(|a| a.shares.iter().map(|id| (id.as_str(), a.spare)))
+                .filter_map(|(id, spare)| Some((id, spare?)))
+                .collect();
+            let mut items = Vec::new();
+            for mut candidate in found {
+                candidate.view["spare"] = json!(spares.get(candidate.share.as_str()));
+                candidate.view["pricedModels"] = json!(prices(&mut candidate)?);
+                candidate.view["models"] = json!(candidate.models);
+                items.push(candidate.view);
+            }
+            shown(&state, c, json!({"policy": policy, "items": items}))
+        })
+        .await
 }
 
 /// How many of the owner's accounts could sell something today, and what they
 /// leave unused together. Accounts with a listing are left out.
 async fn spare(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
-    let ts = now();
-    let mut idle: Vec<(spare::Spare, Vec<views::Candidate>)> = Vec::new();
-    {
-        let c = state.store.conn.lock().await;
-        let policy = policy(&c)?;
-        if policy.sales_enabled {
-            for account in spare::accounts(&c, &who, &state.store.subscription_usage, &policy, ts)?
-            {
-                let Some(spare) = account.spare.filter(|s| s.suggest_daily_usd > 0) else {
-                    continue;
-                };
-                if account.listed {
-                    continue;
+    state
+        .store
+        .clone()
+        .read(move |c| {
+            let ts = now();
+            let policy = policy(c)?;
+            let mut idle = Vec::new();
+            if policy.sales_enabled {
+                for account in
+                    spare::accounts(c, &who, &state.store.subscription_usage, &policy, ts)?
+                {
+                    let Some(spare) = account
+                        .spare
+                        .filter(|s| s.suggest_daily_usd > 0 && !account.listed)
+                    else {
+                        continue;
+                    };
+                    let mut shares = Vec::new();
+                    for id in account.shares {
+                        shares.extend(
+                            views::candidate(c, id, false, ts)?
+                                .filter(|found| found.view["blockedReason"].is_null()),
+                        );
+                    }
+                    idle.push((spare, shares));
                 }
-                let mut shares = Vec::new();
-                for id in account.shares {
-                    shares.extend(
-                        views::candidate(&c, id, false, ts)?
-                            .filter(|found| found.view["blockedReason"].is_null()),
-                    );
-                }
-                idle.push((spare, shares));
             }
-        }
-    }
-    let (mut accounts, mut daily) = (0, 0i64);
-    let mut most: Option<(i64, String)> = None;
-    for (spare, shares) in idle {
-        for mut found in shares {
-            let prices = state
-                .store
-                .installation_effective_prices(&found.installation)
-                .await?;
-            priced(&prices, &state.store.pricing_catalog(), &mut found);
-            if found.view["blockedReason"].is_null() {
-                let usd = spare.spare_daily_usd;
-                accounts += 1;
-                daily = daily.saturating_add(usd);
-                if most.as_ref().is_none_or(|(known, _)| usd > *known) {
-                    most = Some((usd, found.share));
+            let mut prices = page_pricing(c, &state);
+            let (mut accounts, mut daily) = (0, 0i64);
+            let mut most: Option<(i64, String)> = None;
+            for (spare, shares) in idle {
+                for mut found in shares {
+                    prices(&mut found)?;
+                    if found.view["blockedReason"].is_null() {
+                        let usd = spare.spare_daily_usd;
+                        accounts += 1;
+                        daily = daily.saturating_add(usd);
+                        if most.as_ref().is_none_or(|(best, _)| usd > *best) {
+                            most = Some((usd, found.share));
+                        }
+                        break;
+                    }
                 }
-                break;
             }
-        }
-    }
-    Ok(Json(json!({
-        "accounts": accounts,
-        "dailyUsd": daily,
-        "shareId": most.map(|(_, share)| share),
-    })))
+            Ok(Json(json!({
+                "accounts": accounts,
+                "dailyUsd": daily,
+                "shareId": most.map(|(_, share)| share),
+            })))
+        })
+        .await
 }
 
 async fn market_sales(
@@ -771,8 +816,11 @@ async fn market_sales(
 
 async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = session(&state, &headers).await?;
-    let c = state.store.conn.lock().await;
-    shown(&state, &c, views::selling(&c, &who.user_id, now())?)
+    state
+        .store
+        .clone()
+        .read(move |c| shown(&state, c, views::selling(c, &who.user_id, now())?))
+        .await
 }
 
 async fn offer_detail(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
@@ -887,12 +935,16 @@ async fn pool(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
 
 async fn pool_list(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let session = crate::api::resolve_router_session(&state, &headers).await?;
-    let c = state.store.conn.lock().await;
-    Ok(Json(pools::list(
-        &c,
-        session.as_ref().map(buyer).as_ref(),
-        now(),
-    )?))
+    state
+        .store
+        .read(move |c| {
+            Ok(Json(pools::list(
+                c,
+                session.as_ref().map(buyer).as_ref(),
+                now(),
+            )?))
+        })
+        .await
 }
 
 #[derive(Deserialize)]

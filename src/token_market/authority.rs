@@ -7,6 +7,10 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+pub(super) fn stop_key(installation: &str, share: &str, owner: &str) -> String {
+    json!([share, installation, owner]).to_string()
+}
+
 pub(super) fn state(
     c: &Connection,
     installation: &str,
@@ -14,7 +18,15 @@ pub(super) fn state(
     owner: &str,
     market: &str,
 ) -> Result<Option<(i64, String)>> {
-    Ok(c.query_row("SELECT seq,cleanup FROM token_market_stops WHERE installation=?1 AND share_id=?2 AND owner=?3 AND market=?4 AND resumed_ms IS NULL",params![installation,share,owner,market],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+    Ok(c.batch_row(
+        crate::db::By::Stop,
+        "SELECT s.seq,s.cleanup,k.value FROM json_each(?1) k JOIN token_market_stops s
+         ON s.share_id=k.value->>0 AND s.installation=k.value->>1 AND s.owner=k.value->>2
+         WHERE s.market=?2 AND s.resumed_ms IS NULL",
+        params![stop_key(installation, share, owner), market],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
 }
 
 fn current(
