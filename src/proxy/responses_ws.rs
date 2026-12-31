@@ -153,7 +153,7 @@ impl Turn {
             &mut ctx.request_id,
             Uuid::new_v4().to_string(),
         ));
-        ctx.issued_at_ms = Utc::now().timestamp_millis();
+        ctx.issued_at_ms = state.store.client_clock.issued_at_ms(&ctx.installation_id);
         ctx.path_and_query = ingress::WS_INTERRUPT.into();
         ctx.body_sha256 = ingress::body_sha256_hex(body.as_bytes());
         let signed = ingress::sign(ctx, &secret).map_err(|_| FAILED)?;
@@ -167,6 +167,10 @@ impl Turn {
             .send()
             .await
             .map_err(|_| FAILED)?;
+        state
+            .store
+            .client_clock
+            .observe_response(&binding.1, &response);
         if !response.status().is_success() {
             return Err(if response.status() == StatusCode::CONFLICT {
                 UNSUPPORTED

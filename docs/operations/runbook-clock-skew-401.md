@@ -8,7 +8,7 @@
 - Router 发起的 `/_share-router/share-runtime`、`/_share-router/request-logs` 等请求也返回 `401`。
 - 多个 Client 同时发生,且校时后动态接口立即恢复。
 
-Router 为每个转发请求签发短期 IngressContext。Server 接受“最多过期 30 秒、最多超前 5 秒”的时间戳；边界值本身有效。Router 慢超过 30 秒会得到 `expired`,快超过 5 秒会得到 `future_timestamp`。
+Router 为每个转发请求签发短期 IngressContext。Server 接受“最多过期 30 秒、最多超前 5 秒”的时间戳；边界值本身有效。签发时间比 Client 慢超过 30 秒会得到 `expired`，快超过 5 秒会得到 `future_timestamp`。Router 会按每台 Client 的偏差调整签发时间。
 
 ## 五分钟定位
 
@@ -30,6 +30,14 @@ Metrics 的 Host 页同时显示 Router 时钟偏差、NTP 状态、HTTPS 时间
 |---|---:|---:|---:|
 | 慢于真实时间 | 15 秒 | 25 秒 | 大于 30 秒 |
 | 快于真实时间 | 2 秒 | 4 秒 | 大于 5 秒 |
+
+## 只有一台 Client 401
+
+1. 打开「指标 → 客户端」，在这台 Client 的在线状态下看时钟差。「时钟慢 11.2 秒」表示 Client 比 Router 慢。差值绝对值达到 2 秒才显示。没有小字也可能是近 5 分钟没有有效样本。
+2. 对照同一台机器的 `installation_id` 看 Router 日志。搜索 `client rejected Router ingress context`，查看 `expired` 和 `future_timestamp`。同一台机器的同一原因每分钟最多记一条，拒绝计数仍逐次累加。
+3. Router 在租约和隧道请求验签后估算偏差，也会从这台 Client 的时间类拒绝应答立即修正。首次拒绝仍可能返回 `503 ingress-clock-skew`。按 `Retry-After: 5` 等待，再打开控制台确认。Router 不自动重发原请求。详见[入口签名协议](../architecture/protocol.md)第10节。
+4. 在这台机器上开启自动校时。超过 60 秒的偏差会影响隧道请求验签。Router 不改系统时间，也不调整 Token 市场派单期限。校时后检查控制台和入口探测是否恢复，确认时间类拒绝计数不再增加。
+5. 有心跳但连续 10 分钟打不开时，检查「指标 → 告警」中的「Client 在线，但打不开」。先重启那台机器上的 tokenswitch-client，仍打不开就查看它的日志。若多台同时失败，先检查站点入口和 Router 主机时钟。
 
 ## 区分其他 401
 
@@ -79,4 +87,4 @@ sudo systemctl enable --now tokenswitch-router
 
 ## 演练
 
-只在隔离的预发布 Router 主机执行拨慢 35 秒的演练。先停止 NTP,记录基线,拨慢时钟,确认 Metrics/告警与 `503 ingress-clock-skew`,再启动一次 HTTPS 兜底校时并恢复 NTP。生产主机不得直接进行拨钟演练。
+只在隔离的预发布 Router 主机执行拨慢 35 秒的演练。先停止 NTP,记录基线,拨慢时钟,确认主机时钟告警并观察入口签名是否自动适应，再检查首次拒绝时的 `503 ingress-clock-skew` 和后续请求，再启动一次 HTTPS 兜底校时并恢复 NTP。生产主机不得直接进行拨钟演练。

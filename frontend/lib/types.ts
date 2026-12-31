@@ -2702,6 +2702,8 @@ export type RouterMetricsStatus = {
 };
 
 export type ClientMetricsItem = {
+  clockOffsetMs?: number;
+  entryFailingSince?: number;
   installationId: string;
   clientLabel: string;
   status: "online" | "recovering" | "offline" | "unknown" | string;

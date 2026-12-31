@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
+use crate::client_clock::KIND as CLIENT_ENTRY;
 use crate::entry_health::PEER_KIND;
 use crate::error::AppError;
 
@@ -371,10 +372,15 @@ impl AlertStore {
                     )));
                 }
                 let current = active.remove(&condition.fingerprint);
+                // Entry incidents open immediately. Count this sample too,
+                // before admitting any new per-Client incidents.
+                if current.is_none() && condition.kind == crate::entry_health::KIND {
+                    *occupied.entry(condition.kind.clone()).or_default() += 1;
+                }
                 if current.is_none()
                     && matches!(
                         condition.kind.as_str(),
-                        "llm_target_failing" | "token_model_unavailable"
+                        "llm_target_failing" | "token_model_unavailable" | CLIENT_ENTRY
                     )
                 {
                     pending.push(condition);
@@ -470,11 +476,19 @@ impl AlertStore {
                         .is_some_and(|(trigger, t)| t.succeeded_after(trigger, incident.started_at))
                         .into();
                 }
+                let mut message = "Condition returned to normal";
+                if incident.kind == CLIENT_ENTRY {
+                    details["name"] = incident.details["name"].clone();
+                    if !conditions.recovered_at.contains_key(&incident.fingerprint) {
+                        details["reason"] = "watch_removed".into();
+                        message = "Client offline or removed, tracking stopped";
+                    }
+                }
                 if let Some(transition) = resolve_incident_tx(
                     &tx,
                     &incident,
                     None,
-                    "Condition returned to normal",
+                    message,
                     details,
                     now,
                     &delivery_policy,
@@ -482,6 +496,9 @@ impl AlertStore {
                     *occupied.get_mut(&incident.kind).unwrap() -= 1;
                     transitions.push(transition);
                 }
+            }
+            if occupied.get(crate::entry_health::KIND).is_some_and(|n| *n > 0) {
+                pending.retain(|c| c.kind != CLIENT_ENTRY);
             }
             if !pending.is_empty() {
                 let firing_gap = max_gap.max(CONDITION_CANDIDATE_MAX_GAP_SECS);
@@ -1910,6 +1927,7 @@ fn open_ranked_tx(
     const LIMIT: usize = 5;
     let timers = pending
         .iter()
+        .filter(|c| c.kind != CLIENT_ENTRY)
         .map(|c| (c.fingerprint.as_str(), now))
         .collect();
     let starts = candidate_starts(tx, "metrics", &timers, now, max_gap)?;
@@ -1918,6 +1936,7 @@ fn open_ranked_tx(
             c.details["failed"]
                 .as_u64()
                 .or_else(|| c.details["refused"].as_u64())
+                .or_else(|| c.details["failedSecs"].as_u64())
                 .unwrap_or(0),
         )
     });
@@ -1925,7 +1944,9 @@ fn open_ranked_tx(
     for condition in pending {
         let count = occupied.entry(condition.kind.clone()).or_default();
         if *count < LIMIT
-            && now.saturating_sub(starts[&condition.fingerprint]) >= CONDITION_FIRING_GRACE_SECS
+            && (condition.kind == CLIENT_ENTRY
+                || now.saturating_sub(starts[&condition.fingerprint])
+                    >= CONDITION_FIRING_GRACE_SECS)
         {
             opened.push(create_incident_tx(tx, &condition, None, now, policy)?);
             *count += 1;
@@ -1939,6 +1960,7 @@ fn recovery_secs(kind: &str) -> i64 {
     if matches!(
         kind,
         "platform_email_failing"
+            | CLIENT_ENTRY
             | crate::entry_health::KIND
             | PEER_KIND
             | crate::database_watch::KIND
