@@ -20,6 +20,7 @@ import { cancelOnlineReclaim, clientDisplayName, clientLeaseTerm, clientLeaseTer
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-market/client-reclaim-dialog";
 import { AccountInlineLoading, AccountSectionError } from "./account-section";
 import { endReasonKey, sellerStatusKey } from "./client-market/host-utils";
+import { rentalOwnEnd } from "./client-market/price-changes";
 import { useBilledTime } from "./client-market/online-shop";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { useAccountClientTerminations } from "./use-account-client-terminations";
@@ -127,7 +128,8 @@ export function AccountClientSection({ listings }: { listings: ReturnType<typeof
                   </Button>
                 ) : null}
                 {entry.reclaimable && entry.reclaimMode !== "immediate" ? (
-                  <Button size="sm" className="h-9" variant="outline" onPress={() => setReclaiming({ leaseId: entry.id, name: clientDisplayName(entry), escalate: entry.reclaimEffectiveAt != null, starting: entry.state === "starting" })}>
+                  <Button size="sm" className="h-9" variant="outline" onPress={() => setReclaiming({ leaseId: entry.id, name: clientDisplayName(entry), escalate: entry.reclaimEffectiveAt != null, starting: entry.state === "starting",
+                    ownEnd: rentalOwnEnd(entry, Math.floor(Date.now() / 1000)), reclaimed: page?.rentalRecord?.reclaimed })}>
                     {t(entry.reclaimEffectiveAt != null ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
                   </Button>
                 ) : null}

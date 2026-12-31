@@ -28,6 +28,7 @@ import {
   type ShopCountryCard,
   type ShopSort,
 } from "./host-utils";
+import { reclaimText } from "./seller-record";
 
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
@@ -345,14 +346,15 @@ export function ClientHardware({ listing }: { listing: Pick<OnlineListing, "hard
 type ClientReliabilityData = Pick<
   OnlineListing,
   "onlineRate24h" | "observedMinutes24h" | "observationCoverage24h" | "registeredAt" | "onlineRate30d" | "observedMinutes30d" | "observedDays30d" |
-  "observedAt" | "healthy" | "availability"
+  "observedAt" | "healthy" | "availability" | "rentalRecord"
 >;
 
 /**
  * 30-day online rate (24 hours on Routers that do not report 30 days) and how
- * long this Client has been connected to the Router.
+ * long this Client has been connected to the Router. On an offer, also the
+ * last probe and how often the seller takes Clients back.
  */
-export function ClientReliability({ listing, inline = false, showProbe = false }: { listing: ClientReliabilityData; inline?: boolean; showProbe?: boolean }) {
+export function ClientReliability({ listing, inline = false, offer = false }: { listing: ClientReliabilityData; inline?: boolean; offer?: boolean }) {
   const { t, locale } = useLocaleText();
   const { monthly, rate, sufficient } = shopReliability(listing);
   const probeStatus = listing.availability === "offline" ? "online.offline" : listing.healthy ? "clientMarket.shop.reachable" : null;
@@ -370,7 +372,7 @@ export function ClientReliability({ listing, inline = false, showProbe = false }
           )}
         </dd>
       </div>
-      {showProbe && listing.observedAt && probeStatus ? (
+      {offer && listing.observedAt && probeStatus ? (
         <div className={pair}>
           <dt className="text-muted-foreground">{t("clientMarket.shop.lastProbe")}</dt>
           <dd className="font-medium text-foreground">{t(probeStatus)}</dd>
@@ -380,6 +382,14 @@ export function ClientReliability({ listing, inline = false, showProbe = false }
         <div className={pair} title={t("clientMarket.shop.registeredSince")}>
           <dt className="text-muted-foreground">{t("clientMarket.shop.connectedAge")}</dt>
           <dd className="font-semibold tabular-nums text-foreground">{formatAgeDaysOrHours(listing.registeredAt, locale)}</dd>
+        </div>
+      ) : null}
+      {offer && listing.rentalRecord ? (
+        <div className={pair} title={t("clientMarket.record.hint")}>
+          <dt className="text-muted-foreground">{t("clientMarket.record.row")}</dt>
+          <dd className={cn("font-semibold tabular-nums", listing.rentalRecord.frequentReclaims ? "text-amber-800" : "text-foreground")}>
+            {reclaimText(listing.rentalRecord, t)}
+          </dd>
         </div>
       ) : null}
     </dl>
@@ -483,7 +493,7 @@ export function ClientOfferCard({
         <ViolationBadge count={listing.violations30d} className="w-fit" />
       </div>
       <ClientAiReachStatus reach={listing.aiReach} />
-      <ClientReliability listing={listing} showProbe />
+      <ClientReliability listing={listing} offer />
       <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
         {term ? <span className="min-w-0 text-xs text-muted-foreground">{term}</span> : null}
         <ClientOfferAction listing={listing} authenticated={authenticated} busy={busy} onRent={onRent} describedBy={nameId} />

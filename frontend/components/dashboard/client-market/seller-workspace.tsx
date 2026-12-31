@@ -39,9 +39,10 @@ import {
   type OnlineListing,
   type OnlineListingSyncStatus,
   type OnlineSellerItem,
+  type SellerRentalRecord,
 } from "@/lib/online-client-market";
 import { ClientListingAddDialog } from "./client-listing-add-dialog";
-import { priceLine } from "./price-changes";
+import { priceLine, rentalOwnEnd } from "./price-changes";
 import { ClientListingEditDialog } from "./client-listing-terms";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-reclaim-dialog";
 import { endReasonKey, endReasonText, leaseChangeText, sellerStatusKey } from "./host-utils";
@@ -49,6 +50,7 @@ import { ONLINE_CLIENT_CARD_GRID_CLASS, OnlineClientCard, OnlineSellingToolbar, 
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { shareMarketHref } from "@/lib/dashboard-nav";
 import { ClientShareUseList } from "./client-share-use";
+import { ClientSellerPreview } from "./seller-record-block";
 
 const NO_TERMINATIONS: ReadonlyMap<string, ClientTerminationHostSummary> = new Map();
 const ATTENTION_STATES = new Set(["offline", "locking", "unlocking", "starting", "ending", "cleaning", "upgrade_required", "unavailable"]);
@@ -109,6 +111,7 @@ function SellerOnlineCalendar({ installationId }: { installationId: string }) {
 export function SellerWorkspace({
   listings,
   items,
+  record,
   loaded,
   addOpen,
   initialInstallation,
@@ -123,6 +126,8 @@ export function SellerWorkspace({
 }: {
   listings: OnlineListing[];
   items: OnlineSellerItem[];
+  /** The seller's own public record, as buyers see it. */
+  record?: SellerRentalRecord;
   loaded: boolean;
   addOpen: boolean;
   initialInstallation: string | null;
@@ -404,7 +409,8 @@ export function SellerWorkspace({
             ) : null}
             {item.reclaimable && item.reclaimMode !== "immediate" ? (
               <Button size="sm" variant={cancellable ? "ghost" : "outline"} className="h-9" isDisabled={busy}
-                onPress={() => setReclaiming({ leaseId: item.id, name: nameOf(item), escalate: pendingReclaim, starting: item.state === "starting", paidThrough: item.followingMonthAt ? item.paidThrough : null, withdrawsPrice: !!pendingPrice })}>
+                onPress={() => setReclaiming({ leaseId: item.id, name: nameOf(item), escalate: pendingReclaim, starting: item.state === "starting", paidThrough: item.followingMonthAt ? item.paidThrough : null, withdrawsPrice: !!pendingPrice,
+                  ownEnd: rentalOwnEnd(item, Math.floor(Date.now() / 1000)), reclaimed: record?.reclaimed })}>
                 <ClockAlert className="size-3.5" aria-hidden />
                 {t(pendingReclaim ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
               </Button>
@@ -530,6 +536,7 @@ export function SellerWorkspace({
         </section>
       ) : null}
 
+      {!installationId ? <ClientSellerPreview record={record} /> : null}
       {!installationId ? (
         <details className="min-w-0 border-t border-border pt-2" onToggle={(event) => {
           setHistoryOpen(event.currentTarget.open);

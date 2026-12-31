@@ -156,6 +156,13 @@ test("stable Clients with enough observations lead the catalog, with explicit pr
   assert.deepEqual(sortShopListings(rows, "stability", now).map((row) => row.installationId), ["young", "old-high", "old-low", "thin", "approval", "pending", "busy"]);
   assert.equal(sortShopListings(rows, "price", now)[0]?.installationId, "old-low");
   assert.equal(sortShopListings(rows, "age", now)[0]?.installationId, "thin");
+
+  // Sellers who often take Clients back go last among equals, in this order only.
+  const marked = rows.map((row) => ({ ...row, rentalRecord: { frequentReclaims: ["young", "approval"].includes(row.installationId) } }));
+  const order = (from: typeof rows, sort: "stability" | "price" | "age") => sortShopListings(from, sort, now).map((row) => row.installationId);
+  assert.deepEqual(order(marked, "stability"), ["old-high", "old-low", "thin", "young", "approval", "pending", "busy"]);
+  assert.deepEqual(order(marked, "price"), order(rows, "price"));
+  assert.deepEqual(order(marked, "age"), order(rows, "age"));
 });
 
 test("shop search matches title, public name, seller and country, case-insensitively", () => {

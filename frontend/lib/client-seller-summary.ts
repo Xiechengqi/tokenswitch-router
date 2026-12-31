@@ -1,4 +1,4 @@
-import { onlineRequest, type OnlineSellerItem } from "./online-client-market";
+import { onlineRequest, type OnlineSellerItem, type SellerRentalRecord } from "./online-client-market";
 
 /** Whether the signed-in user sells on the Client market. The server decides
  * `canSell`: owning an active Client, or still having listings, rentals or
@@ -41,6 +41,7 @@ export type ClientSellerHistoryPage = {
   total: number;
   page: number;
   pageSize: number;
+  rentalRecord?: SellerRentalRecord | null;
 };
 
 export function matchesClientSellerItem(item: OnlineSellerItem, query: string) {
@@ -48,11 +49,22 @@ export function matchesClientSellerItem(item: OnlineSellerItem, query: string) {
   return !search || [item.label, item.title, item.tenantEmail].some((part) => part?.toLowerCase().includes(search));
 }
 
-export async function getCurrentClientSellerItems({ installationId, signal }: { installationId?: string; signal?: AbortSignal }) {
+type CurrentScope = { installationId?: string; signal?: AbortSignal };
+
+export async function getCurrentClientSellerInventory({ installationId, signal }: CurrentScope) {
   const query = new URLSearchParams({ view: "current" });
   if (installationId) query.set("installationId", installationId);
-  const { items } = await onlineRequest<{ items: OnlineSellerItem[] }>(`seller-inventory?${query}`, "GET", undefined, signal);
-  return items.filter((item) => item.state !== "released" && (!installationId || item.listingId === installationId));
+  const { items, rentalRecord } = await onlineRequest<{ items: OnlineSellerItem[]; rentalRecord?: SellerRentalRecord | null }>(
+    `seller-inventory?${query}`, "GET", undefined, signal,
+  );
+  return {
+    items: items.filter((item) => item.state !== "released" && (!installationId || item.listingId === installationId)),
+    rentalRecord: rentalRecord ?? undefined,
+  };
+}
+
+export async function getCurrentClientSellerItems(scope: CurrentScope) {
+  return (await getCurrentClientSellerInventory(scope)).items;
 }
 
 export async function getClientSellerHistory(page: number, search: string, signal?: AbortSignal): Promise<ClientSellerHistoryPage> {
@@ -62,7 +74,7 @@ export async function getClientSellerHistory(page: number, search: string, signa
     `seller-inventory?${query}`, "GET", undefined, signal,
   );
   if (count(result.total) && count(result.page) && result.page >= 1 && count(result.pageSize) && result.pageSize > 0) {
-    return { items: result.items, total: result.total, page: result.page, pageSize: result.pageSize };
+    return { items: result.items, total: result.total, page: result.page, pageSize: result.pageSize, rentalRecord: result.rentalRecord };
   }
   const history = result.items.filter((item) => item.state === "released" && matchesClientSellerItem(item, search));
   const pageSize = 5;

@@ -703,7 +703,7 @@ Server 发出最终 applied ACK 前须将其写入绑定原 Router URL／install
 
 卖家可对上架或尚未送达的本机同步意图调用 `POST /v1/client-market/online/installations/:id/retry`，重新调度同一序号。
 
-卖家登录后可通过 `GET /v1/client-market/online/seller-inventory` 查看当前上架项和自己售出的租约。`items` 包含 ID、名称、状态、本期月价、仅卖家可见的租户邮箱、已付租期结束时间和可选的 `terminationId`。`listingId` 指向该卖家仍可管理的物理上架项。买家租约投影还包含 `createdAt,activatedAt,cyclePriceMinor,country,autoRenew,paidThrough,holdStatus` 及访问事件的 `count`。开通成功的站内通知以租约为单位幂等投递。
+卖家登录后可通过 `GET /v1/client-market/online/seller-inventory` 查看当前上架项和自己售出的租约。`items` 包含 ID、名称、状态、本期月价、仅卖家可见的租户邮箱、已付租期结束时间和可选的 `terminationId`。`listingId` 指向该卖家仍可管理的物理上架项。买家租约投影还包含 `createdAt,activatedAt,cyclePriceMinor,country,autoRenew,paidThrough,holdStatus` 及访问事件的 `count`。开通成功的站内通知以租约为单位幂等投递。响应顶层的 `rentalRecord` 是卖家自己的公开出租记录，结构见下文商店字段；读取失败时为 `null`。
 
 **Client 月租价格与到期收回**
 
@@ -764,6 +764,19 @@ Router 每五分钟主动探测，在 UTC 自然小时的 12 个时段里取得�
 开启自动续费的付费月租，授权截止时间为本期结束后再加 2 小时，用于完成续费扣款并下发 `extend`；续费失败或已关闭自动续费时，合约状态变化会立即结束租约。退租截止 24 小时后，若第三方车位已结清而 Client 仍未交回清理回执，Router 先按原规则完成退款或解冻，退租事件记为 `settled_without_cleanup`；上架项仍保持占用，直到 Client 交回清理回执。
 
 `GET /v1/client-market/online/listings` 只向卖家本人返回物理子域名和完整出口 IP。其他访问者看到的 `label` 为 `client-<installation 前 8 个字母或数字>`。他们的 `egressIp` 对 IPv4 返回前三段加 `.xx`，对 IPv4 映射的 IPv6 地址按 IPv4 处理，对其他 IPv6 地址返回规范化的 `/64` 网段。缺失或无法解析时返回 `null`。
+
+每条上架项带卖家的 `rentalRecord`，游客与登录用户相同，只含数字：
+
+| 字段 | 含义 |
+|---|---|
+| `everRented` | 是否曾租给他人，不限 90 天 |
+| `rentals`、`active` | 最近 90 天内有服务的租约数，其中正在出租的数量 |
+| `reclaimed`、`violationClaimed` | 卖家中途收回的次数，其中卖家称租客违规的次数 |
+| `longestDays`、`medianDays` | 已结束租约的最长和中位天数，不足 2 次、3 次时为 `null` |
+| `medianReclaimHours` | 中途收回前已用小时数的中位数，不足 2 次时为 `null` |
+| `frequentReclaims` | 是否经常收回，由 Router 判定 |
+
+旧 Router 没有此字段，读取失败时也会省略，页面隐藏对应内容。[统计口径](../client-market/client-market-online-client-leasing-plan.md#卖家出租记录)
 
 #### Client 出口访问模型服务
 

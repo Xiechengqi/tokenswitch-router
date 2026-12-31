@@ -33,6 +33,7 @@ mod reconcile;
 #[cfg(test)]
 pub(crate) use reconcile::apply_egress;
 pub(crate) use reconcile::run;
+mod record;
 mod seller;
 mod shares;
 mod upgrades;
@@ -1805,6 +1806,7 @@ async fn listings_value(
         rows.iter().map(|(_, offer)| offer.seller.as_str()),
         "client-market-catalog",
     );
+    let records = record::of(&c, rows.iter().map(|(_, offer)| offer.seller.as_str()), now);
     let mut listings = Vec::with_capacity(rows.len());
     for (mut item, offer) in rows {
         item["maintenance"] = json!(maintenance::view(
@@ -1816,6 +1818,9 @@ async fn listings_value(
         )?);
         if let Some(count) = violations.get(&offer.seller) {
             item["violations30d"] = json!(count);
+        }
+        if let Some(record) = records.get(&offer.seller) {
+            item["rentalRecord"] = json!(record);
         }
         let (action, reason) = buyer_eligibility(
             &c,
@@ -2053,9 +2058,11 @@ async fn seller_inventory(
         view: mode,
         search: &search,
     };
+    let mut records = record::of(&conn, [scope.seller_id], stamp());
+    let record = records.remove(scope.seller_id);
     if mode != Some("history") {
         return Ok(Json(
-            json!({ "items": seller_items(&conn, &scope, -1, 0)? }),
+            json!({ "items": seller_items(&conn, &scope, -1, 0)?, "rentalRecord": record }),
         ));
     }
     let tx = conn.transaction().market()?;
@@ -2088,7 +2095,7 @@ async fn seller_inventory(
     )?;
     tx.commit().market()?;
     Ok(Json(
-        json!({ "items": items, "total": total, "page": page, "pageSize": SELLER_HISTORY_PAGE_SIZE }),
+        json!({ "items": items, "total": total, "page": page, "pageSize": SELLER_HISTORY_PAGE_SIZE, "rentalRecord": record }),
     ))
 }
 
@@ -3342,7 +3349,7 @@ mod inventory_tests {
         assert_eq!(row["endedAt"], json!(cutoff));
     }
 
-    fn paid_client_fixture(conn: &Connection, installation: &str, seller: &str) {
+    pub(super) fn paid_client_fixture(conn: &Connection, installation: &str, seller: &str) {
         let seller_session = crate::market_finance_auth::test_session(conn, seller);
         crate::test_support::online_listing(conn, installation, seller, &seller_session.email);
         conn.execute(
@@ -3359,7 +3366,7 @@ mod inventory_tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO market_provider_profiles(id,canonical_email,user_id,display_name,claim_state,status,created_at,updated_at)
+            "INSERT OR IGNORE INTO market_provider_profiles(id,canonical_email,user_id,display_name,claim_state,status,created_at,updated_at)
              VALUES(?1,?2,?3,'Provider','claimed','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
             params![format!("profile-{seller}"), seller_session.email, seller],
         )

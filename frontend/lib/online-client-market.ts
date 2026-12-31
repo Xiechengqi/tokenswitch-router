@@ -11,6 +11,22 @@ export type ListingAvailability =
 
 export type ClientBuyerAction = "rent" | "self_rent" | "request_access" | "login" | "unavailable";
 
+/** The seller's rentals to others over the last 90 days, counted by the Router. */
+export type SellerRentalRecord = {
+  /** Any rental at any time, so "never rented" differs from "not lately". */
+  everRented: boolean;
+  rentals: number;
+  active: number;
+  /** Taken back before the tenant's own time was up, whatever reason was given. */
+  reclaimed: number;
+  violationClaimed: number;
+  /** Null while there are too few rentals to not describe a single buyer. */
+  longestDays: number | null;
+  medianDays: number | null;
+  medianReclaimHours: number | null;
+  frequentReclaims: boolean;
+};
+
 export type OnlineListing = {
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   installationId: string;
@@ -62,6 +78,8 @@ export type OnlineListing = {
   sellerEmail?: string;
   /** Seller account's blocked requests in the last 30 days; omitted at 0. */
   violations30d?: number;
+  /** Omitted by older Routers and while it cannot be read. */
+  rentalRecord?: SellerRentalRecord;
 };
 
 export type OnlineListingSyncStatus = {

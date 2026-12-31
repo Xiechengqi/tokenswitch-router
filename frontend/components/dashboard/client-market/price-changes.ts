@@ -40,6 +40,17 @@ export function reclaimChoices(end: number | null | undefined, now: number): Rec
   return end && end - now > 72 * 3600 ? ["period_end", "notice", "immediate"] : ["notice", "immediate"];
 }
 
+/** When a rental would end without the seller, in seconds. Null for an open-ended free one. */
+export function rentalOwnEnd(item: Pick<OnlineSellerItem, "paidThrough" | "termEndsAt" | "trialSecondsRemaining">, now: number) {
+  return item.paidThrough ?? item.termEndsAt ?? (item.trialSecondsRemaining ? now + item.trialSecondsRemaining : null);
+}
+
+/** Whether the Router will count this reclaim: only one set for before the rental's own end. */
+export function reclaimCounts(mode: ReclaimRequest["mode"], ownEnd: number | null | undefined, now: number) {
+  if (mode === "period_end") return false;
+  return ownEnd == null || (mode === "immediate" ? now : now + 86400) < ownEnd;
+}
+
 export function walletGap(available: string, committed: string, price: number) {
   const gap = BigInt(price) * 86400n + BigInt(committed) - BigInt(available);
   return gap > 0n ? gap : 0n;

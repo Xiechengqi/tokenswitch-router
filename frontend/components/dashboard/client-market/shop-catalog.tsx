@@ -47,6 +47,7 @@ import {
   ONLINE_CLIENT_CARD_GRID_CLASS,
   useListingPrice,
 } from "./online-shop";
+import { ClientSellerRecord } from "./seller-record-block";
 import { CompactSelect } from "@/components/common/compact-select";
 import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
@@ -405,6 +406,7 @@ function ClientDetailDrawer({
                         {t("clientMarket.detail.sellerRank")}
                       </Link>
                     ) : null}
+                    <ClientSellerRecord record={listing.rentalRecord} />
                   </section>
                 ) : null}
               </div>

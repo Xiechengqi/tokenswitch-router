@@ -28,6 +28,7 @@ import { lazyModule } from "@/components/common/lazy-module";
 import { cn } from "@/lib/utils";
 import { onlineListingRentable, ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
 import { ClientEgressLine } from "./online-shop";
+import { ReclaimNotice } from "./seller-record-block";
 import { blockedAiServices } from "@/lib/client-ai-reach";
 
 type InPlaceTopupProps = React.ComponentProps<typeof InPlaceTopupComponent>;
@@ -496,6 +497,7 @@ export function useClientCheckout({
                 {blockedServices.length > 0 && (
                   <Alert status="warning">{t("clientMarket.ai.checkout", { services: blockedServices.join(" / ") })}</Alert>
                 )}
+                {!selfRental && <ReclaimNotice record={selected.rentalRecord} />}
                 {selfRental ? (
                   <p className="text-muted-foreground">{t("clientMarket.shop.selfNote")}</p>
                 ) : (
@@ -558,12 +560,15 @@ export function useClientCheckout({
                 ) : null}
               </>
             ) : accessRequired && !error ? (
-              <Alert status="warning">
-                {t(
-                  approvalPending ? "marketApproval.requestedHint" : accessDenied ? "clientMarket.shop.accessDenied" : "clientMarket.shop.accessRequired",
-                  approvalPending || accessDenied ? undefined : { price: selected ? formatUsdMoney(selected.cyclePriceMinor, locale) : "" },
-                )}
-              </Alert>
+              <>
+                <Alert status="warning">
+                  {t(
+                    approvalPending ? "marketApproval.requestedHint" : accessDenied ? "clientMarket.shop.accessDenied" : "clientMarket.shop.accessRequired",
+                    approvalPending || accessDenied ? undefined : { price: selected ? formatUsdMoney(selected.cyclePriceMinor, locale) : "" },
+                  )}
+                </Alert>
+                {selected && !accessDenied && <ReclaimNotice record={selected.rentalRecord} />}
+              </>
             ) : offer?.state === "stale" && !busy ? (
               <Alert status="warning">{t("lease.quoteStale")}</Alert>
             ) : null}

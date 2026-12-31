@@ -6,6 +6,7 @@ import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { onlineMarketError, reclaimOnlineLease, type ReclaimReason, type ReclaimRequest } from "@/lib/online-client-market";
 import { priceDate, reclaimChoices } from "./price-changes";
+import { reclaimEffectText } from "./seller-record";
 import { cn } from "@/lib/utils";
 
 /** `escalate`: a notice is already running; only an immediate reclaim is left. */
@@ -17,6 +18,10 @@ export type ClientReclaimTarget = {
   escalate?: boolean;
   /** Not yet opened: there is no workspace to hand over, so it ends at once. */
   starting?: boolean;
+  /** When the rental would end without the seller; null while it is open-ended. */
+  ownEnd?: number | null;
+  /** Early reclaims now on the seller's public record. */
+  reclaimed?: number;
 };
 
 export function ClientReclaimDialog({
@@ -29,7 +34,8 @@ export function ClientReclaimDialog({
   onDone: () => void;
 }) {
   const { locale, t } = useLocaleText();
-  const choices = reclaimChoices(target?.paidThrough, Math.floor(Date.now() / 1000));
+  const now = Math.floor(Date.now() / 1000);
+  const choices = reclaimChoices(target?.paidThrough, now);
   const [choice, setMode] = React.useState<ReclaimRequest["mode"] | null>(null);
   const mode = choice ?? (target?.escalate ? "immediate" : choices[0]);
   const [reason, setReason] = React.useState<ReclaimReason>("need_machine");
@@ -50,6 +56,7 @@ export function ClientReclaimDialog({
   const immediate = mode === "immediate";
   // Reclaiming at once is only for a documented violation.
   const effectiveReason: ReclaimReason = immediate ? "tenant_violation" : reason;
+  const onRecord = target ? reclaimEffectText(target, mode, now, t) : "";
   const noteLength = [...note.trim()].length;
   const valid = choices.includes(mode) && noteLength <= 2000 && (!immediate || noteLength > 0);
   async function submit() {
@@ -168,9 +175,12 @@ export function ClientReclaimDialog({
               {check(deny, setDeny, t("clientMarket.reclaim.deny"))}
               {check(unlist, setUnlist, t("clientMarket.reclaim.unlist"))}
             </div>
-            <p className="rounded-lg bg-muted/60 px-3 py-2 text-xs leading-5 text-muted-foreground">{mode === "period_end"
-              ? t(target?.withdrawsPrice ? "clientMarket.reclaim.withdraw" : "clientMarket.reclaim.noRenew")
-              : t("clientMarket.reclaim.refund")}</p>
+            <div className="grid gap-1 rounded-lg bg-muted/60 px-3 py-2 text-xs leading-5 text-muted-foreground">
+              <p>{mode === "period_end"
+                ? t(target?.withdrawsPrice ? "clientMarket.reclaim.withdraw" : "clientMarket.reclaim.noRenew")
+                : t("clientMarket.reclaim.refund")}</p>
+              {onRecord ? <p className="font-medium text-slate-900" aria-live="polite">{onRecord}</p> : null}
+            </div>
             {error ? <p role="alert" className="text-destructive">{error}</p> : null}
           </Modal.Body>
           <Modal.Footer className="flex-wrap justify-between gap-2 border-t border-border pt-3">

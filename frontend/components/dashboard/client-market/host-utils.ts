@@ -214,6 +214,7 @@ type ShopReliability = Partial<Pick<OnlineListing,
 type ShopSortable = ShopAvailabilityFields & ShopReliability & {
   installationId: string;
   cyclePriceMinor: number;
+  rentalRecord?: { frequentReclaims: boolean };
 };
 
 function registeredTime(value?: string) {
@@ -250,6 +251,8 @@ export function sortShopListings<T extends ShopSortable>(listings: readonly T[],
     if (sort === "age" && age) return age;
     const price = left.price - right.price;
     if (sort === "price" && price) return price;
+    const reclaims = Number(!!left.listing.rentalRecord?.frequentReclaims) - Number(!!right.listing.rentalRecord?.frequentReclaims);
+    if (sort === "stability" && reclaims) return reclaims;
     const leftHealth = left.health;
     const rightHealth = right.health;
     const confidence = Number(rightHealth.sufficient) - Number(leftHealth.sufficient);

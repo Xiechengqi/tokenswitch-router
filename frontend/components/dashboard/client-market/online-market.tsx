@@ -22,7 +22,7 @@ import { signInTarget } from "@/components/market/personal-link";
 import { useWords } from "@/components/market/token/common";
 import { publicPages } from "@/lib/public-pages";
 import { ApiError } from "@/lib/api";
-import { getCurrentClientSellerItems } from "@/lib/client-seller-summary";
+import { getCurrentClientSellerInventory } from "@/lib/client-seller-summary";
 import { useSellerStart } from "@/components/market/seller-start";
 import {
   getOnlineListings,
@@ -30,6 +30,7 @@ import {
   onlineMarketError,
   type OnlineListing,
   type OnlineSellerItem,
+  type SellerRentalRecord,
 } from "@/lib/online-client-market";
 import { lazyModule } from "@/components/common/lazy-module";
 import { replaceCurrentSearch } from "@/lib/url-search";
@@ -53,7 +54,7 @@ const [LazySellerWorkspace] = lazyModule<SellerProps>(async () => (await import(
 const noClients = new Map<string, DashboardClient>();
 const LISTING_POLL_MS = 15_000;
 
-type SellerInventory = { listings: OnlineListing[]; items: OnlineSellerItem[] };
+type SellerInventory = { listings: OnlineListing[]; items: OnlineSellerItem[]; rentalRecord?: SellerRentalRecord };
 
 function ClientMarketHeader({ authed, hideSignIn, canManage, view, show }: {
   authed: boolean;
@@ -207,11 +208,11 @@ function OnlineMarketView({
           const { listings } = await getOnlineListings(controller.signal);
           if (!controller.signal.aborted) setCatalog(listings);
         } else {
-          const [owned, items] = await Promise.all([
+          const [owned, seller] = await Promise.all([
             getOwnedOnlineListings(controller.signal),
-            getCurrentClientSellerItems({ signal: controller.signal }),
+            getCurrentClientSellerInventory({ signal: controller.signal }),
           ]);
-          if (!controller.signal.aborted) setInventory({ listings: owned.listings, items });
+          if (!controller.signal.aborted) setInventory({ listings: owned.listings, ...seller });
         }
         if (!controller.signal.aborted) setLoadError(null);
       } catch (cause) {
@@ -343,6 +344,7 @@ function OnlineMarketView({
           {showInventory && (inventory || !viewError) && <LazySellerWorkspace
             listings={inventory?.listings ?? []}
             items={inventory?.items ?? []}
+            record={inventory?.rentalRecord}
             loaded={inventory !== null}
             addOpen={addOpen}
             initialInstallation={params.get("installation")}
