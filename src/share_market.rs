@@ -1907,7 +1907,7 @@ fn load_share_availability_record_tx(
             Ok(ShareAvailabilityRecord {
                 share_status: row.get(0)?,
                 expires_at: row.get(1)?,
-                contract_version: row.get(2)?,
+                contract_version: i64::from(share_read::version(row, 2, share_id)?),
                 app_type: row.get(3)?,
                 parallel_limit: row.get(4)?,
                 runtime_refreshed_at: row.get(5)?,
@@ -3455,8 +3455,20 @@ struct AppMetadata {
 
 impl AppMetadata {
     fn parse(bindings: &str, runtimes: Option<&str>, providers: Option<&str>) -> Self {
+        Self::with_bindings(
+            serde_json::from_str(bindings).unwrap_or_default(),
+            runtimes,
+            providers,
+        )
+    }
+
+    fn with_bindings(
+        bindings: BTreeMap<String, String>,
+        runtimes: Option<&str>,
+        providers: Option<&str>,
+    ) -> Self {
         Self {
-            bindings: serde_json::from_str(bindings).unwrap_or_default(),
+            bindings,
             runtimes: runtimes
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default(),
@@ -4968,7 +4980,7 @@ fn listing_reopen_capability_tx(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)? != 0,
-                    row.get::<_, i64>(5)?,
+                    i64::from(share_read::version(row, 5, &row.get::<_, String>(0)?)?),
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
                     row.get::<_, Option<String>>(8)?,
@@ -5762,10 +5774,9 @@ impl AppStore {
         let rows = statement
             .query_map(params![session.email, session.user_id, now], |row| {
                 let share_id: String = row.get(0)?;
-                let unavailable =
-                    crate::store::share_read::access(row, &share_id, [18, 5, 24, 25])?.is_err();
+                let access = share_read::bound_access(row, &share_id, [18, 5, 24, 25])?;
+                let unavailable = access.is_none();
                 let app_type: String = row.get(2)?;
-                let bindings_json: String = row.get(5)?;
                 let share_status: String = if unavailable {
                     "unavailable".into()
                 } else {
@@ -5778,7 +5789,8 @@ impl AppStore {
                 let active_listing_id: Option<String> = row.get(15)?;
                 let reopen_listing_id: Option<String> = row.get(16)?;
                 let has_active_rentals = row.get::<_, i64>(17)? != 0;
-                let contract_version: i64 = if unavailable { 0 } else { row.get(18)? };
+                let access = access.unwrap_or_default();
+                let contract_version = i64::from(access.version);
                 let pending_free_access = row.get::<_, bool>(23)?
                     || row
                         .get::<_, Option<String>>(19)?
@@ -5795,16 +5807,15 @@ impl AppStore {
                     gemini: row.get::<_, i64>(14)? != 0,
                 };
                 // This query is scoped to the authenticated current Share owner.
-                let app_capabilities = app_capabilities_for_viewer(
-                    &bindings_json,
+                let metadata = AppMetadata::with_bindings(
+                    access.bindings,
                     app_runtimes_json.as_deref(),
                     app_providers_json.as_deref(),
-                    &app_type,
-                    true,
-                )
-                .into_iter()
-                .filter(|capability| share_supports_app(&support, &capability.app))
-                .collect();
+                );
+                let app_capabilities: Vec<_> = app_capabilities(&metadata, &app_type, true)
+                    .into_iter()
+                    .filter(|capability| share_supports_app(&support, &capability.app))
+                    .collect();
                 let create_blocked_reason = if active_listing_id.is_some() {
                     Some("active_listing")
                 } else if reopen_listing_id.is_some() {
@@ -5836,16 +5847,16 @@ impl AppStore {
                     "available"
                 };
                 Ok(OwnedShareView {
-                    provider_identity: crate::provider_presentation::identity_from_json(
-                        &bindings_json,
-                        app_providers_json.as_deref(),
+                    provider_identity: crate::provider_presentation::aggregate(
+                        &metadata.bindings,
+                        &metadata.providers,
                     ),
                     share_id,
                     share_name: row.get(1)?,
                     app_type: app_type.clone(),
                     subdomain: row.get(3)?,
                     owner_email: row.get(4)?,
-                    supported_apps: enabled_share_apps(&bindings_json, &app_type, &support),
+                    supported_apps: app_capabilities.iter().map(|cap| cap.app.clone()).collect(),
                     app_capabilities,
                     share_status,
                     expires_at: (!expires_at.trim().is_empty()).then_some(expires_at),

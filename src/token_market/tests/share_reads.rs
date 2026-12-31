@@ -91,6 +91,51 @@ async fn dispatch_and_retry_keep_three_suppliers_with_one_invalid_display_quota(
         offers.iter().map(|o| o.share.as_str()).collect::<Vec<_>>(),
         ids
     );
+    // A compatibility projection alone never supplies a new market offer.
+    for update in [
+        "bindings_json=NULL",
+        "bindings_json='{}'",
+        "bindings_json='{'",
+        r#"bindings_json='{"codex":" provider "}'"#,
+        "share_access_policy_version=17",
+        "share_access_policy_version=16.5",
+        r#"user_grants_json=json_set(user_grants_json,'$."market@example.com".policy',json(?1)) "#,
+    ] {
+        c.execute_batch("SAVEPOINT compatibility").unwrap();
+        let sql = format!("UPDATE shares SET {update} WHERE share_id='sample-b'");
+        if update.starts_with("user_grants_json") {
+            let quota = json!({"valueQuota":{"limitUsdMicros":"1","tariffPolicyId":crate::share_value_pricing::TARIFF_POLICY}});
+            c.execute(&sql, params![quota.to_string()]).unwrap();
+        } else {
+            c.execute(&sql, []).unwrap();
+        }
+        assert_eq!(
+            read(View::Dispatch, T)
+                .offers
+                .into_iter()
+                .map(|o| o.share)
+                .collect::<Vec<_>>(),
+            ["sample-a", "sample-c"],
+            "{update}"
+        );
+        let all = store::matching_shares(&c, Some(seller), None).unwrap();
+        assert_eq!(
+            evaluate(&c, store, &network, &all, &product, T, View::Dispatch)
+                .unwrap()
+                .offers
+                .len(),
+            2,
+            "{update}"
+        );
+        if !update.starts_with("user_grants_json") {
+            assert!(matches!(
+                store::observed_shares(&c, None, Some("sample-b")),
+                Err(e) if e.code() == Some("share_unavailable")
+            ));
+        }
+        c.execute_batch("ROLLBACK TO compatibility; RELEASE compatibility;")
+            .unwrap();
+    }
     let terms = best_quote(quotes(&c, store, &product, T).unwrap(), None).unwrap();
     let mut attempt = start(&c, &terms, &offers, T).unwrap();
     let mut selected = BTreeSet::from([attempt.offer.share.clone()]);

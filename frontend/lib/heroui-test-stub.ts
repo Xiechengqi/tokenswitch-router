@@ -15,6 +15,7 @@ function part(tag: string): unknown {
 
 const stub = {
   Alert: part("div"), AlertDialog: part("div"), Button: part("button"), Checkbox: part("div"), Input: part("div"),
+  Card: part("div"), Chip: part("span"), ProgressBar: part("div"), Tabs: part("div"),
   ListBox: part("div"), Modal: part("div"), Select: part("div"), TextArea: part("div"),
   toast: { success() {}, danger() {}, warning() {} },
 };

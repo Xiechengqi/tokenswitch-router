@@ -374,6 +374,9 @@ fn can_spend(
         }
     }
     if let Some(q) = &g.policy.value_quota {
+        if g.value_metering.is_none() || store::grant_quota_window(g, now).is_err() {
+            return Ok(false);
+        }
         let mut stmt=c.prepare("SELECT payload_json FROM share_value_quota_projections WHERE installation_id=?1 AND share_id=?2 AND email=?3 LIMIT 4")?;
         for row in stmt.query_map(params![install, s.share_id, g.email], |r| {
             r.get::<_, String>(0)

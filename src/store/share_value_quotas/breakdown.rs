@@ -114,7 +114,9 @@ impl AppStore {
         let conn = self.conn.lock().await;
         let (installation, grant) = active_grant(&conn, share, email)?;
         let now = Utc::now();
-        let w = expected_window(&grant, now)?;
+        let Some(w) = visible_window(&grant, now) else {
+            return Ok(None);
+        };
         let cached:Option<(String,String,i64,i64,String)>=conn.query_row(
             "SELECT p.payload_json,b.rows_json,p.usage_watermark,b.usage_watermark,b.status_json FROM share_value_quota_projections p
              JOIN share_value_quota_breakdowns b USING(installation_id,share_id,email,window_id,policy_epoch)

@@ -199,3 +199,117 @@ fn group_members_and_whole_rentals_follow_the_bound_listing() {
     assert!(grant.value_quota.is_none());
     assert_eq!(grant.allowed_operations, Some(vec![WebSearch]));
 }
+
+#[tokio::test]
+async fn malformed_bindings_only_remove_search_and_the_example_from_one_daily_share() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    use crate::token_market::control::installation_sales;
+    let state = proxy_test_state(
+        &proxy_test_config("sample-daily-bindings"),
+        Default::default(),
+    );
+    let owner = seller().email;
+    let c = state.store.conn.lock().await;
+    let good = stock(&c);
+    let bad = another(&c, T);
+    c.execute(
+        "UPDATE installations SET client_activated_at=created_at WHERE id='client-a'",
+        [],
+    )
+    .unwrap();
+    support(&c, SHARE);
+    let web =
+        json!({"app":"codex","providerId":"p","model":"text-model","codexBinding":"a".repeat(64)});
+    c.execute(
+        "UPDATE share_daily_clients SET web_search_json=?1 WHERE installation_id='client-a'",
+        params![json!({(SHARE):web,"share-b":web}).to_string()],
+    )
+    .unwrap();
+    let buyer = buyer("ann");
+    for offer in [&good, &bad] {
+        edit(&c, offer, true).unwrap();
+        subscribed(&c, &buyer, offer, 30, T);
+    }
+    let runtime = json!({"codex":{"app":"codex","kind":"openai",
+        "modelPolicy":{"mode":"single","upstreamModel":"text-model"},
+        "modelProbe":{"apiType":"responses","requestedModel":"text-model","wireModel":"text-model",
+            "method":"POST","path":"/v1/responses","body":{},"stream":false,"responseMode":"text","payloadRevision":1}}});
+    c.execute(
+        "UPDATE shares SET app_runtimes_json=?1 WHERE installation_id='client-a'",
+        params![runtime.to_string()],
+    )
+    .unwrap();
+    let read = |c: &Connection| {
+        let catalog = views::catalog(c, Some(&buyer), 30, None, T).unwrap();
+        let offers = views::selling(c, "seller", T).unwrap();
+        let subscriptions = views::mine(c, &buyer, T).unwrap();
+        let candidates = views::candidates(c, &owner, Some("client-a"), T).unwrap();
+        assert_eq!(candidates.len(), 2);
+        let item = |view: &Value, field: &str, id: &str| {
+            let rows = view["items"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            rows.iter().find(|v| v[field] == id).unwrap().clone()
+        };
+        [(&good, SHARE), (&bad, "share-b")].map(|(id, share)| {
+            let candidate = candidates.iter().find(|v| v.share == share).unwrap();
+            let sale = views::client_sale(c, candidate, &policy(c).unwrap()).unwrap();
+            assert_eq!(sale["daily"]["soldDailyUsd"], 30);
+            [
+                item(&catalog, "id", id),
+                item(&offers, "id", id),
+                item(&subscriptions, "shareId", share),
+                sale,
+            ]
+        })
+    };
+    let before = read(&c);
+    for [catalog, offer, sub, _] in &before {
+        assert_eq!(catalog["webSearchPricePicos"], "30000000000");
+        assert_eq!(offer["webSearch"]["pricePicos"], "30000000000");
+        assert_eq!(sub["webSearchPricePicos"], "30000000000");
+        assert_eq!(sub["sampleModel"], "text-model");
+    }
+    drop(c);
+    let sales = installation_sales(&state, "client-a", &owner)
+        .await
+        .unwrap();
+    assert_eq!(sales.len(), 2);
+    {
+        let c = state.store.conn.lock().await;
+        c.execute(
+            "UPDATE shares SET bindings_json='{' WHERE share_id='share-b'",
+            [],
+        )
+        .unwrap();
+        let after = read(&c);
+        assert_eq!(after[0], before[0]);
+        let [catalog, offer, sub, _] = &after[1];
+        assert!(catalog["webSearchPricePicos"].is_null());
+        assert_eq!(offer["webSearch"]["reason"], "unsupported");
+        assert!(sub["webSearchPricePicos"].is_null() && sub["sampleModel"].is_null());
+    }
+    let after = installation_sales(&state, "client-a", &owner)
+        .await
+        .unwrap();
+    assert_eq!(after[SHARE], sales[SHARE]);
+    assert!(!after.contains_key("share-b"));
+}
+
+#[test]
+fn a_non_integer_contract_is_not_evidence_of_search_support() {
+    let (c, _) = market();
+    support(&c, SHARE);
+    c.execute(
+        "UPDATE shares SET share_access_policy_version=16.5 WHERE share_id=?1",
+        params![SHARE],
+    )
+    .unwrap();
+    let share = crate::share_market::daily::share_tx(&c, SHARE)
+        .unwrap()
+        .unwrap();
+    assert!(!share.adopted);
+    assert_eq!(
+        search::support(&c, SHARE, Some(&share)).unwrap().reason,
+        Some("unsupported")
+    );
+}

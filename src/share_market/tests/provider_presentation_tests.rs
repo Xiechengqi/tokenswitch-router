@@ -91,6 +91,26 @@ fn invalid_runtime_quota(now: DateTime<Utc>) -> String {
 }
 
 #[tokio::test]
+async fn owner_sees_only_valid_bindings_without_losing_the_share() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let owner = session("sample-owner", "owner@example.com");
+    insert_share(
+        &store,
+        "sample-owned",
+        &owner.email,
+        &[ShareTokenPeriod::Day],
+    )
+    .await;
+    store.conn.lock().await.execute(
+        r#"UPDATE shares SET enabled_claude=1, bindings_json='{"codex":"provider-test","claude":" other"}' WHERE share_id='sample-owned'"#,
+        []).unwrap();
+    let owned = store.share_market_owned_shares(&owner).await.unwrap();
+    assert_eq!(owned[0].share_status, "active");
+    assert_eq!(owned[0].supported_apps, ["codex"]);
+    assert_eq!(owned[0].app_capabilities.len(), 1);
+}
+
+#[tokio::test]
 async fn an_unreadable_share_is_not_a_withdrawn_grant_or_a_contract_change() {
     let store = AppStore::new_in_memory_for_tests().unwrap();
     let owner = session("sample-owner", "owner@example.com");
@@ -111,7 +131,8 @@ async fn an_unreadable_share_is_not_a_withdrawn_grant_or_a_contract_change() {
         ("app_providers_json", "{"),
         ("bindings_json", "{"),
         ("user_grants_json", "{"),
-        ("capability_policy_json", "{"),
+        ("user_grants_json", r#"{"renter@example.com":"#),
+        ("user_grants_json", " "),
     ] {
         let original = {
             let c = store.conn.lock().await;
@@ -138,7 +159,7 @@ async fn an_unreadable_share_is_not_a_withdrawn_grant_or_a_contract_change() {
                 .is_empty()
         );
         assert_eq!(before, state().await);
-        if !field.starts_with("app_") {
+        if field == "user_grants_json" {
             // Even an overdue rental must wait for readable access data.
             assert!(
                 store
@@ -152,7 +173,7 @@ async fn an_unreadable_share_is_not_a_withdrawn_grant_or_a_contract_change() {
         let owned = store.share_market_owned_shares(&owner).await.unwrap();
         assert_eq!(
             owned[0].share_status,
-            if field.starts_with("app_") {
+            if field.starts_with("app_") || bad == " " {
                 "active"
             } else {
                 "unavailable"
@@ -177,6 +198,7 @@ async fn cleaned_snapshots_allow_expiry_notice_revoke_and_seat_release() {
     for (field, bad) in [
         ("app_runtimes_json", invalid_runtime_quota(Utc::now())),
         ("app_providers_json", "{".into()),
+        ("bindings_json", "{".into()),
     ] {
         let store = AppStore::new_in_memory_for_tests().unwrap();
         let (sub, seat, _) =

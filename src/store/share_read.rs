@@ -266,65 +266,150 @@ impl<'a> Snapshot<'a> {
 #[derive(Default)]
 pub(crate) struct Access {
     pub version: u16,
+    pub(super) adjusted_version: bool,
     pub bindings: BTreeMap<String, String>,
+    bindings_unreadable: bool,
+    pub(super) dropped_binding: bool,
     pub grants: BTreeMap<String, ShareUserGrant>,
     pub policy: Option<crate::share_capabilities::ShareCapabilityPolicy>,
 }
 
-// SQL errors propagate. Only data decoding and contract failures are local.
-pub(crate) fn access(
+// Migration 0020 used 0/1 before this column held a contract version.
+pub(crate) fn version(row: &Row<'_>, column: usize, id: &str) -> crate::db::Result<u16> {
+    Ok(project_version(row.get(column)?, id).0)
+}
+
+fn project_version(raw: crate::db::types::Value, id: &str) -> (u16, bool) {
+    use crate::db::types::Value::Integer;
+    let projected = match raw {
+        Integer(0 | 1) => return (12, false),
+        Integer(v) if v > i64::from(SHARE_CONTRACT_VERSION) => SHARE_CONTRACT_VERSION,
+        Integer(v) if v >= i64::from(MIN_SHARE_CONTRACT_VERSION) => return (v as u16, false),
+        _ => 12,
+    };
+    warn(id, "share_access_policy_version", "version");
+    (projected, true)
+}
+
+pub(crate) fn bindings(id: &str, raw: Option<String>) -> Option<BTreeMap<String, String>> {
+    read_bindings(id, raw).map(|(map, _)| map)
+}
+
+fn read_bindings(id: &str, raw: Option<String>) -> Option<(BTreeMap<String, String>, bool)> {
+    let Ok(mut map) = parse_share_bindings(raw) else {
+        warn(id, "bindings_json", "decode");
+        return None;
+    };
+    let count = map.len();
+    map.retain(|app, provider| validate_share_binding(app, provider).is_ok());
+    let dropped = count != map.len();
+    if dropped {
+        warn(id, "bindings_json", "binding");
+    }
+    Some((map, dropped))
+}
+
+fn grants(id: &str, version: u16, raw: Option<String>) -> Option<BTreeMap<String, ShareUserGrant>> {
+    const FIELD: &str = "user_grants_json";
+    if raw.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        warn(id, FIELD, "missing");
+        return Some(BTreeMap::new());
+    }
+    let mut grants = parse_share_user_grants(raw).ok()?;
+    if grants.iter().any(|(key, g)| {
+        !key.eq_ignore_ascii_case(&g.email)
+            || g.policy.parallel_limit == Some(0)
+            || g.policy.token_limit == Some(0)
+            || g.policy
+                .value_quota
+                .as_ref()
+                .is_some_and(|q| g.policy.token_limit.is_some() || q.limit_picos().is_err())
+    }) {
+        return None;
+    }
+    if normalize_share_grants(version, &mut grants).is_err() {
+        warn(id, FIELD, "policy");
+        clear_shadow_metering(version, &mut grants);
+    } else if version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION {
+        // The strict validator already checked every projected operation.
+        return Some(grants);
+    }
+    for grant in grants.values_mut() {
+        if version < crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
+            && grant.effective_operations.is_none()
+        {
+            continue;
+        }
+        let allowed = grant
+            .policy
+            .allowed_operations
+            .as_deref()
+            .unwrap_or_default();
+        let effective = grant.effective_operations.get_or_insert_with(Vec::new);
+        let count = effective.len();
+        if !grant.active
+            || crate::share_capabilities::validate_operations(allowed).is_err()
+            || crate::share_capabilities::validate_operations(effective).is_err()
+        {
+            effective.clear();
+        } else {
+            effective.retain(|op| allowed.contains(op));
+        }
+        if count != effective.len() {
+            warn(id, FIELD, "operations");
+        }
+    }
+    Some(grants)
+}
+
+// Invocation checks use share_bindings. A damaged JSON copy only prevents
+// readers that need the provider inventory from using this Share.
+pub(super) fn access(
     row: &Row<'_>,
     id: &str,
-    [version, bindings, grants, policy]: [usize; 4],
-) -> crate::db::Result<Result<Access, &'static str>> {
-    let version = match row.get::<_, crate::db::types::Value>(version)? {
-        crate::db::types::Value::Integer(v) => v,
-        _ => -1,
+    [v, b, g, p]: [usize; 4],
+) -> crate::db::Result<Option<Access>> {
+    let (version, adjusted_version) = project_version(row.get(v)?, id);
+    let Some(mut grants) = grants(id, version, row.get(g)?) else {
+        warn(id, "user_grants_json", "access");
+        return Ok(None);
     };
-    let bindings = row.get::<_, Option<String>>(bindings)?;
-    let grants = row.get::<_, Option<String>>(grants)?;
-    let policy = row.get::<_, Option<String>>(policy)?;
-    let read = || {
-        // Migration 0020 used 0/1 before this column held a contract version.
-        let legacy = matches!(version, 0 | 1);
-        let version = if legacy {
-            12
-        } else {
-            u16::try_from(version).unwrap_or_default()
-        };
-        if !(MIN_SHARE_CONTRACT_VERSION..=SHARE_CONTRACT_VERSION).contains(&version) {
-            return Err("share_access_policy_version");
+    let policy = row
+        .get::<_, Option<String>>(p)?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose();
+    let policy = match policy {
+        Ok(policy) if validate_share_contract(version, policy.as_ref()).is_ok() => policy,
+        _ => {
+            warn(id, "capability_policy_json", "policy");
+            for grant in grants.values_mut() {
+                if let Some(ops) = &mut grant.effective_operations {
+                    ops.clear();
+                }
+            }
+            Some(Default::default())
         }
-        let policy = policy
-            .map(|p| serde_json::from_str(&p))
-            .transpose()
-            .map_err(|_| "capability_policy_json")?;
-        validate_share_contract(version, policy.as_ref()).map_err(|_| "capability_policy_json")?;
-        let absent = legacy && bindings.is_none();
-        let bindings = parse_share_bindings(bindings).map_err(|_| "bindings_json")?;
-        if !absent {
-            validate_share_bindings(&bindings).map_err(|_| "bindings_json")?;
-        }
-        if grants.as_deref().is_none_or(|v| v.trim().is_empty()) {
-            return Err("user_grants_json");
-        }
-        let mut grants = parse_share_user_grants(grants).map_err(|_| "user_grants_json")?;
-        if grants.iter().any(|(email, g)| {
-            !email.eq_ignore_ascii_case(&g.email)
-                || g.policy.parallel_limit == Some(0)
-                || g.policy.token_limit == Some(0)
-        }) {
-            return Err("user_grants_json");
-        }
-        normalize_share_grants(version, &mut grants).map_err(|_| "user_grants_json")?;
-        Ok(Access {
-            version,
-            bindings,
-            grants,
-            policy,
-        })
     };
-    Ok(read().inspect_err(|field| warn(id, field, "access")))
+    let bindings = read_bindings(id, row.get(b)?);
+    let bindings_unreadable = bindings.is_none();
+    let (bindings, dropped_binding) = bindings.unwrap_or_default();
+    Ok(Some(Access {
+        version,
+        adjusted_version,
+        policy,
+        grants,
+        bindings_unreadable,
+        dropped_binding,
+        bindings,
+    }))
+}
+
+pub(crate) fn bound_access(
+    row: &Row<'_>,
+    id: &str,
+    columns: [usize; 4],
+) -> crate::db::Result<Option<Access>> {
+    Ok(access(row, id, columns)?.filter(|a| !a.bindings_unreadable))
 }
 
 pub(super) enum Purpose<'a> {
@@ -360,11 +445,14 @@ pub(crate) fn reconciliation(
             app_runtimes_json, app_providers_json FROM shares WHERE share_id=?1",
         params![id],
         |r| {
-            let scope = if let Ok(a) = access(r, id, [3, 4, 2, 5])? {
+            let grants: Option<String> = r.get(2)?;
+            let scope = if let Some(a) = access(r, id, [3, 4, 2, 5])?
+                && grants.as_deref().is_some_and(|v| !v.trim().is_empty())
+            {
                 let mut snapshot = Snapshot::new(id, a.version);
                 snapshot.runtimes(r.get(6)?, false);
                 snapshot.providers(r.get(7)?);
-                if snapshot.cleaned {
+                if a.bindings_unreadable || snapshot.cleaned {
                     ReconciliationScope::AccessOnly
                 } else {
                     ReconciliationScope::Full
@@ -375,7 +463,7 @@ pub(crate) fn reconciliation(
             Ok(ReconciliationShare {
                 status: r.get(0)?,
                 owner_email: r.get(1)?,
-                grants: r.get(2)?,
+                grants,
                 scope,
             })
         },

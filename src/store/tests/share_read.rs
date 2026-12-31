@@ -366,18 +366,11 @@ async fn bad_buddy_quota_does_not_hide_a_share_or_modify_stored_json() {
 #[tokio::test]
 async fn access_failures_are_local_and_a_single_read_never_reports_absence() {
     let store = examples().await;
-    let future = (Utc::now().timestamp_millis() / 60_000 + 60) * 60_000;
-    let bad_policy = json!({"reader@example.com":{"email":"reader@example.com","role":"shareto",
-        "policy":{"tokenPeriod":"sevenDays","tokenPeriodAnchorAtMs":future}}})
-    .to_string();
     for (field, bad) in [
         ("bindings_json", "{"),
-        ("bindings_json", r#"{"codex":" "}"#),
+        ("bindings_json", r#"{"codex":1}"#),
         ("user_grants_json", "{"),
-        ("user_grants_json", &bad_policy),
-        ("capability_policy_json", "{}"),
-        ("share_access_policy_version", "1.5"),
-        ("share_access_policy_version", "99999"),
+        ("user_grants_json", r#"{"reader@example.com":false}"#),
     ] {
         {
             let c = store.conn.lock().await;
@@ -440,7 +433,7 @@ async fn access_failures_are_local_and_a_single_read_never_reports_absence() {
             .await
             .unwrap();
         assert!(!page.can_connect);
-        if bad != "99999" {
+        {
             let c = store.conn.lock().await;
             c.execute(&format!("UPDATE shares SET {field}=(SELECT {field} FROM shares WHERE share_id='sample-a') WHERE share_id='sample-b'"),[]).unwrap();
             assert_eq!(matching_shares(&c, None, None).unwrap().len(), 3);
@@ -538,11 +531,24 @@ async fn access_damage_never_widens_a_route_or_strands_the_next_candidate() {
     );
     assert_eq!(first.candidates[1].subdomain, "sample-c");
     assert_eq!(capacity().await.len(), before.len()); // ordinary capacity remains private
-    for (column, value) in [
-        ("bindings_json", "{"),
-        ("capability_policy_json", "{}"),
-        ("user_grants_json", "{"),
+    let quota =
+        json!({"limitUsdMicros":"1", "tariffPolicyId":crate::share_value_pricing::TARIFF_POLICY});
+    let grant = |policy: serde_json::Value| {
+        json!({(email):{"email":email,"role":"shareto","policy":policy}}).to_string()
+    };
+    for value in [
+        "{".to_owned(),
+        json!({(email):{"email":email,"policy":{"tokenLimit":"bad"}}}).to_string(),
+        json!({(email):{"email":"other@example.com","role":"shareto"}}).to_string(),
+        grant(json!({"parallelLimit":0})),
+        grant(json!({"tokenLimit":0})),
+        grant(json!({"tokenLimit":5,"valueQuota":quota})),
+        grant(
+            json!({"valueQuota":{"limitUsdMicros":"0","tariffPolicyId":crate::share_value_pricing::TARIFF_POLICY}}),
+        ),
+        grant(json!({"valueQuota":{"limitUsdMicros":"1","tariffPolicyId":"unknown"}})),
     ] {
+        let column = "user_grants_json";
         store
             .conn
             .lock()
@@ -593,6 +599,15 @@ async fn access_damage_never_widens_a_route_or_strands_the_next_candidate() {
                 "codex"
             ),
             ModelRouteTargetAccess::AppUnavailable
+        ));
+        assert_eq!(matching_shares(&c, None, None).unwrap().len(), 1);
+        assert!(select_shares(&c, None, None, Some("sample-a")).is_err());
+        assert!(matches!(
+            super::super::share_read::reconciliation(&c, "sample-a")
+                .unwrap()
+                .unwrap()
+                .scope,
+            super::super::share_read::ReconciliationScope::Unavailable
         ));
         c.execute(&format!("UPDATE shares SET {column}=(SELECT {column} FROM shares WHERE share_id='sample-c') WHERE share_id='sample-a'"),[]).unwrap();
     }
@@ -673,4 +688,584 @@ async fn unreadable_recent_results_only_clear_that_history() {
         status["sample-a"].codex.as_ref().unwrap().recent_results,
         ["success"]
     );
+}
+
+const READER: &str = "reader@example.com";
+const OWNER: &str = "owner@example.com";
+
+async fn saved_route(store: &AppStore, email: &str) -> String {
+    store
+        .replace_user_model_routing(
+            &test_config("sample"),
+            email,
+            0,
+            vec![UserModelRouteInput {
+                app_type: "codex".into(),
+                requested_model: "sample".into(),
+                strategy: Default::default(),
+                target_share_id: "sample-a".into(),
+                candidates: vec!["sample-c".into()],
+            }],
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+    store.probe_actor(email).await.unwrap().unwrap().user_id
+}
+
+async fn check_read(
+    store: &AppStore,
+    user: &str,
+    email: &str,
+    scope: super::super::share_read::ReconciliationScope,
+) -> Option<ShareDescriptor> {
+    use super::super::share_read::{ReconciliationScope, reconciliation};
+    let route = store
+        .resolve_user_model_route(user, email, "codex", "sample")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(route.primary_unavailable.is_none());
+    assert!(
+        store
+            .user_can_invoke_share(email, "sample-a", Some("codex"))
+            .await
+            .unwrap()
+    );
+    let other = if email == OWNER {
+        READER
+    } else {
+        "stranger@example.com"
+    };
+    assert!(
+        !store
+            .user_can_invoke_share(other, "sample-a", Some("codex"))
+            .await
+            .unwrap()
+    );
+    let c = store.conn.lock().await;
+    let target = read_route_target_by_id(&c, &route.route_id, "codex")
+        .unwrap()
+        .unwrap()
+        .1;
+    assert!(matches!(
+        classify_model_route_target(target, other, "codex"),
+        ModelRouteTargetAccess::Unauthorized
+    ));
+    let before = reconciliation(&c, "sample-a").unwrap().unwrap();
+    assert!(before.scope == scope);
+    let items = select_shares(&c, None, None, None).unwrap();
+    if scope == ReconciliationScope::AccessOnly {
+        assert_eq!(items.len(), 2);
+        assert!(select_shares(&c, None, None, Some("sample-a")).is_err());
+        return None;
+    }
+    assert_eq!(items.len(), 3);
+    let item = select_shares(&c, None, None, Some("sample-a"))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    assert_eq!(item.share_status, "active");
+    Some(item)
+}
+
+#[tokio::test]
+async fn stored_access_compatibility_never_grants_new_operations_or_changes_the_original() {
+    use super::super::share_read::ReconciliationScope::Full;
+    use crate::share_capabilities::ShareOperation::WebSearch;
+    use crate::share_value_pricing::{RESOURCE_TARIFF_POLICY, TARIFF_POLICY};
+    let store = examples().await;
+    let user = saved_route(&store, READER).await;
+    let future = (Utc::now().timestamp_millis() / 60_000 + 5) * 60_000;
+    let metering = json!({"quotaPolicyEpoch":"q","pricingRevision":"r","valueMeteredFromMs":0,"effectiveFromMs":0});
+    let usd = json!({"limitUsdMicros":"1","tariffPolicyId":TARIFF_POLICY});
+    let resource = json!({"limitUsdMicros":"1","tariffPolicyId":RESOURCE_TARIFF_POLICY});
+    for (version, fields, expected) in [
+        (
+            9,
+            json!({"policy":{"valueQuota":usd},"valueMetering":metering}),
+            "USD-equivalent quota fields require Share contract v10",
+        ),
+        (
+            10,
+            json!({"policy":{"valueQuota":resource},"valueMetering":metering}),
+            "resource quotas require Share contract v11",
+        ),
+        (
+            11,
+            json!({"quotaConversionId":"op","valueMetering":metering}),
+            "quota conversion requires Share contract v12",
+        ),
+        (
+            12,
+            json!({"policy":{"valueQuota":usd}}),
+            "USD-equivalent quota requires Server metering evidence",
+        ),
+        (
+            12,
+            json!({"quotaConversionId":" "}),
+            "invalid quota conversion binding",
+        ),
+        (
+            12,
+            json!({"pendingValueQuota":{"policy":{},"effectiveFromMs":0,"retainAccess":true}}),
+            "invalid scheduled value quota",
+        ),
+        (
+            12,
+            json!({"pendingValueQuota":{"policy":{"tokenLimit":1,"valueQuota":usd},
+                "effectiveFromMs":0,"retainAccess":false},"valueMetering":metering}),
+            "tokenLimit and valueQuota are mutually exclusive",
+        ),
+        (
+            12,
+            json!({"manager":"routerShareMarket","pendingValueQuota":{"policy":{"valueQuota":usd},
+                "effectiveFromMs":0,"retainAccess":false},"valueMetering":metering}),
+            "Share Market managed terms cannot schedule a USD-equivalent quota",
+        ),
+        (
+            12,
+            json!({"policy":{"tokenPeriod":"sevenDays"},"valueMetering":metering}),
+            "tokenPeriodAnchorAtMs is required for fixed token periods",
+        ),
+        (
+            12,
+            json!({"policy":{"tokenPeriod":"day","tokenPeriodAnchorAtMs":0}}),
+            "tokenPeriodAnchorAtMs is only allowed for sevenDays or thirtyDays",
+        ),
+        (
+            12,
+            json!({"policy":{"tokenPeriod":"thirtyDays","tokenPeriodAnchorAtMs":-1}}),
+            "tokenPeriodAnchorAtMs must be a non-negative UTC timestamp",
+        ),
+        (
+            12,
+            json!({"policy":{"tokenPeriod":"sevenDays","tokenPeriodAnchorAtMs":1}}),
+            "tokenPeriodAnchorAtMs must use minute precision",
+        ),
+        (
+            12,
+            json!({"policy":{"tokenPeriod":"sevenDays","tokenPeriodAnchorAtMs":future}}),
+            "tokenPeriodAnchorAtMs cannot be in the future",
+        ),
+        (
+            12,
+            json!({"policy":{"tokenPeriod":"billingMonth","tokenPeriodAnchorAtMs":future}}),
+            "tokenPeriodAnchorAtMs cannot be in the future",
+        ),
+        (
+            14,
+            json!({"policy":{"allowedOperations":["tool.web_search"]}}),
+            "v14 grant must project effectiveOperations",
+        ),
+        (
+            14,
+            json!({"effectiveOperations":["tool.web_search","tool.web_search"],"policy":{"allowedOperations":["tool.web_search"]}}),
+            "duplicate or too many capability operations",
+        ),
+        (
+            14,
+            json!({"effectiveOperations":["tool.web_search"],"policy":{"allowedOperations":["tool.web_search","tool.web_search"]}}),
+            "duplicate or too many capability operations",
+        ),
+        (
+            14,
+            json!({"effectiveOperations":["tool.web_search"]}),
+            "effectiveOperations exceeds grant intent",
+        ),
+        (
+            14,
+            json!({"effectiveOperations":["tool.web_search","image.edit"],"policy":{"allowedOperations":["tool.web_search"]}}),
+            "effectiveOperations exceeds grant intent",
+        ),
+    ] {
+        let mut grant = fields;
+        grant["email"] = json!(READER);
+        grant["role"] = json!("shareto");
+        let raw=json!({(READER):grant,"inactive@example.com":{"email":"inactive@example.com","active":false,
+            "policy":{"allowedOperations":["tool.web_search"]},"effectiveOperations":["tool.web_search"]}}).to_string();
+        {
+            let c = store.conn.lock().await;
+            c.execute("UPDATE shares SET user_grants_json=?1,share_access_policy_version=?2 WHERE share_id='sample-a'",params![raw,version]).unwrap();
+            let mut incoming = test_share_descriptor("sample-write", "sample-write");
+            incoming.contract_version = version;
+            incoming.user_grants = serde_json::from_value(json!({(READER):grant})).unwrap();
+            assert!(
+                matches!(upsert_share_tx(&c,"sample",incoming),Err(AppError::BadRequest(s)) if s==expected),
+                "{expected}"
+            );
+        }
+        let item = check_read(&store, &user, READER, Full).await.unwrap();
+        let g = &item.user_grants[READER];
+        if version >= 14 {
+            let allowed =
+                if grant["effectiveOperations"] == json!(["tool.web_search", "image.edit"]) {
+                    vec![WebSearch]
+                } else {
+                    vec![]
+                };
+            assert_eq!(g.effective_operations.as_ref(), Some(&allowed));
+        }
+        assert_eq!(
+            item.user_grants["inactive@example.com"].effective_operations,
+            Some(vec![])
+        );
+        if g.policy.token_period == ShareTokenPeriod::SevenDays
+            && g.policy.token_period_anchor_at_ms.is_none()
+        {
+            assert!(g.value_metering.is_none());
+        }
+        let c = store.conn.lock().await;
+        assert_eq!(
+            super::super::share_read::reconciliation(&c, "sample-a")
+                .unwrap()
+                .unwrap()
+                .grants
+                .as_deref(),
+            Some(raw.as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_binding_table_decides_direct_and_saved_route_access() {
+    use super::super::share_read::ReconciliationScope::{AccessOnly, Full, Unavailable};
+    let store = examples().await;
+    let reader = saved_route(&store, READER).await;
+    let owner = saved_route(&store, OWNER).await;
+    for raw in [
+        None,
+        Some(" "),
+        Some("{}"),
+        Some(r#"{"other":"p","codex":" p","gemini":"","claude":"keep"}"#),
+        Some(r#"{"codex":"p "}"#),
+    ] {
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE shares SET bindings_json=?1 WHERE share_id='sample-a'",
+                params![raw],
+            )
+            .unwrap();
+        let item = check_read(&store, &reader, READER, Full).await.unwrap();
+        assert!(!item.bindings.contains_key("codex"));
+        assert_eq!(
+            item.bindings.len(),
+            usize::from(raw.is_some_and(|v| v.contains("keep")))
+        );
+        let mut incoming = test_share_descriptor("sample-write", "sample-write");
+        incoming.bindings = parse_share_bindings(raw.map(str::to_owned)).unwrap();
+        assert!(matches!(
+            validate_share_descriptor_bindings(&incoming),
+            Err(AppError::BadRequest(_))
+        ));
+    }
+    for raw in ["{", r#"{"codex":false}"#] {
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE shares SET bindings_json=?1 WHERE share_id='sample-a'",
+                params![raw],
+            )
+            .unwrap();
+        assert!(
+            check_read(&store, &reader, READER, AccessOnly)
+                .await
+                .is_none()
+        );
+        assert!(
+            store
+                .list_share_route_targets()
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| t.share_id != "sample-a")
+        );
+        assert!(parse_share_bindings(Some(raw.into())).is_err());
+    }
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET bindings_json='{}',user_grants_json='  ' WHERE share_id='sample-a'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        check_read(&store, &owner, OWNER, Unavailable)
+            .await
+            .unwrap()
+            .user_grants
+            .is_empty()
+    );
+    // A historical nullable column cannot be written to today's NOT NULL table.
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "CREATE TEMP VIEW shares AS SELECT NULL AS user_grants_json, s.* FROM main.shares s;",
+        )
+        .unwrap();
+    assert!(
+        check_read(&store, &owner, OWNER, Unavailable)
+            .await
+            .unwrap()
+            .user_grants
+            .is_empty()
+    );
+    let c = store.conn.lock().await;
+    c.execute_batch(
+        "DROP VIEW temp.shares;
+        UPDATE shares SET bindings_json='{\"codex\":\"p\"}' WHERE share_id='sample-a';
+        DELETE FROM share_bindings WHERE share_id='sample-a' AND app_type='codex';",
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_model_route_target(&c, OWNER, "sample-a", "codex").unwrap(),
+        ModelRouteTargetAccess::AppUnavailable
+    ));
+}
+
+#[tokio::test]
+async fn versions_and_capabilities_fall_back_only_on_read() {
+    use super::super::share_read::ReconciliationScope::Full;
+    let store = examples().await;
+    let user = saved_route(&store, READER).await;
+    for (version, expected) in [
+        ("0", 12),
+        ("1", 12),
+        ("-1", 12),
+        ("1.5", 12),
+        ("unknown", 12),
+        ("17", 16),
+        ("99999", 16),
+    ] {
+        {
+            let c = store.conn.lock().await;
+            // Include old column shapes forbidden by the current CHECK and downgrade trigger.
+            c.execute_batch(&format!("CREATE TEMP VIEW shares AS SELECT {version} AS share_access_policy_version,s.* FROM main.shares s;",version=if version=="unknown" {"'unknown'"} else {version})).unwrap();
+        }
+        assert_eq!(
+            check_read(&store, &user, READER, Full)
+                .await
+                .unwrap()
+                .contract_version,
+            expected
+        );
+        assert_eq!(
+            store.list_share_route_targets().await.unwrap()[0].contract_version,
+            expected
+        );
+        store
+            .conn
+            .lock()
+            .await
+            .execute_batch("DROP VIEW temp.shares;")
+            .unwrap();
+        if let Ok(v) = version.parse::<u16>() {
+            assert!(validate_share_contract(v, None).is_err());
+        }
+    }
+    for (version, policy) in [
+        (
+            12,
+            Some(r#"{"version":1,"allowedOperations":["tool.web_search"]}"#),
+        ),
+        (13, None),
+        (13, Some("{}")),
+        (
+            13,
+            Some(r#"{"version":2,"allowedOperations":["tool.web_search"]}"#),
+        ),
+        (
+            13,
+            Some(r#"{"version":1,"allowedOperations":["tool.web_search","tool.web_search"]}"#),
+        ),
+    ] {
+        store.conn.lock().await.execute("UPDATE shares SET share_access_policy_version=?1,capability_policy_json=?2 WHERE share_id='sample-a'",params![version,policy]).unwrap();
+        let item = check_read(&store, &user, READER, Full).await.unwrap();
+        assert_eq!(item.capability_policy, Some(Default::default()));
+        if let Ok(parsed) = policy.map(serde_json::from_str).transpose() {
+            assert!(validate_share_contract(version, parsed.as_ref()).is_err());
+        } else {
+            assert_eq!(policy, Some("{}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn access_warnings_exclude_legacy_versions_and_private_values() {
+    let store = examples().await;
+    let c = store.conn.lock().await;
+    let read = |version: i64, id: &str, grants: &str| {
+        c.query_row("SELECT ?1, bindings_json, ?2, capability_policy_json FROM shares WHERE share_id='sample-a'",
+            params![version,grants], |r| super::super::share_read::access(r,id,[0,1,2,3])).unwrap().unwrap()
+    };
+    let log = capture_log(|| {
+        for v in [0, 1] {
+            assert_eq!(read(v, "sample-legacy-log", "{}").version, 12);
+        }
+        let raw =
+            json!({(READER):{"email":READER,"policy":{"tokenPeriod":"sevenDays"}}}).to_string();
+        for _ in 0..3 {
+            assert_eq!(read(17, "sample-access-log", &raw).version, 16);
+        }
+    });
+    assert!(!log.contains("sample-legacy-log") && !log.contains('@') && !log.contains('{'));
+    assert_eq!(log.matches("share_access_policy_version").count(), 1);
+    assert_eq!(log.matches("user_grants_json").count(), 1);
+}
+
+#[tokio::test]
+async fn routing_shows_search_only_with_effective_permission() {
+    let store = examples().await;
+    let search = json!(["tool.web_search"]);
+    let policy = json!({"version":1,"allowedOperations":search}).to_string();
+    let duplicate = json!(["tool.web_search", "tool.web_search"]);
+    for (version, capability, allowed, effective, shown) in [
+        (13, None, &search, json!(null), false),
+        (13, Some(&policy), &search, json!(null), true),
+        (13, Some(&policy), &duplicate, json!(null), false),
+        (14, None, &search, json!(null), false),
+        (14, None, &search, json!([]), false),
+        (14, None, &search, json!(["image.edit"]), false),
+        (
+            14,
+            None,
+            &search,
+            json!(["image.edit", "tool.web_search"]),
+            true,
+        ),
+        (14, Some(&policy), &search, search.clone(), false),
+    ] {
+        let grants = json!({(READER):{"email":READER,"role":"shareto","manager":"routerShareMarket",
+            "policy":{"allowedOperations":allowed},"effectiveOperations":effective}});
+        store.conn.lock().await.execute(
+            "UPDATE shares SET share_access_policy_version=?1,capability_policy_json=?2,user_grants_json=?3 WHERE share_id='sample-a'",
+            params![version,capability,grants.to_string()]).unwrap();
+        let response = store
+            .get_user_model_routing(&test_config("sample"), READER, &HashSet::new())
+            .await
+            .unwrap();
+        let view = response
+            .eligible_shares
+            .iter()
+            .find(|s| s.share_id == "sample-a")
+            .unwrap();
+        assert_eq!(view.allow_web_search, shown, "{version} {effective}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_or_not_started_window_does_not_become_lifetime_usage() {
+    let store = examples().await;
+    let future = (Utc::now().timestamp_millis() / 60_000 + 5) * 60_000;
+    for policy in [
+        json!({"tokenPeriod":"sevenDays"}),
+        json!({"tokenPeriod":"billingMonth"}),
+        json!({"tokenPeriod":"sevenDays","tokenPeriodAnchorAtMs":future}),
+        json!({"tokenPeriod":"billingMonth","tokenPeriodAnchorAtMs":future}),
+    ] {
+        let mut policy = policy;
+        policy["valueQuota"] = json!({"limitUsdMicros":"1","tariffPolicyId":crate::share_value_pricing::TARIFF_POLICY});
+        let grants = json!({(READER):{"email":READER,"role":"shareto","policy":policy},
+            (OWNER):{"email":OWNER,"role":"owner","policy":{"tokenLimit":100,"tokenPeriod":"day"}}});
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE shares SET user_grants_json=?1 WHERE share_id='sample-a'",
+                params![grants.to_string()],
+            )
+            .unwrap();
+        let limits = store
+            .share_user_limit_status("sample-a")
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(limits.len(), 2);
+        assert!(limits[0].tokens_used.is_some() && limits[0].window_starts_at.is_some());
+        let bad = limits.iter().find(|g| g.email == READER).unwrap();
+        assert!(
+            bad.tokens_used.is_none()
+                && bad.window_starts_at.is_none()
+                && bad.resets_at.is_none()
+                && bad.percent.is_none()
+        );
+        assert!(bad.value_quota.as_ref().unwrap().used_picos.is_none());
+        assert!(
+            store
+                .cached_quota_breakdown("sample-a", READER)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let rows = store
+            .share_user_usage_breakdown("sample-a", None)
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .find(|g| g.email == OWNER)
+                .unwrap()
+                .window_starts_at
+                .is_some()
+        );
+        let bad = rows.iter().find(|g| g.email == READER).unwrap();
+        assert!(
+            bad.window_starts_at.is_none() && bad.resets_at.is_none() && bad.by_model.is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_writes_still_reject_invalid_current_limits() {
+    let store = examples().await;
+    let c = store.conn.lock().await;
+    for (field, value) in [
+        ("contractVersion", json!(-1)),
+        ("contractVersion", json!(1.5)),
+        ("contractVersion", json!("unknown")),
+        ("userGrants", json!(null)),
+        ("userGrants", json!(" ")),
+        ("userGrants", json!({(READER):false})),
+        ("bindings", json!({"codex":false})),
+        ("capabilityPolicy", json!({})),
+    ] {
+        let mut incoming = json!(test_share_descriptor("sample-write", "sample-write"));
+        incoming[field] = value;
+        assert!(
+            serde_json::from_value::<ShareDescriptor>(incoming).is_err(),
+            "{field}"
+        );
+    }
+    let usd =
+        json!({"limitUsdMicros":"1","tariffPolicyId":crate::share_value_pricing::TARIFF_POLICY});
+    for policy in [
+        json!({"parallelLimit":0}),
+        json!({"tokenLimit":0}),
+        json!({"tokenLimit":1,"valueQuota":usd}),
+        json!({"valueQuota":{"limitUsdMicros":"0","tariffPolicyId":crate::share_value_pricing::TARIFF_POLICY}}),
+        json!({"valueQuota":{"limitUsdMicros":"1","tariffPolicyId":"bad"}}),
+    ] {
+        let mut incoming = test_share_descriptor("sample-write", "sample-write");
+        incoming.user_grants = serde_json::from_value(
+            json!({(READER):{"email":READER,"role":"shareto","policy":policy}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            upsert_share_tx(&c, "sample", incoming),
+            Err(AppError::BadRequest(_))
+        ));
+    }
 }

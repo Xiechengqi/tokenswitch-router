@@ -72,9 +72,15 @@ pub(super) fn conflict(
                  OR EXISTS(SELECT 1 FROM share_market_listings WHERE status='active' AND deleted_at IS NULL AND share_id IN account)
                  OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE status NOT IN ('released','grant_failed')
                     AND share_id IN account)
-                 OR EXISTS(SELECT 1 FROM shares s, json_each(COALESCE(s.user_grants_json,'{{}}')) g
-                    WHERE s.share_id IN account AND json_extract(g.value,'$.role')='token_market'
-                      AND json_extract(g.value,'$.active'))"
+                 OR EXISTS(SELECT 1 FROM shares s WHERE s.share_id IN account AND
+                    CASE WHEN s.user_grants_json IS NULL OR trim(s.user_grants_json)='' THEN 0
+                         WHEN NOT json_valid(s.user_grants_json) THEN 1
+                         WHEN json_type(s.user_grants_json)!='object' THEN 1
+                         ELSE EXISTS(SELECT 1 FROM json_each(s.user_grants_json) g
+                             WHERE CASE WHEN g.type='object' THEN
+                                 json_extract(g.value,'$.role')='token_market' AND json_extract(g.value,'$.active')
+                                 ELSE 1 END)
+                    END)"
         ),
         params![share],
     )?;

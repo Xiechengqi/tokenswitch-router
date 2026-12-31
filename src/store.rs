@@ -8396,7 +8396,7 @@ impl AppStore {
     ) -> Result<usize, AppError> {
         let mut stmt = conn.prepare(
             "SELECT s.share_id, 1, COALESCE(s.subdomain, ''), s.owner_email,
-                    COALESCE(s.user_grants_json, '{}'), COALESCE(s.free_access, 0),
+                    s.user_grants_json, COALESCE(s.free_access, 0),
                     s.enabled_claude, s.enabled_codex, s.enabled_gemini, 1,
                     EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=s.share_id
                             AND b.user_id=?1 AND b.released_ms IS NULL),
@@ -8407,10 +8407,7 @@ impl AppStore {
         )?;
         let mut count = 0;
         for row in stmt.query_map(params![user_id, app_type], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                read_model_route_target(row, 1, app_type)?,
-            ))
+            Ok((row.get::<_, String>(0)?, read_model_route_target(row, 1)?))
         })? {
             let (id, target) = row?;
             let access = classify_model_route_target(target, email, app_type);
@@ -9264,7 +9261,7 @@ impl AppStore {
                 params![share_id],
                 |row| {
                     Ok((
-                        row.get::<_, i64>(0)?,
+                        share_read::version(row, 0, share_id)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         parse_share_user_grants(row.get(3)?)?,
@@ -9303,7 +9300,7 @@ impl AppStore {
             return Ok(None);
         };
         Ok(Some(ShareForTest {
-            contract_version: u16::try_from(contract_version).unwrap_or_default(),
+            contract_version,
             subdomain,
             owner_email,
             user_grants,
@@ -10486,7 +10483,11 @@ impl AppStore {
         let mut grant_windows = Vec::with_capacity(grants.len());
         let mut unique_windows = BTreeMap::<String, UserQuotaWindow>::new();
         for grant in &grants {
-            let (start, end) = grant_quota_window(grant, now)?;
+            let Ok((start, end)) = grant_quota_window(grant, now) else {
+                // A missing window must never join the lifetime totals.
+                grant_windows.push(None);
+                continue;
+            };
             let key = quota_window_key(start, end);
             unique_windows
                 .entry(key.clone())
@@ -10495,7 +10496,7 @@ impl AppStore {
                     start,
                     end,
                 });
-            grant_windows.push((key, start, end));
+            grant_windows.push(Some((key, start, end)));
         }
         let usage_by_window = query_share_email_token_totals_for_windows(
             &conn,
@@ -10506,7 +10507,9 @@ impl AppStore {
         let rows = grants
             .into_iter()
             .zip(grant_windows)
-            .map(|(grant, (window_key, window_start, resets_at))| {
+            .map(|(grant, window)| {
+                let known = window.is_some();
+                let (window_key, window_start, resets_at) = window.unwrap_or_default();
                 let email = normalize_usage_email(&grant.email)
                     .unwrap_or_else(|| grant.email.trim().to_ascii_lowercase());
                 let period = grant.policy.token_period;
@@ -10517,7 +10520,7 @@ impl AppStore {
                     .unwrap_or(0);
                 let account_pending = period == ShareTokenPeriod::AccountReset
                     && (grant.account_quota_cycle.is_none() || grant.usage_quota.is_none());
-                let tokens_used = (!account_pending).then(|| {
+                let tokens_used = (known && !account_pending).then(|| {
                     effective_share_user_tokens(&grant, window_start.as_ref(), logged_tokens)
                 });
                 let percent = grant
@@ -10946,18 +10949,20 @@ impl AppStore {
         let mut targets = Vec::with_capacity(grants.len());
         let mut windows = Vec::with_capacity(grants.len());
         for grant in &grants {
-            let (start, end) = match window {
-                Some((start, end)) => (Some(start), Some(end)),
-                None => grant_quota_window(grant, now)?,
+            let period = match window {
+                Some((start, end)) => Some((Some(start), Some(end))),
+                None => grant_quota_window(grant, now).ok(),
             };
             let email = normalize_usage_email(&grant.email)
                 .unwrap_or_else(|| grant.email.trim().to_ascii_lowercase());
-            targets.push(UsageBreakdownTarget {
-                email: email.clone(),
-                start: start.map(|ts| ts.timestamp()),
-                end: end.map(|ts| ts.timestamp()),
-            });
-            windows.push((email, start, end));
+            if let Some((start, end)) = period {
+                targets.push(UsageBreakdownTarget {
+                    email: email.clone(),
+                    start: start.map(|ts| ts.timestamp()),
+                    end: end.map(|ts| ts.timestamp()),
+                });
+            }
+            windows.push((email, period));
         }
 
         // Two passes (§8.2): the long-context threshold is per model, so the
@@ -10968,7 +10973,7 @@ impl AppStore {
         // that closed before a price change keeps the price it was billed at.
         let pricing_at = windows
             .iter()
-            .filter_map(|(_, _, end)| end.map(|ts| ts.timestamp()))
+            .filter_map(|(_, period)| period.as_ref()?.1.map(|ts| ts.timestamp()))
             .min()
             .map_or(now_unix, |end| end.min(now_unix));
         let mut thresholds = Vec::new();
@@ -10995,7 +11000,8 @@ impl AppStore {
         }
 
         let mut rows = Vec::with_capacity(grants.len());
-        for (grant, (email, window_start, window_end)) in grants.into_iter().zip(windows) {
+        for (grant, (email, period)) in grants.into_iter().zip(windows) {
+            let (window_start, window_end) = period.unwrap_or_default();
             // §8.3: prices are read at the window end, or now for a window that
             // has not closed yet, whichever is earlier.
             let pricing_at = window_end.map_or(now_unix, |end| end.timestamp().min(now_unix));
@@ -11172,7 +11178,8 @@ impl AppStore {
                 row_notes.push(PricingNote::UsageStateNotFullyObserved.as_str().to_string());
             }
 
-            let rebase_applied = share_user_usage_rebase_applied(&grant, window_start.as_ref());
+            let rebase_applied =
+                period.is_some() && share_user_usage_rebase_applied(&grant, window_start.as_ref());
             rows.push(crate::models::ShareUserUsageBreakdownRow {
                 email: grant.email,
                 window_starts_at: window_start.map(|ts| ts.to_rfc3339()),
@@ -16287,7 +16294,8 @@ impl AppStore {
         let rows = stmt
             .query_map([], |row| {
                 let share_id: String = row.get(0)?;
-                let Ok(access) = share_read::access(row, &share_id, [4, 10, 11, 12])? else {
+                let Some(access) = share_read::bound_access(row, &share_id, [4, 10, 11, 12])?
+                else {
                     return Ok(None);
                 };
                 let app_runtimes = share_read::Snapshot::new(&share_id, access.version)
@@ -16297,7 +16305,7 @@ impl AppStore {
                     installation_id: row.get(1)?,
                     share_name: row.get(2)?,
                     subdomain: row.get(3)?,
-                    contract_version: u16::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+                    contract_version: access.version,
                     capacity_pool_id: row.get(9)?,
                     bindings: access.bindings,
                     support: ShareSupport {
@@ -16774,7 +16782,8 @@ impl AppStore {
         let rows = stmt
             .query_map(params![principal], |row| {
                 let share_id: String = row.get(0)?;
-                let Ok(access) = share_read::access(row, &share_id, [22, 20, 23, 24])? else {
+                let Some(access) = share_read::bound_access(row, &share_id, [22, 20, 23, 24])?
+                else {
                     return Ok(None);
                 };
                 let bindings = access.bindings;
@@ -18631,6 +18640,11 @@ fn normalize_share_grants(
             "quota conversion requires Share contract v12".into(),
         ));
     }
+    clear_shadow_metering(version, grants);
+    Ok(())
+}
+
+fn clear_shadow_metering(version: u16, grants: &mut BTreeMap<String, ShareUserGrant>) {
     for grant in grants.values_mut() {
         if grant.policy.value_quota.is_none()
             && grant.pending_value_quota.is_none()
@@ -18639,7 +18653,6 @@ fn normalize_share_grants(
             grant.value_metering = None;
         }
     }
-    Ok(())
 }
 
 fn validate_share_quota_projection(
@@ -19173,16 +19186,21 @@ fn validate_share_bindings(bindings: &BTreeMap<String, String>) -> Result<(), Ap
         ));
     }
     for (app, provider_id) in bindings {
-        if !matches!(app.as_str(), "claude" | "codex" | "gemini") {
-            return Err(AppError::BadRequest(
-                "share binding app must be claude, codex, or gemini".into(),
-            ));
-        }
-        if provider_id.trim().is_empty() || provider_id.trim() != provider_id {
-            return Err(AppError::BadRequest(
-                "share binding providerId must be non-empty and trimmed".into(),
-            ));
-        }
+        validate_share_binding(app, provider_id)?;
+    }
+    Ok(())
+}
+
+fn validate_share_binding(app: &str, provider_id: &str) -> Result<(), AppError> {
+    if !matches!(app, "claude" | "codex" | "gemini") {
+        return Err(AppError::BadRequest(
+            "share binding app must be claude, codex, or gemini".into(),
+        ));
+    }
+    if provider_id.trim().is_empty() || provider_id.trim() != provider_id {
+        return Err(AppError::BadRequest(
+            "share binding providerId must be non-empty and trimmed".into(),
+        ));
     }
     Ok(())
 }
@@ -19752,10 +19770,7 @@ fn stored_provider_presentation(
         "SELECT app_providers_json, share_access_policy_version FROM shares WHERE share_id = ?1",
         params![share_id],
         |row| {
-            let version = u16::try_from(row.get::<_, i64>(1)?)
-                .ok()
-                .filter(|v| *v >= MIN_SHARE_CONTRACT_VERSION)
-                .unwrap_or(SHARE_CONTRACT_VERSION);
+            let version = share_read::version(row, 1, share_id)?;
             Ok(share_read::Snapshot::new(share_id, version).providers(row.get(0)?))
         },
     ).optional()?;
@@ -25001,6 +25016,10 @@ fn validate_share_user_policy(policy: &ShareUserPolicy, now_ms: i64) -> Result<(
             .limit_picos()
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
+    validate_period_anchor(policy, now_ms)
+}
+
+fn validate_period_anchor(policy: &ShareUserPolicy, now_ms: i64) -> Result<(), AppError> {
     let anchored = matches!(
         policy.token_period,
         ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays | ShareTokenPeriod::BillingMonth
@@ -25330,6 +25349,9 @@ pub(crate) fn grant_quota_window(
     grant: &ShareUserGrant,
     now: DateTime<Utc>,
 ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), AppError> {
+    // A future first anchor has no current window. Arithmetic alone would
+    // project a previous period before the grant started.
+    validate_period_anchor(&grant.policy, now.timestamp_millis())?;
     if grant.policy.token_period != ShareTokenPeriod::AccountReset {
         return token_period_window(&grant.policy, now);
     }
@@ -26136,7 +26158,7 @@ fn read_shares(
                     s.token_limit, s.parallel_limit, s.tokens_used, s.requests_count,
                     s.share_status, s.created_at, s.expires_at, s.upstream_provider_json,
                     s.app_runtimes_json, s.app_providers_json, s.bindings_json,
-                    s.config_revision, COALESCE(s.user_grants_json, '{{}}'),
+                    s.config_revision, s.user_grants_json,
                     COALESCE(s.supported_user_token_periods_json, '[]'), s.capacity_pool_id,
                     s.descriptor_generation, s.descriptor_fingerprint,
                     COALESCE(s.auto_start, 0), COALESCE(s.allow_personal_credits, 0),
@@ -26148,7 +26170,9 @@ fn read_shares(
                     COALESCE(s.grok_video_generation_enabled, 0), s.market_entitlements_json,
                     s.termination_archive_since_ms, s.capability_policy_json, s.share_access_policy_version,
                     s.configured_support_json, s.personal_only, s.market_source_json,
-                    (?2 IS NULL OR (s.share_access_policy_version>=15 AND instr(s.user_grants_json,?2)>0)) AS matches_market
+                    (?2 IS NULL OR (typeof(s.share_access_policy_version)='integer'
+                        AND s.share_access_policy_version BETWEEN 15 AND {SHARE_CONTRACT_VERSION}
+                        AND instr(COALESCE(s.user_grants_json,''),?2)>0)) AS matches_market
              FROM shares s
              INNER JOIN installations i ON i.id = s.installation_id
              WHERE i.lifecycle = 'active'
@@ -26161,14 +26185,26 @@ fn read_shares(
     let rows = stmt
         .query_map(params![owner, market, share], |row| {
             let id: String = row.get(1)?;
-            let access = share_read::access(row, &id, [40, 21, 23, 39])?;
-            let unavailable = access.is_err();
+            let access = share_read::bound_access(row, &id, [40, 21, 23, 39])?;
+            let unavailable = access.is_none();
             if unavailable && !matches!(purpose, Purpose::Page(_)) {
                 return Ok(None);
             }
             let access = access.unwrap_or_default();
+            // Missing identity evidence must not retire a review or trigger a stop notice.
+            if matches!(purpose, Purpose::Observe | Purpose::Sample(_))
+                && (access.adjusted_version || access.dropped_binding || access.bindings.is_empty())
+            {
+                return Ok(None);
+            }
             let mut snapshot = share_read::Snapshot::new(&id, access.version);
-            let source = row.get::<_, Option<String>>(43)?;
+            // Unfiltered seller queries also feed market evaluation. A projected
+            // version is not evidence that this Router understands the source.
+            let source = if access.adjusted_version && matches!(purpose, Purpose::Supply) {
+                None
+            } else {
+                row.get::<_, Option<String>>(43)?
+            };
             let market_source = source
                 .map(|v| serde_json::from_str(&v))
                 .transpose()
@@ -33820,11 +33856,20 @@ fn load_user_model_routing_response(
                 .user_grants
                 .get(&email.trim().to_ascii_lowercase())
                 .is_some_and(|g| {
+                    use crate::share_capabilities::ShareOperation::WebSearch;
                     g.active
                         && g.manager == crate::models::ShareGrantManager::RouterShareMarket
-                        && g.policy.allowed_operations.as_ref().is_some_and(|ops| {
-                            ops.contains(&crate::share_capabilities::ShareOperation::WebSearch)
-                        })
+                        && share
+                            .capability_policy
+                            .as_ref()
+                            .is_none_or(|p| p.allowed_operations.contains(&WebSearch))
+                        && g.effective_operations
+                            .as_ref()
+                            .or(g.policy.allowed_operations.as_ref())
+                            .is_some_and(|ops| {
+                                ops.contains(&WebSearch)
+                                    && crate::share_capabilities::validate_operations(ops).is_ok()
+                            })
                 }),
             provider_identity,
             share_id: share.share_id,
@@ -33900,17 +33945,13 @@ struct ModelRouteTargetRow {
 fn read_model_route_target(
     row: &Row<'_>,
     first: usize,
-    app_type: &str,
 ) -> Result<Option<ModelRouteTargetRow>, crate::db::Error> {
     if row.get::<_, i64>(first)? == 0 {
         return Ok(None);
     }
     let id = row.get::<_, String>(first - 1)?;
     let access = share_read::access(row, &id, [first + 10, first + 11, first + 3, first + 12])?;
-    let has_binding = row.get::<_, bool>(first + 8)?
-        && access
-            .as_ref()
-            .is_ok_and(|a| a.bindings.is_empty() || a.bindings.contains_key(app_type));
+    let has_binding = row.get::<_, bool>(first + 8)? && access.is_some();
     Ok(Some(ModelRouteTargetRow {
         subdomain: row.get(first + 1)?,
         owner_email: row.get(first + 2)?,
@@ -33993,7 +34034,7 @@ fn inspect_share_access(
 > {
     let record = conn
         .query_row(
-            "SELECT COALESCE(subdomain, ''), owner_email, COALESCE(user_grants_json, '{}'),
+            "SELECT COALESCE(subdomain, ''), owner_email, user_grants_json,
                     COALESCE(free_access, 0), COALESCE(enabled_claude, 0),
                     COALESCE(enabled_codex, 0), COALESCE(enabled_gemini, 0),
                     EXISTS (
@@ -34007,13 +34048,9 @@ fn inspect_share_access(
              WHERE share_id = ?1",
             params![share_id, app_type, email],
             |row| {
-                let access = share_read::access(row, share_id, [10, 11, 2, 12])?.map_err(|field| {
-                    let reason = if field == "user_grants_json" {
-                        "parse canonical Share user grants failed"
-                    } else {
-                        "invalid Share access policy"
-                    };
-                    crate::db::Error::FromSqlConversionFailure(2, crate::db::types::Type::Text, reason.into())
+                let access = share_read::access(row, share_id, [10, 11, 2, 12])?.ok_or_else(|| {
+                    crate::db::Error::FromSqlConversionFailure(2, crate::db::types::Type::Text,
+                        "parse canonical Share user grants failed".into())
                 })?;
                 let target = ModelRouteTargetRow {
                     subdomain: row.get(0)?,
@@ -34023,8 +34060,7 @@ fn inspect_share_access(
                     enabled_claude: row.get::<_, i64>(4)? != 0,
                     enabled_codex: row.get::<_, i64>(5)? != 0,
                     enabled_gemini: row.get::<_, i64>(6)? != 0,
-                    has_binding: row.get::<_, bool>(7)?
-                        && (access.bindings.is_empty() || access.bindings.contains_key(app_type)),
+                    has_binding: row.get(7)?,
                     blocked: row.get(8)?,
                 };
                 Ok((target, row.get::<_, i64>(9)?))
@@ -34126,7 +34162,7 @@ fn select_layered_model_route(
                     s.share_id IS NOT NULL,
                     COALESCE(s.subdomain, ''),
                     s.owner_email,
-                    COALESCE(s.user_grants_json, '{}'),
+                    s.user_grants_json,
                     COALESCE(s.free_access, 0),
                     COALESCE(s.enabled_claude, 0),
                     COALESCE(s.enabled_codex, 0),
@@ -34157,7 +34193,7 @@ fn select_layered_model_route(
             |row| {
                 let matched_model = row.get::<_, String>(0)?;
                 let target_share_id = row.get::<_, String>(1)?;
-                let target = read_model_route_target(row, 2, app_type)?;
+                let target = read_model_route_target(row, 2)?;
                 Ok((
                     matched_model,
                     target_share_id,
@@ -34283,7 +34319,7 @@ fn read_route_target_by_id(
                 s.share_id IS NOT NULL,
                 COALESCE(s.subdomain, ''),
                 s.owner_email,
-                COALESCE(s.user_grants_json, '{}'),
+                s.user_grants_json,
                 COALESCE(s.free_access, 0),
                 COALESCE(s.enabled_claude, 0),
                 COALESCE(s.enabled_codex, 0),
@@ -34299,12 +34335,7 @@ fn read_route_target_by_id(
          LEFT JOIN shares s ON s.share_id = r.target_share_id
          WHERE r.id = ?1",
         params![route_id, app_type],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                read_model_route_target(row, 1, app_type)?,
-            ))
-        },
+        |row| Ok((row.get::<_, String>(0)?, read_model_route_target(row, 1)?)),
     )
     .optional()
     .map_err(|e| AppError::Internal(format!("read model route target failed: {e}")))
@@ -34325,7 +34356,7 @@ fn load_route_candidates(
                     s.share_id IS NOT NULL,
                     COALESCE(s.subdomain, ''),
                     s.owner_email,
-                    COALESCE(s.user_grants_json, '{{}}'),
+                    s.user_grants_json,
                     COALESCE(s.free_access, 0),
                     COALESCE(s.enabled_claude, 0),
                     COALESCE(s.enabled_codex, 0),
@@ -34347,7 +34378,7 @@ fn load_route_candidates(
     let rows = statement
         .query_map(params![route_id, email, app_type], |row| {
             let target_share_id = row.get::<_, String>(0)?;
-            let target = read_model_route_target(row, 1, app_type)?;
+            let target = read_model_route_target(row, 1)?;
             Ok((
                 target_share_id,
                 target,

@@ -327,6 +327,13 @@ fn expected_window(grant: &ShareUserGrant, now: DateTime<Utc>) -> Result<Expecte
         id: natural_window_id(grant.policy.token_period, start, end),
     })
 }
+// Views can lack a current window. Signed watermark checks keep their
+// original error paths through expected_window and current_projection.
+fn visible_window(grant: &ShareUserGrant, now: DateTime<Utc>) -> Option<ExpectedWindow> {
+    validate_period_anchor(&grant.policy, now.timestamp_millis()).ok()?;
+    expected_window(grant, now).ok()
+}
+
 pub(crate) fn current_projection(
     grant: &ShareUserGrant,
     status: &ValueQuotaStatus,
@@ -675,7 +682,7 @@ impl AppStore {
                 if grant.policy.value_quota.is_none() && grant.pending_value_quota.is_none() {
                     continue;
                 }
-                let window = expected_window(&grant, now).ok();
+                let window = visible_window(&grant, now);
                 let fresh = window.is_some_and(|window| {
                     projections
                         .get(&(id.clone(), email.clone()))
@@ -1085,7 +1092,7 @@ pub(super) fn current_value_projections(
         .filter(|(key, g)| {
             g.active && g.value_metering.is_some() && email.is_none_or(|e| e == *key)
         })
-        .filter_map(|(key, g)| Some((key.as_str(), expected_window(g, now).ok()?.id)))
+        .filter_map(|(key, g)| Some((key.as_str(), visible_window(g, now)?.id)))
         .collect();
     let mut projections = HashMap::new();
     if current.is_empty() {

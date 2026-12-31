@@ -292,7 +292,9 @@ fn consumption(
             return Ok(None);
         }
     }
-    let (start, end) = crate::store::token_period_window(&g.policy, now)?;
+    let Ok((start, end)) = crate::store::grant_quota_window(&g, now) else {
+        return Ok(None);
+    };
     let (used, pending, at) = if g.policy.value_quota.is_some() {
         let payload:Option<String>=c.query_row("SELECT payload_json FROM share_value_quota_projections WHERE installation_id=?1 AND share_id=?2 AND email=?3 AND window_id=?4",params![s.installation_id,s.share_id,s.renter_email,crate::store::share_value_quotas::natural_window_id(g.policy.token_period,start.map_or(0,|v|v.timestamp_millis()),end.map(|v|v.timestamp_millis()))],|r|r.get(0)).optional().map_err(map_db("read USD projection"))?;
         let Some(status) = payload.and_then(|raw| {
