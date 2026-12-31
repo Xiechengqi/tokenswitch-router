@@ -302,13 +302,34 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 - 指向车位的旧链接（带 `subscriptionId`、`seatId`、`legacy` 等参数）始终打开原来的页面，判断在 `route.ts` 的 `isSeatLink`。
 - 选购页先选每日额度，再按 30 天总价排序。支持 7 天的商品另列 7 天总价。近 7 天可用率低的商品标“常中断”，排在后面，也不参与“最低价”。报的用量偏高的商品按实际价格排序，见「用量对照」。
 - 「挂售中」在已售和剩余额度下方显示没有新买家的天数及原因。中断时隐藏销售建议，显示中断提示和正在等开通的订单汇总。改价、改最低购买或开启试用只预填「修改」弹窗的相应字段，保存后才生效。按额度降价时，价格下方实时预览受影响的续订人数及每 30 天少到手的金额。涨价需买家确认，不预估。已有买家本期不变。
-- 没有明显原因时，卡片把「分享」放在提示旁。其他时候在选购的「详情」或挂售的「修改」旁点「分享」。`/share-market/?offer=<id>&dailyUsd=<n>` 按分享的额度打开详情。选 7 天时可带 `days=7`，刷新、登录和充值返回保留所选天数。整租另带 `whole=1`。链接不受记住的供应商筛选影响。额度不合适时定位到「买不了的」，已下架则提示后继续选购。
+- 没有明显原因时，卡片把「分享」放在提示旁。其他时候在选购的「详情」或挂售的「修改」旁点「分享」。`/share-market/?offer=<id>&dailyUsd=<n>` 按分享的额度打开详情。选 7 天时可带 `days=7`，刷新、登录和充值返回保留所选天数。整租另带 `whole=1`。链接不受记住的供应商和工具筛选影响。额度不合适时定位到「买不了的」，已下架则提示后继续选购。
 - 游客可直接看商品和拼团。点购买、整租、试用或参团后，登录成功只恢复一次对应的确认框。打开链接不会付款、冻结余额或开始试用。
 - 价格在浏览器里按同样的整数公式预览，下单以 `quotes` 返回的金额为准。
 - 挂售时中文填 0.01 到 10 折，英文填官方价的 0.1% 到 100%，步长均为官方价的千分之一。中文填 `0.28`，切到英文会显示 `2.8`，保存的 `rateMilli` 仍为 28。买家看到“0.28 折”或“97.2% off”。
 - 通知和邮件按 `payload.role` 打开卖家的挂售页或买家的对应订阅（`?view=mine&daily=<id>`）。未开通按量继续时，买家每日额度到 80%/100% 的通知会额外带 `adjust=1`，只预填调整额度弹窗，不会自动付款；详见 [../market/share-daily-quota-notifications.md](../market/share-daily-quota-notifications.md)。
 
 选购接口的 `soldParts` 只有每份的额度，不含买家身份。`uptimeDays` 是最近 7 个 24 小时的可用率（千分比），观察不足 1 小时为 `null`。
+
+### 适用工具 / Tools
+
+一份 Share 只回应一种接口，接错的工具得到 403 `share_app_mismatch`。商店按 `appType` 写明每件商品能用在哪些工具里。判断只有一处，在 `daily/tools.ts` 的 `toolsFor`，列表、详情、下单页和拼团都用它。
+
+| `appType` | 协议 | 工具 |
+| --- | --- | --- |
+| `claude` | Messages | Claude Code、OpenCode、Grok CLI、Pi Agent、FreeHand |
+| `codex` | Responses 和 Chat Completions | Codex、WorkBuddy、CodeBuddy Code、OpenCode、Grok CLI、Pi Agent、Antigravity CLI、FreeHand |
+| `gemini` | GenerateContent | Gemini CLI、OpenCode、Pi Agent、Antigravity CLI |
+
+- 工具、协议和验证记录来自 `frontend/lib/generated/agent-client-compatibility.json`。接口对得上就算能用。现行记录为 `unsupported` 的协议除外，工具的其他协议没有被否定时仍算能用。
+- 详情里只有真实客户端或真实请求验证过的才写「已验证」和日期。仅有本地测试（`fixture_verified`）的只写限制说明，没有记录的什么都不写。
+- 「我用的工具」默认是全部。选择记在浏览器里，`?tool=<工具>` 优先于记住的值，不认识的值等于没选。选了以后，件数、最低价、供应商数字和「买不了的」都只算能用的，底部写明另有几件用不了。
+- 分享链接指向的商品总会显示，但不计入件数和最低价。
+- 选过工具而商品接不上时，购买、整租、试用和参团都要先勾选确认才能继续。没选过工具不拦。扩容、续订和修改已有订阅不提示。
+- 拼团时来源还没确定，只按 `appType` 判断，不写验证记录。
+- 不认识的 `appType` 不下结论，也不会被筛掉。
+- 这些只影响展示，不参与路由、鉴权和下单校验。到货提醒仍按供应商，不分工具。
+
+**Tools.** Each Share answers one API. Pick **My tool** to list only Shares that work in it. The choice stays in your browser, and `?tool=claude-code` in a link takes priority. If a Share doesn't work in the tool you picked, checkout asks you to confirm before you pay. Tools marked **Verified** were checked with the real client or its recorded requests. The others match the API but have no review yet. This affects display only, never routing or access.
 
 ### 额度用完或卖家用不了时
 

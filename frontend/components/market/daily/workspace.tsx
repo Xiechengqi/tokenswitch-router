@@ -21,6 +21,7 @@ import { marketTarget, offerParams, poolParams, takeIntent, viewOf, type View } 
 import type { Selling as SellingComponent } from "./selling";
 import { Shop } from "./shop";
 import type { Subscriptions as SubscriptionsComponent } from "./subscriptions";
+import { openingTool } from "./tools";
 
 type BuyProps = React.ComponentProps<typeof BuyComponent>;
 type TrialProps = React.ComponentProps<typeof TrialComponent>;
@@ -37,11 +38,44 @@ const [LazySubscriptions] = lazyModule<SubscriptionsProps>(async () => (await im
 
 export type CatalogState = { data?: Catalog; loading: boolean; error?: string; refresh: () => void };
 
+/** A tool named in the address outlives every other change of it. */
 function replaceQuery(next: URLSearchParams) {
   replaceCurrentSearch((query) => {
+    const tool = query.get("tool");
     for (const key of [...query.keys()]) query.delete(key);
     next.forEach((value, key) => query.append(key, value));
+    if (tool !== null && !query.has("tool")) query.set("tool", tool);
   });
+}
+
+const REMEMBERED_TOOL = "tokenswitch_router_daily_tool_v1";
+/** The buyer's tool, for the shop, the groups and every checkout. It only
+ * decides what is shown and never reaches the server. */
+function useTool(address: string) {
+  // `picked` here on the page, unlike one that came with it, also hides a linked offer.
+  const [tool, set] = React.useState({ value: "", picked: false });
+  React.useEffect(() => {
+    const search = new URLSearchParams(window.location.search);
+    let remembered: string | null = null;
+    try {
+      remembered = localStorage.getItem(REMEMBERED_TOOL);
+    } catch {
+      // Without storage the choice lasts as long as the page.
+      if (!search.has("tool")) return;
+    }
+    set({ value: openingTool(search, remembered), picked: false });
+  }, [address]);
+  const pick = (value: string) => {
+    set({ value, picked: true });
+    // Otherwise a reload would bring the tool of the link back.
+    replaceCurrentSearch((query) => query.delete("tool"));
+    try {
+      localStorage.setItem(REMEMBERED_TOOL, value);
+    } catch {
+      /* The choice is only a convenience. */
+    }
+  };
+  return { ...tool, pick };
 }
 
 export function DailyMarket({ catalog, params }: { catalog: CatalogState; params: URLSearchParams }) {
@@ -58,6 +92,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   // Login remounts the workspace. A same-page history edit isn't reflected in Next's params.
   const address = params.toString();
   const [query, setQuery] = React.useState(() => new URLSearchParams(typeof window === "undefined" ? address : window.location.search));
+  const tool = useTool(address);
   const target = marketTarget(query, catalog.data?.items);
   const [wanted, want] = React.useState(target.dailyUsd ?? 30);
   const [whole, rentWhole] = React.useState(target.whole);
@@ -216,6 +251,9 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             wanted={whole ? WHOLE : wanted}
             whole={whole}
             linkedFamily={query.get("family") ?? ""}
+            tool={tool.value}
+            pickTool={tool.pick}
+            keepLinked={!tool.picked}
             want={(daily) => { rentWhole(false); want(daily); }}
             rentWhole={() => rentWhole(true)}
             buy={(item) => {
@@ -233,6 +271,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           loading={pools.loading}
           error={pools.error}
           wanted={wanted}
+          tool={tool.value}
           shop={catalog.data?.items ?? []}
           linkedPool={target.pool}
           dialog={groupDialog}
@@ -288,8 +327,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           {legacy("/share-market/?view=audit", w("旧车位的审计记录在原来的页面。", "The audit trail of seats is on the old page."))}
         </>
       )}
-      {buying ? <LazyBuy key={buying.id} item={buying} trialUsd={buying.trial && catalog.data ? catalog.data.policy.trialUsdMicros / 1_000_000 : undefined} wanted={wanted} initialStart={buyStart} initialDays={buyDays} close={closeBuy} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
-      {trying && catalog.data ? <LazyTrial item={trying} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
+      {buying ? <LazyBuy key={buying.id} item={buying} tool={tool.value} trialUsd={buying.trial && catalog.data ? catalog.data.policy.trialUsdMicros / 1_000_000 : undefined} wanted={wanted} initialStart={buyStart} initialDays={buyDays} close={closeBuy} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
+      {trying && catalog.data ? <LazyTrial item={trying} tool={tool.value} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
     </main>
     </DailyBuyer.Provider>
   );

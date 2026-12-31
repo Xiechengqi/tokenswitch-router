@@ -24,6 +24,8 @@ import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
+import { toolName, toolsFor, toolShelf, worksIn } from "./tools";
+import { ToolDetail, ToolLine, ToolPicker } from "./tools-view";
 import { Estimate, PrivateRecord } from "./whole";
 import {
   actualRate, cheapest, choices, cost, family, familyKeyName, familyName, filterFamilies, money, nearest, nextReset, parallel, parallelRange, refusal, searchTerms, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
@@ -68,6 +70,9 @@ export function Shop({
   tryOut,
   openMine,
   linkedFamily = "",
+  tool,
+  pickTool,
+  keepLinked,
 }: {
   data?: Catalog;
   loading: boolean;
@@ -83,6 +88,11 @@ export function Shop({
   openMine: (id: string) => void;
   /** A deep link's provider family; wins over the remembered choice. */
   linkedFamily?: string;
+  /** The buyer's own tool, or "" for all of them. */
+  tool: string;
+  pickTool: (tool: string) => void;
+  /** An offer somebody was sent shows even if it does not work in `tool`. */
+  keepLinked: boolean;
 }) {
   const w = useWords();
   const { locale, t } = useLocaleText();
@@ -122,15 +132,20 @@ export function Shop({
   // Two products with one price each to compare: never in the same list.
   const items = (data?.items ?? []).filter((item) => item.whole === whole);
   const groups = new Map<string, Item[]>();
-  for (const item of items) groups.set(family(item), [...(groups.get(family(item)) ?? []), item]);
+  for (const item of items) if (worksIn(item, tool)) groups.set(family(item), [...(groups.get(family(item)) ?? []), item]);
   const listedKeys = [...groups.keys()];
   const pinnedKeys = picked.pinned && picked.value ? [picked.value] : [];
   const filterKeys = filterFamilies(listedKeys, pinnedKeys);
   const selected = selectedFamily(picked, listedKeys);
-  const shown = selected ? groups.get(selected) ?? [] : items;
+  const inFamily = selected ? items.filter((item) => family(item) === selected) : items;
+  const { usable: shown, guest, hidden } = toolShelf(inFamily, tool, keepLinked ? linkedOffer : undefined);
   const fits = (item: Item) => refusal(item, wanted) === null;
   const buyable = sorted(shown.filter(fits), whole && sort === "left" ? "price" : sort);
   const rest = sorted(shown.filter((item) => !fits(item)), sort === "first" ? sort : "price");
+  // The numbers above the list never count the guest.
+  const listed = guest && fits(guest) ? [guest, ...buyable] : buyable;
+  const unavailable = guest && !fits(guest) ? [guest, ...rest] : rest;
+  const mine = toolName(tool);
   const best = cheapest(buyable);
   const low = best[0]?.rateMilli ?? 0;
   const cheaperUnsteady = !!best[0]?.steady && buyable.some((item) => !item.steady && actualRate(item) < actualRate(best[0]));
@@ -216,7 +231,7 @@ export function Shop({
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <div role="group" aria-label={w("供应商", "Provider")} className="-m-1 flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto p-1 sm:basis-auto">
           <button type="button" aria-pressed={!selected} className={cn(choice, selected ? other : chosen)} onClick={() => choose("")}>
-            {w("全部", "All")} <span className="font-normal">{items.filter(fits).length}</span>
+            {w("全部", "All")} <span className="font-normal">{items.filter((item) => worksIn(item, tool) && fits(item)).length}</span>
           </button>
           {filterKeys.map((key) => {
             const group = groups.get(key);
@@ -233,6 +248,7 @@ export function Shop({
             );
           })}
         </div>
+        <ToolPicker value={tool} change={pickTool} count={(key) => inFamily.filter((item) => worksIn(item, key) && fits(item)).length} />
         <select aria-label={w("排序", "Sort")} className={cn(field, "grow pr-8 text-xs sm:grow-0")} value={whole && sort === "left" ? "price" : sort} onChange={(event) => setSort(event.target.value as Sort)}>
           <option value="price">{w("价格从低到高", "Lowest price")}</option>
           <option value="uptime">{w("可用率从高到低", "Best uptime")}</option>
@@ -256,18 +272,33 @@ export function Shop({
       ) : data && !buyable.length ? (
         <Empty>
           <div className="grid justify-items-center gap-3">
-            {selected && !groups.get(selected)?.length ? (
+            {tool && hidden + (guest ? 1 : 0) > 0 && !shown.length ? (
+              <span>{selected
+                ? whole
+                  ? w(`没有能用在 ${mine} 里的 ${name(selected)} 整租。`, `No whole ${name(selected)} Share works in ${mine}.`)
+                  : w(`没有能用在 ${mine} 里的 ${name(selected)} Share。`, `No ${name(selected)} Share works in ${mine}.`)
+                : whole
+                  ? w(`没有能用在 ${mine} 里的整租。`, `No whole Share for rent works in ${mine}.`)
+                  : w(`没有能用在 ${mine} 里的 Share。`, `No Share works in ${mine}.`)}</span>
+            ) : selected && !groups.get(selected)?.length ? (
               <span>{whole
                 ? w(`现在没有人整租 ${name(selected)}。`, `Nobody rents out a whole ${name(selected)} Share right now.`)
                 : w(`现在没有人挂售 ${name(selected)}。`, `Nobody is selling ${name(selected)} right now.`)}</span>
             ) : whole ? (
-              <span>{w("现在都租出去了。", "All of them are rented right now.")}</span>
+              <span>{tool ? w(`能用在 ${mine} 里的都租出去了。`, `All that work in ${mine} are rented right now.`) : w("现在都租出去了。", "All of them are rented right now.")}</span>
+            ) : tool ? (
+              <span>{w(`$${wanted}/天 没有能用在 ${mine} 里的 Share。可以换个额度，或看看下面这些。`, `No Share that works in ${mine} offers $${wanted} a day. Try another amount, or see below.`)}</span>
             ) : rest.length ? (
               <span>{w(`没有能提供 $${wanted}/天 的订阅。可以换个额度，或看看下面这些。`, `Nothing offers $${wanted} a day. Try another amount, or see below.`)}</span>
             ) : (
               <span>{w(`没有能提供 $${wanted}/天 的订阅。可以换个额度。`, `Nothing offers $${wanted} a day. Try another amount.`)}</span>
             )}
             {remind}
+            {tool && hidden + (guest ? 1 : 0) > 0 ? (
+              <Button size="sm" variant="outline" className="h-9" onPress={() => pickTool("")}>
+                {w("看全部工具", "See all tools")}
+              </Button>
+            ) : null}
             {selected && !groups.get(selected)?.length ? (
               <Button size="sm" variant="outline" className="h-9" onPress={() => choose("")}>
                 {w("看全部供应商", "See all providers")}
@@ -277,7 +308,7 @@ export function Shop({
         </Empty>
       ) : null}
 
-      {buyable.length ? (
+      {listed.length ? (
         <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <div aria-hidden className={cn(GRID, "hidden border-b border-slate-200 bg-slate-50 px-5 py-2 text-xs text-slate-600 lg:grid")}>
             <span>{w("订阅", "Subscription")}</span>
@@ -287,9 +318,10 @@ export function Shop({
             <span />
           </div>
           <ul>
-            {buyable.map((item) => (
+            {listed.map((item) => (
               <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
+                  <ToolLine offered={item} tool={tool} className="order-3 col-span-2 -mt-2 pl-12 lg:order-last lg:col-span-5" />
                   <div className="contents min-w-0 lg:block">
                     <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}<InterruptionTag steady={item.steady} w={w} /><PrivateRecord days={item.privateDays} /></>}>
                       <span className="flex min-w-0 items-center gap-2">
@@ -366,14 +398,14 @@ export function Shop({
         </div>
       ) : null}
 
-      {rest.length ? (
+      {unavailable.length ? (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-rest">
           <h3 id="daily-rest" className={heading}>
             {whole ? w("租不了的", "Not available") : w(`$${wanted}/天 买不了的`, `Not at $${wanted} a day`)}
-            <span className="ml-1.5 tabular-nums text-slate-400">{rest.length}</span>
+            <span className="ml-1.5 tabular-nums text-slate-400">{unavailable.length}</span>
           </h3>
           <ul className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
-            {rest.map((item) => {
+            {unavailable.map((item) => {
               const byAmount = ["below_minimum", "not_enough", "remainder"].includes(refusal(item, wanted) ?? "");
               const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
               return (
@@ -385,6 +417,7 @@ export function Shop({
                     <MaintenanceLine plan={item.maintenance} shop />
                     {item.blockedReason !== "quota_blocked" && <LimitLine source={item} />}
                     <SellerHistory compact record={item.sellerRecord} />
+                    <ToolLine offered={item} tool={tool} />
                   </Who>
                   {item.own ? (
                     <span className={sub}>{w("你的商品", "Yours")}</span>
@@ -404,6 +437,14 @@ export function Shop({
           </ul>
         </section>
       ) : null}
+
+      {hidden ? (
+        <button type="button" className="w-fit max-w-full rounded text-left text-xs leading-5 text-slate-600 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => pickTool("")}>
+          {w(`另有 ${hidden} 件用不了 ${mine}`, `${hidden} more ${hidden === 1 ? "does" : "do"} not work in ${mine}`)}
+          {" · "}
+          <span className="font-medium text-accent underline-offset-2 hover:underline">{w("看全部工具", "See all tools")}</span>
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -411,8 +452,9 @@ export function Shop({
 function More({ id, item, wanted, reset, trialUsd }: { id: string; item: Item; wanted: number; reset: string; trialUsd?: number }) {
   const w = useWords();
   const { t } = useLocaleText();
+  const tools = toolsFor(item);
   const parts: [string, React.ReactNode][] = [
-    [w("工具", "Tools"), searchTerms(item.webSearchPricePicos, item.whole, w)],
+    [w("联网与生图", "Search and images"), searchTerms(item.webSearchPricePicos, item.whole, w)],
     [w("可用模型", "Models"), <>{item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")}<FixedModel model={item.fixedModel} /></>],
     [
       w("你能得到", "What you get"),
@@ -436,7 +478,13 @@ function More({ id, item, wanted, reset, trialUsd }: { id: string; item: Item; w
       <LimitWindows windows={item.officialLimits?.windows} />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerNotice source={item.source} trialUsd={trialUsd} />}
-      <dl className="grid min-w-0 gap-4 md:grid-cols-3">
+      <dl className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-4">
+        {tools.length ? (
+          <div className="col-span-full min-w-0">
+            <dt className="text-xs font-semibold text-slate-900">{w("适用工具", "Tools")}</dt>
+            <dd className="[overflow-wrap:anywhere]"><ToolDetail offered={item} /></dd>
+          </div>
+        ) : null}
         {parts.map(([title, text]) => (
           <div key={title} className="min-w-0">
             <dt className="text-xs font-semibold text-slate-900">{title}</dt>

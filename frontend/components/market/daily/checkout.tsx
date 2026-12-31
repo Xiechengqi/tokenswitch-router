@@ -25,6 +25,7 @@ import { SellerNotice } from "./custom-source";
 import { endReason, explain } from "./messages";
 import { searchTerms, charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Term, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
 import { ConnectDialog } from "./connect-dialog";
+import { ToolSentence, useToolCheck } from "./tools-view";
 import { Estimate } from "./whole";
 
 export const FOOTER = "min-h-11 px-5";
@@ -132,7 +133,7 @@ export function TermPicker({ value, onChange, dailyUsd, rate, next }: {
   );
 }
 
-export function Buy({ item, trialUsd, wanted, initialStart, initialDays, close, done }: { item: Item; trialUsd?: number; wanted: number; initialDays?: Term; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
+export function Buy({ item, tool = "", trialUsd, wanted, initialStart, initialDays, close, done }: { item: Item; tool?: string; trialUsd?: number; wanted: number; initialDays?: Term; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
   const { t } = useLocaleText();
   const w = useWords();
   const clock = useClock();
@@ -155,6 +156,7 @@ export function Buy({ item, trialUsd, wanted, initialStart, initialDays, close, 
   }, [item, amount, days, start]);
   const pay = usePayment(quote, again);
   const task = useTask();
+  const check = useToolCheck(item, tool, item.whole ? "rent" : "buy");
   const [ordered, setOrdered] = React.useState("");
   // The same order retried after a lost answer must not become a second one.
   const requestKey = React.useRef({ quote: "", key: "" });
@@ -165,7 +167,7 @@ export function Buy({ item, trialUsd, wanted, initialStart, initialDays, close, 
   const title = item.whole ? w(`整租 ${name}`, `Rent the whole ${name}`) : w(`购买 ${name}`, `Buy ${name}`);
   const { session } = useAuth();
   const offerPath = `/share-market/?view=catalog&buy=${encodeURIComponent(item.id)}&`;
-  const returnPath = `${offerPath}dailyUsd=${amount}&start=${start}${days === 7 ? "&days=7" : ""}`;
+  const returnPath = `${offerPath}dailyUsd=${amount}&start=${start}${days === 7 ? "&days=7" : ""}${tool ? `&tool=${tool}` : ""}`;
   const errandLabel = item.whole
     ? w(`整租 ${name}`, `Whole ${name}`)
     : w(`${name} 每天 $${amount}`, `${name}, $${amount}/day`);
@@ -200,25 +202,26 @@ export function Buy({ item, trialUsd, wanted, initialStart, initialDays, close, 
       title={title}
       subtitle={item.shareName}
       close={close}
-      footer={
+      footer={check.footer(
         <>
           <Button variant="ghost" className={FOOTER} onPress={close}>{w("取消", "Cancel")}</Button>
           {pay.short > 0n ? (
-            <Button variant="primary" className={FOOTER} onPress={pay.openTopup}>{w(`充值 ${charge(pay.short)}`, `Add ${charge(pay.short)}`)}</Button>
+            <Button variant="primary" className={FOOTER} isDisabled={check.held} onPress={pay.openTopup}>{w(`充值 ${charge(pay.short)}`, `Add ${charge(pay.short)}`)}</Button>
           ) : (
-            <Button variant="primary" className={FOOTER} isDisabled={!quote || task.busy} onPress={() => void order()}>
+            <Button variant="primary" className={FOOTER} isDisabled={!quote || task.busy || check.held} onPress={() => void order()}>
               {task.busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}
               {w(`支付 ${money(total)}`, `Pay ${money(total)}`)}
             </Button>
           )}
-        </>
-      }
+        </>,
+      )}
     >
       <BurnNote item={item} dailyUsd={amount} sorting />
       <UsageTrend value={item.usageComparison} showModel />
       <MaintenanceLine plan={quote ? quote.maintenance : item.maintenance} shop />
       <LimitLine source={quote ?? item} context={item.whole ? "whole" : "daily"} />
       <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} />
+      <ToolSentence offered={item} />
       <p className={sub}>{searchTerms(quote ? quote.webSearchPricePicos : item.webSearchPricePicos, item.whole, w)}</p>
       {!item.own && <SellerNotice source={offered.source} trialUsd={trialUsd} />}
       {item.whole ? (
@@ -359,9 +362,10 @@ export function Progress({ id, amount, trial, close }: { id: string; amount?: bi
   );
 }
 
-export function Trial({ item, policy, close, done }: { item: Item; policy: Policy; close: () => void; done: () => void }) {
+export function Trial({ item, tool = "", policy, close, done }: { item: Item; tool?: string; policy: Policy; close: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
+  const check = useToolCheck(item, tool, "trial");
   const [started, setStarted] = React.useState("");
   if (started) return <Progress trial id={started} close={done} />;
   const amount = "$" + policy.trialUsdMicros / 1_000_000;
@@ -370,19 +374,19 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
       title={w(`试用 ${planName(item, w)}`, `Try ${planName(item, w)}`)}
       subtitle={item.shareName}
       close={close}
-      footer={
+      footer={check.footer(
         <>
           <Button variant="ghost" className={FOOTER} onPress={close}>{w("取消", "Cancel")}</Button>
           <Button
             variant="primary"
             className={FOOTER}
-            isDisabled={task.busy}
+            isDisabled={task.busy || check.held}
             onPress={() => void task.run(async () => setStarted((await daily<Subscription>("trials", "POST", { offerId: item.id })).id))}
           >
             {w("开始试用", "Start the trial")}
           </Button>
-        </>
-      }
+        </>,
+      )}
     >
       <BurnNote item={item} dailyUsd={policy.trialUsdMicros / 1_000_000} />
       <UsageTrend value={item.usageComparison} showModel />
@@ -390,6 +394,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
       <LimitLine source={item} context="trial" />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerNotice source={item.source} />}
+      <ToolSentence offered={item} />
       <p className={sub}>{searchTerms(item.webSearchPricePicos, item.whole, w)}</p>
       <p className="leading-6 text-slate-700">{w(`给你 ${amount} 额度，${policy.trialHours} 小时内有效，不收费。`, `${amount} of quota for ${policy.trialHours} hours, free of charge.`)}</p>
       <FixedModel model={item.fixedModel} />

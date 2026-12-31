@@ -20,6 +20,7 @@ import { SearchField, TermsFields, useRate } from "./selling";
 import { poolShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
+import { ToolLine, ToolSentence, useToolCheck } from "./tools-view";
 
 /** A plan nobody has yet still shows the product's name and logo. */
 function promised(plan: Pick<Plan, "subscriptionLevel" | "category" | "appType">, locale: AppLocale): Offered {
@@ -35,11 +36,16 @@ function promised(plan: Pick<Plan, "subscriptionLevel" | "category" | "appType">
   };
 }
 
+/** The account behind a group is not there yet, so nothing was checked with it. */
+const onlyApp = ({ appType }: Pool) => ({ appType });
+
 type Props = {
   data?: Pools;
   loading: boolean;
   error?: string;
   wanted: number;
+  /** The tool picked in the shop, or "". */
+  tool: string;
   shop: Item[];
   linkedPool?: string;
   dialog?: "start" | Pool;
@@ -49,7 +55,7 @@ type Props = {
   openSelling: () => void;
 };
 
-export function Groups({ data, loading, error, wanted, shop, linkedPool, dialog, open: setDialog, changed, openMine, openSelling }: Props) {
+export function Groups({ data, loading, error, wanted, tool, shop, linkedPool, dialog, open: setDialog, changed, openMine, openSelling }: Props) {
   const w = useWords();
   const clock = useClock();
   const joining = dialog !== "start" ? dialog : undefined;
@@ -74,7 +80,7 @@ export function Groups({ data, loading, error, wanted, shop, linkedPool, dialog,
       {w("发起拼团", "Start a group")}
     </Button>
   );
-  const row = (pool: Pool) => <Group key={pool.id} pool={pool} wanted={wanted} deadline={clock.zoned(poolDeadline(pool))} fresh={invite === pool.id} join={() => setDialog(pool)} bind={() => bind(pool)} changed={changed} />;
+  const row = (pool: Pool) => <Group key={pool.id} pool={pool} wanted={wanted} tool={tool} deadline={clock.zoned(poolDeadline(pool))} fresh={invite === pool.id} join={() => setDialog(pool)} bind={() => bind(pool)} changed={changed} />;
   return (
     <div className="grid min-w-0 gap-5">
       {error ? <Alert status="danger">{error}</Alert> : null}
@@ -117,7 +123,7 @@ export function Groups({ data, loading, error, wanted, shop, linkedPool, dialog,
           </ul>
         </section>
       ) : null}
-      {joining ? <Join key={joining.id} pool={data?.items.find((pool) => pool.id === joining.id) ?? joining} wanted={wanted} hours={data?.deliverHours ?? 24} close={() => setDialog()} done={() => done(joining.id)} /> : null}
+      {joining ? <Join key={joining.id} pool={data?.items.find((pool) => pool.id === joining.id) ?? joining} wanted={wanted} tool={tool} hours={data?.deliverHours ?? 24} close={() => setDialog()} done={() => done(joining.id)} /> : null}
       {dialog === "start" && data && !blocked ? <Start data={data} shop={shop} close={() => setDialog()} done={done} /> : null}
       {binding ? <Bind pool={binding} close={() => bind(undefined)} done={() => { bind(undefined); changed(); openSelling(); }} /> : null}
     </div>
@@ -143,7 +149,7 @@ function Record({ pool }: { pool: Pool }) {
   );
 }
 
-function Group({ pool, wanted, deadline, fresh, join, bind, changed }: { pool: Pool; wanted: number; deadline: string; fresh: boolean; join: () => void; bind: () => void; changed: () => void }) {
+function Group({ pool, wanted, tool, deadline, fresh, join, bind, changed }: { pool: Pool; wanted: number; tool: string; deadline: string; fresh: boolean; join: () => void; bind: () => void; changed: () => void }) {
   const w = useWords();
   const { locale } = useLocaleText();
   const now = useNow();
@@ -180,6 +186,7 @@ function Group({ pool, wanted, deadline, fresh, join, bind, changed }: { pool: P
         </Who>
         {reached ? <Tag tone="ok">{w("已成团", "Going ahead")}</Tag> : null}
       </header>
+      <ToolLine offered={onlyApp(pool)} tool={pool.own || mine ? "" : tool} className="-mt-2 pl-12" />
       <SellerHistory record={pool.sellerRecord} />
       <div className="grid gap-2">
         <Block total={pool.totalDailyUsd} sold={rest(pool)} mine={mine?.dailyUsd} target={pool.targetDailyUsd} />
@@ -282,7 +289,7 @@ function Past({ pool, openMine, openSelling }: { pool: Pool; openMine: (id: stri
   );
 }
 
-function Join({ pool, wanted, hours, close, done }: { pool: Pool; wanted: number; hours: number; close: () => void; done: () => void }) {
+function Join({ pool, wanted, tool, hours, close, done }: { pool: Pool; wanted: number; tool: string; hours: number; close: () => void; done: () => void }) {
   const w = useWords();
   const clock = useClock();
   const { locale } = useLocaleText();
@@ -291,6 +298,7 @@ function Join({ pool, wanted, hours, close, done }: { pool: Pool; wanted: number
   const { quote, error, again } = useQuote(`pools/${pool.id}/quotes`, { dailyUsd: amount });
   const pay = usePayment(quote, again);
   const task = useTask();
+  const check = useToolCheck(onlyApp(pool), tool, "join");
   const request = React.useRef({ amount: 0, key: "" });
   const offered = promised(pool, locale);
   const title = w(`参团 ${offered.subscriptionLevel}`, `Join ${offered.subscriptionLevel}`);
@@ -318,20 +326,21 @@ function Join({ pool, wanted, hours, close, done }: { pool: Pool; wanted: number
     <Dialog
       title={title}
       close={close}
-      footer={
+      footer={check.footer(
         <>
           <Button variant="ghost" className={FOOTER} onPress={close}>{w("取消", "Cancel")}</Button>
           {pay.short > 0n ? (
-            <Button variant="primary" className={FOOTER} onPress={pay.openTopup}>{w(`充值 ${charge(pay.short)}`, `Add ${charge(pay.short)}`)}</Button>
+            <Button variant="primary" className={FOOTER} isDisabled={check.held} onPress={pay.openTopup}>{w(`充值 ${charge(pay.short)}`, `Add ${charge(pay.short)}`)}</Button>
           ) : (
-            <Button variant="primary" className={FOOTER} isDisabled={!quote || task.busy} onPress={() => void go()}>
+            <Button variant="primary" className={FOOTER} isDisabled={!quote || task.busy || check.held} onPress={() => void go()}>
               {task.busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}
               {w(`冻结 ${money(total)} 参团`, `Reserve ${money(total)} and join`)}
             </Button>
           )}
-        </>
-      }
+        </>,
+      )}
     >
+      <ToolSentence offered={onlyApp(pool)} />
       <SellerHistory record={quote?.sellerRecord ?? pool.sellerRecord} />
       {!pool.own && <SellerRequestNotice />}
       <div className="grid gap-3">
