@@ -44,6 +44,13 @@ fn short(value: &str) -> Option<&str> {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)))
     .then_some(value)
 }
+// The Claude profile and older provider fallbacks can both name this key.
+fn short_supplier(name: &str) -> Option<&str> {
+    match name {
+        "official_oauth" => Some("claude_oauth"),
+        _ => short(name),
+    }
+}
 fn family_key(id: &str) -> Option<&str> {
     let name = id.split_once('.').map_or(id, |(_, name)| name);
     if name == "google_api_key" {
@@ -58,11 +65,11 @@ fn family_key(id: &str) -> Option<&str> {
     {
         return Some(market_key(id));
     }
-    short(name).map(market_key)
+    short_supplier(name).map(market_key)
 }
 
 pub(crate) fn valid_supplier(key: &str) -> bool {
-    short(key).is_some() && key != "router_verified"
+    short(key).is_some() && !matches!(key, "router_verified" | "official_oauth")
 }
 pub(crate) fn model_key(raw: &str) -> Option<String> {
     let key = raw.trim().to_ascii_lowercase();
@@ -87,10 +94,15 @@ pub(crate) fn provider_key(p: &ShareAppProvider, source: Option<&MarketSource>) 
                     "kiro" => Some("kiro_oauth"),
                     "amazon_q" => Some("amazon_q_oauth"),
                     "copilot" => Some("github_copilot"),
-                    _ => short(d),
+                    _ => short_supplier(d),
                 })
         })
-        .or_else(|| p.provider_type.as_deref().and_then(short).map(market_key))?;
+        .or_else(|| {
+            p.provider_type
+                .as_deref()
+                .and_then(short_supplier)
+                .map(market_key)
+        })?;
     Some(key.into())
 }
 
@@ -169,6 +181,48 @@ mod tests {
         upsert_share_request_log_tx,
     };
     use serde_json::json;
+
+    #[test]
+    fn client_profiles_match_families_and_market_suppliers() {
+        let clients: serde_json::Value = serde_json::from_str(include_str!(
+            "../frontend/lib/generated/agent-client-compatibility.json"
+        ))
+        .unwrap();
+        for surface in clients["surfaces"].as_array().unwrap() {
+            let profile = surface["profileId"].as_str().unwrap();
+            let family = surface["familyId"].as_str().unwrap();
+            assert_eq!(
+                family_key(profile).unwrap(),
+                family_key(family).unwrap(),
+                "{profile}"
+            );
+        }
+        let capabilities: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../frontend/lib/generated/token-market-capabilities.json"
+        ))
+        .unwrap();
+        for capability in capabilities {
+            let profile = capability["profile"].as_str().unwrap();
+            let supplier = capability["supplier"].as_str().unwrap();
+            assert_eq!(family_key(profile), Some(market_key(supplier)), "{profile}");
+        }
+    }
+
+    #[test]
+    fn legacy_claude_provider_cannot_reintroduce_a_price_key() {
+        let provider = ShareAppProvider {
+            app: "claude".into(),
+            provider_type: Some("official_oauth".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider_key(&provider, None).as_deref(),
+            Some("claude_oauth")
+        );
+        assert!(!valid_supplier("official_oauth"));
+        assert!(valid_supplier("claude_oauth"));
+    }
+
     #[test]
     fn coding_plans_use_profile_or_family_and_never_the_shared_claude_driver() {
         let provider = ShareAppProvider {
