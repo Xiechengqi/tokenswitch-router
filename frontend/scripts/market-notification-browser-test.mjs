@@ -341,7 +341,8 @@ try {
     providerType: "codex_oauth", appType: "codex", models: [], whole: false, totalDailyUsd: 300, minDailyUsd: 10,
     rateMilli: 22, buyers: 10, soldParts: subscriptions.map(() => 20), soldDailyUsd: 200, availableDailyUsd: 100,
     uptimeMilli: null, escrowUnits: "0", creditedUnits: "0", refundedUnits: "0" };
-  const others = Array.from({ length: 6 }, (_, i) => ({ ...offer, id: `offer-${i}`, shareId: `sh-${i}`,
+  // Enough collapsed rows to keep the target below the first screen.
+  const others = Array.from({ length: 12 }, (_, i) => ({ ...offer, id: `offer-${i}`, shareId: `sh-${i}`,
     shareName: `day-${i}`, buyers: 0, soldParts: [], soldDailyUsd: 0, availableDailyUsd: 300 }));
   const sale = { ...notice("market:sale", "service", "share_daily_sold", {
     role: "provider", shareId: offer.shareId, share: offer.shareName, subscriptionId: "sub-9", buyerEmail,
@@ -364,6 +365,7 @@ try {
     summaryEn: "You have reached today's $5 limit. New requests fail while your daily quota is used up or the Share is down. Raise the limit to resume now, or wait for the reset at 2026-12-30 00:00 UTC.",
   }), objectKind: "token_key", objectId: "k", readAt: at };
   let gone = false, details, above;
+  const listingRequests = [];
   await inbox.route("**/v1/**", async route => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/v1/notifications") return json(route, { items: [sale, clientSettlement, clientClaim, overflowLimit], unread: 0 });
@@ -372,6 +374,7 @@ try {
     if (!path.startsWith("/v1/share-daily/")) return route.fallback();
     if (path.endsWith("/me/offers")) return json(route, { items: gone ? [{ ...offer, status: "closed", buyers: 0 }] : [...others, offer] });
     if (path.endsWith("/me/candidates")) return json(route, { policy, items: [{ ...offer, offerId: gone ? null : offer.id, pricedModels: [] }] });
+    if (path.includes("/me/offers/")) listingRequests.push(path.split("/").at(-1));
     if (path.endsWith("/me/offers/night")) {
       await details;
       return json(route, { ...offer, subscriptions });
@@ -390,6 +393,7 @@ try {
   for (const [width, height] of [[1360, 900], [390, 844]]) {
     await inbox.setViewportSize({ width, height });
     gone = false;
+    listingRequests.length = 0;
     let release, releaseAbove;
     above = new Promise(resolve => { releaseAbove = resolve; });
     details = new Promise(resolve => { release = resolve; });
@@ -433,8 +437,12 @@ try {
       return top >= 0 && bottom <= innerHeight;
     }, await selected.elementHandle());
     const before = await inbox.evaluate(() => document.body.scrollHeight);
+    assert.deepEqual([...new Set(listingRequests)], ["night"]);
+    // Programmatic expansion grows the page without a user scroll gesture.
+    await inbox.getByRole("button", { name: "Expand day-0", exact: true }).evaluate(button => button.click());
     releaseAbove();
     await inbox.getByTitle("above@example.test").first().waitFor();
+    assert.deepEqual([...new Set(listingRequests)], ["night", "offer-0"]);
     assert.ok(await inbox.evaluate(() => document.body.scrollHeight) > before + 300);
     await inbox.waitForFunction(el => {
       const { top, bottom } = el.getBoundingClientRect();

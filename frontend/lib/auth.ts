@@ -11,6 +11,7 @@ const ACCESS_TOKEN_REFRESH_SKEW_MS = 10_000;
 const AUTH_REFRESH_LOCK_NAME = "tokenswitch-router-auth-refresh-v2";
 const AUTH_DEVICE_IDENTITY_LOCK_NAME = "tokenswitch-router-auth-device-identity-v1";
 const FALLBACK_REFRESH_RECHECK_MS = 200;
+const DASHBOARD_URL = "/v1/dashboard";
 
 let accessTokenRefresh: Promise<boolean> | null = null;
 let authDeviceIdentityInitialization: Promise<AuthDeviceIdentity> | null = null;
@@ -411,57 +412,105 @@ function checkLoginContext(expected: AuthState | undefined, current = readAuthSt
   }
 }
 
+export function callerAbortError() {
+  return typeof DOMException === "undefined"
+    ? new Error("request aborted")
+    : new DOMException("request aborted", "AbortError");
+}
+
+export function waitForCaller<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(callerAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(callerAbortError());
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 /** Called by the root AuthProvider on local and cross-tab auth changes.
  * Aborting fetch also cancels response bodies still being read or streamed. */
 export function syncLoginRequests(state: AuthState) {
   const key = loginContextKey(state);
+  if (typeof window !== "undefined" && window.__routerCatalogPreload?.[DASHBOARD_URL]) {
+    const token = window.__routerCatalogPreloadAuth?.[DASHBOARD_URL];
+    if (token !== (state.accessToken || "") || (loginRequests && loginRequests.key !== key)) {
+      discardCatalogPreload(DASHBOARD_URL);
+    }
+  }
   if (loginRequests?.key === key) return;
   const previous = loginRequests;
   loginRequests = { key, controller: new AbortController() };
   previous?.controller.abort();
 }
 
-
-type CatalogPreload = Promise<{ status: number; headers: Headers; body: ArrayBuffer } | void>;
+type CatalogSnapshot = {
+  status: number;
+  headers: Headers;
+  body: ArrayBuffer;
+  completedAt?: number;
+  email?: string | null;
+  loginEpoch?: string | null;
+};
+type CatalogPreload = Promise<CatalogSnapshot | void>;
 declare global {
-  interface Window { __routerCatalogPreload?: Record<string, CatalogPreload>; __routerCatalogPreloadAuth?: Record<string, string> }
+  interface Window {
+    __routerCatalogPreload?: Record<string, CatalogPreload>;
+    __routerCatalogPreloadAuth?: Record<string, string>;
+  }
 }
 
-function consumeCatalogPreload(input: RequestInfo | URL, init: RequestInit): Promise<Response> | null {
+function discardCatalogPreload(url: string) {
+  if (typeof window === "undefined") return;
+  delete window.__routerCatalogPreload?.[url];
+  delete window.__routerCatalogPreloadAuth?.[url];
+}
+
+function matchesDashboardToken(token: string, state: AuthState) {
+  if (token === "") return !state.accessToken && !state.refreshToken && !state.email;
+  return token === bearerTokenForRequest(state) && !accessTokenExpiresSoon(state);
+}
+
+function consumeCatalogPreload(input: RequestInfo | URL, init: RequestInit) {
   if (typeof window === "undefined" || (init.method && init.method.toUpperCase() !== "GET")) return null;
   const url = typeof input === "string" ? input : input instanceof URL ? input.pathname + input.search : input.url;
   if (!url.startsWith("/v1/")) return null;
   const pending = window.__routerCatalogPreload?.[url];
   if (!pending) return null;
-  const preloadedToken = window.__routerCatalogPreloadAuth?.[url] || "";
-  delete window.__routerCatalogPreload![url];
-  if (window.__routerCatalogPreloadAuth) delete window.__routerCatalogPreloadAuth[url];
-  if (preloadedToken !== (readAuthState().accessToken || "")) return null;
-  return pending.then((snapshot) => {
-    if (!snapshot) throw new Error("catalog preload failed");
-    const headers = new Headers();
-    snapshot.headers.forEach((value, key) => {
-      if (!["content-encoding", "content-length", "transfer-encoding"].includes(key.toLowerCase())) headers.set(key, value);
-    });
-    return new Response(snapshot.body, { status: snapshot.status, headers });
+  // Only an explicit empty token marks a cookie-free guest dashboard.
+  const token = window.__routerCatalogPreloadAuth?.[url] ?? (url === DASHBOARD_URL ? null : "");
+  discardCatalogPreload(url);
+  if (token !== (readAuthState().accessToken || "")) return null;
+  return { url, token, pending };
+}
+
+function preloadResponse(snapshot: CatalogSnapshot | void) {
+  if (!snapshot) throw new Error("catalog preload failed");
+  const headers = new Headers();
+  snapshot.headers.forEach((value, key) => {
+    if (!["content-encoding", "content-length", "transfer-encoding"].includes(key.toLowerCase())) headers.set(key, value);
   });
+  return new Response(snapshot.body, { status: snapshot.status, headers });
 }
 
 export function authFetch(input: RequestInfo | URL, init: RequestInit = {}, expectedContext?: AuthState) {
   const preloaded = consumeCatalogPreload(input, init);
-  if (preloaded) return preloaded.catch(() => fetchForLogin(input, init, expectedContext, refreshAccessToken));
-  return fetchForLogin(input, init, expectedContext, refreshAccessToken);
+  if (preloaded && preloaded.url !== DASHBOARD_URL) {
+    return preloaded.pending.then(preloadResponse).catch(() => fetchForLogin(input, init, expectedContext, refreshAccessToken));
+  }
+  return fetchForLogin(input, init, expectedContext, refreshAccessToken, preloaded);
 }
 
 async function fetchForLogin(
   input: RequestInfo | URL, init: RequestInit, expectedContext: AuthState | undefined,
   refresh: () => Promise<boolean>,
+  dashboard?: ReturnType<typeof consumeCatalogPreload>,
 ) {
   let state = readAuthState();
   // A new account must never inherit a request, even on the ordinary 401
   // retry path. Rotation within a login keeps the same epoch.
   const context = expectedContext ?? state;
-  const send = async (token: string | null) => {
+  const requestSignal = () => {
     checkLoginContext(context);
     // Storage can change before this tab receives the corresponding event.
     // Its old UI must not submit work as the new user during that interval.
@@ -470,7 +519,10 @@ async function fetchForLogin(
     }
     const active = loginRequests?.controller.signal;
     const caller = init.signal || (input instanceof Request ? input.signal : undefined);
-    const signal = active && caller ? AbortSignal.any([active, caller]) : active || caller;
+    return active && caller ? AbortSignal.any([active, caller]) : active || caller;
+  };
+  const send = async (token: string | null) => {
+    const signal = requestSignal();
     const result = await requestWithAccessToken(input, signal ? { ...init, signal } : init, token);
     const current = readAuthState();
     // Discard late responses before any private data reaches the new account.
@@ -481,6 +533,24 @@ async function fetchForLogin(
     return result;
   };
   checkLoginContext(context, state);
+  if (dashboard && matchesDashboardToken(dashboard.token, state)) {
+    // The HTML fetch started before AuthProvider. Bind its wait to the same
+    // login and caller as an ordinary request, then re-read storage on wakeup.
+    const signal = requestSignal();
+    const snapshot = await waitForCaller(dashboard.pending, signal).catch(() => undefined);
+    signal?.throwIfAborted();
+    state = readAuthState();
+    checkLoginContext(context, state);
+    const age = Date.now() - (snapshot?.completedAt ?? NaN);
+    if (
+      snapshot?.status === 200 && age >= 0 && age <= 15_000 &&
+      (snapshot.loginEpoch ?? "") === (state.loginEpoch ?? "") &&
+      (snapshot.email ?? "") === (state.email ?? "") &&
+      matchesDashboardToken(dashboard.token, state)
+    ) {
+      return preloadResponse(snapshot);
+    }
+  }
   if (accessTokenExpiresSoon(state)) {
     await refresh();
     state = readAuthState();
@@ -521,7 +591,10 @@ export async function sessionStatus(): Promise<SessionStatus> {
   const response = await authFetch("/v1/auth/session/me", { cache: "no-store" }, started);
   if (!response.ok) return { authenticated: false, isAdmin: false };
   const session = await response.json();
-  checkLoginContext(started);
+  const current = readAuthState();
+  checkLoginContext(started, current);
+  // AuthProvider waits for this check before the dashboard can use its preload.
+  if (session.authenticated && !current.accessToken) discardCatalogPreload(DASHBOARD_URL);
   return session;
 }
 

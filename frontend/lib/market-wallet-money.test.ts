@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { messages } from "./i18n-all";
 import {
   defaultTopupAmount, linkedTopupUnits, remainingTopupMinor, topupFormAmount,
   topupProgress, topupQuoteCoverage, topupTarget, voucherTopup, walletAmountPath, walletTopupNeeds,
@@ -99,6 +100,22 @@ test("maintenance fees match Rust topup_amounts and topup_bounds, including a ha
   assert.equal(topupCredit(100, 0), 100);
   assert.equal(topupCredit(101, 5_000), 50);
   assert.equal(topupCredit(100, 10_000), 0);
+});
+
+test("the owner's $100 example deducts the maintenance fee from the payment", () => {
+  for (const [rateBps, credit] of [[0, 10_000], [500, 9500], [1234, 8766], [10_000, 0]]) {
+    assert.equal(topupCredit(10_000, rateBps), credit);
+  }
+});
+
+test("cashier and payment method hints never promise fee-free or 1:1 credit", () => {
+  for (const [locale, catalog] of Object.entries(messages)) {
+    for (const [key, text] of Object.entries(catalog)) {
+      if (key.startsWith("binancePay.cashier.") || key.startsWith("marketWallet.topupMethodHint.")) {
+        assert.doesNotMatch(text, /0\s*手续费|1\s*[:：]\s*1|\b(?:0|no)\s*fees?\b/i, `${locale} ${key}`);
+      }
+    }
+  }
 });
 
 test("top-ups cover the credit shortfall or show exactly what the channel maximum buys", () => {
@@ -277,6 +294,11 @@ test("vouchers show the exact credit needed and promise a saved order only with 
   assert.deepEqual(voucherTopup(10, "/share-market/"), { amount: "$0.10", keepOrder: true });
   assert.deepEqual(voucherTopup(120_000, null), { amount: "$1,200.00", keepOrder: false });
   assert.deepEqual(voucherTopup(null, "/client-market/"), { amount: "", keepOrder: false });
+});
+
+test("the wallet makes no order promise even with a return link, while a checkout keeps its order", () => {
+  assert.deepEqual(voucherTopup(1_200, "/token-market/?view=keys", false), { amount: "$12.00", keepOrder: false });
+  assert.deepEqual(voucherTopup(15_022, "/share-market/", true), { amount: "$150.22", keepOrder: true });
 });
 
 test("service dispute resolution can record zero or exact cent refunds", () => {

@@ -10,19 +10,22 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useCachedResource } from "@/lib/cached-resource";
 import { WALLET_UPCOMING_ID } from "@/lib/dashboard-nav";
 import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
-import { getUpcomingCharges } from "@/lib/market-wallet-api";
+import { getUpcomingCharges, type UpcomingCharges } from "@/lib/market-wallet-api";
 import { formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { ledgerHref, shortfallAfter } from "@/lib/wallet-ledger";
 import { useHashScroll } from "@/lib/use-hash-scroll";
 
 const VISIBLE = 5;
 
-function useUpcoming() {
+/** A null shortfall means no charges. Undefined means we don't know yet or the read failed. */
+export function useUpcoming(enabled = true) {
   const { session } = useAuth();
-  const actor = session?.user?.id || session?.user?.email;
-  const { data, error, refresh } = useCachedResource(actor ? `upcoming:${actor}` : null, getUpcomingCharges, { pollMs: 60_000 });
+  const actor = enabled && session?.authenticated ? session.user?.id || session.user?.email : undefined;
+  const { data, error, refresh, updatedAt } = useCachedResource(actor ? `upcoming:${actor}` : null, getUpcomingCharges, { pollMs: 60_000 });
   React.useEffect(() => actor ? subscribeMarketBalanceChanged(actor, refresh) : undefined, [actor, refresh]);
-  return !error && data?.items?.length ? data : null;
+  const plan = !error && data?.items?.length && /^\d+$/.test(data.shortfallUnits) ? data : null;
+  const empty = !error && (data === null || data?.items?.length === 0);
+  return { plan, updatedAt, shortfall: empty ? null : plan?.shortfallUnits };
 }
 
 function day(locale: string, ms: number) {
@@ -31,7 +34,7 @@ function day(locale: string, ms: number) {
 
 export function SpendWarning({ amount }: { amount: bigint }) {
   const { t, locale } = useLocaleText();
-  const plan = useUpcoming();
+  const { plan } = useUpcoming();
   const gap = plan && shortfallAfter(plan.items, amount);
   if (!gap) return null;
   const { item, missing } = gap;
@@ -45,9 +48,8 @@ export function SpendWarning({ amount }: { amount: bigint }) {
   );
 }
 
-export function WalletUpcomingCharges({ onTopup }: { onTopup: (shortfallUnits: string) => void }) {
+export function WalletUpcomingCharges({ plan, onTopup }: { plan: UpcomingCharges | null; onTopup: (shortfallUnits: string) => void }) {
   const { t, locale } = useLocaleText();
-  const plan = useUpcoming();
   const { wallet } = useMarketWalletBalance();
   const [expanded, setExpanded] = React.useState(false);
   useHashScroll(WALLET_UPCOMING_ID, !!plan);

@@ -26,7 +26,7 @@ import { WalletTopupForm, WalletUsageNote } from "@/components/market/wallet-top
 import { WalletVoucherRedeem } from "@/components/market/wallet-voucher-redeem";
 import { WalletTransferPanel } from "@/components/dashboard/wallet-transfer-panel";
 import { WalletBalanceHero } from "@/components/wallet/wallet-balance-hero";
-import { WalletUpcomingCharges } from "@/components/wallet/upcoming-charges";
+import { useUpcoming, WalletUpcomingCharges } from "@/components/wallet/upcoming-charges";
 import { WalletStatement } from "@/components/wallet/wallet-statement";
 import { WalletLedger, unitsToDollarInput } from "@/components/wallet/wallet-ledger";
 import { WalletOwnerAudit, WALLET_AUDIT_ID } from "@/components/wallet/wallet-owner-audit";
@@ -34,8 +34,8 @@ import { WalletPendingActions } from "@/components/wallet/wallet-pending-actions
 import { useWalletData } from "@/components/wallet/use-wallet-data";
 import { MoneyError } from "@/components/wallet/money-error";
 import { ApiError } from "@/lib/api";
-import { voucherMarketHref, WALLET_ACTIONS_ID } from "@/lib/dashboard-nav";
-import { saveBalanceErrand } from "@/lib/balance-errand";
+import { voucherMarketHref, WALLET_ACTIONS_ID, WALLET_UPCOMING_HREF } from "@/lib/dashboard-nav";
+import { clearBalanceErrand, saveBalanceErrand } from "@/lib/balance-errand";
 import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import { issueCapacity, money, voucherSellQuote, type VoucherAccess } from "@/lib/market-vouchers";
 import { getMarketWalletTopup, recheckMarketWalletTopup, type MarketWallet, type MarketWalletTopup } from "@/lib/market-wallet-api";
@@ -103,7 +103,8 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
   const isOwner = session?.canManageFinance === true;
   const data = useWalletData(actorId, initialWallet, rememberKey);
   const { wallet } = data;
-  const errandState = useBalanceErrandState(wallet.availableUnits);
+  const upcoming = useUpcoming();
+  const errandState = useBalanceErrandState(wallet.availableUnits, upcoming);
 
   const linkedTask = params.get("task");
   const linkedTab = linkedTask === "transfer" ? "send" : linkedTask === "sell" ? "sell" : null;
@@ -127,15 +128,20 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
   const returnedTopupId = params.get("topup");
   const [returnedTopup, setReturnedTopup] = React.useState<MarketWalletTopup | null>(null);
   const [returnPath, setReturnPath] = React.useState<string | null>(null);
+  const fresh = initialWalletFresh || data.ready;
+  const { errand, forUpcoming, covered } = errandState;
+  // This page already shows the current schedule. Never prefill from its saved snapshot.
+  React.useEffect(() => {
+    if (fresh && forUpcoming && covered) clearBalanceErrand(actorId, WALLET_UPCOMING_HREF);
+  }, [actorId, fresh, forUpcoming, covered]);
   // A link that names its own errand wins over an older one saved by a checkout.
-  const showErrand = !!errandState.errand && (!returnPath || returnPath === errandState.errand.returnPath);
+  const showErrand = !!errand && !forUpcoming && (!returnPath || returnPath === errand.returnPath);
   // Read the link once. Next also publishes our own replaceState updates to useSearchParams.
   const [goal, setGoal] = React.useState(() => ({
     request: 0, shortfall: linkedTopupUnits(params.get("amount")), target: null as bigint | null,
   }));
   const { target, goalNeedMinor, needMinor } = walletTopupNeeds({
-    goal, availableUnits: wallet.availableUnits, fresh: initialWalletFresh || data.ready,
-    errand: showErrand ? errandState.errand : null,
+    goal, availableUnits: wallet.availableUnits, fresh, errand: showErrand ? errand : null,
   });
   React.useEffect(() => {
     if (target === null) return;
@@ -202,11 +208,11 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
   }, [returnedTopupId]);
 
   const rememberVoucherErrand = () => {
-    if (!actorId || !returnPath || target === null || !goalNeedMinor) return;
+    if (!actorId || target === null || !goalNeedMinor) return;
     saveBalanceErrand(actorId, {
+      kind: "balance",
       requiredUnits: String(target),
-      returnPath,
-      label: t("balanceErrand.orderLabel"),
+      returnPath: returnPath ?? WALLET_UPCOMING_HREF,
     });
   };
   const refresh = () => {
@@ -270,7 +276,7 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
       <div className="grid min-w-0 gap-6 lg:grid-cols-[0.9fr_1.1fr] lg:items-start">
         <div className="grid min-w-0 gap-6">
           <WalletBalanceHero wallet={wallet} />
-          <WalletUpcomingCharges onTopup={(shortfallUnits) => {
+          <WalletUpcomingCharges plan={upcoming.plan} onTopup={(shortfallUnits) => {
             setGoal((prev) => ({ request: prev.request + 1, shortfall: BigInt(shortfallUnits), target: null }));
             setTab("topup");
             focusActions();
@@ -299,6 +305,7 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
               ready={data.ready}
               active={tab === "topup"}
               returnPath={goalNeedMinor && target === null ? null : returnPath}
+              forOrder={false}
               needMinor={needMinor}
               request={goal.request}
               onBusyChange={setFormBusy}

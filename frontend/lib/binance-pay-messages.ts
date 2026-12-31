@@ -2,7 +2,7 @@
 
 export const binancePayMessagesEn = {
   "marketWallet.topupMethod.binance_pay": "Binance Pay",
-  "marketWallet.topupMethodHint.binance_pay": "Transfer in the Binance app · USDT / USDC at 1:1",
+  "marketWallet.topupMethodHint.binance_pay": "Transfer in the Binance app · USDT / USDC",
 
   // Top-up form
   "binancePay.form.currency": "Pay with",
@@ -19,7 +19,7 @@ export const binancePayMessagesEn = {
 
   // Cashier
   "binancePay.cashier.title": "Binance Pay transfer",
-  "binancePay.cashier.tagline": "Credited instantly · 0 fees",
+  "binancePay.cashier.tagline": "Confirms by itself after you pay",
   "binancePay.cashier.loading": "Loading the order…",
   "binancePay.cashier.loadFailed": "The order could not be loaded.",
   "binancePay.cashier.amountLabel": "Amount to send",
@@ -236,7 +236,7 @@ export const binancePayMessagesEn = {
 
 export const binancePayMessagesZh: Record<keyof typeof binancePayMessagesEn, string> = {
   "marketWallet.topupMethod.binance_pay": "币安支付",
-  "marketWallet.topupMethodHint.binance_pay": "币安 App 内转账 · USDT / USDC 1:1 到账",
+  "marketWallet.topupMethodHint.binance_pay": "币安 App 内转账 · USDT / USDC",
 
   "binancePay.form.currency": "支付币种",
   "binancePay.form.currencyBusy": "此金额正有人在付，暂不可选",
@@ -251,7 +251,7 @@ export const binancePayMessagesZh: Record<keyof typeof binancePayMessagesEn, str
   "binancePay.form.creditOnly": "到账 {credit}。",
 
   "binancePay.cashier.title": "Binance Pay 转账",
-  "binancePay.cashier.tagline": "即时到账 · 0 手续费",
+  "binancePay.cashier.tagline": "付款后自动确认到账",
   "binancePay.cashier.loading": "正在加载订单…",
   "binancePay.cashier.loadFailed": "订单加载失败。",
   "binancePay.cashier.amountLabel": "应付金额",
