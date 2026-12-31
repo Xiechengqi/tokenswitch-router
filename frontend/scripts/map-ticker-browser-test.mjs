@@ -69,7 +69,14 @@ try {
   await page.setViewportSize({ width: 375, height: 740 });
   await update({logs: [{requestId: "r1", clientFamily: "workbuddy", clientVersion: "1.2"}]});
   await page.locator('[title="WorkBuddy 1.2"]').waitFor();
-  assert.ok(await page.locator("strong").evaluate(el => el.parentElement.scrollWidth <= el.parentElement.clientWidth));
+  // A row is one line on a phone. What does not fit is in the row's title.
+  const row = await page.locator("strong").evaluate(el => {
+    const line = el.closest('[title*="user@example.com"]');
+    return { height: line.getBoundingClientRect().height, title: line.title };
+  });
+  assert.ok(row.height <= 18, JSON.stringify(row));
+  for (const part of ["ourrug--figode", "swe-2-1-max", "6.55s", "598 tokens"]) assert.ok(row.title.includes(part), part);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await update({event: {clientFamily: "gemini-cli"}, logs: [{requestId: "r1", clientFamily: "workbuddy", clientVersion: "1.2"}]});
   await page.locator('[title="Gemini CLI"]').waitFor();
   await update({event: { clientFamily: "unknown", agentKey: "claude-code" }});
