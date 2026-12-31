@@ -62,7 +62,7 @@ import {
 } from "@/lib/share-app";
 import { ShareCardLinkButton } from "./share-card-link-button";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
-import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
+import { ShareAccountForecast, ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { SubscriptionUsageMeters } from "@/components/dashboard/subscription-usage-meters";
 import { ShareMetricDialog, ShareMetricRow } from "@/components/dashboard/share-metric-dialog";
 import { visibleUsage } from "@/lib/subscription-usage";
@@ -115,7 +115,7 @@ export const ShareCard = React.memo(function ShareCard({
   standalone?: boolean;
   highlighted?: boolean;
   onOpen: (share: ShareView) => void;
-  onEdit: (share: ShareView) => void;
+  onEdit: (share: ShareView, focusLimits?: boolean) => void;
   onConnect: (share: ShareView) => void;
 }) {
   const { locale, t } = useLocaleText();
@@ -395,6 +395,7 @@ export const ShareCard = React.memo(function ShareCard({
         </div>
 
         <ShareProviderStatusPanel view={providerPanelView} wrapPrimaryLine />
+        {!standalone && <ShareAccountForecast share={share} locale={locale} onEdit={() => onEdit(share, true)} />}
         <ShareGatewayCooldown items={share.gatewayCooldowns} t={t} />
 
         <div className="grid content-start gap-2 text-[11px]">

@@ -668,5 +668,7 @@ export default {
  "walletQuick.available": "Available",
  "walletQuick.open": "Platform balance: {amount}. Open balance actions",
  "walletQuick.title": "Platform balance",
- "walletQuick.unavailable": "The balance could not be loaded."
+ "walletQuick.unavailable": "The balance could not be loaded.",
+ "marketNotifications.kind.share_account_low": "Upstream account quota may run out before reset",
+ "marketNotifications.kind.share_account_used_up": "Upstream account quota used up"
 } as const;

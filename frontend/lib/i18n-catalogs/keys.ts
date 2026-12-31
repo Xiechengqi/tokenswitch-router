@@ -4613,10 +4613,12 @@ export type MessageKey =
   | "metrics.live.shares"
   | "metrics.live.tokensPerMin"
   | "metrics.llm.awaiting_traffic"
+  | "metrics.llm.closed"
   | "metrics.llm.closedAt"
   | "metrics.llm.downstreamCancelled"
   | "metrics.llm.eligibleFraction"
   | "metrics.llm.focusedIncident"
+  | "metrics.llm.heldReplies"
   | "metrics.llm.incidentExpired"
   | "metrics.llm.noSamples"
   | "metrics.llm.observing"
@@ -9220,4 +9222,8 @@ export type MessageKey =
   | "workspace.tool"
   | "workspace.trialStart"
   | "workspace.waitCall"
-  | "workspace.waiting";
+  | "workspace.waiting"
+  | "marketNotifications.kind.share_account_low"
+  | "marketNotifications.kind.share_account_used_up"
+  | "notificationCenter.kind.share_account_low"
+  | "notificationCenter.kind.share_account_used_up";

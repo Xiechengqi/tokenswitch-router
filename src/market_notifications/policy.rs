@@ -55,6 +55,9 @@ pub(super) fn notice_current_tx(
     if item.event_kind == "share_account_failed" {
         return Ok(share_account::current_tx(conn, item, time)?.is_some());
     }
+    if account_quota::is_notice(&item.event_kind) {
+        return Ok(account_quota::current_tx(conn, item, time, None)?.is_some());
+    }
     if item.event_kind == "owner_alert" {
         return Ok(!owner_alert::current_tx(conn, item, time)?.is_empty());
     }

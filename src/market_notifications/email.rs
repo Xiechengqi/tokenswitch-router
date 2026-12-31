@@ -589,6 +589,15 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.query_pairs_mut().append_pair("task", "sell");
         return Some(url.to_string());
     }
+    if super::account_quota::is_notice(&item.event_kind) {
+        let id = field(&item.payload["shares"][0], "id")
+            .filter(|id| super::share_access::safe_id(id))?;
+        url.set_path("/");
+        url.query_pairs_mut()
+            .append_pair("focusKind", "share")
+            .append_pair("focusId", id);
+        return Some(url.into());
+    }
     let provider = matches!(
         item.event_kind.as_str(),
         "earnings_held" | "earnings_released" | "commission_policy_changed" | "seller_income_week"

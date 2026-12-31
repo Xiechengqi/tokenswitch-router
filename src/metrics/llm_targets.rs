@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::store::MetricsStore;
 use crate::error::AppError;
 
-const WINDOW: i64 = 600;
+pub(super) const WINDOW: i64 = 600;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const HAS_FAILURE: &str = "SELECT EXISTS(
     SELECT 1 FROM llm_analytics WHERE service_time>=?1 AND service_time<?2 AND service_ok=0
@@ -17,7 +17,9 @@ pub(super) const GROUPS: &str = concat!(
     include_str!("llm_share_names.sql"),
     "SELECT ",
     include_str!("llm_share_label.sql"),
-    " AS share, COALESCE(NULLIF(actual_model,''),NULLIF(requested_model,''),'-') AS model,
+    " AS share, ",
+    include_str!("llm_model_label.sql"),
+    " AS model,
            service_reason, COUNT(*), COUNT(*) FILTER (WHERE service_time>=?2-300),
            MIN(service_time), MAX(service_time)
     FROM llm_analytics LEFT JOIN share_names USING(share_id)

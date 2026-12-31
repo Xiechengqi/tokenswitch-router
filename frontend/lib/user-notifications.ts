@@ -1,3 +1,4 @@
+import { forecastText } from "./account-forecast";
 import { accessRequestHref, sellerClaimHref, shareTerminationHref } from "./market-todos";
 import { workspaceHref } from "./client-workspace";
 import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
@@ -12,7 +13,7 @@ import { validId as dailyId } from "@/components/market/daily/route";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
-import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, DASHBOARD_ACCOUNT_SECURITY_PATH } from "./dashboard-nav";
+import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, DASHBOARD_ACCOUNT_SECURITY_PATH, shareCardHref } from "./dashboard-nav";
 
 export type UserNotification = {
   id: string;
@@ -286,6 +287,22 @@ export function localizedNotice(item: UserNotification, locale: string, at = (ms
     const title = copy[failed ? "notificationCenter.accountFailed" : "notificationCenter.accountOk"];
     return { title: interpolate(title, { account }), summary: null };
   }
+  if (eventKind === "share_account_low" || eventKind === "share_account_used_up") {
+    const { shares, window, usedPercent, plan, resetsAtMs, runsOutMs } = payload;
+    const low = eventKind === "share_account_low";
+    if (!Array.isArray(shares) || !shares.length || typeof usedPercent !== "number"
+      || (window !== "seven_day" && window !== "30_day")
+      || typeof resetsAtMs !== "number" || !Number.isFinite(new Date(resetsAtMs).getTime())
+      || (low ? typeof runsOutMs !== "number" || !Number.isFinite(new Date(runsOutMs).getTime()) : runsOutMs !== null)) return null;
+    const zh = locale.startsWith("zh");
+    const title = messages[zh ? "zh-CN" : "en"][notificationKindKey(eventKind)];
+    const timing = forecastText({ window, resetsAtMs, runsOutMs: typeof runsOutMs === "number" ? runsOutMs : null }, locale);
+    const names = shares.map(s => s?.name).filter(name => typeof name === "string" && !name.includes("@")).join(", ");
+    const percent = Math.floor(usedPercent * 10) / 10;
+    const detail = zh ? `已用 ${percent}%。${timing}。百分比是整个账号的，包括在别处的用量。${low ? "只是按这几天的平均速度推算，实际可能更早或更晚。" : ""}`
+      : `${percent}% used. ${timing} This includes usage elsewhere on the same account.${low ? " The quota may run out earlier or later." : ""}`;
+    return { title, summary: [typeof plan === "string" && !plan.includes("@") && plan, names, detail].filter(Boolean).join(" · ") };
+  }
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (eventKind === "topup_reversed" && !payload.titleZh) return null;
   const overflowLimit = (eventKind === "token_key_limit_low" || eventKind === "token_key_limit_used")
@@ -411,6 +428,11 @@ export function notificationHref(item: UserNotification): string {
     const { accounts } = item.payload;
     const id = Array.isArray(accounts) && accounts[0]?.shares?.[0]?.id;
     return typeof id === "string" && id ? "/?focusKind=share&focusId=" + encodeURIComponent(id) : "/";
+  }
+  if (item.eventKind === "share_account_low" || item.eventKind === "share_account_used_up") {
+    const shares = item.payload.shares;
+    const id = Array.isArray(shares) && shares[0]?.id;
+    return typeof id === "string" && id && !id.includes("@") ? shareCardHref(id) : "/";
   }
   if (isChannelNotice(item)) return DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH + "?tab=channels";
   if (item.category === "system" && item.objectKind === "incident"

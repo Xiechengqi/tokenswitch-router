@@ -739,6 +739,10 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             "管理租约 / Manage rental"
         }
         "client_termination_settled" | "client_termination_claim" => termination(&mut n, item),
+        "share_account_low" | "share_account_used_up" => {
+            account_quota(&mut n, p);
+            "调整每人的限额 / Adjust per-user limits"
+        }
         _ => return None,
     };
     if n.title.is_empty() {
@@ -1227,4 +1231,58 @@ fn share_access_notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
     }
     n.body(&zh, &en);
     Some(n)
+}
+
+fn account_quota(n: &mut Notice, p: &Value) {
+    use chrono::Timelike;
+
+    let zh = "百分比是整个账号的，包括在别处的用量。";
+    let en = "The percentage covers the whole account, including use elsewhere.";
+    if let Some(end) = p["runsOutMs"]
+        .as_i64()
+        .and_then(DateTime::from_timestamp_millis)
+    {
+        n.body(
+            &format!("{zh}只是按这几天的平均速度推算，实际可能更早或更晚。"),
+            &format!("{en} This estimate uses the recent average. The quota may run out earlier or later."),
+        );
+        let when = if end <= Utc::now() {
+            "随时可能用完 / Could run out at any time".to_string()
+        } else {
+            let (zh, en) = [
+                ("凌晨", "early morning"),
+                ("上午", "morning"),
+                ("下午", "afternoon"),
+                ("晚上", "evening"),
+            ][(end.hour() / 6) as usize];
+            format!(
+                "约 {}{zh}（UTC） / Around the {en} of {} (UTC)",
+                end.format("%-m月%-d日"),
+                end.format("%b %-d")
+            )
+        };
+        n.row("预计用完 / Estimated to run out", Some(when));
+    } else {
+        n.body(zh, en);
+    }
+    n.row("套餐 / Plan", display(p, "plan"));
+    let period = if p["window"] == "30_day" {
+        "本期已用 / 30-day usage"
+    } else {
+        "本周已用 / Weekly usage"
+    };
+    n.row(
+        period,
+        p["usedPercent"]
+            .as_f64()
+            .map(|v| format!("{}%", (v * 10.0).floor() / 10.0)),
+    );
+    n.row("重置 / Resets", reset(p));
+    let shares = p["shares"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| display(s, "name"))
+        .collect::<Vec<_>>();
+    n.row("Share", Some(shares.join(", ")));
 }

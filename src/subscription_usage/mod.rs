@@ -8,7 +8,7 @@ use crate::{
     ServerState,
     db::{Connection, OptionalExtension, TransactionBehavior, params},
     error::AppError,
-    models::{ShareAppProviders, ShareAppRuntimes},
+    models::{ShareAppProviders, ShareAppRuntimes, ShareUpstreamQuota},
 };
 use axum::{
     Json, Router,
@@ -132,6 +132,32 @@ impl Book {
             .map_or((0, false), |spend| (spend.micros, spend.partial))
     }
 
+    /// Only the dashboard includes forecasts alongside subscription usage.
+    pub(crate) fn for_dashboard(
+        &self,
+        share_id: &str,
+        created_at: &str,
+        bindings: &BTreeMap<String, String>,
+        runtimes: &ShareAppRuntimes,
+        providers: &ShareAppProviders,
+        source: Option<&Value>,
+    ) -> (Vec<SubscriptionUsage>, Vec<AccountForecast>) {
+        let accounts = accounts(bindings, runtimes, providers);
+        let mut forecasts = Vec::new();
+        if !crate::provider_presentation::is_custom(bindings, providers, source) {
+            let ts = Utc::now().timestamp_millis();
+            for account in &accounts {
+                if let Some(limit) = account.forecast(ts) {
+                    forecasts.push(AccountForecast {
+                        apps: account.apps.clone(),
+                        limit,
+                    });
+                }
+            }
+        }
+        (self.usage(share_id, created_at, accounts), forecasts)
+    }
+
     /// The subscriptions behind one Share. The caller decides who may see it.
     pub(crate) fn of_share(
         &self,
@@ -140,6 +166,19 @@ impl Book {
         bindings: &BTreeMap<String, String>,
         runtimes: &ShareAppRuntimes,
         providers: &ShareAppProviders,
+    ) -> Vec<SubscriptionUsage> {
+        self.usage(
+            share_id,
+            created_at,
+            accounts(bindings, runtimes, providers),
+        )
+    }
+
+    fn usage(
+        &self,
+        share_id: &str,
+        created_at: &str,
+        accounts: Vec<Account<'_>>,
     ) -> Vec<SubscriptionUsage> {
         let book = self.read();
         if !book.ready {
@@ -150,7 +189,7 @@ impl Book {
         let spend = book.shares.get(share_id);
         // An idle Share must not make every dashboard answer look new.
         let now = spend.map_or_else(|| hours::hour_of(Utc::now().timestamp()), |s| s.as_of);
-        accounts(bindings, runtimes, providers)
+        accounts
             .into_iter()
             .map(|account| {
                 let budget = account.plan.as_ref().and_then(|plan| {
@@ -213,6 +252,13 @@ impl Book {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AccountForecast {
+    apps: Vec<String>,
+    #[serde(flatten)]
+    limit: crate::share_daily::Forecast,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionUsage {
     pub apps: Vec<String>,
@@ -243,21 +289,33 @@ pub struct Window {
     pub since: Option<i64>,
 }
 
-struct Account {
-    apps: Vec<String>,
-    provider_type: String,
-    plan: Option<plans::Plan>,
+pub(crate) struct Account<'a> {
+    pub name: String,
+    pub apps: Vec<String>,
+    pub provider_type: String,
+    pub plan: Option<plans::Plan>,
     provider_ids: BTreeSet<String>,
+    pub consistent: bool,
+    pub quota: Option<&'a ShareUpstreamQuota>,
+}
+
+impl Account<'_> {
+    pub(crate) fn forecast(&self, ts: i64) -> Option<crate::share_daily::Forecast> {
+        if !self.consistent || self.provider_type.starts_with("codebuddy") {
+            return None;
+        }
+        crate::share_daily::forecast(self.quota?, ts)
+    }
 }
 
 /// One entry per upstream account. Two Apps often share one account through
 /// two Providers; their use counts against the same subscription.
-fn accounts(
+pub(crate) fn accounts<'a>(
     bindings: &BTreeMap<String, String>,
-    runtimes: &ShareAppRuntimes,
-    providers: &ShareAppProviders,
-) -> Vec<Account> {
-    let mut found: Vec<(String, Account)> = Vec::new();
+    runtimes: &'a ShareAppRuntimes,
+    providers: &'a ShareAppProviders,
+) -> Vec<Account<'a>> {
+    let mut found: Vec<Account> = Vec::new();
     for (app, runtime, list) in [
         ("claude", runtimes.claude.as_ref(), &providers.claude),
         ("codex", runtimes.codex.as_ref(), &providers.codex),
@@ -291,26 +349,45 @@ fn accounts(
         .find(|v| !v.is_empty() && v != "-")
         .unwrap_or_else(|| id.clone());
         let plan = plans::of_account(&provider_type, runtime, provider);
-        if let Some((_, same)) = found
+        // While a rebind is syncing, keep the usage grouping but never
+        // assign a runtime's reading to a different account.
+        let consistent = (provider.is_some() || list.is_empty())
+            && runtime
+                .and_then(|r| r.account_email.as_deref())
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "-")
+                .is_none_or(|v| v.to_lowercase() == name);
+        let quota = [
+            provider.and_then(|p| p.quota.as_ref()),
+            runtime.and_then(|r| r.quota.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|q| q.queried_at);
+        if let Some(same) = found
             .iter_mut()
-            .find(|(known, a)| *known == name && a.provider_type == provider_type)
+            .find(|a| a.name == name && a.provider_type == provider_type)
         {
             same.apps.push(app.into());
             same.provider_ids.insert(id.clone());
             same.plan = same.plan.take().or(plan);
+            same.consistent &= consistent;
+            if quota.and_then(|q| q.queried_at) > same.quota.and_then(|q| q.queried_at) {
+                same.quota = quota;
+            }
         } else {
-            found.push((
+            found.push(Account {
                 name,
-                Account {
-                    apps: vec![app.into()],
-                    provider_type,
-                    plan,
-                    provider_ids: BTreeSet::from([id.clone()]),
-                },
-            ));
+                apps: vec![app.into()],
+                provider_type,
+                plan,
+                provider_ids: BTreeSet::from([id.clone()]),
+                consistent,
+                quota,
+            });
         }
     }
-    found.into_iter().map(|(_, account)| account).collect()
+    found
 }
 
 pub(crate) fn router() -> Router<ServerState> {

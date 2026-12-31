@@ -18,7 +18,7 @@
   {
     "id": "usage",
     "bell": true,
-    "kinds": ["share_daily_quota_low", "share_daily_quota_used", "share_quota_low", "share_quota_exhausted"]
+    "kinds": ["share_daily_quota_low", "share_daily_quota_used", "share_quota_low", "share_quota_exhausted", "share_account_low", "share_account_used_up"]
   },
   {
     "id": "balance",

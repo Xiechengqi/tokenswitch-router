@@ -6,6 +6,7 @@ import { retiredAlertLabel } from "@/lib/alerting";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { ClientMetricsItem } from "@/lib/types";
 import { ClientStatusChip } from "./metrics-client-alerts";
+import { HeldRepliesNote } from "./metrics-charts";
 import { MetricEventRow } from "./metric-event-row";
 
 for (const locale of ["zh-CN", "en"] as const) {
@@ -51,5 +52,22 @@ for (const locale of ["zh-CN", "en"] as const) {
       event={{ timestamp: 1000, severity: "warning", kind, message: "Client", details: { transition: "resolved", reason } }} />);
     assert.ok(html.includes(t(label)));
     assert.doesNotMatch(html, /已恢复|Resolved/);
+  });
+
+  test(`held replies explain TTFT only at five replies and 20% in ${locale}`, () => {
+    const note = (longReplies?: number, heldReplies?: number) => renderToStaticMarkup(
+      <HeldRepliesNote t={t} longReplies={longReplies} heldReplies={heldReplies} />,
+    );
+    for (const html of [note(), note(10), note(undefined, 6), note(100, 19), note(4, 4)]) assert.equal(html, "");
+    assert.match(note(25, 5), /text-xs text-amber-700/);
+    assert.ok(note(100, 20).includes(zh
+      ? "100 条长回复里有 20 条攒到最后才一起出现，首字时间因此偏高。"
+      : "20 of 100 long replies arrived all at once, which raises the first-token time."));
+    const kind = "llm_replies_held";
+    const reason = "no_long_replies";
+    const closed = renderToStaticMarkup(<MetricEventRow full={false} locale={locale} t={t}
+      event={{ timestamp: 1000, severity: "warning", kind, message: "Share", details: { transition: "resolved", reason } }} />);
+    assert.match(closed, zh ? /已关闭/ : /Closed/);
+    assert.doesNotMatch(closed, /已恢复|Resolved|streaming again/);
   });
 }

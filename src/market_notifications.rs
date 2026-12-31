@@ -34,6 +34,7 @@ pub(crate) fn allow_resend_webhook_ip(ip: std::net::IpAddr) -> bool {
     tracking::allow_webhook_ip(ip)
 }
 
+mod account_quota;
 pub(crate) mod chat_reply;
 mod client;
 mod client_console;
@@ -722,6 +723,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_en: "You paid a higher Token Market price",
         subject_zh: "Token 市场实付价格上涨",
     },
+    NotificationKind {
+        kind: "share_account_low",
+        mandatory: false,
+        subject_en: "Upstream account quota may run out before reset",
+        subject_zh: "上游账号额度可能撑不到重置",
+    },
+    NotificationKind {
+        kind: "share_account_used_up",
+        mandatory: false,
+        subject_en: "Upstream account quota used up",
+        subject_zh: "上游账号额度已用完",
+    },
 ];
 
 pub(crate) fn kind(kind: &str) -> Option<&'static NotificationKind> {
@@ -893,7 +906,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             conn.query_row(
                 "SELECT created_at FROM market_notification_outbox
                  WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')
-                   AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)",
+                   AND (object_kind NOT IN ('share_access','account_quota') OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)",
                 params![id, user_id],
                 |row| row.get::<_, String>(0),
             )
@@ -909,7 +922,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
              FROM market_notification_outbox WHERE recipient_user_id = ?1
                AND event_kind NOT IN ('email_check','owner_alert')
                AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
-               AND ((object_kind!='share_access' AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
+               AND ((object_kind NOT IN ('share_access','account_quota') AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
@@ -950,7 +963,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
              WHERE recipient_user_id = ?1 AND read_at IS NULL
                AND event_kind NOT IN ('email_check','owner_alert')
                AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
-               AND ((object_kind!='share_access' AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
+               AND ((object_kind NOT IN ('share_access','account_quota') AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)",
             params![user_id],
@@ -990,7 +1003,7 @@ async fn mark_read(
             "UPDATE market_notification_outbox SET read_at = ?2
              WHERE recipient_user_id = ?1 AND read_at IS NULL AND event_kind NOT IN ('email_check','owner_alert')
                    AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
-                   AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded')",
+                   AND (object_kind NOT IN ('share_access','account_quota') OR delivered_channels IS NOT 'superseded')",
             params![session.user_id, time],
         )
         .map_err(db_error("mark notifications read"))?;
@@ -999,7 +1012,7 @@ async fn mark_read(
             "UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?3)
              WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')
                    AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
-                   AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)",
+                   AND (object_kind NOT IN ('share_access','account_quota') OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)",
             params![id, session.user_id, time],
         )
         .map_err(db_error("mark notification read"))?;
@@ -2508,6 +2521,7 @@ pub async fn run_service(
     let mut accounts = share_account::Monitor::default();
     let mut consoles = client_console::Monitor::default();
     let mut access = share_access::Monitor::default();
+    let mut quotas = account_quota::Monitor::default();
     let mut free = share_access::Monitor::default();
     let mut free_checks = tokio::time::interval(Duration::from_secs(600));
     free_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2522,6 +2536,7 @@ pub async fn run_service(
                 }
             }
             _ = digests.tick() => {
+                let online = state.proxy.active_subdomains().await;
                 let conn = state.store.conn.lock().await;
                 let result = conn.transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_error("begin service digest queue"))
@@ -2538,6 +2553,9 @@ pub async fn run_service(
                 }
                 if access.tick(&conn, Utc::now()).is_err() {
                     tracing::warn!("Share access notice check deferred");
+                }
+                if quotas.tick(&conn, Utc::now(), &online).is_err() {
+                    tracing::warn!("Share account quota check deferred");
                 }
             }
             _ = reminders.tick() => {

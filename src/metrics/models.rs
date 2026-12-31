@@ -248,6 +248,10 @@ pub struct LlmMetricsSnapshot {
     /// Only the sampler needs the per-target alert evidence.
     #[serde(skip)]
     pub(crate) targets: Option<super::llm_targets::Targets>,
+    #[serde(skip)]
+    pub(crate) held: Option<super::llm_held::Held>,
+    pub long_replies: u64,
+    pub held_replies: u64,
     pub usage: UsageCoverage,
     pub rpm: f64,
     pub tpm: Option<f64>,
@@ -612,6 +616,8 @@ impl LlmRequestMetric {
 
 #[derive(Debug, Deserialize)]
 pub struct MetricsRangeQuery {
+    pub share: Option<String>,
+    pub model: Option<String>,
     pub domain: Option<String>,
     pub end: Option<i64>,
     pub incident: Option<String>,

@@ -149,6 +149,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "client_termination_settled" => Some("client_termination_receipt"),
         "client_termination_claim" => Some("client_termination_claim"),
         "dispute_resolved" => Some("service_dispute_decision"),
+        "share_account_low" | "share_account_used_up" => Some("account_quota"),
         _ => None,
     }
 }
@@ -786,6 +787,11 @@ pub(super) async fn deliver(
     for (channel, mut envelope, ready, credential) in channels {
         let prepared = {
             let live = policy::supply_live(state, item).await;
+            let online = if purpose == "account_quota" {
+                Some(state.proxy.active_subdomains().await)
+            } else {
+                None
+            };
             let owner_alerts = if purpose == "owner_alert" {
                 Some(owner_alert::live(state, item, &recipient, Utc::now().timestamp()).await)
             } else {
@@ -821,7 +827,10 @@ pub(super) async fn deliver(
                 }
                 if matches!(
                     purpose,
-                    "share_account_failed" | "client_console_down" | "share_access"
+                    "share_account_failed"
+                        | "client_console_down"
+                        | "share_access"
+                        | "account_quota"
                 ) {
                     let (field, live) = if purpose == "share_access" {
                         (
@@ -837,6 +846,11 @@ pub(super) async fn deliver(
                                 &time,
                                 client_console::excluded_owner(&state.config),
                             )?,
+                        )
+                    } else if purpose == "account_quota" {
+                        (
+                            "accountShares",
+                            account_quota::current_tx(&conn, item, &time, online.as_deref())?,
                         )
                     } else {
                         (
@@ -854,7 +868,11 @@ pub(super) async fn deliver(
                         envelope[field] = share_access::share_ids(&live["shares"]);
                         content.payload["shares"] = live["shares"].clone();
                     } else {
-                        envelope[field] = live.clone();
+                        envelope[field] = if purpose == "account_quota" {
+                            share_access::share_ids(&live["shares"])
+                        } else {
+                            live.clone()
+                        };
                         content.payload = live;
                     }
                     return Ok(true);
@@ -960,7 +978,10 @@ pub(super) async fn deliver(
                         envelope["text"] = text.into();
                     } else if matches!(
                         purpose,
-                        "share_account_failed" | "client_console_down" | "share_access"
+                        "share_account_failed"
+                            | "client_console_down"
+                            | "share_access"
+                            | "account_quota"
                     ) {
                         let notice = if purpose != "share_account_failed" {
                             market_copy::notice(&content, &dashboard)
@@ -1004,7 +1025,7 @@ pub(super) async fn deliver(
             Prepared::Done(status)
                 if matches!(
                     purpose,
-                    "client_console_down" | "share_access" | "chat_reply"
+                    "client_console_down" | "share_access" | "account_quota" | "chat_reply"
                 ) && status == "superseded" =>
             {
                 // finish_tx preserves a sibling's successful receipt.

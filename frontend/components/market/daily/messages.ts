@@ -1,4 +1,5 @@
 /* What went wrong or why something is not possible, in one plain sentence. */
+import { limitTiming } from "@/lib/account-forecast";
 import { ApiError } from "@/lib/api";
 import { modelName } from "@/components/market/token/model-groups";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
@@ -507,10 +508,8 @@ export function limitWarning(
     const used = `${window.usedMilli / 10}%`;
     const reset = clock.at(window.resetsAtMs);
     const end = limits.runsOutMs == null ? null : clock.day(limits.runsOutMs);
-    line = w(
-      `官方${name}限额已用 ${used}，${end ? `照现在的速度约 ${end} 用完，` : ""}${reset} 重置`,
-      `${used} of the official ${name} limit used. ${end ? `At this rate it may run out around ${end}. ` : ""}Resets at ${reset}`,
-    );
+    const [zh, en] = limitTiming(end, reset);
+    line = w(`官方${name}限额已用 ${used}，${zh}`, `${used} of the official ${name} limit used. ${en}`);
   }
   if (context === "seller") return line + w("。买家在商店里也能看到。", ". Buyers can see this in the shop too.");
   if (context === "whole") return line + w("。用完要等重置，不算中断，不退款。", ". Once the limit is reached, wait for the reset. This time does not count as downtime and is not refunded.");

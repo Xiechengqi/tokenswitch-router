@@ -9884,6 +9884,7 @@ impl AppStore {
             .remove(share_id)
             .filter(|_| !user_blocked),
             subscription_usage: Vec::new(),
+            account_forecasts: Vec::new(),
             affected_buyers: None,
             codex_image_test_model: share.app_providers.codex_image_test_model(&share.bindings),
             grant_capability_policy: share.contract_version
@@ -15018,6 +15019,7 @@ impl AppStore {
                         .filter(|_| !user_blocked)
                         .cloned(),
                     subscription_usage: Vec::new(),
+                    account_forecasts: Vec::new(),
                     affected_buyers: None,
                     codex_image_test_model: share
                         .app_providers
@@ -15109,13 +15111,19 @@ impl AppStore {
                     share_operational_evaluation(&view, active_edit.as_ref(), Utc::now());
                 if view.can_manage || viewer_is_admin {
                     view.affected_buyers = Some(*affected_buyers.get(&view.share_id).unwrap_or(&0));
-                    view.subscription_usage = self.subscription_usage.of_share(
-                        &view.share_id,
-                        &view.created_at,
-                        &view.bindings,
-                        &view.app_runtimes,
-                        &view.app_providers,
-                    );
+                    (view.subscription_usage, view.account_forecasts) =
+                        self.subscription_usage.for_dashboard(
+                            &view.share_id,
+                            &view.created_at,
+                            &view.bindings,
+                            &view.app_runtimes,
+                            &view.app_providers,
+                            share
+                                .market_source
+                                .as_ref()
+                                .map(|source| serde_json::json!(source))
+                                .as_ref(),
+                        );
                 }
                 crate::share_account_identity::project_share(&mut view);
                 view
@@ -28813,6 +28821,37 @@ fn model_health_error_is_quota_block(error: Option<&str>) -> bool {
 #[cfg(test)]
 mod quota_runtime_filter_tests {
     use super::*;
+
+    #[test]
+    fn owner_forecasts_never_change_the_runtime_or_request_quota_decision() {
+        let now = Utc::now();
+        for used in [65, 100] {
+            for blocked in [false, true] {
+                let apps = serde_json::json!({"codex":{
+                    "app":"codex","kind":"official_oauth","providerType":"codex_oauth",
+                    "quota":{"status":"ok","queriedAt":now.timestamp_millis(),
+                        "availability":if blocked {"quota_exhausted"} else {"available"},
+                        "tiers":[{"label":"1w","utilization":used,"resetsAt":(now+Duration::days(5)).to_rfc3339()}]}
+                }});
+                let request = parse_request_runtimes(Some(apps.to_string())).unwrap();
+                let decision = |r: &ShareAppRuntimes| {
+                    (
+                        quota_blocked_capacity_availability("codex", r.codex.as_ref(), &[], now)
+                            .is_some(),
+                        filter_app_runtimes_by_quota(r.clone(), now).codex.is_some(),
+                    )
+                };
+                let before = decision(&request);
+                let raw = serde_json::to_value(&request).unwrap();
+                let q = request.codex.as_ref().unwrap().quota.as_ref().unwrap();
+                let f = crate::share_daily::forecast(q, now.timestamp_millis()).unwrap();
+                assert_eq!(f.runs_out_ms.is_none(), used == 100);
+                assert_eq!(before, (blocked, !blocked));
+                assert_eq!(decision(&request), before);
+                assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+            }
+        }
+    }
 
     #[test]
     fn inferred_credits_do_not_filter_gateway_apps_or_suppress_catalogs() {

@@ -187,6 +187,8 @@ export const marketWalletMessagesEn = {
   "marketNotifications.kind.dispute_resolved": "Service dispute resolved",
   "marketNotifications.kind.earnings_held": "Earnings placed on hold",
   "marketNotifications.kind.earnings_released": "Earnings released",
+  "marketNotifications.kind.share_account_low": "Upstream account quota may run out before reset",
+  "marketNotifications.kind.share_account_used_up": "Upstream account quota used up",
 } as const;
 
 export const marketWalletMessagesZh = {
@@ -369,4 +371,6 @@ export const marketWalletMessagesZh = {
   "marketNotifications.kind.dispute_resolved": "服务争议已处理",
   "marketNotifications.kind.earnings_held": "收入已冻结",
   "marketNotifications.kind.earnings_released": "收入已解冻",
+  "marketNotifications.kind.share_account_low": "上游账号额度可能撑不到重置",
+  "marketNotifications.kind.share_account_used_up": "上游账号额度已用完",
 } as const;

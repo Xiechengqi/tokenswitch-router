@@ -10,6 +10,27 @@ pub(super) struct Limits {
     pub reset: Option<i64>,
     // An elapsed reset must not turn into an unknown wait while the Client syncs.
     expired: bool,
+    forecast: Option<Forecast>,
+}
+
+/// Owner display and notices only. A missing end means the window is already full.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Forecast {
+    pub window: &'static str,
+    pub observed_ms: i64,
+    pub used_percent: f64,
+    pub runs_out_ms: Option<i64>,
+    pub resets_at_ms: i64,
+}
+
+pub(crate) fn forecast(q: &ShareUpstreamQuota, ts: i64) -> Option<Forecast> {
+    if q.provider_usage.is_some()
+        || q.blocked_reason.as_deref() == Some(crate::account_credits::REASON)
+    {
+        return None;
+    }
+    limits(q, false, ts).forecast
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,19 +201,40 @@ fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
             used_milli: milli,
             resets_at_ms: Some(reset),
         });
-        if used < 100.0 && length > 0 {
+        if length == 0 {
+            continue;
+        }
+        let elapsed = observed - (reset - length);
+        let mut runs_out_ms = None;
+        if used < 100.0 {
             if used >= 90.0 {
                 tightest = tightest.max(Some((milli, index)));
             }
             // Measure the pace at the observation, not when the buyer opens the shop.
             let start = reset - length;
-            let elapsed = observed - start;
             if elapsed >= length / 10 && used >= 20.0 {
                 let end = start + (elapsed as f64 * 100.0 / used) as i64;
-                if end < reset && earliest.is_none_or(|(at, _)| end < at) {
-                    earliest = Some((end, index));
+                if end < reset {
+                    runs_out_ms = Some(end);
+                    if earliest.is_none_or(|(at, _)| end < at) {
+                        earliest = Some((end, index));
+                    }
                 }
             }
+        }
+        // A full long window takes priority over a projection. The shop's
+        // choice above still includes observations from the first day.
+        if elapsed >= DAY_MS
+            && (used >= 100.0 || runs_out_ms.is_some())
+            && result.forecast.is_none_or(|f| runs_out_ms < f.runs_out_ms)
+        {
+            result.forecast = Some(Forecast {
+                window: name,
+                observed_ms: observed,
+                used_percent: used.min(100.0),
+                runs_out_ms,
+                resets_at_ms: reset,
+            });
         }
     }
     if until.is_none() {
@@ -232,6 +274,55 @@ mod tests {
             "resetsAt":time(reset).unwrap()
         }]}))
         .unwrap()
+    }
+
+    #[test]
+    fn owner_projection_uses_the_shop_pace_at_the_time_of_the_reading() {
+        let ms = |s| DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
+        let reset = ms("2027-01-06T01:39:00Z");
+        let observed = ms("2026-12-31T19:53:00Z");
+        let mut q = quota("1w", 65, reset);
+        q.queried_at = Some(observed);
+        let at = forecast(&q, observed + HOUR_MS)
+            .unwrap()
+            .runs_out_ms
+            .unwrap();
+        assert_eq!(limits(&q, false, observed).official["runsOutMs"], at);
+        assert!(at.abs_diff(ms("2027-01-01T18:40:00Z")) < 5 * 60_000);
+        assert!(reset - at > 4 * DAY_MS);
+    }
+
+    #[test]
+    fn only_the_owner_view_waits_a_full_day_and_ignores_short_or_model_windows() {
+        let young = quota("weekly", 65, NOW + 6 * DAY_MS + MINUTE_MS);
+        assert!(limits(&young, false, NOW).official["runsOutMs"].is_number());
+        assert!(forecast(&young, NOW + HOUR_MS).is_none());
+        let mut q = quota("weekly", 65, NOW + 6 * DAY_MS);
+        assert!(forecast(&q, NOW + 2 * HOUR_MS).is_some());
+        assert!(forecast(&q, NOW + 2 * HOUR_MS + 1).is_none());
+        q.tiers[0].resets_at = None;
+        assert!(forecast(&q, NOW).is_none());
+        for (label, reset) in [
+            ("1w", NOW - 1),
+            ("1w", NOW + 6 * DAY_MS + 1),
+            ("5h", NOW + HOUR_MS),
+        ] {
+            assert!(forecast(&quota(label, 100, reset), NOW).is_none());
+        }
+        let mut q = quota("30d", 100, NOW + 27 * DAY_MS);
+        let full = forecast(&q, NOW).unwrap();
+        assert_eq!((full.window, full.runs_out_ms), ("30_day", None));
+        q.tiers[0].model_family = Some("test".into());
+        assert!(forecast(&q, NOW).is_none());
+        q.tiers[0].model_family = None;
+        q.tiers[0].scope = Some("model_family".into());
+        assert!(forecast(&q, NOW).is_none());
+        q.tiers.extend(quota("1w", 65, NOW + 5 * DAY_MS).tiers);
+        q.tiers.extend(quota("5h", 100, NOW + HOUR_MS).tiers);
+        assert_eq!(forecast(&q, NOW).unwrap().window, "seven_day");
+        assert_eq!(limits(&q, false, NOW).official["state"], "full");
+        q.status = "error".into();
+        assert!(forecast(&q, NOW).is_none());
     }
 
     #[test]
