@@ -38,7 +38,11 @@ fn snapshot(c: &Connection, end: i64) -> LlmMetricsSnapshot {
     snapshot
 }
 
-async fn tick(store: &AlertStore, now: i64, snapshot: &LlmMetricsSnapshot) -> Vec<AlertTransition> {
+pub(super) async fn tick(
+    store: &AlertStore,
+    now: i64,
+    snapshot: &LlmMetricsSnapshot,
+) -> Vec<AlertTransition> {
     let conditions = build_alert_conditions(
         &host_sample(now, 0),
         Some(25.0),

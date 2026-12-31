@@ -64,7 +64,7 @@ import {
   ProcessPanel,
   StatusChip,
 } from "./metrics-cards";
-import { ClockOffsetChart, type ChartState, ResourceTrendChart } from "./metrics-charts";
+import { ClockOffsetChart, type ChartState, HeldRepliesNote, ResourceTrendChart } from "./metrics-charts";
 import { CountersTable, MetricEventsList, ModelSubstitutionPanel, SharePerformanceTable, TopConsumersTable } from "./metrics-tables";
 import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
 import { RefusalsTable } from "./refusals-table";
@@ -1048,7 +1048,9 @@ function LlmTab({
             { label: "P95", color: "#F59E0B", values: llmPts.map((point) => point.ttftSampleCount > 0 ? point.p95TtftMs : null) },
           ]}
           timestamps={llmPts.map((point) => point.timestamp)}
-        />
+        >
+          <HeldRepliesNote t={t} longReplies={llm?.longReplies} heldReplies={llm?.heldReplies} />
+        </ResourceTrendChart>
         <ResourceTrendChart
           range={series?.range}
           title={t("metrics.chart.tpsTrend")}

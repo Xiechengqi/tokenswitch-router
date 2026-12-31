@@ -235,9 +235,22 @@ pub(super) fn load_llm_snapshot(
          WHERE service_time>=?1 AND service_time<?2 AND attempt_group IS NOT NULL AND attempt_number>1
            AND NOT EXISTS (SELECT 1 FROM llm_request_metrics b WHERE b.attempt_group=a.attempt_group
                AND b.attempt_number>a.attempt_number)",[start,end],|r|Ok((r.get(0)?,r.get(1)?))).map_err(metrics_error)?;
+    // Independent reference for the new fields in the snapshot comparison.
+    let (long_replies, held_replies) = conn
+        .query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE 100*ttft_ms >= 95*latency_ms)
+         FROM llm_analytics WHERE service_time>=?1 AND service_time<?2 AND service_ok=1
+         AND ttft_ms>0 AND latency_ms>=5000 AND output_tokens>=150",
+            [start, end],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(metrics_error)?;
     Ok(LlmMetricsSnapshot {
         service: p.service,
         targets: None,
+        held: None,
+        long_replies,
+        held_replies,
         usage: p.usage,
         rpm: p.rpm,
         tpm: p.tpm,

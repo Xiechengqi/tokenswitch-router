@@ -11464,7 +11464,7 @@ async fn admin_metrics_llm_snapshot(
     let mut snapshot = state
         .metrics
         .store()
-        .llm_snapshot_at(range_secs, query.end)
+        .llm_snapshot_filtered(range_secs, query.end, query.share, query.model)
         .await?;
     snapshot.inflight = state.metrics.llm_inflight();
     Ok(Json(snapshot))

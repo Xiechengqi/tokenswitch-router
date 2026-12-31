@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::client_clock::KIND as CLIENT_ENTRY;
 use crate::entry_health::PEER_KIND;
 use crate::error::AppError;
+use crate::metrics::llm_held::{KIND as HELD, Recovery};
 
 use super::models::{
     ActiveIncidents, AlertCondition, AlertConditions, AlertDelivery, AlertDeliveryClaim,
@@ -380,7 +381,7 @@ impl AlertStore {
                 if current.is_none()
                     && matches!(
                         condition.kind.as_str(),
-                        "llm_target_failing" | "token_model_unavailable" | CLIENT_ENTRY
+                        "llm_target_failing" | HELD | "token_model_unavailable" | CLIENT_ENTRY
                     )
                 {
                     pending.push(condition);
@@ -411,6 +412,31 @@ impl AlertStore {
                 {
                     update_evaluation_tx(&tx, &incident, Some("unavailable"), None)?;
                     continue;
+                }
+                if incident.kind == HELD {
+                    let evidence = service.as_ref()
+                        .and_then(|s| s.snapshot.as_ref())
+                        .and_then(|s| s.held.as_ref())
+                        .and_then(|h| h.recovery(incident.entity_id.as_deref()?, incident.started_at, now));
+                    match evidence {
+                        Some(Recovery::Verifying) => {}
+                        Some(Recovery::Inactive) => {
+                            if let Some(t) = resolve_incident_tx(
+                                &tx, &incident, None, "No long replies for 24 hours",
+                                serde_json::json!({"reason":"no_long_replies","share":incident.entity_id}),
+                                now, &delivery_policy,
+                            )? {
+                                *occupied.get_mut(HELD).unwrap() -= 1;
+                                transitions.push(t);
+                            }
+                            continue;
+                        }
+                        state => {
+                            let note = if state.is_some() { "awaiting_traffic" } else { "unavailable" };
+                            update_evaluation_tx(&tx, &incident, Some(note), None)?;
+                            continue;
+                        }
+                    }
                 }
                 if incident.kind == "ssh_emfile"
                     && let Some(sample) = &service
@@ -450,10 +476,14 @@ impl AlertStore {
                             AppError::Internal(format!("downgrade pressure incident: {e}"))
                         })?;
                     }
-                    update_evaluation_tx(&tx, &incident, Some("recovering"), Some(duration / 60))?;
+                    let state = if incident.kind == HELD { "verifying_recovery" } else { "recovering" };
+                    update_evaluation_tx(&tx, &incident, Some(state), Some(duration / 60))?;
                     continue;
                 }
                 let mut details = serde_json::json!({ "reason": "condition_cleared" });
+                if incident.kind == HELD {
+                    details["share"] = serde_json::json!(incident.entity_id);
+                }
                 if let Some(recovered) = conditions.recovered_at.get(&incident.fingerprint)
                     && let Some(since) =
                         incident.trigger.as_ref().unwrap_or(&incident.details)["since"].as_i64()
@@ -1935,6 +1965,7 @@ fn open_ranked_tx(
         std::cmp::Reverse(
             c.details["failed"]
                 .as_u64()
+                .or_else(|| c.details["held"].as_u64())
                 .or_else(|| c.details["refused"].as_u64())
                 .or_else(|| c.details["failedSecs"].as_u64())
                 .unwrap_or(0),
