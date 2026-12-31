@@ -350,6 +350,10 @@ fn save_quote(
         )
     };
     let sold = content_notices::snapshot(c, &share)?;
+    let mut official_limits = limits::view(&share, ts).official;
+    if share.custom {
+        official_limits = Value::Null;
+    }
     let q = Quote {
         web_search_price_picos: if s.map_or(o.allow_web_search, |s| s.allow_web_search) {
             search::support(c, &o.share, Some(&share))?.price_picos
@@ -357,7 +361,7 @@ fn save_quote(
             None
         },
         maintenance: maintenance::view(c, &o.installation, ts, None, None)?,
-        official_limits: limits::view(&share, ts).official,
+        official_limits,
         id: id("sdq"),
         kind: if s.is_some() { "expand" } else { "base" },
         offer_id: o.id.clone(),
@@ -372,8 +376,10 @@ fn save_quote(
         expires_ms: ts + QUOTE_MS,
         funding: json!(funding(c, &buyer.id, amount, ts)?),
         seller_record: record::one(c, &o.seller, ts)?,
-        service: json!({"providerIdentity":share.identity,"subscriptionLevel":sold.level,
-            "fixedModel":share.capability.as_ref().and_then(views::fixed_model)}),
+        // Laid over the shop item, so an ordinary source says so.
+        service: json!({"providerIdentity":share.identity(),"subscriptionLevel":share.level(),
+            "fixedModel":share.capability.as_ref().and_then(views::fixed_model),
+            "source":source::view(&share)}),
     };
     // Unused quotes are worthless after they expire.
     c.execute(

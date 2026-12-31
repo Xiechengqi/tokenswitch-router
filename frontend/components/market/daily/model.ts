@@ -2,9 +2,10 @@
  * price moves with the finger. The server prices every order again. */
 import { resourceRateInput } from "../../../lib/resource-prices";
 import { actual, honest, type Burn } from "../actual-price";
+import { modelName } from "../token/model-groups";
 import type { Feedback } from "../claims";
 import type { MessageKey, MessageValues } from "@/lib/i18n";
-import type { PublicProviderIdentity } from "@/lib/types";
+import type { CustomSource, PublicProviderIdentity } from "@/lib/types";
 import type { SellerContact } from "@/lib/seller-contact";
 
 export const DAY = 86_400_000;
@@ -82,6 +83,8 @@ export type Offered = {
   models: string[];
   /** The one model answering everything when the Share fixes it, else null. */
   fixedModel: string | null;
+  /** Set when the seller typed the address themselves. */
+  source?: CustomSource | null;
 };
 export type DailyAccess =
   | { status: "apply" | "denied" }
@@ -126,7 +129,7 @@ export type Quote = {
   webSearchPricePicos?: string | null;
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   sellerRecord?: SellerRecord;
-  service?: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "fixedModel">;
+  service?: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "fixedModel" | "source">;
   id: string;
   dailyUsd: number;
   totalDailyUsd: number;
@@ -710,8 +713,9 @@ export function cheapest(items: Item[]) {
   return pool.filter((item) => actualRate(item) === low);
 }
 
+/** Whoever bought an official source is not sent to one nobody can confirm. */
 const others = (items: Item[], from: Subscription) =>
-  items.filter((item) => item.whole === from.whole && item.appType === from.appType && item.id !== from.offerId && !item.own && !item.subscriptionId);
+  items.filter((item) => (!item.source?.custom || from.source?.custom) && item.whole === from.whole && item.appType === from.appType && item.id !== from.offerId && !item.own && !item.subscriptionId);
 /** The closest amount somebody else can offer when nobody has the wanted one. */
 export const nearestReplacement = (items: Item[], from: Subscription, wanted: number) =>
   nearest(others(items, from).flatMap((item) => choices(item).filter((daily) => refusal(item, daily) === null)), wanted);
@@ -763,8 +767,13 @@ export function selectedFamily(choice: { value: string; pinned: boolean }, liste
 }
 
 /** `claude_max_20x` and `Claude Max 20x` are the same plan. A bare `plus`
- * needs the product's name in front. */
-export function planName(offered: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "providerType">) {
+ * needs the product's name in front. What a seller typed is never the name. */
+export function planName(
+  offered: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "providerType"> & Partial<Pick<Offered, "source" | "fixedModel">>,
+  w: Words,
+) {
+  if (offered.source?.custom)
+    return [w("自定义来源", "Custom source"), offered.fixedModel && modelName(offered.fixedModel)].filter(Boolean).join(" · ");
   const level = offered.subscriptionLevel?.trim();
   if (!level) {
     const named = offered.providerIdentity;

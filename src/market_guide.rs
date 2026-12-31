@@ -503,6 +503,19 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_source_sets_the_overall_floor_but_no_family_floor() {
+        let tier = share_tier(&share_catalog(
+            true,
+            vec![
+                share_item("openai", 3_000, true, None, false),
+                share_item("custom", 900, true, None, false),
+            ],
+        ));
+        assert_eq!(tier.lowest.unwrap().cents, 900);
+        assert_eq!(tier.families["openai"].unwrap().cents, 3_000);
+    }
+
+    #[test]
     fn share_guide_collects_all_four_daily_tiers() {
         let catalogs = BTreeMap::from([
             (

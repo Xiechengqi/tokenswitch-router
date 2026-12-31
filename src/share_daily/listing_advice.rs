@@ -60,13 +60,13 @@ fn inventory(c: &Connection, ts: i64) -> Result<Vec<Listing>> {
             Err(AppError::Coded { .. }) => continue,
             Err(e) => return Err(e),
         };
-        let family = match share.identity.category.as_str() {
-            "unknown" => o.provider_type.clone(),
-            _ => share.identity.category,
+        let family = match share.identity().category {
+            unknown if unknown == "unknown" => o.provider_type.clone(),
+            category => category,
         };
         items.push(Listing {
             family,
-            level: share.capability.and_then(|a| a.subscription_level),
+            level: share.level().map(str::to_owned),
             uptime: outage::uptime(c, &o.share, o.created, ts)?,
             burn: burns.get(&o.seller, &o.share, ""),
             min,

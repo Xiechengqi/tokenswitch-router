@@ -22,7 +22,7 @@ export function ConnectDialog({ s, close, changed }: { s: Subscription; close: (
   const unified = picked ?? (routing.data ? unifiedByDefault(s, routing.data) : s.kind === "trial" || routing.error ? false : undefined);
   if (!s.shareName) return null;
   return (
-    <Dialog title={w("接入工具", "Connect a tool")} subtitle={`${planName(s)} · ${s.shareName}`} close={close}>
+    <Dialog title={w("接入工具", "Connect a tool")} subtitle={`${planName(s, w)} · ${s.shareName}`} close={close}>
       <div role="group" aria-label={w("接入工具", "Connect a tool")} className="flex min-w-0 flex-wrap gap-1">
         {[true, false].map(on => (
           <button key={String(on)} type="button" aria-pressed={unified === on} className={choice + (unified === on ? chosen : other)} onClick={() => pick(on)}>

@@ -2,6 +2,7 @@
 //! per-Share control queue and the rules for a usable Share. The two products
 //! share a sequence, never a subscription.
 use super::*;
+use crate::provider_presentation::{self, PublicProviderIdentity};
 
 pub(crate) fn enqueue_tx(
     conn: &Connection,
@@ -481,8 +482,69 @@ pub(crate) struct DailyShare {
     pub quota_blocked: bool,
     pub authentication_failed: bool,
     pub tokens_exhausted: bool,
+    /// As the Client reports it, only to compare with what was sold. Pages
+    /// show `identity()`, which does not take a self-entered source's word.
+    pub reported: PublicProviderIdentity,
+    /// A self-entered source: neither its plan nor its limits can be confirmed.
+    pub custom: bool,
+    /// The same by the profile calls run on. None when it was not reported.
+    pub custom_profile: Option<bool>,
+    /// What the seller calls a self-entered source.
+    pub custom_name: Option<String>,
+}
+
+impl DailyShare {
     /// Brand and logo as any visitor may see them.
-    pub identity: crate::provider_presentation::PublicProviderIdentity,
+    pub(crate) fn identity(&self) -> PublicProviderIdentity {
+        if self.custom {
+            provider_presentation::custom_source()
+        } else {
+            self.reported.clone()
+        }
+    }
+
+    /// The plan buyers may rely on.
+    pub(crate) fn level(&self) -> Option<&str> {
+        self.capability
+            .as_ref()
+            .filter(|_| !self.custom)?
+            .subscription_level
+            .as_deref()
+    }
+}
+
+/// The seller's own words, short and on one line. An address is not a name.
+fn custom_name(metadata: &AppMetadata, reported: &PublicProviderIdentity) -> Option<String> {
+    reported.family_id.as_ref()?;
+    let name: String = reported
+        .display_name
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !hidden(*c))
+        .collect();
+    let name = name.split(' ').filter(|word| !word.is_empty());
+    let name: String = name
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(40)
+        .collect();
+    let text = name.to_lowercase();
+    let providers = &metadata.providers;
+    let address = text.contains("://")
+        || (providers.claude.iter())
+            .chain(&providers.codex)
+            .chain(&providers.gemini)
+            .filter_map(|p| url::Url::parse(p.api_url.as_deref()?).ok())
+            .filter_map(|url| url.host_str().map(str::to_lowercase))
+            .any(|host| text.contains(&host));
+    (!address && !name.is_empty()).then(|| name.trim_end().to_owned())
+}
+
+/// Control characters, and the marks that reorder or hide the text around them.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<DailyShare>, AppError> {
@@ -492,7 +554,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
                     capability_policy_json IS NOT NULL OR COALESCE(share_access_policy_version, 0) >= ?2,
                     COALESCE(user_grants_json, '{}'), COALESCE(bindings_json, '{}'),
                     app_runtimes_json, app_providers_json, token_limit>=0 AND tokens_used>=token_limit,
-                    subdomain, expires_at
+                    subdomain, expires_at, market_source_json
              FROM shares WHERE share_id = ?1",
             params![share_id, crate::models::GRANT_CAPABILITY_CONTRACT_VERSION],
             |row| {
@@ -509,6 +571,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
                     row.get::<_, bool>(9)?,
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, String>(11)?,
+                    row.get::<_, Option<String>>(12)?,
                 ))
             },
         )
@@ -527,6 +590,7 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         tokens_exhausted,
         name,
         expires_at,
+        source,
     )) = row
     else {
         return Ok(None);
@@ -537,6 +601,10 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
     let capability = app_capabilities(&metadata, &app, false)
         .into_iter()
         .find(|capability| capability.app == app);
+    let source = source.and_then(|raw| serde_json::from_str(&raw).ok());
+    let custom =
+        provider_presentation::is_custom(&metadata.bindings, &metadata.providers, source.as_ref());
+    let reported = metadata.public_identity();
     Ok(Some(DailyShare {
         installation,
         owner_email: owner_email.trim().to_ascii_lowercase(),
@@ -554,7 +622,14 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         quota_blocked,
         authentication_failed,
         tokens_exhausted,
-        identity: metadata.public_identity(),
+        custom,
+        custom_profile: provider_presentation::custom_profile(source.as_ref()),
+        custom_name: if custom {
+            custom_name(&metadata, &reported)
+        } else {
+            None
+        },
+        reported,
     }))
 }
 

@@ -2,6 +2,7 @@
 import { ApiError } from "@/lib/api";
 import { modelName } from "@/components/market/token/model-groups";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
+import type { CustomSource } from "@/lib/types";
 import { interpolate, type AppLocale, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib/market-wallet-money";
 import outage from "@/lib/share-daily-outage.json";
@@ -16,6 +17,17 @@ export function routerPerformance(speed: Offer["speed"], w: Words) {
   const rate = speed.successMilli / 10;
   return w(`Router 统计：近 7 天 ${speed.samples} 次请求，成功 ${rate}%`,
     `Router recorded ${speed.samples} requests in the last 7 days with ${rate}% success.`);
+}
+
+/** Replaces the general privacy notice, which it contains. */
+export function customSourceNotice(source: CustomSource, privacy: string, now: number, day: (ms: number) => string, w: Words, trialUsd?: number) {
+  const until = source.verification?.expiresMs ?? 0;
+  if (until > now)
+    return w(`卖家自己填的接口地址，站长已核验（到 ${day(until)}）。`, `The seller entered this API address. The site owner has checked it (until ${day(until)}). `) + privacy;
+  return w(
+    "卖家自己填的接口地址，不是官方账号直连，本站无法确认背后是哪家。请求会经过卖家的设备，不要发送密码、密钥或保密资料。",
+    "The seller entered this API address. It is not an official account, and this site cannot tell who is behind it. Requests pass through the seller’s device. Do not send passwords, keys or confidential information.",
+  ) + (trialUsd ? w(`建议先试用 $${trialUsd}。`, ` Try it with $${trialUsd} first.`) : "");
 }
 
 export function ownLimitText(n: number | undefined, personal: boolean, w: Words) {

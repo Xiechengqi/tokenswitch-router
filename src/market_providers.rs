@@ -8,6 +8,7 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::ServerState;
@@ -717,10 +718,13 @@ async fn get_market_provider(
     .ok_or_else(provider_not_found)?;
     let ts = Utc::now().timestamp_millis();
     let ready = state.store.token_market_readiness.snapshot(ts);
-    let detail = live_supply(&conn, Some(&id), ts, ready.as_deref())?
-        .remove(&id)
-        .ok_or_else(provider_not_found)?
-        .detail(&conn, provider, ts)?;
+    let mut detail = json!(
+        live_supply(&conn, Some(&id), ts, ready.as_deref())?
+            .remove(&id)
+            .ok_or_else(provider_not_found)?
+            .detail(&conn, provider, ts)?
+    );
+    crate::share_daily::source::attach(&conn, &state.store.market_email, &mut detail, ts)?;
     drop(conn);
     public_json(&headers, &detail)
 }

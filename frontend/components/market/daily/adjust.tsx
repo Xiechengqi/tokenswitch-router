@@ -46,7 +46,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   if (pay.topup && quote)
     return (
       <Dialog title={title} close={close} footer={<Button variant="outline" className="min-h-11 px-5" onPress={pay.closeTopup}>{w("返回", "Back")}</Button>}>
-        <TopUp quote={quote} purpose={w(`这次扩容还差 ${charge(pay.short)}`, `Growing is ${charge(pay.short)} short`)} returnPath={returnPath} errandLabel={w(`${planName(s)} 扩容`, `More quota on ${planName(s)}`)} onFunded={pay.funded} />
+        <TopUp quote={quote} purpose={w(`这次扩容还差 ${charge(pay.short)}`, `Growing is ${charge(pay.short)} short`)} returnPath={returnPath} errandLabel={w(`${planName(s, w)} 扩容`, `More quota on ${planName(s, w)}`)} onFunded={pay.funded} />
       </Dialog>
     );
 
@@ -86,7 +86,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   return (
     <Dialog
       title={title}
-      subtitle={`${planName({ ...s, ...quote?.service })} · ${s.shareName ?? ""}`}
+      subtitle={`${planName({ ...s, ...quote?.service }, w)} · ${s.shareName ?? ""}`}
       close={close}
       footer={
         <>

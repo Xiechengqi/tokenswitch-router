@@ -13,6 +13,10 @@ pub(super) struct Sold {
     pub level: Option<String>,
     /// Empty means the buyer chooses. None means the Client did not say.
     pub model: Option<String>,
+    /// Whether calls run on an address the seller typed in. None when the
+    /// Client did not say, or for a period sold before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<bool>,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,9 +60,13 @@ fn compare(kind: Kind, sold: &Sold, live: &Sold, removed: &[String]) -> Evidence
                 && a != b
             {
                 Changed(a.clone(), b.clone())
-            } else if sold.relay == Some(false) && live.relay == Some(true) {
+            } else if (sold.relay == Some(false) && live.relay == Some(true))
+                || (sold.custom == Some(false) && live.custom == Some(true))
+            {
                 Changed("official".into(), "relay".into())
-            } else if live.category.is_none() || (sold.relay == Some(false) && live.relay.is_none())
+            } else if live.category.is_none()
+                || (sold.relay == Some(false) && live.relay.is_none())
+                || (sold.custom == Some(false) && live.custom.is_none())
             {
                 Unknown
             } else {

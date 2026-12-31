@@ -586,6 +586,8 @@ export type ShareAvailability = {
 };
 
 export type MarketVerification = { models:string[]; explanation:string; expiresMs:number };
+/** A seller's self-entered address behind a daily product. `name` is what they typed. */
+export type CustomSource = { custom: true; name: string | null; verification: MarketVerification | null };
 export type ShareView = {
   gatewayCooldowns?: ModelRouteCooldown[];
   marketVerification?: MarketVerification;
@@ -3476,6 +3478,7 @@ export type MarketProviderDailySupply = {
   id: string;
   shareName: string;
   providerIdentity: PublicProviderIdentity | null;
+  source?: CustomSource | null;
   availableDailyUsd: number;
   totalDailyUsd: number;
   minDailyUsd: number;

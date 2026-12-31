@@ -41,10 +41,12 @@ fn model_key(c: &Connection, raw: &str) -> Result<String> {
     Ok(undated(&raw).to_owned())
 }
 
+/// What the Client reports, not what pages make of it: new wording on a page
+/// must never look like a change of the service somebody bought.
 pub(super) fn snapshot(c: &Connection, share: &DailyShare) -> Result<Sold> {
     let cap = share.capability.as_ref();
-    let family = share.identity.family_id.as_deref();
-    let category = family.map(|_| share.identity.category.clone());
+    let family = share.reported.family_id.as_deref();
+    let category = family.map(|_| share.reported.category.clone());
     // A key or a custom URL alone says nothing about who runs it.
     let relay = match (family, cap.and_then(|v| v.provider_type.as_deref())) {
         (Some("family.openrouter"), _) | (_, Some("openrouter" | "third_party_relay")) => {
@@ -70,6 +72,7 @@ pub(super) fn snapshot(c: &Connection, share: &DailyShare) -> Result<Sold> {
         plan,
         level,
         model,
+        custom: share.custom_profile,
     })
 }
 
@@ -199,6 +202,21 @@ fn active(c: &Connection, share: &str, ts: i64) -> Result<Vec<Sub>> {
     )
 }
 
+/// A period sold before this was recorded takes what runs now as what was
+/// bought. Only a change after that is one.
+fn remember_profile(c: &Connection, s: &Sub, live: &Sold) -> Result<()> {
+    let (Some(raw), Some(custom)) = (&s.sold, live.custom) else {
+        return Ok(());
+    };
+    if decode::<Sold>(raw)?.custom.is_none() {
+        c.execute(
+            "UPDATE share_daily_subscriptions SET sold_json=json_set(sold_json,'$.custom',json(?2)) WHERE id=?1",
+            params![s.id, json!(custom).to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn scan(c: &Connection, share: &str, ts: i64) -> Result<()> {
     let live = live(c, share, ts)?;
     let mut warnings = vec![];
@@ -209,6 +227,9 @@ pub(super) fn scan(c: &Connection, share: &str, ts: i64) -> Result<()> {
                     params![s.id,json!(live.sold).to_string(),json!(State::legacy(ts)).to_string()])?;
             }
             continue;
+        }
+        if let Some(live) = &live {
+            remember_profile(c, &s, &live.sold)?;
         }
         let old = stored(&s)?;
         let mut state = old.clone();

@@ -3,7 +3,6 @@ import { LimitLine } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 import { BurnNote, UsageTrend } from "../usage-comparison";
 
-import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Check, Loader2 } from "lucide-react";
@@ -22,6 +21,7 @@ import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
 import { Block, choice, chosen, other, daily, discountText, Facts, FixedModel, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
+import { SellerNotice } from "./custom-source";
 import { endReason, explain } from "./messages";
 import { searchTerms, charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Term, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
 import { ConnectDialog } from "./connect-dialog";
@@ -132,7 +132,7 @@ export function TermPicker({ value, onChange, dailyUsd, rate, next }: {
   );
 }
 
-export function Buy({ item, wanted, initialStart, initialDays, close, done }: { item: Item; wanted: number; initialDays?: Term; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
+export function Buy({ item, trialUsd, wanted, initialStart, initialDays, close, done }: { item: Item; trialUsd?: number; wanted: number; initialDays?: Term; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
   const { t } = useLocaleText();
   const w = useWords();
   const clock = useClock();
@@ -161,7 +161,7 @@ export function Buy({ item, wanted, initialStart, initialDays, close, done }: { 
   const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli, days);
   const rate = quote?.rateMilli ?? item.rateMilli;
   const offered = { ...item, ...quote?.service };
-  const name = planName(offered);
+  const name = planName(offered, w);
   const title = item.whole ? w(`整租 ${name}`, `Rent the whole ${name}`) : w(`购买 ${name}`, `Buy ${name}`);
   const { session } = useAuth();
   const offerPath = `/share-market/?view=catalog&buy=${encodeURIComponent(item.id)}&`;
@@ -220,7 +220,7 @@ export function Buy({ item, wanted, initialStart, initialDays, close, done }: { 
       <LimitLine source={quote ?? item} context={item.whole ? "whole" : "daily"} />
       <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} />
       <p className={sub}>{searchTerms(quote ? quote.webSearchPricePicos : item.webSearchPricePicos, item.whole, w)}</p>
-      {!item.own && <SellerRequestNotice />}
+      {!item.own && <SellerNotice source={offered.source} trialUsd={trialUsd} />}
       {item.whole ? (
         <div className="grid gap-1">
           <p className={label}>{w("整个 Share 归你，不设每日额度", "The whole Share, without a daily quota")}</p>
@@ -367,7 +367,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
   const amount = "$" + policy.trialUsdMicros / 1_000_000;
   return (
     <Dialog
-      title={w(`试用 ${planName(item)}`, `Try ${planName(item)}`)}
+      title={w(`试用 ${planName(item, w)}`, `Try ${planName(item, w)}`)}
       subtitle={item.shareName}
       close={close}
       footer={
@@ -389,7 +389,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
       <MaintenanceLine plan={item.maintenance} shop />
       <LimitLine source={item} context="trial" />
       <SellerHistory record={item.sellerRecord} />
-      {!item.own && <SellerRequestNotice />}
+      {!item.own && <SellerNotice source={item.source} />}
       <p className={sub}>{searchTerms(item.webSearchPricePicos, item.whole, w)}</p>
       <p className="leading-6 text-slate-700">{w(`给你 ${amount} 额度，${policy.trialHours} 小时内有效，不收费。`, `${amount} of quota for ${policy.trialHours} hours, free of charge.`)}</p>
       <FixedModel model={item.fixedModel} />

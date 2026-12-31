@@ -284,7 +284,7 @@ test("first token sort puts missing timings last without affecting the default o
 test("plans read the same however a provider spells them", () => {
   const identity = { schemaVersion: 1, category: "openai", displayName: "ChatGPT OAuth", catalogVersion: "1" } as const;
   const name = (subscriptionLevel: string | null, providerIdentity: Item["providerIdentity"] = identity) =>
-    planName({ subscriptionLevel, providerIdentity, providerType: "codex_oauth" });
+    planName({ subscriptionLevel, providerIdentity, providerType: "codex_oauth" }, (zh) => zh);
   assert.equal(name("ChatGPT Pro 20x"), "ChatGPT Pro 20x");
   assert.equal(name("claude_max_20x"), "Claude Max 20x");
   assert.equal(name("plus"), "ChatGPT Plus");
@@ -292,6 +292,21 @@ test("plans read the same however a provider spells them", () => {
   assert.equal(name("SuperGrok Heavy", { ...identity, category: "xai" }), "SuperGrok Heavy");
   assert.equal(name(null), "ChatGPT OAuth");
   assert.equal(name(null, null), "codex_oauth");
+});
+
+test("a custom source is named as one, never by what the seller typed", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  const identity = { schemaVersion: 1, category: "custom", displayName: "Newbie Pro", catalogVersion: "1" } as const;
+  const offered = { providerIdentity: identity, subscriptionLevel: "ChatGPT Pro", providerType: "codex", fixedModel: null };
+  const source = { custom: true, name: "Newbie", verification: null } as const;
+  assert.equal(planName({ ...offered, source }, zh), "自定义来源");
+  assert.equal(planName({ ...offered, source }, en), "Custom source");
+  assert.equal(planName({ ...offered, source, fixedModel: "gpt-6.1-terra" }, zh), "自定义来源 · GPT-6.1 Terra");
+  assert.equal(planName({ ...offered, source, fixedModel: "gpt-6.1-terra" }, en), "Custom source · GPT-6.1 Terra");
+  // An older Router says nothing about the source.
+  assert.equal(planName(offered, zh), "ChatGPT Pro");
+  assert.equal(planName({ ...offered, source: null, subscriptionLevel: null }, zh), "Newbie Pro");
 });
 
 test("time and concurrency", () => {
@@ -323,6 +338,15 @@ test("daily downtime starts with the earliest applied lot covering that day", ()
   assert.equal(downOn(outages, [base, { ...renewal, appliedMs: null }], 1, now), 0);
   assert.equal(downOn(outages, [base, renewal], 1, now), 2.5 * HOUR);
   assert.equal(downOn(outages, [expansion, renewal], 1, now), 2.5 * HOUR);
+});
+
+test("an official subscription is not sent to a custom source", () => {
+  const source = { custom: true, name: null, verification: null } as const;
+  const from = { offerId: "a", appType: "codex", providerType: "codex_oauth", providerIdentity: null, whole: false } as Subscription;
+  const items = [item({ id: "custom", rateMilli: 10, source }), item({ id: "official", rateMilli: 90 })];
+  assert.deepEqual(replacements(items, from, 30).map((o) => o.id), ["official"]);
+  assert.equal(nearestReplacement([items[0]], from, 30), undefined);
+  assert.deepEqual(replacements(items, { ...from, source }, 30).map((o) => o.id).sort(), ["custom", "official"]);
 });
 
 test("a replacement works with the same agent and is the same product if possible", () => {

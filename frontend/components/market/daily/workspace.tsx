@@ -288,7 +288,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           {legacy("/share-market/?view=audit", w("旧车位的审计记录在原来的页面。", "The audit trail of seats is on the old page."))}
         </>
       )}
-      {buying ? <LazyBuy key={buying.id} item={buying} wanted={wanted} initialStart={buyStart} initialDays={buyDays} close={closeBuy} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
+      {buying ? <LazyBuy key={buying.id} item={buying} trialUsd={buying.trial && catalog.data ? catalog.data.policy.trialUsdMicros / 1_000_000 : undefined} wanted={wanted} initialStart={buyStart} initialDays={buyDays} close={closeBuy} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
       {trying && catalog.data ? <LazyTrial item={trying} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
     </main>
     </DailyBuyer.Provider>

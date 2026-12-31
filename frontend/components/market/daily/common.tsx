@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Check, Minus, Plus } from "lucide-react";
+import { VerificationBadge } from "@/components/common/market-verification";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useWords } from "@/components/market/token/common";
@@ -179,6 +180,7 @@ export function Discount({ rate, burn }: { rate: number; burn?: Burn }) {
 }
 
 export function Who({ offered, tag, children }: { offered: Offered; tag?: React.ReactNode; children?: React.ReactNode }) {
+  const w = useWords();
   return (
     <div className="flex min-w-0 items-center gap-3">
       <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white">
@@ -186,7 +188,8 @@ export function Who({ offered, tag, children }: { offered: Offered; tag?: React.
       </span>
       <div className="min-w-0">
         <p className="flex min-w-0 flex-wrap items-center gap-x-2">
-          <strong className="min-w-0 truncate text-sm font-semibold text-slate-900">{planName(offered)}</strong>
+          <strong className="min-w-0 truncate text-sm font-semibold text-slate-900">{planName(offered, w)}</strong>
+          <VerificationBadge value={offered.source?.verification} />
           {tag}
         </p>
         <div className={cn(sub, children ? "[overflow-wrap:anywhere]" : "truncate")}>{children ?? offered.shareName}</div>

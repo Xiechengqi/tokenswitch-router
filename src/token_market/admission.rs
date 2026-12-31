@@ -206,10 +206,44 @@ pub(crate) fn badges(c: &Connection, market: &str, ts: i64) -> Result<HashMap<St
         ))
     })? {
         let (id, models, text, end) = item?;
-        result.insert(
-            id,
-            json!({"models":decode::<Vec<String>>(&models)?,"explanation":text,"expiresMs":end}),
-        );
+        result.insert(id, badge(&models, &text, end)?);
+    }
+    Ok(result)
+}
+
+/// What anyone may read of a check: no note, no reviewer.
+fn badge(models: &str, text: &str, end: i64) -> Result<Value> {
+    Ok(json!({"models":decode::<Vec<String>>(models)?,"explanation":text,"expiresMs":end}))
+}
+
+/// `badges` for one page. A key is a Share or a daily offer on it, the answer
+/// names it by its place in the page.
+pub(crate) fn badges_for(
+    c: &Connection,
+    market: &str,
+    keys: &[String],
+    ts: i64,
+) -> Result<Vec<(usize, Value)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = c.prepare(
+        "SELECT page.key,v.models,v.explanation,v.expires_ms FROM json_each(?3) page
+         LEFT JOIN share_daily_offers o ON o.id=page.value
+         JOIN token_market_verifications v ON v.share_id=COALESCE(o.share_id,page.value)
+         WHERE v.retired_ms IS NULL AND v.expires_ms>?1 AND v.market=?2",
+    )?;
+    let mut result = Vec::new();
+    for item in stmt.query_map(params![ts, market, json!(keys).to_string()], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })? {
+        let (index, models, text, end) = item?;
+        result.push((index as usize, badge(&models, &text, end)?));
     }
     Ok(result)
 }

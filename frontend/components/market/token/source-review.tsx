@@ -9,6 +9,9 @@ import { renewalPrompt, shortDay } from "./supply-state";
 
 const REASONS = ["verification_required", "verification_expired", "verification_revoked"];
 
+/** Whether this row has anything to ask, show or withdraw. */
+export const reviewable = (w: ReturnType<typeof useWords>, s: Supply) => !!renewalPrompt(w, s) || REASONS.includes(s.reason);
+
 export function SourceReview({ s, suggestions, done }: { s: Supply; suggestions: string[]; done: () => void }) {
   const w = useWords();
   const [asking, setAsking] = React.useState(false);
