@@ -8,6 +8,8 @@ export type Candidate = {
   ppm?: number | null;
   state: "chosen" | "ready" | "busy" | "cooldown" | "price" | "tried" | "blocked" | "seller" | "excluded" | "reach";
   reason?: string | null;
+  /** What `reason` comes from, such as a limit reported by the upstream. */
+  detail?: string | null;
   until?: number | null;
   active: number;
   modelActive: number;
@@ -62,7 +64,6 @@ export type Flow = {
   active: number;
   firstMs: number | null;
 };
-export type SupplyRow = { model: string; api: Api; shares: Candidate[] };
 export type Overview = {
   stats: {
     orders: number;
@@ -75,9 +76,6 @@ export type Overview = {
   };
   flows: Flow[];
   refused: Record<string, number>;
-  supply: SupplyRow[];
-  /** Models on sale that no Share is listed for. */
-  unlisted: string[];
   names: Names;
   nowMs: number;
 };
@@ -299,26 +297,6 @@ export function throughNode(layout: { nodes: FlowNode[]; links: FlowLink[] }, at
   walk("from", "to");
   walk("to", "from");
   return { nodes, links };
-}
-
-export type Supplied = { model: string; ready: number; groups: { apis: Api[]; shares: Candidate[] }[] };
-/** One entry per model. APIs with the same Shares in the same state share a list. */
-export function supplyByModel(supply: SupplyRow[]): Supplied[] {
-  const models = new Map<string, Supplied>();
-  for (const { model, api, shares } of supply) {
-    const entry = models.get(model) ?? { model, ready: 0, groups: [] };
-    models.set(model, entry);
-    const signature = (list: Candidate[]) => JSON.stringify(list.map((s) => [s.share, s.state, s.reason]));
-    const same = entry.groups.find((g) => signature(g.shares) === signature(shares));
-    if (same) same.apis.push(api);
-    else entry.groups.push({ apis: [api], shares });
-  }
-  for (const m of models.values())
-    m.ready = new Set(m.groups.flatMap((g) => g.shares.filter((s) => s.state === "ready").map((s) => s.share))).size;
-  // A model nobody can serve right now comes first.
-  return [...models.values()].sort(
-    (a, b) => Number(a.ready > 0) - Number(b.ready > 0) || a.model.localeCompare(b.model),
-  );
 }
 
 export type Move = { atMs: number; from: string; to: string; why: string };

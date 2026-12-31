@@ -1308,6 +1308,29 @@ async fn request_success_overrides_a_failed_probe_and_keeps_the_failure_as_histo
 }
 
 #[tokio::test]
+async fn only_the_newest_finished_check_tells_whether_an_epoch_met_a_limit() {
+    let f = Fixture::new().await;
+    let limited = |epoch: String| {
+        let store = f.store.clone();
+        async move {
+            store
+                .share_model_probe_was_limited("health-share", &epoch)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(!limited(f.epoch.clone()).await);
+    f.push(0, "failed").await;
+    assert!(limited(f.epoch.clone()).await);
+    assert!(!limited("another-epoch".into()).await);
+    // A check that is still running does not hide the last answer.
+    f.claim(1).await;
+    assert!(limited(f.epoch.clone()).await);
+    f.push(2, "success").await;
+    assert!(!limited(f.epoch.clone()).await);
+}
+
+#[tokio::test]
 async fn a_late_probe_result_is_kept_as_history_without_reopening_the_slot() {
     let f = Fixture::new().await;
     f.push(0, "success").await;

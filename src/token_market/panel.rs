@@ -17,7 +17,6 @@ use axum::{
     http::HeaderMap,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use supply::Snapshot;
 
 const PAGE: usize = 50;
 /// No sign of life for this long is worth a look, even for slow reasoning.
@@ -68,7 +67,7 @@ fn rows(c: &Connection, sql: &str, values: impl crate::db::Params) -> Result<Vec
 }
 
 /// Share subdomains and buyer emails. Only the owner gets here.
-fn names(c: &Connection, ids: BTreeSet<&str>) -> Result<BTreeMap<String, String>> {
+pub(super) fn names(c: &Connection, ids: BTreeSet<&str>) -> Result<BTreeMap<String, String>> {
     Ok(c.prepare(
         "SELECT share_id,subdomain FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))
          UNION ALL SELECT id,email_normalized FROM users WHERE id IN (SELECT value FROM json_each(?1))
@@ -271,47 +270,13 @@ pub(super) async fn overview(
     let ts = now();
     let from = q.from(ts)?;
     let refused = state.metrics.store().refused_route_counts(from).await?;
-    let network = Snapshot::new(&state).await;
     let c = state.store.conn.lock().await;
     let (mut stats, flows) = traffic(&c, from)?;
     stats["refused"] = json!(refused.values().sum::<i64>());
-    let items = crate::store::matching_shares(&c, None, Some(&state.store.market_email))?;
-    let mut supply = Vec::new();
-    let mut unlisted = BTreeSet::new();
-    for p in supply::products(&c)?
-        .iter()
-        .filter(|p| p.enabled)
-        .flat_map(|p| p.variants())
-    {
-        let view = supply::evaluate(
-            &c,
-            &state.store,
-            &network,
-            &items,
-            &p,
-            ts,
-            supply::View::Dispatch,
-        )?;
-        let mut shares = scheduler::survey(&c, &view.offers, &p.model, ts)?;
-        shares.extend(view.excluded);
-        if shares.is_empty() {
-            unlisted.insert(p.model);
-        } else {
-            supply.push(json!({"model":p.model,"api":p.api,"shares":shares}));
-        }
-    }
-    // Listed for one API is listed.
-    unlisted.retain(|model| supply.iter().all(|v| v["model"] != model.as_str()));
-    let mut ids = BTreeSet::new();
-    ids.extend(flows.iter().filter_map(|v| v["shareId"].as_str()));
-    for v in &supply {
-        for x in v["shares"].as_array().into_iter().flatten() {
-            ids.extend(x["share"].as_str());
-        }
-    }
+    let ids = flows.iter().filter_map(|v| v["shareId"].as_str()).collect();
     let names = names(&c, ids)?;
     Ok(Json(
-        json!({"stats":stats,"flows":flows,"refused":refused,"supply":supply,"unlisted":unlisted,"names":names,"nowMs":ts}),
+        json!({"stats":stats,"flows":flows,"refused":refused,"names":names,"nowMs":ts}),
     ))
 }
 

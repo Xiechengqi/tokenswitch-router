@@ -64,7 +64,7 @@ export function SuggestDialog({
             <ul className={"flex flex-wrap gap-x-4 " + muted}>
               {Object.entries(data.skipped).map(([reason, n]) => (
                 <li key={reason}>
-                  {reason === "free_share" ? w("公开免费或仅自用", "Free or personal only")
+                  {reason === "free_share" ? w("公开免费", "Free to use")
                     : reason === "inactive" ? w("未启用或已到期", "Inactive or expired")
                     : reason === "no_token_receipt" ? w("上游不返回用量", "No upstream usage")
                     : supplyState(w, reason).label} · {n}

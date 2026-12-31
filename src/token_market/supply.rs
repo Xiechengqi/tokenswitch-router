@@ -195,41 +195,37 @@ fn cycle_end(tiers: &[crate::models::ShareUpstreamQuotaTier], now: i64) -> Optio
         .map(|(_, _, reset)| reset)
 }
 
-/// Only a fresh, successful, explicit observation can remove a model.
-/// Usage percentages in the Client descriptor are in the range 0..=100.
-fn quota_pause(q: &crate::models::ShareUpstreamQuota, model: &str, now: i64) -> Option<i64> {
-    if q.status != "ok"
-        || !q
-            .queried_at
-            .is_some_and(|at| (now - 900_000..=now).contains(&at))
-    {
+/// The limit the Client reports for the whole account, and when it ends.
+/// Usage percentages never count: a full quota package proves nothing about
+/// whether the account answers, the health check does.
+struct AccountLimit {
+    kind: &'static str,
+    until: Option<i64>,
+    ended: bool,
+}
+fn account_limit(v: &ShareAppProvider, now: i64) -> Option<AccountLimit> {
+    if v.quota_blocked != Some(true) {
         return None;
     }
-    q.tiers
-        .iter()
-        .filter(|t| {
-            if t.utilization != 100.0 {
-                return false;
-            }
-            match (t.scope.as_deref(), t.model_family.as_deref()) {
-                (Some("account") | None, None) => true,
-                (Some("model_family"), Some(family)) if !family.is_empty() => {
-                    model == family
-                        || model
-                            .strip_prefix(family)
-                            .is_some_and(|tail| tail.starts_with('-') || tail.starts_with(':'))
-                }
-                _ => false,
-            }
-        })
-        .filter_map(|t| t.resets_at.as_deref().and_then(date))
-        .filter(|&end| end > now)
-        .max()
+    let q = v.quota.as_ref();
+    let until = q.and_then(|q| q.blocked_until.as_deref()).and_then(date);
+    Some(AccountLimit {
+        kind: if q.and_then(|q| q.availability.as_deref()) == Some("rate_limited") {
+            "upstream_limited"
+        } else {
+            "window_exhausted"
+        },
+        until,
+        // The next report from the Client may lag behind the clock.
+        ended: until.is_some_and(|end| end <= now),
+    })
 }
 
 pub(super) fn share_issue(s: &ShareDescriptor, deadline: i64, now: i64) -> Option<&'static str> {
-    if s.free_access || s.personal_only == Some(true) {
+    if s.free_access {
         Some("free_share")
+    } else if s.personal_only == Some(true) {
+        Some("personal_only")
     } else if s.share_status != "active"
         || deadline <= now
         || s.capacity_pool_id.is_empty()
@@ -245,12 +241,11 @@ pub(super) fn quota_spent(s: &ShareDescriptor) -> bool {
     s.token_limit > 0 && s.tokens_used >= s.token_limit
 }
 
-/// Why the upstream account itself cannot serve now. `resting`: it is out of
-/// quota with a known reset time, which the scheduler handles as a cooldown.
+/// Why the upstream account itself cannot serve now.
 pub(super) fn account_issue(
     v: &crate::models::ShareAppProvider,
     expired: bool,
-    resting: bool,
+    now: i64,
 ) -> Option<&'static str> {
     // The Client reports the refusal minutes after the first refused order.
     // Both use one reason, or a queued notice would look outdated.
@@ -258,17 +253,24 @@ pub(super) fn account_issue(
         Some("account_refused")
     } else if expired {
         Some("provider_unavailable")
-    } else if resting {
-        None
-    } else if v.quota_blocked == Some(true) {
+    } else if let Some(limit) = account_limit(v, now) {
         // It comes back by itself: never tell the seller to sign in again.
-        Some("quota")
+        (!limit.ended).then_some("quota")
     } else {
         (v.available == Some(false)).then_some("provider_unavailable")
     }
 }
 
-fn healthy(c: &Connection, s: &ShareDescriptor, now: DateTime<Utc>) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Health {
+    Good,
+    Bad,
+    /// The last check only met an upstream limit. The next one follows as soon
+    /// as the limit ends, so there is nothing for the seller to look into.
+    Limited,
+}
+
+fn health(c: &Connection, s: &ShareDescriptor, now: DateTime<Utc>) -> Result<Health> {
     let id = &s.share_id;
     let canonical =
         model_health::current_status(c, id, &s.support, &s.app_runtimes, &s.bindings, now)?;
@@ -290,19 +292,23 @@ fn healthy(c: &Connection, s: &ShareDescriptor, now: DateTime<Utc>) -> Result<bo
             || (live.source.as_deref() == Some("periodic")
                 && live.recent_results.first().is_some_and(|v| v == "success")))
     {
-        return Ok(true);
+        return Ok(Health::Good);
     }
-    let Some(scope) = request_health::evidence_scope_key(c, id)? else {
-        return Ok(false);
+    let failed = if model_health::limited(&live) {
+        Health::Limited
+    } else {
+        Health::Bad
     };
-    Ok(
-        request_health::read_evidence(c, id, &scope, now.timestamp())?.is_some_and(|e| {
-            e.last_success_at > now.timestamp() - 3900
-                && e.last_success_at <= now.timestamp()
-                && (live.source.as_deref() == Some("request")
-                    || live.checked_at.is_none_or(|t| t < e.last_success_at))
-        }),
-    )
+    let Some(scope) = request_health::evidence_scope_key(c, id)? else {
+        return Ok(failed);
+    };
+    let served = request_health::read_evidence(c, id, &scope, now.timestamp())?.is_some_and(|e| {
+        e.last_success_at > now.timestamp() - 3900
+            && e.last_success_at <= now.timestamp()
+            && (live.source.as_deref() == Some("request")
+                || live.checked_at.is_none_or(|t| t < e.last_success_at))
+    });
+    Ok(if served { Health::Good } else { failed })
 }
 
 /// Never combine a
@@ -397,7 +403,7 @@ pub(super) struct Snapshot {
     preview: bool,
     // One projection may include many products on a passthrough Share.
     // Health is per Share and is never reused across transactions.
-    health: std::cell::RefCell<HashMap<String, bool>>,
+    health: std::cell::RefCell<HashMap<String, Health>>,
     pub(super) sources: std::cell::RefCell<HashMap<String, admission::Source>>,
     schedules: std::cell::RefCell<HashMap<String, (i64, schedule::StateView)>>,
 }
@@ -419,16 +425,16 @@ impl Snapshot {
             sources: Default::default(),
         }
     }
-    pub(super) fn healthy(
+    pub(super) fn health(
         &self,
         c: &Connection,
         s: &ShareDescriptor,
         at: DateTime<Utc>,
-    ) -> Result<bool> {
+    ) -> Result<Health> {
         if let Some(value) = self.health.borrow().get(&s.share_id) {
             return Ok(*value);
         }
-        let value = healthy(c, s, at)?;
+        let value = health(c, s, at)?;
         self.health.borrow_mut().insert(s.share_id.clone(), value);
         Ok(value)
     }
@@ -533,6 +539,15 @@ pub(super) struct Projection {
 }
 
 impl Projection {
+    /// When the first account with a limit reported by its Client is due back.
+    pub(super) fn resting(&self, now: i64) -> Option<i64> {
+        self.excluded
+            .iter()
+            .filter(|x| matches!(x.detail, Some("upstream_limited" | "window_exhausted")))
+            .filter_map(|x| x.until)
+            .filter(|&end| end > now)
+            .min()
+    }
     pub(super) fn waiting(
         &self,
         state: &crate::ServerState,
@@ -852,14 +867,6 @@ pub(super) fn evaluate(
             // Without a known cycle, offer one day at a time.
             let quota = v.quota.as_ref();
             reset_ms = quota.and_then(|q| cycle_end(&q.tiers, now));
-            let quota_until = quota.and_then(|q| quota_pause(q, &p.model, now));
-            if let Some(at) = quota_until {
-                capacity_reason = Some("window_exhausted");
-                until = at;
-                if !opt_in {
-                    return Ok("provider_unavailable");
-                }
-            }
             deadline = deadline.min(reset_ms.unwrap_or(now + 86_400_000));
             if let Some(t) = quota
                 .and_then(|q| q.subscription_period_end.as_deref().and_then(date))
@@ -867,7 +874,13 @@ pub(super) fn evaluate(
             {
                 deadline = deadline.min(t)
             }
-            if let Some(reason) = account_issue(v, deadline <= now, quota_until.is_some()) {
+            if let Some(reason) = account_issue(v, deadline <= now, now) {
+                if reason == "quota"
+                    && let Some(limit) = account_limit(v, now)
+                {
+                    capacity_reason = Some(limit.kind);
+                    until = limit.until.unwrap_or(0);
+                }
                 return Ok(reason);
             }
             let Some(owner) = s.owner_email.as_deref() else {
@@ -919,8 +932,13 @@ pub(super) fn evaluate(
             {
                 return Ok("offline");
             }
-            if !network.healthy(c, s, at)? {
-                return Ok("health");
+            match network.health(c, s, at)? {
+                Health::Good => {}
+                Health::Limited => {
+                    capacity_reason = Some("limit_recheck");
+                    return Ok("health");
+                }
+                Health::Bad => return Ok("health"),
             }
             if matches!(known, Some((false, _))) {
                 return Ok("not_in_catalog");
@@ -987,7 +1005,6 @@ pub(super) fn evaluate(
                     email: market.into(),
                     subdomain: s.subdomain.clone(),
                 },
-                quota_until,
                 share_limit: pool_limit(s.parallel_limit),
                 router_active: network.active.get(id).copied().unwrap_or(0) as i64,
                 concurrency: g.policy.parallel_limit.map(i64::from).unwrap_or(i64::MAX),
@@ -1054,13 +1071,18 @@ pub(super) fn evaluate(
             out.requires_receipt |= requires_receipt;
             out.offers.push(offer);
         } else if view == View::Sample && selected {
-            out.samples.push((id.clone(), reason));
+            // The recheck follows by itself. The seller has nothing to look into.
+            let waiting = capacity_reason == Some("limit_recheck");
+            out.samples
+                .push((id.clone(), if waiting { "cooldown" } else { reason }));
         } else if view == View::Dispatch && selected {
             out.excluded.push(Candidate::excluded(
                 id,
                 route,
                 route.and_then(|r| p.coefficient(r)),
                 reason,
+                capacity_reason,
+                (until > 0).then_some(until),
             ));
         }
         if details
@@ -1226,7 +1248,10 @@ mod tests {
             created_ms,applied_ms,grant_revision,consent) VALUES('listing','a','i',?1,'s',?2,'p',?3,1,2,?4,?5)",
             params![s.owner_email,market,scope.to_string(),grant.revision,source.consent]).unwrap();
         s.user_grants.insert(market.clone(), grant);
-        network.health.borrow_mut().insert(s.share_id.clone(), true);
+        network
+            .health
+            .borrow_mut()
+            .insert(s.share_id.clone(), Health::Good);
         network.routes.insert(s.subdomain.clone(), None);
         let mut product: Product = serde_json::from_value(json!({
             "model":"astra","priceKey":"gpt-6.3-astra","enabled":true,
@@ -1285,38 +1310,50 @@ mod tests {
             serde_json::from_value::<crate::models::ShareAppProvider>(v).unwrap()
         };
         let spent = account(json!({"quotaBlocked":true,"available":false}));
-        assert_eq!(account_issue(&spent, false, false), Some("quota"));
-        assert_eq!(account_issue(&spent, false, true), None);
+        assert_eq!(account_issue(&spent, false, 0), Some("quota"));
         let down = account(json!({"available":false}));
-        assert_eq!(
-            account_issue(&down, false, false),
-            Some("provider_unavailable")
-        );
+        assert_eq!(account_issue(&down, false, 0), Some("provider_unavailable"));
         let refused = account(
             json!({"quotaBlocked":true,"health":{"healthy":false,"requests":1,"successes":0,"failures":1,"lastStatusCode":401}}),
         );
+        assert_eq!(account_issue(&refused, false, 0), Some("account_refused"));
+        assert_eq!(account_issue(&account(json!({})), false, 0), None);
         assert_eq!(
-            account_issue(&refused, false, true),
-            Some("account_refused")
-        );
-        assert_eq!(account_issue(&account(json!({})), false, false), None);
-        assert_eq!(
-            account_issue(&account(json!({})), true, false),
+            account_issue(&account(json!({})), true, 0),
             Some("provider_unavailable")
         );
     }
 
     #[test]
-    fn only_recent_scoped_quota_evidence_can_pause_a_model() {
+    fn a_reported_limit_ends_on_time_and_full_packages_block_nothing() {
         let ts = date("2026-12-23T00:00:00Z").unwrap();
-        let mut q:crate::models::ShareUpstreamQuota=serde_json::from_value(json!({
-            "queriedAt":ts,"status":"ok","tiers":[{"label":"5h","scope":"model_family","modelFamily":"gpt-6","utilization":100,"resetsAt":"2026-12-23T02:00:00Z"}]
-        })).unwrap();
-        assert_eq!(quota_pause(&q, "gpt-6-astra", ts), Some(ts + 7200000));
-        assert_eq!(quota_pause(&q, "gpt-60", ts), None);
-        assert_eq!(quota_pause(&q, "gpt-6", ts + 900001), None);
-        q.tiers[0].utilization = 1.0;
-        assert_eq!(quota_pause(&q, "gpt-6", ts), None);
+        let account = |blocked: bool, quota: Value| {
+            serde_json::from_value::<ShareAppProvider>(json!({"id":"p","name":"p","app":"codex",
+                "available":!blocked,"quotaBlocked":blocked,"quota":quota}))
+            .unwrap()
+        };
+        let limited = |availability: &str, end: &str| {
+            account(
+                true,
+                json!({"status":"ok","availability":availability,"blockedUntil":end}),
+            )
+        };
+        let short = limited("rate_limited", "2026-12-23T00:05:00Z");
+        let limit = account_limit(&short, ts).unwrap();
+        assert_eq!(limit.kind, "upstream_limited");
+        assert_eq!(limit.until, Some(ts + 300_000));
+        assert_eq!(account_issue(&short, false, ts), Some("quota"));
+        assert_eq!(account_issue(&short, false, ts + 300_000), None);
+        let spent = limited("quota_exhausted", "2026-12-24T00:00:00Z");
+        assert_eq!(account_limit(&spent, ts).unwrap().kind, "window_exhausted");
+        // Additive credit packages: several are used up, the account still answers.
+        let full = account(
+            false,
+            json!({"queriedAt":ts,"status":"ok","availability":"available","tiers":[
+                {"label":"package","scope":"account","utilization":100,"resetsAt":"2026-12-25T00:00:00Z"}]}),
+        );
+        assert!(account_limit(&full, ts).is_none());
+        assert_eq!(account_issue(&full, false, ts), None);
     }
     #[test]
     fn default_expiry_prefers_the_weekly_account_reset() {

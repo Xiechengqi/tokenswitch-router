@@ -285,3 +285,12 @@ test("both seller views apply schedule problems before grouping models by Share"
   assert.equal(s.reason, "eligible");
   assert.equal(isListed(supplyGroups({ ...feed, scheduleVersion: 0 }).get("a")!), false);
 });
+
+test("limits that end by themselves ask nothing of the seller", () => {
+  assert.deepEqual(supplyState(zh, "quota", row("quota", { capacityReason: "upstream_limited" })), { tone: "warn", label: "上游限流" });
+  assert.equal(supplyState(en, "health", row("health", { capacityReason: "limit_recheck" })).fix, undefined);
+  assert.ok(supplyState(zh, "health", row("health")).fix);
+  // A Share kept for its owner is no free Share.
+  assert.match(supplyState(zh, "personal_only").fix!, /先只给自己用/);
+  assert.equal(supplyState(zh, "quota", undefined, "upstream_limited").label, "上游限流");
+});

@@ -368,7 +368,6 @@ pub(crate) async fn permit(s: &ServerState, d: &Dispatch) -> Result<()> {
                 && o.binding.provider == m.provider_id
                 && o.binding.provider_type == m.provider_type
                 && o.binding.admission == m.admission
-                && o.quota_until.is_none_or(|until| until <= ts)
         }) else {
             // Withdrawal, changed grants and pending edits are local vetoes.
             // No bytes left the Router and this is not a Client outage.

@@ -43,8 +43,12 @@ export function Dot({ tone, pulse }: { tone: RentalTone; pulse?: boolean }) {
 
 export const timeOf = (ms: number, locale: string) =>
   new Date(ms).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-/** Today by the clock, older by the date too. */
-export const whenOf = (ms: number, locale: string) =>
-  (new Date(ms).toDateString() === new Date().toDateString()
+const dayOf = (ms: number, locale: string) =>
+  new Date(ms).toDateString() === new Date().toDateString()
     ? ""
-    : new Date(ms).toLocaleDateString(locale, { month: "numeric", day: "numeric" }) + " ") + timeOf(ms, locale);
+    : new Date(ms).toLocaleDateString(locale, { month: "numeric", day: "numeric" }) + " ";
+/** Another day carries its date too. */
+export const whenOf = (ms: number, locale: string) =>
+  dayOf(ms, locale) + timeOf(ms, locale);
+export const clockOf = (ms: number, locale: string) =>
+  dayOf(ms, locale) + new Date(ms).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false });

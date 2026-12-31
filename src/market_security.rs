@@ -247,6 +247,12 @@ pub(crate) fn risk_tx(
     {
         return Ok(Risk::None);
     }
+    // Which Share takes the next conversation. It moves no money, prices stay
+    // the seller's and the buyer's limits still apply, and it can be put back
+    // at any time. The device signature still applies.
+    if path == "/v1/admin/token-market/routing" {
+        return Ok(Risk::None);
+    }
     if path.starts_with("/v1/admin/market-")
         || path.starts_with("/v1/admin/binance-pay/")
         || path.starts_with("/v1/admin/token-market/")
@@ -1274,6 +1280,27 @@ mod tests {
             assert_eq!(
                 risk_tx(&conn, &actor, path, b"{}").unwrap(),
                 Risk::Immediate,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_order_of_shares_is_changed_without_the_password() {
+        let conn = crate::test_support::database().unwrap();
+        let actor = crate::market_finance_auth::test_session(&conn, "owner");
+        let base = "/v1/admin/token-market/";
+        for (end, risk) in [
+            ("routing", Risk::None),
+            ("routing/other", Risk::Immediate),
+            ("settings", Risk::Immediate),
+            ("suggestions", Risk::Immediate),
+        ] {
+            let path = format!("{base}{end}");
+            assert!(financial_write(&Method::PUT, &path), "{path}");
+            assert_eq!(
+                risk_tx(&conn, &actor, &path, b"{}").unwrap(),
+                risk,
                 "{path}"
             );
         }

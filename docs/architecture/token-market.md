@@ -119,7 +119,7 @@ Router 开市期间每分钟复用商品可用性采样。按卖家和 Share 合
 | 连续 5 分钟 | `account_refused`：上游以登录失效或封号连续拒绝两单，或 Client 上报账号认证失败。额度用尽不算 |
 | 连续 10 分钟 | `provider_unavailable`、`model_denied`、`reconfirm`、`no_selected_offer`、`model_mismatch`、`catalog_required`、`binding_missing`、`inactive`、`verification_expired`、`verification_revoked`、`source_mismatch`、`identity_conflict`、`seller_identity`、`upgrade_required`、累计额度用尽的 `grant_limit` |
 | 连续 30 分钟 | 健康检查未通过 `health` |
-| 不通知 | 未挂售、卖家主动下架、离线、平台对账、停市、等待时段、并发已满、冷却、同步、账号额度或周期额度用尽、出租中及免费 Share。离线沿用 Client 通知。 |
+| 不通知 | 未挂售、卖家主动下架、离线、平台对账、停市、等待时段、并发已满、冷却、同步、账号额度或周期额度用尽、上游限流、出租中、免费及只给自己用的 Share。离线沿用 Client 通知。 |
 
 首次观察时，仅对最近 24 小时有成功订单或新确认的挂售、已观察到可接单的挂售以及上线后新发生的自动结束事件启用提醒。Router 在 `token_market_audit` 中记录 `listing_state` 变化，计时和通知进度随通知一起提交。通过 `listing_notice_cursor` 接续读取 `listing_ended`，即使 Client 已移除授权也能识别。重启后沿用原进度。
 
@@ -316,6 +316,25 @@ curl -iN "$MARKET_BASE/responses" \
 
 高度可疑的买家（见「运行参数与观测」）失去账号后不再补充：只要 24 小时内用过该供应商的任一账号，就只能继续用这些账号。其他买家照常补充。
 
+### 手动顺序
+
+「管理 → 链路 → 路由表」按模型列出全部 Share，Owner 可以拖动调整顺序。「挂售 → 接单顺序」只列出自己的 Share，写明在全部卖家中的位置，不返回其他卖家的名称或账号。同一模型的各 API 共用一个顺序，存于 `token_market_route_orders`，`owner` 为空表示全站，保存时核对 `revision` 并写审计。空列表即恢复自动顺序。
+
+- **全站顺序**：新会话从上往下选第一个能接单的 Share，顺序优先于价格。比较时，列表中靠后的 Share 至少按它前面各项的最高价计，因此名单外的 Share（例如新上架的）仍按价格插入。成交仍用各自的原价。
+- **卖家顺序**：只在没有全站顺序时生效，且只会让自己的 Share 排到自己另一张之后，不会越过其他卖家。
+- 会话亲和、Key 限价、买家固定账号组和每日上限都不变。进行中的会话不搬家。选中的 Share 因手动顺序而改变时，决策原因记为 `order`。
+- 站长调整顺序不要求登录密码：它不动钱，随时可以恢复。请求仍须带设备签名。其他管理写入照旧要密码。
+
+系统不会因为冷却自动调整顺序。表中显示最近 24 小时的冷却次数供人工判断：真实请求造成的账号或模型冷却，加上健康检查遇到的上游限流，时间重叠的合为一次。并发已满和短暂断线不计。
+
+### 限流与健康状态
+
+能否接单只看最近一次健康检查或更新的真实成功、真实请求造成的冷却，以及 Client 明确上报的限流或额度用尽（`quota_blocked`）。额度窗口和额度包的百分比只用于展示，不停止派单。
+
+Client 上报了限流的结束时间时，到时即解除，原因为 `quota`，细分原因 `capacityReason` 为 `upstream_limited` 或 `window_exhausted`。结束时间落在本次 30 分钟检查周期内时，健康检查等到限流结束后随即进行。限流已解除、复查还没通过时，原因为 `health`，细分原因为 `limit_recheck`。这两种情况不发「请检查 Client」的通知。这类 Share 不进候选，但没有别的 Share 可用时，买家收到的错误仍带最早的恢复时间（`retryAfterSeconds`，`limited`）。
+
+「先只给自己用」的 Share 原因为 `personal_only`，与公开免费（`free_share`）分开。
+
 ### 等待与会话
 
 升价、离开原 Share 或借用组外账号前可短等一次，每位买家最多 4 个，全站最多 32 个。已明确被拒后换池仍只短等，保留原冻结并回滚未完成的替换。
@@ -364,11 +383,12 @@ Router 发送前复核登录或 Key、买卖双方、商品、授权、余额预
 
 公开目录的 `readyMinutes` 表示至少一池可接单的采样分钟。`busyMinutes` 表示有供给但全部繁忙。`availableMinutes` 和旧字段 `hours` 保留含全忙的供给在线口径。模型卡片的「24 小时可用率」为 `readyMinutes / sampleMinutes`，无采样时显示「—」。按 `windows` 分小时展示可接单、全忙、无供给和未采样。详情另列 1,440 分钟中的采样覆盖量。
 
-「管理 → 链路」只供 Owner 只读查看路由，不改变任何调度。接口如下，均为 `GET /v1/admin/token-market/` 下的路径。
+「管理 → 链路」只供 Owner 使用，除「路由表」可以调整顺序外均为只读。接口如下，均为 `GET /v1/admin/token-market/` 下的路径。
 
 | 路径 | 内容 |
 | --- | --- |
-| `routes/overview?range=quarter\|day\|week` | 请求、成功率、换池救回和未接单的合计，按模型、供应商、Share 汇总的尝试，各模型的 Share 按新会话选择顺序排列的当前状态，以及没有 Share 挂售的模型 |
+| `routing` | 各模型的 Share 按新会话选择顺序排列，含状态、恢复时间、账号额度、并发、最近 24 小时的成功、失败和冷却次数，以及没有 Share 挂售的模型。`PUT` 提交 `model`、`revision` 和 `shares` 保存顺序。卖家的同名接口为 `/v1/token-market/me/routing` |
+| `routes/overview?range=quarter\|day\|week` | 请求、成功率、换池救回和未接单的合计，以及按模型、供应商、Share 汇总的尝试 |
 | `routes?model&supplier&share&account&buyer&session&problem&before` | 每笔请求依次经过的 Share，每页 50 条，最早到 7 天前。`problem=true` 只留非买家原因的失败与中断、换过 Share、超过 30 秒没有响应的订单，以及未接单的请求 |
 | `routes/:id` | 一笔请求每次选路时全部候选的价格、并发、冷却和排除原因。`id` 为订单号，未接单时为列表中的 `r{seq}` |
 | `routes/affinity?range=quarter\|day\|week` | 会话换 Share 的次数与原因，每个买家用过的账号，每个账号服务过的买家，以及最近 30 天的账号事件 |

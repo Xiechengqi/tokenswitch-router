@@ -371,6 +371,16 @@ pub(crate) fn live_status(
     Ok(status)
 }
 
+/// The last look at this Share ended at an upstream limit, not at a fault.
+pub(crate) fn limited(status: &ShareModelHealthStatus) -> bool {
+    status.state != "healthy"
+        && (status.status_code == Some(429)
+            || matches!(
+                status.reason_code.as_str(),
+                "quota_blocked" | "upstream_rate_limited"
+            ))
+}
+
 /// Canonical card status: the probe/request slot rules below, replaced by
 /// the request warm-up rule while the epoch has no probe evidence and has not
 /// reached three fresh successes (`store::request_health`).

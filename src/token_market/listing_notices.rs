@@ -534,6 +534,7 @@ mod tests {
             "stopped",
             "rental",
             "free_share",
+            "personal_only",
             "unknown",
         ] {
             assert_eq!(rule(reason), None);

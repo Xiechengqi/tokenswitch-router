@@ -28,6 +28,7 @@ pub(crate) mod offer_changes;
 pub(crate) mod official_prices;
 pub(crate) mod overflow;
 pub(crate) mod routes;
+mod routing;
 use routes::Api;
 mod panel;
 pub(crate) mod price_notices;

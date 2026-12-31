@@ -55,6 +55,10 @@ pub(crate) fn router() -> Router<ServerState> {
         )
         .route("/v1/token-market/me/keys/:key/rotate", post(keys::rotate))
         .route("/v1/token-market/me/keys/:key/reveal", get(keys::reveal))
+        .route(
+            "/v1/token-market/me/routing",
+            get(routing::own).put(routing::arrange_own),
+        )
         .route("/v1/token-market/me/spend", get(spend::me))
         .route("/v1/token-market/me/plan-advice", get(spend::plan_advice))
         .route("/v1/token-market/me/try", post(experience))
@@ -78,6 +82,10 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/admin/token-market/preview", post(preview))
         .route("/v1/admin/token-market/orders", get(history))
         .route("/v1/admin/token-market/scheduling", get(scheduling))
+        .route(
+            "/v1/admin/token-market/routing",
+            get(routing::all).put(routing::arrange),
+        )
         .route("/v1/admin/token-market/routes", get(panel::list))
         .route(
             "/v1/admin/token-market/routes/overview",
@@ -448,7 +456,6 @@ fn sale_summary(rows: &[&Value], open: bool) -> Value {
             .find(|r| r["selected"] == true)
             .or(rows.first())
             .and_then(|r| r["reason"].as_str())
-            .or(Some("free_share"))
     };
     let status = match (listed, live) {
         (false, _) => "unlisted",

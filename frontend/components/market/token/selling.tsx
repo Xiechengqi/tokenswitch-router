@@ -24,6 +24,7 @@ import {
 } from "./supply-state";
 import { searchReason } from "./search";
 import { SearchToggle } from "./search-toggle";
+import { RouteTables } from "./route-table";
 import { apiIds, apiNames } from "./endpoints";
 import { firstToken, seconds } from "./speed";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -398,6 +399,8 @@ function ModelLine({ list }: { list: Supply[] }) {
 function capacityLabel(w: Words, s: Supply) {
   const causes: Record<string, string> = {
     window_exhausted: w("上游额度已用完", "Upstream quota exhausted"),
+    upstream_limited: w("上游限流", "Rate limited"),
+    limit_recheck: w("限流刚结束，复查中", "Limit over, checking"),
     grant_busy: w("市场授权并发已满", "Market grant full"),
     share_busy: w("Share 并发已满", "Share full"),
     account_busy: w("账号池并发已满", "Account full"),
@@ -415,6 +418,12 @@ function capacityLabel(w: Words, s: Supply) {
   return s.capacityReason && causes[s.capacityReason];
 }
 
+/** The upstream names the end of its own limit. Any other pause ends with a try. */
+const backText = (w: Words, reason: string, until: number) =>
+  reason === "quota"
+    ? w(`预计 ${date(until)} 恢复`, `Back around ${date(until)}`)
+    : w("最早重新检查 ", "Next check from ") + date(until);
+
 /** Only combine APIs with the same state and observed speed. */
 function Models({ list, main }: { list: Supply[]; main: string }) {
   const w = useWords();
@@ -424,7 +433,7 @@ function Models({ list, main }: { list: Supply[]; main: string }) {
     if (!x.model) continue;
     const why = capacityLabel(w, x) || (x.reason !== main || x.cooldownUntil ? supplyState(w, x.reason).label : "");
     const until =
-      x.cooldownUntil && list.length > 1 ? " · " + w("最早复查 ", "Check from ") + date(x.cooldownUntil) : "";
+      x.cooldownUntil && list.length > 1 ? " · " + backText(w, x.reason, x.cooldownUntil) : "";
     const note = why ? why + until : "";
     let speed = x.speed ? firstToken(t, x.speed.firstMsP50) : "";
     if (x.speed?.sourceFirstMsP50 != null) {
@@ -558,8 +567,8 @@ function ListedRow({
       : s.syncState === "failed"
         ? w("移除授权失败，系统将继续重试。", "Removal failed. Retrying automatically.")
         : w("已停止新单，正在同步移除授权。", "New orders stopped. Removing the grant.")
-    : s.reason === "cooldown" && s.cooldownUntil && list.length === 1
-      ? w("最早重新检查 ", "Next check from ") + date(s.cooldownUntil)
+    : ["cooldown", "quota"].includes(s.reason) && s.cooldownUntil && list.length === 1
+      ? backText(w, s.reason, s.cooldownUntil)
       : state.fix;
   const hint = listingHint(w, s, list, fix, settable && !mustRenew(s));
   const endText = !ends
@@ -1128,6 +1137,7 @@ export function Selling({
           {listedRows(healthy, false)}
         </Section>
       ) : null}
+      {mine.length ? <RouteTables scope="own" version={version + tick} /> : null}
       {(eligible.length > 0 || hasSales || (hasShares && !blocked.length)) && (
         <Section id="tm-eligible" title={w("可挂售", "Ready to list")} count={eligible.length} first={!mine.length}>
           {eligible.length ? (
@@ -1152,8 +1162,8 @@ export function Selling({
           ) : supply.data && mine.length ? (
             <p className={muted}>
               {w(
-                "没有更多可挂售的 Share。需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
-                "No other Shares to list. A Share must be online, healthy, not rented or free, and of an accepted account type.",
+                "没有更多可挂售的 Share。需要在线、健康、未出租、未公开免费、没有开启「先只给自己用」，且账号类型被市场接受。",
+                "No other Shares to list. A Share must be online, healthy, not rented or free, not kept to yourself, and of an accepted account type.",
               )}
             </p>
           ) : supply.data ? (
@@ -1161,8 +1171,8 @@ export function Selling({
               {w("还没有可挂售的 Share", "No Shares to list yet")}
               <p className="mt-1 text-xs text-slate-500">
                 {w(
-                  "需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
-                  "A Share must be online, healthy, not rented or free, and of an accepted account type.",
+                  "需要在线、健康、未出租、未公开免费、没有开启「先只给自己用」，且账号类型被市场接受。",
+                  "A Share must be online, healthy, not rented or free, not kept to yourself, and of an accepted account type.",
                 )}
               </p>
             </Empty>

@@ -15,10 +15,10 @@ const stubs = new Map([
   ],
   [
     "@/components/market/market-wallet-balance-provider",
-    'export const useMarketWalletBalance=()=>({wallet:{availableUnits:"864000"}})',
+    'export const FinanceHoldNotice=()=>null;export const useMarketWalletBalance=()=>({wallet:{availableUnits:"864000"}})',
   ],
   ["@/components/i18n/locale-provider", 'export const useLocaleText=()=>({locale:"zh-CN",t:(s)=>s})'],
-  ["@/lib/auth", "export const readAuthState=()=>({});export const authFetch=(url,init)=>fetch(url,init)"],
+  ["@/lib/auth", "export class AuthError extends Error{};export const readAuthState=()=>({});export const authFetch=(url,init)=>fetch(url,init)"],
   [
     "@/lib/api",
     "export class ApiError extends Error{};export const parseJson=async r=>r.json();export const getShareUserLimitStatus=async()=>({rows:[]})",
@@ -84,6 +84,9 @@ try {
   const routeQueries = [];
   let accountEvents = true;
   const accountMarks = [];
+  // The order set by hand for one model, for the site and for this seller.
+  const [siteRoutes, ownRoutes, arranged] = [{ revision: 0, order: [] }, { revision: 0, order: [] }, []];
+  let sellerRoutes = false;
   const routeNames = { "share-a": "alpha--home", "share-b": "beta--home", "share-c": "gamma--home", buyer: "b@x.test" };
   const weighed = { share: "share-a", supplier: "openrouter", ppm: 100_000, active: 1, modelActive: 1, capacity: 2, sticky: false };
   const order = {
@@ -296,21 +299,46 @@ try {
           { model: "gpt-6.1-fixture", supplier: "codex_oauth", shareId: "share-b", attempts: 11, failed: 0, active: 1 },
         ],
         refused: { "gpt-6.1-fixture": 3 },
-        supply: [
-          {
-            model: "gpt-6.1-fixture",
-            api: "responses",
-            shares: [
-              { ...weighed, state: "cooldown", reason: "upstream_error", until: 1_800_000_045_000 },
-              { ...weighed, share: "share-b", supplier: "codex_oauth", state: "ready", ppm: 150_000 },
-              { ...weighed, share: "share-c", state: "excluded", reason: "offline" },
-            ],
-          },
-        ],
-        unlisted: ["gpt-6.1-other"],
         names: routeNames,
         nowMs: 1_800_000_000_000,
       });
+    if (pathname === "/v1/admin/token-market/routing" || pathname === "/v1/token-market/me/routing") {
+      const own = pathname.includes("/me/");
+      const table = own ? ownRoutes : siteRoutes;
+      if (route.request().method() === "PUT") {
+        const edit = route.request().postDataJSON();
+        arranged.push([own, edit]);
+        if (edit.revision !== table.revision) return route.fulfill({ status: 409, json: { error: "stale" } });
+        table.revision += 1;
+        table.order = edit.shares;
+        return json({ revision: table.revision });
+      }
+      const idle = { next: false, active: 0, capacity: 2, apis: ["responses"], differ: [], account: null, quota: null,
+        detail: null, until: null, reason: null, succeeded: 0, failed: 0, cooldowns: { count: 0, lastMs: null, reason: null } };
+      const at = 1_799_999_000_000;
+      const rows = [
+        { ...idle, share: "share-a", supplier: "openrouter", ppm: 100_000, state: "excluded", reason: "quota",
+          detail: "upstream_limited", until: 1_800_000_900_000, succeeded: 40, failed: 6,
+          cooldowns: { count: 6, lastMs: at, reason: "upstream_limited" } },
+        { ...idle, share: "share-b", supplier: "codex_oauth", ppm: 150_000, state: "ready", next: true, active: 1,
+          account: "b***@x.test", succeeded: 12,
+          differ: [{ api: "chat", state: "busy", reason: "share_busy", until: null }],
+          quota: { tiers: [{ name: "five_hour", label: "5h", utilization: 85, resetsAt: null }] } },
+        { ...idle, share: "share-c", supplier: "openrouter", ppm: 200_000, state: "excluded", reason: "personal_only" },
+      ];
+      const order = table.order.length ? table.order : ["share-a", "share-b", "share-c"];
+      const shares = order.map((id, i) => ({ ...rows.find((x) => x.share === id), rank: i + 1 }))
+        .filter((x) => !own || x.share !== "share-b");
+      return json({
+        models: own && !sellerRoutes ? [] : [
+          { model: "gpt-6.1-fixture", shares, total: 3, ready: 1, lowestPpm: 150_000, manual: !!table.order.length,
+            revision: table.revision, updatedMs: null, bySite: false },
+        ],
+        ...(own ? {} : { unlisted: ["gpt-6.1-other"] }),
+        names: routeNames,
+        nowMs: 1_800_000_000_000,
+      });
+    }
     if (pathname === "/v1/admin/token-market/routes") {
       routeQueries.push(searchParams.toString());
       const hop = { startedMs: 1_799_999_940_000, http: null, retrySafe: null, waitedMs: 0, offered: 2 };
@@ -694,6 +722,7 @@ try {
   await button("显示 API Key").waitFor();
   assert.deepEqual(created.rules, {
     label: "Laptop",
+    allowWebSearch: true,
     scope: { codex_oauth: ["gpt-6.1-other"] },
     maxCoefficientPpm: 100_000,
     limitUnits: 86_400_000,
@@ -863,16 +892,40 @@ try {
   }
   // Every request with the Shares it went through, and why.
   await page.getByRole("tab", { name: "链路" }).click();
-  await page.getByText("1 / 2", { exact: true }).waitFor();
+  // First the order of the Shares, which the owner may change.
+  const queue = page.getByRole("list", { name: "GPT-6.1 Fixture 的接单顺序" }).getByRole("listitem");
+  await queue.nth(2).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("tab"), "routes");
+  assert.match(await queue.nth(0).innerText(), /alpha--home[^]*上游限流[^]*预计 .* 恢复[^]*失败 6[^]*冷却 6 次 · 最近/);
+  assert.match(await queue.nth(1).innerText(), /beta--home[^]*下一单[^]*b\*\*\*@x\.test[^]*剩 15%[^]*可接单[^]*Chat[^]*并发已满[^]*并发 1 \/ 2/);
+  assert.match(await queue.nth(2).innerText(), /gamma--home[^]*只给自己用[^]*先只给自己用[^]*冷却 0 次/);
+  await page.getByText("没有 Share 挂售：GPT-6.1 Other").waitFor();
+  await queue.nth(1).getByRole("button", { name: /把 beta--home 移到最前/ }).click();
+  await page.getByText("手动顺序", { exact: true }).waitFor();
+  assert.match(await queue.nth(0).innerText(), /beta--home/);
+  // The arrow keys on the handle do the same. Wait for the save before.
+  const handle = page.getByRole("button", { name: /^调整 gamma--home 的顺序/ });
+  await page.waitForFunction((el) => !el.disabled, await handle.elementHandle());
+  await handle.press("ArrowUp");
+  await page.waitForFunction(() => /gamma--home/.test(document.querySelectorAll("ol[aria-label] > li")[1]?.innerText));
+  const automatic = page.getByRole("button", { name: "恢复自动顺序" });
+  await page.waitForFunction((el) => !el.disabled, await automatic.elementHandle());
+  await automatic.click();
+  await automatic.waitFor({ state: "hidden" });
+  assert.match(await queue.nth(0).innerText(), /alpha--home/);
+  assert.deepEqual(
+    arranged.splice(0).map(([own, x]) => [own, x.model, x.revision, x.shares.join()]),
+    [
+      [false, "gpt-6.1-fixture", 0, "share-b,share-a,share-c"],
+      [false, "gpt-6.1-fixture", 1, "share-b,share-c,share-a"],
+      [false, "gpt-6.1-fixture", 2, ""],
+    ],
+  );
+  await page.getByRole("tab", { name: "实时" }).click();
+  await page.getByText("1 / 2", { exact: true }).waitFor();
   const live = page.getByRole("button", { name: /alpha--home.*Share 并发已满.*beta--home.*已等 45 秒/ });
   await live.waitFor();
   await page.getByRole("button", { name: /暂无可用卖家/ }).getByText("并发已满 ×2、离线").waitFor();
-  const supplied = page.getByRole("region", { name: /供给状态/ }).getByRole("listitem");
-  assert.match(await supplied.nth(0).innerText(), /冷却 · 45 秒 · 上游故障/);
-  assert.match(await supplied.nth(1).innerText(), /下一单/);
-  assert.match(await supplied.nth(2).innerText(), /离线/);
-  await page.getByText("没有 Share 挂售：GPT-6.1 Other").waitFor();
   await live.click();
   await page.getByRole("dialog").getByText("当时的 2 个 Share").waitFor();
   await page.getByRole("dialog").getByText("第 2 次选路").waitFor();
@@ -1077,7 +1130,7 @@ try {
   assert.deepEqual(listed.scheduleEdit.plan.rules, [
     { days: [1, 2, 3, 4, 5, 6, 7], startMinute: 1320, endMinute: 480 },
   ]);
-  scheduled = true;
+  scheduled = sellerRoutes = true;
   await page.goto("https://fixture.test/token-market/?view=selling&share=share-1");
   await connection.getByText("挂售设置", { exact: true }).waitFor();
   assert.equal(hours, undefined);
@@ -1088,6 +1141,17 @@ try {
   await connection.waitFor({ state: "hidden" });
   assert.deepEqual(hours.scheduleEdit, { expectedScheduleRevision: 2, plan: { mode: "always" } });
   assert.equal(hours.policy, undefined);
+  // A seller arranges their own Shares, and sees only how many others there are.
+  const mine = page.getByRole("region", { name: /^接单顺序/ });
+  const ownQueue = mine.getByRole("list", { name: "GPT-6.1 Fixture 的接单顺序" }).getByRole("listitem");
+  assert.match(await ownQueue.nth(1).innerText(), /3\/3[^]*gamma--home[^]*只给自己用/);
+  await mine.getByText("你的 2 个").waitFor();
+  await mine.getByText("全市场 1 / 3 个可接单").waitFor();
+  assert.equal(await mine.getByText("beta--home").count(), 0);
+  await ownQueue.nth(1).getByRole("button", { name: /第 3，共 3 · 把 gamma--home 移到最前/ }).click();
+  await mine.getByRole("button", { name: "恢复自动顺序" }).waitFor();
+  assert.deepEqual(arranged.splice(0), [[true, { model: "gpt-6.1-fixture", revision: 0, shares: ["share-c", "share-a"] }]]);
+  sellerRoutes = false;
   // An ended listing says why, and can be listed again without other edits.
   const first = listed;
   ended = true;
@@ -1148,6 +1212,7 @@ try {
     acceptPaidThirdParty: true,
     rules: {
       label: "CI",
+      allowWebSearch: true,
       scope: { codex_oauth: ["fixture"], openrouter: ["fixture"] },
       maxCoefficientPpm: 100_000,
       limitUnits: 86_400_000,
@@ -1357,7 +1422,7 @@ try {
   await fixture.getByText("$1.62", { exact: true }).waitFor();
   // Only the offer a request would use. The rest is one line.
   await fixture.getByText("1 折", { exact: true }).waitFor();
-  await fixture.getByText("另有 1 家，3 折起").waitFor();
+  await fixture.getByText(/^另有 1 家/).waitFor();
   await other.getByRole("button", { name: "复制模型 ID gpt-6.1-other" }).click();
   assert.equal(await page.evaluate(() => window.copiedKey), "gpt-6.1-other");
   assert.equal(await page.getByRole("dialog").count(), 0);

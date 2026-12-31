@@ -79,7 +79,7 @@ fn collect(
                 .as_deref()
                 .and_then(supply::date)
                 .is_some_and(|end| end <= ts);
-            if let Some(issue) = supply::account_issue(v, expired, false) {
+            if let Some(issue) = supply::account_issue(v, expired, ts) {
                 reason = issue;
                 continue;
             }
@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(result["pendingCatalogs"], 0);
         assert_eq!(
             result["skipped"],
-            json!({"offline":1,"free_share":2,"inactive":1,"upgrade_required":1})
+            json!({"offline":1,"free_share":1,"personal_only":1,"inactive":1,"upgrade_required":1})
         );
     }
 

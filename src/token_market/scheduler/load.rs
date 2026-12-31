@@ -152,8 +152,7 @@ pub(in crate::token_market) fn batch(
                 .chain(local.iter().filter_map(|key| gates.get(key)))
                 .filter(|g| g.until > now)
                 .max_by_key(|g| g.until);
-            let window = o.quota_until.filter(|&t| t > now).unwrap_or(0);
-            let until = window.max(pause.map_or(0, |g| g.until));
+            let until = pause.map_or(0, |g| g.until);
             let in_flight: i64 = row.get(1)?;
             let total: i64 = row.get(2)?;
             let share: i64 = row.get(3)?;
@@ -182,13 +181,9 @@ pub(in crate::token_market) fn batch(
             } else {
                 None
             };
-            let reason = if window > 0 && window == until {
-                Some("window_exhausted".to_owned())
-            } else {
-                pause
-                    .map(|g| g.reason.clone())
-                    .or_else(|| full.map(str::to_owned))
-            };
+            let reason = pause
+                .map(|g| g.reason.clone())
+                .or_else(|| full.map(str::to_owned));
             Ok(Load {
                 until,
                 busy: full.is_some(),

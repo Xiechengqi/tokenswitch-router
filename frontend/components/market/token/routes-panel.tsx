@@ -1,6 +1,6 @@
 "use client";
-/* For the Router owner: where every request goes, while it happens. The page
- * reads only; routing itself is not changed from here. */
+/* For the Router owner: the order of the Shares, and where every request goes
+ * while it happens. */
 import * as React from "react";
 import { priceBadge } from "./pricing";
 import {
@@ -39,10 +39,10 @@ import { emptyRouteReason, names as labelNames, TONES } from "./order-text";
 import { Affinity } from "./route-affinity";
 import { Dot, duration, INK, nameOf, timeOf, whenOf } from "./route-text";
 import { Scheduling } from "./orders";
+import { RouteTables } from "./route-table";
 import { pickName, RouteFlow, type Target } from "./route-flow";
 import {
   hopState,
-  supplyByModel,
   type Candidate,
   type Decision,
   type Hop,
@@ -57,14 +57,14 @@ import { supplyState } from "./supply-state";
 type Labels = Record<string, string>;
 const RANGES = ["quarter", "day", "week"] as const;
 type Range = (typeof RANGES)[number];
-const VIEWS = ["live", "sessions", "buyers", "accounts"] as const;
+const VIEWS = ["table", "live", "sessions", "buyers", "accounts"] as const;
 type View = (typeof VIEWS)[number];
 /** A week is summed from every attempt in it, so it is asked for less often. */
 const REFRESH: Record<Range, number> = { quarter: 5000, day: 15_000, week: 120_000 };
 
 /** Supply states read as sellers see them, everything else as in orders. */
-function reasonText(w: Words, labels: Labels, code: string) {
-  const state = supplyState(w, code).label;
+function reasonText(w: Words, labels: Labels, code: string, detail?: string | null) {
+  const state = supplyState(w, code, undefined, detail).label;
   return state === code ? (labels[code] ?? code) : state;
 }
 
@@ -81,7 +81,7 @@ function hopText(w: Words, labels: Labels, hop: Hop, now: number): { tone: Renta
 }
 
 function stateText(w: Words, labels: Labels, c: Candidate, now: number): { tone: RentalTone; text: string } {
-  const why = c.reason ? reasonText(w, labels, c.reason) : "";
+  const why = c.reason ? reasonText(w, labels, c.reason, c.detail) : "";
   const left = c.until && c.until > now ? duration(w, c.until - now) : "";
   switch (c.state) {
     case "chosen":
@@ -113,7 +113,7 @@ export function Routes({ version }: { version: number }) {
   const w = useWords();
   const { locale } = useLocaleText();
   const labels = labelNames(w);
-  const [view, setView] = React.useState<View>("live");
+  const [view, setView] = React.useState<View>("table");
   const [range, setRange] = React.useState<Range>("day");
   const [picked, pick] = React.useState<Target>();
   const [problem, setProblem] = React.useState(false);
@@ -154,6 +154,7 @@ export function Routes({ version }: { version: number }) {
     setView("live");
   };
   const viewName = {
+    table: w("路由表", "Routing table"),
     live: w("实时", "Live"),
     sessions: w("会话", "Conversations"),
     buyers: w("用户", "Buyers"),
@@ -196,7 +197,11 @@ export function Routes({ version }: { version: number }) {
             </button>
           ))}
         </div>
-        <span role="group" aria-label={w("时间范围", "Range")} className="flex gap-1 sm:ml-auto">
+        <span
+          role="group"
+          aria-label={w("时间范围", "Range")}
+          className={view === "table" ? "hidden" : "flex gap-1 sm:ml-auto"}
+        >
           {RANGES.map((id) => (
             <button
               key={id}
@@ -212,7 +217,7 @@ export function Routes({ version }: { version: number }) {
         <button
           type="button"
           aria-pressed={live}
-          className={tab(live) + " max-sm:ml-auto"}
+          className={tab(live) + (view === "table" ? " ml-auto" : " max-sm:ml-auto")}
           title={live ? w("点按暂停自动刷新", "Pause updates") : w("点按恢复自动刷新", "Resume updates")}
           onClick={() => setLive(!live)}
         >
@@ -371,11 +376,12 @@ export function Routes({ version }: { version: number }) {
             ) : null}
           </section>
 
-          {totals ? <SupplyBoard data={totals} picked={picked} labels={labels} /> : null}
           <DetailRows>
             <Scheduling version={version} />
           </DetailRows>
         </>
+      ) : view === "table" ? (
+        <RouteTables scope="site" version={version} live={live} />
       ) : (
         <Affinity view={view} range={range} live={live} version={version} trace={trace} />
       )}
@@ -507,80 +513,6 @@ function Row({
         <ChevronRight aria-hidden className="hidden size-4 text-slate-400 lg:block" />
       </button>
     </li>
-  );
-}
-
-/** Shares in the order the next new conversation would try them. */
-function SupplyBoard({ data, picked, labels }: { data: Overview; picked?: Target; labels: Labels }) {
-  const w = useWords();
-  const matches = (c: Candidate) =>
-    picked?.kind === "supplier" ? c.supplier === picked.id : picked?.kind === "share" ? c.share === picked.id : true;
-  const models = supplyByModel(data.supply).filter((m) =>
-    picked?.kind === "model" ? m.model === picked.id : m.groups.some((g) => g.shares.some(matches)),
-  );
-  return (
-    <section aria-labelledby="routes-supply" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
-      <h3 id="routes-supply" className={heading}>
-        {w("供给状态", "Supply")}
-        {models.length ? <span className="ml-1.5 tabular-nums text-slate-400">{models.length}</span> : null}
-        <span className="ml-2 font-normal normal-case text-slate-600 max-sm:hidden">
-          {w("按新会话的选择顺序排列", "In the order a new conversation tries them")}
-        </span>
-      </h3>
-      {models.length ? (
-        <div className="grid min-w-0 grid-cols-1 items-start gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {models.map((m) => (
-            <article key={m.model} className="grid min-w-0 gap-1 rounded-xl border border-slate-300 bg-white px-4 py-3">
-              <header className="flex min-w-0 items-center gap-2">
-                <h4 className="min-w-0 truncate text-sm font-semibold text-slate-900" title={m.model}>
-                  {modelName(m.model)}
-                </h4>
-                <span
-                  className={"ml-auto shrink-0 text-xs " + (m.ready ? "text-slate-600" : "font-medium text-amber-800")}
-                >
-                  {m.ready ? m.ready + w(" 个可用", " ready") : w("当前无法接单", "Cannot serve now")}
-                </span>
-              </header>
-              {m.groups.map((g) => {
-                const next = g.shares.findIndex((c) => c.state === "ready");
-                const row = (c: Candidate, i: number) => (
-                  <CandidateRow
-                    key={c.share + i}
-                    c={c}
-                    names={data.names}
-                    now={data.nowMs}
-                    labels={labels}
-                    mark={i === next ? w("下一单", "Next") : undefined}
-                  />
-                );
-                const rest = g.shares.length > 6 ? 5 : g.shares.length;
-                return (
-                  <div key={g.apis.join()} className="min-w-0">
-                    <p className="pt-1 text-[11px] text-slate-500">{g.apis.map((a) => apiNames[a]).join(" · ")}</p>
-                    <ul className="divide-y divide-slate-100">{g.shares.slice(0, rest).map(row)}</ul>
-                    {rest < g.shares.length ? (
-                      <More label={w(`另外 ${g.shares.length - rest} 个`, `${g.shares.length - rest} more`)}>
-                        <ul className="divide-y divide-slate-100">
-                          {g.shares.slice(rest).map((c, i) => row(c, i + rest))}
-                        </ul>
-                      </More>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </article>
-          ))}
-        </div>
-      ) : (
-        <Empty>{w("没有挂售中的 Share", "No Shares are listed")}</Empty>
-      )}
-      {data.unlisted.length && !picked ? (
-        <p className={muted}>
-          {w("没有 Share 挂售：", "No Share is listed for: ")}
-          {data.unlisted.map(modelName).join(w("、", ", "))}
-        </p>
-      ) : null}
-    </section>
   );
 }
 

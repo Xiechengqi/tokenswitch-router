@@ -23,7 +23,7 @@ pub(super) fn memory(cents: i64) -> Connection {
     wallet::credit_verified_topup_tx(&c, "b", "topup", cents, "proof", &at).unwrap();
     c
 }
-fn terms(c: &Connection) -> pricing::Terms {
+pub(super) fn terms(c: &Connection) -> pricing::Terms {
     let catalog = crate::model_price_catalog::load(c, T / 1000).unwrap();
     pricing::freeze(
         &catalog,
@@ -92,7 +92,7 @@ fn a_catalog_reload_cannot_reprice_an_inflight_order() {
         .0
     );
 }
-fn offer(pool: &str, share: &str) -> Offer {
+pub(super) fn offer(pool: &str, share: &str) -> Offer {
     Offer {
         quote: None,
         search: None,
@@ -116,7 +116,6 @@ fn offer(pool: &str, share: &str) -> Offer {
         concurrency: 100,
         share_limit: 100,
         router_active: 0,
-        quota_until: None,
         unconfirmed: false,
         confirmed_at_ms: None,
     }
@@ -129,8 +128,29 @@ const BOUNDS: Bounds = Bounds {
 fn any(_: &Offer) -> Result<bool> {
     Ok(true)
 }
-fn start(c: &Connection, t: &pricing::Terms, offers: &[Offer], now: i64) -> Result<Attempt> {
+pub(super) fn start(
+    c: &Connection,
+    t: &pricing::Terms,
+    offers: &[Offer],
+    now: i64,
+) -> Result<Attempt> {
     start_as(c, "web", t, offers, now)
+}
+/// The account rests until `until`; 0 ends it without a trace.
+fn rest(c: &Connection, pool: &str, until: i64) {
+    let scope = format!("account/{pool}");
+    c.execute(
+        "DELETE FROM token_market_circuits WHERE scope=?1",
+        params![scope],
+    )
+    .unwrap();
+    if until > 0 {
+        c.execute(
+            "INSERT INTO token_market_circuits(scope,failures,until_ms,touched_ms,reason) VALUES(?1,1,?2,?3,'rate_limited')",
+            params![scope, until, T],
+        )
+        .unwrap();
+    }
 }
 fn start_as(
     c: &Connection,
@@ -1256,12 +1276,12 @@ fn a_conversation_keeps_its_share_until_it_is_gone() {
     );
 
     // Resting: it moves, and stays where it went.
-    let mut resting = a.clone();
-    resting.quota_until = Some(T + 60_000);
+    rest(&c, "a", T + 60_000);
     assert_eq!(
-        share(ask("chat", "k1", &[resting, b.clone()], T, true)),
+        share(ask("chat", "k1", &[a.clone(), b.clone()], T, true)),
         "b"
     );
+    rest(&c, "a", 0);
     b.coefficient_ppm = 900_000;
     let offers = [a, b];
     assert_eq!(share(ask("chat", "k1", &offers, T, false)), "b");
@@ -2484,7 +2504,7 @@ fn only_an_eligible_busy_offer_can_queue() {
     o.router_active = o.share_limit;
     assert_ne!(reject(std::slice::from_ref(&o)), "market_busy");
     o.coefficient_ppm = 100_000;
-    o.quota_until = Some(T + 5000);
+    rest(&c, &o.pool, T + 5000);
     assert_eq!(
         reject(std::slice::from_ref(&o)),
         "model_temporarily_unavailable"
@@ -2493,7 +2513,7 @@ fn only_an_eligible_busy_offer_can_queue() {
         reject(&[o.clone(), expensive.clone()]),
         "model_temporarily_unavailable"
     );
-    o.quota_until = None;
+    rest(&c, &o.pool, 0);
     assert_eq!(reject(&[o.clone(), expensive]), "market_busy");
     assert_eq!(reject(std::slice::from_ref(&o)), "market_busy");
     start(&c, &t, &[offer("p", "s")], T).unwrap();
@@ -2748,8 +2768,13 @@ fn capacity_is_shared_only_across_matching_installations_and_current_bindings() 
 fn an_exhausted_window_reports_its_reset_and_never_queues() {
     let c = memory(500);
     let t = terms(&c);
-    let mut o = offer("p", "a");
-    o.quota_until = Some(T + 7_200_000);
+    let o = offer("p", "a");
+    rest(&c, "p", T + 7_200_000);
+    c.execute(
+        "UPDATE token_market_circuits SET reason='account_unavailable'",
+        [],
+    )
+    .unwrap();
     let e = atomic(&c, |c| {
         let id = pending(c, &t, T)?;
         select_tx(
@@ -2774,6 +2799,50 @@ fn an_exhausted_window_reports_its_reset_and_never_queues() {
     assert_eq!(details["limited"], true);
     assert_eq!(load(&c, &o, MODEL, T + 7_200_000).unwrap().until, 0);
     assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+}
+
+/// The Client reported the limit, so the Share is not even offered. The buyer
+/// still learns when to come back: the earliest of all limits.
+#[test]
+fn a_share_left_out_for_an_account_limit_still_tells_when_to_retry() {
+    let c = memory(500);
+    let t = terms(&c);
+    let left_out = |detail, until| Candidate::excluded("x", None, None, "quota", detail, until);
+    let mut view = supply::Projection {
+        excluded: vec![
+            left_out(Some("limit_recheck"), Some(T + 1_000)),
+            left_out(Some("upstream_limited"), Some(T - 1)),
+            left_out(Some("window_exhausted"), None),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(view.resting(T), None);
+    view.excluded
+        .push(left_out(Some("window_exhausted"), Some(T + 900_000)));
+    view.excluded
+        .push(left_out(Some("upstream_limited"), Some(T + 300_000)));
+    assert_eq!(view.resting(T), Some(T + 300_000));
+    let refused = |cooldown: i64| {
+        rest(&c, "p", cooldown);
+        let e = atomic(&c, |c| {
+            let id = pending(c, &t, T)?;
+            let options = Options {
+                resting: view.resting(T),
+                ..Default::default()
+            };
+            select_tx(c, &id, &[offer("p", "a")], None, T, options, &any)
+        })
+        .unwrap_err();
+        let AppError::Coded { details, .. } = e else {
+            panic!("expected timed refusal")
+        };
+        details
+    };
+    let later = refused(T + 600_000);
+    assert_eq!(later["retryAfterSeconds"], 300);
+    assert_eq!(later["limited"], true);
+    // Another Share is back sooner.
+    assert_eq!(refused(T + 60_000)["retryAfterSeconds"], 60);
 }
 
 #[test]
@@ -4521,8 +4590,8 @@ fn a_decision_names_every_share_and_survives_the_rollback() {
     let t = terms(&c);
     let mut full = offer("full", "full");
     full.router_active = full.share_limit;
-    let mut resting = offer("resting", "resting");
-    resting.quota_until = Some(T + 60_000);
+    let resting = offer("resting", "resting");
+    rest(&c, "resting", T + 60_000);
     let mut dear = offer("dear", "dear");
     dear.coefficient_ppm = 300_000;
     // The cheapest is asked first.
@@ -4573,7 +4642,7 @@ fn the_survey_lists_shares_in_dispatch_order() {
         survey(&c, &offers, MODEL, T)
             .unwrap()
             .into_iter()
-            .map(|x| (x.share, x.state))
+            .map(|(_, x)| (x.share, x.state))
             .collect::<Vec<_>>()
     };
     let named = |v: &[(&str, &'static str)]| {
@@ -4593,6 +4662,139 @@ fn the_survey_lists_shares_in_dispatch_order() {
     // The next request goes to the Share shown first among those ready.
     assert_eq!(start(&c, &t, &offers, T).unwrap().offer.share, "a");
     assert_eq!(order()[1].0, "b");
+}
+
+fn put_order(c: &Connection, owner: &str, shares: &[&str]) {
+    c.execute(
+        "INSERT INTO token_market_route_orders VALUES(?1,?2,?3,1,?4,'owner')
+         ON CONFLICT(model,owner) DO UPDATE SET shares_json=?3",
+        params![MODEL, owner, encode(&shares).unwrap(), T],
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_owners_order_takes_new_conversations_from_top_to_bottom() {
+    let c = memory(5000);
+    let t = terms(&c);
+    let mut dear = offer("dear", "dear");
+    dear.coefficient_ppm = 300_000;
+    let (a, b) = (offer("a", "a"), offer("b", "b"));
+    // Nobody put it in the list. It still goes by its price.
+    let mut fresh = offer("fresh", "fresh");
+    fresh.coefficient_ppm = 200_000;
+    let names = |offers: &[Offer]| {
+        survey(&c, offers, MODEL, T)
+            .unwrap()
+            .into_iter()
+            .map(|(i, x)| {
+                assert_eq!(offers[i].share, x.share);
+                x.share
+            })
+            .collect::<Vec<_>>()
+    };
+    let all = [a.clone(), b.clone(), dear.clone(), fresh.clone()];
+    assert_eq!(names(&all), ["a", "b", "fresh", "dear"]);
+    put_order(&c, SITE, &["b", "dear", "a"]);
+    assert_eq!(names(&all), ["b", "fresh", "dear", "a"]);
+    // A seller's order counts for nothing next to it.
+    put_order(&c, "s", &["a", "b"]);
+    assert_eq!(names(&all), ["b", "fresh", "dear", "a"]);
+
+    let why = |a: &Attempt| {
+        c.query_row(
+            "SELECT decision_json->>'reason' FROM token_market_attempts WHERE id=?1",
+            params![a.id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    // No turns: the first one keeps getting the new conversations.
+    for _ in 0..2 {
+        let next = start(&c, &t, &all, T).unwrap();
+        assert_eq!(next.offer.share, "b");
+        assert_eq!(why(&next), "order");
+    }
+    // A full Share gets a moment, as always when the next one costs more.
+    // After that the next in line takes over, even though `a` is cheaper.
+    let mut full = b.clone();
+    full.router_active = full.share_limit;
+    let left = [full, dear.clone(), a.clone()];
+    let (result, _) = traced(&c, &t, &left, true, &any);
+    assert_eq!(result.unwrap_err().code(), Some(WAIT));
+    let (result, _) = traced(&c, &t, &left, false, &any);
+    assert_eq!(result.unwrap().offer.share, "dear");
+    // Back to automatic.
+    put_order(&c, SITE, &[]);
+    put_order(&c, "s", &[]);
+    assert_ne!(why(&start(&c, &t, &all, T).unwrap()), "order");
+}
+
+#[test]
+fn a_seller_only_orders_their_own_shares_and_overtakes_nobody() {
+    let c = memory(5000);
+    let t = terms(&c);
+    let (a, b) = (offer("a", "a"), offer("b", "b"));
+    let mut other = offer("other", "other");
+    other.seller = "s2".into();
+    let names = |offers: &[Offer]| {
+        survey(&c, offers, MODEL, T)
+            .unwrap()
+            .into_iter()
+            .map(|(_, x)| x.share)
+            .collect::<Vec<_>>()
+    };
+    let all = [a.clone(), b.clone(), other.clone()];
+    assert_eq!(names(&all), ["a", "b", "other"]);
+    put_order(&c, "s", &["b", "a"]);
+    assert_eq!(names(&all), ["b", "a", "other"]);
+    // Once it has work, its idle neighbour does not jump the queue for it.
+    assert_eq!(start(&c, &t, &all, T).unwrap().offer.share, "b");
+    assert_eq!(names(&all), ["other", "b", "a"]);
+    // Putting the dear one first does not bring it before a cheaper seller.
+    let mut dear = a.clone();
+    dear.coefficient_ppm = 300_000;
+    put_order(&c, "s", &["a", "b"]);
+    assert_eq!(names(&[dear, b, other]), ["other", "a", "b"]);
+    // Nobody orders the Shares of someone else.
+    put_order(&c, "s", &[]);
+    put_order(&c, "s2", &["b", "a", "other"]);
+    let before = names(&all);
+    put_order(&c, "s2", &[]);
+    assert_eq!(names(&all), before);
+}
+
+#[test]
+fn an_order_leaves_a_running_conversation_where_it_is() {
+    let c = memory(5000);
+    let t = terms(&c);
+    let input = [hash("1")];
+    let offers = [offer("a", "a"), offer("b", "b")];
+    let ask = || {
+        atomic(&c, |c| {
+            let order = pending(c, &t, T)?;
+            let session = Session {
+                key: "k",
+                input: &input,
+                home: "chat",
+            };
+            select_tx(
+                c,
+                &order,
+                &offers,
+                Some(session),
+                T,
+                Options::default(),
+                &any,
+            )
+        })
+        .unwrap()
+        .offer
+        .share
+    };
+    assert_eq!(ask(), "a");
+    put_order(&c, SITE, &["b", "a"]);
+    assert_eq!(ask(), "a");
 }
 
 #[test]

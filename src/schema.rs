@@ -700,6 +700,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         231,
         include_str!("../schema/0231_supplier_model_prices.sql"),
     ),
+    (
+        232,
+        include_str!("../schema/0232_token_market_route_orders.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1921,7 +1925,8 @@ mod tests {
     // Migration 229 adds hourly Router outcomes by Share and caller.
     // Migration 230 adds the platform's downtime payments to Share sellers.
     // Migration 231 adds supplier prices, history, candidates, usage, state and overlays.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 444;
+    // Migration 232 adds the hand-set order of Shares per Token Market model.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 445;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -3989,6 +3994,7 @@ mod tests {
         assert_eq!(versions[228], (229, migration_checksum(MIGRATIONS[227].1)));
         assert_eq!(versions[229], (230, migration_checksum(MIGRATIONS[228].1)));
         assert_eq!(versions[230], (231, migration_checksum(MIGRATIONS[229].1)));
+        assert_eq!(versions[231], (232, migration_checksum(MIGRATIONS[230].1)));
     }
 
     #[test]

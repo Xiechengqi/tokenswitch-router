@@ -235,7 +235,11 @@ export function listingMessage(w: Words, reason: unknown, allShares = false) {
 type State = { tone: RentalTone; label: string; fix?: string };
 
 /** What a Share is doing now and, if the seller can change that, how. */
-export function supplyState(w: Words, reason: string, s?: Supply): State {
+export function supplyState(w: Words, reason: string, s?: Supply, detail = s?.capacityReason): State {
+  // Both end by themselves, so there is nothing for the seller to do.
+  if (reason === "quota" && detail === "upstream_limited") return { tone: "warn", label: w("上游限流", "Rate limited") };
+  if (reason === "health" && detail === "limit_recheck")
+    return { tone: "info", label: w("限流刚结束，复查中", "Limit over, checking") };
   const states: Record<string, State> = {
     ready: { tone: "ok", label: w("接单中", "Selling") },
     schedule_waiting: { tone: "idle", label: w("等待时段", "Outside hours") },
@@ -302,6 +306,11 @@ export function supplyState(w: Words, reason: string, s?: Supply): State {
       tone: "idle",
       label: w("免费 Share", "Free Share"),
       fix: w("关闭公开免费后可接单。", "Turn off free access to sell."),
+    },
+    personal_only: {
+      tone: "idle",
+      label: w("只给自己用", "Personal use only"),
+      fix: w("在 Client 的分享设置里关闭「先只给自己用」后可接单。", "Turn off “Just me for now” in the share settings of the Client to sell."),
     },
     finance_review: { tone: "idle", label: w("平台对账中", "Platform review") },
     usage_rejected: { tone: "warn", label: w("暂停接单 · 用量越界", "Paused · Usage over limit") },

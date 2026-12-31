@@ -6,9 +6,7 @@ import {
   flowLayout,
   hopState,
   MOST_NODES,
-  supplyByModel,
   throughNode,
-  type Candidate,
   type Flow,
   type Hop,
 } from "./route-model";
@@ -91,23 +89,6 @@ test("a hop tells waiting, silent, answering and failed apart", () => {
   assert.equal(hopState(hop({ finishedMs: 2, effect: "success" }), 3).kind, "done");
   assert.equal(hopState(hop({ finishedMs: 2, effect: "neutral" }), 3).kind, "neutral");
   assert.equal(hopState(hop({ finishedMs: 2, effect: "share" }), 3).kind, "failed");
-});
-
-test("APIs with the same supply are one list, and a model without any comes first", () => {
-  const share = (id: string, state: Candidate["state"]) => ({ share: id, state }) as Candidate;
-  const list = supplyByModel([
-    { model: "a", api: "responses", shares: [share("1", "ready"), share("2", "busy")] },
-    { model: "a", api: "chat", shares: [share("1", "ready"), share("2", "busy")] },
-    { model: "a", api: "messages", shares: [share("1", "cooldown")] },
-    { model: "z", api: "responses", shares: [share("2", "busy")] },
-  ]);
-  assert.deepEqual(
-    list.map((m) => [m.model, m.ready, m.groups.map((g) => g.apis.join("+"))]),
-    [
-      ["z", 0, ["responses"]],
-      ["a", 1, ["responses+chat", "messages"]],
-    ],
-  );
 });
 
 test("moves that need not have happened come first", () => {

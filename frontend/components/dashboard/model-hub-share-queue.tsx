@@ -25,7 +25,7 @@ export type QueueAction = { kind: "append_targets" | "remove_targets"; shareIds:
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 const iconButton = cn("inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:size-11", focusRing);
 const LAYOUT_TRANSITION = { layout: { duration: 0.28, ease: [0.16, 1, 0.3, 1] as const } };
-const LOW_QUOTA = 20;
+export const LOW_QUOTA = 20;
 
 /** Why a target is passed over, as a clause: "account limited, retry in 9 min". */
 export function targetReason(target: RouteTargetView, t: T) {
@@ -46,7 +46,7 @@ export function QuotaStatus({ quota, locale, t }: { quota: NonNullable<UserModel
   </span>;
 }
 
-function Meter({ label, value, title, remaining, low }: { label: string; value: string; title: string; remaining: number; low: boolean }) {
+export function Meter({ label, value, title, remaining, low }: { label: string; value: string; title: string; remaining: number; low: boolean }) {
   return <span className="grid min-w-0 gap-1 text-[11px] text-slate-500" title={title}>
     <span className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1.5">
       <span className="truncate">{label}</span>

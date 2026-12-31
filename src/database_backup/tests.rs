@@ -103,13 +103,10 @@ fn migration_version(db: &crate::db::Connection) -> i64 {
     .unwrap()
 }
 
-fn rewind_supplier_prices(db: &crate::db::Connection) {
+/// Takes the newest migration back, so opening the database applies it again.
+fn rewind_newest(db: &crate::db::Connection) {
     db.execute_batch(
-        "DROP TABLE supplier_price_state;
-         DROP TABLE supplier_price_overlays; DROP TABLE supplier_model_usage;
-         DROP TABLE supplier_models; DROP TABLE supplier_price_history;
-         DROP TABLE supplier_model_prices; ALTER TABLE share_request_logs DROP COLUMN price_supplier;
-         ALTER TABLE share_usage_hours DROP COLUMN price_supplier; DELETE FROM schema_migrations WHERE version=231",
+        "DROP TABLE token_market_route_orders; DELETE FROM schema_migrations WHERE version=232",
     )
     .unwrap();
 }
@@ -124,13 +121,13 @@ fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() 
         assert!(!b.dir.exists());
     }
     let latest = migration_version(&db);
-    rewind_supplier_prices(&db);
+    rewind_newest(&db);
     crate::schema::apply_with_hook(&db, || b.before_migration(20)).unwrap();
     let files = b.view().unwrap().files;
     assert_eq!(files.len(), 1);
     assert_eq!(
         parse_name(files[0].path.file_name().unwrap().to_str().unwrap()),
-        Some((20, Kind::BeforeMigration, 230))
+        Some((20, Kind::BeforeMigration, latest as u32 - 1))
     );
     let output = config.data_dir.join("previous.db");
     zstd::stream::copy_decode(
@@ -144,7 +141,7 @@ fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() 
             .query_row("SELECT max(version) FROM schema_migrations", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
-        230
+        latest - 1
     );
     assert_eq!(migration_version(&db), latest);
 }
@@ -342,7 +339,7 @@ fn never_follows_backup_symlinks_and_migration_continues_after_failure() {
     let (_dir, config) = fixture();
     let db = database_at(&config.database.path).unwrap();
     let latest = migration_version(&db);
-    rewind_supplier_prices(&db);
+    rewind_newest(&db);
     let b = Backups::new(&config, 0);
     let other = config.data_dir.join("outside");
     fs::create_dir(&other).unwrap();

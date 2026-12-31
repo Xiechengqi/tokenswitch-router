@@ -406,6 +406,8 @@ pub(super) fn issue(s: &Share, market: &str, ts: i64) -> Option<&'static str> {
         Some("upgrade_required")
     } else if s.free_access {
         Some("free_share")
+    } else if s.personal_only == Some(true) {
+        Some("personal_only")
     } else if s.owner_email.is_none() || s.capacity_pool_id.is_empty() {
         Some("owner_missing")
     } else if s.share_status != "active" || supply::date(&s.expires_at).is_some_and(|t| t <= ts) {

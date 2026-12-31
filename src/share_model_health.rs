@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::ctl_client::authorize_control_request;
-use crate::models::ProviderModelProbe;
+use crate::models::{ProviderModelProbe, ShareUpstreamProvider};
 use crate::proxy::ProxyRegistry;
 use crate::store::{
     AppStore, ShareModelHealthSlotResult, ShareModelProbeEpochInput, ShareRouteTarget,
@@ -19,6 +19,8 @@ const SLOT_SECONDS: i64 = 30 * 60;
 const SLOT_RESULT_GRACE_SECONDS: i64 = 5 * 60;
 pub(crate) const MODEL_HEALTH_EVIDENCE_FRESHNESS_SECS: i64 =
     2 * SLOT_SECONDS + SLOT_RESULT_GRACE_SECONDS;
+/// Room for two cycles before the slot ends.
+const LIMIT_RECHECK_MARGIN_SECS: i64 = 60;
 const SLOT_RETENTION_DAYS: i64 = 400;
 const BATCH_TARGET_LIMIT: usize = 256;
 const MAX_CONCURRENT_INSTALLATION_BATCHES: usize = 16;
@@ -204,6 +206,11 @@ pub async fn run_cycle(
         let Some(selected) = selected else {
             continue;
         };
+        let limit = selected_provider(&target, &selected)
+            .and_then(|runtime| limit_end(runtime, now.timestamp()));
+        if limit.is_some_and(|end| waits_for_limit(end, slot_start)) {
+            continue;
+        }
         if probe_waits_for_request_evidence(
             store,
             &target.share_id,
@@ -212,6 +219,8 @@ pub async fn run_cycle(
             now.timestamp(),
         )
         .await
+            && (limit.is_some()
+                || !limit_just_ended(store, &target.share_id, &probe_epoch_id).await)
         {
             continue;
         }
@@ -1054,6 +1063,18 @@ fn model_health_observation_id(
     format!("{:x}", Sha256::digest(canonical))
 }
 
+fn selected_provider<'a>(
+    target: &'a ShareRouteTarget,
+    selected: &SelectedApp,
+) -> Option<&'a ShareUpstreamProvider> {
+    match selected.app_type {
+        "codex" => target.app_runtimes.codex.as_ref(),
+        "claude" => target.app_runtimes.claude.as_ref(),
+        "gemini" => target.app_runtimes.gemini.as_ref(),
+        _ => None,
+    }
+}
+
 fn selected_epoch_input(
     target: &ShareRouteTarget,
     selected: &SelectedApp,
@@ -1061,12 +1082,7 @@ fn selected_epoch_input(
     if target.contract_version < 4 {
         return None;
     }
-    let runtime = match selected.app_type {
-        "codex" => target.app_runtimes.codex.as_ref(),
-        "claude" => target.app_runtimes.claude.as_ref(),
-        "gemini" => target.app_runtimes.gemini.as_ref(),
-        _ => None,
-    }?;
+    let runtime = selected_provider(target, selected)?;
     let probe = selected.probe.as_ref()?;
     let provider_id = target.bindings.get(selected.app_type)?.trim();
     if provider_id.is_empty()
@@ -1125,6 +1141,44 @@ async fn probe_waits_for_request_evidence(
         Ok(warm) => warm,
         Err(error) => {
             tracing::warn!(share_id, %error, "read Share probe epoch warmth failed");
+            false
+        }
+    }
+}
+
+/// When the limit the Client reports on this account ends, while it lasts.
+fn limit_end(runtime: &ShareUpstreamProvider, now: i64) -> Option<i64> {
+    let quota = runtime.quota.as_ref()?;
+    if runtime.quota_blocked != Some(true)
+        && !matches!(
+            quota.availability.as_deref(),
+            Some("rate_limited" | "quota_exhausted")
+        )
+    {
+        return None;
+    }
+    let end = DateTime::parse_from_rfc3339(quota.blocked_until.as_deref()?).ok()?;
+    // Round up: a check in the last fraction of a second would be refused.
+    let end = end.timestamp() + i64::from(end.timestamp_subsec_nanos() > 0);
+    (end > now).then_some(end)
+}
+
+/// A check during a known limit only repeats the refusal and uses up the
+/// slot. Wait when the same slot still has room for one after the limit.
+fn waits_for_limit(end: i64, slot_start: i64) -> bool {
+    end <= slot_start + SLOT_SECONDS - LIMIT_RECHECK_MARGIN_SECS
+}
+
+/// The last check met a limit that has ended since. Nothing sells until the
+/// next one passes, so requests cannot settle this slot in its place.
+async fn limit_just_ended(store: &AppStore, share_id: &str, probe_epoch_id: &str) -> bool {
+    match store
+        .share_model_probe_was_limited(share_id, probe_epoch_id)
+        .await
+    {
+        Ok(limited) => limited,
+        Err(error) => {
+            tracing::warn!(share_id, %error, "read the last Share probe limit failed");
             false
         }
     }
@@ -1386,6 +1440,29 @@ mod tests {
         assert_eq!(select_app(&target).unwrap().app_type, "claude");
         target.app_runtimes.codex.as_mut().unwrap().model_probe = Some(test_probe("gemini"));
         assert_eq!(select_app(&target).unwrap().app_type, "claude");
+    }
+
+    #[test]
+    fn a_known_limit_moves_the_check_to_its_end() {
+        let slot = 1_787_529_600;
+        let end = |availability: &str, until: &str, now: i64| {
+            let runtime: ShareUpstreamProvider = serde_json::from_value(serde_json::json!({
+                "kind":"codex","app":"codex","quota":{"status":"ok","availability":availability,"blockedUntil":until}}))
+            .unwrap();
+            limit_end(&runtime, now)
+        };
+        let at = |secs: i64| {
+            DateTime::from_timestamp(slot + secs, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        assert_eq!(end("rate_limited", &at(300), slot), Some(slot + 300));
+        assert_eq!(end("rate_limited", &at(300), slot + 300), None);
+        assert_eq!(end("available", &at(300), slot), None);
+        assert!(waits_for_limit(slot + 300, slot));
+        assert!(waits_for_limit(slot + SLOT_SECONDS - 60, slot));
+        // Too late for this slot, so it is checked as usual.
+        assert!(!waits_for_limit(slot + SLOT_SECONDS - 59, slot));
     }
 
     #[test]

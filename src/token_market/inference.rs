@@ -845,6 +845,7 @@ async fn execute(
                 }
                 search_result?;
                 candidates = projection.offers.len();
+                let resting = projection.resting(ts);
                 *trace.borrow_mut() = projection.excluded;
                 if let Some(mut other) = full.filter(|p| p.sources.len() > product.sources.len()) {
                     other
@@ -858,7 +859,7 @@ async fn execute(
                     ));
                 }
                 if projection.offers.is_empty() {
-                    return Err(unavailable(&model, false));
+                    return Err(unavailable_until(&model, resting, ts, true));
                 }
                 let id = billing::begin_with_ceiling_tx(
                     c,
@@ -908,6 +909,7 @@ async fn execute(
                         class: traffic(&request),
                         trace: Some(&trace),
                         closed,
+                        resting,
                     },
                     &|offer| supply::confirm_seller(c, offer, ts),
                 )?;
@@ -1436,6 +1438,7 @@ async fn forward(
                                     &a.model,
                                     false,
                                 )?;
+                                let resting = eligible.resting(ts);
                                 *trace.borrow_mut() = eligible.excluded;
                                 scheduler::select_tx(
                                     c,
@@ -1456,6 +1459,7 @@ async fn forward(
                                         class: traffic(&input),
                                         trace: Some(&trace),
                                         closed: state.metrics.closed_buyer(&b.uid),
+                                        resting,
                                     },
                                     &|offer| supply::confirm_seller(c, offer, ts),
                                 )

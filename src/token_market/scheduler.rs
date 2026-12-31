@@ -42,7 +42,6 @@ pub(super) struct Offer {
     pub concurrency: i64,
     pub share_limit: i64,
     pub router_active: i64,
-    pub quota_until: Option<i64>,
     pub unconfirmed: bool,
     pub confirmed_at_ms: Option<i64>,
 }
@@ -119,8 +118,11 @@ pub(super) use load::{batch as loads, observe};
 mod group;
 mod home;
 mod load;
+mod manual;
 pub(super) use group::Limits;
 use home::Absence;
+pub(super) use manual::{Manual, SITE};
+use manual::{ranking, sorted};
 
 /// A full pool still offers this model. Read the same buyer restrictions and
 /// circuits as allocation, without selecting a pool or claiming a probe.
@@ -254,6 +256,8 @@ pub(super) struct Options<'a> {
     pub trace: Option<&'a Trace>,
     /// No further accounts for this buyer, who is suspected of losing some.
     pub closed: bool,
+    /// When a Share that is left out for an account limit is due back.
+    pub resting: Option<i64>,
 }
 
 /// Every Share looked at in one decision. It outlives a rollback, because a
@@ -278,6 +282,9 @@ pub(super) struct Candidate {
     pub sticky: bool,
     /// One of the few accounts this buyer is normally spread over.
     pub member: bool,
+    /// What kind of limit, when the reason alone does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<&'static str>,
 }
 
 impl Candidate {
@@ -295,16 +302,26 @@ impl Candidate {
             capacity: load.capacity,
             sticky: false,
             member: false,
+            detail: None,
         }
     }
     /// Not even offered: offline, unhealthy, out of quota and the like.
-    pub fn excluded(share: &str, supplier: Option<&str>, ppm: Option<i64>, why: &str) -> Self {
+    pub fn excluded(
+        share: &str,
+        supplier: Option<&str>,
+        ppm: Option<i64>,
+        why: &str,
+        detail: Option<&'static str>,
+        until: Option<i64>,
+    ) -> Self {
         Self {
             share: share.to_owned(),
             supplier: supplier.map(str::to_owned),
             ppm,
             state: "excluded",
             reason: Some(why.to_owned()),
+            detail,
+            until,
             ..Default::default()
         }
     }
@@ -321,15 +338,16 @@ fn policy(model: &str) -> (bool, bool) {
 }
 
 /// Offers in the order a new conversation would try them, with what stops each
-/// one now. The first `ready` one is next.
+/// one now and its index in `offers`. The first `ready` one is next.
 pub(super) fn survey(
     c: &Connection,
     offers: &[Offer],
     model: &str,
     now: i64,
-) -> Result<Vec<Candidate>> {
+) -> Result<Vec<(usize, Candidate)>> {
     let (pressure, _) = policy(model);
-    let mut rows = offers
+    let mut manual = Manual::read(c, model)?;
+    let rows = offers
         .iter()
         .zip(load::batch(c, offers, model, None, None, now)?)
         .map(|(offer, load)| Choice {
@@ -347,10 +365,12 @@ pub(super) fn survey(
             load,
         })
         .collect::<Vec<_>>();
-    sort_choices(&mut rows, now, pressure, false, 0);
-    Ok(rows
+    manual.compare(rows.iter().map(|x| (x.offer.share.as_str(), x.cost)));
+    let order = ranking(&rows, &manual, now, pressure, false, 0);
+    Ok(sorted(rows, &order)
         .iter()
-        .map(|x| {
+        .zip(order)
+        .map(|(x, i)| {
             let state = if x.load.until > 0 {
                 "cooldown"
             } else if x.load.busy {
@@ -358,7 +378,7 @@ pub(super) fn survey(
             } else {
                 "ready"
             };
-            Candidate::new(x.offer, &x.load, x.rate, state)
+            (i, Candidate::new(x.offer, &x.load, x.rate, state))
         })
         .collect())
 }
@@ -391,30 +411,33 @@ struct Choice<'a> {
     cost: i128,
 }
 
-fn sort_choices(choices: &mut [Choice<'_>], now: i64, pressure: bool, quality: bool, oldest: i64) {
-    let maintenance = crate::share_daily::maintenance::snapshot();
-    let deferred = |x: &Choice<'_>| maintenance.active(&x.offer.binding.installation, now);
-    choices.sort_by(|a, b| {
-        deferred(a).cmp(&deferred(b)).then_with(|| {
-            a.rank(pressure, quality, oldest)
-                .cmp(&b.rank(pressure, quality, oldest))
-        })
-    });
-}
-
-impl Choice<'_> {
+impl<'a> Choice<'a> {
     fn rank(
         &self,
+        manual: &Manual,
         pressure: bool,
         quality: bool,
         oldest: i64,
-    ) -> (u8, i128, usize, bool, i64, bool, bool, i64, i64, &str) {
+    ) -> (
+        u8,
+        i128,
+        usize,
+        usize,
+        bool,
+        i64,
+        bool,
+        bool,
+        i64,
+        i64,
+        &'a str,
+    ) {
         let l = &self.load;
         (
             // A running conversation does not follow the price.
             self.distance,
-            self.cost,
+            manual.cost(&self.offer.share, self.cost),
             self.tier,
+            manual.place(&self.offer.share),
             pressure && l.pressure,
             l.in_flight,
             quality && l.quality && l.turn > oldest,
@@ -472,11 +495,18 @@ pub(super) fn select_tx(
         options.closed,
         now,
     )?;
+    let mut manual = Manual::read(c, &model)?;
+    if manual.active() {
+        manual.compare(offers.iter().filter_map(|o| {
+            let (cost, rate) = rates.effective(o);
+            (rates.cap.is_none_or(|cap| rate <= cap)).then_some((o.share.as_str(), cost))
+        }));
+    }
     let mut full_member: Option<i128> = None;
     let mut choices = Vec::new();
     let mut rejected = std::collections::BTreeMap::<&str, usize>::new();
-    let mut retry = None;
-    let mut retry_limited = false;
+    let mut retry = options.resting;
+    let mut retry_limited = retry.is_some();
     let mut busy_cost = None;
     let mut probing = false;
     let mut over = None;
@@ -562,6 +592,7 @@ pub(super) fn select_tx(
                 probing = true;
             } else {
                 full_home |= at_home;
+                let cost = manual.cost(&o.share, cost);
                 if tier == 0 {
                     full_member = Some(full_member.map_or(cost, |x: i128| x.min(cost)));
                 }
@@ -595,20 +626,23 @@ pub(super) fn select_tx(
     let oldest =
         choices.iter().map(|x| x.load.turn).max().unwrap_or(0) - 4 * available.len() as i64;
     let best = |pressure, quality| {
-        choices
-            .iter()
-            .min_by(|a, b| {
-                a.rank(pressure, quality, oldest)
-                    .cmp(&b.rank(pressure, quality, oldest))
-            })
-            .map(|x| x.offer.share.clone())
+        ranking(&choices, &manual, now, pressure, quality, oldest)
+            .first()
+            .map(|i| choices[*i].offer.share.clone())
     };
     let original = best(false, false);
     let balanced = best(true, false);
     let adjusted = best(true, true);
+    let ranked = ranking(&choices, &manual, now, pressure, quality, oldest);
+    // What would have come first without the order set by hand.
+    let unordered = manual.active().then(|| {
+        ranking(&choices, &Manual::default(), now, pressure, quality, oldest)
+            .first()
+            .map(|i| choices[*i].offer.share.clone())
+    });
     // Confirm normal suppliers first. A maintained Client remains the fallback
     // when all other offers were ineligible or fail seller confirmation.
-    sort_choices(&mut choices, now, pressure, quality, oldest);
+    let mut choices = sorted(choices, &ranked);
     // Only eligible offers reach here. Keep their relative order for both
     // groups, so a failed seller confirmation can still fall back normally.
     if options.prefer_pdf {
@@ -639,8 +673,14 @@ pub(super) fn select_tx(
             // Borrowing widens the circle, so its own accounts get a moment.
             || chosen
                 .as_ref()
-                .is_some_and(|x| x.tier > 0 && full_member.is_some_and(|price| x.cost >= price))
-            || busy_cost.is_some_and(|price| chosen.as_ref().is_none_or(|x| x.cost > price)))
+                .is_some_and(|x| x.tier > 0
+                    && full_member
+                        .is_some_and(|price| manual.cost(&x.offer.share, x.cost) >= price))
+            || busy_cost.is_some_and(|price| {
+                chosen
+                    .as_ref()
+                    .is_none_or(|x| manual.cost(&x.offer.share, x.cost) > price)
+            }))
     {
         return Err(AppError::Coded {
             status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -681,7 +721,7 @@ pub(super) fn select_tx(
         "pressure":load.pressure,"degraded":load.quality,"modelActive":load.in_flight,"poolActive":load.total,"capacity":load.capacity,
         "policy":if quality{"quality"}else if pressure{"balanced"}else{"shadow"},
         "shadowDiffers":original!=balanced,"qualityDiffers":adjusted!=balanced,
-        "reason":if sticky{"session"}else if cost>lowest.0 {"fallback"}else if original.as_ref()!=Some(&offer.share){"balance"}else{"rotation"}
+        "reason":if sticky{"session"}else if unordered.is_some_and(|x|x.as_ref()!=Some(&offer.share)){"order"}else if cost>lowest.0 {"fallback"}else if original.as_ref()!=Some(&offer.share){"balance"}else{"rotation"}
     });
     let (terms, reserve) = billing::quote_tx(
         c,

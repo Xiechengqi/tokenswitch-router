@@ -671,6 +671,25 @@ impl AppStore {
         }
     }
 
+    /// Whether the newest finished check of this epoch ended at an upstream limit.
+    pub(crate) async fn share_model_probe_was_limited(
+        &self,
+        share_id: &str,
+        epoch_id: &str,
+    ) -> Result<bool, AppError> {
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT outcome='failure' AND (status_code=429 OR status='quota_blocked')
+             FROM share_model_health_slots WHERE share_id=?1 AND probe_epoch_id=?2 AND checked_at IS NOT NULL
+             ORDER BY slot_start DESC LIMIT 1",
+            params![share_id, epoch_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(|limited| limited.unwrap_or(false))
+        .map_err(|e| AppError::Internal(format!("read last model probe limit: {e}")))
+    }
+
     /// The scheduler defers warm epochs to `slot_start + probe_defer_secs`, so
     /// a successful request in the meantime makes the probe unnecessary.
     pub(crate) async fn share_model_probe_epoch_is_warm(
